@@ -63,6 +63,11 @@ def fit(text, width, align="<"):
     return f"{text:{align}{width}}"
 
 
+def short(n):
+    """a count that keeps to 7 characters however large: 99,999, 123k, 1.06M"""
+    return f"{n:,}" if n < 100000 else f"{n / 1e3:.0f}k" if n < 999500 else f"{n / 1e6:.2f}M" if n < 999.5e6 else f"{n / 1e9:.2f}G"
+
+
 def hms(s):
     s = int(s)
     return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}"
@@ -407,21 +412,21 @@ class Board:
         total = self.n_cached + self.n_new
         if total:
             self.gauge(c, x, 3, width, "Cache", [(self.n_cached / total, "▓", CYAN)],
-                       f"{100 * self.n_cached / total:.0f}% of {total:,} tok reused")
+                       f"{100 * self.n_cached / total:.0f}% of {short(total)} tok reused")
         else:
             self.gauge(c, x, 3, width, "Cache", [], "no prompts yet", TEXT)
         if self.n_drafted:
             self.gauge(c, x, 4, width, "Drafts", [(self.n_accepted / self.n_drafted, "█", GOOD)],
-                       f"{100 * self.n_accepted / self.n_drafted:.0f}% of {self.n_drafted:,} accepted")
+                       f"{100 * self.n_accepted / self.n_drafted:.0f}% of {short(self.n_drafted)} accepted")
         else:
             self.gauge(c, x, 4, width, "Drafts", [], "none yet" if self.info.get("drafts") or self.t_ready is None else "off", TEXT)
         if g.get("store_mib"):
             used = g.get("store_used", 0) / 2**20
             self.gauge(c, x, 5, width, "Parked", [(used / g["store_mib"], "█", CYAN)],
-                       f"{g.get('parked', 0)} parked, {used:,.0f} / {g['store_mib']:,} MiB")
+                       f"{g.get('parked', 0)} parked, {used / 1024:.1f} / {g['store_mib'] / 1024:.3g} GiB")
         else:
             c.put(x, 5, "Output", TEXT)
-            c.put(x + 9, 5, fit(f"{self.n_gen:,} tok generated", max(width - 9, 0)), VALUE)
+            c.put(x + 9, 5, fit(f"{short(self.n_gen)} tok generated", max(width - 9, 0)), VALUE)
         c.put(x, 6, "Requests", TEXT)
         parts = [(f"{self.n['done']} done", VALUE)]
         if len(live) - waiting:

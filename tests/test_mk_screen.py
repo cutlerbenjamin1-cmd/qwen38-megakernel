@@ -65,6 +65,8 @@ class GaugeTests(_Case):
         self.assertEqual(mk.fit("abc", 5, ">"), "  abc")
         self.assertEqual(mk.fit("abcdef", 4), "abc" + chr(0xbb))
         self.assertEqual(mk.fit("abc", 0), "")
+        self.assertEqual([mk.short(n) for n in (0, 99999, 100000, 999499, 999500, 1059037, 2_500_000_000)],
+                         ["0", "99,999", "100k", "999k", "1.00M", "1.06M", "2.50G"])
         self.assertEqual(mk.clean("a\tb\x1b[2Jc" + chr(0x4e2d) + "e" + chr(0x301) + chr(0x200b)), "a b?[2Jc?e??")
 
     def test_parts_that_do_not_fit_are_left_out_whole_and_free_text_is_cut(self) -> None:
@@ -86,7 +88,7 @@ class BoardTests(_Case):
                 gauges=lambda: {"parked": 2, "store_used": 512 << 20, "store_mib": 8192})
         text = "\n".join(self.frame(b))
         self.assertIn("Waiting for the first request on http://127.0.0.1:8089", text)
-        self.assertIn("2 parked, 512 / 8,192 MiB", text)
+        self.assertIn("2 parked, 0.5 / 8 GiB", text)
         self.assertIn("7 drafts per cycle", text)
         b.event("arrive", 1, route="chat", waiting=False)
         b.event("request", 1, stream=True, model="m1", what="2 messages, thinking", tok=40000)
@@ -199,6 +201,15 @@ class BoardTests(_Case):
         self.assertIn("newer", self.frame(b, 100, 24)[-2])
         b.key("l")
         self.assertIn("Messages", "\n".join(self.frame(b, 100, 24)))
+
+    def test_the_engine_panels_numbers_fit_however_large(self) -> None:
+        b = self.board(ctx=232000)
+        b.event("ready", ctx=232000, slots=0, drafts=7, exact=True,
+                gauges=lambda: {"parked": 12, "store_used": 16300 << 20, "store_mib": 16384})
+        b.n_cached, b.n_new, b.n_drafted, b.n_accepted, b.ctx_used = 974_000_000, 85_037_000, 77_293_000, 48_000_000, 232000
+        text = "\n".join(self.frame(b))
+        for part in ("232,000 / 232,000  100%", "92% of 1.06G tok reused", "62% of 77.29M accepted", "12 parked, 15.9 / 16 GiB"):
+            self.assertIn(part + " ", text)
 
     def test_frames_fit_every_size(self) -> None:
         b = self.board()
