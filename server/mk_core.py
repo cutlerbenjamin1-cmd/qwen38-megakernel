@@ -10,7 +10,7 @@ import time
 import mk_limits
 from mk_engine import Engine
 from mk_errors import BadRequest
-from mk_log import log, mib, plural, secs, vlog
+from mk_log import CON, log, mib, plural, secs, vlog
 from mk_media import VIDEO_PARTS, VideoDecoder, Vision, find_ffmpeg
 from mk_slots import FifoLock, SLOT_OWN_CTX, SlotScheduler
 from mk_srv_cache import CacheMixin, SIDE_STORE_MIB
@@ -109,6 +109,9 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
         exact = ", exact reuse" if self.eng.exact else ""
         self.t_start = time.time()
         log(f"ready in {time.time() - t0:.1f} s: {self.model_id}, {self.ctx_text()}, {drafts}{exact}{self.ready_media()}")
+        CON.event("ready", model=self.model_id, ctx=args.ctx, slots=self.sched.n if self.sched is not None else 0,
+                  drafts=args.draft if self.eng.has_mtp else 0, exact=bool(self.eng.exact), images=bool(self.vision),
+                  video=bool(self.vision) and self.video_ok, gauges=self.gauges)
         self.warm_s = self.eng.keep_warm()  # (MK_KEEP_WARM_S: the first reply starts at full clocks too)
 
     def setup_specials(self, args):
@@ -361,7 +364,16 @@ class SlotServer(Server):
 
     def start_reply(self, toks, max_new, images, gone, first_turn, asked, tools):
         job = self.job = self.sched.submit(toks, self.slot_sp, max_new, self.rid)
-        tok, reused = job.prompt(gone, self.on_progress)
+        progress = self.on_progress
+        if CON.view is not None:  # (a full-screen console: the prefill's progress on its screen too)
+            rid, client = self.rid, progress
+
+            def progress(cached, done, total):  # (called once the job has its slot)
+                CON.event("prefill", rid, new=total - cached, pf_done=done - cached, pf_total=total - cached,
+                          pf_el=time.time() - job.t_begin, slot=job.slot)
+                if client is not None:
+                    client(cached, done, total)
+        tok, reused = job.prompt(gone, progress)
         self.queued_s = job.t_begin - job.t_submit
         # (Server.load_prompt's note, in the slot the scheduler chose: the engine's slot_begin truncates to the common
         # prefix when it can, else goes back to a checkpoint before it, else starts over)

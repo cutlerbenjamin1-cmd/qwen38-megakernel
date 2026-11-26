@@ -22,7 +22,7 @@ from mk_chat import check_params
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS
 from mk_gate import BodyBudget, GatedHandler
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
-from mk_log import log, plural
+from mk_log import CON, log, plural, rlog
 from mk_responses import (
     RESP_KEEPALIVE_S, response_object, responses_call, responses_message, responses_reasoning, responses_to_chat,
     responses_usage,
@@ -273,7 +273,7 @@ def make_handler(srv):
                         if body.get("tools"):
                             what.append(plural(len(body["tools"]), "tool"))
                         ms = (time.time() - t0) * 1e3
-                        log(f"{path}: {out['input_tokens']:,} tok ({', '.join(what)}) in {ms:.0f} ms")
+                        rlog(f"{path}: {out['input_tokens']:,} tok ({', '.join(what)}) in {ms:.0f} ms")
                     self._json(200, out)
                 except BadRequest as e:
                     self._bad(e, anth)
@@ -287,12 +287,15 @@ def make_handler(srv):
                         pass
                 return
             rid = next(srv.rids)
-            if srv.sched is None and srv.busy():
-                log(f"#{rid} {route}: waiting for #{srv.rid} (the engine runs one request at a time)")
+            waits = srv.sched is None and srv.busy()
+            if waits:
+                rlog(f"#{rid} {route}: waiting for #{srv.rid} (the engine runs one request at a time)")
+            CON.event("arrive", rid, route=route, waiting=waits)
             srv.count(requests=1, deferred=1)  # (deferred: waiting for the engine)
             with srv.lock:
                 srv.count(deferred=-1)
                 srv.rid, srv.req = rid, (route, body.get("model"), time.time())
+                how = "done"  # (for a full-screen console: how the request ended)
                 try:
                     if route == "messages":
                         self._anthropic(body)
@@ -304,6 +307,7 @@ def make_handler(srv):
                         self._complete(body)
                 except BadRequest as e:
                     srv.count(requests_bad=1)
+                    how = "refused"
                     if self.head_sent:  # (a stream's status and part of its body are out: no second response in it)
                         log(f"#{rid} 400 after the stream started: {e}; closing the connection")
                         self.close_connection = True
@@ -311,11 +315,13 @@ def make_handler(srv):
                         self._bad(e, anth, rid)
                 except (*DISCONNECTS, ClientGone) as e:
                     srv.count(requests_cancelled=1)
+                    how = "gone"
                     self.close_connection = True
                     if not isinstance(e, ClientGone):  # (generate reports the disconnects it notices itself)
                         log(f"#{rid} the client disconnected ({type(e).__name__})")
                 except Exception as e:  # engine failure: report it, keep serving
                     srv.count(requests_failed=1)
+                    how = "error"
                     log(f"#{rid} error:", with_trace(e))
                     if self.head_sent:  # (as above: the client sees the stream end without its last chunk)
                         log(f"#{rid} the stream had started: closing the connection")
@@ -326,6 +332,7 @@ def make_handler(srv):
                         except Exception:
                             pass
                 finally:
+                    CON.event("end", rid, how=how)
                     srv.request_done()
 
         def _error(self, code, message, anthropic=False, rid=None, kind=None, extra=None):

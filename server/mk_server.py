@@ -44,6 +44,7 @@ import traceback
 
 import mk_limits
 import mk_log
+import mk_screen
 from mk_chat import REASONING_FORMATS, TEMPLATE_KWARGS
 from mk_core import Server, SlotServer
 from mk_gate import Gate, GatedHandler, exposure_warning
@@ -231,6 +232,9 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true", default=os.environ.get("MK_VERBOSE", "0") not in ("", "0"),
                     help="the console's details too: the engine's load steps and libllama's vocabulary log, the host "
                          "cache's parks, restores and evictions (env MK_VERBOSE=1)")
+    ap.add_argument("--plain", action="store_true", default=os.environ.get("MK_PLAIN", "0") not in ("", "0"),
+                    help="on a terminal too, the console as log lines with a status line, not the full-screen view "
+                         "(env MK_PLAIN=1)")
     args = ap.parse_args()
     if args.verbose:
         os.environ["MK_VERBOSE"] = "1"  # (the engine reads it at its load)
@@ -332,38 +336,50 @@ def main():
     # (llama-server's "Loading model"), then the handler is swapped for the real one (new connections take it)
     httpd = listen(args.host, args.port, make_loading_handler())
     httpd.gate = gate
-    log(f"listening on http://{args.host}:{args.port} (503 until the model is loaded)")
-    if gate.any_host or gate.hosts != {"localhost"}:
-        log("host names: any (--allow-host *)" if gate.any_host else f"host names: {', '.join(sorted(gate.hosts))} and IP addresses")
-    if gate.origins:
-        log(f"CORS: pages of {', '.join(sorted(gate.origins))} may call the server")
-    if gate.api_key:
-        log("API key: required on every request but /health")
-    exposed = exposure_warning(args.host, gate.api_key)
-    if exposed:
-        log("warning:", exposed)
+    # the full-screen console, on a terminal: from here to the end of main() it has the terminal, the log lines and
+    # what the engine's library writes to stderr
+    screen = None if args.plain else mk_screen.open_screen(
+        {"model": os.path.basename(args.model), "url": f"http://{args.host}:{args.port}", "ctx": args.ctx, "slots": args.agents})
+    with CON.lock:
+        CON.view = screen
     box = {}
+    try:  # (whatever ends main() from here on, the terminal is given back: close() last)
+        log(f"listening on http://{args.host}:{args.port} (503 until the model is loaded)")
+        if gate.any_host or gate.hosts != {"localhost"}:
+            log("host names: any (--allow-host *)" if gate.any_host else f"host names: {', '.join(sorted(gate.hosts))} and IP addresses")
+        if gate.origins:
+            log(f"CORS: pages of {', '.join(sorted(gate.origins))} may call the server")
+        if gate.api_key:
+            log("API key: required on every request but /health")
+        exposed = exposure_warning(args.host, gate.api_key)
+        if exposed:
+            log("warning:", exposed)
 
-    def load():
+        def load():
+            try:
+                srv = (SlotServer if args.agents > 0 else Server)(args)
+                box["srv"] = srv
+                httpd.RequestHandlerClass = make_handler(srv)
+            except BaseException as e:  # (the server exits: serve_forever returns)
+                box["error"] = e
+                traceback.print_exc()
+                httpd.shutdown()
+
+        threading.Thread(target=load, name="mk-load", daemon=True).start()
         try:
-            srv = (SlotServer if args.agents > 0 else Server)(args)
-            box["srv"] = srv
-            httpd.RequestHandlerClass = make_handler(srv)
-        except BaseException as e:  # (the server exits: serve_forever returns)
-            box["error"] = e
-            traceback.print_exc()
-            httpd.shutdown()
-
-    threading.Thread(target=load, name="mk-load", daemon=True).start()
-    try:
-        httpd.serve_forever()
+            httpd.serve_forever()
+        finally:
+            CON.status("")
+            if "srv" in box:
+                box["srv"].eng.keep_warm(False)
+            httpd.server_close()
     except KeyboardInterrupt:
         pass
     finally:
-        CON.status("")
-        if "srv" in box:
-            box["srv"].eng.keep_warm(False)
-        httpd.server_close()
+        if screen is not None:
+            with CON.lock:
+                CON.view = None
+            screen.close()
     if "error" in box:
         sys.exit(f"[mk-server] startup failed: {box['error']}")
 

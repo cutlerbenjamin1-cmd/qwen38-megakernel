@@ -1,0 +1,379 @@
+"""Tests of the full-screen console (server/mk_screen.py) without a terminal: the gauges' arithmetic, the board's
+frames as text, what the server reports to it over HTTP (fake engines from test_mk_server.py), the log file that
+takes file descriptor 2, and the screen's writes to a stream."""
+import io
+import os
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_mk_server as base  # noqa: E402  (its helpers; its test cases are not collected from here)
+
+FULL, HALF, SHADE = chr(0x2588), chr(0x2584), chr(0x2591)
+INFO = {"model": "model.gguf", "url": "http://127.0.0.1:8089", "ctx": 100000, "slots": 0}
+
+
+class _Case(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = base._load_mk_server()
+
+    def board(self, **info):
+        self.now = [1000.0]
+        return self.mk.Board({**INFO, **info}, clock=lambda: self.now[0])
+
+    def request(self, b, rid, tok=1000, cached=0, n_gen=100, el=0.5, note="nothing cached", how="done", **kw):
+        """a request from its arrival to its end, one second long"""
+        b.event("arrive", rid, route="chat", waiting=False)
+        b.event("request", rid, stream=True, model="m1", what="2 messages, thinking", tok=tok)
+        b.event("prompt", rid, cached=cached, new=tok - cached, pf_s=0.5, pf_rate=(tok - cached) / 0.5, note=note)
+        self.now[0] += 1.0
+        b.event("reply", rid, n_gen=n_gen, phase={"thinking": n_gen // 2, "answer": n_gen - n_gen // 2}, steps=n_gen // 4 or 1,
+                stepped=n_gen, el=el, drafted=40, accepted=30, finish="stop", **kw)
+        b.event("end", rid, how=how)
+
+    def frame(self, b, w=110, h=30):
+        rows = b.draw(w, h).text()
+        self.assertEqual((len(rows), {len(r) for r in rows}), (h, {w}))
+        return rows
+
+
+class GaugeTests(_Case):
+    def test_a_gauge_is_full_only_at_all_of_it_and_shows_any_part_above_zero(self) -> None:
+        cells = self.mk.cells
+        self.assertEqual(cells(10, [0.5]), [5])
+        self.assertEqual(cells(10, [0.999]), [9])
+        self.assertEqual(cells(10, [1.0]), [10])
+        self.assertEqual(cells(10, [0.001]), [1])
+        self.assertEqual(cells(10, [0.0]), [0])
+        self.assertEqual(cells(10, [0.25, 0.5]), [2, 5])  # (cumulative: the parts end where their sum does)
+        self.assertEqual(cells(10, [0.98, 0.01]), [9, 1])
+        self.assertEqual(cells(4, [0.5, 0.5, 0.5]), [2, 2, 0])  # (never past the width)
+        self.assertEqual(sum(cells(7, [0.34, 0.33, 0.33], whole=True)), 7)  # (shares of a whole fill it)
+        self.assertEqual(cells(8, [], whole=True), [])
+
+    def test_the_column_chart_has_two_levels_a_row_and_the_newest_value_at_the_right(self) -> None:
+        rows = self.mk.columns([10, 5, 0, 1], 6, 2)
+        self.assertEqual(rows, ["  " + FULL + "   ", "  " + FULL + FULL + " " + HALF])
+        self.assertEqual(self.mk.columns([1, 2, 3], 2, 1), [HALF + FULL])  # (the last two values: 2 and 3 of 3)
+        self.assertEqual(self.mk.columns([], 3, 2), ["   ", "   "])
+
+    def test_text_is_fitted_and_cleaned_to_one_cell_a_character(self) -> None:
+        mk = self.mk
+        self.assertEqual(mk.fit("abc", 5), "abc  ")
+        self.assertEqual(mk.fit("abc", 5, ">"), "  abc")
+        self.assertEqual(mk.fit("abcdef", 4), "abc" + chr(0xbb))
+        self.assertEqual(mk.fit("abc", 0), "")
+        self.assertEqual(mk.clean("a\tb\x1b[2Jc" + chr(0x4e2d) + "e" + chr(0x301) + chr(0x200b)), "a b?[2Jc?e??")
+
+    def test_parts_that_do_not_fit_are_left_out_whole_and_free_text_is_cut(self) -> None:
+        mk = self.mk
+        c = mk.Canvas(40, 1)
+        c.puts(0, 0, [("12 tok", 0), [("  rate ", 0), ("171.2", 0)], ("  and a number 123,456 that would be cut", 0)], 20)
+        self.assertEqual(c.text()[0].rstrip(), "12 tok  rate 171.2")
+        c = mk.Canvas(40, 1)
+        c.puts(0, 0, [("12 tok", 0), ("  a long note about the cache", 0, True)], 24)
+        self.assertEqual(c.text()[0].rstrip(), "12 tok  a long note abo" + chr(0xbb))
+
+
+class BoardTests(_Case):
+    def test_a_request_goes_from_the_now_panel_to_the_table(self) -> None:
+        b = self.board()
+        text = "\n".join(self.frame(b))
+        self.assertIn("Loading the model", text)
+        b.event("ready", ctx=100000, slots=0, drafts=7, exact=True, images=True, video=False,
+                gauges=lambda: {"parked": 2, "store_used": 512 << 20, "store_mib": 8192})
+        text = "\n".join(self.frame(b))
+        self.assertIn("Waiting for the first request on http://127.0.0.1:8089", text)
+        self.assertIn("2 parked, 512 / 8,192 MiB", text)
+        self.assertIn("7 drafts per cycle", text)
+        b.event("arrive", 1, route="chat", waiting=False)
+        b.event("request", 1, stream=True, model="m1", what="2 messages, thinking", tok=40000)
+        b.event("prefill", 1, new=30000, pf_done=15000, pf_total=30000, pf_el=10.0)
+        self.now[0] += 10
+        text = "\n".join(self.frame(b))
+        self.assertIn("#1 chat stream 'm1'  2 messages, thinking", text)
+        self.assertIn("PREFILL  10.0 s", text)
+        self.assertIn("10,000 cached", text)
+        self.assertIn("15,000 / 30,000 new (50%)  1,500 tok/s  ~10.0 s left", text)
+        self.assertIn("40,000 / 100,000  40%", text)  # (the context: the prompt being read)
+        b.event("prompt", 1, cached=10000, new=30000, pf_s=20.0, pf_rate=1500.0,
+                note="the prompt matches 10,050 of the 10,060 cached tok: resumed at the checkpoint at 10,000")
+        b.event("decode", 1, n_gen=300, phase={"thinking": 200, "answer": 100, "tool call": 0}, steps=60, stepped=300, el=2.0)
+        text = "\n".join(self.frame(b))
+        self.assertIn("30,000 new at 1,500 tok/s (20.0 s)  resumed at 10,000", text)
+        self.assertIn("300 tok  150.0 tok/s  5.00 tok/cycle", text)
+        self.assertIn("thinking 200", text)
+        self.assertIn("no request has finished yet", text)
+        b.event("reply", 1, n_gen=400, phase={"thinking": 200, "answer": 200}, steps=80, stepped=400, el=2.0, drafted=560,
+                accepted=320, finish="stop")
+        self.now[0] += 5
+        b.event("end", 1, how="done")
+        rows = self.frame(b)
+        row = next(r for r in rows if " 40,000 " in r and "stop" in r)
+        for part in ("25%", "1,500 tok/s", "400", "200.0", "57%", "15.0 s"):  # (took: from its arrival)
+            self.assertIn(part, row)
+        text = "\n".join(rows)
+        self.assertIn("Last request", text)
+        self.assertIn("25% of 40,000 tok reused", text)
+        self.assertIn("57% of 560 accepted", text)
+        self.assertIn("1 done", text)
+        self.assertEqual((list(b.rates), list(b.pf_rates), b.ctx_used), ([200.0], [1500.0], 40400))
+
+    def test_what_did_not_end_as_a_reply_is_named_with_its_line(self) -> None:
+        b = self.board()
+        b.event("arrive", 1, route="chat", waiting=False)
+        b.line("[mk-server] 11:00:00 #1 400: top_k must be an integer")
+        b.event("end", 1, how="refused")
+        b.event("arrive", 2, route="messages", waiting=False)
+        b.line("[mk-server] 11:00:01 #2 404: no such model")  # (answered inside its route: the handler saw no exception)
+        b.event("end", 2, how="done")
+        b.event("arrive", 3, route="chat", waiting=False)
+        b.line("[mk-server] 11:00:02 #3 error: RuntimeError: CUDA")
+        b.event("end", 3, how="done")
+        b.event("arrive", 4, route="chat", waiting=False)
+        b.event("end", 4, how="gone")
+        self.assertEqual([r.state for r in b.done], ["gone", "error", "refused", "refused"])
+        text = "\n".join(self.frame(b))
+        self.assertIn("400: top_k must be an integer", text)
+        self.assertIn("1 failed  2 refused  1 left", text)
+        b.event("decode", 9, n_gen=5)  # (a request the board never saw arrive, an event after the end: nothing)
+        b.event("reply", 1, n_gen=5)
+        self.assertEqual((b.live, b.n_gen), ({}, 0))
+
+    def test_a_cache_miss_is_marked_and_short_replies_stay_out_of_the_rates(self) -> None:
+        b = self.board()
+        self.request(b, 1, tok=5000, cached=0, n_gen=8, el=0.2,
+                     note="CACHE MISS: the prompt matches 4,000 of the 4,900 cached tok, no checkpoint before that")
+        self.request(b, 2, tok=5000, cached=4000, n_gen=64, el=0.5)
+        rows = self.frame(b)
+        self.assertIn("MISS", next(r for r in rows if r.split()[1:2] == ["1"]))
+        self.assertNotIn("MISS", next(r for r in rows if r.split()[1:2] == ["2"]))
+        self.assertEqual(list(b.rates), [128.0])  # (8 tokens: latency, not a rate)
+        self.assertEqual(b.n_gen, 72)
+
+    def test_agents_show_a_row_for_each_request_by_slot(self) -> None:
+        b = self.board(slots=3, ctx=41000)
+        for rid, slot in ((1, 2), (2, 0)):
+            b.event("arrive", rid, route="chat", waiting=False)
+            b.event("request", rid, stream=True, model="m", what="", tok=10000, queued=True)
+        self.assertEqual({r.state for r in b.live.values()}, {"queued"})
+        b.event("prefill", 1, new=10000, pf_done=5000, pf_total=10000, pf_el=2.0, slot=2)
+        b.event("prompt", 2, cached=2000, new=8000, pf_s=4.0, pf_rate=2000.0, note="", slot=0)
+        rows = self.frame(b)
+        text = "\n".join(rows)
+        self.assertIn("2 of 3 busy, 0 waiting", text)
+        first, second = (next(k for k, r in enumerate(rows) if f"slot {s}" in r) for s in (0, 2))
+        self.assertLess(first, second)
+        self.assertIn("2,000 cached + 8,000 new at 2,000 tok/s", rows[first])
+        self.assertIn("5,000 / 10,000 new (50%)", rows[second])
+        self.assertIn("3 slots of 41,000", rows[-1])
+
+    def test_a_small_window_shows_the_log_and_l_switches_to_it(self) -> None:
+        b = self.board()
+        b.keys = True
+        for k in range(60):
+            b.line(f"[mk-server] 11:00:00 line {k}", routine=k % 2 == 0)
+        rows = self.frame(b, 60, 12)
+        self.assertIn("line 59", rows[-2])
+        self.assertIn("dashboard from 80 x 20", rows[-1])
+        rows = self.frame(b, 100, 24)
+        self.assertIn("Messages", "\n".join(rows))
+        self.assertIn("line 59", "\n".join(rows))  # (the messages: the lines that are not routine)
+        self.assertNotIn("line 58", "\n".join(rows))
+        b.key("l")
+        rows = self.frame(b, 100, 24)
+        self.assertEqual([r.strip() for r in rows[1:-1]], [f"[mk-server] 11:00:00 line {k}" for k in range(38, 60)])
+        b.key("pgup", 10)
+        b.line("[mk-server] 11:00:01 newer")  # (a scrolled view stays on its lines)
+        self.assertIn("line 49", self.frame(b, 100, 24)[-2])
+        b.key("home")
+        self.assertIn("line 0", self.frame(b, 100, 24)[1])
+        b.key("end")
+        self.assertIn("newer", self.frame(b, 100, 24)[-2])
+        b.key("l")
+        self.assertIn("Messages", "\n".join(self.frame(b, 100, 24)))
+
+    def test_frames_fit_every_size(self) -> None:
+        b = self.board()
+        self.request(b, 1)
+        b.event("arrive", 2, route="chat", waiting=True)
+        for w, h in ((1, 1), (20, 5), (80, 20), (81, 21), (200, 60), (300, 20)):
+            self.frame(b, w, h)
+        for slots in (1, 2, 8):
+            b = self.board(slots=slots)
+            for rid in range(1, 12):
+                b.event("arrive", rid, route="chat", waiting=False)
+            for w, h in ((80, 20), (110, 30)):
+                self.frame(b, w, h)
+
+
+class ConsoleViewTests(_Case):
+    def test_with_a_view_the_lines_and_events_go_to_it_and_nothing_to_stderr(self) -> None:
+        mk = self.mk
+        con, view, err = mk.Console(), mock.Mock(), io.StringIO()
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(mk, "CON", con):
+            self.assertFalse(con.tty())
+            con.event("arrive", 1, route="chat")  # (no view: nothing)
+            con.view = view
+            self.assertTrue(con.tty())
+            mk.log("a\x1b[2J")
+            mk.rlog("#1 reply: 3 tok")
+            con.status("#1 prefill")
+            con.event("decode", 1, n_gen=3)
+        self.assertEqual(err.getvalue(), "")
+        (a, ra), (b, rb) = [c.args for c in view.line.call_args_list]
+        self.assertRegex(a, r"^\[mk-server\] \d\d:\d\d:\d\d a\\x1b\[2J$")
+        self.assertEqual((ra, b.split(" ", 2)[2], rb), (False, "#1 reply: 3 tok", True))
+        view.event.assert_called_once_with("decode", 1, n_gen=3)
+
+    def test_a_request_reports_its_progress_and_its_end(self) -> None:
+        mk = self.mk
+        srv, http_ = self.serve(base._ScriptEngine(["a", "b"]))
+        con, events = mk.Console(), []
+        con.view = mock.Mock(event=lambda kind, rid, **kw: events.append((kind, kw)))
+        msgs = [{"role": "user", "content": "hi"}]
+        with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch.object(mk, "CON", con):
+            self.assertEqual(http_.post({"messages": msgs, "model": "m1", "max_tokens": 8, "stream": True})[0], 200)
+            self.assertEqual(http_.post({"messages": msgs, "top_k": "x"})[0], 400)
+        kinds = [k for k, _ in events]
+        first = kinds[:kinds.index("end") + 1]
+        self.assertEqual([k for k in first if k not in ("prefill", "decode")], ["arrive", "prepare", "request", "prompt", "reply", "end"])
+        ev = dict(events[:len(first)])
+        self.assertEqual((ev["arrive"], ev["end"]), ({"route": "chat", "waiting": False}, {"how": "done"}))
+        self.assertEqual({k: ev["request"][k] for k in ("stream", "model", "queued")}, {"stream": True, "model": "m1", "queued": False})
+        self.assertIn("1 message", ev["request"]["what"])
+        self.assertEqual(ev["prompt"]["cached"] + ev["prompt"]["new"], ev["request"]["tok"])
+        self.assertEqual((ev["prompt"]["note"], ev["prompt"]["slot"]), ("nothing cached", None))
+        self.assertEqual((ev["reply"]["n_gen"], ev["reply"]["finish"], ev["reply"]["phase"]["answer"]), (3, "stop", 2))
+        self.assertEqual(events[len(first):][-1], ("end", {"how": "refused"}))
+        # the lines the events stand for are routine; the refusal is not
+        routine = {c.args[0].split(" ", 3)[3].split(":")[0].split(" ")[0]: c.args[1] for c in con.view.line.call_args_list}
+        self.assertEqual(routine, {"chat": True, "prompt": True, "reply": True, "400": False})
+
+    serve = base._HttpCase.serve
+
+    def test_the_board_takes_a_real_requests_events(self) -> None:
+        mk = self.mk
+        srv, http_ = self.serve(base._ScriptEngine(["a", "b"]))
+        con, b = mk.Console(), self.board()
+        con.view = mk.Screen(b, io.StringIO(), lambda: (110, 30))
+        with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch.object(mk, "CON", con):
+            self.assertEqual(http_.post({"messages": [{"role": "user", "content": "hi"}], "model": "m1"})[0], 200)
+            self.assertEqual(http_.post({"messages": [], "top_k": "x"})[0], 400)
+        self.assertEqual(([r.state for r in b.done], b.live, b.n_gen), (["refused", "done"], {}, 3))
+        self.assertIn("top_k", b.done[0].text)
+        self.frame(b)
+
+
+class _Tty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class ScreenTests(_Case):
+    def test_a_frame_writes_the_rows_that_changed(self) -> None:
+        mk = self.mk
+        b, out, size = self.board(), io.StringIO(), [(100, 24)]
+        s = mk.Screen(b, out, lambda: size[0])
+        s.paint()
+        first = out.getvalue()
+        self.assertEqual(first.count("H\x1b[38;2"), 24)  # (each row at its position, starting with its colors)
+        self.assertIn("\x1b[2J", first)
+        s.paint()
+        self.assertEqual(out.getvalue(), first)  # (nothing changed: nothing written)
+        b.line("[mk-server] 11:00:00 a message")
+        s.paint()
+        self.assertEqual(out.getvalue()[len(first):].count("H\x1b[38;2"), 1)
+        size[0] = (90, 24)
+        n = len(out.getvalue())
+        s.paint()
+        self.assertEqual(out.getvalue()[n:].count("H\x1b[38;2"), 24)  # (another size: all of it again)
+
+    def test_close_gives_the_terminal_back_and_writes_the_log(self) -> None:
+        mk = self.mk
+        b, out = self.board(), io.StringIO()
+        text, out.close = [], lambda: text.append(out.getvalue())
+        s = mk.Screen(b, out, lambda: (100, 24))
+        err = sys.stderr
+        s.start()
+        try:
+            self.assertIsInstance(sys.stderr, mk.Feed)
+            print("Traceback (most recent call last):\n  boom", file=sys.stderr)
+            sys.stderr.write("no line end")
+            s.line("[mk-server] 11:00:00 #1 reply: 3 tok", True)
+        finally:
+            s.close()
+        self.assertIs(sys.stderr, err)
+        self.assertTrue(text[0].startswith(mk.Screen.ENTER))
+        tail = text[0][text[0].rindex(mk.Screen.LEAVE) + len(mk.Screen.LEAVE):]
+        self.assertEqual(tail, "Traceback (most recent call last):\n  boom\n[mk-server] 11:00:00 #1 reply: 3 tok\nno line end\n")
+        n = len(text[0])
+        s.paint()  # (a frame after the close: not written)
+        self.assertEqual(len(out.getvalue()), n)
+
+    def test_a_fault_of_the_screen_does_not_reach_the_request(self) -> None:
+        mk = self.mk
+        b = self.board()
+        s = mk.Screen(b, io.StringIO(), lambda: (100, 24))
+        with mock.patch.object(b, "event", side_effect=ZeroDivisionError("x")):
+            s.event("arrive", 1, route="chat")
+            s.event("arrive", 2, route="chat")
+        self.assertEqual([ln for ln in b.lines if "error in the console's screen" in ln],
+                         ["error in the console's screen (the log file has every line): ZeroDivisionError('x')"])
+
+    def test_no_screen_off_a_terminal(self) -> None:
+        mk = self.mk
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertIsNone(mk.open_screen(INFO))
+        with mock.patch.object(sys, "stderr", _Tty()):  # (a terminal, but not the process's own stream)
+            self.assertIsNone(mk.open_screen(INFO))
+        tty = _Tty()
+        with mock.patch.object(sys, "stderr", tty), mock.patch.object(sys, "__stderr__", tty), \
+                mock.patch.dict(os.environ, {"TERM": "dumb"}):
+            self.assertIsNone(mk.open_screen(INFO))
+        with mock.patch.object(sys, "stderr", tty), mock.patch.object(sys, "__stderr__", tty), \
+                mock.patch.dict(os.environ, {"TERM": "xterm"}):  # (no file descriptor behind it)
+            self.assertIsNone(mk.open_screen(INFO))
+
+
+class CaptureTests(_Case):
+    def test_the_log_file_has_the_engines_lines_and_the_servers_in_order(self) -> None:
+        mk = self.mk
+        sys.stderr.flush()
+        cap = mk.Capture()
+        try:
+            os.write(2, b"[mk] loaded\r\n")
+            cap.write("[mk-server] ready")
+            self.assertEqual(cap.lines(), ["[mk] loaded"])
+            os.write(2, b"[mk] no line end yet")
+            cap.write("[mk-server] two\nlines")  # (after an engine line without its end)
+            cap.write("")
+            self.assertEqual(cap.lines(), ["[mk] no line end yet"])
+            os.write(2, b"[mk] FATAL")
+            self.assertEqual(cap.lines(), [])
+            with open(cap.path, "rb") as f:  # (on disk at once: what is there after a hard exit)
+                self.assertEqual(f.read(), b"[mk] loaded\r\n[mk-server] ready\n[mk] no line end yet[mk-server] two\nlines\n\n[mk] FATAL")
+            self.assertEqual(cap.lines(last=True), ["[mk] FATAL"])
+        finally:
+            cap.close()
+        self.assertFalse(os.path.exists(cap.path))
+        os.write(2, b"")  # (descriptor 2 is back)
+
+    def test_a_named_log_file(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "console.log")
+            cap = self.mk.Capture(path)
+            try:
+                cap.write("a line")
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), b"a line\n")
+            finally:
+                cap.close()
+            self.assertFalse(os.path.exists(path))
+
+
+if __name__ == "__main__":
+    unittest.main()

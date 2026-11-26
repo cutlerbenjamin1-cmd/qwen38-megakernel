@@ -199,12 +199,14 @@ class PromptMixin:
         if not CON.tty():
             yield
             return
-        stop, t0 = threading.Event(), time.monotonic()
+        stop, t0, rid = threading.Event(), time.monotonic(), self.rid
         prog = getattr(self.eng, "prefill_progress", None)
 
         def show():
             while not stop.wait(0.25):
-                CON.status(self.prefill_text(n_new, prog() if prog else None, time.monotonic() - t0))
+                p, el = prog() if prog else None, time.monotonic() - t0
+                CON.status(self.prefill_text(n_new, p, el))
+                CON.event("prefill", rid, new=n_new, pf_done=p[0] if p else 0, pf_total=p[1] if p else 0, pf_el=el)
         th = threading.Thread(target=show, name="mk-status", daemon=True)
         th.start()
         try:
@@ -316,6 +318,7 @@ class PromptMixin:
                 if im.encode_s is None:
                     k += 1
                     CON.status(f"#{self.rid} encoding image {k} / {todo} on the CPU ({im.nx}x{im.ny} tok)")
+                    CON.event("encode", self.rid, note=f"encoding image {k} / {todo} on the CPU ({im.nx}x{im.ny} tok)")
                 imgs.append((p, im.nx, im.ny, im.rows()))
             # (a side request saves the generation prompt's checkpoint only: where its own conversation's follow-up resumes)
             cks = self.ck_positions(toks, start) if self.side is None else []

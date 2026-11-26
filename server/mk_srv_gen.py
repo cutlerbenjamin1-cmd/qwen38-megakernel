@@ -7,7 +7,7 @@ import mk_limits
 from mk_chat import OutputParser, StopMatcher, check_params, stop_strings
 from mk_errors import BadRequest, ClientGone, ContextOverflow, PrefillCancelled
 from mk_limits import FLT_MAX, TOPK_MAX
-from mk_log import CON, log, plural, secs
+from mk_log import CON, log, plural, rlog, secs
 from mk_media import VideoBytes
 
 # prompt tokens below which the prompt line shows no rate: a few launches' latency (and with --agents the other slots'
@@ -104,6 +104,7 @@ class GenerateMixin:
         check_params(body)
         self.answer_tokens = 0
         self.status(f"#{self.rid} preparing the prompt (template, tokens, media)")
+        CON.event("prepare", self.rid)
         text, thinking, media = self.render(body)
         toks, images = self.tokenize_prompt(text, media)
         replied = False
@@ -149,9 +150,11 @@ class GenerateMixin:
         if n_vid:
             what.append(plural(n_vid, "video"))
         how = ["thinking" if thinking else "no thinking"] + ([f"max_tokens {asked:,}"] if asked > 0 else [])
-        log(f"#{rid} {route}{' stream' if body.get('stream') else ''}"
-            f"{f' {str(model)[:48]!r}' if isinstance(model, str) and model else ''}: "
-            f"{', '.join(what)} | {', '.join(how)} | {samp}")
+        rlog(f"#{rid} {route}{' stream' if body.get('stream') else ''}"
+             f"{f' {str(model)[:48]!r}' if isinstance(model, str) and model else ''}: "
+             f"{', '.join(what)} | {', '.join(how)} | {samp}")
+        CON.event("request", rid, stream=bool(body.get("stream")), model=str(model)[:48] if isinstance(model, str) else "",
+                  what=", ".join(what[1:] + how), tok=len(toks), queued=self.sched is not None)
         if gone():  # (it left while the request waited for the engine)
             log(f"#{rid} the client disconnected before its prompt was processed")
             raise ClientGone()
@@ -185,7 +188,9 @@ class GenerateMixin:
             line += (f" | images: {len(images)} ({', '.join(grids[:3])}{', ...' if len(grids) > 3 else ''} tok grids), "
                      f"{len(enc)} encoded on the CPU in {secs(enc_s)}")
         self.status(f"#{rid} decoding")
-        log(line)
+        (log if "CACHE MISS" in self.cache_note else rlog)(line)  # (a miss is not routine)
+        CON.event("prompt", rid, cached=reused, new=n_new, pf_s=pf_s, pf_rate=n_new / pf_s if n_new >= RATE_MIN else None,
+                  note=self.cache_note, slot=self.job.slot if self.job is not None else None)
         # a stream gets the tool calls as they are generated (ToolCallParser's events). reasoning_format (OpenAI route; an
         # Anthropic reply has its thinking blocks): none -> the thinking stays in the content, deepseek-legacy -> both
         # (a stream: in the content only, as llama-server)
@@ -214,6 +219,7 @@ class GenerateMixin:
                 if live and time.monotonic() - shown >= 0.25:
                     shown = time.monotonic()
                     self.status(self.decode_text(n_gen, phase, steps, stepped, time.time() - t1))
+                    CON.event("decode", rid, n_gen=n_gen, phase=dict(phase), steps=steps, stepped=stepped, el=time.time() - t1)
             t = pending.pop(0)
             n_gen += 1
             if self.eng.is_eog(t):
@@ -278,7 +284,9 @@ class GenerateMixin:
                      + (f" (t_max_predict_ms; {dropped} tok of the cycle dropped)" if timed_out else ""))
         if t_req:
             parts.append(f"request {secs(t2 - t_req)}")
-        log(f"#{rid} reply: " + " | ".join(parts))
+        rlog(f"#{rid} reply: " + " | ".join(parts))
+        CON.event("reply", rid, n_gen=n_gen, phase=dict(phase), steps=steps, stepped=stepped, el=dt, drafted=drafted,
+                  accepted=accepted, finish=finish)
         self.count(prompt_tokens=len(toks) - reused, prompt_tokens_reused=reused, prompt_seconds=t1 - t0,
                    tokens_predicted=n_gen, predicted_seconds=t2 - t1)
         usage = {"prompt_tokens": len(toks), "completion_tokens": n_gen, "total_tokens": len(toks) + n_gen,

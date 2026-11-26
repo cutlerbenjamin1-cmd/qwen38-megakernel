@@ -41,6 +41,7 @@ REM   MK_TIMEOUT_S        seconds a connection may make no progress before it cl
 REM   MK_REQUEST_TIMEOUT_S seconds a request may take to arrive before its connection closes (default 300, 0 = no limit)
 REM   MK_PYTHON           Python with jinja2 (default python)
 REM   MK_VERBOSE=1        the console's details too: the engine's load steps, the host cache's parks and evictions (-v)
+REM   MK_PLAIN=1          the console as log lines, not the full-screen view a terminal gets (--plain)
 setlocal
 set "HERE=%~dp0.."
 set "PORT=%~1"
@@ -105,4 +106,15 @@ set "KVT=q8_0"
 if defined MK_KV set "KVT=q8_0 + MK_KV=%MK_KV%"
 if defined MK_KV if defined MK_KV_WIN set "KVT=%KVT% (window %MK_KV_WIN%)"
 echo megakernel: %MK_MODEL%, ctx %CTX%, KV %KVT%%KVS%, %MK_DRAFT% MTP drafts%DQ%, prefill chunk %PFC%, exact reuse %XS%, images %VS%%CTS%, http://%MK_HOST%:%PORT%
+REM the full-screen console keeps its log in this file and removes it when it closes. The engine ends the process itself
+REM on a stuck GPU or a CUDA error, with the terminal still in the screen: then the file is left, the terminal is given
+REM back here and the log (the engine's last lines in it) is shown
+if not defined MK_CONSOLE_LOG set "MK_CONSOLE_LOG=%TEMP%\mk-server-%RANDOM%%RANDOM%.log"
 "%MK_PYTHON%" "%HERE%\server\mk_server.py" -m "%MK_MODEL%" --host %MK_HOST% --port %PORT% -c %CTX% --kv q8 -d %MK_DRAFT% %XR% %VA% %CT%%SA%
+set "MK_RC=%ERRORLEVEL%"
+if not exist "%MK_CONSOLE_LOG%" exit /b %MK_RC%
+for /f %%E in ('echo prompt $E^| cmd') do <nul set /p "=%%E[0m%%E[?7h%%E[?25h%%E[?1049l"
+type "%MK_CONSOLE_LOG%"
+del "%MK_CONSOLE_LOG%"
+echo [mk-server] the server ended without closing its console (exit code %MK_RC%): its log is above
+exit /b %MK_RC%

@@ -866,10 +866,42 @@ the load's details. A generation request is numbered (`#12`) and logs three line
 With `-v` each park, restore, eviction and side request also logs a line of its own
 ([examples](#what-the-console-shows)); without it, only the ones that could not keep a conversation (not parked for lack
 of room, a side request whose kept sequence or own conversation was dropped). A request that waits for the engine, 4xx
-answers and disconnects are logged with the request number; each token count logs a line without one. On a terminal, one
-status line under the log is rewritten in place (a carriage return, no escape sequences) while a request runs: image
-encodes, the prefill's progress with its rate and the time left, then the decode's tokens, tok/s and tok/cycle. Written
-to a file, only the log lines appear. A client resetting an idle keep-alive connection is not logged.
+answers and disconnects are logged with the request number; each token count logs a line without one. A client
+resetting an idle keep-alive connection is not logged. Written to a file or a pipe, these log lines are all there is.
+
+#### The full-screen view
+
+On a terminal the server draws a full-screen view instead of scrolling the log (text mode: box and block characters,
+24-bit colors; it needs 80 x 20 characters, a smaller window shows the log). `--plain` (`MK_PLAIN=1`) keeps the log
+lines on a terminal too, with one status line under them that is rewritten in place while a request runs. The view has:
+
+- **Engine, since start:** the context in use (the running or last request's prompt and reply; with `--agents` the
+  slots busy and waiting instead), the share of all prompt tokens that was reused from the cache, the share of MTP
+  drafts accepted, the parked conversations and their host memory, and the requests done, running, waiting, failed,
+  refused and left by their client;
+- **Speed:** decode tok/s (last, mean, peak) with a column for each reply, the newest at the right, and the prefill
+  tok/s. Replies under 32 tokens and prefills under 128 are left out: that is latency, not throughput;
+- **Now:** the running request (when idle, the last one): what it is, its state and its time since it arrived; its
+  prompt as a bar of cached and prefilled tokens, with the prefill's progress, rate and time left while it runs and
+  how the cache was used after it; its reply as a bar of thinking, answer and tool-call tokens with tok/s and
+  tok/cycle. With `--agents`, one row for each request, in slot order;
+- **Requests:** a row for each finished request, the newest first: prompt tokens, the share cached (`MISS` for a
+  `CACHE MISS`), the prefill rate, reply tokens and tok/s, drafts accepted, the finish reason and the time from its
+  arrival, its wait for the engine or a slot included (the log's `request` time starts when it got the engine). A
+  request that was refused, failed or whose client left shows its log line instead. A narrow window drops columns;
+- **Messages:** the last log lines that are not a request's routine ones: startup, the engine's own lines, warnings,
+  errors, refusals, disconnects, cache misses.
+
+`L` switches to the whole log and back (the arrow keys, PgUp, PgDn, Home and End scroll it; the last 2,000 lines are
+kept); Ctrl+C ends the server, gives the terminal back and writes those log lines to it. While the view is up nothing
+else writes to the terminal: Python's stderr and the engine library's (file descriptor 2) are shown as messages.
+
+The engine ends the process itself, without any cleanup, when its watchdog fires or CUDA reports an error. For that
+case every console line, the engine's last ones included, is also written at once to a log file (named in the first
+line of the log; `MK_CONSOLE_LOG` sets it; it is removed when the view closes). `scripts/serve.bat` then gives the
+terminal back and prints the file. Started another way, the terminal stays in the view after such an exit: `cls` on
+Windows or `reset` elsewhere brings it back, and the file has the log. On Linux and macOS the view is used only when
+the server runs in the foreground of its terminal.
 
 ### `/props`, `/slots`, `/v1/models`
 

@@ -37,6 +37,11 @@ class InfoMixin:
         with self._mlock:
             return dict(self.__dict__.get("metrics") or dict.fromkeys(self.METRICS, 0))
 
+    def gauges(self):
+        """the host cache's numbers for a full-screen console (read from its thread, each frame)"""
+        g = self.store_gauge
+        return {"parked": g[0], "store_used": g[1], "store_mib": self.store_mib if self.parked is not None else 0}
+
     def busy(self):
         return self.lock.locked()
 
