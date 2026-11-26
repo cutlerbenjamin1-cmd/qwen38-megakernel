@@ -210,7 +210,9 @@ class Board:
                     self.scroll += 1
                 m = RID_LINE.match(ln)
                 if not routine:
-                    self.notes.append(ln[len("[mk-server] "):] if ln.startswith("[mk-server] ") else f"{now} {ln}")
+                    note = ln[len("[mk-server] "):] if ln.startswith("[mk-server] ") else f"{now} {ln}"
+                    # (the ready line's settings are in the title and the bottom row)
+                    self.notes.append(re.sub(r"^(\S+ ready in [\d.]+ s): .*", r"\1", note))
                     if m and int(m.group(1)) in self.live:
                         self.live[int(m.group(1))].text = m.group(2)
             self.dirty = True
@@ -533,15 +535,15 @@ class Board:
         t = [(f"{r.n_gen:,} tok", VALUE)]
         if r.n_gen > 1 and r.el > 0:
             t.append((f"  {r.n_gen / r.el:.1f} tok/s", GOOD))
+        if r.finish:
+            t.append((f"  finish {r.finish}", VALUE))
+        for v, glyph, pst, k in sorted(ph, key=lambda p: -p[0]):  # (the bar's legend: its largest part first)
+            if v:
+                t.append([("  " + glyph, pst), (f" {k} {v:,}", TEXT)])
         if r.steps:
             t.append((f"  {r.stepped / r.steps:.2f} tok/cycle", TEXT))
         if r.drafted:
             t.append((f"  drafts {100 * r.accepted / r.drafted:.0f}%", TEXT))
-        if r.finish:
-            t.append((f"  finish {r.finish}", VALUE))
-        for v, glyph, pst, k in ph:
-            if v:
-                t.append([("  " + glyph, pst), (f" {k} {v:,}", TEXT)])
         c.puts(tx, y + 2, t, end)
 
     def now_row(self, c, y, r, now):
