@@ -852,7 +852,8 @@ class RequestLimitTests(_GateCase):
         idle.close()
         self.until(lambda: budget.used == 0, "the release when the client left")
         self.assertEqual(http_.post(self.OK)[0], 200)
-        self.assertEqual(budget.used, 0)
+        # (released in do_POST's finally, after the reply is written: the client may have it a moment before)
+        self.until(lambda: budget.used == 0, "the release after the reply")
 
     def test_one_body_of_the_largest_size_always_fits(self) -> None:
         with mock.patch.object(self.mk, "MAX_BODY_MB", 8), mock.patch.object(self.mk, "MAX_INFLIGHT_MB", 1):
