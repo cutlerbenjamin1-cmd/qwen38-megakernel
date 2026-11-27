@@ -130,8 +130,12 @@ bench/dattn_bench: bench/dattn_bench.cu
 bench/mmq_bench: bench/mmq_bench.cu prefill_gemm.cuh mk_shared.cuh mk_launch.h wv_host.cuh
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $(MMQFLAGS) $< -o $@
 
-# attn_bench: pk_attn9 (prefill_attn.cuh, the engine's own kernel) as the engine runs it for q8 / D / F bit for bit against its run-time-format instances on random data in the engine's KV layouts, past the q8 window
-bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh mk_shared.cuh
+# attn_bench: pk_attn9 (prefill_attn.cuh, the engine's own kernel) on random data in the engine's KV layouts, past the q8
+# window, against a host fp64 attention within a bound from its fp16 / int8 arithmetic, every element written, as the engine
+# runs it for q8 / D / F bit for bit against its run-time-format instances, MK_EXACT's form bit for bit split or not and
+# whole or in pieces; its copies of the engine's helpers must be the engine's text (bench/attn_copies.py)
+bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh mk_shared.cuh qwen38_mk.cu prefill_gemm.cuh prefill_host.cu bench/attn_copies.py
+	@python3 bench/attn_copies.py
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $< -o $@
 
 check: bench/wvgemm_bench bench/dattn_bench bench/mmq_bench bench/attn_bench
