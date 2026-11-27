@@ -137,6 +137,8 @@ def responses_tools(tools, notes):
         if kind in ("function", "custom"):
             add(t)
         elif kind == "namespace":
+            if t.get("tools") is not None and not isinstance(t["tools"], list):
+                raise BadRequest(f"tools: namespace {t.get('name')!r}: its tools must be an array")
             for sub in t.get("tools") or []:
                 if not isinstance(sub, dict) or sub.get("type") not in ("function", "custom"):
                     raise BadRequest(f"tools: namespace {t.get('name')!r}: function or custom tools only")

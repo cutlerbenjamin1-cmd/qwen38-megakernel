@@ -455,6 +455,8 @@ def check_params(body):
         bad("functions", "the legacy function-calling fields are not supported: use tools")
     if body.get("ignore_eos"):
         bad("ignore_eos", "not supported by the megakernel")
+    if body.get("modalities") is not None and not isinstance(body["modalities"], list):
+        bad("modalities", "an array of strings")
     if body.get("audio") or "audio" in (body.get("modalities") or []):
         bad("audio", "audio output is not supported")
     if body.get("add_generation_prompt") is False or body.get("continue_final_message"):

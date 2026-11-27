@@ -165,6 +165,9 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
     if body["messages"] and body["messages"][-1]["role"] == "assistant":
         notes.append(("anthropic-prefill", "an Anthropic request that ends with an assistant message (a prefill) is not "
                       "continued: the message is rendered as a finished turn and the reply starts a new one"))
+    oc = body.get("output_config")
+    if isinstance(oc, dict) and oc.get("effort") is not None and not isinstance(oc["effort"], str):
+        raise BadRequest("output_config.effort: a string (low, medium, high or max)")
     for k, why in IGNORED_FIELDS.items():
         v = body.get(k)
         if v is not None and not (k == "output_config" and isinstance(v, dict) and set(v) <= {"effort"}
@@ -213,11 +216,12 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
     if body.get("mcp_servers"):
         raise BadRequest("mcp_servers: not supported (the client runs its tools)")
     think = body.get("thinking")
+    if body.get("chat_template_kwargs") is not None and not isinstance(body["chat_template_kwargs"], dict):
+        raise BadRequest("chat_template_kwargs: an object")
     kw = dict(body.get("chat_template_kwargs") or {})
     if think is not None and not (isinstance(think, dict) and think.get("type") in ("enabled", "adaptive", "disabled")):
         raise BadRequest("thinking: {\"type\": \"enabled\" | \"adaptive\" | \"disabled\"}")
     kw.setdefault("enable_thinking", bool(think) and think["type"] != "disabled")
-    oc = body.get("output_config")
     eff = EFFORT.get(oc.get("effort")) if isinstance(oc, dict) else None
     if eff and kw["enable_thinking"]:  # (chat_template_kwargs' reasoning_effort wins, as on the chat route)
         out["reasoning_effort"] = eff
