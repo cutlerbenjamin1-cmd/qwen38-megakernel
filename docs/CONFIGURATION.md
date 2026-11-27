@@ -403,15 +403,12 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts), t
 |---|---|---|---|---|
 | `MK_PF_CAP` | `2048`; the launchers use `1024` above 96k context, `serve.bat` `512` above 240k with your own `MK_KV` | tokens per prefill chunk, 128-2048 in steps of 128. The scratch is ~0.33 MB per token: 1024 frees ~0.34 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load | same with exact reuse; not checked without | served |
 | `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `2` one Q scale per row (+5% in the kernel, 1.6 times the Q rounding noise); `0` fp16 tensor cores | changes | served (`1`) |
-| `MK_ATTN_SPLIT` | `1` | `0`: no tail split of long rows in the prefill attention (exact mode never splits) | changes | earlier path |
-| `MK_ATTN_PV16` | `1` | `0`: the attention's P V accumulated in fp32 instead of fp16 | changes | earlier path |
-| `MK_ATTN` | `0` | `1`: the original prefill attention kernel (q8_0 only, no `MK_KV`). The default kernel is 41.6% faster at 101.6k and gives the same bits with `MK_ATTN_S8=0 MK_ATTN_SPLIT=0 MK_ATTN_PV16=0` | changes | earlier path |
 | `MK_PREFILL` | batched | `mk`: prompts go through the decode megakernel instead of the batched prefill kernels; slower even at 42 tokens (460 vs 404 ms) | changes | earlier path (upstream's) |
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
 | `MK_PF_BN` | `0`: by prompt size | force one token tile for every prefill GEMM: 32, 64 or 128 | same (32 checked byte-identical on Q4_K_M) | debug |
 | `MK_PF_SYNC` | `0` | `1`: wait for each prefill chunk before queuing the next (GPU idle per prefill at 38k 11.8 ms vs 0.19 ms on native Windows, no measurable change in prefill time) | same | earlier path |
 | `MK_K8` | `0` | bit `1` (other bits are ignored): the delta-net alpha / beta kernel `pk_ab2` on a second stream next to the in-projection GEMMs (opt-in, not measured) | same | option |
-| `MK_PFX` | `0` | prefill launch order and kernels, bits (each set bit selects a non-default variant): `1` no side streams for a layer's independent GEMMs (the delta-net gate next to qkv, attention k / v next to q), `4` `pk_ab2` after the in-projection join, `8` attention k and v both on side streams, `64` `pk_attn8` instead of `pk_attn9` (the same values, more instructions per tile), `256` `pk_attn2_comb` merging 12 rows per warp (not one row per warp: 45.8 vs 8.6 us per attention layer) | same | earlier path |
+| `MK_PFX` | `0` | prefill launch order, bits (each set bit selects a non-default order): `1` no side streams for a layer's independent GEMMs (the delta-net gate next to qkv, attention k / v next to q), `4` `pk_ab2` after the in-projection join, `8` attention k and v both on side streams. Other bits are ignored, with a warning ([Former environment variables](#former-environment-variables)) | same | earlier path |
 
 ### Parallel slots (`--agents`)
 
@@ -479,6 +476,11 @@ warns at load when one is set.
 | `MK_K8` bits `2`, `4` (bit `1` remains) | `pk_norm_quant1` (x read once, kept in registers) and `pk_dn_prep_t` (4 tokens per block, each conv input read once): each -27..-29% in isolation, no measurable prefill change | without bit `2` `pk_norm_quant` (x read twice), without bit `4` `pk_dn_prep` (one token per block) | same |
 | `MK_K8_NT` | `4` tokens per `pk_dn_prep_t` block | `8` tokens per block (slower) | same |
 | `MK_PFX` bits `2`, `16`, `128` (the other bits remain) | the prefill delta-net scan with the `pk_dn_tri` pre-pass of its state-independent chunk matrices (`pk_dn_scan4`); `pk_ab2`; `pk_conv_ring` with every float4 load before the stores | `2` the scan without the pre-pass (`pk_dn_scan` alone); `16` `pk_ab` (the same values in more shared-memory loads); `128` `pk_conv_ring` copying one float per thread and step (14.8 vs 3.4 us per delta-net layer at 1024 tokens) | same |
+| `MK_ATTN` | `0` | `1`: the original prefill attention kernel (q8_0 only, no `MK_KV`); the served kernels are 41.6% faster at 101.6k | changes |
+| `MK_ATTN_SPLIT` | `1` | `0`: no tail split of long rows in the prefill attention (the last wave of equal items mostly idle; exact mode never splits) | changes |
+| `MK_ATTN_PV16` | `1` | `0`: the prefill attention's P V accumulated in fp32 instead of fp16 per tile (fp16 runs the tensor cores at full rate; no measurable KLD change) | changes |
+| `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0) | same |
+| `MK_PFX` bit `256` | clear | `pk_attn2_comb` (the prefill attention's split merge) with 12 rows per warp instead of one row per warp: 45.8 vs 8.6 us per attention layer | same |
 
 ## Compile-time flags
 
@@ -534,6 +536,8 @@ of them stops the build with an error that names it.
 | `MK_W48Z` | `1` | preset D / F decode attention at T = 8 (`attn_core_w48m`): the accumulator tile its S warps never read is re-zeroed and the next k-step's Q loads issue ahead of this one's MMAs | same |
 | `MK_K6X` | `1` | preset D at T = 8: the 6-bit K expansion runs on the P V warps | same |
 | `MK_LMH8` | `1` | lm_head at T = 8: the pen drafts staged in shared memory and loaded per row pair, so their addresses are not spilled across the row loop | same |
+| `A9_RS`, `A9_CP`, `A9_EX` | `1`, `1`, `2` | prefill attention (`pk_attn9`, `prefill_attn.cuh`): the row-sum chain of each warp pair's second half runs in every warp without a branch, inside the P V block; a tile's copies are issued inside the S loop instead of at the barrier (`A9_CP` bit 2, each copy's source from its base: no gain); the softmax's exponentials are bare `ex2.approx.ftz` when no argument of the warp is below -126, where `exp2f` is exactly that instruction, decided from each lane's row minima (`A9_EX=1`, decided after a speculative pass: 3-11% slower when scores need `exp2f`'s subnormal path). All three: prefill attention -4.5% at 101k (q8_0 and D, real prompt); with exact reuse (`MK_EXACT=1`) -5.3% at 101k on q8_0, -3.7% on D, -3.5% at 258k on F | same (attn_bench's matrix with and without warp jitter, the exactness suite, 40k token ids F and D) |
+| `A9_MX` | `0` | `pk_attn9`'s row maxima through the shuffle rounds (`1`, from the pair's lane maxima without them: slower on F) | same |
 
 ### Engine -D flags
 
@@ -543,8 +547,6 @@ of them stops the build with an error that names it.
 | `MK_ATT_I8` | `0` | `0` | experiment build ([EXPERIMENTAL.md](EXPERIMENTAL.md#int8-decode-attention)): int8 Q K^T in the decode attention of the all-q8_0 slots, used when the environment variable `MK_ATT_I8=1` is set. One score helper serves every attention kernel, so draft depths and parallel slots stay exact with it; at 40.5k tokens of context attention took 12% less time per 8-row pass, 3-5 rows unchanged (2026-11-02). In active development and on the list for the served build; not part of it yet, its KL divergence gate is not settled | changes | experiment (in development) |
 | `MK_L2_TUNE` | `0` | `0` | experiment build ([EXPERIMENTAL.md](EXPERIMENTAL.md#l2-prefetch-budgets)): the L2 prefetch budgets read from the `MK_L2_*` environment variables, to tune them on a GPU with another L2 size. Without it the device code is unchanged. Hints only: no value changes a token. On an RTX 3090 no setting beat the defaults (2026-11-04) | same | experiment (in development) |
 | `MK_FD_NOINL` | `0x1c` | `0x1c` | bit mask of the token counts whose ffn_down rows run out of line (T 2-4); inline they spill and the phase runs 0.17-0.25 ms per pass slower | same | served |
-| `A9_RS`, `A9_CP`, `A9_EX` | `1`, `1`, `2` | same | prefill attention (`pk_attn9`, `prefill_attn.cuh`): `A9_RS` the row-sum chain of each warp pair's second half runs in every warp without a branch, inside the P V block; `A9_CP` bit 1 issues a tile's copies inside the S loop instead of at the barrier (bit 2: each copy's source from its base, no gain); `A9_EX=2` the softmax's exponentials as bare `ex2.approx.ftz` when no argument of the warp is below -126, where `exp2f` is exactly that instruction, decided from each lane's row minima (`1`: decided after a speculative pass, 3-11% slower when scores need `exp2f`'s subnormal path). All three: prefill attention -4.5% at 101k (q8_0 and D, real prompt); with the server's exact reuse (`MK_EXACT=1`, whose forms of the kernel these are too) -5.3% at 101k on q8_0, -3.7% on D, -3.5% at 258k on F; the same outputs (attn_bench's matrix with and without warp jitter, the exactness suite, 40k token ids F and D). `0`, `0`, `0`: the earlier kernel, instruction for instruction | same | served |
-| `A9_MX` | `0` | `0` | `pk_attn9`: row maxima from the pair's lane maxima without shuffle rounds (slower on F) | same | option |
 | `MK_NSEQ` | `4` | `4` | the most parallel slots the engine opens (`--agents` 1 to this): the lanes of a batched launch, each with its own views of the row buffers | same | served |
 | `MK_PAR_RMAX` | `16` | `16` | rows of a batched slot pass (24 is slower at 3-4 slots); a value up to 8 makes the passes 8 rows (not with `MK_MAXD=16`). The wide pass also needs every main matrix but ffn gate / up in the wide-verify layout and enough SMs | same | served |
 | `MK_K2_TB` | `8` | `8` | tokens per batch of the split-K residual combine | same | option |
@@ -671,7 +673,7 @@ The CUDA microbenchmarks in `bench/` are built by hand (`nvcc ...`, the line is 
 
 | Switch | File | What it does |
 |---|---|---|
-| `AB_VARS=<digits>` (env) | `attn_bench.cu` | prefill attention kernels to run, the first is the reference (0 `pk_attn8`, 1 `pk_attn9`; default `01`) |
+| `AB_VARS=<digits>` (env) | `attn_bench.cu` | prefill attention kernels to run, the first is the reference (0 `pk_attn9` reading the formats at run time, 1 `pk_attn9` as the engine instantiates it for the format; default `01`) |
 | `EXA=1\|2`, `QROW=1`, `QSCALE`, `SPECIAL=1`, `SEED`, `OUT_REPS`, `BETWEEN`, `DIFF_HIST=1`, `WARM_MS`, `NCU_N` (env) | `attn_bench.cu` | MK_EXACT's form (2: split), the per-row Q scales, inputs, repeated comparisons under other launch timing, where outputs differ; the top of the file |
 | `CTX`, `KQ4=1`, `VQ4=1`, `KROT=1`, `TINV=1` (env) | `dattn_bench.cu` | decode attention: cache size, q4 K / V, rotated K, the token-count invariance check |
 | `HINT` (-D) | `ffn_bench.cu` | the load cache hint of the replica (0 none, 1 evict-first L2 policy, 2 256-byte L2 fetch) |

@@ -1,6 +1,7 @@
-// Correctness + throughput of the prefill attention kernels (prefill_attn.cuh) on a random KV cache in the engine's layouts
-// (one attention slot, view 0): pk_attn8 (the reference, as the engine runs it with MK_PFX bit 64) against pk_attn9, bit for
-// bit, for every format the engine instantiates.
+// Correctness + throughput of the prefill attention kernel pk_attn9 (prefill_attn.cuh) on a random KV cache in the engine's
+// layouts (one attention slot, view 0): its run-time-format instances (KB = VB = 0: the K expansion and V conversion in each
+// tile's tail, the reference) against the compile-time-format ones the engine runs for q8, D and F (inside the P V loop), bit
+// for bit. Vl, any<k><v> and QROW have run-time-format instances only: there both variants are the same kernel.
 //   make bench/attn_bench
 //   bench/attn_bench <fmt> <ctx> <reps> <T:n0> ...     e.g. bench/attn_bench F 262144 5 1024:39000 1024:100000 1024:257000
 //   bench/attn_bench sustain <fmt> <ctx> <T:n0> [secs] [rounds] [pair]    variants in turns of secs seconds (default 5, 4 rounds, pair 01; 00 or 11:
@@ -10,13 +11,11 @@
 // fmt: q8 (all q8, no ring), Vl (K q8, V q5 at run time), D (K q6, V q5, 2048-position q8 ring), F (K q5, V q5, ring),
 // any<k><v> (run-time KB / VB, ring), e.g. any45. Per config: ms per launch (min, median of reps, the variants alternating), and the number
 // of output floats that differ from the reference.
-// env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn8, 1 pk_attn9 as built
-// (-D A9_* = the engine's), 2, 3, .. pk_attn9 with A9F = -DA9_TV0=.., -DA9_TV1=.., .. (A9_TV0 default 0: every A9_* off; plain
-// F / D / q8 only), e.g. AB_VARS=21 times the build's variant against A9F 0; default "01"), COMB_Y (pk_attn2_comb's grid rows
-// for the variants other than 0: default 12, a row per warp; 1: 12 rows per warp, as v0), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn8_combx),
+// env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn9 with run-time formats,
+// 1 pk_attn9 as the engine instantiates it for fmt; default "01"), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn8_combx),
 // QROW=1 (QROW form, q8 / low-bit generic), QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
 // K scales), SEED, WARM_MS (default 4000: clocks), NCU_N=<launches> (the first variant of AB_VARS only, for ncu), OUT_REPS (repeat the
-// new kernels' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8), BETWEEN=<n> (n launches of pk_attn8 before each
+// new kernels' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8), BETWEEN=<n> (n launches of v0 before each
 // compared launch).
 #define MK_SHARED_NS // (anonymous, as in qwen38_mk.cu)
 #include "../mk_shared.cuh"
@@ -47,14 +46,6 @@ __constant__ PBufs cP;
 __device__ __forceinline__ void cp_async16(void * smem_dst, const void * gsrc) {
     const unsigned d = (unsigned) __cvta_generic_to_shared(smem_dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d), "l"(gsrc) : "memory");
-}
-__device__ __forceinline__ void q8_to_f16(uint2 q, float d, __half2 (&h)[4]) {
-#pragma unroll
-    for (int k = 0; k < 4; k++) {
-        const unsigned x = k < 2 ? q.x : q.y;
-        const int sh = 16 * (k & 1);
-        h[k] = __floats2half2_rn(d * (float) (int8_t) (x >> sh), d * (float) (int8_t) (x >> (sh + 8)));
-    }
 }
 __device__ __forceinline__ void mma16816(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
@@ -245,12 +236,18 @@ template <int V> void launch1(Form f, bool klow, bool qrow, bool exa, const Plan
         else if (f == F_Q8) Q8PLN;                                                               \
         else L_(K, false, false);                                                                \
     }
-template <> void launch1<0>(Form f, bool klow, bool qrow, bool exa, const Plan & p) {
-#define Q8EXA L_(pk_attn8, false, false, true)
-#define Q8PLN L_(pk_attn8, false, false)
-    LAUNCH_BODY(pk_attn8)
-#undef Q8EXA
-#undef Q8PLN
+template <> void launch1<0>(Form f, bool klow, bool qrow, bool exa, const Plan & p) { // (run-time formats: KB = VB = 0)
+    (void) f;
+    if (exa) {
+        if (klow) L_(pk_attn9, false, true, true);
+        else L_(pk_attn9, false, false, true);
+    } else if (qrow) {
+        if (klow) L_(pk_attn9, true, true);
+        else L_(pk_attn9, true, false);
+    } else {
+        if (klow) L_(pk_attn9, false, true);
+        else L_(pk_attn9, false, false);
+    }
 }
 template <> void launch1<1>(Form f, bool klow, bool qrow, bool exa, const Plan & p) {
 #define Q8EXA L_(pk_attn9, false, false, true, 0, 8)
@@ -271,64 +268,6 @@ template <> void launch1<1>(Form f, bool klow, bool qrow, bool exa, const Plan &
     ATTR1(K, false, true, false, 5, 5); \
     ATTR1(K, false, true);             \
     ATTR1(K, false, false)
-// variants 2, 3, .., 9: pk_attn9 with A9F = A9_TV0, A9_TV1, .., A9_TV7 (-DA9_TV<k>=<A9F>: nvcc splits a -D value at commas), in
-// the plain F, D and q8 forms; A9_TV0 is 0 (every A9_* off) unless given, the list ends at the first one not given
-#ifndef A9_TV0
-#define A9_TV0 0
-#endif
-#ifndef A9_TV1
-#define A9_TV1 -1
-#endif
-#ifndef A9_TV2
-#define A9_TV2 -1
-#endif
-#ifndef A9_TV3
-#define A9_TV3 -1
-#endif
-#ifndef A9_TV4
-#define A9_TV4 -1
-#endif
-#ifndef A9_TV5
-#define A9_TV5 -1
-#endif
-#ifndef A9_TV6
-#define A9_TV6 -1
-#endif
-#ifndef A9_TV7
-#define A9_TV7 -1
-#endif
-constexpr int a9_tv[] = {A9_TV0, A9_TV1, A9_TV2, A9_TV3, A9_TV4, A9_TV5, A9_TV6, A9_TV7};
-constexpr int a9_ntv() {
-    int n = 0;
-    while (n < 8 && a9_tv[n] >= 0) n++;
-    return n;
-}
-constexpr int A9_NTV = a9_ntv();
-template <int I = 0> void launch_tv(int i, Form f, bool qrow, bool exa, const Plan & p) {
-    if constexpr (I < A9_NTV) {
-        if (i > I) return launch_tv<I + 1>(i, f, qrow, exa, p);
-        if (qrow || exa || f == F_ANY) {
-            fprintf(stderr, "variant v%d: plain F, D and q8 only\n", i + 2);
-            exit(1);
-        }
-        constexpr int A = a9_tv[I];
-        if (f == F_D) L_(pk_attn9, false, true, false, 6, 5, A);
-        else if (f == F_F) L_(pk_attn9, false, true, false, 5, 5, A);
-        else L_(pk_attn9, false, false, false, 0, 8, A);
-    } else {
-        fprintf(stderr, "variant v%d: A9_TV has %d values\n", i + 2, A9_NTV);
-        exit(1);
-    }
-}
-template <int I = 0> void attr_tv() {
-    if constexpr (I < A9_NTV) {
-        constexpr int A = a9_tv[I];
-        ATTR1(pk_attn9, false, true, false, 6, 5, A);
-        ATTR1(pk_attn9, false, true, false, 5, 5, A);
-        ATTR1(pk_attn9, false, false, false, 0, 8, A);
-        attr_tv<I + 1>();
-    }
-}
 
 constexpr int NROWS_RAND = 8192;
 // one value row -> the engine's storage: bits 8: int8 (HD bytes), else kv_store_qn's layout (HD * bits / 8 bytes); fp16 scale per 32 values
@@ -489,15 +428,12 @@ int main(int argc, char ** argv) {
         cfg.push_back({T, n0});
         maxT = std::max(maxT, T);
     }
-    ATTR_ALL(pk_attn8);
     ATTR_ALL(pk_attn9);
     ATTR1(pk_attn9, false, false, false, 0, 8);
     ATTR1(pk_attn9, false, false, true, 0, 8);
-    attr_tv();
-    const int comb_y = getenv("COMB_Y") ? std::max(1, atoi(getenv("COMB_Y"))) : 6 * A2_Q / 8;
     int nsm = 0, occ = 0;
     CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pk_attn8<false, false>, A2_NT, A8_SMEM));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pk_attn9<false, false>, A2_NT, A8_SMEM));
     const int slots = nsm * occ;
     printf("fmt %s (K %d V %d win %d) ctx %d SMs %d CTAs/SM %d smem %d exa %d qrow %d qscale %g special %d\n", fs.c_str(), kb, vb, win, ctx, nsm, occ, A8_SMEM, exa_mode, qrow, qscale, special);
     fflush(stdout);
@@ -561,11 +497,14 @@ int main(int argc, char ** argv) {
     auto run = [&](int v, const Plan & pl, int T, int n0) {
         if (v == 0) launch1<0>(f, klow, qrow, exa, pl);
         else if (v == 1) launch1<1>(f, klow, qrow, exa, pl);
-        else launch_tv(v - 2, f, qrow, exa, pl);
+        else {
+            fprintf(stderr, "variant v%d: 0 or 1\n", v);
+            exit(1);
+        }
         const int N = (T + A2_Q - 1) / A2_Q * NKV;
         if (N > pl.nfull) {
             if (exa) pk_attn8_combx<<<N - pl.nfull, 256>>>(T, n0, pl.nfull, pl.S, pl.segt, pl.exh, 0, pl.part, pl.part2, pl.exa);
-            else pk_attn2_comb<<<dim3(N - pl.nfull, v ? comb_y : 1), 256>>>(T, pl.nfull, pl.S, pl.part);
+            else pk_attn2_comb<<<dim3(N - pl.nfull, 6 * A2_Q / 8), 256>>>(T, pl.nfull, pl.S, pl.part); // (as the engine)
         }
     };
     for (auto [T, n0] : cfg) {
