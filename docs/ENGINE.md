@@ -314,7 +314,7 @@ is unchanged) and the engine takes its output rows in the batched prefill. `make
 Accuracy against an fp64 forward of llama.cpp's graph of the tower (`vision/vit_ref.py`, 5 images of 196 .. 1024
 tokens): relative L2 error of the rows, lowest row cosine. The reference, like llama.cpp and vit_cpu, runs the patch
 merger's GELU in the tanh form, where the checkpoint's merger uses the exact (erf) form, so this measures the distance
-to llama.cpp's graph; how far that form is from the checkpoint's is not measured here:
+to llama.cpp's graph (to the checkpoint's: below):
 
 | encoder | rel. error | min row cosine |
 |---|---|---|
@@ -328,6 +328,13 @@ the token limits and in every format, and libmtmd's encoder gives the same rows 
 aspect-ratio limit, where libmtmd fails, the cpu encoder cuts the image: [SERVER.md](SERVER.md#images)). Measured again
 on those pixels (v1.0.0's libmtmd, 5 images of 196 .. 1024 tokens): vit_cpu 6.6e-6 .. 2.2e-5, min row cosine
 1.000000; libmtmd 7.5e-3 .. 2.8e-2, 0.965.
+
+Against Hugging Face transformers' own Qwen3.5 tower (`vision/hf_ref.py`: fp32, the mmproj's weights, the same pixels;
+4 images and 2 frame pairs) vit_cpu's rows are 1.0e-4 .. 1.4e-4 off (mean row relative L2), and 5e-6 .. 1.2e-5 with
+the tanh form in its merger too: that GELU is the whole difference. Its mirrored, flipped, transposed or frame-swapped
+inputs are 7.8e-3 .. 1.3 off, and the text model's M-RoPE positions of image and video tokens are its
+`get_rope_index`'s: the model sees an image as decoded, not mirrored or turned (a JPEG's EXIF orientation is not
+applied, as in llama.cpp: [SERVER.md](SERVER.md#images)).
 
 At the output (megakernel, q8 KV, teacher-forced on llama.cpp's distributions given the fp64 rows; `tools/vision_ref`,
 `qwen38_mk --kld --kld-images`): mean KL with the fp64 rows 0.0006 .. 0.0016 (the text-only level, 0.0012), with
@@ -488,6 +495,7 @@ use a high-resolution waitable timer, since a plain sleep ends at the next timer
 - `vision/vit_cpu.{h,cpp}` - the vision tower in fp32 with AVX2 / FMA kernels (the `cpu` backend)
 - `vision/mkv_cli.cpp` - encodes images from the command line (grid, time, rows)
 - `vision/vit_check.cpp` - test: vit_cpu against libmtmd (pixels, rows, times; `--pair`: video frame pairs);
-  `vision/vit_ref.py` - the fp64 reference
+  `vision/vit_ref.py` - the fp64 reference; `vision/hf_ref.py` - Hugging Face transformers' tower and M-RoPE positions
+  (orientation and layout)
 - `tools/vision_ref.cpp` - llama.cpp's distributions for an image prompt + the image rows it fed (`--kld-images`)
 - `bench/` - benchmarks ([BENCHMARKS.md](BENCHMARKS.md#reproducing)); `tests/` - server tests (no GPU needed)
