@@ -304,13 +304,13 @@ class GateHttpTests(_GateCase):
 
     def test_props_does_not_show_the_api_key(self) -> None:
         _, http_ = self.gated(api_key="s3cret-k3y")
-        with mock.patch.dict(os.environ, {"MK_API_KEY": "s3cret-k3y", "MK_TEST_SETTING": "7"}):
+        with mock.patch.dict(os.environ, {"MK_API_KEY": "s3cret-k3y", "MK_CK_EVERY": "7"}):
             st, _, body = self.ask(http_, "GET", "/props", [("Host", f"127.0.0.1:{http_.port}"),
                                                             ("Authorization", "Bearer s3cret-k3y")])
         self.assertEqual(st, 200, body)
         self.assertNotIn(b"s3cret-k3y", body)
         env = json.loads(body)["engine"]["env"]
-        self.assertEqual((env["MK_API_KEY"], env["MK_TEST_SETTING"]), ("(set)", "7"))  # (the others as they are)
+        self.assertEqual((env["MK_API_KEY"], env["MK_CK_EVERY"]), ("(set)", "7"))  # (the others as they are)
 
     def test_a_body_that_is_not_read_closes_the_connection(self) -> None:
         _, http_ = self.gated(api_key="k")

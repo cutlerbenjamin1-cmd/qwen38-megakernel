@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -1005,6 +1006,36 @@ class ReportingTests(_HttpCase):
         c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
         c.request("POST", "/props", b"{}", {"Content-Type": "application/json"})
         self.assertEqual(c.getresponse().status, 501)
+
+    def test_props_shows_the_servers_own_settings_and_file_names(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        srv.args.model, srv.args.mtp = "/home/someone/models/test.gguf", r"C:\Users\someone\mtp.gguf"
+        env = {"MK_KV": "q8", "MK_MODEL": "/home/someone/models/test.gguf", "MK_MMPROJ": r"C:\Users\someone\mm.gguf",
+               "MK_FFMPEG": "/opt/someone/bin/", "MK_STATE_WARM_MS": "0", "MK_API_KEY": "k3y-k3y",
+               "MK_HF_TOKEN": "hf_t0ken", "MK_OTHER_TOOL_DIR": "/home/someone/x"}
+        with mock.patch.dict(os.environ, env):
+            data = self._get(http_, "/props")[1]
+        p = json.loads(data)
+        self.assertEqual({k: v for k, v in p["engine"]["env"].items() if k in env},
+                         {"MK_KV": "q8", "MK_MODEL": "test.gguf", "MK_MMPROJ": "mm.gguf", "MK_FFMPEG": "bin",
+                          "MK_STATE_WARM_MS": "0", "MK_API_KEY": "(set)"})
+        self.assertEqual((p["model_path"], p["engine"]["mtp_file"]), ("test.gguf", "mtp.gguf"))
+        for secret in (b"someone", b"hf_t0ken", b"k3y-k3y", b"MK_OTHER_TOOL_DIR"):
+            self.assertNotIn(secret, data)
+
+    def test_the_props_environment_list_has_every_variable_the_sources_read(self) -> None:
+        # (the server's literals, the engine's and vision library's getenv calls and tables, the launchers' variables)
+        names = set()
+        for p in (ROOT / "server").glob("*.py"):
+            names |= set(re.findall(r"[\"'](MK_[A-Z0-9_]*[A-Z0-9])[\"']", p.read_text(encoding="utf-8")))
+        for p in [*ROOT.glob("*.cu"), *ROOT.glob("*.cpp"), *ROOT.glob("*.h"), *ROOT.glob("*.cuh"), *(ROOT / "vision").glob("*.*")]:
+            names |= set(re.findall(r'(?:getenv\s*\(\s*|\{\s*)"(MK_[A-Z0-9_]*[A-Z0-9])"',
+                                    p.read_text(encoding="utf-8", errors="replace")))
+        for p in (ROOT / "scripts").glob("serve.*"):
+            names |= set(re.findall(r"\bMK_[A-Z0-9_]*[A-Z0-9]\b", p.read_text(encoding="utf-8", errors="replace")))
+        self.assertGreater(len(names), 100)
+        self.assertEqual(sorted(names - self.mk.ENV_SHOWN), [])
+        self.assertLessEqual(self.mk.ENV_PATHS, self.mk.ENV_SHOWN)
 
     def test_busy_slot_and_metrics(self) -> None:
         eng = _ScriptEngine(["a"] * 30, delay=0.05)
