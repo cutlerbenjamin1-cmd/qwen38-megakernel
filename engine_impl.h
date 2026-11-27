@@ -241,10 +241,14 @@ struct MKEngine::Impl {
     // pins slot si for the request stamped t; beyond pin_max the least recently requested other pin is released
     void pin_set(int si, unsigned t);
     // Slots for checkpoints at the new positions `want` (ascending): free ones, else evicting by coverage. While
-    // there are more checkpoints (existing + new) than slots, the one dropped is the one (not `keep`; the slot of a
-    // restore whose copies may still run only if nothing else is left) whose removal leaves the smallest gap relative
-    // to its distance from the end E: (next - prev) / (E - prev). Old checkpoints thin out geometrically, recent ones
-    // stay dense. Returns the slot of each new position (-1: dropped); evicted slots become free.
+    // there are more checkpoints (existing + new) than slots, one is dropped (not `keep`; the slot of a restore whose
+    // copies may still run only if nothing else is left). With nr = min(4, slots / 2), the last E / (slots - nr + 1)
+    // positions are the recent part: there the one dropped leaves the smallest gap relative to its distance from the
+    // end E, (next - prev) / (E - prev), so they stay dense near the end. Before it the one dropped leaves the smallest
+    // gap, next - prev, so those stay evenly spaced. The older part gives one up while it holds more than slots - nr
+    // (more when the recent part has fewer than nr), else the recent part does; checkpoints age into the older part as
+    // E grows. A prompt that diverges deep in a long sequence so resumes within about E / (slots - nr + 1) positions
+    // of the divergence. Returns the slot of each new position (-1: dropped); evicted slots become free.
     // A side request (sw_on) takes free slots that hold none of the kept sequence's checkpoints first (one holding a
     // kept pinned checkpoint last); a slot that does gets its block saved to the host store before it is handed out
     // (sw_ck_take; no room: no checkpoint there). Pinned checkpoints and the new positions wpin marks (pin requests) are

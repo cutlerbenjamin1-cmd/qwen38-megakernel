@@ -62,8 +62,9 @@ class MKEngine {
     int prefill(const std::vector<int> & tokens, int ck_at = -1);
     // prefill() saving checkpoints at the absolute positions cks (inside this prompt) into the checkpoint pool:
     // MK_CK_SLOTS (default 8) checkpoints of 0.17 GB of pinned host memory each, evicted by coverage when full
-    // (older ones thin out, recent ones stay dense). ck_exact (or -1) is kept at its exact position; the others move
-    // down by up to 31 tokens onto the batched prefill's scan grid. Saving changes nothing the prefill computes.
+    // (up to 4 stay dense near the end, the others evenly spaced before them). ck_exact (or -1) is kept at its exact
+    // position; the others move down by up to 31 tokens onto the batched prefill's scan grid. Saving changes nothing
+    // the prefill computes.
     // Unless ck_exact is inside the batched part, a checkpoint at the end of the prompt is saved too (as prefill()).
     // MK_EXACT: ck_exact moves onto the grid like the others; no end-of-prompt checkpoint (MK_PF_CAP below 384: none).
     int prefill(const std::vector<int> & tokens, const std::vector<int> & cks, int ck_exact);

@@ -188,9 +188,12 @@ The model's 48 recurrent layers (Gated DeltaNet) carry a state that cannot be re
 saves checkpoints of it during the batched prefill (with exact reuse, of the low-bit window rings too) into a pool of
 8 slots in pinned host memory (`MK_CK_SLOTS`). It saves one at the generation prompt (the next turn re-renders the reply
 from there), one at the start of each message (`--ck-msgs 1`) and one every `--ck-every` [4096] prompt tokens, on the
-absolute 32-token grid of the recurrent scan. When the pool is full it keeps the most useful ones and thins the oldest:
-in a conversation that grows past ~20-35k tokens, the checkpoints near its start are gone (that is what pinning,
-below, fixes). A checkpoint holds 174 MiB with the q8_0 cache and 288 MiB with preset D (the server prints the size at
+absolute 32-token grid of the recurrent scan. When the pool is full it keeps up to four dense near the end of the
+conversation (a regenerated or edited last turn resumes close by) and spreads the others evenly over the rest, so a
+prompt that changes deep in a long conversation (a client that drops old images, or rewrites its history to compact
+it) resumes within about E / (slots - 3) tokens of the change, E the conversation's length: ~36k in a 180k-token
+conversation with 8 slots, ~20k with `MK_CK_SLOTS=12`. A new session resumes after the system prompt through pinning
+(below). A checkpoint holds 174 MiB with the q8_0 cache and 288 MiB with preset D (the server prints the size at
 startup).
 
 ### New sessions: pinned prefix checkpoints

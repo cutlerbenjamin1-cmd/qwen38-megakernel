@@ -338,16 +338,26 @@ std::vector<int> MKEngine::Impl::ck_assign(const std::vector<int> & want, int ke
         if (ck[i].pos >= 0) c.push_back({ck[i].pos, i, -1});
     for (int i = 0; i < (int) want.size(); i++) c.push_back({want[i], -1, i});
     std::stable_sort(c.begin(), c.end(), [](const C & a, const C & b) { return a.pos < b.pos; });
-    while (c.size() > ck.size()) {
+    constexpr int RECENT = 4;
+    const int n = (int) ck.size(), nr = std::min(RECENT, n / 2);
+    const double bound = E - (double) E / (n - nr + 1); // (positions after it: the recent part)
+    while ((int) c.size() > n) {
+        int nrec = 0;
+        for (const C & x : c) nrec += x.pos > bound;
+        const bool old_first = (int) c.size() - nrec > n - std::min(nrec, nr);
         int best = -1;
-        double bs = 1e300;
         for (int pass = 0; pass < 2 && best < 0; pass++)
-            for (int i = 0; i < (int) c.size(); i++) {
-                if (c[i].wi >= 0 ? c[i].pos == keep || (c[i].wi < (int) wpin.size() && wpin[c[i].wi]) : ck[c[i].slot].pin) continue;
-                if (!pass && c[i].slot >= 0 && (c[i].slot == ck_rs_src || c[i].slot == ck_rs_slot)) continue;
-                const double prev = i ? c[i - 1].pos : 0, next = i + 1 < (int) c.size() ? c[i + 1].pos : E;
-                const double sc = (next - prev) / std::max(1.0, E - prev);
-                if (sc < bs) bs = sc, best = i;
+            for (int t = 0; t < 2 && best < 0; t++) {
+                const bool old = old_first == (t == 0);
+                double bs = 1e300;
+                for (int i = 0; i < (int) c.size(); i++) {
+                    if ((c[i].pos <= bound) != old) continue;
+                    if (c[i].wi >= 0 ? c[i].pos == keep || (c[i].wi < (int) wpin.size() && wpin[c[i].wi]) : ck[c[i].slot].pin) continue;
+                    if (!pass && c[i].slot >= 0 && (c[i].slot == ck_rs_src || c[i].slot == ck_rs_slot)) continue;
+                    const double prev = i ? c[i - 1].pos : 0, next = i + 1 < (int) c.size() ? c[i + 1].pos : E;
+                    const double sc = old ? next - prev : (next - prev) / std::max(1.0, E - prev);
+                    if (sc < bs) bs = sc, best = i;
+                }
             }
         if (best < 0) break;
         c.erase(c.begin() + best);
