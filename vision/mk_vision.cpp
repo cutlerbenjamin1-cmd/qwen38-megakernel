@@ -357,10 +357,13 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
     return im;
 }
 
-// mtmd backend: libmtmd's own merge of consecutive same-size bitmaps (mtmd_tokenize, [QWEN_VIDEO]) into one image chunk
+// mtmd backend: libmtmd's own merge of consecutive same-size mergeable bitmaps (mtmd_tokenize, [QWEN_VIDEO]) into one
+// image chunk (not marked is_video: libmtmd would then only snap them to the grid, without the token limits)
 static mkv_image * frames_mtmd(mkv_ctx * c, const unsigned char * rgb0, const unsigned char * rgb1, int nx, int ny) {
     mtmd_bitmap * bm[2] = {mtmd_bitmap_init((uint32_t) nx, (uint32_t) ny, rgb0), rgb1 ? mtmd_bitmap_init((uint32_t) nx, (uint32_t) ny, rgb1) : nullptr};
     const int nb = rgb1 ? 2 : 1;
+    for (mtmd_bitmap * b : bm)
+        if (b) mtmd_bitmap_set_mergeable(b, true);
     std::string text;
     for (int i = 0; i < nb; i++) text += mtmd_default_marker();
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
