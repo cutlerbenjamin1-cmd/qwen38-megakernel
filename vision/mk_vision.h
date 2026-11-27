@@ -7,7 +7,7 @@
 //         widened from the mmproj's type (BF16 / F16 exactly). On a Ryzen 9 5900XT ~1.5x faster than libmtmd and
 //         within ~1e-5 (relative) of an fp64 forward, where libmtmd (BF16 GEMM inputs, fp16 K / V) is ~2e-2.
 //   mtmd  libmtmd's encoder (llama.cpp's own, any CPU it builds for).
-//   auto  cpu when the CPU and the mmproj allow it, else mtmd.
+//   auto  cpu when the CPU has AVX2 + FMA (an mmproj it refuses is an error, not retried with mtmd), else mtmd.
 //
 // Lifecycle: mkv_new (load the mmproj) -> per image mkv_image_load (decode + preprocess: the token grid is known here,
 // before any encoding) -> mkv_image_encode (the expensive part; once per image) -> mkv_image_rows -> mkv_image_free.

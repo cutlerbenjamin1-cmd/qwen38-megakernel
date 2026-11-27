@@ -141,6 +141,11 @@ int check_mtmd_projector(const char * mmproj) {
     if (type != "qwen3vl_merger") throw std::runtime_error("mmproj projector \"" + type + "\": only qwen3vl_merger (Qwen3.x vision) is supported");
     for (ggml_tensor * t = ggml_get_first_tensor(m.get()); t; t = ggml_get_next_tensor(m.get(), t))
         if (strncmp(ggml_get_name(t), "v.deepstack.", 12) == 0) throw std::runtime_error("the mmproj has deepstack layers (not supported)");
+    // the vision tower's shape as the cpu backend requires it: clip.cpp fills its M-RoPE positions from these unchecked
+    // (a merge size of 0 never ends its loop; 1 wrote past the buffer before llama.cpp cf24317be)
+    const int64_t ms = find("clip.vision.spatial_merge_size", GGUF_TYPE_UINT32), ps = find("clip.vision.patch_size", GGUF_TYPE_UINT32);
+    if ((ms >= 0 && gguf_get_val_u32(g.get(), ms) != 2) || ps < 0 || gguf_get_val_u32(g.get(), ps) != 16)
+        throw std::runtime_error("mmproj: expected clip.vision.patch_size 16 and spatial_merge_size 2 (Qwen3.x vision)");
     const ggml_tensor * b = ggml_get_tensor(m.get(), "mm.2.bias");
     const int64_t pd = find("clip.vision.projection_dim", GGUF_TYPE_UINT32);
     if (!b || ggml_n_dims(b) != 1 || b->ne[0] < 1 || b->ne[0] > (1 << 16) || pd < 0 || b->ne[0] != (int64_t) gguf_get_val_u32(g.get(), pd))
@@ -201,19 +206,20 @@ mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_param
             if (!cpu_has_avx2_fma()) {
                 why_not_cpu = "the CPU has no AVX2 + FMA";
             } else {
+                // (an mmproj the cpu backend refuses is an error, not handed to libmtmd, whose loader checks less)
                 try {
                     mkv::Vit::Params vp;
                     vp.n_threads = threads; // (logical CPUs: SMT siblings hide the kernels' latencies)
                     vp.min_tokens = params.min_tokens;
                     vp.max_tokens = params.max_tokens;
                     c->vit.reset(new mkv::Vit(mmproj, vp));
-                    c->backend = MKV_BACKEND_CPU;
-                    c->n_embd = c->vit->n_embd();
-                    c->n_threads = c->vit->n_threads();
-                    return c;
                 } catch (const std::exception & e) {
-                    why_not_cpu = e.what();
+                    throw std::runtime_error(std::string("cpu backend: ") + e.what());
                 }
+                c->backend = MKV_BACKEND_CPU;
+                c->n_embd = c->vit->n_embd();
+                c->n_threads = c->vit->n_threads();
+                return c;
             }
             if (params.backend == MKV_BACKEND_CPU) throw std::runtime_error("cpu backend: " + why_not_cpu);
             fprintf(stderr, "mk_vision: cpu backend unavailable (%s), using libmtmd\n", why_not_cpu.c_str());
