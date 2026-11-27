@@ -3073,7 +3073,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
 //   only its column slot in the MMA differs.
 // - The softmax keeps attn_core_t's float operations and its butterfly sum tree (position bit 4 first, then 3 .. 0).
 // q4 MK_KV slots run the MIX instantiation (attn_core_q8m: q4 K / V fragments with q4_to_f16's values); chunks of a
-// single tile (L_ctx <= ATT_BUCKET) and MK_DATTN=0 run attn_core_t (same partials).
+// single tile (L_ctx <= ATT_BUCKET) run attn_core_t (same partials).
 
 // d * q rounded once to fp16 for the two int8 values in bytes 0 and 1 of u: 0x6400 | (q ^ 0x80) is the fp16 1152 + q,
 // minus 1152 is q exactly, and one fp16 multiply rounds the exact product (= q8_to_f16's value).
@@ -4393,7 +4393,7 @@ __device__ __forceinline__ bool attn_idle(const LayerW & W, int slot, int n, int
 }
 
 // q8 cache: the pipelined kernel when a chunk has more than one tile (L_ctx > ATT_BUCKET), attn_core_t for
-// one-tile chunks (the pipeline fill does not pay there) and with MK_DATTN=0. Every choice gives the same partials.
+// one-tile chunks (the pipeline fill does not pay there). Every choice gives the same partials.
 // MK_ATT_I8 (cB.att_i8, q8 cache): all-q8 slots take the same choice in the int8 Q.K^T instances (attn_core_q8i,
 // attn_core_ti, attn_core_w48i; aq_i8_s: again the same partials in every one); other slots keep fp16 Q.
 template <int T>
@@ -4416,12 +4416,12 @@ __device__ __noinline__ void attn_core(const LayerW & W, int slot, int n, uint8_
         const bool q8 = cB.kvb[0][slot] == 8 && cB.kvb[1][slot] == 8;
 #if MK_ATT_I8
         if (q8 && cB.att_i8) { // (the I8 instances are out of line: no second inlined attn_core_t here)
-            if (cB.dattn && n + T > ATT_BUCKET) attn_core_q8i<T>(W, slot, n, b0);
+            if (n + T > ATT_BUCKET) attn_core_q8i<T>(W, slot, n, b0);
             else attn_core_ti<T>(W, slot, n, b0);
             return;
         }
 #endif
-        if (cB.dattn && n + T > ATT_BUCKET) {
+        if (n + T > ATT_BUCKET) {
             if (!q8) attn_core_q8m<T>(W, slot, n, b0);
             else
             attn_core_q8<T>(W, slot, n, b0);

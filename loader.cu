@@ -1303,7 +1303,6 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         const bool want_kv = kv_spec && kv_spec[0];
         const bool q8 = kv_mode == 1 || (kv_mode < 0 && (want_kv || rows * HD * 4 + (size_t) 1536 * 1024 * 1024 > (reserve_early ? free_pre : free_b)));
         hb.kvq8 = q8;
-        hb.dattn = !(getenv("MK_DATTN") && atoi(getenv("MK_DATTN")) == 0);
         // MK_ATT_I8=1 or 2 (q8 cache, -DMK_ATT_I8=1 builds): int8 Q.K^T in the decode attention of the all-q8 slots, in
         // every kernel (aq_i8_s): exact across draft depths and lanes, not bit-identical to the default fp16 Q (KLD-gated)
         {

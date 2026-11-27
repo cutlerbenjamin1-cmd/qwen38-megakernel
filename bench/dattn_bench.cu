@@ -558,7 +558,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n) {
 //   only its column slot in the MMA differs.
 // - The softmax keeps attn_core_t's float operations and its butterfly sum tree (position bit 4 first, then 3 .. 0).
 // q4 MK_KV slots run the MIX instantiation (attn_core_q8m: q4 K / V fragments with q4_to_f16's values); chunks of a
-// single tile (L_ctx <= ATT_BUCKET) and MK_DATTN=0 run attn_core_t (same partials).
+// single tile (L_ctx <= ATT_BUCKET) run attn_core_t (same partials).
 
 // d * q rounded once to fp16 for the two int8 values in bytes 0 and 1 of u: 0x6400 | (q ^ 0x80) is the fp16 1152 + q,
 // minus 1152 is q exactly, and one fp16 multiply rounds the exact product (= q8_to_f16's value)

@@ -284,7 +284,6 @@ void setup(int ctx_positions) {
     fill_scales(g_vrs, rr * (HD / 32), 8);
     hb.ctx = g_ctx;
     hb.kvq8 = 1;
-    hb.dattn = 1;
     hb.qbuf = dalloc<float>((size_t) MAXD * QG + 64);
     hb.kbuf = dalloc<float>((size_t) MAXD * KVD + 64);
     hb.vbuf = dalloc<float>((size_t) MAXD * KVD + 64);
