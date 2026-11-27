@@ -7120,18 +7120,11 @@ template void pk_mtp_in<true, T_Q4K>(dim3);
 void pk_argmax(dim3 grid, int t0) { ::pk_argmax<<<grid, 256>>>(t0); }
 void pk_glu(dim3 grid, const float * g, const float * u, __half * out, int ld) { ::pk_glu<<<grid, 256>>>(g, u, out, ld); }
 
-template <bool Q8> void pk_attn(int T, int n0, int slot) {
-    ::pk_attn<Q8><<<dim3((T + AT_Q - 1) / AT_Q, NKV), 192, AT_SMEM>>>(T, n0, slot);
+template <bool Q8> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0) {
+    ::pk_attn2<Q8><<<grid, A2_NT, A2_SMEM>>>(T, n0, slot, nfull, S, part, r0);
 }
-template void pk_attn<false>(int, int, int);
-template void pk_attn<true>(int, int, int);
-template <bool Q8, bool PV16> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0) {
-    ::pk_attn2<Q8, PV16><<<grid, A2_NT, A2_SMEM>>>(T, n0, slot, nfull, S, part, r0);
-}
-template void pk_attn2<false, false>(dim3, int, int, int, int, int, float *, int);
-template void pk_attn2<false, true>(dim3, int, int, int, int, int, float *, int);
-template void pk_attn2<true, false>(dim3, int, int, int, int, int, float *, int);
-template void pk_attn2<true, true>(dim3, int, int, int, int, int, float *, int);
+template void pk_attn2<false>(dim3, int, int, int, int, int, float *, int);
+template void pk_attn2<true>(dim3, int, int, int, int, int, float *, int);
 void pk_attn2_comb(dim3 grid, int T, int nfull, int S, const float * part) { ::pk_attn2_comb<<<grid, 256>>>(T, nfull, S, part); }
 // MK_PFX bit 64: pk_attn8, else pk_attn9 (the same outputs). VB = 8: pk_attn9's all-q8 form (pk_attn8 reads the slot's bits at run time).
 int pk_attn_old = 0;
@@ -7158,12 +7151,8 @@ void pk_attn8_combx(dim3 grid, int T, int n0, int nfull, int S, int segt, int ex
     ::pk_attn8_combx<<<grid, 256>>>(T, n0, nfull, S, segt, exh, r0, part, part2, exa);
 }
 void pk_attn_attr() {
-    CK(cudaFuncSetAttribute(::pk_attn<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn2<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn2<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn2<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn2<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn2<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn2<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
     CK(cudaFuncSetAttribute(::pk_attn8<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
     CK(cudaFuncSetAttribute(::pk_attn8<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
     CK(cudaFuncSetAttribute(::pk_attn8<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
@@ -7190,7 +7179,7 @@ void pk_attn8_exa_attr() {
     CK(cudaFuncSetAttribute(::pk_attn9<false, false, true, 0, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
 }
 void pk_attn2_occupancy(int * nb) {
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(nb, ::pk_attn2<true, false>, A2_NT, A2_SMEM));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(nb, ::pk_attn2<true>, A2_NT, A2_SMEM));
 }
 void pk_attn8_occupancy(int * nb) {
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(nb, ::pk_attn8<false, false>, A2_NT, A8_SMEM));

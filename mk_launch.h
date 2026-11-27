@@ -69,8 +69,7 @@ template <bool IMG, int ET> void pk_mtp_in(dim3 grid);
 void pk_argmax(dim3 grid, int t0);
 void pk_glu(dim3 grid, const float * g, const float * u, __half * out, int ld);
 
-template <bool Q8> void pk_attn(int T, int n0, int slot);
-template <bool Q8, bool PV16> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0 = 0);
+template <bool Q8> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0 = 0);
 void pk_attn2_comb(dim3 grid, int T, int nfull, int S, const float * part);
 extern int pk_attn_old; // MK_PFX bit 64
 template <bool QROW, bool KLOW, bool EXA = false, int KB = 0, int VB = 0>

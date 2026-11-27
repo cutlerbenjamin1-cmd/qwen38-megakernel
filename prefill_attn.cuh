@@ -1,190 +1,19 @@
 // Prefill attention kernels.  Included from prefill.cuh inside qwen38_mk.cu's anonymous namespace (and by the
 // standalone microbenchmark bench/attn_bench.cu with a minimal environment).  Uses NH, NKV, HD, VD,
-// cB (kc, vc, ksc, vsc, ctx), cP (qh, y2), cp_async16, q8_to_f16, mma16816 and pf:: cpa_commit, cpa_wait,
+// cB (kc, vc, ksc, vsc, ctx), cP (qh, y2), cp_async16, mma16816 and pf:: cpa_commit, cpa_wait,
 // ldsm_x4, hmma16, hmma16z, u2h.
 
-// Causal flash attention over the cache for the chunk's queries.  CTA = (16 query positions, kv
-// head); warp = one of the 6 query heads of the group (16 rows).  K / V tiles of 32 positions in
-// shared memory, S = Q K^T and O += P V on tensor cores (fp16 operands, fp32 accumulation).
-constexpr int AT_Q = 16, AT_K = 32, AT_LD = HD + 8;
-constexpr int AT_SMEM = (6 * AT_Q + 2 * AT_K) * AT_LD * 2; // Q, K/V tile
-template <bool Q8>
-__global__ void __launch_bounds__(192) pk_attn(int T, int n0, int slot) { MK_VIEW_INIT();
-    extern __shared__ __align__(16) uint8_t asm_[];
-    __half * sQ = reinterpret_cast<__half *>(asm_); // [96][AT_LD]
-    __half * sK = sQ + 6 * AT_Q * AT_LD;            // [32][AT_LD]
-    __half * sV = sK + AT_K * AT_LD;                // [32][AT_LD]
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3;
-    const int t0 = blockIdx.x * AT_Q, g = blockIdx.y;
-    const size_t ctx = cB.ctx;
-    const size_t row0 = ((size_t) slot * NKV + g) * ctx;
-    const __half * Kc = static_cast<const __half *>(cB.kc) + row0 * HD;
-    const __half * Vc = static_cast<const __half *>(cB.vc) + row0 * HD;
-    const int nq = min(AT_Q, T - t0);
-    for (int i = tid; i < 6 * AT_Q * 32; i += 192) { // 96 rows x 32 chunks of 16 B
-        const int r = i >> 5, c = i & 31, hq = r / AT_Q, tt = r % AT_Q;
-        __half * d = sQ + r * AT_LD + 8 * c;
-        if (tt < nq) cp_async16(d, cP.qh + ((size_t) (t0 + tt) * NH + g * 6 + hq) * HD + 8 * c);
-        else *reinterpret_cast<int4 *>(d) = make_int4(0, 0, 0, 0);
-    }
-    pf::cpa_commit();
-    const int qpos0 = n0 + t0, pmax = qpos0 + nq - 1;
-    float o[32][4];
-#pragma unroll
-    for (int i = 0; i < 32; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
-    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f; // rows g8, g8 + 8
-    const int qr0 = qpos0 + g8, qr1 = qpos0 + g8 + 8;
-    const __half * qa = sQ + (warp * AT_Q + g8) * AT_LD + 2 * t4;
-    for (int kb = 0; kb <= pmax; kb += AT_K) {
-        const int np = min(AT_K, pmax + 1 - kb);
-        if constexpr (Q8) { // q8 K/V tile -> fp16 in shared memory (all loads issued before the first conversion)
-            constexpr int PER = (2 * AT_K * 32 + 191) / 192;
-            uint2 q[PER];
-            float d[PER];
-#pragma unroll
-            for (int k = 0; k < PER; k++) {
-                const int i = tid + 192 * k, which = i / (AT_K * 32), r = (i >> 5) % AT_K, c = i & 31;
-                q[k] = make_uint2(0, 0);
-                d[k] = 0.f;
-                if (i < 2 * AT_K * 32 && r < np) {
-                    const size_t row = row0 + kb + r;
-                    q[k] = __ldg(reinterpret_cast<const uint2 *>(static_cast<const int8_t *>(which ? cB.vc : cB.kc) + row * HD) + c);
-                    d[k] = __half2float((which ? cB.vsc : cB.ksc)[row * (HD / 32) + (c >> 2)]);
-                }
-            }
-            pf::cpa_wait<0>(); // Q rows (first tile)
-#pragma unroll
-            for (int k = 0; k < PER; k++) {
-                const int i = tid + 192 * k, which = i / (AT_K * 32), r = (i >> 5) % AT_K, c = i & 31;
-                if (i >= 2 * AT_K * 32) break;
-                __half2 h[4];
-                q8_to_f16(q[k], d[k], h);
-                *reinterpret_cast<int4 *>((which ? sV : sK) + r * AT_LD + 8 * c) = *reinterpret_cast<int4 *>(h);
-            }
-        } else {
-            for (int i = tid; i < AT_K * 32; i += 192) {
-                const int p = i >> 5, c = i & 31;
-                if (p < np) {
-                    cp_async16(sK + p * AT_LD + 8 * c, Kc + (size_t) (kb + p) * HD + 8 * c);
-                    cp_async16(sV + p * AT_LD + 8 * c, Vc + (size_t) (kb + p) * HD + 8 * c);
-                } else {
-                    *reinterpret_cast<int4 *>(sK + p * AT_LD + 8 * c) = make_int4(0, 0, 0, 0);
-                    *reinterpret_cast<int4 *>(sV + p * AT_LD + 8 * c) = make_int4(0, 0, 0, 0);
-                }
-            }
-            pf::cpa_commit();
-            pf::cpa_wait<0>();
-        }
-        __syncthreads();
-        float s[4][4];
-#pragma unroll
-        for (int ni = 0; ni < 4; ni++) s[ni][0] = s[ni][1] = s[ni][2] = s[ni][3] = 0.f;
-#pragma unroll
-        for (int ks = 0; ks < HD / 16; ks++) {
-            const unsigned a0 = *reinterpret_cast<const unsigned *>(qa + 16 * ks);
-            const unsigned a1 = *reinterpret_cast<const unsigned *>(qa + 8 * AT_LD + 16 * ks);
-            const unsigned a2 = *reinterpret_cast<const unsigned *>(qa + 16 * ks + 8);
-            const unsigned a3 = *reinterpret_cast<const unsigned *>(qa + 8 * AT_LD + 16 * ks + 8);
-#pragma unroll
-            for (int ni = 0; ni < 4; ni++) {
-                const __half * kp = sK + (8 * ni + g8) * AT_LD + 2 * t4 + 16 * ks;
-                mma16816(s[ni], a0, a1, a2, a3, *reinterpret_cast<const unsigned *>(kp),
-                         *reinterpret_cast<const unsigned *>(kp + 8));
-            }
-        }
-        // causal mask + online softmax (rows g8 and g8 + 8; a row's 4 lanes share it)
-        float mx0 = -INFINITY, mx1 = -INFINITY;
-#pragma unroll
-        for (int ni = 0; ni < 4; ni++) {
-            const int p = kb + 8 * ni + 2 * t4;
-            if (p > qr0) s[ni][0] = -INFINITY;
-            if (p + 1 > qr0) s[ni][1] = -INFINITY;
-            if (p > qr1) s[ni][2] = -INFINITY;
-            if (p + 1 > qr1) s[ni][3] = -INFINITY;
-            mx0 = fmaxf(mx0, fmaxf(s[ni][0], s[ni][1]));
-            mx1 = fmaxf(mx1, fmaxf(s[ni][2], s[ni][3]));
-        }
-        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
-        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
-        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
-        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-        const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
-        const float al0 = mn0 == -INFINITY ? 1.f : expf(m0 - mn0), al1 = mn1 == -INFINITY ? 1.f : expf(m1 - mn1);
-        float ps0 = 0.f, ps1 = 0.f;
-        unsigned pa[4][2]; // P as fp16 pairs: [n8 tile][row g8 / g8 + 8]
-#pragma unroll
-        for (int ni = 0; ni < 4; ni++) {
-            const float p0 = mn0 == -INFINITY ? 0.f : expf(s[ni][0] - mn0);
-            const float p1 = mn0 == -INFINITY ? 0.f : expf(s[ni][1] - mn0);
-            const float p2 = mn1 == -INFINITY ? 0.f : expf(s[ni][2] - mn1);
-            const float p3 = mn1 == -INFINITY ? 0.f : expf(s[ni][3] - mn1);
-            ps0 += p0 + p1;
-            ps1 += p2 + p3;
-            __half2 h01 = __floats2half2_rn(p0, p1), h23 = __floats2half2_rn(p2, p3);
-            pa[ni][0] = *reinterpret_cast<unsigned *>(&h01);
-            pa[ni][1] = *reinterpret_cast<unsigned *>(&h23);
-        }
-        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
-        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
-        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
-        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
-        l0 = l0 * al0 + ps0;
-        l1 = l1 * al1 + ps1;
-        m0 = mn0;
-        m1 = mn1;
-#pragma unroll
-        for (int i = 0; i < 32; i++) {
-            o[i][0] *= al0;
-            o[i][1] *= al0;
-            o[i][2] *= al1;
-            o[i][3] *= al1;
-        }
-        // O += P V: k = positions (2 steps of 16), n = 32 tiles of 8 dims
-#pragma unroll
-        for (int ks = 0; ks < AT_K / 16; ks++) {
-            const unsigned a0 = pa[2 * ks][0], a1 = pa[2 * ks][1], a2 = pa[2 * ks + 1][0], a3 = pa[2 * ks + 1][1];
-#pragma unroll
-            for (int dt2 = 0; dt2 < 16; dt2++) { // two 8-dim tiles per ldmatrix.x4
-                const __half * vb = sV + (16 * ks + (lane & 15)) * AT_LD + 16 * dt2 + (lane >> 4) * 8;
-                unsigned b0, b1, b2, b3;
-                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
-                             : "r"((unsigned) __cvta_generic_to_shared(vb)));
-                mma16816(o[2 * dt2], a0, a1, a2, a3, b0, b1);
-                mma16816(o[2 * dt2 + 1], a0, a1, a2, a3, b2, b3);
-            }
-        }
-        __syncthreads();
-    }
-    const float il0 = l0 > 0.f ? 1.f / l0 : 0.f, il1 = l1 > 0.f ? 1.f / l1 : 0.f;
-    const int hq = g * 6 + warp;
-#pragma unroll
-    for (int i = 0; i < 32; i++) {
-        const int d = 8 * i + 2 * t4;
-        if (g8 < nq) {
-            float * dst = cP.y2 + (size_t) (t0 + g8) * VD + hq * HD + d;
-            dst[0] = o[i][0] * il0;
-            dst[1] = o[i][1] * il0;
-        }
-        if (g8 + 8 < nq) {
-            float * dst = cP.y2 + (size_t) (t0 + g8 + 8) * VD + hq * HD + d;
-            dst[0] = o[i][2] * il1;
-            dst[1] = o[i][3] * il1;
-        }
-    }
-}
-
 // ------------------------------------------------------------------------------------------
-// pk_attn2: the same causal flash attention, restructured for sm_86.
-// CTA = 16 query positions x one kv head (6 q heads x 16 rows), as pk_attn, but 12 warps: warps 2 h and
+// pk_attn2: causal flash attention over the cache for the chunk's queries, S = Q K^T on fp16 tensor cores.
+// CTA = 16 query positions x one kv head (6 q heads x 16 rows), 12 warps: warps 2 h and
 // 2 h + 1 serve q head h.  For each 32-position K / V tile, warp half j computes S for positions
-// 16 j .. 16 j + 15 (each element the same k = 256 MMA chain as pk_attn) and O += P V for head dims
-// 128 j .. 128 j + 127, so o takes 64 registers instead of 128 and the 4 SMSPs get 3 warps each.  The pair
-// exchanges row maxima, P and partial row sums through shared memory in an order that reproduces
-// pk_attn's arithmetic exactly (bit-identical output without PV16).  Loads overlap compute: V of tile i
+// 16 j .. 16 j + 15 (each element one k = 256 MMA chain) and O += P V for head dims
+// 128 j .. 128 j + 127, so o takes 64 registers and the 4 SMSPs get 3 warps each.  The pair
+// exchanges row maxima, P and partial row sums through shared memory (a row sum adds its n8 tiles 0, 1, 2, 3
+// in order: half 0 starts it, half 1 finishes it).  Loads overlap compute: V of tile i
 // arrives during S of tile i, K of tile i + 1 during P V of tile i (q8: register prefetch, converted to
 // fp16 in shared memory between the MMAs of the phase; fp16 cache: cp.async).
-// PV16: P V of each tile accumulated in fp16 (full-rate tensor cores on GeForce), then added to the fp32
+// P V of each tile is accumulated in fp16 (full-rate tensor cores on GeForce), then added to the fp32
 // accumulators (not exact; no measurable KLD change).  The fp16 sum of a tile is at most 32 max|v|: overflow
 // would need |v| > 2047 (the largest |v| in the V cache over a 101k-token prompt is 111).
 // Work units: blockIdx.x < nfull: item blockIdx.x (q tile fastest, then kv head), all tiles, final output.
@@ -291,7 +120,7 @@ __device__ __forceinline__ void a2_cp_f16(__half * dst, const __half * src, int 
     pf::cpa_commit();
 }
 
-template <bool Q8, bool PV16>
+template <bool Q8>
 __global__ void __launch_bounds__(A2_NT, 1) pk_attn2(int T, int n0, int slot, int nfull, int S, float * __restrict__ part, int r0 = 0) { MK_VIEW_INIT();
     extern __shared__ __align__(16) uint8_t asm_[];
     __half * sQ = reinterpret_cast<__half *>(asm_); // [96][A2_LD]
@@ -367,7 +196,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn2(int T, int n0, int slot, in
         pf::cpa_wait<0>(); // Q (first tile); fp16: K of this tile
         __syncthreads();   // sK = K(it); every warp is done with P V of it - 1, so sV is free
         if constexpr (!Q8) a2_cp_f16(sV, Vh + (size_t) kb * HD, min(A2_K, pmax + 1 - kb));
-        // S = Q K^T for this warp's 16 positions (n8 tiles ni = 2 hf, 2 hf + 1 of pk_attn)
+        // S = Q K^T for this warp's 16 positions (n8 tiles 2 hf, 2 hf + 1 of the tile's 4)
         float s[2][4];
 #pragma unroll
         for (int ni = 0; ni < 2; ni++) s[ni][0] = s[ni][1] = s[ni][2] = s[ni][3] = 0.f;
@@ -423,7 +252,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn2(int T, int n0, int slot, in
         }
         const uint4 pown = make_uint4(pa[0][0], pa[0][1], pa[1][0], pa[1][1]);
         *p_own = pown;
-        if (hf == 0) { // pk_attn's per-thread row sums run over n8 tiles 0, 1, 2, 3 in order: half 0 starts them
+        if (hf == 0) { // the per-thread row sums run over n8 tiles 0, 1, 2, 3 in order: half 0 starts them
             float ps0 = 0.f, ps1 = 0.f;
             ps0 += x0[0];
             ps0 += x0[1];
@@ -463,31 +292,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn2(int T, int n0, int slot, in
             if (it + 1 < it1) a2_cp_f16(sK, Kh + (size_t) kn * HD, npn);
         // O += P V for this warp's 128 dims: n8 tiles 16 hf + 0 .. 15
         const bool nxt = it + 1 < it1;
-        if constexpr (!PV16) {
-            if (!__all_sync(0xffffffffu, al0 == 1.f && al1 == 1.f)) { // o * 1 == o: skipping is exact
-#pragma unroll
-                for (int j = 0; j < 16; j++) {
-                    o[j][0] *= al0;
-                    o[j][1] *= al0;
-                    o[j][2] *= al1;
-                    o[j][3] *= al1;
-                }
-            }
-#pragma unroll
-            for (int ks = 0; ks < 2; ks++) {
-                const uint4 A = ks ? P1 : P0;
-#pragma unroll
-                for (int j = 0; j < 8; j++) {
-                    unsigned b[4];
-                    a2_ldsm_t(b, va + ks * 16 * A2_LD * 2 + 32 * j);
-                    mma16816(o[2 * j], A.x, A.y, A.z, A.w, b[0], b[1]);
-                    mma16816(o[2 * j + 1], A.x, A.y, A.z, A.w, b[2], b[3]);
-                    // K(it + 1) -> sK (free since the barrier above) late in the loop
-                    if constexpr (Q8)
-                        if (ks == 1 && (j & 1) && j < 7 && nxt) a2_st_q8(rq, sK, j >> 1, kbi);
-                }
-            }
-        } else {
+        {
             const unsigned A0[4] = {P0.x, P0.y, P0.z, P0.w}, A1[4] = {P1.x, P1.y, P1.z, P1.w};
 #pragma unroll
             for (int j = 0; j < 8; j++) {
@@ -585,7 +390,7 @@ __global__ void __launch_bounds__(256) pk_attn2_comb(int T, int nfull, int S, co
 }
 
 // ------------------------------------------------------------------------------------------
-// pk_attn8: pk_attn2's PV16 path on the q8 cache, with S = Q K^T on int8 tensor cores (mma m16n8k32 s8, int32
+// pk_attn8: pk_attn2 (fp16-accumulated P V) on the q8 cache, with S = Q K^T on int8 tensor cores (mma m16n8k32 s8, int32
 // accumulation) straight from the cache's int8 K: no K conversion, half the S operand bytes, and int8 MMAs at 4x
 // the rate of pk_attn2's fp32-accumulated fp16 MMAs.  Q is quantized in the prologue per (row, 32-dim block) like
 // q8_0 (QROW: one scale per row) and stays in registers as int8 A fragments.  Each block's int32 partial is
@@ -1098,7 +903,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn8(int T, int n0, int slot, in
         m0 = mn0;
         m1 = mn1;
         const uint4 P0 = hf ? poth : pown, P1 = hf ? pown : poth;
-        // O += P V for this warp's 128 dims (fp16-accumulated per tile, as pk_attn2's PV16)
+        // O += P V for this warp's 128 dims (fp16-accumulated per tile, as pk_attn2)
         {
             const unsigned A0[4] = {P0.x, P0.y, P0.z, P0.w}, A1[4] = {P1.x, P1.y, P1.z, P1.w};
 #pragma unroll
@@ -1904,7 +1709,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
                 a9_ks(stv);
             }
         }
-        // O += P V for this warp's 128 dims (fp16-accumulated per tile, as pk_attn2's PV16)
+        // O += P V for this warp's 128 dims (fp16-accumulated per tile, as pk_attn2)
         {
             const unsigned A0[4] = {P0.x, P0.y, P0.z, P0.w}, A1[4] = {P1.x, P1.y, P1.z, P1.w};
 #pragma unroll

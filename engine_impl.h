@@ -600,7 +600,7 @@ struct MKEngine::Impl {
     // pk_attn8's compile-time-format instantiations
     bool kv_k6v5(int slot) const { return hb.kvb[0][slot] == 6 && hb.kvb[1][slot] == 5; }
     bool kv_k5v5(int slot) const { return hb.kvb[0][slot] == 5 && hb.kvb[1][slot] == 5; }
-    bool attn_old = false, attn_split = true, attn_pv16 = true;
+    bool attn_split = true; // a2_plan's tail split (MK_EXACT: off, the attention runs unsplit)
     int attn_s8 = 1;
     // MK_EXACT: key tiles per absolute attention segment (pk_attn8 EXA). 4096 positions (long-context prefills, fresh or
     // after a restore, are faster than with 8192 or 16384)
