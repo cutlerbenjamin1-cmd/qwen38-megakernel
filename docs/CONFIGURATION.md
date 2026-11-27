@@ -69,7 +69,7 @@ on when the vision projector is found. These are the settings worth knowing:
 | Several agents at once | `MK_AGENTS` (with context `0`) | `--agents N` | off | serve up to 4 requests at once, each in a slot of its own context ([SERVER.md](SERVER.md#several-agents-at-once---agents)) |
 | Prefill chunk | `MK_PF_CAP` | (engine) | 2048; the launchers set 1024 above 96k context, `serve.bat` 512 above 240k with your own `MK_KV` | 1024 frees ~0.34 GB of VRAM |
 | Thinking off by default | `MK_CHAT_TEMPLATE_KWARGS` | `--chat-template-kwargs` | thinking on | `{"enable_thinking": false}` |
-| Python | `MK_PYTHON` | - | `python3` (Windows: `python`) | a virtual environment with jinja2 |
+| Python | `MK_PYTHON` | - | `python3` (Windows: `python.exe` on PATH, never the current folder's) | a virtual environment with jinja2 |
 
 Running `server/mk_server.py` directly instead of a launcher: its own defaults are more conservative (port 18080,
 context 32768, 4 drafts, `--kv auto`, exact reuse off, no images unless `--mmproj`). More than 4 drafts needs the q8_0
@@ -228,7 +228,7 @@ These variables are read by the launchers themselves and turned into options:
 | `MK_VIDEO_MAX_TOKENS` | the image limit | `--video-max-tokens`, with images on |
 | `MK_CHAT_TEMPLATE_FILE` | the GGUF's template | `--chat-template-file` |
 | `MK_TEMP`, `MK_TOP_P`, `MK_TOP_K`, `MK_MIN_P` | the server's: 1.0, 0.95, 20, 0 | `--temp`, `--top-p`, `--top-k`, `--min-p`: the sampling of a request that sends none of its own (values a request sends win) |
-| `MK_PYTHON` | `python3`; Windows `python` | the Python that runs the server (needs jinja2) |
+| `MK_PYTHON` | `python3`; Windows `python` | the Python that runs the server (needs jinja2). `serve.bat` looks a name without a folder up on PATH only (cmd would run a `python.exe` / `python.bat` in the current folder first) |
 | `MK_KV`, `MK_KV_WIN` | unset (q8_0): `serve.bat` sets preset F (`K*=5r,V*=5`, window `2048`) above 240,000 | read by the engine ([KV cache presets](#kv-cache-presets)) |
 | `MK_PF_CAP` | unset: the launchers set `1024` when the context is above 96,000; `serve.bat` sets `512` above 240,000 when `MK_KV` was set by you | read by the engine ([Prefill](#prefill)) |
 | `MK_DRAFT_Q4` | unset (the engine's default, on): `serve.bat` sets `0` above 240,000 when `MK_KV` was set by you | read by the engine ([Speculation](#speculation-drafts)) |
