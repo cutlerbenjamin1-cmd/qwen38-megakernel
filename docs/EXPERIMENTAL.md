@@ -35,8 +35,8 @@ build, and its support for the low-bit KV presets is on the list.
   full 262,144 tokens on a 24 GB card).
 - **When a cycle takes the deep pass:** only when the MTP head's own probabilities expect at least 3 of the drafts past
   the 7th to be accepted (`MK_POLICY` key `tier`, [CONFIGURATION.md](CONFIGURATION.md#mk_policy-keys); `tier=0` drops
-  this condition; with sampled drafts the estimate uses only the probabilities up to the 8th draft's since 2e64a2c:
-  deciding on the later ones biased sampled output, and the change's speed is not measured yet) and its 16 positions
+  this condition; with sampled drafts the estimate uses only the probabilities up to the 8th draft's: deciding on the
+  later ones would bias sampled output; the speed of this rule is not measured) and its 16 positions
   lie in one attention partition, as the 8-row pass's 8 must; other cycles verify up to 8 tokens, as the default build
   does. Parallel slots (`--agents`) that decode together in one batched pass verify at most 8 tokens each in either
   build; a slot that decodes alone (one busy agent, or `--agents 1`) steps as a single sequence and can take the deep
@@ -67,9 +67,9 @@ bit-identical to the default fp16 Q.
 - **Accuracy** (2026-11-02, an earlier build of the same code): against llama.cpp's reference distributions on five
   reference sets, KL divergence within +0.00002 of the fp16 path, and top-1 agreement with llama.cpp as high as fp16's
   (100k context: 0.05 points lower). Its top token matched the fp16 path's at 99.27% of positions (99.24% in decode),
-  under the 99.5% that was proposed as the bar. The bar is not settled; until it is, int8 attention stays opt-in.
+  under a proposed bar of 99.5%. The bar is not settled; until it is, int8 attention stays opt-in.
 - **Exactness** (2026-11-03): with `MK_ATT_I8=1`, greedy output identical at 0, 4 and 7 drafts and without the MTP
-  layer, the same tokens as an earlier int8 build of this branch, and four parallel slots identical to each conversation
+  layer, the same tokens as an earlier int8 build, and four parallel slots identical to each conversation
   alone. With the variable unset, the 40.5k-token prompt's 512 tokens matched the default build's.
 - **Speed** ([below](#speed)): 12% less attention time per 8-row pass at 40k tokens of context (2026-11-02); decode
   +1.4% after a 40.5k-token prompt, but 2.7% slower on short prompts, about half of that from building it in.
@@ -79,7 +79,7 @@ bit-identical to the default fp16 Q.
 
 `make -j2 MKFLAGS="-DMK_MAXD=16 -DMK_ATT_I8=1"` builds the deep pass with int8 attention
 (`.\build.ps1 -MkFlags "-DMK_MAXD=16 -DMK_ATT_I8=1"` on Windows). ptxas peaked at 27.0 GiB in 17 minutes. With
-`MK_ATT_I8=1` its greedy output at 0, 7 and 15 drafts matched an earlier deep build of this branch with int8 attention,
+`MK_ATT_I8=1` its greedy output at 0, 7 and 15 drafts matched an earlier deep build with int8 attention,
 and with the variable unset it matched the deep build (2026-11-03). Speed: [below](#speed).
 
 ## Speed
@@ -90,7 +90,7 @@ build of the same session.
 | Build | Drafts | Short prompts | vs default | After a 40.5k-token prompt | vs default |
 |---|---|---|---|---|---|
 | v2026.11.01's engine (default build) | 7 | 155.9 tok/s | -5.2% | 115.9 tok/s | -5.4% |
-| **this release, default build** | 7 | **164.4 tok/s** | | **122.5 tok/s** | |
+| **v2026.11.03, default build** | 7 | **164.4 tok/s** | | **122.5 tok/s** | |
 | deep pass | 15 | 168.8 tok/s | +2.7% | 121.9 tok/s | -0.5% |
 | int8 attention (`MK_ATT_I8=1`) | 7 | 159.9 tok/s | -2.7% | 124.2 tok/s | +1.4% |
 | *second session:* default build | 7 | 165.0 tok/s | | 122.1 tok/s | |
@@ -98,7 +98,7 @@ build of the same session.
 | deep pass | 15 | 170.1 tok/s | +3.1% | 122.2 tok/s | +0.1% |
 | deep pass and int8 attention | 15 | 163.4 tok/s | -1.0% | 124.3 tok/s | +1.8% |
 
-- **The default build** of this release decodes 5.5% faster on short prompts and 5.7% faster after the 40.5k-token
+- **The default build** of v2026.11.03 decodes 5.5% faster on short prompts and 5.7% faster after the 40.5k-token
   prompt than v2026.11.01's engine, and reads that prompt in 22.6 s instead of 23.3 s. Every experimental build reads it
   in the same 22.5-22.8 s: neither option changes prompt processing.
 - **The deep pass** gains on short prompts (+2.7% and +3.1%); after the 40.5k-token prompt it runs at the default
@@ -148,9 +148,8 @@ each one. This is a tool for tuning, not a faster build: on an RTX 3090 no setti
 | `MK_L2_MTP_R` | `12` | `128` | lines per row of a block's first 32 rows in the MTP's other phases |
 | `MK_L2_MTP_KEEP` | `0` | `1` | `1`: the MTP's prefetches go out `evict_last`, to keep those lines in L2 for the next draft step, which reads the same weights |
 
-`0` turns a budget off. A budget larger than a matrix holds stops at the end of what that prefetch reads. The values
-beyond the constants' old reach are the point: one prefetched unit per item, or one line per thread, was all a 6 MB L2
-could use.
+`0` turns a budget off. A budget larger than a matrix holds stops at the end of what that prefetch reads. The ranges
+reach far past the defaults on purpose: a 6 MB L2 uses about one prefetched unit per item, or one line per thread.
 
 Attention deals at most 80 items (`attn_dims`, 4 KV heads x 20 chunks), so a GPU with more than 80 SMs has blocks
 without an item at every context: at least 48 of them with 128 SMs, at least 2 with 82. That is why `MK_L2_ATTN_CTX` may
@@ -199,8 +198,8 @@ question.
 
 The [v2026.11.04-l2tune pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune) is this build for Windows, so
 this takes no compiler: `scripts/l2_sweep.py` needs Python, the build's CLI and the GPU to itself. On an RTX 40 card an sm_86
-build runs the same code as an sm_89 one: with CUDA 13.2.2 all 157 code sections of this build came out byte-identical
-for the two architectures (2026-11-04), and only the ELF header's architecture differs.
+build runs the same code as an sm_89 one: with CUDA 13.2.2 all 157 code sections of this build are byte-identical for
+the two architectures, and only the ELF header's architecture differs.
 
 ```
 python scripts/l2_sweep.py -m <gguf>                  # 7 settings, about 25 minutes
