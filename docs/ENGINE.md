@@ -438,7 +438,7 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
   positions of one KV head (6 q heads x 16 rows); two warps per q head split S by key positions and P V by head-dim
   halves, so 12 warps keep 64 fp32 accumulators each and K / V of the next phase load during the MMAs. P V accumulates
   in fp16 per 32-position tile, then in fp32. The q-tiles of the last, partial wave are split along the keys and merged.
-  With the q8 cache (default), Q K^T runs on int8 tensor cores straight from the cache (`pk_attn8`): Q is quantized per
+  With the q8 cache (default), Q K^T runs on int8 tensor cores straight from the cache (`pk_attn9`): Q is quantized per
   32 dims like the cache, each 32-dim block's int32 partial is scaled by q scale x k scale, the raw q8 K / V tiles
   stream through a cp.async ring and V is converted for the next tile while the current one computes
   (84 TFLOPS-equivalent against the fp16 form's 59 in the microbenchmark at 100K; attention of a 101.6K-token prompt
