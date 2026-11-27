@@ -1183,11 +1183,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     mem_mark("decode act bufs, conv, kvgb");
     hb.dstate = dalloc<float>((size_t) 48 * NVH * 128 * 128);
     mem_mark("GDN recurrent state");
-    // stock2 switches: K8 MK_K8 (bits, prefill, exact: 1 pk_ab on a second stream, 2 pk_norm_quant reads x once,
-    // 4 pk_dn_prep MK_K8_NT tokens per block)
-    k8 = getenv("MK_K8") ? atoi(getenv("MK_K8")) : MK_K8_DEF;
-    if (const char * e = getenv("MK_K8_NT")) k8_nt = atoi(e) == 8 ? 8 : 4;
-    if (mk_verbose()) fprintf(stderr, "[mk] stock2: K8 %d (nt %d)\n", k8, k8_nt);
+    // MK_K8 bit 1 (prefill, exact): pk_ab2 on a second stream; its other bits are ignored
+    if (const char * e = getenv("MK_K8")) k8_ab = (atoi(e) & 1) != 0;
+    if (mk_verbose()) fprintf(stderr, "[mk] stock2: K8 bit 1 %d\n", (int) k8_ab);
     {
         // [name, default, largest]: past what a matrix holds the loops stop at its end, so the largest values mean "all"
         struct L2Env { const char * name; int * v; int def, hi; };

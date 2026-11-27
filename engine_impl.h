@@ -679,10 +679,9 @@ struct MKEngine::Impl {
     void gemm_glu(const Mat & g, const Mat & u, int ntok);
     // V2: a gate / up pair of different types (or layouts) as one mixed-type fused launch, pf::mmh<TG, true, NB, LG, TU, LU>
     // (warps 0-3 gate rows, 4-7 up rows, each half its own type): the same products, sums and silu * up as the two GEMMs +
-    // pk_glu, so bit-identical, without the fp32 y0 / y1 round trip (y1 can then shrink, pf_init). MK_PF_GLU_MIX=0: off.
+    // pk_glu, so bit-identical, without the fp32 y0 / y1 round trip (y1 can then shrink, pf_init).
     // The pairs of UD-Q4_K_XL (gate / up; main layers are in the wv layout except Q3_K); any other pair takes the two-GEMM
     // path.
-    bool glu_mix_on = !(getenv("MK_PF_GLU_MIX") && atoi(getenv("MK_PF_GLU_MIX")) == 0);
     template <int TG, int LG, int TU, int LU> void mmh_attr_mix() { mkl::pf_mmh_mix_attr<TG, LG, TU, LU>(); }
     template <int TG, int LG, int TU, int LU> void mmh_launch_mix(int nrt, const pf::WMat & Wg, const pf::WMat & Wu, int ntok, const pf::Out & O) {
         mkl::pf_mmh_mix<TG, LG, TU, LU>(pf_nb(ntok, nrt), nrt, &Wg, &Wu, hp.xh, ntok, &O);
@@ -695,14 +694,14 @@ struct MKEngine::Impl {
     struct PfEv { const char * cat; cudaEvent_t a, b; };
     std::vector<PfEv> pf_ev;
     bool pf_prof = getenv("MK_PF_PROFILE") != nullptr;
-    // K8 (MK_K8 bits, read at init): 1 pk_ab on pf_s2 (after pf_e0 = the layer's pk_norm_quant; pk_dn_prep waits for
-    // pf_e1 = pk_ab), 2 pk_norm_quant1, 4 pk_dn_prep_t
-    int k8 = MK_K8_DEF;
+    // MK_K8 bit 1 (read at init): pk_ab2 on pf_s2 (after pf_e0 = the layer's pk_norm_quant1; pk_dn_prep_t waits for
+    // pf_e1 = pk_ab2)
+    bool k8_ab = false;
     cudaStream_t pf_s2 = nullptr;
     cudaEvent_t pf_e0 = nullptr, pf_e1 = nullptr;
+    // pk_norm_quant1 / pk_dn_prep_t over the chunk's T rows
     void pf_norm_quant(const float * src, const float * w, int T);
     void pf_dn_prep(int T, int n, int dl, const LayerW & W);
-    int k8_nt = MK_K8_NT; // (MK_K8_NT env: 4 or 8)
     template <class F> void pf_time(const char * cat, F f) {
         if (!pf_prof) { f(); return; }
         // MK_PF_PROFILE=2: idempotent kernels are timed alone (5 repeats, min)

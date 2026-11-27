@@ -45,7 +45,7 @@ int MKEngine::Impl::pf_cap_eff(bool ring_ck, int kvrc) const {
 // loader compares the two after pf_init when MK_RESERVE_EARLY is on)
 size_t MKEngine::Impl::pf_scratch_bytes(int cap, bool ex) {
     bool all_fused = true;
-    for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || (glu_mix_on && glu_mix(hw.L[L].fg, hw.L[L].fu, 0));
+    for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);
     const bool y1full = getenv("MK_PF_Y1") && atoi(getenv("MK_PF_Y1")) == 1;
     const size_t c = cap;
     return c * D * 4 * 2 + c * 4 + c * 2 * D * 2 + c * FF * 2 + c * (all_fused ? QG : FF) * 4 +
@@ -95,7 +95,7 @@ void MKEngine::Impl::pf_init() {
     hp.xh = dalloc<__half>((size_t) cap * 2 * D); // GEMM inputs: K = D, VD (attention / delta-net out) or 2 D (MTP eh)
     hp.xh2 = dalloc<__half>((size_t) cap * FF);
     bool all_fused = true;
-    for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || (glu_mix_on && glu_mix(hw.L[L].fg, hw.L[L].fu, 0));
+    for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);
     // y0: [cap][FF] for the two-GEMM gate / up path (gate's output); every pair fused: QG, the most its other users need
     y0_floats = (size_t) cap * (all_fused ? QG : FF);
     hp.y0 = dalloc<float>(y0_floats);
@@ -154,17 +154,16 @@ void MKEngine::Impl::pf_init() {
         if (const char * e = getenv("MK_EXACT_SPLIT")) ex_split = atoi(e) != 0;
         mkl::pk_attn8_exa_attr();
     }
-    // MK_PFX (bits, each a non-default variant): 1 pf_fork off, 2 pk_dn_scan (no pk_dn_tri / pk_dn_scan4), 4 pk_ab
-    // after the DN in-projection join (not before it), 8 attention k on pf_s2 and v on pf_s3 next to q (not k then q on
-    // stream 0, v on pf_s2), 16 pk_ab (not pk_ab2), 64 pk_attn8 (not pk_attn9), 128 pk_conv_ring's float loop (not
-    // float4), 256 pk_attn2_comb with 12 rows per warp (not one)
+    // MK_PFX (bits, each a non-default variant): 1 pf_fork off, 4 pk_ab2 after the DN in-projection join (not before
+    // it), 8 attention k on pf_s2 and v on pf_s3 next to q (not k then q on stream 0, v on pf_s2), 64 pk_attn8 (not
+    // pk_attn9), 256 pk_attn2_comb with 12 rows per warp (not one)
     if (const char * e = getenv("MK_PFX")) pfx_bits = atoi(e);
     mkl::pk_attn_old = pfx_bits & 64 ? 1 : 0;
     pf_fork = !(pfx_bits & 1);
 #if MK_PF_INFCHK
     pf_fork = false; // (chk_set's site / layer are stream-ordered on stream 0)
 #endif
-    if ((k8 & 1) || pf_fork) { // MK_K8 bit 1: pk_ab's stream; pf_fork: the side GEMMs' (non-blocking: ordered only by events)
+    if (k8_ab || pf_fork) { // MK_K8 bit 1: pk_ab2's stream; pf_fork: the side GEMMs' (non-blocking: ordered by events)
         CK(cudaStreamCreateWithFlags(&pf_s2, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&pf_e0, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&pf_e1, cudaEventDisableTiming));
@@ -421,7 +420,7 @@ void MKEngine::Impl::gemm_glu(const Mat & g, const Mat & u, int ntok) {
             default: break;
         }
     }
-    if (glu_mix_on && glu_mix(g, u, ntok)) return;
+    if (glu_mix(g, u, ntok)) return;
     gemm(g, ntok, hp.y0, g.N, pf::OUT_STORE);
     gemm(u, ntok, hp.y1, u.N, pf::OUT_STORE);
     mkl::pk_glu(ntok, hp.y0, hp.y1, hp.xh2, g.N);
@@ -448,18 +447,10 @@ if (g.type == TG && gl == LG && u.type == TU && ul == LU) {                     
     return false;
 }
 
-void MKEngine::Impl::pf_norm_quant(const float * src, const float * w, int T) {
-    if (k8 & 2) mkl::pk_norm_quant1(T, src, w);
-    else mkl::pk_norm_quant(T, src, w);
-}
+void MKEngine::Impl::pf_norm_quant(const float * src, const float * w, int T) { mkl::pk_norm_quant1(T, src, w); }
 
 void MKEngine::Impl::pf_dn_prep(int T, int n, int dl, const LayerW & W) {
-    if (k8 & 4) {
-        if (k8_nt == 8) mkl::pk_dn_prep_t<8>(T, n, dl, W.conv, W.dt, W.A);
-        else mkl::pk_dn_prep_t<4>(T, n, dl, W.conv, W.dt, W.A);
-    } else {
-        mkl::pk_dn_prep(T, n, dl, W.conv, W.dt, W.A);
-    }
+    mkl::pk_dn_prep_t<4>(T, n, dl, W.conv, W.dt, W.A);
 }
 
 void MKEngine::Impl::pf_report() {
@@ -621,18 +612,15 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 pf_time("attn_out", [&] { mkl::pk_attn_out(T, L / 4); });
                 pf_time("gemm_attn_o", [&] { gemm(W.o, T, hp.x, D, pf::OUT_ADD); });
             } else {
-                // MK_K8 bit 1: pk_ab (reads x and rs, writes ab: only pk_dn_prep reads it) on pf_s2 next to the GEMMs, which
-                // read xh; pk_dn_prep waits for it. (MK_PF_PROFILE: in order on stream 0, so it is timed alone.)
-                // pf_fork: the gate GEMM (y1, read by pk_dn_out) on pf_s2 too, after pk_ab if that is there, next to qkv (y0)
-                // pk_ab (unless MK_K8 bit 1) on stream 0 before the join (MK_PFX bit 4: after it). The gate GEMM's blocks
-                // are dispatched behind qkv's and finish last; pk_ab's blocks fill the gate's last wave, else ~45 us of
-                // idle GPU per layer (the cross-stream event wait)
-                const bool k8a = (k8 & 1) && pf_s2 && !pf_prof;
+                // MK_K8 bit 1: pk_ab2 (reads x and rs, writes ab: only pk_dn_prep_t reads it) on pf_s2 next to the
+                // GEMMs, which read xh; pk_dn_prep_t waits for it. (MK_PF_PROFILE: in order on stream 0, so it is
+                // timed alone.) pf_fork: the gate GEMM (y1, read by pk_dn_out) on pf_s2 too, after pk_ab2 if that is
+                // there, next to qkv (y0); pk_ab2 (unless MK_K8 bit 1) on stream 0 before the join (MK_PFX bit 4: after
+                // it). The gate GEMM's blocks are dispatched behind qkv's and finish last; pk_ab2's blocks fill the
+                // gate's last wave, else ~45 us of idle GPU per layer (the cross-stream event wait)
+                const bool k8a = k8_ab && pf_s2 && !pf_prof;
                 const bool abj = !k8a && !(pfx_bits & 4);
-                auto ab = [&](cudaStream_t st) { // (MK_PFX bit 16: pk_ab, else pk_ab2: the same values)
-                    if (pfx_bits & 16) mkl::pk_ab(W.ab, W.abq, W.abd, W.attn_norm, T, st);
-                    else mkl::pk_ab2(W.ab, W.abq, W.abd, W.attn_norm, T, st);
-                };
+                auto ab = [&](cudaStream_t st) { mkl::pk_ab2(W.ab, W.abq, W.abd, W.attn_norm, T, st); };
                 if (k8a || fk) {
                     CK(cudaEventRecord(pf_e0, 0));
                     CK(cudaStreamWaitEvent(pf_s2, pf_e0, 0));
@@ -655,7 +643,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 pf_time("dn_prep", [&] {
                     pf_dn_prep(T, n, dl, W);
                     for (int j = 0; j < sn; j++) mkl::pk_ck_conv(n, sp[j], dl, stg_conv(sg[j]));
-                    mkl::pk_conv_ring(T, n, dl, pfx_bits & 128);
+                    mkl::pk_conv_ring(T, n, dl);
                 });
                 pf_time("dn_scan", [&] {
                     // The scan is split only at points of its 32-token grid, which changes no arithmetic: the state
@@ -663,17 +651,16 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                     // ck_at) is computed on the side: a scan of the rows from the grid point before it, from the
                     // state there, into its staging slot (= what a prefill ending at it computes); the main scan
                     // then rewrites those rows' y2.
-                    // MK_PFX bit 2 off: the per-chunk matrices that do not depend on the state come from pk_dn_tri (all
-                    // chunks at once, into y0: free from pk_conv_ring to the next GEMM) and pk_dn_scan4 runs the state
-                    // recurrence. Pieces on the 32-token grid ending at T only: the off-grid side scan pads its last chunk
-                    // at te, so it keeps pk_dn_scan (same arithmetic either way).
+                    // The per-chunk matrices that do not depend on the state come from pk_dn_tri (all chunks at
+                    // once, into y0: free from pk_conv_ring to the next GEMM) and pk_dn_scan4 runs the state
+                    // recurrence. Pieces on the 32-token grid ending at T only: the off-grid side scan pads its last
+                    // chunk at te, so it keeps pk_dn_scan (same arithmetic either way).
                     float * live = hb.dstate + (size_t) dl * CK_SL;
                     const float * in = live;
-                    __half * tri = pfx_bits & 2 ? nullptr : reinterpret_cast<__half *>(hp.y0);
-                    if (tri) mkl::pk_dn_tri(T, tri);
+                    __half * tri = reinterpret_cast<__half *>(hp.y0);
+                    mkl::pk_dn_tri(T, tri);
                     auto scan = [&](int nt, int ts, const float * a, float * b) {
-                        if (tri) mkl::pk_dn_scan4(nt, ts, a, b, tri);
-                        else mkl::pk_dn_scan(nt, ts, a, b);
+                        mkl::pk_dn_scan4(nt, ts, a, b, tri);
                     };
                     int t = 0;
                     for (int j = 0; j < sn; j++) {
@@ -701,7 +688,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             pf_time("norm_quant", [&] { pf_norm_quant(hp.x, W.post_norm, T); });
             // (profile: mixed-type fused gate / up pairs are reported as gemm_ffn_gum, pairs that run as two GEMMs +
             // pk_glu as gemm_ffn_gu2)
-            pf_time(glu_fused(W.fg, W.fu) ? "gemm_ffn_gu" : glu_mix_on && glu_mix(W.fg, W.fu, 0) ? "gemm_ffn_gum" : "gemm_ffn_gu2",
+            pf_time(glu_fused(W.fg, W.fu) ? "gemm_ffn_gu" : glu_mix(W.fg, W.fu, 0) ? "gemm_ffn_gum" : "gemm_ffn_gu2",
                     [&] { gemm_glu(W.fg, W.fu, T); });
             pf_time("gemm_ffn_down", [&] { gemm(W.fd, T, hp.x, D, pf::OUT_ADD, 0, hp.xh2); });
         }
