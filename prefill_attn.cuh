@@ -650,7 +650,7 @@ __device__ __forceinline__ void a8_issue(uint8_t * st, const int8_t * Kq, const 
 // K scales of tile rows kb ..: thread t = tid - 256 (warps 8 - 11, which have no third a8_cv_v / V chunk) loads the fp16
 // pair of position t >> 2, blocks 2 (t & 3) and 2 (t & 3) + 1 as raw bits (rows of 16 B: 4-B aligned); a8_st_ks converts
 // them and stores them transposed as fp32. The conversion sits at the store, a tile later: converting right after the
-// load stalled warps 0 - 7 on the load's latency before the S MMAs of every tile (and warps 8 - 11 at the next barrier).
+// load stalls warps 0 - 7 on the load's latency before the S MMAs of every tile (and warps 8 - 11 at the next barrier).
 constexpr int A8_KST = A2_NT - 4 * A2_K; // first thread of the K-scale loads
 __device__ __forceinline__ unsigned a8_ld_ks(const __half * Ks, int kb, int np) {
     const int t = (int) threadIdx.x - A8_KST, p = t >> 2;
@@ -686,7 +686,7 @@ __device__ __forceinline__ void a8_cv_v(const uint8_t * st, __half * sV, int k, 
 // scores in log2 units: log2 e is folded into the Q scales, P = exp2(s - m)
 constexpr float A8_L2E = 1.4426950408889634f;
 // exp2f(x), or v where the row maximum mn is still -inf (x is NaN there): computed unconditionally, then selected. The
-// ternary `mn == -inf ? v : exp2f(x)` compiled to a branch (BSSY / BRA / BSYNC) around every pair of exp2f; same values
+// ternary `mn == -inf ? v : exp2f(x)` compiles to a branch (BSSY / BRA / BSYNC) around every pair of exp2f; same values
 __device__ __forceinline__ float a8_ex2(float x, float mn, float v) {
     const float e = exp2f(x);
     return mn == -INFINITY ? v : e;
@@ -1285,11 +1285,10 @@ __device__ __forceinline__ void a9_k_rows(uint8_t * st, int r0, unsigned on) {
     }
 }
 
-// pk_attn9's exact critical-path variants (wave 6, notes r1108prof/wave6/pfattn6.md section 5, code/pf6.md): compile-time; the
-// default A9_RS 1, A9_CP 1, A9_EX 2 (A9F 67: prefill attention -4.5% at 101k q8_0 / D, real prompt); -DA9_RS=0 -DA9_CP=0 -DA9_EX=0
-// (A9F 0) = 1ecb507's kernel, SASS for SASS. The engine instantiates A9F = A9_FLAGS; bench/attn_bench also builds A9F = 0 (and A9_TV's
-// values) to time them in one process. Every variant keeps each output's floating-point operations, operands and order (exactness
-// notes at each site).
+// pk_attn9's exact critical-path variants: compile-time; the default A9_RS 1, A9_CP 1, A9_EX 2 (A9F 67: prefill attention -4.5%
+// at 101k q8_0 / D, real prompt); -DA9_RS=0 -DA9_CP=0 -DA9_EX=0 (A9F 0) = the kernel without them, SASS for SASS. The engine
+// instantiates A9F = A9_FLAGS; bench/attn_bench also builds A9F = 0 (and A9_TV's values) to time them in one process. Every
+// variant keeps each output's floating-point operations, operands and order (exactness notes at each site).
 // A9_RS 1 (A9F 1): half 1's row-sum chain (LDS, adds, two shuffle rounds, l update) in every warp, without a branch, inside the
 // P V block; the result is kept by half 1 only. A9_CP bit 1 (A9F 2): the fast-path copies spread over the S loop instead of all
 // at the barrier; bit 2 (A9F 4): a copy's source = its slot's base + tile offset x stride (one IMAD.WIDE into a fresh pair), no
