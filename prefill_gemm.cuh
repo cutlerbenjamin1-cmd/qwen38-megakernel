@@ -871,8 +871,8 @@ __global__ void __launch_bounds__(256, 1)
         step(st + 1, std::integral_constant<int, 1>(), fb, fa);
     }
     // OUT_ADD: the y elements this thread adds to in the store loop below, loaded here (they do not depend on the tile), so
-    // their latency overlaps the last conversions and the staging through se. The loop loaded each one right before its
-    // add, behind the previous iteration's store: one exposed load latency per iteration (16 at NB = 128)
+    // their latency overlaps the last conversions and the staging through se. A load right before its add would wait
+    // behind the previous iteration's store: one exposed load latency per iteration (16 at NB = 128)
     constexpr int EIT = GLU ? 1 : NB * BM / 4 / 256;
     static_assert(GLU || NB * BM / 4 % 256 == 0, "epilogue: whole float4 iterations per thread");
     float4 yo[EIT];
@@ -920,8 +920,8 @@ __global__ void __launch_bounds__(256, 1)
                 *reinterpret_cast<float4 *>(uf + 4 * m) = *reinterpret_cast<const float4 *>(gp + BM / 2 + 4 * m);
             }
             __align__(16) __half hv[16];
-            // the 16 denominators first: each division below branches to its slow path (FCHK), which kept the next
-            // element's expf behind it (one latency chain per element); the same expressions per element
+            // the 16 denominators first: each division below branches to its slow path (FCHK), which would keep the
+            // next element's expf behind it (one latency chain per element); the same expressions per element
             float den[16];
 #pragma unroll
             for (int e = 0; e < 16; e++) den[e] = 1.0f + expf(-gf[e]);
