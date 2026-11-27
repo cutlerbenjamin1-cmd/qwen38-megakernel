@@ -330,8 +330,8 @@ class GateHttpTests(_GateCase):
                 return out, False
 
     def test_a_post_without_a_route_is_answered_before_its_body(self) -> None:
-        # (a keyless POST /health was authorized, its body read and charged to MK_MAX_INFLIGHT_MB, then a 404: three
-        # stalled uploads of 128 MB made every keyed POST a 503)
+        # (a POST no route takes is answered unread: were its body read and charged to MK_MAX_INFLIGHT_MB first, three
+        # stalled uploads of 128 MB would make every keyed POST a 503)
         srv, http_ = self.gated(api_key="k")
         budget, charged = http_.httpd.bodies, []
         real = budget.charge
@@ -368,11 +368,11 @@ class GateHttpTests(_GateCase):
         self.assertEqual(srv.eng.calls, [])
         st, _, _ = self.ask(http_, "POST", "/v1/chat/completions", [("Host", "127.0.0.1"), ("x-api-key", "k")], self.CHAT)
         self.assertEqual((st, budget.used), (200, 0))
-        self.assertEqual(sum(charged), len(self.CHAT))  # (a route's body is read and charged as before)
+        self.assertEqual(sum(charged), len(self.CHAT))  # (a route's body is read and charged)
 
     def test_framing_headers_a_proxy_may_read_otherwise_are_refused(self) -> None:
         # (behind a reverse proxy: the stdlib parser drops a malformed line and every header after it, and str.strip()
-        # took a VT / NBSP from Transfer-Encoding and Content-Length; the old code ran each of these requests)
+        # takes a VT / NBSP off Transfer-Encoding and Content-Length)
         srv, http_ = self.gated()
         h = b"Host: 127.0.0.1\r\n"
         inner = b"GET /v1/models HTTP/1.1\r\n" + h + b"\r\n"  # (a second request as the body)
@@ -526,7 +526,7 @@ class ConnectionTests(_GateCase):
                 h.wfile.close()
 
     def test_a_stream_its_client_stopped_reading_ends_after_the_write_timeout(self) -> None:
-        # (no MK_TIMEOUT_S here, the tests' handler has none: before, the stalled write held the engine forever)
+        # (no MK_TIMEOUT_S here, the tests' handler has none: STREAM_WRITE_S alone frees the engine)
         eng = base._ScriptEngine(["y" * (1 << 18)] * 400)  # (100 MB of events: the socket buffers fill)
         srv, http_ = self.serve(eng, 1024)
         self.assertEqual(self.mk.STREAM_WRITE_S, 60)
@@ -545,8 +545,8 @@ class ConnectionTests(_GateCase):
             self.assertEqual(http_.post({"messages": [{"role": "user", "content": "next"}], "max_tokens": 2})[0], 200)
 
     def test_a_reply_head_its_client_does_not_read_times_out(self) -> None:
-        # (the status line and headers went out with the stdlib's write, under MK_TIMEOUT_S or none: a stream's head
-        # waited there with the engine held, behind replies its client had not read. OPTIONS replies are heads only)
+        # (a head is a timed write too: under MK_TIMEOUT_S alone, or none, a stream's head would wait there with the
+        # engine held, behind replies its client has not read. OPTIONS replies are heads only)
         _, http_ = self.serve(base._ScriptEngine(["ok"]))
         real = self.mk.GatedHandler.setup
 
@@ -587,8 +587,8 @@ class ConnectionTests(_GateCase):
         self.assertEqual(http_.post({"messages": [{"role": "user", "content": "next"}], "max_tokens": 2})[0], 200)
 
     def test_a_client_that_reads_a_little_now_and_then_counts_as_gone(self) -> None:
-        # (the limit was per write: a client that let the next write through before each timeout held the engine for
-        # as long as it kept that up)
+        # (the wait adds up over the reply: with a limit per write, a client that let the next write through before each
+        # timeout would hold the engine for as long as it kept that up)
         eng = base._ScriptEngine(["a"], eog=False)
         srv, http_ = self.serve(eng, 1 << 20)
         body = {"messages": [{"role": "user", "content": "long"}], "max_tokens": 1 << 19, "stream": True}
@@ -670,7 +670,7 @@ class SurrogateTests(_GateCase):
             self.assertEqual(fix(raw, parsed)[1], 0)
         body, n = fix(b'"\\udcff"', {"\ud800": 1, "\udfff": {"x": "\udcff"}, "k": [2]})
         self.assertEqual((body, n), ({"\ufffd": {"x": "\ufffd"}, "k": [2]}, 3))  # (two keys become one: the last value)
-        # nested deeper than json.dumps goes (it recurses: the body was left as it was, a 500 later)
+        # nested deeper than json.dumps goes (a recursive walk would fail there, the body left as it is: a 500 later)
         deep = "\udcff"
         for i in range(100000):
             deep = [deep] if i % 2 else {"\ud800": deep}
@@ -682,8 +682,8 @@ class SurrogateTests(_GateCase):
         self.assertEqual(node, "\ufffd")
 
     def test_fix_surrogates_holds_no_second_copy(self) -> None:
-        # (the body was serialized and parsed again: about as much memory as the parse, which MK_MAX_INFLIGHT_MB does not
-        # count; 24 bytes per body byte for [[],[],...])
+        # (serializing and parsing the body again costs about as much memory as the parse, which MK_MAX_INFLIGHT_MB does
+        # not count; 24 bytes per body byte for [[],[],...])
         raw = b'{"c": "\\ud800", "x": [' + b"[]," * 700000 + b"[]]}"
         body = json.loads(raw)
         tracemalloc.start()
@@ -724,7 +724,7 @@ class SurrogateTests(_GateCase):
             self.assertIn(f"<|im_start|>user\n{want}<|im_end|>", json.loads(out)["prompt"])
 
     def test_streams_that_echo_a_lone_surrogate_are_valid(self) -> None:
-        # (a Responses stream echoes metadata in response.created: it failed to encode, and so did response.failed)
+        # (a Responses stream echoes metadata in response.created and response.failed: unreplaced, it fails to encode)
         _, http_ = self.serve(base._ScriptEngine(["ok"]))
         body = {"input": "hi", "stream": True, "max_output_tokens": 3, "metadata": {"k": "\udcff"}}
         raw = http_.raw(base._request(body).replace(b"/v1/chat/completions", b"/v1/responses"), until=b"0\r\n\r\n")
@@ -740,8 +740,8 @@ class SurrogateTests(_GateCase):
         self.assertEqual(json.loads(events[-1])["type"], "message_stop")
 
     def test_an_error_after_a_stream_started_closes_the_connection(self) -> None:
-        # (the replacement off: a Responses stream echoes metadata in response.created, which then failed to encode, and
-        # so did response.failed: the 500 went out inside the open chunked body)
+        # (the replacement off: a Responses stream echoes metadata in response.created, which then fails to encode, and
+        # so does response.failed: a 500 would go out inside the open chunked body)
         srv, http_ = self.serve(base._ScriptEngine(["ok"]))
         body = {"input": "hi", "stream": True, "max_output_tokens": 3, "metadata": {"k": "\udcff"}}
         req = base._request(body).replace(b"/v1/chat/completions", b"/v1/responses")
@@ -755,8 +755,8 @@ class SurrogateTests(_GateCase):
 
     def test_lone_surrogates_inside_tool_call_arguments(self) -> None:
         # (a lone surrogate's escape inside JSON text in a string, a history call's arguments, is text to the body's
-        # replacement, and json.loads made a lone surrogate of it: the tokenizer's UTF-8 encode failed, a 500 on every
-        # turn that carried the call; one in a JSON parameter the model wrote made the stream's tool-call event fail)
+        # replacement, and json.loads makes a lone surrogate of it: a 500 from the tokenizer's UTF-8 encode on every
+        # turn that carries the call; in a JSON parameter the model writes, a failed tool-call event in the stream)
         class Utf8Engine(base._ScriptEngine):
             def tokenize(self, text):
                 text.encode()  # (mk_engine's: a lone surrogate raises)
@@ -973,7 +973,7 @@ class RequestLimitTests(_GateCase):
                          (self.mk.MAX_INFLIGHT_MB, self.mk.MAX_CONNECTIONS, self.mk.REQUEST_TIMEOUT_S))
 
     def test_props_with_a_setting_that_is_no_integer(self) -> None:
-        # (main() checks MK_IMAGE_MAX_PIXELS only with --mmproj: without, every /props was a 500)
+        # (main() checks MK_IMAGE_MAX_PIXELS only with --mmproj: without, a bad value must not make /props a 500)
         srv, http_ = self.serve(base._ScriptEngine(["ok"]))
         err = io.StringIO()
         with mock.patch.dict(os.environ, {"MK_IMAGE_MAX_PIXELS": "lots", "MK_CK_SLOTS": "8x"}), \
@@ -1006,7 +1006,7 @@ class RequestLimitTests(_GateCase):
 
 
 class BadFieldTests(_GateCase):
-    """fields that used to end in a 500 with a Python exception's text, or in another meaning: a 400, the engine not called"""
+    """fields that would end in a 500 with a Python exception's text, or in another meaning: a 400, the engine not called"""
 
     MSG = '"messages": [{"role": "user", "content": "hi"}]'
     BIG = "1" + "0" * 400  # (valid JSON and under the digit limit; past a float's range)
@@ -1050,7 +1050,7 @@ class BadFieldTests(_GateCase):
                          f'"tool_calls": {calls}}}]}}', b"tool_calls")
 
     def test_tool_schemas_are_checked_before_the_prompt_runs(self) -> None:
-        # (the reply's tool-call parser read them only after the prefill: a 500 that had spent it, and parked the live
+        # (the reply's tool-call parser reads them only after the prefill: a 500 there would spend it, and park the live
         # conversation for it)
         for tools in ('["x"]', '[null]', '[{"type": "function", "function": "f"}]', '[{"type": "function", "function": null}]',
                       '[{"type": "function", "function": {"name": "t", "parameters": "oops"}}]',
@@ -1124,8 +1124,8 @@ class ConsoleInputTests(_GateCase):
         self.assertNotIn("\x1b", err.getvalue())
 
     def test_a_clients_text_stays_on_its_log_line(self) -> None:
-        # (tab and newline are let through for tracebacks: a 4xx message forged a console line, and a path or a method
-        # of any length went to the console whole)
+        # (the console lets tab and newline through for tracebacks: unescaped, a 4xx message would forge a console line,
+        # and a path or a method of any length would go to the console whole)
         srv, http_ = self.gated(api_key="k")
         forged = "\n[mk-server] 12:00:00 #7 reply: forged\tline\N{LINE SEPARATOR}"
         h = [("Host", "127.0.0.1"), ("x-api-key", "k"), ("Content-Type", "application/json")]
@@ -1276,7 +1276,7 @@ class ContentSpecialsTests(base._HttpCase):
         t0 = time.monotonic()
         with self.assertRaises(self.mk.BadRequest) as cm:
             lit.render(body)
-        self.assertLess(time.monotonic() - t0, 5)  # (one scan per candidate: 65,534 x 1M characters took far longer)
+        self.assertLess(time.monotonic() - t0, 5)  # (one scan per candidate, 65,534 x 1M characters, takes far longer)
         self.assertIn("private-use", str(cm.exception))
         http_ = base._Http(self.mk, lit)
         self.addCleanup(http_.close)
@@ -1473,7 +1473,7 @@ class EngineTokenizeTests(unittest.TestCase):
         self.assertEqual(caps, [4016, 1 << 20, 2 << 20])
 
     def test_a_piece_longer_than_the_first_buffer_is_read_again(self) -> None:
-        # (it was cached empty: a token whose text passes 256 bytes would never be emitted)
+        # (cached empty, a token whose text passes 256 bytes would never be emitted)
         e, _ = self.engine()
         e._pieces = {}
         texts, caps = {1: b"x" * 1000, 2: b"ab"}, []

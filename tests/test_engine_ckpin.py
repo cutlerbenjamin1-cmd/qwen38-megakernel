@@ -92,7 +92,7 @@ class _PinEngine(side._SideEngine):
 
 
 class _OldEngine(_PinEngine):
-    """a library without mk_ck_pin (the deployed DLLs): the server must not call it"""
+    """a library without mk_ck_pin (an older build): the server must not call it"""
 
     ck_pins = False
 
