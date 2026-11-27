@@ -415,14 +415,6 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts), t
 | `MK_K8_NT` | `4` | tokens per block for `MK_K8` bit 4: 4 or 8 (8 is slower) | same | option |
 | `MK_PFX` | `0` | prefill launch order and kernels, bits (each set bit selects a non-default variant): `1` no side streams for a layer's independent GEMMs (the delta-net gate next to qkv, attention k / v next to q), `2` the delta-net scan without the `pk_dn_tri` pre-pass of its state-independent chunk matrices, `4` `pk_ab` after the in-projection join, `8` attention k and v both on side streams, `16` `pk_ab` instead of `pk_ab2` (the same values in fewer shared-memory loads), `64` `pk_attn8` instead of `pk_attn9` (the same values, more instructions per tile), `128` `pk_conv_ring` copying one float per thread and step (not ten float4 loads before the stores: 14.8 vs 3.4 us per delta-net layer at 1024 tokens), `256` `pk_attn2_comb` merging 12 rows per warp (not one row per warp: 45.8 vs 8.6 us per attention layer) | same | earlier path |
 
-### Decode kernels
-
-These switch single decode kernels back to an earlier form, for A/B measurements. All defaults are the served ones.
-
-| Variable | Default | What it does | Output | Status |
-|---|---|---|---|---|
-| `MK_DATTN` | `1` | `0`: the earlier, unpipelined decode attention for q8_0 layers (the pipelined one is +18.7% at 101.6k and +7.3% at 38k) | same | earlier path |
-
 ### Parallel slots (`--agents`)
 
 | Variable | Default | What it does | Output | Status |
@@ -484,6 +476,7 @@ warns at load when one is set.
 | `MK_K1` | `1` | `0`: the DeltaNet input projection dealt its alpha / beta items to warps 0-3 (+ 4) of every block, which also take a qkv / z tile (`1`: the block's warps with one tile fewer; with `MK_K2`, decode +0.98..+1.58%) | same |
 | `MK_K2` | `1` | `0`: the split-K residual combine loaded its partial sums token by token (`1`: `MK_K2_TB` tokens' loads together) | same |
 | `MK_K6` | `6` | the attention projection's items, bits: without `4` each Q8_0 k / v tile was one item (`4`: two 8-row items, 88.5 to 78.0 us per call); without `2` the items were dealt in contiguous runs per block (`2`: across the blocks, per cycle -0.04 ms at 16 rows, -0.06 at 8, -0.02 at 40k context) | same |
+| `MK_DATTN` | the pipelined decode attention for q8_0 layers (`attn_core_q8`) on chunks of more than one K / V tile | `0`: the earlier, unpipelined `attn_core_t` on every chunk (the pipelined one: decode +18.7% at 101.6k, +7.3% at 38k) | same |
 
 ## Compile-time flags
 
@@ -526,12 +519,6 @@ of them stops the build with an error that names it.
 | `MK_MTP_KVC` (the `-D`) | `1` | the K / V-only MTP catch-up rows compiled in; the `MK_MTP_KVC` environment variable turns them off at run time ([Speculation](#speculation-drafts)) | same |
 | `MK_WV_FMK` | `1` | Q4_K / Q5_K main-pass matrices fragment-ordered; `0`: tile-major whole blocks (decode -5.8% at 0 drafts, no gain at 4) | not checked |
 | `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (putting them there: per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) |
-| `MK_FFNA` | `7` | the wv phase tops: a per-block dealing table (`cDeal`, checked against the device formulas at load) and ffn_gu_wv's packed loop word, the ssq loads first, the meta-first fill. Its bit 8 (the table's dealing for dn_proj_wv / attn_proj_wv too) is not in the source: with it, their T = 8 instances spill | same |
-| `MK_WVREMAT` | `1` | dn_proj_wv / attn_proj_wv take the layer index and rebuild their loop state after each tile call (dn_proj_wv's range end from the dealing table), so only a packed word stays live across it, however ptxas allocates the rest | same |
-| `MK_SILUPAD` | `1` | ffn_gu_wv at T < 8: the padding columns feed silu a 1 (the division's fast path) instead of 0; the real columns are unchanged | same |
-| `MK_Q32N` | `1` | resid_wv / resid_ck_last's split-K combine: a batch's `q32_store` chains interleaved (`q32_store_n`) instead of one token after another | same |
-| `MK_FORMAL_SYNC` | `1` | the PTX memory model's fences and `__syncwarp`s at three hand-offs: lm_head's last-block ticket, the softmax groups' partials, resid's last arrival (the removed arm relied on the hardware's ordering there) | same |
-| `MK_K6_DEF` | `6` | the default of the `MK_K6` environment variable, whose served form is built in ([Former environment variables](#former-environment-variables)) | same |
 
 ### Engine -D flags
 
@@ -541,13 +528,16 @@ of them stops the build with an error that names it.
 | `MK_ATT_I8` | `0` | `0` | experiment build ([EXPERIMENTAL.md](EXPERIMENTAL.md#int8-decode-attention)): int8 Q K^T in the decode attention of the all-q8_0 slots, used when the environment variable `MK_ATT_I8=1` is set. One score helper serves every attention kernel, so draft depths and parallel slots stay exact with it; at 40.5k tokens of context attention took 12% less time per 8-row pass, 3-5 rows unchanged (2026-11-02). In active development and on the list for the served build; not part of it yet, its KL divergence gate is not settled | changes | experiment (in development) |
 | `MK_L2_TUNE` | `0` | `0` | experiment build ([EXPERIMENTAL.md](EXPERIMENTAL.md#l2-prefetch-budgets)): the L2 prefetch budgets read from the `MK_L2_*` environment variables, to tune them on a GPU with another L2 size. Without it the device code is unchanged. Hints only: no value changes a token. On an RTX 3090 no setting beat the defaults (2026-11-04) | same | experiment (in development) |
 | `MK_FD_NOINL` | `0x1c` | `0x1c` | bit mask of the token counts whose ffn_down rows run out of line (T 2-4); inline they spill and the phase runs 0.17-0.25 ms per pass slower | same | served |
-| `MK_W48X` | `1` | `1` | the decode attention of low-bit `MK_KV` slots with the cheaper K / V copies and expansion (`attn_core_q8m`, `attn_core_w48m`: the same staged bytes and partials); `0`: the earlier path. Compile-time because a run-time switch moves ptxas's register allocation | same | served |
-| `MK_W48X_Q8` | `0` | `0` | with `MK_W48X=1`: the all-q8_0 slots run those kernels too, instead of their own (no q8_0 instances in the build) | not checked | option |
 | `A9_RS`, `A9_CP`, `A9_EX` | `1`, `1`, `2` | same | prefill attention (`pk_attn9`, `prefill_attn.cuh`): `A9_RS` the row-sum chain of each warp pair's second half runs in every warp without a branch, inside the P V block; `A9_CP` bit 1 issues a tile's copies inside the S loop instead of at the barrier (bit 2: each copy's source from its base, no gain); `A9_EX=2` the softmax's exponentials as bare `ex2.approx.ftz` when no argument of the warp is below -126, where `exp2f` is exactly that instruction, decided from each lane's row minima (`1`: decided after a speculative pass, 3-11% slower when scores need `exp2f`'s subnormal path). All three: prefill attention -4.5% at 101k (q8_0 and D, real prompt); with the server's exact reuse (`MK_EXACT=1`, whose forms of the kernel these are too) -5.3% at 101k on q8_0, -3.7% on D, -3.5% at 258k on F; the same outputs (attn_bench's matrix with and without warp jitter, the exactness suite, 40k token ids F and D). `0`, `0`, `0`: the earlier kernel, instruction for instruction | same | served |
 | `A9_MX` | `0` | `0` | `pk_attn9`: row maxima from the pair's lane maxima without shuffle rounds (slower on F) | same | option |
 | `MK_W48Z` | `1` | `1` | preset D / F decode attention at T = 8 (`attn_core_w48m`): the accumulator tile its S warps never read is re-zeroed and the next k-step's Q loads issue ahead of this one's MMAs | same | served |
 | `MK_K6X` | `1` | `1` | preset D at T = 8: the 6-bit K expansion runs on the P V warps | same | served |
 | `MK_LMH8` | `1` | `1` | lm_head at T = 8: the pen drafts staged in shared memory and loaded per row pair, so their addresses are not spilled across the row loop | same | served |
+| `MK_Q32N` | `1` | `1` | resid_wv / resid_ck_last's K2 combine: a batch's `q32_store` chains interleaved (`q32_store_n`) instead of one token after another; `0`: the earlier order | same | served |
+| `MK_FORMAL_SYNC` | `1` | `1` | the PTX memory model's fences and `__syncwarp`s at three hand-offs: lm_head's last-block ticket, the softmax groups' partials, resid's last arrival. `0`: those hand-offs rely on the hardware's ordering instead | same | served |
+| `MK_FFNA` | `7` | `7` | bits for the wv phase tops: 1 a per-block dealing table (`cDeal`, checked against the device formulas at load: the log says so) and ffn_gu_wv's packed loop word, 2 the ssq loads first, 4 the meta-first fill, 8 the table's dealing for dn_proj_wv / attn_proj_wv too (off by default: with it, their T = 8 instances spill) | same | served |
+| `MK_WVREMAT` | `1` | `1` | needs `MK_FFNA` bit 1 or 8 (its dealing table): dn_proj_wv / attn_proj_wv take the layer index and rebuild their loop state after each tile call, so only a packed word stays live across it, however ptxas allocates the rest | same | served |
+| `MK_SILUPAD` | `1` | `1` | ffn_gu_wv at T < 8: the padding columns feed silu a 1 (the division's fast path) instead of 0; the real columns are unchanged | same | served |
 | `MK_NSEQ` | `4` | `4` | the most parallel slots the engine opens (`--agents` 1 to this): the lanes of a batched launch, each with its own views of the row buffers | same | served |
 | `MK_PAR_RMAX` | `16` | `16` | rows of a batched slot pass (24 is slower at 3-4 slots); a value up to 8 makes the passes 8 rows (not with `MK_MAXD=16`). The wide pass also needs every main matrix but ffn gate / up in the wide-verify layout and enough SMs | same | served |
 | `MK_K2_TB` | `8` | `8` | tokens per batch of the split-K residual combine | same | option |
@@ -683,7 +673,7 @@ The CUDA microbenchmarks in `bench/` are built by hand (`nvcc ...`, the line is 
 | `WV_L2PF`, `WV_LD256`, `WV_NOPOL`, `WV_TILEMAJ`, `WV_SBU`, `WV_SPS`, `WV_RH`, `WV_PF`, `WV_Q6FM`, `WV_Q6HP`, `WV2_ROLL`, `WV_V2` (-D) | `wvgemm_bench.cu` | variants of the tensor-core verify GEMM under test: L2 prefetch distance, 256-byte fetch hint, no evict-first policy, tile-major layout, super-blocks per batch, stage / row tiling parameters, prefetch form, Q6_K fragment-ordered forms, rolling prefetch, the v2 kernel |
 | `WV_MODE` (-D) | `wvgemm_bench.cu` | diagnostics: 0 normal, 1 loads only, 2 compute only |
 | `WV_QUICK`, `WV_T8ONLY`, `WV_DPMAX5`, `WV_DPONLY`, `WV_Q6ONLY` (-D) | `wvgemm_bench.cu` | shorter experiment builds: fewer token counts, dp4a up to T 5 only, dp4a only, Q6_K only |
-| `KVB_Q8M=1`, `KVB_WARM=S`, `KVB_STRESS_OLD` (env); `KVB_NEW_X` (-D, default 1) | `kvattn_bench.cu` (with `bench/kvattn_gen.py`, which cuts the kernels of two revisions out of `qwen38_mk.cu`) | q8_0 data through the new revision's low-bit kernel; seconds of warm-up before timing (default 4.5; 0 under ncu); the stress mode repeats the old kernel instead of the new; the new revision's `MK_W48X` |
+| `KVB_Q8M=1`, `KVB_WARM=S`, `KVB_STRESS_OLD` (env) | `kvattn_bench.cu` (with `bench/kvattn_gen.py`, which cuts the kernels of two revisions out of `qwen38_mk.cu`) | q8_0 data through the new revision's low-bit kernel; seconds of warm-up before timing (default 4.5; 0 under ncu); the stress mode repeats the old kernel instead of the new |
 | `MMQ_SET=1`, `MMQ_CAND='"file"'` (-D, through `MMQFLAGS`) | `mmq_bench.cu` | plain Q5_K only; candidate kernels from a file, each checked against the kernel it must match |
 | `VIT_PROF` (env) | the vision library (`vision/vit_cpu.cpp`) | print a per-stage profile of the CPU image encoder |
 
