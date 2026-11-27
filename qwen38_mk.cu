@@ -5774,9 +5774,9 @@ __device__ __forceinline__ void mtp_pf_resid(const Mat & m, int lines) {
     pf_l2s(m.w + (size_t) (32 * b + r) * m.rb + 128 * l);
 }
 // eh's first rows, from the M0 phase. The 4 MB go out while the M0 blocks' latency chain runs (h, token_embd, norm
-// weights, instruction fetches: ~10 serial misses behind the flood): mtp_m0 +2.2 .. 2.6 us per draft step, mtp_eh
-// -0.5 .. -0.7 us. Folding the draft passes' M0 into the previous lm_head phase (no M0 phase, so no prefetch from it)
-// costs +0.06 .. 0.09 ms per launch
+// weights, instruction fetches: ~10 serial misses behind the flood): mtp_m0 +1.0 .. 1.8 us per draft step, mtp_eh
+// -1.1 .. -2.0 us; without it the launch's min-composed time is ~0.3% longer at 30k context. Folding the draft
+// passes' M0 into the previous lm_head phase (no M0 phase, so no prefetch from it) costs +0.06 .. 0.09 ms per launch
 __device__ __forceinline__ void mtp_pf_m0eh() { mtp_pf_resid(cW.eh, MTP_PFR); }
 // row-pair phases (gemv_pairs, ffn_gu_q4k, the draft head): warp w's first pair (rows a, b), its first MTP_PFL lines of
 // each row (2880 B Q4_K rows: the first half), prefetched by thread 32 + 2 MTP_PFL w + l of the block
