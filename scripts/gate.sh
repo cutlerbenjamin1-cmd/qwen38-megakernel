@@ -68,10 +68,11 @@ exec > >(tee "$O/gate.log") 2>&1
 # a model file's identity without reading 17 GB: size and the SHA-256 of its first and last 16 MiB
 fid() { echo "$(basename "$1") $(stat -c %s "$1") $({ head -c 16M "$1"; tail -c 16M "$1"; } | sha256sum | cut -c1-16)"; }
 gpu=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)
-# the MK_* environment the gate inherited, sorted (MK_MODEL: the model line; MK_API_KEY is not written down)
+# the MK_* environment the gate inherited, sorted (MK_MODEL: the model line; MK_API_KEY is not written down), and the
+# CAPI_* switches of scripts/capi_checks.py (they turn cases off)
 mkenv=
 for v in $(compgen -e | LC_ALL=C sort); do
-    [[ $v == MK_* && $v != MK_MODEL && $v != MK_API_KEY ]] && mkenv+=" $v=${!v//$'\n'/\\n}"
+    [[ ($v == MK_* || $v == CAPI_*) && $v != MK_MODEL && $v != MK_API_KEY ]] && mkenv+=" $v=${!v//$'\n'/\\n}"
 done
 {
     echo "head: $(git -C "$REPO" describe --always --dirty 2>/dev/null) ($(git -C "$REPO" branch --show-current 2>/dev/null))"
@@ -127,7 +128,10 @@ leg_benches() {
 # README's exact-output claims (scripts/exactness.py), and with --ref every result equal to the reference's run
 leg_exactness() {
     local a=(-m "$MODEL" --out "$O/exactness/run" --port "$PORT")
-    [ -z "$REF" ] || ! grep -q '^legs:.*\bexactness\b' "$REF/MANIFEST" || a+=(--compare "$REF/exactness/run")
+    if [ -n "$REF" ]; then
+        if grep -q '^legs:.*\bexactness\b' "$REF/MANIFEST"; then a+=(--compare "$REF/exactness/run")
+        else skip "exactness reference: NOTE: leg exactness not recorded (results not compared)"; fi
+    fi
     "$PY" "$REPO/scripts/exactness.py" "${a[@]}" > "$O/exactness/exactness.log" 2>&1 < /dev/null
     local rc=$?
     grep -E '^(PASS|FAIL)' "$O/exactness/exactness.log" | sed 's/^/   /'
@@ -151,10 +155,15 @@ leg_pfcap() {
                 > "$d/${k}_cap_$c.out" 2> "$d/${k}_cap_$c.err" < /dev/null || { fail "pfcap $k: cap $c exit $? (pfcap/${k}_cap_$c.err)"; return; }
             grep -h 'state digest' "$d/${k}_cap_$c.err" > "$d/${k}_cap_$c.digest"
         done
-        if [ -s "$d/${k}_cap_default.digest" ] && cmp -s "$d/${k}_cap_default.digest" "$d/${k}_cap_256.digest" && cmp -s "$d/${k}_cap_default.out" "$d/${k}_cap_256.out"; then
+        # the cap took effect: the engine's warning for a cap below two staging slots (MK_EXACT), in that run only
+        local capw='MK_EXACT with MK_PF_CAP 256: no staging slots'
+        if ! grep -q "$capw" "$d/${k}_cap_256.err" || grep -q 'MK_EXACT with MK_PF_CAP [0-9]*: no staging slots' "$d/${k}_cap_default.err"; then
+            fail "pfcap $k: the engine did not report the 256 cap (\"$capw\" in ${k}_cap_256.err only): nothing is compared"
+        elif [ -s "$d/${k}_cap_default.digest" ] && grep -q '^IDS:' "$d/${k}_cap_default.out" && cmp -s "$d/${k}_cap_default.digest" "$d/${k}_cap_256.digest" \
+            && cmp -s "$d/${k}_cap_default.out" "$d/${k}_cap_256.out"; then
             ok "pfcap $k: MK_EXACT state digest and ids at prefill cap 256 == the default cap ($(grep -o '[0-9a-f]\{16\}' "$d/${k}_cap_default.digest"))"
         else
-            fail "pfcap $k: cap 256 differs from the default cap (or no digest)"
+            fail "pfcap $k: cap 256 differs from the default cap (or no digest / ids)"
         fi
         ref "pfcap $k ids" "$d/${k}_cap_default.out"
         ref "pfcap $k digest" "$d/${k}_cap_default.digest"
@@ -181,7 +190,9 @@ leg_cli() {
     one chain2_d7 -m "$MODEL" -d 7 "${S[@]}" --policy chain=2
     if [ -n "$MODEL2" ]; then one m2_d7 -m "$MODEL2" -d 7; else skip "cli m2_d7: no --model2"; fi
     run "${X[@]}" -m "$MODEL" -c 262145 -n 8 -p hi > "$d/cap.out" 2> "$d/cap.err"
-    if grep -q 'context length' "$d/cap.err" && ! [ -s "$d/cap.out" ]; then ok "cli: -c 262145 refused"; else fail "cli: -c 262145 not refused (cli/cap.err)"; fi
+    local rc=$?
+    if [ $rc != 0 ] && grep -q 'context length' "$d/cap.err" && ! [ -s "$d/cap.out" ]; then ok "cli: -c 262145 refused (exit $rc)"
+    else fail "cli: -c 262145 not refused (exit $rc, cli/cap.err)"; fi
 }
 
 # greedy ids of the four bench prompts at 0, 4 and 7 drafts on the q8 cache (one process, --batch): identical per prompt
@@ -239,7 +250,8 @@ leg_slots() {
     if [ -n "$MODEL2" ]; then same_as_solo m2_exact4 "" "$MODEL2" 4; else skip "slots m2_exact4: no --model2"; fi
 }
 
-# the C API checks (engine errors, roll-backs, penalties, policies): every case PASSes, or SKIPs where it cannot run
+# the C API checks (engine errors, roll-backs, penalties, policies): every case PASSes, or SKIPs where it cannot run;
+# with --ref, a case that PASSed in the reference must not SKIP here (its "-- <case>: VERDICT" lines)
 leg_capi() {
     local l=$O/capi/capi.log
     # shellcheck disable=SC2086
@@ -253,6 +265,17 @@ leg_capi() {
     elif [[ $sum == "0 passed, 0 failed, "* ]]; then skip "capi: no case could run here (cases: $sum)"
     elif [ "$np" -gt 0 ]; then ok "capi: $np checks PASS (cases: $sum)"
     else fail "capi: no PASS line (capi/capi.log)"; fi
+    [ -n "$REF" ] || return 0
+    if ! grep -q '^legs:.*\bcapi\b' "$REF/MANIFEST" || [ ! -f "$REF/capi/capi.log" ]; then skip "capi reference: NOTE: no capi.log recorded"; return; fi
+    local c v here lost= gone=
+    while read -r c v; do
+        [ "$v" = PASS ] || continue
+        here=$(sed -n "s/^-- $c: \([A-Z]*\).*/\1/p" "$l" | head -1)
+        if [ -z "$here" ]; then gone+=" $c"; elif [ "$here" = SKIP ]; then lost+=" $c ($(grep -h "^-- $c: " "$l" | head -1 | sed 's/^[^(]*//'))"; fi
+    done < <(sed -n 's/^-- \([A-Za-z0-9_]*\): \([A-Z]*\).*/\1 \2/p' "$REF/capi/capi.log")
+    if [ -n "$lost" ]; then fail "capi: PASSed in the reference, SKIPPED here:$lost"
+    elif [ -n "$gone" ] && [ -z "$CAPI_CASES" ]; then fail "capi: PASSed in the reference, not run here:$gone"
+    else ok "capi: every case that PASSed in the reference ran here$([ -z "$gone" ] || echo " (--capi-cases; not run here:$gone)")"; fi
 }
 
 # accuracy against llama.cpp (qwen38_mk --kld): the report itself is checked against the reference's
