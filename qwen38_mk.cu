@@ -305,10 +305,6 @@ __device__ __forceinline__ void q32_store(const QBuf & q, int t, int j, float v,
     }
 }
 
-#ifndef MK_Q32N
-#define MK_Q32N 1 // 1: resid_wv / resid_ck_last's K2 combine runs a batch's q32_store chains interleaved (q32_store_n)
-#endif
-#if MK_Q32N
 // q32_store(q, t0 + i, j, v[i], ss[i], true) for the N tokens i, one warp: the tokens' shuffle chains and divisions
 // interleaved, each token's ops and stores those of q32_store (dn_q32_store's form plus the ssq sum; keep the three in step)
 template <int N>
@@ -353,7 +349,6 @@ __device__ __forceinline__ void q32_store_n(const QBuf & q, int t0, int j, const
         for (int i = 0; i < N; i++) q.ssq[(t0 + i) * q.U + j] = s[i];
     }
 }
-#endif
 
 struct SX {
     int4 * xa;
@@ -3003,9 +2998,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
                 const float ps = wsum(p0 + p1);
                 sP[r * LDP + lane] = __float2half_rn(p0);
                 if (TP > 32) sP[r * LDP + (lane + 32) % TP] = __float2half_rn(p1);
-#if MK_FORMAL_SYNC
                 __syncwarp(); // the warp's sM[r] reads before lane 0 rewrites it (shfl.sync orders no memory)
-#endif
                 if (lane == 0) {
                     sL[r] = sL[r] * al + ps;
                     sM[r] = mnew;
@@ -3747,9 +3740,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                     float ps = u0 + u1;
                     ps += __shfl_xor_sync(0xffffffffu, ps, 2);
                     ps += __shfl_xor_sync(0xffffffffu, ps, 1);
-#if MK_FORMAL_SYNC
                     __syncwarp(); // the quad's sM(r) reads before lane l4 == 0 rewrites it (shfl.sync orders no memory)
-#endif
                     if (r < R) {
                         __half * prow = sP + b * 32 * LDP + r * LDP;
 #pragma unroll
@@ -4312,9 +4303,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                         float ps = u0 + u1;
                         ps += __shfl_xor_sync(0xffffffffu, ps, 2);
                         ps += __shfl_xor_sync(0xffffffffu, ps, 1);
-#if MK_FORMAL_SYNC
                         __syncwarp(); // the quad's sM(r) reads before lane l4 == 0 rewrites it (shfl.sync orders no memory)
-#endif
                         if (r < R) {
                             __half * prow = sP + b * RP * LDP + r * LDP;
 #pragma unroll
@@ -4994,10 +4983,6 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             cB.blk_lse[blockIdx.x] = make_float2(M, S);
         }
     }
-#ifndef MK_FORMAL_SYNC
-#define MK_FORMAL_SYNC 1 // (default: mk_shared.cuh)
-#endif
-#if MK_FORMAL_SYNC
     // the ticket in the PTX model's terms: the block's stores -> bar.sync -> thread 0's fence + ticket is a release
     // pattern for every thread's stores (causality); thread 0's ticket + fence -> bar.sync an acquire for every reading lane
     __syncthreads();
@@ -5010,15 +4995,6 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     }
     __syncthreads();
     if (!s_last[0]) return false;
-#else
-    __threadfence();
-    __syncthreads();
-    int * s_last = reinterpret_cast<int *>(m + LM_LAST);
-    if (tid == 0) s_last[0] = (atomicAdd(cB.cnt, 1u) == gridDim.x - 1);
-    __syncthreads();
-    if (!s_last[0]) return false;
-    __threadfence();
-#endif
 #if MK_PROFILE
     sub_stamp(0);
 #endif
@@ -6791,10 +6767,9 @@ cudaError_t set_cView(const void * src, size_t count, size_t offset) { return cu
 #if MK_L2_TUNE
 cudaError_t set_cL2(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cL2, src, count, offset); }
 #endif
-// MK_FFNA (wv.cuh WvDeal): the wv phase tops' per-block dealing for nsm blocks with the MK_FFNA=0 prologues' formulas,
-// then k_deal_check compares every entry with the device formulas (a difference: a message and cudaErrorInvalidValue)
+// wv.cuh's WvDeal table: the wv phase tops' per-block dealing for nsm blocks with the integer division formulas, then
+// k_deal_check compares every entry with the device's formulas (a difference: a message and cudaErrorInvalidValue)
 cudaError_t wv_deal_init(int nsm) {
-#if MK_FFNA & 9
     if (nsm < 1 || nsm > MK_MAX_GRID) return cudaErrorInvalidValue;
     WvDeal h[MK_MAX_GRID] = {};
     const unsigned nb = (unsigned) nsm, NJ = FF / 16, NTILE = D / 16, NTL = QKV / 16 + VD / 16, NQ = QKV / 16, NAB = AB_SPLIT * 2 * NVH,
@@ -6821,15 +6796,11 @@ cudaError_t wv_deal_init(int nsm) {
     if (e == cudaSuccess) e = cudaMemcpyFromSymbol(&bad, ::g_deal_bad, sizeof bad);
     if (e != cudaSuccess) return e;
     if (bad) {
-        fprintf(stderr, "[mk] MK_FFNA: %d of %d blocks' dealing table entries differ from the device formulas\n", bad, nsm);
+        fprintf(stderr, "[mk] wv dealing table: %d of %d blocks' entries differ from the device formulas\n", bad, nsm);
         return cudaErrorInvalidValue;
     }
-    if (mk_verbose()) fprintf(stderr, "[mk] MK_FFNA: wv phase-top dealing table, %d blocks (checked)\n", nsm);
+    if (mk_verbose()) fprintf(stderr, "[mk] wv phase-top dealing table, %d blocks (checked)\n", nsm);
     return cudaSuccess;
-#else
-    (void) nsm;
-    return cudaSuccess;
-#endif
 }
 cudaError_t set_cP(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cP, src, count, offset); }
 cudaError_t set_g_iq3s_grid(const void * src, size_t count, size_t offset) {

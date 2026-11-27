@@ -55,10 +55,13 @@ __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
 #define MK_W48Z 1
 #undef MK_K6X
 #define MK_K6X 1
+#undef MK_FORMAL_SYNC
+#define MK_FORMAL_SYNC 1
 #include "kvattn_old.inc"
 #undef MK_W48X
 #undef MK_W48Z
 #undef MK_K6X
+#undef MK_FORMAL_SYNC
 } // namespace kold
 
 namespace knew {
