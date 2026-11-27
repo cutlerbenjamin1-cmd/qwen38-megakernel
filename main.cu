@@ -302,6 +302,7 @@ static int run(int argc, char ** argv) {
 
     auto piece = [&](int id) {
         need_vocab();
+        if (id < 0 || id >= llama_vocab_n_tokens(vocab)) return std::string(); // (libllama throws for it; the loader refuses a smaller vocabulary)
         char buf[256];
         int n = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, false);
         return std::string(buf, n > 0 ? n : 0);
