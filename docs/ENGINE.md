@@ -349,8 +349,8 @@ engine each frame or frame pair is an image (the same M-RoPE positions, so the e
 
 - **Encoder:** a lone frame is a still image (the patch embedding's two temporal kernels summed); a pair puts the first
   frame through the first kernel and the second through the other (`vit_cpu` `encode_pair`, `mkv_frames_load`).
-  Against an fp64 forward (`vision/vit_ref.py`, 3 pairs of 220 .. 920 tokens): vit_cpu 5e-6 .. 1.1e-5, min row cosine
-  1.000000; libmtmd 5.5e-3 .. 2.2e-2, 0.981: the same as for images.
+  Against an fp64 forward (`vision/vit_ref.py`, 3 pairs of 220 .. 880 tokens, on v1.0.0's pixels): vit_cpu 4.8e-6 ..
+  1.2e-5, min row cosine 1.000000; libmtmd 7.0e-3 .. 1.2e-2, 0.999: the same as for images.
 
 ## How it gets its speed
 
