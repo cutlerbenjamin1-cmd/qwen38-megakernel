@@ -236,9 +236,6 @@ def main():
                     help="on a terminal too, the console as log lines with a status line, not the full-screen view "
                          "(env MK_PLAIN=1)")
     args = ap.parse_args()
-    bad = jinja2_too_old()  # (before the model loads, not after)
-    if bad:
-        sys.exit(f"[mk-server] {bad}")
     if args.verbose:
         os.environ["MK_VERBOSE"] = "1"  # (the engine reads it at its load)
         mk_log.VERBOSE = True
@@ -357,6 +354,9 @@ def main():
         exposed = exposure_warning(args.host, gate.api_key)
         if exposed:
             log("warning:", exposed)
+        old_jinja = jinja2_too_old()
+        if old_jinja:
+            log("warning:", old_jinja)
 
         def load():
             try:

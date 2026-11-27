@@ -1,2 +1,2 @@
-# server/mk_server.py (the chat template is rendered with jinja2; the server refuses older ones); pytest only for tests/
+# server/mk_server.py (the chat template is rendered with jinja2; the server warns about older ones); pytest only for tests/
 jinja2>=3.1.6

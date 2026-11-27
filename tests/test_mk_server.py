@@ -1557,18 +1557,17 @@ class ChatTemplateOptionTests(_HttpCase):
         self.assertIn("chat template: " + str(d / "ok.jinja"), err)
         self.assertEqual(self._main()[0:3:2], (None, []))  # (no option: the GGUF's, nothing read)
 
-    def test_a_jinja2_with_known_sandbox_escapes_is_refused_before_the_model_loads(self) -> None:
+    def test_a_jinja2_with_known_sandbox_escapes_is_a_warning_not_a_refusal(self) -> None:
         import jinja2
         for v, ok in (("3.1.5", False), ("3.1.2", False), ("3.0.3", False), ("2.11.3", False), ("", False),
                       ("3.1.6", True), ("3.1.6+dfsg", True), ("3.1.10", True), ("3.2", True), ("4.0.0rc1", True)):
             with mock.patch.object(jinja2, "__version__", v):
                 self.assertEqual(self.mk.jinja2_too_old() is None, ok, v)
         with mock.patch.object(jinja2, "__version__", "3.1.5"):
-            code, _, calls = self._main("--chat-template", "chatml")
-            self.assertIn("jinja2 3.1.5 is older than 3.1.6", code)
-            self.assertEqual(calls, [])
-            with self.assertRaisesRegex(RuntimeError, "CVE-2024-56326"):
-                self.mk.make_template(TEMPLATE)
+            self.assertIn("CVE-2024-56326", self.mk.jinja2_too_old())
+            self.assertIn("pip install -U", self.mk.jinja2_too_old())
+            self.assertEqual(self._main("--chat-template", "chatml")[0], None)  # (it starts)
+            self.assertIn("Hi", self.mk.make_template(TEMPLATE).render(messages=[{"role": "user", "content": "Hi"}]))
 
     def test_agents_keep_one_checkpoint_slot_for_the_engines_own_sequence(self) -> None:
         # (its 1024 positions run the warm-up only; each slot has a pool of its own, MK_SLOT_CK)

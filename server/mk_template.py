@@ -16,7 +16,7 @@ JINJA2_MIN = (3, 1, 6)
 
 
 def jinja2_too_old():
-    """why this jinja2 may not render a chat template, or None"""
+    """why this jinja2 should be upgraded, or None"""
     v = getattr(jinja2, "__version__", None)
     if not isinstance(v, str):
         try:
@@ -26,15 +26,13 @@ def jinja2_too_old():
     m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", v)
     if m and tuple(int(x or 0) for x in m.groups()) >= JINJA2_MIN:
         return None
-    return (f"jinja2 {v or '(unknown version)'} is older than 3.1.6, the first without known sandbox escapes "
-            "(CVE-2024-56326, CVE-2025-27516), and the chat template it would run comes from the model file: "
-            "pip install -U \"jinja2>=3.1.6\" (pip install -r requirements.txt does not upgrade an installed jinja2)")
+    return (f"jinja2 {v or '(unknown version)'} is older than 3.1.6: its sandbox, which runs the chat template from the "
+            "model file, has known escapes (CVE-2024-56326, CVE-2025-27516), so a crafted GGUF could run code on this "
+            "machine. Upgrade with pip install -U \"jinja2>=3.1.6\" (pip install -r requirements.txt does not upgrade "
+            "an installed jinja2)")
 
 
 def make_template(src):
-    bad = jinja2_too_old()
-    if bad:
-        raise RuntimeError(bad)
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
 
     def raise_exception(msg):
