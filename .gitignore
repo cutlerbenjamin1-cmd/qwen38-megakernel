@@ -23,6 +23,8 @@ bench/resid_bench
 bench/wvgemm_bench
 bench/dattn_bench
 bench/attn_bench
+bench/kvattn_bench
+bench/kvattn_tinv
 bench/wv_ref.cuh.tmp
 bench/*_tmp/
 # benchmark suite downloads (bench/suite/fetch.py)

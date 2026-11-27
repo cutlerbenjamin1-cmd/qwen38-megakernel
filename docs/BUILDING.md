@@ -228,9 +228,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   code) on bytes that must equal the engine's load-time re-layout (`wv_host.cuh` itself) for bit-identical output at
   every token count up to 8 (each must launch), the engine's dp4a GEMVs (copied from `mk_shared.cuh` and `qwen38_mk.cu` by
   `bench/wv_extract.py` first) likewise at 1 to 8 tokens, and both against fp64 within error bounds (rms 1e-5 and max
-  1e-4 of the rows' rms; |wv - dp4a| at most 1e-4; a NaN fails). `bench/dattn_bench` with `TINV=1` tests its own, older
-  copies of the decode attention kernels (up to 5 tokens) for bit-identical output across variants and token counts, at
-  4 and 5 tokens.
+  1e-4 of the rows' rms; |wv - dp4a| at most 1e-4; a NaN fails). `bench/kvattn_tinv tinv` tests the engine's decode
+  attention kernels (cut out of `qwen38_mk.cu` by `bench/kvattn_gen.py` first) for token-count invariance: every row of
+  a 2- to 8-row launch bit for bit a 1-row launch's, on q8_0, D, F and K8 / V5 with the window, at 700 to 40k positions.
   `bench/mmq_bench check` tests the engine's own prefill GEMM kernels (`prefill_gemm.cuh`, on random data in the engine's
   layouts) against a scalar fp64 reference (relative error at most 3e-3), and tile sizes bit for bit.
   `bench/attn_bench` tests the engine's prefill attention kernel (`prefill_attn.cuh`, on random data in the engine's KV

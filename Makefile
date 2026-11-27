@@ -116,8 +116,9 @@ exactness: qwen38_mk libqwen38mk.so
 # engine's load-time re-layout (wv_host.cuh, the file itself), bit-identical at every T <= 8 (each must launch), the
 # engine's dp4a GEMVs bit-identical at every T that launches (1..8), both within error bounds of fp64; wv_ref.cuh, its
 # copy of the engine's dp4a code, is regenerated from mk_shared.cuh + qwen38_mk.cu every time and rewritten only when it
-# changes. dattn_bench TINV=1: its own copies of the decode attention kernels (not regenerated: older than the engine's,
-# up to T 5) bit-identical to each other and T-invariant.
+# changes. kvattn_tinv tinv: the engine's decode attention kernels (cut out of qwen38_mk.cu by bench/kvattn_gen.py every
+# time, rewritten only when they change) T-invariant: each row of a T-row launch (T 2..8) equal to a 1-row launch's, on
+# q8_0, D, F and K8 / V5 with the window. (dattn_bench TINV=1 tests its own frozen copies: by hand.)
 bench/wv_ref.cuh: FORCE
 	@python3 bench/wv_extract.py qwen38_mk.cu $@.tmp > /dev/null
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
@@ -127,6 +128,18 @@ bench/wvgemm_bench: bench/wvgemm_bench.cu bench/wv_ref.cuh wv_host.cuh
 
 bench/dattn_bench: bench/dattn_bench.cu
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas -dlcm=cg $< -o $@
+
+# kvattn_bench with both of its cuts the working tree's (its A/B use is by hand: the top of the file)
+build/kvattn/kvattn_new.inc: FORCE
+	@mkdir -p build/kvattn
+	@python3 bench/kvattn_gen.py . WORK $@.tmp > /dev/null
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+build/kvattn/kvattn_old.inc: build/kvattn/kvattn_new.inc
+	@cp $< $@
+
+bench/kvattn_tinv: bench/kvattn_bench.cu build/kvattn/kvattn_new.inc build/kvattn/kvattn_old.inc mk_shared.cuh
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -I. -Ibench/stub -Ibuild/kvattn $< -o $@
 
 # mmq_bench check: the prefill GEMM kernels (prefill_gemm.cuh) against a scalar reference on the engine's layouts
 bench/mmq_bench: bench/mmq_bench.cu prefill_gemm.cuh mk_shared.cuh mk_launch.h wv_host.cuh
@@ -140,11 +153,10 @@ bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh mk_shared.cuh qwen38_mk.c
 	@python3 bench/attn_copies.py
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $< -o $@
 
-check: bench/wvgemm_bench bench/dattn_bench bench/mmq_bench bench/attn_bench
+check: bench/wvgemm_bench bench/kvattn_tinv bench/mmq_bench bench/attn_bench
 	bench/wvgemm_bench check
 	bench/mmq_bench check
-	TINV=1 bench/dattn_bench 4096 4 3 0 1 2
-	TINV=1 bench/dattn_bench 101600 5 3 0 1 2
+	bench/kvattn_tinv tinv
 	for f in F D q8 Vl any45; do bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done
 	EXA=1 bench/attn_bench F 16384 0 1024:6000
 	EXA=2 bench/attn_bench D 16384 0 1024:6000
@@ -156,6 +168,6 @@ gate: qwen38_mk libqwen38mk.so
 
 clean:
 	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o $(HOST_OBJ) qwen38_mk.o.d $(HOST_OBJ:=.d) ptxas.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check vision/vit_cpu.o tests/gguf_fuzz \
-		bench/wvgemm_bench bench/dattn_bench bench/mmq_bench bench/attn_bench
+		bench/wvgemm_bench bench/dattn_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv
 
 .PHONY: all vision clean exactness check gate FORCE

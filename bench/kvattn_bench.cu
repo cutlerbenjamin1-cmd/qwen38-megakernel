@@ -6,6 +6,8 @@
 //   ./kvattn_bench check [smoke]                               exactness matrix (formats x n x T), exit 1 on any difference
 //   ./kvattn_bench time <F|D|q8> <n> <T> <rounds> <reps>       interleaved old / new, ms per call (KVB_Q8M=1: q8 data through new's MIX kernel)
 //   ./kvattn_bench stress <F|D|q8> <n> <T> <runs>              new many times against one run of old: races one-shot check cannot see
+//   ./kvattn_bench tinv                                         the working tree's kernels T-invariant (formats x n x T 2..8), exit 1
+//                                                               on a difference (`make check`: both cuts of the working tree)
 // Good for exactness and coarse checks; ptxas schedules the same functions differently in the engine: decide role splits on engine stamps.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -84,6 +86,8 @@ __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
                 case 3: NS::attn_core_q8<3>(W, slot, n, b0); break;                                                 \
                 case 4: NS::attn_core_q8<4>(W, slot, n, b0); break;                                                 \
                 case 5: NS::attn_core_q8<5>(W, slot, n, b0); break;                                                 \
+                case 6: NS::attn_core_w48q<6>(W, slot, n, -1, b0); break;                                          \
+                case 7: NS::attn_core_w48q<7>(W, slot, n, -1, b0); break;                                          \
                 default: NS::attn_core_w48q<8>(W, slot, n, -1, b0); break;                                          \
                 }                                                                                                   \
             } else {                                                                                                \
@@ -93,6 +97,8 @@ __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
                 case 3: NS::attn_core_q8m<3>(W, slot, n, b0); break;                                                \
                 case 4: NS::attn_core_q8m<4>(W, slot, n, b0); break;                                                \
                 case 5: NS::attn_core_q8m<5>(W, slot, n, b0); break;                                                \
+                case 6: NS::attn_core_w48m<6>(W, slot, n, b0); break;                                               \
+                case 7: NS::attn_core_w48m<7>(W, slot, n, b0); break;                                               \
                 default: NS::attn_core_w48m<8>(W, slot, n, b0); break;                                              \
                 }                                                                                                   \
             }                                                                                                       \
@@ -260,6 +266,57 @@ int check_case(const Fmt & f, bool q8, int T, int slot, int n, int b0, bool q8n)
     return !(ok_ap && ok_ml && ok_rows);
 }
 
+// the engine's attn_dims (qwen38_mk.cu): a launch's chunk size and count at context length L
+void dims(int L, int & nch, int & cs) {
+    cs = ATP * std::max(1, (L + ATT_BUCKET - 1) / ATT_BUCKET);
+    nch = std::max(1, (L + cs - 1) / cs);
+}
+
+// T-invariance of the working tree's kernels: row (hq, t) of a T-row launch at n has the partials and (m, l) of row hq of a
+// 1-row launch at n + t on the same q / k / v rows, in every chunk of the 1-row launch; the T-row launch's chunks past it
+// hold no position <= n + t (m -inf, l 0, zero partials); both launches store the same K / V rows
+int tinv_case(const Fmt & f, int T, int n) {
+    const bool q8 = f.kb == 8 && f.vb == 8;
+    Out a, b;
+    run_one(true, f, q8, T, 0, n, 0, a);
+    int nch, cs;
+    dims(n + T, nch, cs);
+    long bad = 0, chk = 0, rows_bad = 0;
+    for (int t = 0; t < T; t++) {
+        Bufs h1 = hb;
+        h1.qbuf += (size_t) t * QG;
+        h1.kbuf += (size_t) t * KVD;
+        h1.vbuf += (size_t) t * KVD;
+        CK(cudaMemcpyToSymbol(cBs, &h1, sizeof h1));
+        run_one(true, f, q8, 1, 0, n + t, 0, b);
+        CK(cudaMemcpyToSymbol(cBs, &hb, sizeof hb));
+        int nch1, cs1;
+        dims(n + t + 1, nch1, cs1);
+        if (cs1 != cs) bad++; // (n is chosen so that it does not happen: one launch's rows never straddle a bucket)
+        for (int g = 0; g < NKV; g++)
+            for (int c = 0; c < nch; c++)
+                for (int hq = 0; hq < 6; hq++) {
+                    const size_t oT = (size_t) (g * nch + c) * AR + hq * T + t;
+                    chk++;
+                    if (c < nch1) {
+                        const size_t o1 = (size_t) (g * nch1 + c) * AR + hq;
+                        if (memcmp(&a.ml[oT], &b.ml[o1], 8) || memcmp(&a.ap[oT * 256], &b.ap[o1 * 256], 1024)) bad++;
+                    } else {
+                        bool z = a.ml[oT].x == -INFINITY && a.ml[oT].y == 0.f;
+                        for (int d = 0; d < 256; d++) z = z && a.ap[oT * 256 + d] == 0.f;
+                        if (!z) bad++;
+                    }
+                }
+    }
+    std::vector<int8_t> rows1; // rows n .. n + T - 1 as the 1-row launches stored them, over the T-row launch's
+    fetch_rows(rows1, f, T, n);
+    rows_bad = rows1 != a.rows;
+    printf("tinv K%d V%d r%d w%d T%d n %6d (%d chunks of %d): %s (%ld of %ld (row, chunk) partials differ from the 1-row launches, "
+           "stored rows %s)\n", f.kb, f.vb, f.kr, f.win, T, n, nch, cs, bad || rows_bad ? "DIFF" : "OK", bad, chk, rows_bad ? "DIFF" : "same");
+    fflush(stdout);
+    return bad || rows_bad;
+}
+
 void setup(int ctx_positions) {
     g_ctx = ctx_positions + KV_PAD;
     memset(&hb, 0, sizeof hb);
@@ -396,6 +453,24 @@ int main(int argc, char ** argv) {
             }
         }
         printf("STRESS %s n %d T %d: %ld of %d runs differ\n", p, n, T, bad, runs);
+        return bad ? 1 : 0;
+    }
+    if (!strcmp(argv[1], "tinv")) {
+        setup(42000);
+        long bad = 0;
+        const Fmt V85{8, 5, 0, 2048, "85"};
+        for (const Fmt & f : {Q, D, F, V85}) {
+            set_fmt(f);
+            for (int n : {700, 1300, 2600, 5000, 10007, 40013})
+                for (int T = 2; T <= 8; T++) {
+                    int a0, c0, a1, c1;
+                    dims(n + 1, a0, c0);
+                    dims(n + T, a1, c1);
+                    if (c0 != c1) continue; // (the host never lets one launch's rows straddle a bucket: att_cap_T)
+                    bad += tinv_case(f, T, n);
+                }
+        }
+        printf(bad ? "TINV FAILED: %ld cases differ\n" : "TINV OK (%ld differ)\n", bad);
         return bad ? 1 : 0;
     }
     const bool smoke = argc > 2 && !strcmp(argv[2], "smoke");
