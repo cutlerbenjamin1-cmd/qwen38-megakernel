@@ -38,7 +38,8 @@ struct MKEngine::Impl {
     bool stale_replay = false, stale_pcnt = false;
     // draft-depth policy (MKEngine::set_policy). Default: up to n_draft drafts, the on-device gate on the running
     // product c_k of the MTP's own top-1 probabilities stops drafting after draft k >= 2 when c_k < 0.4 and drops
-    // the 4th draft (the T = 5 verify row) when c_4 < 0.4; sampled drafts when sampling.
+    // the 4th draft (the T = 5 verify row) when c_4 < 0.4 (thresholds tuned on replayed decode logs); sampled drafts
+    // when sampling.
     // "depth=0,drop=0,stop=0,chain=0,h1=0": depth rule 0, no stop gates, top-1 drafts when sampling; the
     // one gate left drops the deepest draft when its own probability (chain=0, not the product) is below droplast 0.4.
     struct Policy {
@@ -59,8 +60,8 @@ struct MKEngine::Impl {
         int dctx = INT_MAX;
         // g7 (default on): at depth > 5 (the wide tier T 6-8 costs the same per cycle, a draft there only its ~0.5 ms MTP
         // pass) the gates are stop after drafts 2-4 below 0.25, drop draft 5 below 0.3 (stay at T <= 5), stop after drafts
-        // 5-6 below 0.3, never drop the deepest draft (greedy output is unchanged).
-        // Any explicit stop / drop key turns it off.
+        // 5-6 below 0.3, never drop the deepest draft (greedy output is unchanged; values from a policy search on logged
+        // drafts). Any explicit stop / drop key turns it off.
         int g7 = 1;
         float dstop = 0.5f, tier = 3.0f; // deep chain: g7's stop past draft 7; drafts 8.. verified if their chain sum >= tier
         int gate_chain = 1;
