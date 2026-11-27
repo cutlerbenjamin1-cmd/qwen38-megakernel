@@ -467,7 +467,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     for (int i = 0; i < nl; i++) {
         Lane & l = lanes[ks[i]];
         const Ctl & c = l.hctl;
-        if (c.n + MAXT + 2 >= l.ctx) continue; // (context full: no tokens)
+        if (c.n + MAXD + 2 >= l.ctx) continue; // (context full: no tokens; step_live's test, for the one lane left below)
         int T = att_cap_T(c.n, std::min(tcap, 1 + l.nd_avail));
         if (T > 5 && att_cap_T(c.n, MAXT) < MAXT) T = 5; // (an 8-row slot lies in one attention partition, as step_live's)
         int d = std::min(depth_top(c.n), tcap - 1);
@@ -591,7 +591,7 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
         Impl::Lane & L = I.lanes[slot];
         L.first = -1;
         L.pend.clear();
-        if ((int) toks.size() + 8 > I.ctx) throw std::runtime_error("prompt exceeds the slot's context");
+        if (toks.size() + 8 > (size_t) I.ctx) throw std::runtime_error("prompt exceeds the slot's context");
         if (L.dead) { // (a failed call left its state undefined: from scratch, nothing reused)
             reset();
             L.dead = false;

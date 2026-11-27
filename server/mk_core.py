@@ -9,7 +9,7 @@ import time
 
 import mk_limits
 from mk_engine import Engine
-from mk_errors import BadRequest
+from mk_errors import BadRequest, ContextOverflow
 from mk_log import CON, log, mib, plural, secs, vlog
 from mk_media import VIDEO_PARTS, VideoDecoder, Vision, find_ffmpeg
 from mk_slots import FifoLock, SLOT_OWN_CTX, SlotScheduler
@@ -70,6 +70,8 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
         t0 = time.time()
         self.eng = Engine(args.lib, args.model, self.engine_ctx(args), args.draft, args.draft_vocab,
                           {"f16": 0, "q8": 1, "auto": -1}[args.kv], "none" if args.no_mtp else args.mtp)
+        # (a -DMK_MAXD=16 library steps 16-row passes: a reply leaves more room at the context's end)
+        ContextOverflow.RESERVE = max(ContextOverflow.RESERVE, getattr(self.eng, "reserve", 0))
         # --chat-template-file / --chat-template (read and checked in main) replace the GGUF's template everywhere it is
         # used: chat and Anthropic requests, /apply-template, token counts, /props; a GGUF without one gets ChatML
         src = getattr(args, "chat_template_src", None)

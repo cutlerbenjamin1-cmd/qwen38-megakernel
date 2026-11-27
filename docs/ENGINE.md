@@ -178,10 +178,13 @@ a file with the right names but a short or reshaped tensor is refused, naming it
 The values compiled into the kernel are checked too: a file whose `qwen35.rope.freq_base`,
 `qwen35.attention.layer_norm_rms_epsilon`, `qwen35.rope.dimension_count` (64), `qwen35.rope.dimension_sections`
 ([11, 11, 10, 0]: the image M-RoPE split) or `qwen35.full_attention_interval` (4) differs is refused, naming the key
-(without the key: a warning).
+(without the key: a warning). So is a vocabulary of another size: `tokenizer.ggml.tokens` must hold the 248,320 tokens
+of `token_embd` (libllama's tokenizer turns the ids the engine emits into text), and a draft vocabulary file
+(`--draft-vocab`) 2 to 248,320 whole 4-byte token ids.
 `tests/gguf_fuzz.cpp` (`make tests/gguf_fuzz`) feeds it malformed and randomly corrupted files (size and offset lies
 included) under AddressSanitizer / UBSan, reads every byte of every tensor of the files that parse and tries the
-shape-checked reads; UD-Q4_K_XL, UD-Q4_K_M and Q4_K_M pass every check. The vision projector (mmproj) is read through
+shape-checked reads and the loader's other checks (`load_checks.h`: the vocabulary's size, the vectors' counts, the
+draft vocabulary file); UD-Q4_K_XL, UD-Q4_K_M and Q4_K_M pass every check. The vision projector (mmproj) is read through
 ggml's GGUF reader, which checks the same sizes; the CPU encoder then checks every tensor's size against the
 projector's hyperparameters, and the hyperparameters and the types of the keys it reads (a crafted file is refused
 with an error rather than ending the process).

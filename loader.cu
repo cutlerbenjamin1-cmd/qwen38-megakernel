@@ -2,6 +2,7 @@
 // file) and the constructor.
 
 #include "engine_impl.h"
+#include "load_checks.h"
 
 namespace {
 
@@ -385,10 +386,7 @@ void MKEngine::Impl::put(void * d, const void * s, size_t n, HSet * S) {
 
 const float * MKEngine::Impl::up_f32(const std::string & name, size_t expect) {
     const auto & t = tget(name);
-    if (t.type != gguf::F32) throw std::runtime_error(name + " not f32");
-    size_t n = t.nbytes / 4;
-    if (expect && n != expect) throw std::runtime_error(name + " bad size");
-    return dput<float>(t.data, n);
+    return dput<float>(t.data, mkload::f32_count(t, name, expect));
 }
 
 Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
@@ -741,6 +739,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // block_count NLA: the 64 layers + the MTP layer; NL: a conversion without the MTP layer
     if ((file.ints["qwen35.block_count"] != NLA && file.ints["qwen35.block_count"] != NL) || file.ints["qwen35.embedding_length"] != D)
         throw std::runtime_error("unexpected model dimensions (this kernel is specialised for the 27B)");
+    mkload::check_vocab(file, VOCAB); // (the tokenizer's size: token_embd / output.weight are checked for VOCAB rows below)
     // compiled in (the RoPE tables, the RMS norms): a model of these shapes with other values would load and answer wrong
     for (const auto & [key, want] : {std::pair<const char *, float>{"qwen35.rope.freq_base", ROPE_BASE},
                                      std::pair<const char *, float>{"qwen35.attention.layer_norm_rms_epsilon", EPS}}) {
@@ -1074,21 +1073,16 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     hw.draft_ids = nullptr;
     wrec_on = false;
     if (!draft_vocab.empty() && has_mtp) { // (no MTP block: no draft head)
-        FILE * f = ggml_fopen(draft_vocab.c_str(), "rb"); // (a UTF-8 path on Windows too)
+        std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(draft_vocab.c_str(), "rb"), fclose); // (a UTF-8 path on Windows too)
         if (!f) throw std::runtime_error("cannot open draft vocab " + draft_vocab);
-        std::vector<int> ids;
-        int id;
-        while (fread(&id, 4, 1, f) == 1) {
-            if (id < 0 || id >= VOCAB) throw std::runtime_error("bad id in draft vocab");
-            ids.push_back(id);
-        }
-        fclose(f);
+        std::vector<int> ids = mkload::read_draft_vocab(f.get(), VOCAB, draft_vocab); // (2 .. VOCAB ids)
+        f.reset();
         if (ids.size() & 1) ids.push_back(ids.back());
         // room for DV_EXTRA more rows: tokens of the current sequence that are not in the list
         // are added on the fly (identifiers of pasted code, see dv_add)
         // the draft head reads lm_head rows through the id list (lm_head), so no copy of the rows is kept
         const int cap = (int) ids.size() + DV_EXTRA;
-        int * did = dalloc<int>(cap, false);
+        int * did = dalloc<int>(cap); // (zeroed: a row read before dv_add writes it is token 0, not an arbitrary index)
         CK(cudaMemcpy(did, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
         Mat m = hw.head;
         m.N = (int) ids.size();

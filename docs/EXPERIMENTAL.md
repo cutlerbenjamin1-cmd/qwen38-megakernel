@@ -22,7 +22,9 @@ build, and its support for the low-bit KV presets is on the list.
   give the flag to the device object and the seven host objects alike, as the engine requires (it refuses at load a
   device object built with other settings than its host files), and a change of flags recompiles all of them, ptxas
   included ([its RAM and time](BUILDING.md#requirements)). `-DMK_PAR_RMAX` must stay at 16 or more (its default is 16).
-  A server reports the build in `/props` (`build_info`: `-DMK_MAXD=16`).
+  A server reports the build in `/props` (`build_info`: `-DMK_MAXD=16`), and leaves a reply 19 positions at the end of
+  the context instead of 16 (the engine steps while n + 18 < ctx): a prompt longer than the context is refused 3 tokens
+  earlier (Anthropic's maximum M = C - 20).
 - **Drafts 8-15 need** the q8_0 KV cache (`--kv q8`) with 8-bit K and V in the 16 attention layers: no `MK_KV` preset
   (C, D, D', E or F) and no `MK_KV_WIN` rings. Low-bit presets with the deep pass are on the list, not supported yet.
   They also need every main matrix but ffn gate / up in the wide-verify layout, and at least 80 SMs. With `-d` above 7

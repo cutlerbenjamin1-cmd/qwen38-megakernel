@@ -1,0 +1,54 @@
+// The model load's checks of what a file declares that are not tensor shapes (gguf.h's File::get / shape_is): the
+// vocabulary's size, an f32 vector's count, a draft vocabulary file. CPU only, so tests/gguf_fuzz.cpp runs them on
+// crafted files; loader.cu calls them with the compiled sizes.
+#pragma once
+
+#include "gguf.h"
+
+namespace mkload {
+
+// tokenizer.ggml.tokens (the vocabulary libllama loads) must hold exactly `vocab` tokens, the rows of token_embd /
+// output.weight: the engine emits ids below vocab and the tokenizer turns them into text (no array: 0 tokens)
+inline void check_vocab(const gguf::File & f, uint64_t vocab) {
+    const auto it = f.arrs.find("tokenizer.ggml.tokens");
+    const uint64_t n = it == f.arrs.end() ? 0 : it->second;
+    if (n != vocab)
+        throw std::runtime_error("the model's vocabulary has " + std::to_string(n) + " tokens (tokenizer.ggml.tokens), this kernel is built for " +
+                                 std::to_string(vocab));
+}
+
+// the values of an f32 tensor that must hold exactly `expect` of them (0: a reader without a size, refused)
+inline size_t f32_count(const gguf::Tensor & t, const std::string & name, size_t expect) {
+    if (t.type != gguf::F32) throw std::runtime_error(name + " not f32");
+    const size_t n = (size_t) (t.nbytes / 4);
+    if (expect == 0 || n != expect)
+        throw std::runtime_error(name + " has " + std::to_string(n) + " values, expected " + std::to_string(expect));
+    return n;
+}
+
+// a draft vocabulary (--draft-vocab): int32 token ids in [0, vocab), at least 2 (the draft head's rows: with none it
+// reads an id it never wrote), at most vocab of them, and no bytes past the last whole id (a truncated file)
+inline std::vector<int> read_draft_vocab(FILE * f, int vocab, const std::string & path) {
+    std::vector<int> ids;
+    for (;;) {
+        int32_t id;
+        const size_t got = fread(&id, 1, 4, f);
+        if (got == 0) break;
+        if (got != 4)
+            throw std::runtime_error("draft vocab " + path + ": " + std::to_string(got) + " byte" + (got > 1 ? "s" : "") +
+                                     " after its last whole id (4-byte token ids; a truncated file?)");
+        if (id < 0 || id >= vocab)
+            throw std::runtime_error("draft vocab " + path + ": id " + std::to_string(id) + " (entry " + std::to_string(ids.size()) +
+                                     ") is not a token id (0 .. " + std::to_string(vocab - 1) + ")");
+        if (ids.size() == (size_t) vocab)
+            throw std::runtime_error("draft vocab " + path + ": more than the vocabulary's " + std::to_string(vocab) + " ids");
+        ids.push_back(id);
+    }
+    if (ferror(f)) throw std::runtime_error("draft vocab " + path + ": read error");
+    if (ids.size() < 2)
+        throw std::runtime_error("draft vocab " + path + ": " + std::to_string(ids.size()) + " token id" + (ids.size() == 1 ? "" : "s") +
+                                 ", at least 2 needed");
+    return ids;
+}
+
+} // namespace mkload
