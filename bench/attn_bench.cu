@@ -13,8 +13,8 @@
 // of output floats that differ from the reference.
 // env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn9 with run-time formats,
 // 1 pk_attn9 as the engine instantiates it for fmt (-D A9_* = the engine's), 2, 3, .. pk_attn9 with A9F = -DA9_TV0=.., -DA9_TV1=.., .. (A9_TV0 default 0: every A9_* off; plain
-// F / D / q8 only), e.g. AB_VARS=21 times the build's variant against A9F 0; default "01"), COMB_Y (pk_attn2_comb's grid rows
-// for the variants other than 0: default 12, a row per warp; 1: 12 rows per warp, as v0), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn8_combx),
+// F / D / q8 only), e.g. AB_VARS=21 times the build's variant against A9F 0; default "01"),
+// EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn8_combx),
 // QROW=1 (QROW form, q8 / low-bit generic), QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
 // K scales), SEED, WARM_MS (default 4000: clocks), NCU_N=<launches> (the first variant of AB_VARS only, for ncu), OUT_REPS (repeat the
 // new kernels' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8), BETWEEN=<n> (n launches of v0 before each
@@ -492,7 +492,6 @@ int main(int argc, char ** argv) {
     ATTR1(pk_attn9, false, false, false, 0, 8);
     ATTR1(pk_attn9, false, false, true, 0, 8);
     attr_tv();
-    const int comb_y = getenv("COMB_Y") ? std::max(1, atoi(getenv("COMB_Y"))) : 6 * A2_Q / 8;
     int nsm = 0, occ = 0;
     CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0));
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pk_attn9<false, false>, A2_NT, A8_SMEM));
@@ -563,7 +562,7 @@ int main(int argc, char ** argv) {
         const int N = (T + A2_Q - 1) / A2_Q * NKV;
         if (N > pl.nfull) {
             if (exa) pk_attn8_combx<<<N - pl.nfull, 256>>>(T, n0, pl.nfull, pl.S, pl.segt, pl.exh, 0, pl.part, pl.part2, pl.exa);
-            else pk_attn2_comb<<<dim3(N - pl.nfull, v ? comb_y : 1), 256>>>(T, pl.nfull, pl.S, pl.part);
+            else pk_attn2_comb<<<dim3(N - pl.nfull, 6 * A2_Q / 8), 256>>>(T, pl.nfull, pl.S, pl.part); // (as the engine)
         }
     };
     for (auto [T, n0] : cfg) {

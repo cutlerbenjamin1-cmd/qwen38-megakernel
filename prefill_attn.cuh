@@ -360,7 +360,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn2(int T, int n0, int slot, in
 }
 
 // merge the S partials of each split item (block = item nfull + blockIdx.x) into y2: warp w of block row y merges rows
-// w + 8 y, w + 8 (y + gridDim.y), .. (gridDim.y 12: one row per warp; 1: twelve, MK_PFX bit 256), each with the same code
+// w + 8 y, w + 8 (y + gridDim.y), .. (the host's gridDim.y 12: one row per warp), each with the same code
 __global__ void __launch_bounds__(256) pk_attn2_comb(int T, int nfull, int S, const float * __restrict__ part) { MK_VIEW_INIT();
     const int item = nfull + blockIdx.x, nqt = (T + A2_Q - 1) / A2_Q, qt = item % nqt, g = item / nqt;
     const int t0 = qt * A2_Q, nq = min(A2_Q, T - t0);
