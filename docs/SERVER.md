@@ -503,7 +503,7 @@ prompt got its first token after 13.1 s while the other request decoded at 13.4 
 | `POST /v1/chat/completions` (also `/chat/completions`) | OpenAI chat completions, streamed or not |
 | `POST /v1/messages` | Anthropic Messages API, streamed or not |
 | `POST /v1/responses` (also `/responses`) | OpenAI Responses API, stateless, streamed or not |
-| `POST /v1/messages/count_tokens`, `/v1/responses/input_tokens`, `/v1/chat/completions/input_tokens` | the prompt's token count (`input_tokens`), without generating |
+| `POST /v1/messages/count_tokens`, `/v1/responses/input_tokens`, `/v1/chat/completions/input_tokens` | the prompt's token count (`input_tokens`), without generating; a request its generation route refuses before rendering (unsupported fields, wrong types) is a 400 here too (sampling values and `max_tokens` are checked when generating) |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | llama-server's: token ids, text, the rendered prompt |
 | `GET /health` (also `/v1/health`) | 503 `Loading model` until the model is loaded, then 200 `{"status": "ok"}` |
 | `GET /v1/models` (also `/models`) | the one model, with llama-server's `meta` (`n_ctx`, file size, `n_embd`) |

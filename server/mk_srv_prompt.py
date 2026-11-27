@@ -7,7 +7,7 @@ import time
 import jinja2
 
 import mk_limits
-from mk_chat import MEDIA_MARKER, TEMPLATE_KWARGS, normalize_messages, request_marker, soft_switch
+from mk_chat import MEDIA_MARKER, TEMPLATE_KWARGS, check_params, normalize_messages, request_marker, soft_switch
 from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 from mk_log import CON, secs
 from mk_media import VideoBytes
@@ -22,7 +22,9 @@ MISS_MIN = 256
 class PromptMixin:
     def prompt_tokens(self, body):
         """the token count of the request's prompt (rendered with the chat template, images as their tokens), without
-        generating: /v1/messages/count_tokens, /v1/chat/completions/input_tokens"""
+        generating: /v1/messages/count_tokens, /v1/chat/completions/input_tokens, /v1/responses/input_tokens. A request
+        generate refuses before rendering is refused here too (check_params)"""
+        check_params(body)
         text, _, media = self.render(body)
         if not media:
             return len(self.tokenize_prompt(text, media)[0])

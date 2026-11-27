@@ -420,7 +420,8 @@ class TextPartTests(_HttpCase):
 
 class RequestTypeTests(_HttpCase):
     """a field of the wrong type is a 400, never a 500 (a sweep of odd values over valid chat, Anthropic and Responses
-    bodies through what a generation request runs before the engine)"""
+    bodies through what a generation request runs before the engine), and the count routes refuse what the generation
+    routes refuse"""
 
     CHAT = {"model": "m", "max_tokens": 5, "temperature": 0.5, "stop": ["x"], "modalities": ["text"], "tools": TOOLS,
             "tool_choice": "auto", "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True},
@@ -505,6 +506,29 @@ class RequestTypeTests(_HttpCase):
             self.assertEqual(status, 400, data)
             self.assertIn(field, data.decode())
         self.assertEqual(srv.counters()["requests_failed"], 0)
+
+    def test_count_routes_refuse_what_generation_refuses(self) -> None:
+        _, http_ = self.serve(_ScriptEngine(["ok"]))
+        user = [{"role": "user", "content": "hi"}]
+        cases = {("/v1/chat/completions", "/v1/chat/completions/input_tokens"): [
+                     {"messages": user, "n": 2}, {"messages": user, "logprobs": True}, {"messages": user, "tools": {}},
+                     {"messages": user, "chat_template_kwargs": []}, {"messages": user, "modalities": 1}],
+                 ("/v1/messages", "/v1/messages/count_tokens"): [
+                     {"max_tokens": 5, "messages": user, "tools": [{"name": "t", "input_schema": "oops"}]},
+                     {"max_tokens": 5, "messages": user, "tool_choice": {"type": "any"}},
+                     {"max_tokens": 5, "messages": user, "chat_template_kwargs": []},
+                     {"max_tokens": 5, "messages": user, "output_config": {"effort": {}}}],
+                 ("/v1/responses", "/v1/responses/input_tokens"): [
+                     {"input": "hi", "top_logprobs": 3}, {"input": "hi", "chat_template_kwargs": []},
+                     {"input": "hi", "text": {"format": {"type": "json_object"}}}, {"input": "hi", "tool_choice": "required"},
+                     {"input": "hi", "tools": [{"type": "namespace", "name": "n", "tools": True}]}]}
+        for (gen, count), bodies in cases.items():
+            for body in bodies:
+                self.assertEqual(_post(http_.port, gen, body)[0], 400, (gen, body))
+                status, data = _post(http_.port, count, body)
+                self.assertEqual(status, 400, (count, body, data))
+            ok = {"input": "hi"} if "responses" in gen else {"max_tokens": 5, "messages": user}
+            self.assertEqual(_post(http_.port, count, ok)[0], 200)
 
 
 class CutCharacterTests(_HttpCase):
