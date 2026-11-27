@@ -1,5 +1,5 @@
 // CPU vision encoder (see mk_vision.h). Two backends:
-// - cpu (vit_cpu.cpp, x86-64 with AVX2 + FMA): llama.cpp's preprocessing bit for bit, then the tower in fp32 with
+// - cpu (vit_cpu.cpp, x86-64 with AVX2 + FMA): llama.cpp b10246's preprocessing bit for bit, then the tower in fp32 with
 //   hand-written kernels; faster than libmtmd's and ~1000x closer to an fp64 forward of the checkpoint
 // - mtmd: libmtmd's own encoder (any CPU llama.cpp builds for)
 #include "mk_vision.h"

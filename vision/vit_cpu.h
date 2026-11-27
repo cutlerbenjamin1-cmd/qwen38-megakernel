@@ -1,5 +1,5 @@
 // The Qwen3.x vision tower (mmproj projector "qwen3vl_merger") on the CPU, in fp32 with hand-written AVX2 / FMA
-// kernels: llama.cpp's image preprocessing bit for bit, then the ViT (patch embedding, learned position embedding,
+// kernels: llama.cpp b10246's image preprocessing bit for bit, then the ViT (patch embedding, learned position embedding,
 // 27 pre-LN blocks with 2D vision RoPE and full attention, GELU MLP) and the 2x2 patch merger.
 //
 // Why not libmtmd's encoder: on Zen 3 its ggml kernels run at ~25% of the cores' fp32 peak (latency-bound: 32 threads

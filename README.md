@@ -75,7 +75,7 @@ model as below and run `scripts/serve.sh` or `scripts\serve.bat`. What they need
 **From source on Linux or WSL2** (CUDA 13.2, llama.cpp next to this repository for its tokenizer and image library):
 
 ```sh
-git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout b10246
+git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout v1.0.0
 cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=ON
 cmake --build ../llama.cpp/build -j
 make -j2                          # the served configuration: about 14 minutes, up to ~21 GiB of RAM in ptxas
@@ -88,7 +88,7 @@ scripts/serve.sh                  # http://127.0.0.1:8080: 120k context, 7 draft
 from an "x64 Native Tools" prompt, then the server from cmd:
 
 ```powershell
-git clone https://github.com/ggml-org/llama.cpp ..\llama.cpp; git -C ..\llama.cpp checkout b10246
+git clone https://github.com/ggml-org/llama.cpp ..\llama.cpp; git -C ..\llama.cpp checkout v1.0.0
 cmake -S ..\llama.cpp -B ..\llama.cpp\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
 cmake --build ..\llama.cpp\build --target llama mtmd
 .\build.ps1                       # uses $env:CUDA_PATH, or -Cuda <toolkit folder>
@@ -245,7 +245,7 @@ The full tour: [docs/ENGINE.md](docs/ENGINE.md).
 - **CUDA 13.2** (older 12.x versions are untested), Linux, WSL2 or Windows 10 / 11 x64.
 - **RAM:** ~22 GiB free to compile the served configuration. At run time, page-locked host memory for parked
   conversations up to `MK_PARK_MIB` (8 GiB by default, allocated as needed).
-- **llama.cpp b10246** next to this repository, **Python 3.10+** with jinja2 3.1.6+, an x86-64 CPU with AVX2 + FMA for the
+- **llama.cpp v1.0.0** (b12359) next to this repository, **Python 3.10+** with jinja2 3.1.6+, an x86-64 CPU with AVX2 + FMA for the
   fast image encoder, and ffmpeg for video (optional).
 
 Details: [docs/BUILDING.md](docs/BUILDING.md#requirements).

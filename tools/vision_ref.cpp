@@ -114,7 +114,7 @@ int main(int argc, char ** argv) {
     // tokenize as llama-server does
     std::vector<mtmd_bitmap *> bms;
     for (const std::string & p : images) {
-        mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(mt, p.c_str(), false);
+        mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(mt, p.c_str(), false, mtmd_helper_init_opt_default());
         if (!bw.bitmap) { fprintf(stderr, "cannot load %s\n", p.c_str()); return 1; }
         bms.push_back(bw.bitmap);
     }

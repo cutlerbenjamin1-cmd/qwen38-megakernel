@@ -1,7 +1,7 @@
 // CPU vision encoder for the megakernel server: an image file in memory -> input-embedding rows for MKEngine's
 // prefill (MKImage), computed entirely on the CPU (no GPU memory). Projector "qwen3vl_merger" (the Qwen3.5 / 3.6 /
 // 3.8 vision towers). Decoding (stb_image) and preprocessing (smart resize, padded bilinear, normalisation) are
-// llama-server's, bit for bit, so an image gets the same grid and pixels as with llama-server --mmproj.
+// llama.cpp b10246's llama-server's, bit for bit (later llama.cpp resizes bicubic without padding, as Hugging Face does).
 // Backends:
 //   cpu   vit_cpu.cpp: the tower in fp32 with AVX2 / FMA kernels (x86-64 with AVX2 + FMA: Zen 2+, Haswell+), weights
 //         widened from the mmproj's type (BF16 / F16 exactly). On a Ryzen 9 5900XT ~1.5x faster than libmtmd and

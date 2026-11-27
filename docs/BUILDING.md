@@ -12,7 +12,7 @@ Contents: [prebuilt packages](#prebuilt-packages) - [requirements](#requirements
 
 Each [release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases) has a Windows x64 zip and a Linux
 x86-64 tarball of the served configuration, built from the tagged commit. Each holds the engine library, the CLI, the
-vision library, the tools, llama.cpp b10246's libraries (CPU only: the engine uses its tokenizer and image library),
+vision library, the tools, llama.cpp v1.0.0's libraries (CPU only: the engine uses its tokenizer and image library),
 the server, the launcher, the docs, the licenses (`THIRD_PARTY_NOTICES.md`), `BUILD_INFO.txt` (commit, flags,
 toolchain) and `QUICKSTART.txt`. They need:
 
@@ -56,7 +56,7 @@ folder) and `scripts\package_release.ps1` (after `build.ps1`; it bundles the Vis
 - **RAM at run time:** parked conversations and side requests use page-locked host memory, up to `--park-mib` /
   `MK_PARK_MIB` (default 8192 MiB; 1024 MiB for side requests alone when parking is off), allocated as it is needed and
   kept until the server exits. The token embedding table also stays in page-locked host memory instead of VRAM.
-- **llama.cpp b10246**, built next to this repository (`../llama.cpp`). The engine uses its tokenizer (libllama, loaded
+- **llama.cpp v1.0.0** (b12359), built next to this repository (`../llama.cpp`). The engine uses its tokenizer (libllama, loaded
   for the vocabulary only); the image library uses libmtmd as its fallback encoder, and the reference tools use both.
 - **Python 3.10+** with jinja2 3.1.6 or later (`requirements.txt`) for the server; pytest for the tests. The server
   refuses an older jinja2: its sandbox, which runs the GGUF's chat template, has known escapes. `pip install -r
@@ -69,7 +69,7 @@ folder) and `scripts\package_release.ps1` (after `build.ps1`; it bundles the Vis
 ## Linux and WSL2
 
 ```sh
-git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout b10246
+git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout v1.0.0
 cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=ON
 cmake --build ../llama.cpp/build -j
 make -j2        # qwen38_mk (CLI), libqwen38mk.so (server), tools/, libqwen38vision.so
@@ -115,7 +115,7 @@ Build, in PowerShell, from an "x64 Native Tools" prompt for VS 2022 (or after `v
 this repository:
 
 ```powershell
-git clone https://github.com/ggml-org/llama.cpp ..\llama.cpp; git -C ..\llama.cpp checkout b10246
+git clone https://github.com/ggml-org/llama.cpp ..\llama.cpp; git -C ..\llama.cpp checkout v1.0.0
 cmake -S ..\llama.cpp -B ..\llama.cpp\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
 cmake --build ..\llama.cpp\build --target llama mtmd
 .\build.ps1 -Cuda "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"   # the default is $env:CUDA_PATH
