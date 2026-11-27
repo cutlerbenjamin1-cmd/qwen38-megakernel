@@ -598,8 +598,8 @@ the lower of this engine's two passes, which agreed within 0.7%:
 | reasoning mode (4 prompts x 2 seeds, 1,024 tokens) | 102.5 | 119.4 | 130.1 |
 | prefill, 29.6k-token prompt | 1,528 tok/s | 1,878 tok/s | 1,877 tok/s |
 
-Draft acceptance in reasoning mode: open-jet 55.6%, this engine 61.1% with 4 drafts and 51.8% with 7. Upstream has
-since merged some of this engine's kernels (open-jet #24 to #27), so the comparison is with 72ba4a7 as it was.
+Draft acceptance in reasoning mode: open-jet 55.6%, this engine 61.1% with 4 drafts and 51.8% with 7. Open-jet now
+runs this engine, so the comparison is with 72ba4a7 as it was.
 `code_bench.py` takes its context prompt from the checkout's own `qwen38_mk.cu`, `prefill.cuh` and `prefill_gemm.cuh`,
 whose text differs between commits, so a run of the script on a later checkout is not comparable with these rows
 either.

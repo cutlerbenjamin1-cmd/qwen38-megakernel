@@ -15,8 +15,8 @@ and caching never change the answer ([how](#exact-output)).
 [Quick start](#quick-start) | [Benchmarks](docs/BENCHMARKS.md) | [Supported clients](docs/CLIENTS.md) |
 [Configuration](docs/CONFIGURATION.md) | [Releases](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases)
 
-Built on the megakernel from [open-jet](https://github.com/L-Forster/open-jet) by Louis Forster
-([credits](#credits-and-license)).
+Built on the megakernel from Louis Forster's [open-jet](https://github.com/L-Forster/open-jet), which now ships
+this engine as its own ([credits](#credits-and-license)).
 
 ## Speed
 
@@ -263,23 +263,12 @@ Details: [docs/BUILDING.md](docs/BUILDING.md#requirements).
 
 ## Credits and license
 
-This engine started as the megakernel of [open-jet](https://github.com/L-Forster/open-jet) by Louis Forster
-(L-Forster), who wrote its design and first version (the first commits of this history, 4d92fd2 to 0f40d41): the
-persistent kernel that runs a whole speculative decode cycle in one launch, MTP drafting with on-device verification
-(greedy and exact speculative sampling), the batched tensor-core prefill, the Q4_K_M weight kernels, the draft
-vocabulary, the C API, CLI and OpenAI-compatible server with prefix reuse, the benchmark scripts, and the accuracy
-method used above (`tools/llama_ref`: KL against llama.cpp's token-by-token distributions, with llama.cpp's batched run
-for scale). Evan Light contributed the load-time tensor-type check and the server warm-up (open-jet PRs #14 and #16).
+This engine began as the megakernel of [open-jet](https://github.com/L-Forster/open-jet), designed and first written by
+Louis Forster, and was developed further here. Open-jet adopted it back as its engine in
+[c20bf9e](https://github.com/L-Forster/open-jet/commit/c20bf9e49b13fc90dc0bbbb42a5389f22fe742c2) (November 2026).
 
-This repository is open-jet's `megakernel/` directory, split out with its history from our fork's
-[`qwen38-perf`](https://github.com/cutlerbenjamin1-cmd/open-jet/tree/qwen38-perf) branch, and development continues
-here. Much of the work has gone back upstream, including UD-Q4_K_XL support, draft-depth-independent greedy output,
-the pipelined decode attention, the int8 prefill attention, the low-bit KV presets and parallel agents:
-[our pull requests to open-jet](https://github.com/L-Forster/open-jet/pulls?q=is%3Apr+author%3Acutlerbenjamin1-cmd).
-
-It also stands on [llama.cpp](https://github.com/ggml-org/llama.cpp): its tokenizer (libllama), its image library
-(libmtmd: the fallback encoder and the reference tools), its GGUF quantization formats, whose dequantization the
-kernels follow, and its prompt layout for images and video. The model files and the default sampling settings are
-[Unsloth](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)'s; the model, Qwen3.8-27B, is Qwen's.
+It uses [llama.cpp](https://github.com/ggml-org/llama.cpp)'s tokenizer (libllama) and image library (libmtmd), and
+follows its GGUF quantization formats and its prompt layout for images and video. The model files and the default
+sampling settings are [Unsloth](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)'s; the model, Qwen3.8-27B, is Qwen's.
 
 Licensed under the GNU AGPL v3, like open-jet ([LICENSE](LICENSE)).

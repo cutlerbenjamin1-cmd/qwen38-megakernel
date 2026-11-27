@@ -578,8 +578,7 @@ other than x86-64); BUILDING.md has the build itself.
 `qwen38_mk -m model.gguf [options]` runs one prompt (or a batch of them) through the engine and reports the decode
 speed; it also scores the engine against reference files. It reads the same engine environment variables as the
 server, keeps 1 checkpoint slot unless `MK_CK_SLOTS` is set, and never runs the keep-warm load. Sampling is greedy
-unless `--temp` is given. The first 8 commits of this repository are upstream open-jet's; "upstream" marks options
-that come from there.
+unless `--temp` is given. "upstream" marks options that come from open-jet's original engine.
 
 Model and engine (one per process; in `--batch` mode these stay the command line's):
 
