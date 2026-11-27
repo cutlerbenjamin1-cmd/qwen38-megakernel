@@ -41,7 +41,8 @@ REM   MK_MAX_INFLIGHT_MB, MK_MAX_CONNECTIONS
 REM                       request bodies in memory at once (default 256 MB), open connections (256): past them a 503
 REM   MK_TIMEOUT_S        seconds a connection may make no progress before it closes (default 600, 0 = never)
 REM   MK_REQUEST_TIMEOUT_S seconds a request may take to arrive before its connection closes (default 300, 0 = no limit)
-REM   MK_PYTHON           Python with jinja2 (default python)
+REM   MK_PYTHON           Python with jinja2 (default python.exe from PATH; a name without a folder is looked up on
+REM                       PATH only, never in the current folder)
 REM   MK_VERBOSE=1        the console's details too: the engine's load steps, the host cache's parks and evictions (-v)
 REM   MK_PLAIN=1          the console as log lines, not the full-screen view a terminal gets (--plain)
 setlocal
@@ -54,12 +55,29 @@ if not defined MK_MODEL set "MK_MODEL=%USERPROFILE%\models\Qwen3.8-27B-UD-Q4_K_X
 if not defined MK_PYTHON set "MK_PYTHON=python"
 if not defined MK_HOST set "MK_HOST=127.0.0.1"
 if not defined MK_DRAFT set "MK_DRAFT=7"
+REM (the leading 1: for /f skips a line that starts with its eol character)
+for /f "delims=0123456789" %%A in ("1%PORT%%CTX%%MK_DRAFT%") do (
+    echo the port, the context and MK_DRAFT must be whole numbers: "%PORT%" "%CTX%" "%MK_DRAFT%"
+    exit /b 2
+)
+REM cmd runs a bare "python" from the current folder before PATH: a name without a folder is looked up on PATH here
+set "PYB=1"
+if not "%MK_PYTHON:\=%"=="%MK_PYTHON%" set "PYB="
+if not "%MK_PYTHON:/=%"=="%MK_PYTHON%" set "PYB="
+if not "%MK_PYTHON::=%"=="%MK_PYTHON%" set "PYB="
+set "PYN=%MK_PYTHON%"
+if defined PYB for %%P in ("%MK_PYTHON%") do if "%%~xP"=="" set "PYN=%%~P.exe"
+if defined PYB for %%P in ("%PYN%") do set "MK_PYTHON=%%~$PATH:P"
+if not defined MK_PYTHON (
+    echo no "%PYN%" on PATH: install Python 3.10+ or set MK_PYTHON to its full path
+    exit /b 1
+)
 if not exist "%HERE%\qwen38mk.dll" (
-    echo missing %HERE%\qwen38mk.dll: run build.ps1 ^(see README^)
+    echo missing "%HERE%\qwen38mk.dll": run build.ps1 ^(see README^)
     exit /b 1
 )
 if not exist "%MK_MODEL%" (
-    echo missing model %MK_MODEL% ^(set MK_MODEL^)
+    echo missing model "%MK_MODEL%" ^(set MK_MODEL^)
     exit /b 1
 )
 REM above 240k, preset D's KV cache plus Windows' own share of the card (the desktop) passes what the driver keeps
@@ -89,33 +107,39 @@ if /i not "%MK_MMPROJ%"=="off" if exist "%MK_MMPROJ%" if exist "%HERE%\qwen38vis
     set "VS=on the CPU"
     set VA=--mmproj "%MK_MMPROJ%"
 )
-if defined VA if defined MK_IMAGE_MAX_TOKENS set VA=%VA% --image-max-tokens %MK_IMAGE_MAX_TOKENS%
-if defined VA if defined MK_VIDEO_FPS set VA=%VA% --video-fps %MK_VIDEO_FPS%
-if defined VA if defined MK_VIDEO_MAX_TOKENS set VA=%VA% --video-max-tokens %MK_VIDEO_MAX_TOKENS%
+if defined VA if defined MK_IMAGE_MAX_TOKENS set VA=%VA% --image-max-tokens "%MK_IMAGE_MAX_TOKENS%"
+if defined VA if defined MK_VIDEO_FPS set VA=%VA% --video-fps "%MK_VIDEO_FPS%"
+if defined VA if defined MK_VIDEO_MAX_TOKENS set VA=%VA% --video-max-tokens "%MK_VIDEO_MAX_TOKENS%"
 if not defined MK_PF_CAP (set "PFC=2048") else (set "PFC=%MK_PF_CAP%")
 set "CT="
 set "CTS="
 if defined MK_CHAT_TEMPLATE_FILE set CT=--chat-template-file "%MK_CHAT_TEMPLATE_FILE%"
 if defined MK_CHAT_TEMPLATE_FILE set "CTS=, chat template %MK_CHAT_TEMPLATE_FILE%"
 set "SA="
-if defined MK_TEMP set "SA=%SA% --temp %MK_TEMP%"
-if defined MK_TOP_P set "SA=%SA% --top-p %MK_TOP_P%"
-if defined MK_TOP_K set "SA=%SA% --top-k %MK_TOP_K%"
-if defined MK_MIN_P set "SA=%SA% --min-p %MK_MIN_P%"
+REM (unquoted set: each value stays inside its own quotes, so cmd takes no character of it as an operator)
+if defined MK_TEMP set SA=%SA% --temp "%MK_TEMP%"
+if defined MK_TOP_P set SA=%SA% --top-p "%MK_TOP_P%"
+if defined MK_TOP_K set SA=%SA% --top-k "%MK_TOP_K%"
+if defined MK_MIN_P set SA=%SA% --min-p "%MK_MIN_P%"
 set "DQ="
 if "%MK_DRAFT_Q4%"=="0" set "DQ=, draft head on lm_head"
 set "KVT=q8_0"
 if defined MK_KV set "KVT=q8_0 + MK_KV=%MK_KV%"
 if defined MK_KV if defined MK_KV_WIN set "KVT=%KVT% (window %MK_KV_WIN%)"
-echo megakernel: %MK_MODEL%, ctx %CTX%, KV %KVT%%KVS%, %MK_DRAFT% MTP drafts%DQ%, prefill chunk %PFC%, exact reuse %XS%, images %VS%%CTS%, http://%MK_HOST%:%PORT%
+REM (delayed expansion: a path's "&" or ")" is printed, not run)
+setlocal EnableDelayedExpansion
+echo megakernel: !MK_MODEL!, ctx !CTX!, KV !KVT!!KVS!, !MK_DRAFT! MTP drafts!DQ!, prefill chunk !PFC!, exact reuse !XS!, images !VS!!CTS!, http://!MK_HOST!:!PORT!
+endlocal
 REM the full-screen console keeps its log in this file and removes it when it closes. The engine ends the process itself
 REM on a stuck GPU or a CUDA error, with the terminal still in the screen: then the file is left, the terminal is given
 REM back here and the log (the engine's last lines in it) is shown
 if not defined MK_CONSOLE_LOG set "MK_CONSOLE_LOG=%TEMP%\mk-server-%RANDOM%%RANDOM%.log"
-"%MK_PYTHON%" "%HERE%\server\mk_server.py" -m "%MK_MODEL%" --host %MK_HOST% --port %PORT% -c %CTX% --kv q8 -d %MK_DRAFT% %XR% %VA% %CT%%SA%
+"%MK_PYTHON%" "%HERE%\server\mk_server.py" -m "%MK_MODEL%" --host "%MK_HOST%" --port %PORT% -c %CTX% --kv q8 -d %MK_DRAFT% %XR% %VA% %CT%%SA%
 set "MK_RC=%ERRORLEVEL%"
 if not exist "%MK_CONSOLE_LOG%" exit /b %MK_RC%
-for /f %%E in ('echo prompt $E^| cmd') do <nul set /p "=%%E[0m%%E[?7h%%E[?25h%%E[?1049l"
+REM (the child cmd's last line is the escape character; its banner lines come before it)
+for /f %%E in ('echo prompt $E^| "%ComSpec%"') do set "ESC=%%E"
+<nul set /p "=%ESC%[0m%ESC%[?7h%ESC%[?25h%ESC%[?1049l"
 type "%MK_CONSOLE_LOG%"
 del "%MK_CONSOLE_LOG%"
 echo [mk-server] the server ended without closing its console (exit code %MK_RC%): its log is above

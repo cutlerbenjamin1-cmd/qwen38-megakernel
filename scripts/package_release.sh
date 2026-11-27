@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Package a Linux release (tarball + sha256) from a finished `make` of this tree.
+# Package a Linux release (tarball + sha256, its line in the output folder's SHA256SUMS.txt) from a finished `make` of
+# this tree.
 #   scripts/package_release.sh --version v2026.10.22 [--llama ../llama.cpp] [--out dist]
 # The llama.cpp build should be CPU-only and portable (docs/BUILDING.md, "Prebuilt packages"). Needs patchelf
 # (`pip install patchelf`): the binaries are re-pointed at their own directory ($ORIGIN) instead of the build tree.
@@ -102,6 +103,22 @@ Under WSL2 keep the model on the Linux filesystem (not /mnt/c). Client settings:
 docs/CONFIGURATION.md. What is in this package and what it needs: BUILD_INFO.txt, THIRD_PARTY_NOTICES.md.
 EOF
 
-tar -C "$OUT" -czf "$OUT/$NAME.tar.gz" "$NAME"
+# no file names the build machine's folders (llama.cpp's own __FILE__ strings need its cmake run with
+# -ffile-prefix-map, docs/BUILDING.md "Prebuilt packages")
+leak=0
+for p in "${HOME:-}" "$ROOT" "$LLAMA"; do
+    [ "${#p}" -gt 1 ] || continue
+    while IFS= read -r f; do echo "${f#"$STAGE/"} names $p" >&2; leak=1; done < <(grep -rlF -- "$p/" "$STAGE" || true)
+done
+[ $leak = 0 ] || { echo "build paths in the package" >&2; exit 1; }
+
+# owner root, entries by name, the commit's time on every entry, no time stamp in the gzip header: the tarball holds
+# nothing of the builder's account, and the same files give the same bytes
+MTIME="$(git log -1 --format=%ct HEAD)"
+tar -C "$OUT" --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$MTIME" -cf - "$NAME" | gzip -n > "$OUT/$NAME.tar.gz"
 (cd "$OUT" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
+# one checksum file for the release's packages (package_release.ps1 adds the zip's line to the same file)
+SUMS="$OUT/SHA256SUMS.txt"
+{ [ ! -f "$SUMS" ] || awk -v f="$NAME.tar.gz" '$2 != f' "$SUMS"; cat "$OUT/$NAME.tar.gz.sha256"; } | sort -k2 > "$SUMS.tmp"
+mv "$SUMS.tmp" "$SUMS"
 echo "$OUT/$NAME.tar.gz ($(du -h "$OUT/$NAME.tar.gz" | cut -f1)), needs $GLIBC / $GLIBCXX"

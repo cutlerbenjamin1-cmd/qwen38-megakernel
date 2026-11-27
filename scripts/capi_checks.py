@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU checks of the C API: engine errors and their roll-backs, penalties, policies, the state digest after a reuse
 (scripts/gate.sh runs them).
-usage: capi_checks.py <libqwen38mk.so> <model.gguf> <draft_vocab> [case ...]
+usage: capi_checks.py <libqwen38mk.so | qwen38mk.dll> <model.gguf> <draft_vocab> [case ...]
 
 It runs the given cases (default: every case), each in its own process, and prints one verdict each: PASS, FAIL, or
 SKIP with the reason (a case that cannot test what it is for on this machine). Exit status 1 when any case FAILed or
@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom", "policy",
@@ -60,7 +61,9 @@ class Drv:
     """the CUDA driver API on the device's primary context (the one the engine's runtime uses)"""
 
     def __init__(self):
-        self.cu = ctypes.CDLL("libcuda.so.1")
+        # (Windows: the driver is System32's nvcuda.dll, given by its full path as ctypes there needs)
+        self.cu = ctypes.CDLL(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvcuda.dll")
+                              if os.name == "nt" else "libcuda.so.1")
         self.dev = ctypes.c_int()
         self.ctx = ctypes.c_void_p()
         for r in (self.cu.cuInit(0), self.cu.cuDeviceGet(ctypes.byref(self.dev), 0),
@@ -154,7 +157,7 @@ def vram():
 
 
 def lib():
-    L = ctypes.CDLL(LIB)
+    L = ctypes.CDLL(os.path.abspath(LIB))  # (a path: ctypes on Windows does not look a bare name up in the current folder)
     L.mk_new2.restype, L.mk_new2.argtypes = vp, [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
     L.mk_last_error.restype = ctypes.c_char_p
     L.mk_free.argtypes = [vp]
@@ -913,7 +916,7 @@ def commit_gate(c):
         g = win_commit_free_gb()
         if g is None or g >= need:
             return None
-        subprocess.run(["sleep", "5"])
+        time.sleep(5)
     return f"commit guard: Windows commit free {g} GB < {need} GB (CAPI_COMMIT_MIN_GB) after 120 s"
 
 

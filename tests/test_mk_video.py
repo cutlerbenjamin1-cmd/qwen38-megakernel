@@ -155,9 +155,37 @@ class VideoDecoderTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"MK_FFMPEG": d}):
                 self.assertEqual(mk.find_ffmpeg(), exe)
             self.assertIsNone(mk.find_ffmpeg(os.path.join(d, "missing")))
-        with mock.patch.dict(os.environ, {"MK_FFMPEG": ""}), mock.patch.object(mk.shutil, "which", return_value=None), \
-                mock.patch.dict("sys.modules", {"imageio_ffmpeg": None}):
+        with mock.patch.dict(os.environ, {"MK_FFMPEG": "", "PATH": ""}), mock.patch.dict("sys.modules", {"imageio_ffmpeg": None}):
             self.assertIsNone(mk.find_ffmpeg())  # (nothing installed: video input off)
+
+    def test_ffmpeg_on_path_only_from_absolute_directories(self) -> None:
+        # a planted ffmpeg.bat (then an ffmpeg.exe / ffmpeg too) in the directory the server starts from, empty / "." /
+        # relative PATH entries naming it, and ffmpeg.bat / .cmd in a PATH directory before the real one: only the real
+        # one is taken
+        mk, name = self.mk, "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+
+        def plant(d, f):
+            Path(d, f).write_text("@echo planted\n")
+            os.chmod(os.path.join(d, f), 0o755)
+        with tempfile.TemporaryDirectory() as top:
+            cwd, bats, real = (os.path.join(top, n) for n in ("cwd", "bats", "bin"))
+            for d in (cwd, bats, real):
+                os.makedirs(d)
+            for d, f in ((bats, "ffmpeg.bat"), (bats, "ffmpeg.cmd"), (real, name)):
+                plant(d, f)
+            old = os.getcwd()
+            os.chdir(cwd)
+            try:
+                with mock.patch.dict(os.environ, {"MK_FFMPEG": ""}), mock.patch.dict("sys.modules", {"imageio_ffmpeg": None}):
+                    os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)  # (unset, as on a default Windows)
+                    for f in ("ffmpeg.bat", name):
+                        plant(cwd, f)
+                        os.environ["PATH"] = os.pathsep.join(["", ".", os.path.join("..", "cwd"), bats, real])
+                        self.assertEqual(mk.find_ffmpeg(), os.path.join(real, name))
+                    os.environ["PATH"] = os.pathsep.join(["", ".", os.path.join("..", "cwd"), bats])
+                    self.assertIsNone(mk.find_ffmpeg())
+            finally:
+                os.chdir(old)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "no ffmpeg on PATH")
     def test_a_real_clip(self) -> None:

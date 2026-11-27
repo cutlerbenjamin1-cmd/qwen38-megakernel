@@ -30,11 +30,27 @@ toolchain) and `QUICKSTART.txt`. They need:
 The model is not included: download it as under [model files](#model-files), then follow `QUICKSTART.txt` (the same
 steps as the README's quick start, without the build).
 
+To check a download, save the release's `SHA256SUMS.txt` next to it and run, in that folder:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt          # Linux: "<package>: OK"
+```
+```powershell
+# Windows (PowerShell): "<package>: OK"
+Get-Content SHA256SUMS.txt | ForEach-Object { $h, $f = -split $_; if (Test-Path $f) { "${f}: " + $(if ((Get-FileHash $f -Algorithm SHA256).Hash -eq $h) { "OK" } else { "FAILED" }) } }
+```
+
+Anything but OK means the file is not the one released: download it again. The packages are not signed.
+
 The packages are made with `scripts/package_release.sh` (after `make`, against a llama.cpp built CPU-only and without
-`-march=native`: `cmake -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON
--DGGML_F16C=ON -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF`; it needs `patchelf`, which re-points the binaries at their own
-folder) and `scripts\package_release.ps1` (after `build.ps1`; it bundles the Visual C++ runtime from Visual Studio
-2022's redistributable folder).
+`-march=native`, its source paths mapped so that its libraries do not name your folders: in the llama.cpp folder,
+`cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
+-DGGML_OPENMP=OFF -DLLAMA_CURL=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
+"-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"`; it needs `patchelf`, which re-points the binaries at their own
+folder, and refuses a package in which a file names your home folder, this tree or the llama.cpp tree) and
+`scripts\package_release.ps1` (after `build.ps1`; it bundles the Visual C++ runtime from Visual Studio 2022's
+redistributable folder). Each writes its package's line into `SHA256SUMS.txt` in the output folder (both into the same
+file when they share it); upload it with the packages.
 
 ## Requirements
 
@@ -217,6 +233,11 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   layouts, past the q8 window) bit for bit against the one it replaced, `pk_attn8`. Each exits 1 on a failure.
 - **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
   3.11 and 3.12). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
+- **Weight layouts:** `tests/test_quant_layouts.py` (in the same run; it needs numpy and a C++ compiler on PATH, else it
+  skips) checks the eight weight types without a GPU: the loader's repacks and the wv re-layout, compiled from
+  `loader.cu` / `wv_host.cuh` themselves, and numpy transcriptions of the kernels' readers (`rows_*`, `wv.cuh`'s loads,
+  the device re-layout) give ggml's integer, scale and min for every element of random blocks. When a transcribed
+  kernel function changes, its check fails until its model in the test is updated.
 - **GGUF parser:** `make tests/gguf_fuzz && tests/gguf_fuzz` feeds `gguf.h` malformed and randomly corrupted files under
   AddressSanitizer and UBSan (CPU only, Linux; the CI runs it as the `gguf-fuzz` job).
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:

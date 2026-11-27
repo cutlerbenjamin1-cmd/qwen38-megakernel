@@ -5,7 +5,6 @@ import ctypes
 import hashlib
 import os
 import re
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -311,15 +310,21 @@ def read_ppm(f, max_pixels=None):
 
 def find_ffmpeg(explicit=None):
     """the ffmpeg executable for video input: explicit (--ffmpeg) or MK_FFMPEG (a file, or a directory with it), else
-    ffmpeg on PATH, else the imageio-ffmpeg package's bundled binary (pip install imageio-ffmpeg); None: none found"""
+    ffmpeg (Windows: ffmpeg.exe) in an absolute PATH directory, else the imageio-ffmpeg package's bundled binary (pip
+    install imageio-ffmpeg); None: none found. (Not shutil.which: on Windows it tries the current directory first and
+    any PATHEXT extension, so an ffmpeg.bat in the folder the server starts from would run; an empty or relative PATH
+    entry is the current directory on Linux too.)"""
     exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     p = explicit or os.environ.get("MK_FFMPEG")
     if p:
         p = os.path.join(p, exe) if os.path.isdir(p) else p
         return p if os.path.isfile(p) else None
-    p = shutil.which("ffmpeg")
-    if p:
-        return p
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip('"') if os.name == "nt" else d
+        if os.path.isabs(d) and (os.name != "nt" or os.path.splitdrive(d)[0]):  # (Windows: "\x" is on the current drive)
+            p = os.path.join(d, exe)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
     try:
         import imageio_ffmpeg  # optional
         p = imageio_ffmpeg.get_ffmpeg_exe()
