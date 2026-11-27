@@ -43,6 +43,12 @@ SURROGATE_RAW = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
 SURROGATE = re.compile("[\ud800-\udfff]")
 
 
+def api_shape(path):
+    """the error shape of a POST path (_error's `anthropic`): Anthropic's on /v1/messages, OpenAI's Responses API's on
+    /v1/responses, else llama-server's"""
+    return "responses" if path.startswith(("/v1/responses", "/responses")) else path.startswith("/v1/messages")
+
+
 def with_trace(e):
     """an exception for the console line of a 500 (in its except block): its repr and where it was raised"""
     return f"{e!r}\n{traceback.format_exc().rstrip()}"
@@ -175,8 +181,16 @@ def make_handler(srv):
                     return refuse(400, "chunked body: a trailer line without its CRLF (or over 4096 bytes)")
             return refuse(400, f"chunked body: more than {self.TRAILER_LINES} trailer lines")
 
-        def _refuse_body(self):
-            """answers an unacceptable request body (_body_length) without reading it; True if it did"""
+        def _refuse_post(self):
+            """answers a POST whose body is not read, True if it did: a path without a POST route (404; 501 for
+            llama-server's routes this server does not have) and an unacceptable body (_body_length). The connection
+            closes when a body was sent"""
+            path = self.path.split("?")[0]
+            if path not in POST_ROUTES:
+                known = path in UNSUPPORTED or path.startswith(("/slots", "/props", "/models/"))
+                self.unread = self.has_body()  # (Connection: close: GatedHandler.end_headers)
+                self._error(501 if known else 404, f"{path} is not supported by the megakernel server", api_shape(path))
+                return True
             refused = self._body_length()[1]
             if refused:
                 self._refuse(*refused)
@@ -184,7 +198,7 @@ def make_handler(srv):
 
         def handle_expect_100(self):
             # (curl sends large bodies after a 100 Continue: a refused one is answered before it is sent)
-            if not self.admit() or self.command == "POST" and self._refuse_body():
+            if not self.admit() or self.command == "POST" and self._refuse_post():
                 return False
             return super().handle_expect_100()
 
@@ -232,7 +246,7 @@ def make_handler(srv):
 
         def _post(self):
             path = self.path.split("?")[0]
-            if self._refuse_body():
+            if self._refuse_post():  # (the route is known before a byte of the body is read)
                 return
             n = self._body_length()[0]
             if n == "chunked":
@@ -244,13 +258,7 @@ def make_handler(srv):
                 if not self._read_into(raw, n):
                     return
             self.reader.done()
-            route = POST_ROUTES.get(path)
-            # (errors in Anthropic's shape on /v1/messages, OpenAI's on /v1/responses: _error)
-            anth = "responses" if path.startswith(("/v1/responses", "/responses")) else path.startswith("/v1/messages")
-            if route is None:
-                known = path in UNSUPPORTED or path.startswith(("/slots", "/props", "/models/"))
-                self._error(501 if known else 404, f"{path} is not supported by the megakernel server", anth)
-                return
+            route, anth = POST_ROUTES[path], api_shape(path)
             try:
                 body = json.loads(raw or b"{}")
             except (ValueError, RecursionError):  # (not JSON or UTF-8, an integer past the digit limit, nested too deep)

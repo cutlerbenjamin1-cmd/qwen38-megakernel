@@ -146,6 +146,11 @@ class GateUnitTests(unittest.TestCase):
             self.assertFalse(ok(**h), h)
         self.assertTrue(ok("/health", "GET"))
         self.assertTrue(ok("/v1/health?x=1", "GET"))
+        self.assertTrue(ok("/health", "HEAD"))
+        for method in ("POST", "PUT", "DELETE", "PATCH"):  # (only reading /health is free: a POST's body would be read)
+            for path in ("/health", "/v1/health"):
+                self.assertFalse(ok(path, method), (method, path))
+                self.assertTrue(ok(path, method, x_api_key="s3cret"), (method, path))
         self.assertTrue(ok(method="OPTIONS"))  # (a CORS preflight carries no credentials)
         self.assertFalse(ok("/props", "GET"))
         self.assertTrue(self.mk.Gate().authorized("POST", "/v1/messages", _headers()))  # (no key: authorized)
@@ -301,6 +306,65 @@ class GateHttpTests(_GateCase):
         self.assertEqual((st, h["Access-Control-Allow-Origin"]), (200, "http://localhost:5173"))
         st, h, _ = self.ask(http_, "POST", "/v1/chat/completions", o, self.CHAT)  # (the 401 is readable by the page)
         self.assertEqual((st, h["Access-Control-Allow-Origin"]), (401, "http://localhost:5173"))
+
+    @staticmethod
+    def exchange(http_, data, timeout=10):
+        """sends data on a new connection and reads until the server closes it; (what came back, closed: True, or False
+        when the connection was still open after `timeout`)"""
+        out = b""
+        with socket.create_connection(("127.0.0.1", http_.port), timeout=timeout) as s:
+            s.sendall(data)
+            try:
+                while True:
+                    b = s.recv(65536)
+                    if not b:
+                        return out, True
+                    out += b
+            except ConnectionResetError:
+                return out, True
+            except socket.timeout:
+                return out, False
+
+    def test_a_post_without_a_route_is_answered_before_its_body(self) -> None:
+        # (a keyless POST /health was authorized, its body read and charged to MK_MAX_INFLIGHT_MB, then a 404: three
+        # stalled uploads of 128 MB made every keyed POST a 503)
+        srv, http_ = self.gated(api_key="k")
+        budget, charged = http_.httpd.bodies, []
+        real = budget.charge
+        budget.charge = lambda n: charged.append(n) or real(n)
+        body = b"x" * (1 << 20)
+        host, key = b"Host: 127.0.0.1\r\n", b"Authorization: Bearer k\r\n"
+        cl = b"Content-Length: %d\r\n" % len(body)
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        for head, framing, data, status, shape in (
+                (b"POST /health", cl, body, 401, "error"), (b"POST /v1/health", chunked, b"100000\r\n" + body, 401, "error"),
+                (b"POST /health", key + cl, body, 404, "error"), (b"POST /nope?x=1", key + chunked, b"100000\r\n" + body, 404, "error"),
+                (b"POST /v1/completions", key + cl, body, 501, "error"), (b"POST /props", key + cl, body, 501, "error"),
+                (b"POST /v1/messages/batches", key + cl, body, 404, "type"),  # (Anthropic's shape)
+                (b"POST /v1/responses/compact", key + cl, body, 501, "error")):
+            out, closed = self.exchange(http_, head + b" HTTP/1.1\r\n" + host + framing + b"\r\n" + data)
+            self.assertTrue(closed, (head, framing, out[:200]))
+            self.assertEqual(re.findall(rb"HTTP/1\.1 (\d{3}) ", out), [b"%d" % status], (head, out[:300]))
+            self.assertIn(shape, json.loads(out.partition(b"\r\n\r\n")[2]), head)
+            self.assertEqual(charged, [], head)
+        # curl's Expect: 100-continue: the answer instead of the 100
+        out, closed = self.exchange(http_, b"POST /nope HTTP/1.1\r\n" + host + key + cl + b"Expect: 100-continue\r\n\r\n")
+        self.assertTrue(closed)
+        self.assertTrue(out.startswith(b"HTTP/1.1 404 "), out[:100])
+        self.assertNotIn(b"100 Continue", out)
+        # without a body the connection stays open
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
+        self.addCleanup(c.close)
+        for method, path, status in (("POST", "/nope", 404), ("GET", "/health", 200)):
+            c.request(method, path, headers={"Authorization": "Bearer k"})
+            r = c.getresponse()
+            r.read()
+            self.assertEqual((r.status, r.getheader("Connection")), (status, None))
+        self.assertEqual(charged, [])
+        self.assertEqual(srv.eng.calls, [])
+        st, _, _ = self.ask(http_, "POST", "/v1/chat/completions", [("Host", "127.0.0.1"), ("x-api-key", "k")], self.CHAT)
+        self.assertEqual((st, budget.used), (200, 0))
+        self.assertEqual(sum(charged), len(self.CHAT))  # (a route's body is read and charged as before)
 
     def test_props_does_not_show_the_api_key(self) -> None:
         _, http_ = self.gated(api_key="s3cret-k3y")

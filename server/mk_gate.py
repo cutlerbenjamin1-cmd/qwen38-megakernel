@@ -64,7 +64,7 @@ class Gate:
     on this machine, file: pages) get a 403, including the simple requests (a text/plain POST) a page may send without a
     preflight. Requests without an Origin are not from a web page (curl, the SDKs, agents) and are answered. An
     admitted origin gets CORS headers (GatedHandler).
-    API key (--api-key): every request but /health and CORS preflights must carry it (authorized)."""
+    API key (--api-key): every request but a GET of /health and CORS preflights must carry it (authorized)."""
 
     def __init__(self, host="127.0.0.1", allow_hosts=(), cors_origins=(), api_key=None):
         self.api_key = api_key.encode() if api_key else None
@@ -114,9 +114,11 @@ class Gate:
                 f"with --cors-origin {shown} (env MK_CORS_ORIGINS) to accept it"), None
 
     def authorized(self, command, path, headers):
-        """the request may be answered: no API key set, /health or a CORS preflight (browsers send no credentials with
-        those), or the key as `Authorization: Bearer <key>` (OpenAI's clients) or `x-api-key: <key>` (Anthropic's)"""
-        if self.api_key is None or command == "OPTIONS" or path.split("?")[0] in ("/health", "/v1/health"):
+        """the request may be answered: no API key set, a GET / HEAD of /health or a CORS preflight (browsers send no
+        credentials with those), or the key as `Authorization: Bearer <key>` (OpenAI's clients) or `x-api-key: <key>`
+        (Anthropic's). Any other method on /health needs the key: a POST's body would be read for a 404"""
+        if (self.api_key is None or command == "OPTIONS"
+                or command in ("GET", "HEAD") and path.split("?")[0] in ("/health", "/v1/health")):
             return True
         auth = (headers.get("Authorization") or "").strip()
         given = [auth[7:].strip()] if auth[:7].lower() == "bearer " else []
@@ -239,12 +241,16 @@ class GatedHandler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not (super().parse_request() and self.admit()):
             return False
-        cl = [v.strip() for v in self.headers.get_all("Content-Length") or []]  # (each one: "0" then "80" is a body)
-        self.unread = self.command not in self.BODY_METHODS and bool(self.headers.get_all("Transfer-Encoding")
-                                                                      or any(v != "0" for v in cl))
+        self.unread = self.command not in self.BODY_METHODS and self.has_body()
         if self.command not in self.BODY_METHODS:
             self.reader.done()
         return True
+
+    def has_body(self):
+        """the request declares a body: a Transfer-Encoding, or a Content-Length other than 0 (each one: "0" then "80" is
+        a body)"""
+        cl = [v.strip() for v in self.headers.get_all("Content-Length") or []]
+        return bool(self.headers.get_all("Transfer-Encoding") or any(v != "0" for v in cl))
 
     def admit(self):
         """True if the gate lets the request through (asked once per request); else it is answered with a 403 (host,
