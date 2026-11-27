@@ -7,7 +7,8 @@ model file. ggml's dequantization (ggml-quants.c, ported below as integer, scale
   wv layout), and the unit sizes of wv_ubytes / dn_commit / unit_bytes.
 Every element's integer, scale and min must be ggml's bit for bit and read exactly once, and one flipped bit anywhere in a
 layout must change an element. The transcriptions follow the device code as of FINGERPRINTS (a changed function there
-fails test_the_transcribed_device_code_is_unchanged until its model here is checked). Skips without numpy or a compiler."""
+fails test_the_transcribed_device_code_is_unchanged until its model here is checked). QuantLayoutTests skips without
+numpy or a compiler; the fingerprint check needs neither."""
 import ctypes
 import hashlib
 import os
@@ -107,8 +108,8 @@ FINGERPRINTS = {
     "q4k_scales": "4bcae213e3339b53", "rows_q4k": "bb7aecb74591a8e6", "rows_q5k": "93f7cebcf8c61d36",
     "rows_q6k": "93e8b7cd491e3f3e", "rows_q80": "b9b334ec792c611e", "iq4_lut": "91b53f9c374fb4e6",
     "rows_iq4x": "1ab89286b71c5150", "rows_iq4nl": "823a23785cd5eb65", "rows_q3k": "f437f7e8cbb94a66",
-    "rows_iq3s": "10f07079e4ba248a", "unit_bytes": "c7ba55123a2ab9ea", "mrows": "632687b0a2cdd398",
-    "dn_commit": "11c8fb4959542ea7", "mag23": "e847aea0cedb3bb9", "wv_unit": "29e57296e986e3ba",
+    "rows_iq3s": "10f07079e4ba248a", "rows_t": "4794b3a362cb54d1", "unit_bytes": "c7ba55123a2ab9ea",
+    "mrows": "632687b0a2cdd398", "dn_commit": "11c8fb4959542ea7", "mag23": "e847aea0cedb3bb9", "wv_unit": "29e57296e986e3ba",
     "wv_tblk": "f6f77f6e4a2d2ef7", "wv_tmeta": "3250eb8a2babc1bb", "wv_tpair": "0e8bcbc3c0f6f8dd",
     "q6f_load": "ce22910ad9dbfcfb", "q6f_frag": "e64d24a97095000e", "q6f_fa": "4d0925b985cad888",
     "wv_load2": "d7b48195404d1ceb", "wv_sb": "afd55e08e1e9bc9c", "wv_q6f_acc": "873240a66a3abff2",
@@ -318,7 +319,7 @@ def _norm(code):
 # (file, regex of the definition's first line): the code the numpy models transcribe
 MIRRORED = {name: ("qwen38_mk.cu", r"^(?:[\w:<>]+[ *&]+)+" + name + r"\(") for name in (
     "q4k_scales", "rows_q4k", "rows_q5k", "rows_q6k", "rows_q80", "iq4_lut", "rows_iq4x", "rows_iq4nl", "rows_q3k",
-    "rows_iq3s", "unit_bytes", "mrows", "dn_commit", "wv_dev_launch")}
+    "rows_iq3s", "rows_t", "unit_bytes", "mrows", "dn_commit", "wv_dev_launch")}  # (rows_t: the type dispatch, ROWS_T)
 MIRRORED.update({name: ("wv_dev.cuh", r"^(?:[\w:<>]+[ *&]+)+" + name + r"\(") for name in ("wv_fm_dev", "wv_tm_dev", "wv_q6f_dev")})
 MIRRORED.update({name: ("wv.cuh", r"^(?:[\w:<>]+[ *&]+)+" + name + r"\(") for name in (
     "mag23", "wv_unit", "wv_tblk", "wv_tmeta", "wv_tpair", "q6f_load", "q6f_frag", "q6f_fa", "wv_load2", "wv_sb",
@@ -1121,6 +1122,11 @@ class QuantLayoutTests(unittest.TestCase):
                 else:
                     self.lib.mkt_reencode_q6k(TID[src], _ptr(raw[r]), _ptr(y[r]), _ptr(out[r]), K)
             self.assertTrue(np.array_equal(values(ggml(dst, out)), y), f"{src} -> {dst}: values changed")
+
+
+class DeviceCodeFingerprintTests(unittest.TestCase):
+    """the device functions the models transcribe (MIRRORED) are the code they were written from; sources only (no numpy,
+    no compiler: it runs where QuantLayoutTests skips)"""
 
     def test_the_transcribed_device_code_is_unchanged(self) -> None:
         self.maxDiff = None

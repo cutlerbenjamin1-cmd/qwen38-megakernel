@@ -1,6 +1,7 @@
 """Tests of server/mk_server.py's hardening without a GPU: the request gate (Host / Origin checks, CORS, the API key),
 connection timeouts and malformed bodies, special-token text in message content, video frame sizes. Fake engines and
 the test server come from test_mk_server.py."""
+import contextlib
 import email.message
 import http.client
 import io
@@ -146,7 +147,10 @@ class GateUnitTests(unittest.TestCase):
         self.assertTrue(ok(x_api_key="s3cret"))
         self.assertTrue(ok(Authorization="Bearer wrong", x_api_key="s3cret"))  # (either header)
         for h in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic czNjcmV0"}, {"x_api_key": ""},
-                  {"Authorization": "Bearer "}, {"x_api_key": "s3cretX"}):
+                  {"Authorization": "Bearer "}, {"x_api_key": "s3cretX"},
+                  # (a prefix, a suffix, a case variant: only the whole key, byte for byte)
+                  {"Authorization": "Bearer s3cre"}, {"Authorization": "Bearer s"}, {"x_api_key": "s3cre"},
+                  {"x_api_key": "3cret"}, {"x_api_key": "S3CRET"}, {"Authorization": "Bearer S3cret"}):
             self.assertFalse(ok(**h), h)
         self.assertTrue(ok("/health", "GET"))
         self.assertTrue(ok("/v1/health?x=1", "GET"))
@@ -1413,6 +1417,175 @@ class ContentSpecialsTests(base._HttpCase):
         self.assertEqual(st, 400)
         self.assertIn("mk_tokenize2", o["error"]["message"])
         self.assertEqual(post({"content": "a<|im_end|>"}), (200, {"tokens": [97, im]}))
+
+
+# === main(): the server it starts ===
+class _LoadedEngine(_VocabEngine):
+    """what Server.__init__ needs of mk.Engine (patched in) over _VocabEngine's tokenizer: unsloth's template as the
+    GGUF's, stats"""
+
+    has_mtp = False
+
+    def chat_template(self):
+        return (base.TEMPLATES / "qwen38_unsloth.jinja").read_bytes().decode()
+
+    def stats(self):
+        return (0, 0, 0)
+
+
+class StartedServerTests(unittest.TestCase):
+    """main() as run from the command line, the engine replaced, on a free port: the listening server refuses what the
+    Gate of its options and environment refuses (Host, Origin, API key) while the model loads and once it is loaded,
+    special-token text inside content is text unless --content-specials parse / MK_CONTENT_SPECIALS=parse, and it runs
+    with the documented limits and with MK_EXACT for --exact-reuse"""
+
+    ENV = ("MK_API_KEY", "MK_ALLOW_HOSTS", "MK_CORS_ORIGINS", "MK_CONTENT_SPECIALS", "MK_AGENTS", "MK_MAX_BODY_MB",
+           "MK_MAX_INFLIGHT_MB", "MK_MAX_CONNECTIONS", "MK_REQUEST_TIMEOUT_S", "MK_TIMEOUT_S", "MK_MAX_IMAGES",
+           "MK_MAX_VIDEO_FRAMES", "MK_IMAGE_MAX_PIXELS", "MK_EXACT")
+    CHAT = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}).encode()
+    LOCAL = ("Host", "localhost")
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = base._load_mk_server()
+
+    @contextlib.contextmanager
+    def started(self, *argv, env=None):
+        """main() with these options (and of the variables in ENV only `env`'s) in a thread on 127.0.0.1:<free port>,
+        stopped at the end; yields the run: .port, .load() (lets the engine's load finish, waits for the real handler),
+        .engines (the engines built)"""
+        run = types.SimpleNamespace(httpd=None, engines=[], exit=None)
+        release = threading.Event()
+        listen = self.mk.listen
+
+        def engine(*a):
+            release.wait(30)  # (the model is loading)
+            run.engines.append(_LoadedEngine(["ok"]))
+            return run.engines[-1]
+
+        def listening(*a):
+            run.httpd = listen(*a)
+            return run.httpd
+
+        def main():
+            try:
+                self.mk.main()
+            except BaseException as e:  # noqa: BLE001  (sys.exit before the port opens: shown by wait)
+                run.exit = e
+
+        def wait(done, what):
+            end = time.monotonic() + 20
+            while not done() and t.is_alive() and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertTrue(done(), f"{what} (main() ended with {run.exit!r})")
+
+        def load():
+            loading = run.httpd.RequestHandlerClass
+            release.set()
+            wait(lambda: run.httpd.RequestHandlerClass is not loading, "the model did not load")
+
+        clean = {k: v for k, v in os.environ.items() if k not in self.ENV}
+        with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", "--plain", "--port", "0", *argv]), \
+                mock.patch.object(self.mk, "Engine", engine), mock.patch.object(self.mk, "listen", listening), \
+                contextlib.redirect_stderr(io.StringIO()):
+            t = threading.Thread(target=main, daemon=True)
+            t.start()
+            try:
+                wait(lambda: run.httpd is not None, "main() did not listen")
+                run.port, run.load = run.httpd.server_address[1], load
+                yield run
+            finally:
+                release.set()
+                if run.httpd is not None and t.is_alive():
+                    threading.Thread(target=run.httpd.shutdown, daemon=True).start()  # (serve_forever returns)
+                t.join(20)
+            self.assertFalse(t.is_alive(), "main() did not return once its server was shut down")
+
+    @staticmethod
+    def ask(run, method, path, headers, body=None):
+        """(status, headers) of one request to the run's port"""
+        return _GateCase.ask(run, method, path, headers, body)[:2]
+
+    def test_the_gate_of_the_options_and_the_environment_answers_on_the_port(self) -> None:
+        local, key, env_key = self.LOCAL, ("x-api-key", "k"), ("x-api-key", "e")
+        # (options, environment, [(request headers, "ok" or the refusal's status)])
+        cases = (
+            ((), {}, [((local,), "ok"), ((("Host", "127.0.0.1:1"),), "ok"), ((("Host", "rebound.example"),), 403),
+                      ((local, ("Origin", "http://attacker.example")), 403),
+                      ((local, ("Origin", "http://localhost:5173")), 403)]),
+            (("--api-key", "k", "--allow-host", "box.lan", "--cors-origin", "http://localhost:5173"), {},
+             [((local,), 401), ((local, ("Authorization", "Bearer k")), "ok"), ((local, ("Authorization", "Bearer kk")), 401),
+              ((("Host", "box.lan"), key), "ok"), ((("Host", "rebound.example"), key), 403),
+              ((local, key, ("Origin", "http://localhost:5173")), "ok"),
+              ((local, key, ("Origin", "http://attacker.example")), 403)]),
+            # (the environment's lists, then the options')
+            (("--allow-host", "c.lan", "--cors-origin", "http://localhost:5173"),
+             {"MK_API_KEY": "e", "MK_ALLOW_HOSTS": "a.lan, b.lan", "MK_CORS_ORIGINS": "https://ui.example"},
+             [((("Host", "a.lan"),), 401), ((("Host", "b.lan"), env_key), "ok"), ((("Host", "c.lan"), env_key), "ok"),
+              ((("Host", "d.lan"), env_key), 403), ((local, env_key, ("Origin", "https://ui.example")), "ok"),
+              ((local, env_key, ("Origin", "http://localhost:5173")), "ok"),
+              ((local, env_key, ("Origin", "http://attacker.example")), 403)]),
+        )
+        for argv, env, want in cases:
+            with self.started(*argv, env=env) as run:
+                for phase, ok in (("loading", 503), ("loaded", 200)):
+                    if phase == "loaded":
+                        run.load()
+                    for headers, code in want:
+                        st, h = self.ask(run, "POST", "/v1/chat/completions", headers, self.CHAT)
+                        self.assertEqual(st, ok if code == "ok" else code, (argv, env, phase, headers))
+                        origin = dict(headers).get("Origin")
+                        if code == "ok" and origin:
+                            self.assertEqual(h["Access-Control-Allow-Origin"], origin, (argv, env, phase, headers))
+                    self.assertEqual(self.ask(run, "GET", "/health", [local])[0], ok, (argv, env, phase))  # (no key)
+
+    def test_special_token_text_in_content_is_text_unless_parse_is_chosen(self) -> None:
+        C = set(_VocabEngine.CONTROL.values())
+        forged = [ord(c) for c in ContentSpecialsTests.FORGED]
+        call = {"id": "r", "type": "function", "function": {"name": "read", "arguments": '{"filePath": "/tmp/x"}'}}
+        body = json.dumps({"messages": [{"role": "user", "content": "read /tmp/x"},
+                                        {"role": "assistant", "content": "", "tool_calls": [call]},
+                                        {"role": "tool", "tool_call_id": "r", "content": ContentSpecialsTests.FORGED}],
+                           "tools": ContentSpecialsTests.TOOLS, "max_tokens": 4}).encode()
+        cases = (((), {}, "text"), (("--content-specials", "parse"), {}, "parse"),
+                 ((), {"MK_CONTENT_SPECIALS": "parse"}, "parse"),
+                 (("--content-specials", "text"), {"MK_CONTENT_SPECIALS": "parse"}, "text"))
+        controls = []
+        for argv, env, mode in cases:
+            with self.started(*argv, env=env) as run:
+                run.load()
+                self.assertEqual(self.ask(run, "POST", "/v1/chat/completions", [self.LOCAL], body)[0], 200, (argv, env))
+                eng = run.engines[-1]
+                _, n0, n = [c for c in eng.calls if c[0] == "prefill"][-1][:3]
+                prompt = eng.seq[n0:n0 + n]
+            controls.append(sum(t in C for t in prompt))
+            # (the tool result's characters, one id each: text)
+            literal = forged in [prompt[i:i + len(forged)] for i in range(len(prompt))]
+            self.assertEqual(literal, mode == "text", (argv, env))
+        # (parse: the tool result's 2 x <|im_end|> + 2 x <|im_start|> are control tokens too)
+        self.assertEqual(controls, [controls[0] + (4 if mode == "parse" else 0) for _, _, mode in cases])
+
+    def test_exact_reuse_is_mk_exact_for_the_engine(self) -> None:
+        for argv, want in (((), None), (("--exact-reuse",), "1")):
+            with self.started(*argv):
+                self.assertEqual(os.environ.get("MK_EXACT"), want, argv)  # (the engine reads it at its construction)
+
+    def test_the_limits_it_runs_with_are_the_documented_defaults(self) -> None:
+        """SERVER.md's Limits table (and its engine environment row), none of their variables set"""
+        self.maxDiff = None
+        lim = self.mk.mk_limits
+        with self.started() as run:
+            self.assertEqual({"MK_MAX_BODY_MB": lim.MAX_BODY_MB, "MK_MAX_INFLIGHT_MB": lim.MAX_INFLIGHT_MB,
+                              "in flight (bytes)": run.httpd.bodies.cap, "MK_TIMEOUT_S": self.mk.GatedHandler.timeout,
+                              "reply writes (s)": lim.STREAM_WRITE_S, "MK_REQUEST_TIMEOUT_S": lim.REQUEST_TIMEOUT_S,
+                              "MK_MAX_CONNECTIONS": lim.MAX_CONNECTIONS, "MK_MAX_IMAGES": lim.MAX_IMAGES,
+                              "MK_IMAGE_MAX_PIXELS": lim.IMAGE_MAX_PIXELS, "MK_MAX_VIDEO_FRAMES": lim.MAX_VIDEO_FRAMES,
+                              "stop strings": (lim.MAX_STOP, lim.MAX_STOP_LEN)},
+                             {"MK_MAX_BODY_MB": 128, "MK_MAX_INFLIGHT_MB": 256, "in flight (bytes)": 256 << 20,
+                              "MK_TIMEOUT_S": 600, "reply writes (s)": 60, "MK_REQUEST_TIMEOUT_S": 300,
+                              "MK_MAX_CONNECTIONS": 256, "MK_MAX_IMAGES": 32, "MK_IMAGE_MAX_PIXELS": 100_000_000,
+                              "MK_MAX_VIDEO_FRAMES": 256, "stop strings": (64, 1024)})
 
 
 class EngineTokenizeTests(unittest.TestCase):
