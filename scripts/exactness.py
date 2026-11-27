@@ -17,9 +17,13 @@ WIN = os.name == "nt"
 LEGS = ("depth", "mtp", "long", "policy", "chunks", "server", "park", "resume", "deep", "full", "agents")
 # the KV caches the launchers offer (scripts/serve.bat uses F above 240k); a prompt inside the 8-bit window never reads a low-bit row
 PRESETS = {"q8": {}, "D": {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"}, "F": {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}}
-# every MK_POLICY key only chooses drafts (docs/CONFIGURATION.md): the first is the defaults, so it comes first in a --batch
+# every MK_POLICY key only chooses drafts (docs/CONFIGURATION.md): the first is the defaults, so it comes first in a --batch;
+# dq4 last (it sets the draft head for the launches after it, not only its own job)
 POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"), ("adaptive depth", "depth=2"),
-            ("tight gates", "stop=0.9,drop=0.9"), ("loose gates", "stop=0.05,drop=0.05"))
+            ("tight gates", "stop=0.9,drop=0.9"), ("loose gates", "stop=0.05,drop=0.05"),
+            ("adaptive depth from 3", "depth=2,dmin=3"), ("4 drafts from position 600", "dctx=600"),
+            ("no depth > 5 gates, deepest dropped below 0.9", "g7=0,droplast=0.9"), ("per-draft gates", "stop2=0.6,drop4=0.5"),
+            ("own top-1 gates", "chain=0"), ("lm_head drafts", "dq4=0"))
 ESSAY = "Write a detailed essay of at least 2,000 words on how lighthouses were built, lit and kept, from antiquity to automation."
 GREEDY, SAMPLED_REQ = {"temperature": 0}, {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "seed": 7}
 PROMPTS = {"code": "Write a C++ function that parses a GGUF header.",
@@ -582,14 +586,24 @@ class Check:
         if (om["model"], om["model_bytes"]) != (meta["model"], meta["model_bytes"]):
             self.verdict(False, f"compare: {path} ran another model file ({om['model']}, {om['model_bytes']} bytes)")
             return
-        common = sorted(k for k in set(self.rec) & set(theirs) if self.rec[k] is not None and theirs[k] is not None)
+        # the same legs, presets and depths ran: every result of the other run must be here, and none missing (None) on
+        # either side; else only the results of both are compared
+        full = all(sorted(om.get(k) or []) == sorted(meta[k]) for k in ("legs", "presets", "depths"))
+        both = set(self.rec) & set(theirs)
+        none = sorted(k for k in both if self.rec[k] is None or theirs[k] is None)
+        common = sorted(k for k in both if self.rec[k] is not None and theirs[k] is not None)
         differ = [k for k in common if self.rec[k] != theirs[k]]
-        self.verdict(bool(common) and not differ,
-                     f"compare: {len(common) - len(differ)} of {len(common)} results identical to {path} "
-                     f"({om['build']}, {om['platform']}, {om['time']})", "differ: " + ", ".join(differ))
-        only = sorted(set(self.rec) ^ set(theirs))
+        missing = sorted(set(theirs) - set(self.rec)) if full else []
+        bad = differ + ([f"{k} (no result here or there)" for k in none] if full else []) + [f"{k} (not in this run)" for k in missing]
+        self.verdict(bool(common) and not bad,
+                     f"compare: {len(common) - len(differ)} of {len(common) + len(missing) + (len(none) if full else 0)} results "
+                     f"identical to {path} ({om['build']}, {om['platform']}, {om['time']})", "differ: " + ", ".join(bad))
+        if not full:
+            print(f"     (the runs' legs / presets / depths differ: {om.get('legs')} {om.get('presets')} {om.get('depths')} there; "
+                  "only the results of both are compared)")
+        only = sorted((set(self.rec) - set(theirs)) | (set() if full else set(theirs) - set(self.rec))) + ([] if full else none)
         if only:
-            print(f"     (in one run only, not compared: {', '.join(only)})")
+            print(f"     (not compared: {', '.join(only)})")
         if om.get("env") != meta["env"]:
             print(f"     (the runs' MK_* settings differ: {om.get('env')} there, {meta['env']} here)")
 

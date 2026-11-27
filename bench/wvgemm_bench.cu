@@ -2,10 +2,11 @@
 // the engine's dp4a GEMV (its own rows_* / accR code, copied verbatim into wv_ref.cuh by wv_extract.py).
 //
 //   python3 wv_extract.py && nvcc -O3 -std=c++17 -arch=sm_86 -lineinfo -Xptxas -v wvgemm_bench.cu -o wvgemm_bench
-//   ./wvgemm_bench check            exactness: T-invariance (T = 1..16 bit-identical per row) + wv / dp4a vs fp64
-//                                   (exit status 1 on a failure; `make check` runs it)
+//   ./wvgemm_bench check            exactness: T-invariance (T = 1..16 bit-identical per row) + wv / dp4a vs fp64, and with
+//                                   the engine's layout the bytes equal to wv_host.cuh's (exit status 1 on a failure;
+//                                   `make check` runs it, built with the engine's layout)
 //   ./wvgemm_bench time [roles] [types] [reps]
-// The engine's layout / loop: -DWV_TILEMAJ=2 -DWV_PF=0; -DWV_PF=2: a 2-deep loop (q32 roles only: X16 kernels keep the
+// The engine's layout / loop / Q6_K forms: -DWV_TILEMAJ=2 -DWV_PF=0 -DWV_Q6FM=4 -DWV_Q6HP=1; -DWV_PF=2: a 2-deep loop (q32 roles only: X16 kernels keep the
 // plain loop; slower in the engine, which runs the plain one); -DWV_L2PF=d: an L2 prefetch d super-blocks ahead (with WV_TILEMAJ 2: whole FM units)
 //
 // Weights are random bytes in the engine's on-device layouts (native Q4_K / Q5_K, the load-time repacks of IQ4_XS, IQ4_NL,
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -256,9 +258,9 @@ __device__ __forceinline__ int wld1(const void * p) { return ldw1(p); }
 #endif
 __device__ __forceinline__ void pf_l2n(const void * p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 
-// block idx (of BS bytes) of row `row`: the engine's row-major layout, or (WV_TILEMAJ, a timing experiment: the same
-// bytes at other addresses) tile-major: the 16 rows of a 16-row tile stored block-interleaved, unit (tile, idx) = 16 x BS
-// contiguous bytes
+// block idx (of BS bytes) of row `row`: row-major (the layout the dp4a GEMVs read), or (WV_TILEMAJ: the same bytes at other
+// addresses, the engine's wv layout, wv_host.cuh) tile-major: the 16 rows of a 16-row tile stored block-interleaved, unit
+// (tile, idx) = 16 x BS contiguous bytes
 #ifndef WV_TILEMAJ
 #define WV_TILEMAJ 0
 #endif
@@ -553,7 +555,8 @@ struct XSm {
 };
 
 // WV_Q6FM: Q6_K in a fragment-ordered unit with the meta inline (wv_tile_q6f); 0 = off (TM / row-major),
-// 1 = split m16n8k32 at every T, 2 = m16n8k16 per 16-chunk at every T, 3 = split at T <= 4, k16 at T > 4.
+// 1 = split m16n8k32 at every T, 2 = m16n8k16 per 16-chunk at every T, 3 = split at T <= 4, k16 at T > 4,
+// 4 = the engine's forms (wv.cuh wv_tile_any): m16n8k16 in the q32 phases, split in ffn_down (X16), at every T.
 // All forms are bit-identical to each other and to the split path on the engine layouts (same integer chunk sums, same
 // float sequence per (row, token, chunk), the two chunk accumulators added last).
 #ifndef WV_Q6FM
@@ -561,7 +564,7 @@ struct XSm {
 #endif
 template <int TYPE, int T, bool X16>
 struct Cfg {
-    static constexpr bool K16 = TYPE == T_Q6K && (WV_Q6FM == 2 || (WV_Q6FM == 3 && T > 4));
+    static constexpr bool K16 = TYPE == T_Q6K && (WV_Q6FM == 2 || (WV_Q6FM == 3 && T > 4) || (WV_Q6FM == 4 && !X16));
     static constexpr bool SPLIT = !K16 && (WV<TYPE>::S16 || X16);
     static constexpr int TPG = SPLIT ? 4 : 8;
     static constexpr int NG = (T + TPG - 1) / TPG;
@@ -623,7 +626,7 @@ __device__ __forceinline__ void wv_sb(const typename WV<TYPE>::Raw & r0, const t
 #define WV_TILEMAJ 0
 #endif
 
-// WV_TILEMAJ == 2 (timing experiment, Q4_K / Q5_K / IQ4_XS): tile-major and fragment-ordered. Unit (tile, sb) = 16 x BS
+// WV_TILEMAJ == 2 (the engine's layout for Q4_K / Q5_K / IQ4_XS): tile-major and fragment-ordered. Unit (tile, sb) = 16 x BS
 // contiguous bytes: headers paired per g (row g | row g + 8) at 32 g (Q4_K / Q5_K, 16 B each) or 16 g (IQ4_XS, 8 B each);
 // Q5_K qh, then the 4 qs groups, each 512 B with lane l = 4 g + tq at 16 l = {row g's 8 B | row g + 8's 8 B}. Every
 // lane load is 16 B and every warp load instruction reads contiguous bytes.
@@ -699,7 +702,7 @@ template <class R> __device__ __forceinline__ void raw_opaque(R & r) {
 #ifndef WV_Q6HP
 #define WV_Q6HP 0
 #endif
-constexpr int Q6F_UNIT = 3360, Q6F_D = 256, Q6F_LO = 288, Q6F_HI = 2336;
+// (Q6F_UNIT, Q6F_D, Q6F_LO, Q6F_HI: the engine's, mk_shared.cuh through wv_ref.cuh)
 struct Q6FRaw { int4 sc[2]; int dd; int2 q[2][4]; int hi[2][4]; };
 __device__ __forceinline__ void q6f_load(Q6FRaw & r, const Mat & m, int row0, int sb, int g, int tq) {
     const uint8_t * u = m.w + ((size_t) (row0 >> 4) * (m.K >> 8) + sb) * Q6F_UNIT;
@@ -1958,6 +1961,12 @@ static float wv_any(int ty, int T, bool q16, WvArgs & a, int reps) {
 #endif
 }
 
+// the engine's load-time re-layout itself (wv_host.cuh): check() requires the bench's relayout() to give its bytes
+template <class F> static void parallel_rows(int64_t n, F f) {
+    for (int64_t i = 0; i < n; i++) f(i);
+}
+#include "../wv_host.cuh"
+
 struct Dev {
     std::vector<Mat> mats;
     Mat * dmats = nullptr;
@@ -2112,9 +2121,13 @@ static void init_grid(std::mt19937 & rng) {
     CK(cudaMemcpyToSymbol(g_iq3s_grid, grid.data(), 512 * 4));
 }
 
-// exactness: per type x role: wv at T = 1..8, 16 bit-identical per (row, token) to the largest T that ran; wv and the
-// engine's dp4a (T = 4) vs fp64 within CHK_RMS / CHK_MAX of the rows' rms, |wv - dp4a| within CHK_MAX (NaN fails)
+// exactness: per type x role: wv at T = 1..8, 16 bit-identical per (row, token) to the largest T that ran (every T <= 8
+// must launch), and the engine's dp4a GEMVs at T = 1..8 likewise (the T's that launch; T 1 must); wv and dp4a at their
+// largest T vs fp64 within CHK_RMS / CHK_MAX of the rows' rms, |wv - dp4a| within CHK_MAX (NaN fails). Built with the
+// engine's layout (-DWV_TILEMAJ=2 -DWV_Q6FM=4 -DWV_Q6HP=1, as `make check` does), the wv kernel's bytes must also equal
+// the engine's load-time re-layout (wv_host.cuh wv_relayout) of the same matrix.
 constexpr double CHK_RMS = 1e-5, CHK_MAX = 1e-4; // (correct kernels: rms errors <= 6e-7, max <= 4.5e-6)
+constexpr bool ENGINE_LAYOUT = WV_TILEMAJ == 2 && WV_Q6FM != 0 && WV_Q6HP == 1;
 static int check(const std::vector<int> & roles, const std::vector<int> & types) {
     std::mt19937 rng(1234);
     init_grid(rng);
@@ -2128,8 +2141,21 @@ static int check(const std::vector<int> & roles, const std::vector<int> & types)
             std::vector<uint16_t> hd16;
             make_weights(ty, R.M, R.K, hw, hd16, rng);
             Dev D = upload_wd(ty, R.M, R.K, 1, hw, hd16); // row-major: the fp64 reference and dp4a
+            const std::vector<uint8_t> hw0 = hw;
+            const std::vector<uint16_t> hd0 = hd16;
             relayout(ty, R.M, R.K, hw, hd16, WV_TILEMAJ);
             Dev D2 = upload_wd(ty, R.M, R.K, 1, hw, hd16); // the wv kernel's layout
+            const char * lay = "bench flags, not the engine's";
+            if (ENGINE_LAYOUT) { // the same bytes as the engine's re-layout of this matrix (values; meta stream or inline)
+                const size_t mn = hd0.size() * 2;
+                std::vector<uint8_t> ew(hw0.size() + (ty == T_Q6K ? mn : 0)), em(mn);
+                const size_t left = wv_relayout(ty, R.M, R.K, row_bytes(ty, R.K), hw0.data(), reinterpret_cast<const uint8_t *>(hd0.data()), mn,
+                                                ew.data(), em.data());
+                const bool same = ew.size() == hw.size() && !memcmp(ew.data(), hw.data(), hw.size()) && left == hd16.size() * 2 &&
+                                  (!left || !memcmp(em.data(), hd16.data(), left));
+                lay = same ? "== wv_relayout" : "FAIL: differs from wv_relayout";
+                if (!same) bad++;
+            }
             float * out, * part;
             unsigned * cnt;
             double * ref;
@@ -2171,15 +2197,39 @@ static int check(const std::vector<int> & roles, const std::vector<int> & types)
                 for (int t = 0; t < T; t++)
                     if (memcmp(res[ti].data() + (size_t) t * R.M, res[tref].data() + (size_t) t * R.M, 4 * R.M)) tinv_bad++;
             }
+            int nlaunch = 0; // every T <= 8 must launch (the engine runs the wv path at all of them)
+            for (size_t ti = 0; ti < res.size(); ti++) nlaunch += TS[ti] <= 8 && !ran[ti];
             const int Tmax = TS[tref];
             const std::vector<float> & best = res[tref];
-            const int Td = 4; // dp4a reference rows
-            CK(cudaMemset(out, 0, sizeof(float) * 16 * R.M));
-            DpArgs da{D.dmats, 1, X.q, out, R.M, g_park};
-            const bool dp_ran = dp4a_any(ty, Td, R.IT, da, 0) >= 0;
-            CK(cudaDeviceSynchronize());
-            std::vector<float> hd((size_t) 16 * R.M);
-            CK(cudaMemcpy(hd.data(), out, hd.size() * 4, cudaMemcpyDeviceToHost));
+            // the engine's dp4a at T = 1..8: rows t < T bit-identical to the largest T that ran
+            std::vector<std::vector<float>> dres;
+            std::vector<char> dran;
+            for (int T = 1; T <= 8; T++) {
+                CK(cudaMemset(out, 0xff, sizeof(float) * 16 * R.M));
+                DpArgs da{D.dmats, 1, X.q, out, R.M, g_park};
+                const bool ok = dp4a_any(ty, T, R.IT, da, 0) >= 0;
+                CK(cudaDeviceSynchronize());
+                std::vector<float> h((size_t) 16 * R.M);
+                CK(cudaMemcpy(h.data(), out, h.size() * 4, cudaMemcpyDeviceToHost));
+                if (!ok) h.assign(h.size(), NAN);
+                dran.push_back(ok);
+                dres.push_back(h);
+            }
+            int dref = 0, dtinv_bad = 0, dtested = 0;
+            for (int ti = 7; ti > 0; ti--)
+                if (dran[ti]) {
+                    dref = ti;
+                    break;
+                }
+            for (int ti = 0; ti < 8; ti++) {
+                if (!dran[ti]) continue;
+                dtested++;
+                for (int t = 0; t <= ti; t++)
+                    if (memcmp(dres[ti].data() + (size_t) t * R.M, dres[dref].data() + (size_t) t * R.M, 4 * R.M)) dtinv_bad++;
+            }
+            const bool dp_ran = dran[0];
+            const int Td = dref + 1; // dp4a reference rows
+            const std::vector<float> & hd = dres[dref];
             double ew = 0, ed = 0, mw = 0, md = 0, rms = 0, dwd = 0;
             size_t n = 0, nd = 0;
             for (int t = 0; t < Tmax; t++)
@@ -2190,7 +2240,7 @@ static int check(const std::vector<int> & roles, const std::vector<int> & types)
                     ew += (vw - rv) * (vw - rv);
                     mw = fmax(mw, fabs(vw - rv));
                     n++;
-                    if (t < Td) {
+                    if (t < Td) { // (Td <= 8 <= Tmax)
                         const double vd = hd[(size_t) t * R.M + r];
                         ed += (vd - rv) * (vd - rv);
                         md = fmax(md, fabs(vd - rv));
@@ -2209,11 +2259,12 @@ static int check(const std::vector<int> & roles, const std::vector<int> & types)
             const double m_wd = dwd / rms;
             const bool in_bounds =
                 e_w <= CHK_RMS && m_w <= CHK_MAX && e_d <= CHK_RMS && m_d <= CHK_MAX && m_wd <= CHK_MAX;
-            printf("%-9s %-6s T-inv(%d T's, ref T=%d) %s (%d rows differ) | rel err vs fp64: wv rms %.2e max %.2e, dp4a rms "
-                   "%.2e max %.2e | max |wv-dp4a| %.2e | hash %016llx%s\n",
-                   R.name, tname(ty), ntested, Tmax, tinv_bad || !ntested ? "FAIL" : "ok", tinv_bad, e_w, m_w, e_d,
-                   m_d, m_wd, hsh, !dp_ran ? " | FAIL: dp4a did not run" : !in_bounds ? " | FAIL: error bound" : "");
-            if (tinv_bad || !ntested || !dp_ran || !in_bounds) bad++;
+            printf("%-9s %-6s T-inv(%d T's, ref T=%d) %s (%d rows differ%s) | dp4a T-inv(%d T's, ref T=%d) %s (%d rows differ) | rel err "
+                   "vs fp64: wv rms %.2e max %.2e, dp4a rms %.2e max %.2e | max |wv-dp4a| %.2e | layout %s | hash %016llx%s\n",
+                   R.name, tname(ty), ntested, Tmax, tinv_bad || !ntested || nlaunch ? "FAIL" : "ok", tinv_bad,
+                   nlaunch ? ", a T <= 8 did not launch" : "", dtested, Td, dtinv_bad ? "FAIL" : "ok", dtinv_bad, e_w, m_w, e_d, m_d, m_wd,
+                   lay, hsh, !dp_ran ? " | FAIL: dp4a did not run at T 1" : !in_bounds ? " | FAIL: error bound" : "");
+            if (tinv_bad || !ntested || nlaunch || dtinv_bad || !dp_ran || !in_bounds) bad++;
             cudaFree(out); cudaFree(part); cudaFree(cnt); cudaFree(ref); cudaFree(idot);
             release(D);
             release(D2);

@@ -1,25 +1,43 @@
 // Correctness + throughput of the prefill attention kernel pk_attn9 (prefill_attn.cuh) on a random KV cache in the engine's
-// layouts (one attention slot, view 0): its run-time-format instances (KB = VB = 0: the K expansion and V conversion in each
-// tile's tail, the reference) against the compile-time-format ones the engine runs for q8, D and F (inside the P V loop), bit
-// for bit. Vl, any<k><v> and QROW have run-time-format instances only: there both variants are the same kernel.
+// layouts (one attention slot, view 0). Per config, each of these that fails counts:
+// - its run-time-format instances (KB = VB = 0: the K expansion and V conversion in each tile's tail, the reference variant)
+//   against the compile-time-format ones the engine runs for q8, D and F (inside the P V loop), bit for bit. Vl, any<k><v>
+//   and QROW have run-time-format instances only: there both variants are the same kernel (a run-to-run check);
+// - every output element written and none NaN (SPECIAL=1: NaN allowed): before each launch y2 is filled with 0xffffffff, a
+//   NaN no arithmetic writes, including A2_Q guard rows past the chunk that must stay so;
+// - a host fp64 attention (REF, below) over the cache's stored bytes, decoded here (no code shared with the kernels; the q8
+//   ring for positions >= the window start), with Q rounded per (row, 32-dim block; QROW: per row) as the kernel defines
+//   its int8 Q, on 3 rows of every query tile x every head of the reference variant's output, within a bound built from the
+//   kernel's arithmetic relative to sum w |v| (w the softmax weights): P and V rounded to fp16 (2^-11 each), the tile's
+//   fp16-accumulated P V (two m16n8k16 steps of <= 2^-9 alignment + 2^-10 rounding), the fp32 scores, exponentials and
+//   accumulators, plus fp16 subnormals (2^-24 absolute per rounding);
+// - EXA: a row's result is a function of its position only: the other split form (EXA 1 <-> 2) and the chunk run in
+//   pieces (cut at the first multiple of ATT_BUCKET, as pf_run cuts a chunk with a window ring, and mid-chunk; rows r0 ..)
+//   give the reference variant's bits.
+// A "HASH" line per config gives the reference variant's output (FNV-1a 64): gate.sh --ref compares them across builds.
 //   make bench/attn_bench
 //   bench/attn_bench <fmt> <ctx> <reps> <T:n0> ...     e.g. bench/attn_bench F 262144 5 1024:39000 1024:100000 1024:257000
 //   bench/attn_bench sustain <fmt> <ctx> <T:n0> [secs] [rounds] [pair]    variants in turns of secs seconds (default 5, 4 rounds, pair 01; 00 or 11:
 //   the same kernel in both turns, the noise): launches / s with the power cap in the loop, nvidia-smi sampled per segment. Interleaved launches share one
 //   clock, so the mode above cannot show a kernel that draws more power and loses clock. A prefill's other kernels draw differently: only its wall time decides.
-// Exit status 1 if any output differs.
+// Exit status 1 if any check fails.
 // fmt: q8 (all q8, no ring), Vl (K q8, V q5 at run time), D (K q6, V q5, 2048-position q8 ring), F (K q5, V q5, ring),
 // any<k><v> (run-time KB / VB, ring), e.g. any45. Per config: ms per launch (min, median of reps, the variants alternating), and the number
 // of output floats that differ from the reference.
 // env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn9 with run-time formats,
 // 1 pk_attn9 as the engine instantiates it for fmt; default "01"), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn8_combx),
 // QROW=1 (QROW form, q8 / low-bit generic), QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
-// K scales), SEED, WARM_MS (default 4000: clocks), NCU_N=<launches> (the first variant of AB_VARS only, for ncu), OUT_REPS (repeat the
-// new kernels' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8), BETWEEN=<n> (n launches of v0 before each
-// compared launch).
+// K scales; no fp64 reference), SEED, WARM_MS (default 4000: clocks), NCU_N=<launches> (the first variant of AB_VARS only, for ncu),
+// OUT_REPS (repeat the new kernels' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8),
+// BETWEEN=<n> (n launches of v0 before each compared launch), REF (the fp64 reference: 1 on, 0 off; default on when no config
+// reaches past 32768 positions).
 #define MK_SHARED_NS // (anonymous, as in qwen38_mk.cu)
 #include "../mk_shared.cuh"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <random>
+#include <thread>
 
 #define CK(x)                                                                                    \
     do {                                                                                         \
@@ -213,10 +231,10 @@ inline void a2_plan(int T, int n0, int slots, size_t part_floats, int & nfull, i
 enum Form { F_Q8, F_D, F_F, F_ANY };
 struct Plan {
     dim3 grid;
-    int T, n0, nfull, S, segt, exh, exa;
+    int T, n0, r0, nfull, S, segt, exh, exa; // r0: the launch's first row of qh / y2 (EXA pieces)
     float *part, *part2;
 };
-#define L_(K, ...) K<__VA_ARGS__><<<p.grid, A2_NT, A8_SMEM>>>(p.T, p.n0, 0, p.nfull, p.S, p.part, 0, p.segt, p.exh, p.part2, p.exa)
+#define L_(K, ...) K<__VA_ARGS__><<<p.grid, A2_NT, A8_SMEM>>>(p.T, p.n0, 0, p.nfull, p.S, p.part, p.r0, p.segt, p.exh, p.part2, p.exa)
 // one launch of variant v of form f (qrow: QROW; exa: EXA)
 template <int V> void launch1(Form f, bool klow, bool qrow, bool exa, const Plan & p);
 #define LAUNCH_BODY(K)                                                                           \
@@ -302,9 +320,35 @@ void store_row(const float * v, int bits, uint8_t * row, __half * sc) {
         if (hb) memcpy(row + 128 + w * hb, &hi, hb);
     }
 }
+// value i of a stored row, decoded for the fp64 reference from the cache's layout (no kernel code): bits 8: int8; else
+// kv_store_qn's (kv_store_q4's at 4): the low nibble of value 8 w + j in word w at bit (j < 4 ? 8 j : 8 (j - 4) + 4), its
+// bits - 4 high bits at bit (bits - 4) j of the bytes from 128 + (bits - 4) w, the value n - 2^(bits - 1); times the 32-value
+// block's fp16 scale (exact in fp32)
+void decode_row(const uint8_t * row, const __half * sc, int bits, float * out) {
+    const int hb = bits - 4;
+    for (int i = 0; i < HD; i++) {
+        int q;
+        if (bits == 8) {
+            q = (int8_t) row[i];
+        } else {
+            const int w = i / 8, j = i % 8;
+            unsigned word, hi = 0;
+            memcpy(&word, row + 4 * w, 4);
+            unsigned n = (word >> (j < 4 ? 8 * j : 8 * (j - 4) + 4)) & 15u;
+            for (int k = 0; k < hb; k++) hi |= (unsigned) row[128 + hb * w + k] << (8 * k);
+            n |= ((hi >> (hb * j)) & ((1u << hb) - 1u)) << 4;
+            q = (int) n - (1 << (bits - 1));
+        }
+        out[i] = (float) q * __half2float(sc[i / 32]);
+    }
+}
 struct Side {
-    int8_t * q;
-    __half * s;
+    int8_t * q = nullptr;
+    __half * s = nullptr;
+    int bits = 8;
+    size_t rows = 0;          // per kv head
+    std::vector<uint8_t> hq; // host copies of the device rows [g][rows][HD bits / 8] and scales [g][rows][HD / 32]
+    std::vector<__half> hs;
 };
 // [g][rows][..]: every row a copy of one of NROWS_RAND random rows (the kernels' timing does not depend on the values)
 Side make_side(std::mt19937 & rng, int bits, size_t rows_per_head) {
@@ -313,10 +357,19 @@ Side make_side(std::mt19937 & rng, int bits, size_t rows_per_head) {
     std::vector<uint8_t> rq(NROWS_RAND * rb);
     std::vector<__half> rs(NROWS_RAND * (HD / 32));
     for (int r = 0; r < NROWS_RAND; r++) {
-        float v[HD];
+        float v[HD], dv[HD];
         const float gain = std::exp(0.3f * nd(rng));
         for (int i = 0; i < HD; i++) v[i] = nd(rng) * gain;
         store_row(v, bits, rq.data() + r * rb, rs.data() + r * (HD / 32));
+        // the reference's decoder must invert store_row: |decoded - v| <= d / 2 + (2^(bits-1)) |d - fp16(d)|
+        decode_row(rq.data() + r * rb, rs.data() + r * (HD / 32), bits, dv);
+        for (int i = 0; i < HD; i++) {
+            const float d = __half2float(rs[r * (HD / 32) + i / 32]);
+            if (!(std::fabs(dv[i] - v[i]) <= d * (0.5f + (1 << (bits - 1)) * 0x1p-11f) * 1.001f)) {
+                fprintf(stderr, "decode_row does not invert store_row (bits %d, row %d, value %d: %g vs %g)\n", bits, r, i, dv[i], v[i]);
+                exit(1);
+            }
+        }
     }
     std::vector<uint8_t> hq(total * rb);
     std::vector<__half> hs(total * (HD / 32));
@@ -333,8 +386,136 @@ Side make_side(std::mt19937 & rng, int bits, size_t rows_per_head) {
     CK(cudaMalloc(&d, total * (HD / 32) * 2));
     CK(cudaMemcpy(d, hs.data(), total * (HD / 32) * 2, cudaMemcpyHostToDevice));
     o.s = static_cast<__half *>(d);
+    o.bits = bits, o.rows = rows_per_head, o.hq = std::move(hq), o.hs = std::move(hs);
     return o;
 }
+
+// ---- the fp64 reference
+struct RefKV { // the decoded rows [g][rows][HD] of one side
+    std::vector<float> v;
+    size_t rows = 0;
+    const float * row(int g, size_t r) const { return v.data() + ((size_t) g * rows + r) * HD; }
+};
+RefKV decode_side(const Side & sd, size_t rows) { // positions 0 .. rows - 1 of every head
+    RefKV o;
+    o.rows = rows;
+    o.v.resize((size_t) NKV * rows * HD);
+    const size_t rb = HD * sd.bits / 8;
+    for (int g = 0; g < NKV; g++)
+        for (size_t r = 0; r < rows; r++) {
+            const size_t i = (size_t) g * sd.rows + r;
+            decode_row(sd.hq.data() + i * rb, sd.hs.data() + i * (HD / 32), sd.bits, o.v.data() + ((size_t) g * rows + r) * HD);
+        }
+    return o;
+}
+// the window start for context length L (positions >= ws are read from the q8 ring): the engine's kv_ws (qwen38_mk.cu)
+int ref_ws(int L, int win) {
+    if (win <= 0) return 0;
+    const int ws = (L + ATT_BUCKET - 1) / ATT_BUCKET - 1 - (win + ATT_BUCKET - 1) / ATT_BUCKET;
+    return ws > 0 ? ws * ATT_BUCKET : 0;
+}
+struct RefIn {
+    const RefKV *km, *vm, *kr, *vr; // main buffers; the q8 rings (nullptr: none), row = position % kvrc (kv_store)
+    int kvrc, win;
+    const __half * q; // [rows][NH][HD]
+    bool qrow, exa;
+};
+struct RefStat {
+    size_t n = 0, bad = 0, nonfinite = 0;
+    double worst = 0, wy = 0, wr = 0, wb = 0; // the largest |y - ref| / bound and its element
+    int wt = -1, wh = -1, wd = -1;
+    void add(const RefStat & o) {
+        n += o.n, bad += o.bad, nonfinite += o.nonfinite;
+        if (o.worst > worst || wt < 0) worst = o.worst, wy = o.wy, wr = o.wr, wb = o.wb, wt = o.wt, wh = o.wh, wd = o.wd;
+    }
+};
+// row t (of a launch of T rows at positions n0 ..), head h of the kernel's output y [T][VD] against fp64
+void ref_row(const RefIn & c, int T, int n0, int t, int h, const float * y, std::vector<double> & s, std::vector<double> & sa, RefStat & st) {
+    constexpr double U = 0x1p-24;
+    const int g = h / 6, t0 = t / A2_Q * A2_Q, nq = std::min(A2_Q, T - t0), P = n0 + t; // keys 0 .. P
+    const int ws = ref_ws(c.exa ? n0 + t0 + nq : n0 + T, c.win);                       // (EXA: per query tile, PBufs::wsrow)
+    // Q as the kernel defines it: per block round-to-even of v * fp32(127 / max |v|) (exact in fp64), scale max |v| / 127
+    float qv[HD];
+    double qd[HD];
+    for (int i = 0; i < HD; i++) qv[i] = __half2float(c.q[((size_t) t * NH + h) * HD + i]);
+    const int bl = c.qrow ? HD : 32;
+    for (int b = 0; b < HD; b += bl) {
+        float am = 0.f;
+        for (int i = b; i < b + bl; i++) am = std::max(am, std::fabs(qv[i]));
+        const float inv = am > 0.f ? 127.f / am : 0.f;
+        for (int i = b; i < b + bl; i++) qd[i] = std::nearbyint((double) qv[i] * inv) * ((double) am / 127.0);
+    }
+    s.resize(P + 1), sa.resize(P + 1);
+    double M = -INFINITY;
+    for (int p = 0; p <= P; p++) {
+        const float * k = c.kr && p >= ws ? c.kr->row(g, p % c.kvrc) : c.km->row(g, p);
+        double a = 0, b = 0;
+        for (int i = 0; i < HD; i++) {
+            const double x = qd[i] * k[i];
+            a += x, b += std::fabs(x);
+        }
+        s[p] = a, sa[p] = b, M = std::max(M, a);
+    }
+    // eps: a score's fp32 error (block products, scale products, 8 FMAs, log2 e, s - m) bounds its weight's
+    double l = 0, eps = 0;
+    for (int p = 0; p <= P; p++) {
+        eps = std::max(eps, 24 * U * sa[p] + 2 * U * A8_L2E * (M - s[p]));
+        s[p] = std::exp(s[p] - M);
+        l += s[p];
+    }
+    double yr[HD] = {}, aw[HD] = {}, av[HD] = {};
+    for (int p = 0; p <= P; p++) {
+        const float * v = c.vr && p >= ws ? c.vr->row(g, p % c.kvrc) : c.vm->row(g, p);
+        const double w = s[p];
+        for (int d = 0; d < HD; d++) {
+            const double x = v[d];
+            yr[d] += w * x, aw[d] += w * std::fabs(x), av[d] += std::fabs(x);
+        }
+    }
+    // relative to sum w |v|: P and V in fp16 (2^-11 each), two fp16-accumulated m16n8k16 steps per tile (2^-9 + 2^-10
+    // each), the weights' score / exp2 errors (num and den), the fp32 rescale chains over the tiles and the merges;
+    // absolute (/ l): fp16 subnormals of P (per position), of the accumulators (2 per tile) and of V
+    const int nt = P / A2_K + 1;
+    const double R = 0x1p-10 + 6 * 0x1p-10 + 2 * (eps + 0x1p-21) + (nt + 64) * 0x1p-20;
+    for (int d = 0; d < HD; d++) {
+        const double r = yr[d] / l, bound = R * aw[d] / l + (av[d] + 2 * nt + l) * 0x1p-24 / l;
+        const double yk = y[(size_t) t * VD + h * HD + d], e = std::fabs(yk - r) / bound;
+        st.n++;
+        if (!std::isfinite(yk)) st.nonfinite++;
+        if (!(e <= 1.0)) st.bad++;
+        if (!(e <= st.worst) || st.wt < 0) st.worst = std::isfinite(e) ? e : INFINITY, st.wy = yk, st.wr = r, st.wb = bound, st.wt = t, st.wh = h, st.wd = d;
+    }
+}
+// the reference on 3 rows of each query tile (its first, its last, one more) x every head, on every thread
+RefStat ref_check(const RefIn & c, int T, int n0, const float * y) {
+    std::vector<std::pair<int, int>> jobs;
+    for (int t0 = 0; t0 < T; t0 += A2_Q) {
+        const int nq = std::min(A2_Q, T - t0), r[3] = {t0, t0 + nq - 1, t0 + (7 * (t0 / A2_Q) + 5) % nq};
+        for (int k = 0; k < 3; k++) {
+            if ((k >= 1 && r[k] == r[0]) || (k == 2 && r[2] == r[1])) continue;
+            for (int h = 0; h < NH; h++) jobs.push_back({r[k], h});
+        }
+    }
+    const int nth = (int) std::max(1u, std::min(64u, std::thread::hardware_concurrency()));
+    std::vector<RefStat> st(nth);
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> th;
+    for (int i = 0; i < nth; i++)
+        th.emplace_back([&, i] {
+            std::vector<double> s, sa;
+            for (size_t j; (j = next++) < jobs.size();) ref_row(c, T, n0, jobs[j].first, jobs[j].second, y, s, sa, st[i]);
+        });
+    for (auto & x : th) x.join();
+    RefStat r;
+    for (const RefStat & x : st) r.add(x);
+    return r;
+}
+uint64_t fnv1a(const void * p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ static_cast<const uint8_t *>(p)[i]) * 1099511628211ull;
+    return h;
+}
+constexpr uint32_t Y_FILL = 0xffffffffu; // y2's fill before each launch: a NaN no arithmetic writes (CUDA's is 0x7fffffff)
 // nvidia-smi sampled in a thread until it is stopped; take() returns the means since the last take()
 struct Smi {
     std::atomic<bool> stop{false};
@@ -420,14 +601,17 @@ int main(int argc, char ** argv) {
     const std::string vsel = getenv("AB_VARS") ? getenv("AB_VARS") : "01";
     const int between = getenv("BETWEEN") ? atoi(getenv("BETWEEN")) : 0;
     int nfail = 0;
-    int maxT = 0;
+    int maxT = 0, maxL = 0;
     std::vector<std::pair<int, int>> cfg;
     for (int ai = 4; ai < argc; ai++) {
         int T, n0;
-        if (sscanf(argv[ai], "%d:%d", &T, &n0) != 2 || n0 + T > ctx) { fprintf(stderr, "bad config %s\n", argv[ai]); return 1; }
+        if (sscanf(argv[ai], "%d:%d", &T, &n0) != 2 || T < 1 || n0 < 0 || n0 + T > ctx) { fprintf(stderr, "bad config %s\n", argv[ai]); return 1; }
         cfg.push_back({T, n0});
         maxT = std::max(maxT, T);
+        maxL = std::max(maxL, n0 + T);
     }
+    const int ref_env = getenv("REF") ? atoi(getenv("REF")) : -1;
+    const bool f64 = !special && !sustain && ncu_n <= 0 && (ref_env > 0 || (ref_env < 0 && maxL <= 32768));
     ATTR_ALL(pk_attn9);
     ATTR1(pk_attn9, false, false, false, 0, 8);
     ATTR1(pk_attn9, false, false, true, 0, 8);
@@ -435,7 +619,8 @@ int main(int argc, char ** argv) {
     CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0));
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pk_attn9<false, false>, A2_NT, A8_SMEM));
     const int slots = nsm * occ;
-    printf("fmt %s (K %d V %d win %d) ctx %d SMs %d CTAs/SM %d smem %d exa %d qrow %d qscale %g special %d\n", fs.c_str(), kb, vb, win, ctx, nsm, occ, A8_SMEM, exa_mode, qrow, qscale, special);
+    printf("fmt %s (K %d V %d win %d) ctx %d SMs %d CTAs/SM %d smem %d exa %d qrow %d qscale %g special %d fp64 reference %s\n", fs.c_str(), kb, vb,
+           win, ctx, nsm, occ, A8_SMEM, exa_mode, qrow, qscale, special, f64 ? "on" : "off");
     fflush(stdout);
 
     std::mt19937 rng(getenv("SEED") ? atoi(getenv("SEED")) : 1234);
@@ -443,7 +628,7 @@ int main(int argc, char ** argv) {
     memset(static_cast<void *>(&b), 0, sizeof b);
     b.kvq8 = 1;
     b.ctx = ctx;
-    const Side sk = make_side(rng, kb, ctx), sv = make_side(rng, vb, ctx);
+    Side sk = make_side(rng, kb, ctx), sv = make_side(rng, vb, ctx), srk, srv; // main buffers, q8 rings (MK_KV_WIN)
     b.kvp[0][0] = sk.q, b.kvs[0][0] = sk.s, b.kvb[0][0] = kb;
     b.kvp[1][0] = sv.q, b.kvs[1][0] = sv.s, b.kvb[1][0] = vb;
     b.kc = sk.q, b.vc = sv.q, b.ksc = sk.s, b.vsc = sv.s;
@@ -452,14 +637,21 @@ int main(int argc, char ** argv) {
         b.kvwin = win;
         b.kvrc = (Wb + 1) * ATT_BUCKET + ATP;
         if (kb != 8) {
-            const Side r = make_side(rng, 8, b.kvrc);
-            b.kvrp[0][0] = r.q, b.kvrs[0][0] = r.s;
+            srk = make_side(rng, 8, b.kvrc);
+            b.kvrp[0][0] = srk.q, b.kvrs[0][0] = srk.s;
         }
         if (vb != 8) {
-            const Side r = make_side(rng, 8, b.kvrc);
-            b.kvrp[1][0] = r.q, b.kvrs[1][0] = r.s;
+            srv = make_side(rng, 8, b.kvrc);
+            b.kvrp[1][0] = srv.q, b.kvrs[1][0] = srv.s;
         }
     }
+    RefKV rkm, rvm, rkr, rvr;
+    if (f64) {
+        rkm = decode_side(sk, maxL), rvm = decode_side(sv, maxL);
+        if (srk.q) rkr = decode_side(srk, b.kvrc);
+        if (srv.q) rvr = decode_side(srv, b.kvrc);
+    }
+    for (Side * s : {&sk, &sv, &srk, &srv}) s->hq = {}, s->hs = {};
     if (special) { // non-finite K scales in a few rows of main buffer (all tiles' rows repeat, so they are spread everywhere)
         std::vector<__half> s(ctx * NKV * (HD / 32));
         CK(cudaMemcpy(s.data(), sk.s, s.size() * 2, cudaMemcpyDeviceToHost));
@@ -467,10 +659,10 @@ int main(int argc, char ** argv) {
         CK(cudaMemcpy(sk.s, s.data(), s.size() * 2, cudaMemcpyHostToDevice));
     }
     __half * qh;
-    float * y2;
+    float * y2; // maxT rows + A2_Q guard rows
+    std::vector<__half> hq((size_t) maxT * NH * HD);
     {
         std::normal_distribution<float> nd(0.f, 1.f);
-        std::vector<__half> hq((size_t) maxT * NH * HD);
         for (auto & x : hq) x = __float2half(nd(rng) * 3.f / 16.f * qscale);
         if (special) {
             for (size_t i = 0; i + HD < hq.size(); i += 523 * HD + 17) hq[i] = __float2half(i % 2 ? INFINITY : NAN);
@@ -478,8 +670,9 @@ int main(int argc, char ** argv) {
         }
         CK(cudaMalloc(&qh, hq.size() * 2));
         CK(cudaMemcpy(qh, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
-        CK(cudaMalloc(&y2, (size_t) maxT * VD * 4));
+        CK(cudaMalloc(&y2, (size_t) (maxT + A2_Q) * VD * 4));
     }
+    const RefIn rin{&rkm, &rvm, srk.q ? &rkr : nullptr, srv.q ? &rvr : nullptr, b.kvrc, win, hq.data(), qrow, exa};
     const size_t part_floats = (size_t) std::max(maxT * 17408, 64 * 64 * A2_PART);
     float * part;
     CK(cudaMalloc(&part, part_floats * 4));
@@ -494,27 +687,28 @@ int main(int argc, char ** argv) {
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
-    auto run = [&](int v, const Plan & pl, int T, int n0) {
+    auto run = [&](int v, const Plan & pl) {
         if (v == 0) launch1<0>(f, klow, qrow, exa, pl);
         else if (v == 1) launch1<1>(f, klow, qrow, exa, pl);
         else {
             fprintf(stderr, "variant v%d: 0 or 1\n", v);
             exit(1);
         }
-        const int N = (T + A2_Q - 1) / A2_Q * NKV;
+        const int N = (pl.T + A2_Q - 1) / A2_Q * NKV;
         if (N > pl.nfull) {
-            if (exa) pk_attn8_combx<<<N - pl.nfull, 256>>>(T, n0, pl.nfull, pl.S, pl.segt, pl.exh, 0, pl.part, pl.part2, pl.exa);
-            else pk_attn2_comb<<<dim3(N - pl.nfull, 6 * A2_Q / 8), 256>>>(T, pl.nfull, pl.S, pl.part); // (as the engine)
+            if (exa) pk_attn8_combx<<<N - pl.nfull, 256>>>(pl.T, pl.n0, pl.nfull, pl.S, pl.segt, pl.exh, pl.r0, pl.part, pl.part2, pl.exa);
+            else pk_attn2_comb<<<dim3(N - pl.nfull, 6 * A2_Q / 8), 256>>>(pl.T, pl.nfull, pl.S, pl.part); // (as the engine)
         }
     };
-    for (auto [T, n0] : cfg) {
-        const int nqt = (T + A2_Q - 1) / A2_Q, N = nqt * NKV;
+    // the launch plan of T rows at positions n0 .. (rows r0 .. of qh / y2); mode 0: a2_plan's split, 1: EXA unsplit, 2: EXA split
+    auto make_plan = [&](int T, int n0, int r0, int mode) {
+        const int N = (T + A2_Q - 1) / A2_Q * NKV;
         Plan pl{};
-        pl.T = T, pl.n0 = n0, pl.part = part, pl.part2 = nullptr, pl.segt = 0, pl.exh = 0, pl.exa = 0;
+        pl.T = T, pl.n0 = n0, pl.r0 = r0, pl.part = part, pl.part2 = nullptr, pl.segt = 0, pl.exh = 0, pl.exa = 0;
         int nfull = N, S = 1;
-        if (exa) {
+        if (mode) {
             pl.segt = 4096 / A2_K;
-            if (exa_mode == 2) {
+            if (mode == 2) {
                 const int rem = N % slots > 0 ? N % slots : std::min(N, slots), ntm = (n0 + T - 1) / A2_K + 1, mx = (ntm + pl.segt - 1) / pl.segt, h = std::max(1, mx / 2);
                 S = 1 + mx - h, nfull = N - rem;
                 if (mx < 2 || (size_t) rem * S * A2_PART > part_floats) S = 1, nfull = N; // no split
@@ -525,7 +719,37 @@ int main(int argc, char ** argv) {
         }
         pl.nfull = nfull, pl.S = S;
         pl.grid = dim3(nfull + (N - nfull) * S);
-        printf("T %d n0 %d: items %d, grid %d nfull %d S %d\n", T, n0, N, pl.grid.x, nfull, S);
+        return pl;
+    };
+    // y2 <- the fill, `between` launches of v0, then variant v's output of plan pl; o <- rows 0 .. T + A2_Q - 1
+    auto run_out = [&](int v, const Plan & pl, int T, std::vector<float> & o) {
+        o.resize((size_t) (T + A2_Q) * VD);
+        for (int bb = 0; bb < between; bb++) run(0, pl);
+        CK(cudaMemset(y2, 0xff, o.size() * 4));
+        run(v, pl);
+        CK(cudaDeviceSynchronize());
+        CK(cudaGetLastError());
+        CK(cudaMemcpy(o.data(), y2, o.size() * 4, cudaMemcpyDeviceToHost));
+    };
+    // rows 0 .. T - 1 of o: elements left at the fill, NaN ones; the guard rows T .. T + A2_Q - 1: elements not at the fill
+    auto out_check = [&](const std::vector<float> & o, int T, const char * what) {
+        size_t unw = 0, nnan = 0, over = 0;
+        for (size_t i = 0; i < o.size(); i++) {
+            uint32_t u;
+            memcpy(&u, &o[i], 4);
+            if (i >= (size_t) T * VD) over += u != Y_FILL;
+            else if (u == Y_FILL) unw++;
+            else nnan += std::isnan(o[i]);
+        }
+        const bool bad = unw || over || (nnan && !special);
+        if (bad || nnan)
+            printf("  %s: unwritten %zu / %zu, NaN %zu, written past the chunk %zu%s\n", what, unw, (size_t) T * VD, nnan, over, bad ? "  <<< FAIL" : "");
+        return bad;
+    };
+    for (auto [T, n0] : cfg) {
+        const int N = (T + A2_Q - 1) / A2_Q * NKV;
+        const Plan pl = make_plan(T, n0, 0, exa_mode);
+        printf("T %d n0 %d: items %d, grid %d nfull %d S %d\n", T, n0, N, pl.grid.x, pl.nfull, pl.S);
         fflush(stdout);
         if (sustain) {
             Smi smi;
@@ -538,7 +762,7 @@ int main(int argc, char ** argv) {
                     long n = 0;
                     smi.reset();
                     while (std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count() < dur) {
-                        run(v, pl, T, n0);
+                        run(v, pl);
                         n++;
                         if (n % 4 == 0) CK(cudaDeviceSynchronize());
                     }
@@ -563,12 +787,13 @@ int main(int argc, char ** argv) {
             fflush(stdout);
             continue;
         }
-        std::vector<float> ref((size_t) T * VD), out((size_t) T * VD);
+        const size_t ny = (size_t) T * VD;
+        std::vector<float> ref, out;
         std::vector<int> vs;
         for (char c : vsel) vs.push_back(c - '0');
         if (ncu_n > 0) { // profiler run: N launches of the one variant
             for (int i = 0; i < ncu_n; i++) {
-                run(vs[0], pl, T, n0);
+                run(vs[0], pl);
                 CK(cudaDeviceSynchronize());
             }
             continue;
@@ -578,23 +803,22 @@ int main(int argc, char ** argv) {
         for (int orep = 0; orep < oreps; orep++)
         for (int v : vs) { // outputs (non-final launches may start at cold clocks: not timed)
             if (orep > 0 && v == vs[0]) continue;
-            for (int bb = 0; bb < between; bb++) run(0, pl, T, n0);
-            CK(cudaMemset(y2, 0xff, (size_t) T * VD * 4));
-            run(v, pl, T, n0);
-            CK(cudaDeviceSynchronize());
-            CK(cudaGetLastError());
+            char what[16];
+            snprintf(what, sizeof what, "v%d", v);
             if (!have_ref) {
-                CK(cudaMemcpy(ref.data(), y2, (size_t) T * VD * 4, cudaMemcpyDeviceToHost));
+                run_out(v, pl, T, ref);
                 have_ref = true;
+                nfail += out_check(ref, T, what);
                 size_t nnan = 0;
                 double am = 0;
-                for (float x : ref) nnan += std::isnan(x), am = std::max(am, (double) std::fabs(x));
+                for (size_t i = 0; i < ny; i++) nnan += std::isnan(ref[i]), am = std::max(am, (double) std::fabs(ref[i]));
                 printf("  ref v%d: NaN %zu max|y| %.3g\n", v, nnan, am);
             } else {
-                CK(cudaMemcpy(out.data(), y2, (size_t) T * VD * 4, cudaMemcpyDeviceToHost));
+                run_out(v, pl, T, out);
+                nfail += out_check(out, T, what);
                 size_t nbits = 0, first = (size_t) -1, nnan = 0;
                 double md = 0;
-                for (size_t i = 0; i < out.size(); i++) {
+                for (size_t i = 0; i < ny; i++) {
                     if (memcmp(&out[i], &ref[i], 4)) {
                         if (!nbits) first = i;
                         nbits++;
@@ -602,11 +826,11 @@ int main(int argc, char ** argv) {
                     }
                     nnan += std::isnan(out[i]);
                 }
-                printf("  v%d vs ref: differing %zu / %zu (first %zd, max|d| %.3g), NaN %zu%s\n", v, nbits, out.size(), (ssize_t) first, md, nnan, nbits ? "  <<< NOT EXACT" : "");
+                printf("  v%d vs ref: differing %zu / %zu (first %zd, max|d| %.3g), NaN %zu%s\n", v, nbits, ny, (ssize_t) first, md, nnan, nbits ? "  <<< NOT EXACT" : "");
                 nfail += nbits != 0;
                 if (nbits && getenv("DIFF_HIST")) { // where: per output head, per row of a query tile, per dim / 8
                     size_t hh[NH] = {}, hr[A2_Q] = {}, hd[HD / 8] = {};
-                    for (size_t i = 0; i < out.size(); i++)
+                    for (size_t i = 0; i < ny; i++)
                         if (memcmp(&out[i], &ref[i], 4)) hh[(i % VD) / HD]++, hr[(i / VD) % A2_Q]++, hd[(i % HD) / 8]++;
                     printf("  head:");
                     for (int k = 0; k < NH; k++) printf(" %zu", hh[k]);
@@ -619,17 +843,68 @@ int main(int argc, char ** argv) {
             }
             fflush(stdout);
         }
+        printf("HASH %s exa %d qrow %d T %d n0 %d v%d: %016llx\n", fs.c_str(), exa_mode, qrow, T, n0, vs[0], (unsigned long long) fnv1a(ref.data(), ny * 4));
+        if (f64) {
+            const auto t1 = std::chrono::steady_clock::now();
+            const RefStat r = ref_check(rin, T, n0, ref.data());
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+            printf("  fp64 reference: %zu of %zu elements outside the bound, %zu not finite; largest |d| / bound %.3g (t %d h %d d %d: %.6g vs %.6g, "
+                   "bound %.3g) [%.1f s]%s\n", r.bad, r.n, r.nonfinite, r.worst, r.wt, r.wh, r.wd, r.wy, r.wr, r.wb, sec, r.bad ? "  <<< FAIL" : "");
+            nfail += r.bad != 0 || r.n == 0;
+        }
+        if (exa) { // rows as a function of their position: the other split form, and the chunk in pieces, give the same bits
+            const int ve = std::find(vs.begin(), vs.end(), 1) != vs.end() ? 1 : vs[0]; // (the engine's instance)
+            std::vector<float> base, alt;
+            run_out(ve, pl, T, base);
+            auto same = [&](const char * what) {
+                size_t nd = 0;
+                for (size_t i = 0; i < ny; i++) nd += memcmp(&alt[i], &base[i], 4) != 0;
+                printf("  EXA v%d %s: differing %zu / %zu%s\n", ve, what, nd, ny, nd ? "  <<< NOT EXACT" : "");
+                nfail += nd != 0;
+            };
+            const Plan po = make_plan(T, n0, 0, exa_mode == 2 ? 1 : 2);
+            if (po.S != pl.S || po.nfull != pl.nfull) {
+                run_out(ve, po, T, alt);
+                nfail += out_check(alt, T, "EXA other split");
+                same(exa_mode == 2 ? "unsplit vs split" : "split vs unsplit");
+            } else {
+                printf("  EXA: one segment per item, no split form to compare\n");
+            }
+            // pieces cut on the chunk's 16-row tile grid: at the first multiple of ATT_BUCKET (pf_run's cut) and mid-chunk
+            std::vector<int> cuts{n0, n0 + T};
+            const int cb = (n0 / ATT_BUCKET + 1) * ATT_BUCKET, cm = n0 + T / 2 / A2_Q * A2_Q;
+            for (int c : {cb, cm})
+                if (c > n0 && c < n0 + T && (c - n0) % A2_Q == 0 && std::find(cuts.begin(), cuts.end(), c) == cuts.end()) cuts.push_back(c);
+            std::sort(cuts.begin(), cuts.end());
+            if (cuts.size() > 2) {
+                alt.resize((size_t) (T + A2_Q) * VD);
+                CK(cudaMemset(y2, 0xff, alt.size() * 4));
+                std::string desc = "pieces";
+                for (size_t k = 0; k + 1 < cuts.size(); k++) {
+                    run(ve, make_plan(cuts[k + 1] - cuts[k], cuts[k], cuts[k] - n0, exa_mode));
+                    desc += " " + std::to_string(cuts[k]) + ".." + std::to_string(cuts[k + 1] - 1);
+                }
+                CK(cudaDeviceSynchronize());
+                CK(cudaGetLastError());
+                CK(cudaMemcpy(alt.data(), y2, alt.size() * 4, cudaMemcpyDeviceToHost));
+                nfail += out_check(alt, T, "EXA pieces");
+                same(desc.c_str());
+            } else {
+                printf("  EXA: no cut on the 16-row grid inside the chunk\n");
+            }
+            fflush(stdout);
+        }
         if (reps <= 0) continue;
         const auto t00 = std::chrono::steady_clock::now();
         while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t00).count() < warm_ms) { // clocks
-            run(vs[0], pl, T, n0);
+            run(vs[0], pl);
             CK(cudaDeviceSynchronize());
         }
         std::vector<std::vector<float>> ms(vs.size());
         for (int r = 0; r < reps; r++)
             for (size_t i = 0; i < vs.size(); i++) {
                 CK(cudaEventRecord(e0));
-                run(vs[i], pl, T, n0);
+                run(vs[i], pl);
                 CK(cudaEventRecord(e1));
                 CK(cudaEventSynchronize(e1));
                 float t;
@@ -645,6 +920,6 @@ int main(int argc, char ** argv) {
         }
         fflush(stdout);
     }
-    printf(nfail ? "FAILED: %d comparisons differ\n" : "DONE\n", nfail);
+    printf(nfail ? "FAILED: %d checks\n" : "DONE\n", nfail);
     return nfail ? 1 : 0;
 }
