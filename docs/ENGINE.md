@@ -301,8 +301,8 @@ is unchanged) and the engine takes its output rows in the batched prefill. `make
 - **Engine** (`MKImage`, `MKEngine::prefill(tokens, cks, ck_exact, images)`, `mk_prefill_img`): an image's positions
   take its fp32 rows instead of token embeddings (`pk_embed_img`; the MTP block takes them too, as llama.cpp does) and
   llama.cpp's Qwen-VL M-RoPE positions (IMROPE: t / row / column per frequency, the text after an image continuing at
-  `+ max(nx, ny)`): rows of the RoPE table are rewritten for the image spans (gathered from the plain table), so no
-  attention kernel changes and a text-only prompt runs exactly what it ran before (KLD logs byte-identical).
+  `+ max(nx, ny)`): rows of the RoPE table are rewritten for the image spans (gathered from the plain table), so the
+  attention kernels have no image path and a text-only prompt is unaffected (KLD logs byte-identical).
   Checkpoints, rewinds and exact reuse work across images; a rewind into an image re-feeds it.
 - **Encoder** (`vision/mk_vision.h`, `--vision-backend auto|cpu|mtmd`): `cpu` = `vision/vit_cpu.cpp`, the tower in fp32
   with AVX2 / FMA kernels (packed 6x16 FMA GEMM micro-kernel, attention on the same kernel with an online softmax,
@@ -315,9 +315,9 @@ is unchanged) and the engine takes its output rows in the batched prefill. `make
   `auto` = `cpu` where it runs.
 
 Accuracy against an fp64 forward of llama.cpp's graph of the tower (`vision/vit_ref.py`, 5 images of 196 .. 1024
-tokens): relative L2 error of the rows, lowest row cosine. The reference, like llama.cpp and vit_cpu, runs the patch
-merger's GELU in the tanh form, where the checkpoint's merger uses the exact (erf) form, so this measures the distance
-to llama.cpp's graph (to the checkpoint's: below):
+tokens, 2026-10-16, on llama.cpp b10246's pixels): relative L2 error of the rows, lowest row cosine. The reference,
+like llama.cpp and vit_cpu, runs the patch merger's GELU in the tanh form, where the checkpoint's merger uses the exact
+(erf) form, so this measures the distance to llama.cpp's graph (to the checkpoint's: below):
 
 | encoder | rel. error | min row cosine |
 |---|---|---|
@@ -328,9 +328,9 @@ to llama.cpp's graph (to the checkpoint's: below):
 The cpu encoder's pixels are libmtmd's (llama.cpp v1.0.0's Qwen-VL preprocessing, as Hugging Face's: `tools/vit_check`
 finds them identical on 52 test images of 1 x 1 .. 60,000 x 20 pixels, odd sizes, sizes that round half to even, near
 the token limits and in every format, and libmtmd's encoder gives the same rows on them as on its own path; past the
-aspect-ratio limit, where libmtmd fails, the cpu encoder cuts the image: [SERVER.md](SERVER.md#images)). Measured again
-on those pixels (v1.0.0's libmtmd, 5 images of 196 .. 1024 tokens): vit_cpu 6.6e-6 .. 2.2e-5, min row cosine
-1.000000; libmtmd 7.5e-3 .. 2.8e-2, 0.965.
+aspect-ratio limit, where libmtmd fails, the cpu encoder cuts the image: [SERVER.md](SERVER.md#images)). On those
+pixels (v1.0.0's libmtmd, the same 5 images): vit_cpu 6.6e-6 .. 2.2e-5, min row cosine 1.000000; libmtmd 7.5e-3 ..
+2.8e-2, 0.965.
 
 Against Hugging Face transformers' own Qwen3.5 tower (`vision/hf_ref.py`: fp32, the mmproj's weights, the same pixels;
 4 images and 2 frame pairs) vit_cpu's rows are 1.0e-4 .. 1.4e-4 off (mean row relative L2), and 5e-6 .. 1.2e-5 with
@@ -413,8 +413,9 @@ emitted token and any accepted drafts not yet folded into the recurrent state. T
 decode kernels wrote, so the result can differ in the last bits from processing the whole conversation as one fresh
 prompt ([Correctness](#correctness)), and at a near-tie in a token; exact reuse instead goes back to a checkpoint inside
 the last prompt and prefills the reply again ([Server](#server)). The host queues each chunk's work before it waits for
-the previous chunk, so the GPU does not idle between chunks (`MK_PF_SYNC=1`: the previous flow); on Windows those waits
-use a high-resolution waitable timer, since a plain sleep ends at the next timer tick (15.6 ms by default).
+the previous chunk, so the GPU does not idle between chunks (`MK_PF_SYNC=1`: wait for each chunk before queuing the
+next); on Windows those waits use a high-resolution waitable timer, since a plain sleep ends at the next timer tick
+(15.6 ms by default).
 
 - **GEMMs on fp16 tensor cores straight from the k-quants** (`prefill_gemm.cuh`): 128 x 128 tiles (narrower token tiles
   for short prompts), software-pipelined through cp.async stages; weights stay in their GGUF blocks and are dequantised
