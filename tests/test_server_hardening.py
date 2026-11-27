@@ -1436,7 +1436,8 @@ class _LoadedEngine(_VocabEngine):
 class StartedServerTests(unittest.TestCase):
     """main() as run from the command line, the engine replaced, on a free port: the listening server refuses what the
     Gate of its options and environment refuses (Host, Origin, API key) while the model loads and once it is loaded,
-    and special-token text inside content is text unless --content-specials parse / MK_CONTENT_SPECIALS=parse"""
+    special-token text inside content is text unless --content-specials parse / MK_CONTENT_SPECIALS=parse, and it runs
+    with the documented limits and with MK_EXACT for --exact-reuse"""
 
     ENV = ("MK_API_KEY", "MK_ALLOW_HOSTS", "MK_CORS_ORIGINS", "MK_CONTENT_SPECIALS", "MK_AGENTS", "MK_MAX_BODY_MB",
            "MK_MAX_INFLIGHT_MB", "MK_MAX_CONNECTIONS", "MK_REQUEST_TIMEOUT_S", "MK_TIMEOUT_S", "MK_MAX_IMAGES",
@@ -1499,6 +1500,7 @@ class StartedServerTests(unittest.TestCase):
                 if run.httpd is not None and t.is_alive():
                     threading.Thread(target=run.httpd.shutdown, daemon=True).start()  # (serve_forever returns)
                 t.join(20)
+            self.assertFalse(t.is_alive(), "main() did not return once its server was shut down")
 
     @staticmethod
     def ask(run, method, path, headers, body=None):
