@@ -71,62 +71,19 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_K2_TB
 #define MK_K2_TB 8
 #endif
-#ifndef MK_K6_DEF // MK_K6's default (env overrides)
-#define MK_K6_DEF 6
-#endif
-// MK_K8 (prefill small kernels, exact; env bits, default MK_K8_DEF = 6: bit 1 is unmeasured, opt-in): 1 pk_ab on a
-// second stream next to gemm_dn_in, 2 pk_norm_quant keeps x in registers (one read), 4 pk_dn_prep_t: MK_K8_NT tokens
-// per block, conv taps read once
-#ifndef MK_K8_DEF
-#define MK_K8_DEF 6
-#endif
-#ifndef MK_K8_NT
-#define MK_K8_NT 4
+// MK_PROFILE=1 (measurement builds, with env MK_PROFILE): the lm_head / mtp_lm_head sub-stamps that MK_PROF_DUMP prints
+#ifndef MK_PROFILE
+#define MK_PROFILE 0
 #endif
 // MK_ATT_I8 1: build the int8 Q.K^T decode attention (experimental, in development: the env MK_ATT_I8=1 then selects it at
 // run time; not bit-identical to the default fp16 Q). 0: not compiled (the default; it adds ~5 GiB and ~5 minutes to ptxas)
 #ifndef MK_ATT_I8
 #define MK_ATT_I8 0
 #endif
-// MK_W48X 1 (default): decode attention on low-bit MK_KV slots with cheap K / V copies and expansion (attn_core_q8m, attn_core_w48m:
-// same staged bytes, same partials). 0: aq_issue / kv_*_expand. Compile-time: a run-time bit shifts ptxas's register allocation.
-#ifndef MK_W48X
-#define MK_W48X 1
-#endif
-// MK_W48X_Q8 1 (with MK_W48X 1): all-q8 slots run those MIX kernels too (no q8 instances in the build). 0: their own kernels
-#ifndef MK_W48X_Q8
-#define MK_W48X_Q8 0
-#endif
 // MK_L2_TUNE 1: the L2 prefetch budgets (L2Tune below) are read from the environment (MK_L2_*, docs/EXPERIMENTAL.md), to
 // tune them on a GPU with another L2 size. 0: the constants, none of this code (the default)
 #ifndef MK_L2_TUNE
 #define MK_L2_TUNE 0
-#endif
-// Exact build switches (on by default; -D...=0 turns one off). Defined here, before any use:
-// MK_FORMAL_SYNC is tested in qwen38_mk.cu ahead of its local #ifndef, so a flag-less build needs these to be set first.
-#ifndef MK_Q32N
-#define MK_Q32N 1 // resid K2 combine: a batch's q32_store chains interleaved
-#endif
-#ifndef MK_FORMAL_SYNC
-#define MK_FORMAL_SYNC 1 // PTX-model fences / __syncwarp (lm_head ticket, softmax, resid last arrival)
-#endif
-#ifndef MK_FFNA
-#define MK_FFNA 7 // wv phase-top dealing table, ssq loads first, meta-first fill (bit 8, the proj wrappers' dealing: off)
-#endif
-#ifndef MK_WVREMAT
-#define MK_WVREMAT 1 // dn_proj_wv / attn_proj_wv rebuild their loop state after each tile call (needs MK_FFNA's table)
-#endif
-#ifndef MK_W48Z
-#define MK_W48Z 1 // attn_core_w48m: dead acc[2] tile re-zeroed, next k-step's Q loads first
-#endif
-#ifndef MK_K6X
-#define MK_K6X 1 // preset D T8: K6 expansion on the P V warps
-#endif
-#ifndef MK_LMH8
-#define MK_LMH8 1 // lm_head<8>: pen drafts staged in shared memory, loaded per row pair
-#endif
-#ifndef MK_SILUPAD
-#define MK_SILUPAD 1 // ffn_gu_wv at T < 8: padding columns feed silu 1 (fast division path), results unchanged
 #endif
 // Not compile-time switches (the served behaviour is built in): a -D for one of these names stops the build.
 #if defined(MK_WV)
@@ -165,6 +122,34 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #error "MK_WV_FMK is built in (its served value): drop -DMK_WV_FMK"
 #elif defined(MK_WV_OUT)
 #error "MK_WV_OUT is built in (its served value): drop -DMK_WV_OUT"
+#elif defined(MK_W48X)
+#error "MK_W48X is built in (its served value): drop -DMK_W48X"
+#elif defined(MK_W48X_Q8)
+#error "MK_W48X_Q8 is built in (its served value): drop -DMK_W48X_Q8"
+#elif defined(MK_W48Z)
+#error "MK_W48Z is built in (its served value): drop -DMK_W48Z"
+#elif defined(MK_K6X)
+#error "MK_K6X is built in (its served value): drop -DMK_K6X"
+#elif defined(MK_LMH8)
+#error "MK_LMH8 is built in (its served value): drop -DMK_LMH8"
+#elif defined(MK_Q32N)
+#error "MK_Q32N is built in (its served value): drop -DMK_Q32N"
+#elif defined(MK_FORMAL_SYNC)
+#error "MK_FORMAL_SYNC is built in (its served value): drop -DMK_FORMAL_SYNC"
+#elif defined(MK_FFNA)
+#error "MK_FFNA is built in (its served value): drop -DMK_FFNA"
+#elif defined(MK_WVREMAT)
+#error "MK_WVREMAT is built in (its served value): drop -DMK_WVREMAT"
+#elif defined(MK_SILUPAD)
+#error "MK_SILUPAD is built in (its served value): drop -DMK_SILUPAD"
+#elif defined(MK_K6_DEF)
+#error "MK_K6_DEF is built in (its served value): drop -DMK_K6_DEF"
+#elif defined(MK_K8_DEF)
+#error "MK_K8_DEF is built in (its served value): drop -DMK_K8_DEF"
+#elif defined(MK_K8_NT)
+#error "MK_K8_NT is built in (its served value): drop -DMK_K8_NT"
+#elif defined(MK_PF_FRAG_G)
+#error "MK_PF_FRAG_G is built in (its served value): drop -DMK_PF_FRAG_G"
 #endif
 
 // A failed CUDA call prints its message and throws MKCudaError (the C API returns -1 with the message and resets

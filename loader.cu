@@ -1184,8 +1184,15 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     hb.dstate = dalloc<float>((size_t) 48 * NVH * 128 * 128);
     mem_mark("GDN recurrent state");
     // MK_K8 bit 1 (prefill, exact): pk_ab2 on a second stream; its other bits are ignored
-    if (const char * e = getenv("MK_K8")) k8_ab = (atoi(e) & 1) != 0;
+    if (const char * e = getenv("MK_K8")) {
+        k8_ab = (atoi(e) & 1) != 0;
+        if ((atoi(e) & 6) != 6) fprintf(stderr, "[mk] warning: MK_K8=%s: bits 2 and 4 are built in, only bit 1 is read\n", e);
+    }
     if (mk_verbose()) fprintf(stderr, "[mk] stock2: K8 bit 1 %d\n", (int) k8_ab);
+    // former environment variables (docs/CONFIGURATION.md): only their served forms are in the build
+    for (const char * v : {"MK_K1", "MK_K2", "MK_K6", "MK_DATTN", "MK_PF_GLU_MIX", "MK_K8_NT", "MK_ATTN", "MK_ATTN_SPLIT",
+                           "MK_ATTN_PV16"})
+        if (getenv(v)) fprintf(stderr, "[mk] warning: %s is ignored: only its served form is in the build\n", v);
     {
         // [name, default, largest]: past what a matrix holds the loops stop at its end, so the largest values mean "all"
         struct L2Env { const char * name; int * v; int def, hi; };
