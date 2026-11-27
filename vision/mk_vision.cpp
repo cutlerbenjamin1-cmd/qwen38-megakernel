@@ -32,13 +32,19 @@
 #endif
 
 // image decoding for both backends: llama.cpp's vendored stb_image (llama-server's decode: stbi_load_from_memory, 3
-// channels) with PNG, JPEG, GIF and BMP only; its TGA / HDR / PIC loaders have unfixed bugs (GHSL-2023-147 / -149)
+// channels) with PNG, JPEG, GIF and BMP only; its TGA / HDR / PIC loaders have unfixed bugs (GHSL-2023-147 / -149).
+// GIF: the first frame only (stbi_load_from_memory: no previous frames to dispose of; animated GIFs are videos, which
+// ffmpeg decodes), never stbi_load_gif_from_memory, the multi-frame path of CVE-2026-5185 (stb_image 2.30, still the
+// vendored version in llama.cpp v1.0.0). The header checks refuse a side longer than MK_IMAGE_MAX_PIXELS' default (no
+// image within that pixel cap has one; stb's own default, 2^24, refused some it allows)
+#define MKV_MAX_PIXELS_DEFAULT 100000000
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_GIF
 #define STBI_ONLY_BMP
+#define STBI_MAX_DIMENSIONS MKV_MAX_PIXELS_DEFAULT
 #include "stb/stb_image.h"
 
 namespace {
@@ -58,7 +64,7 @@ double now_ms() {
 // decode allocates ~2.4 GB. 100 megapixels covers phone cameras; the encoder resizes to at most 4096 tokens (~4 MP).
 long long max_pixels_env() {
     const char * s = getenv("MK_IMAGE_MAX_PIXELS");
-    if (!s || !*s) return 100000000;
+    if (!s || !*s) return MKV_MAX_PIXELS_DEFAULT;
     char * end = nullptr;
     const long long v = strtoll(s, &end, 10);
     if (*end || v <= 0) throw std::runtime_error(std::string("MK_IMAGE_MAX_PIXELS: expected a positive number, not ") + s);
