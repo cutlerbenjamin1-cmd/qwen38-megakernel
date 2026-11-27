@@ -30,6 +30,18 @@ toolchain) and `QUICKSTART.txt`. They need:
 The model is not included: download it as under [model files](#model-files), then follow `QUICKSTART.txt` (the same
 steps as the README's quick start, without the build).
 
+To check a download, save the release's `SHA256SUMS.txt` next to it and run, in that folder:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt          # Linux: "<package>: OK"
+```
+```powershell
+# Windows (PowerShell): "<package>: OK"
+Get-Content SHA256SUMS.txt | ForEach-Object { $h, $f = -split $_; if (Test-Path $f) { "${f}: " + $(if ((Get-FileHash $f -Algorithm SHA256).Hash -eq $h) { "OK" } else { "FAILED" }) } }
+```
+
+Anything but OK means the file is not the one released: download it again. The packages are not signed.
+
 The packages are made with `scripts/package_release.sh` (after `make`, against a llama.cpp built CPU-only and without
 `-march=native`, its source paths mapped so that its libraries do not name your folders: in the llama.cpp folder,
 `cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
@@ -37,7 +49,8 @@ The packages are made with `scripts/package_release.sh` (after `make`, against a
 "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"`; it needs `patchelf`, which re-points the binaries at their own
 folder, and refuses a package in which a file names your home folder, this tree or the llama.cpp tree) and
 `scripts\package_release.ps1` (after `build.ps1`; it bundles the Visual C++ runtime from Visual Studio 2022's
-redistributable folder).
+redistributable folder). Each writes its package's line into `SHA256SUMS.txt` in the output folder (both into the same
+file when they share it); upload it with the packages.
 
 ## Requirements
 

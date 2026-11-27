@@ -1,4 +1,5 @@
-# Package a Windows release (zip + sha256) from a finished build.ps1 of this tree (all targets).
+# Package a Windows release (zip + sha256, its line in the output folder's SHA256SUMS.txt) from a finished build.ps1 of
+# this tree (all targets).
 #   .\scripts\package_release.ps1 -Version v2026.10.22 [-Llama ..\llama.cpp] [-Out dist]
 # Bundles the Visual C++ runtime from the Visual Studio 2022 redistributable folder, so the package runs on a PC without
 # Visual Studio or the VC++ redistributable installed.
@@ -110,4 +111,9 @@ try {
 } finally { $archive.Dispose() }
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 "$hash  $name.zip" | Set-Content -Encoding ascii "$zip.sha256"
+# one checksum file for the release's packages (package_release.sh adds the tarball's line to the same file), LF lines
+# as sha256sum writes them
+$sums = Join-Path $Out "SHA256SUMS.txt"
+$lines = @(if (Test-Path $sums) { Get-Content $sums | Where-Object { $_ -and (-split $_)[1] -ne "$name.zip" } }) + "$hash  $name.zip"
+[IO.File]::WriteAllText($sums, (($lines | Sort-Object { (-split $_)[1] }) -join "`n") + "`n")
 Write-Host ("{0} ({1:n0} MB)" -f $zip, ((Get-Item $zip).Length / 1MB)) -ForegroundColor Green

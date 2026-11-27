@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Package a Linux release (tarball + sha256) from a finished `make` of this tree.
+# Package a Linux release (tarball + sha256, its line in the output folder's SHA256SUMS.txt) from a finished `make` of
+# this tree.
 #   scripts/package_release.sh --version v2026.10.22 [--llama ../llama.cpp] [--out dist]
 # The llama.cpp build should be CPU-only and portable (docs/BUILDING.md, "Prebuilt packages"). Needs patchelf
 # (`pip install patchelf`): the binaries are re-pointed at their own directory ($ORIGIN) instead of the build tree.
@@ -116,4 +117,8 @@ done
 MTIME="$(git log -1 --format=%ct HEAD)"
 tar -C "$OUT" --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$MTIME" -cf - "$NAME" | gzip -n > "$OUT/$NAME.tar.gz"
 (cd "$OUT" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
+# one checksum file for the release's packages (package_release.ps1 adds the zip's line to the same file)
+SUMS="$OUT/SHA256SUMS.txt"
+{ [ ! -f "$SUMS" ] || awk -v f="$NAME.tar.gz" '$2 != f' "$SUMS"; cat "$OUT/$NAME.tar.gz.sha256"; } | sort -k2 > "$SUMS.tmp"
+mv "$SUMS.tmp" "$SUMS"
 echo "$OUT/$NAME.tar.gz ($(du -h "$OUT/$NAME.tar.gz" | cut -f1)), needs $GLIBC / $GLIBCXX"
