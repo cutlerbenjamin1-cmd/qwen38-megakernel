@@ -35,23 +35,25 @@ def normalize_messages(messages, media=None, notes=None):
             if kinds & {"image_url", *VIDEO_PARTS} and media is None:
                 what = "image" if "image_url" in kinds else "video"
                 raise BadRequest(f"{what} input is not supported: start the server with --mmproj")
-            text, after_media = "", False
+            # (pieces joined once: str += per part is quadratic on Windows, ~28 s for 4M parts)
+            pieces, any_text, after_media = [], False, False
             for part in content:
                 if part.get("type") in VIDEO_PARTS:
                     media.append(video_bytes(part))
-                    text += MEDIA_MARKER
-                    after_media = True
+                    pieces.append(MEDIA_MARKER)
+                    any_text, after_media = True, True
                 elif part.get("type") == "image_url":
                     iu = part.get("image_url")
                     media.append(image_bytes(iu.get("url") if isinstance(iu, dict) else iu))
-                    text += MEDIA_MARKER
-                    after_media = True
+                    pieces.append(MEDIA_MARKER)
+                    any_text, after_media = True, True
                 else:
-                    if not after_media and text:
-                        text += "\n"
-                    text += str(part.get("text") or "")
-                    after_media = False
-            m["content"] = text
+                    if not after_media and any_text:
+                        pieces.append("\n")
+                    t = str(part.get("text") or "")
+                    pieces.append(t)
+                    any_text, after_media = any_text or bool(t), False
+            m["content"] = "".join(pieces)
         if content is None:
             m["content"] = ""
         if m.get("role") == "assistant" and m.get("tool_calls"):

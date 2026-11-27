@@ -83,6 +83,11 @@ class RequestMappingTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mk = _load_mk_server()
 
+    def test_text_parts_are_joined_by_line_breaks_from_the_first_non_empty_one(self) -> None:
+        for texts, want in ((["", "a", "", "b"], "a\n\nb"), (["a", "b"], "a\nb"), (["", ""], ""), (["\n", ""], "\n\n")):
+            body = {"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": t} for t in texts]}]}
+            self.assertEqual(self.mk.responses_to_chat(body, [], mid_system=False)[0]["messages"][0]["content"], want, texts)
+
     def test_codex_request(self) -> None:
         notes = []
         chat, info = self.mk.responses_to_chat(_codex(CODEX_INPUT), notes, mid_system=False)
@@ -318,6 +323,18 @@ class ResponsesHttpTests(_HttpCase):
                      "function_call": lambda x: x["arguments"], "custom_tool_call": lambda x: x["input"]}[item["type"]](item)
             self.assertEqual(deltas, whole, item["type"])
         return final
+
+    def test_two_tools_of_one_name_are_a_400_while_another_request_has_the_engine(self) -> None:
+        # (the request is converted before the engine's lock, its names checked with a set: 50,000 tools took ~60 s
+        # under the lock with the old list scan)
+        srv, http_ = self.serve_unsloth(_pieces("ok"))
+        tools = [{"type": "function", "name": f"t{i}", "parameters": {}} for i in range(50_000)]
+        tools.append({"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "t7"}]})
+        with srv.lock:
+            status, _, o = _post(http_.port, "/v1/responses", {"input": "hi", "tools": tools, "stream": False}, timeout=10)
+        self.assertEqual(status, 400, o)
+        self.assertIn("two tools are named 't7'", o["error"]["message"])
+        self.assertEqual((srv.counters()["requests_bad"], srv.counters()["requests_failed"]), (1, 0))
 
     def test_non_streamed_response(self) -> None:
         srv, http_ = self.serve_unsloth(_pieces(self.REPLY))

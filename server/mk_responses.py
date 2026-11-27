@@ -79,10 +79,9 @@ def _resp_content(content, where):
                              "input_image)")
     if any(p["type"] == "image_url" for p in parts):
         return parts
-    text = ""
-    for p in parts:
-        text += ("\n" if text else "") + p["text"]
-    return text
+    texts = [p["text"] for p in parts]
+    first = next((i for i, s in enumerate(texts) if s), len(texts))  # (no line break before the first non-empty text)
+    return "\n".join(texts[first:])
 
 
 def responses_tools(tools, notes):
@@ -90,14 +89,15 @@ def responses_tools(tools, notes):
     function -> function; namespace -> its functions (plain names; a call to one gets its namespace back); custom
     (freeform input) -> a function with one string parameter "input"; the others (web_search, file_search, mcp, ...:
     tools the server would have to run) are dropped with a note"""
-    out, ns, custom = [], {}, set()
+    out, ns, custom, names = [], {}, set(), set()
 
     def add(t, space=None):
         name = t.get("name")
         if not isinstance(name, str) or not name:
             raise BadRequest(f"tools: a {t.get('type')} tool needs a name")
-        if any(o["function"]["name"] == name for o in out):
+        if name in names:
             raise BadRequest(f"tools: two tools are named {name!r} (namespaces are flattened)")
+        names.add(name)
         f = {"name": name, "description": str(t.get("description") or "")}
         if t.get("type") == "custom":
             fmt = t.get("format") if isinstance(t.get("format"), dict) else {}

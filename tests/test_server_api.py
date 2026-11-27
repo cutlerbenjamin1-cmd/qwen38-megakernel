@@ -289,6 +289,15 @@ class AnthropicBlockTests(_HttpCase):
             self.assertEqual(status, 200, data)
         self.assertTrue(want <= srv.warned)
 
+    def test_a_refused_request_is_a_400_while_another_request_has_the_engine(self) -> None:
+        # (the request is converted before the engine's lock)
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        with srv.lock:
+            status, data = _post(http_.port, "/v1/messages", {"max_tokens": 5, "messages": [{"role": "user", "content": 5}]})
+        self.assertEqual(status, 400, data)
+        self.assertEqual(json.loads(data)["type"], "error")
+        self.assertEqual((srv.counters()["requests_bad"], srv.counters()["requests_failed"]), (1, 0))
+
     def test_output_config_effort_is_the_templates_reasoning_effort(self) -> None:
         # (Claude Code's /effort; it sends high by default: the template's default xhigh, so the same prompt as without it)
         base = {"max_tokens": 5, "messages": [{"role": "user", "content": "Q"}], "thinking": {"type": "adaptive"}}

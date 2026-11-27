@@ -287,6 +287,23 @@ def make_handler(srv):
                         pass
                 return
             rid = next(srv.rids)
+            try:  # (an Anthropic / Responses body as a chat request before the engine's lock: a large one keeps no one waiting)
+                conv = (self._anthropic_chat(body) if route == "messages" else
+                        self._responses_chat(body) if route == "responses" else None)
+            except Exception as e:
+                bad = isinstance(e, BadRequest)
+                CON.event("arrive", rid, route=route, waiting=False)
+                srv.count(requests=1, **{"requests_bad" if bad else "requests_failed": 1})
+                if bad:
+                    self._bad(e, anth, rid)
+                else:
+                    log(f"#{rid} error:", with_trace(e))
+                    try:
+                        self._error(500, str(e), anth)
+                    except Exception:
+                        pass
+                CON.event("end", rid, how="refused" if bad else "error")
+                return
             waits = srv.sched is None and srv.busy()
             if waits:
                 rlog(f"#{rid} {route}: waiting for #{srv.rid} (the engine runs one request at a time)")
@@ -298,9 +315,9 @@ def make_handler(srv):
                 how = "done"  # (for a full-screen console: how the request ended)
                 try:
                     if route == "messages":
-                        self._anthropic(body)
+                        self._anthropic(body, conv)
                     elif route == "responses":
-                        self._responses(body)
+                        self._responses(body, *conv)
                     elif body.get("stream"):
                         self._stream(body)
                     else:
@@ -424,8 +441,7 @@ def make_handler(srv):
                 srv.warn_once(key, msg)
             return chat
 
-        def _anthropic(self, body):
-            chat = self._anthropic_chat(body)
+        def _anthropic(self, body, chat):
             model = body.get("model") if isinstance(body.get("model"), str) and body.get("model") else srv.model_id
             if chat["stream"]:
                 return self._anthropic_stream(chat, model)
@@ -573,8 +589,7 @@ def make_handler(srv):
         def _responses_input_tokens(self, body):
             return {"object": "response.input_tokens", "input_tokens": srv.prompt_tokens(self._responses_chat(body)[0])}
 
-        def _responses(self, body):
-            chat, info = self._responses_chat(body)
+        def _responses(self, body, chat, info):
             rid, created = "resp_" + uuid.uuid4().hex, int(time.time())
             sealed = "reasoning.encrypted_content" in (body.get("include") or [])
             if chat["stream"]:
