@@ -718,6 +718,7 @@ class ChunkedBodyTests(_HttpCase):
                  (b"-5\r\n", 400, b"bad chunk size"),
                  (b"%x\n%s\r\n0\r\n\r\n" % (len(b), b), 400, b"chunk-size line"),  # (LF only)
                  (b"%x\r\n%s\r\n0\r\n" % (len(b), b) + b"X: y\r\n" * 70 + b"\r\n", 400, b"trailer lines"),
+                 (b"%x\r\n%s\r\n0\r\n" % (len(b), b) + b"X: y\r\n" * 65 + b"\r\n", 400, b"trailer lines"),  # (64 at most)
                  (b"%x\r\n%s\r\n0\r\nX: " % (len(b), b) + b"y" * 5000, 400, b"trailer line")]
         for enc, code, words in cases:
             raw = http_.raw(self.HEAD + b"Transfer-Encoding: chunked\r\n\r\n" + enc)
@@ -725,9 +726,14 @@ class ChunkedBodyTests(_HttpCase):
             self.assertIn(words, raw)
             self.assertIn(b"Connection: close", raw)
         for head, code in ((b"Transfer-Encoding: gzip, chunked\r\n", 501), (b"Transfer-Encoding: deflate\r\n", 501),
+                           (b"Transfer-Encoding: chunked, chunked\r\n", 501),  # (chunked twice: two framings)
+                           (b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", 501),
                            (b"Transfer-Encoding: chunked\r\nContent-Length: %d\r\n" % len(good), 400)):
             raw = http_.raw(self.HEAD + head + b"\r\n" + good)
             self.assertEqual(self._status(raw), code, (head, raw[:300]))
+        raw = http_.raw(self.HEAD + b"Transfer-Encoding: chunked\r\n\r\n" + good[:-2] + b"X: y\r\n" * 64 + b"\r\n",
+                        until=b"}", timeout=10)
+        self.assertEqual(self._status(raw), 200, raw[:300])  # (64 trailer lines are read and dropped)
         self.assertEqual(http_.post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2})[0], 200)
 
     def test_the_body_limit(self) -> None:

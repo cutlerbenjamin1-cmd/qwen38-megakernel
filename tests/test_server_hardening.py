@@ -94,7 +94,10 @@ class GateUnitTests(unittest.TestCase):
         why = self.refused(g, Host="attacker.example:18151")
         self.assertIn("--allow-host attacker.example", why)
         self.assertIn("MK_ALLOW_HOSTS", why)
-        for h in ("evil.localhost", "127.0.0.1.nip.io", "a b", "x/y", "[::1", "localhost:99999x", "user@localhost"):
+        for h in ("evil.localhost", "127.0.0.1.nip.io", "a b", "x/y", "[::1", "localhost:99999x", "user@localhost",
+                  # (forms a looser parser reads as localhost / an IP; lists and userinfo: another name in them)
+                  "127.1", "2130706433", "0x7f000001", "0177.0.0.1", "0", "localhost,evil.example",
+                  "localhost evil.example", "evil.example@localhost", "localhost@evil.example", ""):
             self.refused(g, Host=h)
         self.assertIn("more than one Host", self.refused(g, Host=["localhost", "evil.example"]))
         # --host's own name, --allow-host names, '*'
@@ -952,10 +955,11 @@ class RequestLimitTests(_GateCase):
     def test_a_network_listener_without_a_key_is_warned_about(self) -> None:
         for host in ("127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST.", "::1", "[::1]"):
             self.assertIsNone(self.mk.exposure_warning(host, None), host)
-        for host in ("0.0.0.0", "::", "192.168.1.5", "gpu-box"):
+        for host in ("0.0.0.0", "::", "", "192.168.1.5", "gpu-box"):  # ("": every interface, as "0.0.0.0")
             why = self.mk.exposure_warning(host, None)
             self.assertIn(host, why)
             self.assertIn("MK_API_KEY", why)
+            self.assertEqual(self.mk.exposure_warning(host, b""), why)  # (an empty key is no key)
             self.assertIsNone(self.mk.exposure_warning(host, b"key"), host)
 
     def test_limits_are_in_props(self) -> None:
