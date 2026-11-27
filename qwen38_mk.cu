@@ -4760,12 +4760,9 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     // goes to local memory in the draft head: every call (pen or not) loads its 15 old words after the fill and the pen
     // loads wait on them (8-row code prompt: ~1.3 us per draft step before the row loop, 2.5 MB of local traffic)
     constexpr bool XS = H16 || LSE;
-#ifndef MK_LMH8
-#define MK_LMH8 1 // (default: mk_shared.cuh)
-#endif
-    // MK_LMH8 (TL = MAXT): the drafts in shared memory too, loaded into registers inside the pen block of each row pair: the
+    // XR (TL = MAXT): the drafts in shared memory too, loaded into registers inside the pen block of each row pair: the
     // MAXD - 1 registers are not live across the row loop (lm_head<8> spills 5 address offsets, reloaded per pair)
-    constexpr bool XR = MK_LMH8 && !XS && TL == MAXT;
+    constexpr bool XR = !XS && TL == MAXT;
     int xt[XS || XR ? 1 : MAXD - 1];
     volatile int * const xts = reinterpret_cast<volatile int *>(m + LM_XT);
     if (pen) {
@@ -4835,13 +4832,11 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
                 a[0][0] = pen_logit(a[0][0], m[t], e0, pres, freq);
                 a[1][0] = pen_logit(a[1][0], m[t], e1, pres, freq);
             } else {
-#if MK_LMH8
                 int xr[XR ? MAXD - 1 : 1];
                 if constexpr (XR) {
 #pragma unroll
                     for (int i = 0; i < MAXD - 1; i++) xr[i] = xts[i];
                 }
-#endif
 #pragma unroll
                 for (int t = 0; t < TL; t++) {
                     int e0 = c0, e1 = c1;
@@ -4850,9 +4845,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
                         if (i < nx0 + t) {
                             int x;
                             if constexpr (XS) x = xts[i];
-#if MK_LMH8
                             else if constexpr (XR) x = xr[i];
-#endif
                             else x = xt[i];
                             e0 += x == p0;
                             e1 += x == p1;

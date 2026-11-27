@@ -530,6 +530,7 @@ of them stops the build with an error that names it.
 | `MK_W48X_Q8` | `0` | the all-q8_0 slots run their own decode attention kernels (`attn_core_q8`, `attn_core_w48q`), not the low-bit slots' (through those: +0.08 to +0.21 ms per launch at 40k and 101k context, 5 and 8 rows) | not checked |
 | `MK_W48Z` | `1` | preset D / F decode attention at T = 8 (`attn_core_w48m`): the accumulator tile its S warps never read is re-zeroed and the next k-step's Q loads issue ahead of this one's MMAs | same |
 | `MK_K6X` | `1` | preset D at T = 8: the 6-bit K expansion runs on the P V warps | same |
+| `MK_LMH8` | `1` | lm_head at T = 8: the pen drafts staged in shared memory and loaded per row pair, so their addresses are not spilled across the row loop | same |
 
 ### Engine -D flags
 
@@ -545,7 +546,6 @@ of them stops the build with an error that names it.
 | `MK_FORMAL_SYNC` | `1` | `1` | the PTX memory model's fences and `__syncwarp`s at three hand-offs: lm_head's last-block ticket, the softmax groups' partials, resid's last arrival. `0`: those hand-offs rely on the hardware's ordering instead | same | served |
 | `MK_FFNA` | `7` | `7` | bits for the wv phase tops: 1 a per-block dealing table (`cDeal`, checked against the device formulas at load: the log says so) and ffn_gu_wv's packed loop word, 2 the ssq loads first, 4 the meta-first fill, 8 the table's dealing for dn_proj_wv / attn_proj_wv too (off by default: with it, their T = 8 instances spill) | same | served |
 | `MK_WVREMAT` | `1` | `1` | needs `MK_FFNA` bit 1 or 8 (its dealing table): dn_proj_wv / attn_proj_wv take the layer index and rebuild their loop state after each tile call, so only a packed word stays live across it, however ptxas allocates the rest | same | served |
-| `MK_LMH8` | `1` | `1` | lm_head at T = 8: the pen drafts staged in shared memory and loaded per row pair, so their addresses are not spilled across the row loop | same | served |
 | `MK_SILUPAD` | `1` | `1` | ffn_gu_wv at T < 8: the padding columns feed silu a 1 (the division's fast path) instead of 0; the real columns are unchanged | same | served |
 | `MK_NSEQ` | `4` | `4` | the most parallel slots the engine opens (`--agents` 1 to this): the lanes of a batched launch, each with its own views of the row buffers | same | served |
 | `MK_PAR_RMAX` | `16` | `16` | rows of a batched slot pass (24 is slower at 3-4 slots); a value up to 8 makes the passes 8 rows (not with `MK_MAXD=16`). The wide pass also needs every main matrix but ffn gate / up in the wide-verify layout and enough SMs | same | served |
