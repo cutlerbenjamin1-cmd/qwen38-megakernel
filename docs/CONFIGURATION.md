@@ -477,6 +477,14 @@ them). With them the CLI loads in 11.9 s cold / 7.4-8.3 s warm (59.7 / 32.4 s wi
 | `MK_WATCHDOG` | `60` | seconds a decode launch may take before the engine stops with an error and exit code 3 (prefill chunks, checkpoint copies and the weight upload get at least 120 s; `0`: plain blocking waits). It turns a GPU fault the runtime does not report into a message instead of a hang | - | served |
 | `MK_WATCHDOG_SPIN` | `0.25` | seconds a device wait polls the GPU without pause before it sleeps between polls (100 us, 2 ms after 2 s). A decode launch takes 20-35 ms, so with the default the wait sees each launch end at once, at the cost of one CPU core at 100% while the engine generates (and for the first 0.25 s of each wait while it reads a prompt). The CUDA runtime's blocking waits (`MK_WATCHDOG=0`) do the same: they spin when the machine has more logical CPUs than GPU contexts. `0`: the waits sleep from the start, which frees the core. A 3,071-token decode used 6-8% of one core at 97.0 instead of 97.2 tok/s (Linux, WSL2), and 1% of one core at 89.1 instead of 90.1 tok/s on native Windows, whose high-resolution timer wakes later | - | option |
 
+### Former environment variables
+
+These switches selected earlier forms of a kernel; only the served form is in the source. The engine ignores them and
+warns at load when one is set.
+
+| Former variable | Built in | What it selected | Output against the removed form |
+|---|---|---|---|
+
 ## Compile-time flags
 
 ### The served build
