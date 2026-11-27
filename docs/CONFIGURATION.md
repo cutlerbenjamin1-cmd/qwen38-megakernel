@@ -526,6 +526,9 @@ of them stops the build with an error that names it.
 | `MK_MTP_KVC` (the `-D`) | `1` | the K / V-only MTP catch-up rows compiled in; the `MK_MTP_KVC` environment variable turns them off at run time ([Speculation](#speculation-drafts)) | same |
 | `MK_WV_FMK` | `1` | Q4_K / Q5_K main-pass matrices fragment-ordered; `0`: tile-major whole blocks (decode -5.8% at 0 drafts, no gain at 4) | not checked |
 | `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (putting them there: per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) |
+| `MK_FFNA` | `7` | the wv phase tops: a per-block dealing table (`cDeal`, checked against the device formulas at load) and ffn_gu_wv's packed loop word, the ssq loads first, the meta-first fill. Its bit 8 (the table's dealing for dn_proj_wv / attn_proj_wv too) is not in the source: with it, their T = 8 instances spill | same |
+| `MK_WVREMAT` | `1` | dn_proj_wv / attn_proj_wv take the layer index and rebuild their loop state after each tile call (dn_proj_wv's range end from the dealing table), so only a packed word stays live across it, however ptxas allocates the rest | same |
+| `MK_SILUPAD` | `1` | ffn_gu_wv at T < 8: the padding columns feed silu a 1 (the division's fast path) instead of 0; the real columns are unchanged | same |
 
 ### Engine -D flags
 
@@ -541,12 +544,9 @@ of them stops the build with an error that names it.
 | `A9_MX` | `0` | `0` | `pk_attn9`: row maxima from the pair's lane maxima without shuffle rounds (slower on F) | same | option |
 | `MK_Q32N` | `1` | `1` | resid_wv / resid_ck_last's K2 combine: a batch's `q32_store` chains interleaved (`q32_store_n`) instead of one token after another; `0`: the earlier order | same | served |
 | `MK_FORMAL_SYNC` | `1` | `1` | the PTX memory model's fences and `__syncwarp`s at three hand-offs: lm_head's last-block ticket, the softmax groups' partials, resid's last arrival. `0`: those hand-offs rely on the hardware's ordering instead | same | served |
-| `MK_FFNA` | `7` | `7` | bits for the wv phase tops: 1 a per-block dealing table (`cDeal`, checked against the device formulas at load: the log says so) and ffn_gu_wv's packed loop word, 2 the ssq loads first, 4 the meta-first fill, 8 the table's dealing for dn_proj_wv / attn_proj_wv too (off by default: with it, their T = 8 instances spill) | same | served |
-| `MK_WVREMAT` | `1` | `1` | needs `MK_FFNA` bit 1 or 8 (its dealing table): dn_proj_wv / attn_proj_wv take the layer index and rebuild their loop state after each tile call, so only a packed word stays live across it, however ptxas allocates the rest | same | served |
 | `MK_W48Z` | `1` | `1` | preset D / F decode attention at T = 8 (`attn_core_w48m`): the accumulator tile its S warps never read is re-zeroed and the next k-step's Q loads issue ahead of this one's MMAs | same | served |
 | `MK_K6X` | `1` | `1` | preset D at T = 8: the 6-bit K expansion runs on the P V warps | same | served |
 | `MK_LMH8` | `1` | `1` | lm_head at T = 8: the pen drafts staged in shared memory and loaded per row pair, so their addresses are not spilled across the row loop | same | served |
-| `MK_SILUPAD` | `1` | `1` | ffn_gu_wv at T < 8: the padding columns feed silu a 1 (the division's fast path) instead of 0; the real columns are unchanged | same | served |
 | `MK_NSEQ` | `4` | `4` | the most parallel slots the engine opens (`--agents` 1 to this): the lanes of a batched launch, each with its own views of the row buffers | same | served |
 | `MK_PAR_RMAX` | `16` | `16` | rows of a batched slot pass (24 is slower at 3-4 slots); a value up to 8 makes the passes 8 rows (not with `MK_MAXD=16`). The wide pass also needs every main matrix but ffn gate / up in the wide-verify layout and enough SMs | same | served |
 | `MK_K2_TB` | `8` | `8` | tokens per batch of the split-K residual combine | same | option |
