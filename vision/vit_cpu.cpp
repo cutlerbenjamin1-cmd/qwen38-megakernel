@@ -87,7 +87,7 @@ struct Buf {
 };
 
 // ---------------------------------------------------------------------------------------------------------------
-// Thread pool: one worker per physical core, pinned; run(n, f) hands out tasks 0 .. n - 1 dynamically (an atomic
+// Thread pool: workers pinned in cpu_order(); run(n, f) hands out tasks 0 .. n - 1 dynamically (an atomic
 // counter), so a core that is busy with something else delays only its own task, not a fixed share of the work.
 
 #ifdef _WIN32

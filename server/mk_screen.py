@@ -652,8 +652,8 @@ class Capture:
     descriptor 2 itself, which would land in the middle of the picture: the descriptor is pointed at the file, and
     lines() returns what the engine added since. The server's own lines are written there as well (write), so the file
     is the whole console in order and on disk at once: when the process is ended from inside the engine (its watchdog,
-    a CUDA error: _exit, which runs no cleanup) the reason and the log are there to read. A clean close removes it.
-    path: the file to use (MK_CONSOLE_LOG), else a new one in the temporary directory."""
+    a sticky CUDA error: _exit, which runs no cleanup) the reason and the log are there to read.
+    A clean close removes it. path: the file to use (MK_CONSOLE_LOG), else a new one in the temporary directory."""
 
     def __init__(self, path=None):
         binary = getattr(os, "O_BINARY", 0)
