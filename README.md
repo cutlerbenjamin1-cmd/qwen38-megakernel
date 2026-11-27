@@ -245,7 +245,7 @@ The full tour: [docs/ENGINE.md](docs/ENGINE.md).
 - **CUDA 13.2** (older 12.x versions are untested), Linux, WSL2 or Windows 10 / 11 x64.
 - **RAM:** ~22 GiB free to compile the served configuration. At run time, page-locked host memory for parked
   conversations up to `MK_PARK_MIB` (8 GiB by default, allocated as needed).
-- **llama.cpp b10246** next to this repository, **Python 3.10+** with jinja2, an x86-64 CPU with AVX2 + FMA for the
+- **llama.cpp b10246** next to this repository, **Python 3.10+** with jinja2 3.1.6+, an x86-64 CPU with AVX2 + FMA for the
   fast image encoder, and ffmpeg for video (optional).
 
 Details: [docs/BUILDING.md](docs/BUILDING.md#requirements).

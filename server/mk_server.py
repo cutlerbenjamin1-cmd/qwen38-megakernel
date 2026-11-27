@@ -51,7 +51,7 @@ from mk_gate import Gate, GatedHandler, exposure_warning
 from mk_http import listen, make_handler, make_loading_handler
 from mk_limits import TIMEOUT_S, env_int
 from mk_log import CON, log
-from mk_template import ChatTemplateArg, chat_template_source
+from mk_template import ChatTemplateArg, chat_template_source, jinja2_too_old
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -236,6 +236,9 @@ def main():
                     help="on a terminal too, the console as log lines with a status line, not the full-screen view "
                          "(env MK_PLAIN=1)")
     args = ap.parse_args()
+    bad = jinja2_too_old()  # (before the model loads, not after)
+    if bad:
+        sys.exit(f"[mk-server] {bad}")
     if args.verbose:
         os.environ["MK_VERBOSE"] = "1"  # (the engine reads it at its load)
         mk_log.VERBOSE = True

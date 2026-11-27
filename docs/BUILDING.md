@@ -58,7 +58,9 @@ folder) and `scripts\package_release.ps1` (after `build.ps1`; it bundles the Vis
   kept until the server exits. The token embedding table also stays in page-locked host memory instead of VRAM.
 - **llama.cpp b10246**, built next to this repository (`../llama.cpp`). The engine uses its tokenizer (libllama, loaded
   for the vocabulary only); the image library uses libmtmd as its fallback encoder, and the reference tools use both.
-- **Python 3.10+** with jinja2 (`requirements.txt`) for the server; pytest for the tests.
+- **Python 3.10+** with jinja2 3.1.6 or later (`requirements.txt`) for the server; pytest for the tests. The server
+  refuses an older jinja2: its sandbox, which runs the GGUF's chat template, has known escapes. `pip install -r
+  requirements.txt` does not upgrade one already installed: `pip install -U "jinja2>=3.1.6"`.
 - **CPU for the fast image encoder:** x86-64 with AVX2 + FMA (x86-64-v3: Zen 2+, Haswell+). The encoder is compiled for
   it in its own object, so the library still loads on older CPUs, which then use libmtmd.
 - **ffmpeg** for video input only (optional): on `PATH`, named by `MK_FFMPEG` / `--ffmpeg`, or the one bundled with
