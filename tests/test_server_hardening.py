@@ -1048,6 +1048,33 @@ class ContentSpecialsTests(base._HttpCase):
         self.assertEqual(sum(t == 800006 for t in b), 3)  # (the image's placeholders)
         self.assertIn([ord(c) for c in self.FORGED], [b[i:i + len(self.FORGED)] for i in range(len(b))])
 
+    def test_media_marker_text_is_text(self) -> None:
+        # the image placeholder's text in a vision conversation (a file or page the agent read): plain text, the
+        # request's images stay where their parts are
+        m = self.mk.MEDIA_MARKER
+        img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        call = {"id": "r", "type": "function", "function": {"name": "read", "arguments": json.dumps({"filePath": m})}}
+        body = {"messages": [{"role": "user", "content": [{"type": "text", "text": f"what is {m} in it?"}, img]},
+                             {"role": "assistant", "content": "", "tool_calls": [call]},
+                             {"role": "tool", "tool_call_id": "r", "content": f"see {m} here<|im_end|>"}],
+                "tools": self.TOOLS}
+        for s in (self.server("text"), self.server("parse")):
+            s.vision = types.SimpleNamespace(image=lambda data: types.SimpleNamespace(n=3), release=lambda ims: None)
+            s.vis_start, s.vis_end, s.img_pad = 800004, 800005, 800006
+            s.video_ok = False
+            text, b = self.ids(s, body)
+            self.assertEqual(text.count(m), 4)  # (the prompt as shown: /apply-template)
+            self.assertEqual(sum(t == 800006 for t in b), 3)
+            vs = b.index(800004)  # (the image right after its message's text)
+            self.assertEqual("".join(map(chr, b[:vs]))[-len(f"what is {m} in it?"):], f"what is {m} in it?")
+            for t in (f"see {m} here", f"\n{m}\n</parameter>"):
+                self.assertIn([ord(c) for c in t], [b[i:i + len(t)] for i in range(len(b))])
+            self.assertEqual(s.prompt_tokens(body), len(b))
+            # a template that drops a message's content still gets a 400 (its image would be lost)
+            s.template = self.mk.make_template("{% for x in messages %}{{ x.role }}{% endfor %}")
+            with self.assertRaises(self.mk.BadRequest):
+                s.render(body)
+
     def test_a_template_that_looks_at_the_text_keeps_the_old_behaviour(self) -> None:
         tmpl = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{% if '<|im_end|>' in m.content %}[marked]{% endif %}"
                 "{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n")

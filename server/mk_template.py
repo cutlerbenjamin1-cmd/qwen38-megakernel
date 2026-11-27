@@ -102,8 +102,10 @@ class ChatTemplateArg(argparse.Action):
 class Prompt(str):
     """a rendered prompt (LiteralTemplate.render) whose request content had special-token text: lit = (the prompt
     rendered with each such text as a placeholder character, {ord(placeholder): text}, the LiteralTemplate), from which
-    Server.tokenize_prompt tokenizes those texts as plain text"""
+    Server.tokenize_prompt tokenizes those texts as plain text. With images / videos (Server.render): media = (the
+    prompt with the request's own media marker, that marker)"""
     lit = None
+    media = None
 
 
 def free_private_use(text):

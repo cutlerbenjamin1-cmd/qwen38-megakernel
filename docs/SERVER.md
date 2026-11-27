@@ -747,7 +747,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 - **The prompt is llama-server's:** a message whose content is a list of parts is flattened llama-server's way (text
   parts joined by newlines, none next to an image or video), with or without images, so Claude Code's text blocks and
-  Codex's `input_text` parts are never run together. Each image becomes `<|vision_start|>`, its rows,
+  Codex's `input_text` parts are never run together; text that reads `<__media__>` (llama-server's image marker) is
+  plain text, only image and video parts become images. Each image becomes `<|vision_start|>`, its rows,
   `<|vision_end|>`, and decoding and preprocessing (stb_image; smart resize to multiples of 32 px within 8 .. 4,096
   tokens, the padded bilinear resize, normalisation) are llama.cpp b10246's bit for bit: the same token counts and
   pixels as its `llama-server --mmproj`, except for two images of the same size with no text between them, which

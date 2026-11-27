@@ -7,10 +7,11 @@ import time
 import jinja2
 
 import mk_limits
-from mk_chat import MEDIA_MARKER, TEMPLATE_KWARGS, normalize_messages, soft_switch
+from mk_chat import MEDIA_MARKER, TEMPLATE_KWARGS, normalize_messages, request_marker, soft_switch
 from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 from mk_log import CON, secs
 from mk_media import VideoBytes
+from mk_template import Prompt
 
 PIN_MIN = 1024  # a shared prefix shorter than this is not pinned (Server.ck_pins: it is prefilled again in under ~0.5 s)
 # a prompt whose shared prefix with the cached sequence is at least this long but reuses none of it: "CACHE MISS" on its
@@ -31,7 +32,9 @@ class PromptMixin:
         return len(toks)
 
     def render(self, body):
-        """(prompt text, thinking, image file bytes in prompt order: one MEDIA_MARKER in the text each)"""
+        """(prompt text, thinking, image file bytes in prompt order: one MEDIA_MARKER in the text each; with any, the
+        text is a Prompt whose media holds the text with the request's own marker instead, which tokenize_prompt splits
+        at: the request's text may read MEDIA_MARKER too)"""
         kw = body.get("chat_template_kwargs") or {}
         if not isinstance(kw, dict):
             raise BadRequest("chat_template_kwargs must be an object")
@@ -55,7 +58,8 @@ class PromptMixin:
                                               "none win)")
                 kw["enable_thinking"] = soft
         media, notes = [] if self.vision else None, []
-        msgs = normalize_messages(body.get("messages") or [], media, notes)
+        marker = request_marker() if self.vision else MEDIA_MARKER
+        msgs = normalize_messages(body.get("messages") or [], media, notes, marker)
         if "<|channel|>" not in (getattr(self, "template_src", None) or ""):  # (llama-server's mapping: a template
             for m in msgs:  # without GPT-OSS's channels has no developer role, so OpenAI's newer name for system is one)
                 if m.get("role") == "developer":
@@ -84,8 +88,13 @@ class PromptMixin:
             raise BadRequest("video input is not available: " + (
                 "the server found no ffmpeg (--ffmpeg / MK_FFMPEG, ffmpeg on PATH, or pip install imageio-ffmpeg)"
                 if self.vision is not None and self.vision.frames_ok else "the vision library has no video frames"))
-        if media and text.count(MEDIA_MARKER) != len(media):
-            raise BadRequest(f"the rendered prompt has {text.count(MEDIA_MARKER)} media markers for {len(media)} images / videos")
+        if media:
+            if text.count(marker) != len(media):  # (a template that drops or repeats a message's content)
+                raise BadRequest(f"the rendered prompt has {text.count(marker)} media markers for {len(media)} images / "
+                                 "videos")
+            shown = Prompt(text.replace(marker, MEDIA_MARKER))
+            shown.lit, shown.media = getattr(text, "lit", None), (text, marker)
+            text = shown
         return text, thinking, media or []
 
     def tokenize_prompt(self, text, media):
@@ -98,7 +107,8 @@ class PromptMixin:
         if not media:
             return self.tokenize_text(lit[0] if lit else text, lit), []
         toks, images = [], []
-        segs = (lit[0] if lit else text).split(MEDIA_MARKER)  # (the same media markers: LiteralTemplate checked it)
+        src, marker = getattr(text, "media", None) or (text, MEDIA_MARKER)
+        segs = (lit[0] if lit else src).split(marker)  # (the same media markers: LiteralTemplate checked it)
         frames_left = mk_limits.MAX_VIDEO_FRAMES
 
         def add_image(im, j=None):  # (j: its slot in images, else appended)
