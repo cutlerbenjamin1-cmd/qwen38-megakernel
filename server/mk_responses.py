@@ -20,6 +20,7 @@ from mk_errors import BadRequest
 # return only encrypted_content, so the next prompt renders the turn as it was generated
 RESP_REASONING = "mk-reasoning-1:"
 RESP_KEEPALIVE_S = 10.0  # a stream's response.in_progress events during a long prefill (clients time out idle streams)
+INFLATE_STEP = 1 << 16  # reasoning_open's zlib output (and input) per call, charged to the budget before the call
 
 
 def reasoning_seal(text):
@@ -31,19 +32,35 @@ def reasoning_open(s, budget=None):
     if not isinstance(s, str) or not s.startswith(RESP_REASONING):
         return None
     budget = [mk_limits.REASONING_MAX_BYTES] if budget is None else budget
-    d = zlib.decompressobj()
-    try:  # (max_length budget + 1 > 0: zlib reads 0 as no limit)
-        raw = d.decompress(base64.b64decode(s[len(RESP_REASONING):], validate=True), budget[0] + 1)
-    except (binascii.Error, zlib.error, ValueError):
+    try:
+        data = memoryview(base64.b64decode(s[len(RESP_REASONING):], validate=True))
+    except (binascii.Error, ValueError):
         return None
-    if len(raw) > budget[0]:
-        raise BadRequest(f"reasoning encrypted_content: the request's reasoning inflates to more than the model's full "
-                         f"context could hold ({mk_limits.REASONING_MAX_BYTES} bytes in all)")
-    budget[0] -= len(raw)
-    if not d.eof or d.unconsumed_tail or d.unused_data:
+    # inflated in steps, each charged before zlib runs it: a stream that fails (a bad Adler-32 trailer, a corrupt block)
+    # has still spent what it inflated, so many failing items cannot each inflate up to the whole budget
+    d, raw, tail, pos = zlib.decompressobj(), [], b"", 0
+    while not d.eof:
+        if not tail:  # (input in slices too: each call copies its unconsumed tail)
+            tail, pos = data[pos:pos + INFLATE_STEP], pos + INFLATE_STEP
+        n = min(INFLATE_STEP, budget[0] + 1)  # (+ 1 > 0: zlib reads 0 as no limit)
+        budget[0] -= n
+        try:
+            piece = d.decompress(tail, n)
+        except zlib.error:
+            budget[0] = max(budget[0], 0)
+            return None
+        budget[0] += n - len(piece)
+        if budget[0] < 0:
+            raise BadRequest(f"reasoning encrypted_content: the request's reasoning inflates to more than the model's "
+                             f"full context could hold ({mk_limits.REASONING_MAX_BYTES} bytes in all)")
+        raw.append(piece)
+        tail = d.unconsumed_tail
+        if not piece and not tail and pos >= len(data):
+            break  # (truncated)
+    if not d.eof or d.unconsumed_tail or d.unused_data or pos < len(data):
         return None
     try:
-        return raw.decode()
+        return b"".join(raw).decode()
     except UnicodeDecodeError:
         return None
 
