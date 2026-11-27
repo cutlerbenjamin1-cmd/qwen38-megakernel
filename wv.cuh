@@ -1106,14 +1106,14 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
     }
 }
 
-// K6 (MK_K6 bit 4, EXACT): rows 16 lt + 8 rh .. + 7 of Q8_0 k / v tile lt (w = 1 k, 2 v), the whole K. The thread
+// Rows 16 lt + 8 rh .. + 7 of Q8_0 k / v tile lt (w = 1 k, 2 v), the whole K (EXACT). The thread
 // loads only its row g + 8 rh (half the tile's bytes per warp) and feeds it as both MMA rows (g and g + 8): an MMA row's
 // int32 sums and its scale use only that row's data, so the C values of the first row (c < 2) are bit-identical to the
 // whole tile's values of that row; the duplicates (c >= 2) are dropped. Same store as wv_store.
 template <int T>
 __device__ __noinline__ void attn_kv_rh(const Mat m, int w, int lt, int rh, const WvXS xs) {
     using C = WvCfg<T, false>;
-    static_assert(C::NG == 1, "K6 row halves: one token group");
+    static_assert(C::NG == 1, "attn_kv_rh's row halves: one token group");
     const int lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
     WvAcc<1> acc;
 #pragma unroll
@@ -1142,22 +1142,13 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
     const LayerW & W = cW.L[li];
     const int warp = threadIdx.x >> 5;
     const int nq = W.q.fm ? QG / 16 : 0, nk = W.k.fm ? KVD / 16 : 0, nv = W.v.fm ? KVD / 16 : 0;
-    // K6: items = the q tiles, then the k tiles, then the v tiles; with bit 4 a Q8_0 k / v tile (87 KB vs 56 KB for a
-    // Q5_K q tile: the phase's tail in the 10 Q8_0-v layers) is 2 items of 8 rows each (attn_kv_rh, exact). Dealing:
-    // contiguous runs per block (upstream), or with bit 2 item i -> block i % G (the heavy k / v items spread over the blocks)
-    const int k6 = cB.k6, ks = (k6 & 4) ? 2 : 1;
+    // items = the q tiles, then the k tiles, then the v tiles; a Q8_0 k / v tile (87 KB vs 56 KB for a Q5_K q tile: the
+    // phase's tail in the 10 Q8_0-v layers) is ks = 2 items of 8 rows each (attn_kv_rh, exact). Dealing: item i -> block
+    // i % G (the heavy k / v items spread over the blocks)
+    constexpr int ks = 2;
     const int sk = W.k.type == T_Q8_0 ? ks : 1, sv = W.v.type == T_Q8_0 ? ks : 1;
     const int nkk = nk * sk, ni = nq + nkk + nv * sv;
-    int i0, i1, istep;
-    if (k6 & 2) {
-        i0 = blockIdx.x + gridDim.x * (NW - 1 - warp);
-        i1 = ni;
-        istep = gridDim.x * NW;
-    } else {
-        i0 = ni * blockIdx.x / gridDim.x + (NW - 1 - warp);
-        i1 = ni * (blockIdx.x + 1) / gridDim.x;
-        istep = NW;
-    }
+    const int i0 = blockIdx.x + gridDim.x * (NW - 1 - warp), i1 = ni;
     if (i0 < i1) { // (the warp's first item, below)
         const int w = i0 < nq ? 0 : i0 < nq + nkk ? 1 : 2;
         const int j = i0 - (w == 0 ? 0 : w == 1 ? nq : nq + nkk), ns = w == 0 ? 1 : w == 1 ? sk : sv;
@@ -1175,20 +1166,18 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
         lo += KVD / 2;
     }
     if (!W.v.fm) gemv_pairs_dp<T, 5>(W.v, lo, lo + KVD / 2, PairOut{cB.vbuf, KVD, -1});
-    // Across the tile calls only the loop word lw = it | layer << 12 | slot << 19 | pf << 24 | K6 bit 2 << 25 |
-    // K6 bit 4 << 26 (and n); W, the item counts, i1 and the step are rebuilt from it after each call (as dn_proj_wv)
+    // Across the tile calls only the loop word lw = it | layer << 12 | slot << 19 | pf << 24 (and n); W and the item
+    // counts are rebuilt from it after each call (as dn_proj_wv)
     static_assert(QG / 16 + 4 * (KVD / 16) + MK_MAX_GRID * NW <= 4096 && NLA <= 128 && N_ATT_SLOTS <= 32, "attn_proj_wv's loop word");
-    unsigned lw = (unsigned) i0 | (unsigned) li << 12 | (unsigned) slot << 19 | (unsigned) pf << 24 |
-                  (unsigned) ((k6 & 2) != 0) << 25 | (unsigned) ((k6 & 4) != 0) << 26;
+    unsigned lw = (unsigned) i0 | (unsigned) li << 12 | (unsigned) slot << 19 | (unsigned) pf << 24;
     asm volatile("" : "+r"(lw));
-    for (;; lw += (lw >> 25 & 1u) ? gridDim.x * NW : NW) {
+    for (;; lw += gridDim.x * NW) {
         const LayerW & W = cW.L[lw >> 12 & 127u];
-        const int it = lw & 4095u, ks = (lw >> 26 & 1u) ? 2 : 1;
+        const int it = lw & 4095u;
         const int nq = W.q.fm ? QG / 16 : 0, nk = W.k.fm ? KVD / 16 : 0, nv = W.v.fm ? KVD / 16 : 0;
         const int sk = W.k.type == T_Q8_0 ? ks : 1, sv = W.v.type == T_Q8_0 ? ks : 1;
         const int nkk = nk * sk, ni = nq + nkk + nv * sv;
-        const int i1 = (lw >> 25 & 1u) ? ni : ni * (ctaid_x() + 1) / gridDim.x;
-        if (it >= i1) break;
+        if (it >= ni) break; // (ni: this iteration's, not the prologue's i1, which would stay live across the calls)
         const int w = it < nq ? 0 : it < nq + nkk ? 1 : 2;
         const int j = it - (w == 0 ? 0 : w == 1 ? nq : nq + nkk), ns = w == 0 ? 1 : w == 1 ? sk : sv;
         const int lt = j / ns;
@@ -1821,7 +1810,7 @@ __device__ __forceinline__ WvAcc<WvCfg<T, X16>::NG> wv_st_fin(const WvSt<T, X16>
     return a;
 }
 
-// K6 bit 4 (exact Q8_0 k / v row halves, attn_kv_rh) on a sub-chunk (the current fill of us units), continuing a
+// attn_kv_rh (exact Q8_0 k / v row halves) on a sub-chunk (the current fill of us units), continuing a
 template <int T>
 __device__ __noinline__ WvAcc<WvCfg<T, false>::NG> attn_kv_rh_st(const Mat m, int lt, int rh, int sb0, int nsb, int us, WvAcc<WvCfg<T, false>::NG> a) {
     const WvXS xs = wv_xs_ck<T, false>(us);
@@ -1945,17 +1934,11 @@ __device__ __noinline__ void attn_proj_ck(const LayerW & W) {
     constexpr int NSB = D / 256, CSB = wv_csb<T, false, NSB>(), NCH = (NSB + CSB - 1) / CSB, US = 8 * CSB;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, tq = lane & 3;
     const bool q6 = W.q.type == T_Q6K || W.k.type == T_Q6K || W.v.type == T_Q6K;
-    const int k6 = cB.k6, ks = (k6 & 4) ? 2 : 1;
+    constexpr int ks = 2; // (attn_proj_wv's items and dealing)
     const int nq = QG / 16, nk = KVD / 16, nv = KVD / 16;
     const int sk = W.k.type == T_Q8_0 ? ks : 1, sv = W.v.type == T_Q8_0 ? ks : 1;
     const int nkk = nk * sk, ni = nq + nkk + nv * sv;
-    int it;
-    if (k6 & 2) {
-        it = blockIdx.x + gridDim.x * (NW - 1 - warp);
-    } else {
-        const int i0 = ni * blockIdx.x / gridDim.x, i1 = ni * (blockIdx.x + 1) / gridDim.x;
-        it = i0 + (NW - 1 - warp) < i1 ? i0 + (NW - 1 - warp) : ni;
-    }
+    const int it = blockIdx.x + gridDim.x * (NW - 1 - warp);
     const bool have = it < ni;
     const int w = !have ? 0 : it < nq ? 0 : it < nq + nkk ? 1 : 2;
     const int j = have ? it - (w == 0 ? 0 : w == 1 ? nq : nq + nkk) : 0, ns = w == 0 ? 1 : w == 1 ? sk : sv;
