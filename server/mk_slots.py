@@ -1,5 +1,6 @@
 """The engine's request lock, and the slot scheduler behind --agents."""
 import collections
+import contextlib
 import itertools
 import queue
 import threading
@@ -152,7 +153,9 @@ class SlotScheduler:
     every chunk but a prompt's last as batched rows, each ending on the 32-token scan grid: up to 31 tokens off the
     budget; a last chunk of 32 tokens or fewer joins the one before, so the prompt keeps its checkpoint), so a prompt that
     arrives while others decode gets the reply it gets alone. A closed job is dropped from the queue, its prefill abandoned at the next chunk, or its slot left out of the
-    next cycle. Open-jet's SlotScheduler (--parallel / --agents), with jobs that can be closed at any point.
+    next cycle; a prompt fed by a call of its own (no slot decodes, or MK_PF_MIX=0) is stopped inside the call, at the
+    engine's next chunk (Engine.cancel_when), the slot back at its last checkpoint before the call. Open-jet's
+    SlotScheduler (--parallel / --agents), with jobs that can be closed at any point.
 
     With MK_EXACT (exact reuse; --agents sets it), a prompt never reuses the rows a slot decoded: those depend on how many
     drafts each cycle verified, which depends on the slots decoding beside it. A prompt that reaches into the slot's last
@@ -169,6 +172,7 @@ class SlotScheduler:
         self.mix = env_int("MK_PF_MIX", 256, 0)
         self.chunk = env_int("MK_PF_CHUNK", 512, 0)
         self.solo = env_int("MK_PF_SOLO", 0, 0)
+        self.watch = getattr(eng, "cancel_when", None)
         self.cv = threading.Condition()
         self.pending = collections.deque()  # jobs waiting for a slot (under cv)
         self.free = list(range(n))
@@ -229,6 +233,21 @@ class SlotScheduler:
         self.seq[slot], self.held[slot] = [], 0
         self.free.append(slot)
 
+    def _abandon(self, slot, job, kept):
+        """the job's prompt is not fed further (its client left): the slot keeps `kept` (as the engine holds it)"""
+        del self.filling[slot]
+        self.seq[slot], self.held[slot] = list(kept), len(kept)
+        self.free.append(slot)
+        self._end(job)
+
+    def _kept(self, slot):
+        """the slot's tokens as the engine holds them ([]: unknown, its next prompt is matched against nothing)"""
+        try:
+            return self.eng.slot_sequence(slot)
+        except Exception as e:
+            log(f"slot {slot}: {e}")
+            return []
+
     def _prefilled(self, slot, job):
         """the job's prompt is in: it decodes from the next cycle on"""
         del self.filling[slot]
@@ -285,8 +304,10 @@ class SlotScheduler:
         for slot, job in admit:
             job.match, job.held = common_prefix(self.seq[slot], job.toks), len(self.seq[slot])
             try:
+                # (exact reuse: see the class; a slot holding nothing past its last prompt, one whose prompt was
+                # abandoned, is kept whole: from its end the first call could only go back to an earlier checkpoint)
                 p = self.held[slot]
-                if self.exact and p and common_prefix(self.seq[slot], job.toks) >= p:  # (exact reuse: see the class)
+                if self.exact and 0 < p < len(self.seq[slot]) and common_prefix(self.seq[slot], job.toks) >= p:
                     eng.slot_begin(slot, job.toks[:p], *job.sp)
                 job.reused = eng.slot_begin(slot, job.toks, *job.sp)
             except Exception as e:  # (reported to the request; the others go on)
@@ -304,19 +325,20 @@ class SlotScheduler:
             try:
                 if job.closed:  # (the slot keeps what was fed)
                     eng.slot_prefill(slot, 0)
-                    del self.filling[slot]
-                    self.seq[slot] = job.toks[:len(job.toks) - job.left]
-                    self.held[slot] = len(self.seq[slot])
-                    self.free.append(slot)
-                    self._end(job)
+                    self._abandon(slot, job, job.toks[:len(job.toks) - job.left])
                 else:
                     mixed = self.active and self.mix > 0
                     if mixed:  # (a slot whose prompt this chunk completes decodes from the next cycle on)
                         slots = sorted(self.active)
-                    job.left = eng.slot_prefill(slot, self.mix if mixed else (self.chunk if self.active else self.solo)
-                                                or 1 << 30)
+                    # (a call of its own can hold the whole prompt: a watcher stops it once the job is closed; a mixed
+                    # chunk of 256 rows is within one engine chunk, which a cancel does not split)
+                    with self.watch(lambda: job.closed) if self.watch and not mixed else contextlib.nullcontext():
+                        job.left = eng.slot_prefill(slot, self.mix if mixed else (self.chunk if self.active else self.solo)
+                                                    or 1 << 30)
                     if job.left == 0:
                         self._prefilled(slot, job)
+            except PrefillCancelled:  # (its client left during the call: the engine went back to a checkpoint before it)
+                self._abandon(slot, job, self._kept(slot))
             except Exception as e:  # (the chunk's own request fails: the decoding slots were not stepped, they go on)
                 self.filling.pop(slot, None)
                 self._fail(slot, job, e)

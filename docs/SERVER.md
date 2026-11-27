@@ -467,8 +467,10 @@ MK_AGENTS=4 scripts/serve.sh 8080 0                                        # the
   (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
   while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`: tokens per call). A stop
   string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of the next cycle; a client
-  that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed in chunks
-  stops it at the next chunk.
+  that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed stops it at
+  the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot decoding), the engine's next
+  1,024-token chunk inside the call (`mk_cancel`), the slot back at its last checkpoint before the call. A prompt fed
+  whole holds the scheduler until it is read: requests that arrive meanwhile wait for it.
 - **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
   (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
   The single-conversation cache features are off: side requests, parked conversations, pinned checkpoints and the

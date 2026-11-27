@@ -150,6 +150,54 @@ class _SlotEngine:
         finally:
             self._busy.release()
 
+    def slot_sequence(self, slot):
+        self._enter()
+        try:
+            return list(self.seqs.get(slot, []))
+        finally:
+            self._busy.release()
+
+
+class _ChunkedSlotEngine(_SlotEngine):
+    """_SlotEngine whose prompt calls run in engine chunks of `cap` tokens, chunk_s seconds each, and, as the engine does,
+    stop between two of them once mk_cancel(h, 1) was called (the real Engine.cancel_when over a fake library): the slot
+    goes back to its checkpoint before the call (one per slot, before its last completed prompt's last token; none: 0)
+    and the prompt's rest is queued again"""
+
+    def __init__(self, mk, cap=64, chunk_s=0.05, **kw):
+        super().__init__(**kw)
+        self.mk, self.cap, self.chunk_s = mk, cap, chunk_s
+        self.flag, self.chunks_run, self.cancelled, self.ck = 0, 0, 0, {}
+        self._cancel, self.h = True, None
+        self.L = types.SimpleNamespace(mk_cancel=self._mk_cancel)
+
+    def _mk_cancel(self, h, on):
+        self.flag = on
+        return 0
+
+    def cancel_when(self, gone, every=0.05):
+        return self.mk.Engine.cancel_when(self, gone, every)
+
+    def slot_prefill(self, slot, budget):
+        self._enter()
+        try:
+            for c in range(0, min(budget, len(self.pend[slot])), self.cap):
+                if c and self.flag:
+                    seq = self.seqs[slot]
+                    kept = self.ck.get(slot, 0) if self.ck.get(slot, 0) <= len(seq) else 0
+                    self.seqs[slot], self.pend[slot] = seq[:kept], seq[kept:] + self.pend[slot]
+                    self.cancelled += 1
+                    self.calls.append(("cancelled", slot, kept))
+                    raise self.mk.PrefillCancelled("test")
+                time.sleep(self.chunk_s)
+                self.chunks_run += 1
+            left = self._feed(slot, budget)
+            if budget > 0 and not left:
+                self.ck[slot] = self.plen[slot] - 1
+            return left
+        finally:
+            self._busy.release()
+
 
 class _StatsSlotEngine(_SlotEngine):
     """with mk_slot_stats: each slot's decode cycles, drafted tokens (3 per cycle) and accepted ones (its tokens but one)"""
@@ -560,6 +608,85 @@ class AgentsTests(unittest.TestCase):
         self.assertIn(("abandon", 0), eng.calls)
         self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", 0, 0)])  # (b never reached the engine)
         self.assertEqual(sched.seq[0], list(range(100, 300))[:200 - a.left])  # (what the slot keeps)
+
+    def test_a_client_leaving_stops_its_solo_prefill(self) -> None:
+        """no slot decodes: a prompt goes to the engine in one call (MK_PF_SOLO=0); its client leaving stops that call at
+        the engine's next chunk (mk_cancel from a watcher thread), so a request that waited meanwhile gets a slot at once"""
+        eng = _ChunkedSlotEngine(self.mk)
+        srv, http_ = self.serve(eng, n=2)
+        body = json.dumps(_chat("summarise: " + "lorem ipsum " * 300)).encode()  # (one call of ~57 chunks: ~2.9 s)
+        s = socket.create_connection(("127.0.0.1", http_.port), timeout=10)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        t0 = time.time()
+        while eng.chunks_run < 3:
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.005)
+        out = [None]
+        th = threading.Thread(target=lambda: out.__setitem__(0, http_.post(_chat("short one"))))
+        th.start()  # (it waits in the queue: the scheduler is inside the call)
+        time.sleep(0.1)
+        t1 = time.time()
+        s.close()
+        th.join(10)
+        took = time.time() - t1
+        self.assertEqual(out[0][0], 200)
+        self.assertEqual(eng.cancelled, 1, "the prefill ran on after its client left")
+        self.assertLess(eng.chunks_run, 20)
+        self.assertLess(took, 1.5)  # (the request's and the watcher's polls, the chunk in progress, then its own reply)
+        self.assertEqual(eng.flag, 0)  # (cleared after the call)
+        self.idle(srv)
+        t0 = time.time()
+        while srv.counters()["requests_cancelled"] != 1:
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.01)
+
+    def test_a_cancelled_prompt_leaves_its_slot_as_the_engine_holds_it(self) -> None:
+        """a cancelled call takes the slot back to its checkpoint before the call (here the one inside the conversation's
+        last prompt): the scheduler matches the next prompt against that sequence, and the client's retry goes back to
+        the slot and reuses all of it"""
+        eng = _ChunkedSlotEngine(self.mk)
+        srv = _slot_server(self.mk, eng, n=2)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+
+        def run(toks, gone=lambda: False):
+            job = sched.submit(toks, sp, 4)
+            try:
+                reused = job.prompt(gone)[1]
+                while job.step():
+                    pass
+                return job, reused
+            finally:
+                job.close()
+        first = list(range(100, 400))
+        a = run(first)[0]
+        follow = first + list(range(1000, 4000))  # (a new turn of 3,000 tokens: one call of 47 chunks)
+        left, err = threading.Event(), []
+
+        def leave():
+            try:
+                run(follow, left.is_set)
+            except self.mk.PrefillCancelled as e:
+                err.append(e)
+        th = threading.Thread(target=leave)
+        n0 = eng.chunks_run
+        th.start()
+        t0 = time.time()
+        while eng.chunks_run < n0 + 3:
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.005)
+        left.set()
+        th.join(10)
+        self.assertEqual(len(err), 1)
+        self.idle(srv)
+        self.assertIn(("cancelled", a.slot, 299), eng.calls)  # (the checkpoint before the first prompt's last token)
+        self.assertEqual((sched.seq[a.slot], sched.held[a.slot]), (follow[:299], 299))
+        eng.calls.clear()
+        eng.chunk_s = 0.0
+        b, reused = run(follow)
+        self.assertEqual((b.slot, reused), (a.slot, 299))
+        self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", a.slot, 299)])
+        self.idle(srv)
 
     def test_engine_error_reaches_its_requests(self) -> None:
         eng = _SlotEngine()

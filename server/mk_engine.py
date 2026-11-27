@@ -115,12 +115,14 @@ class Engine:
             L.mk_ck_pin.restype, L.mk_ck_pin.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
             L.mk_ck_pinned.restype, L.mk_ck_pinned.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
         # parallel slots (--agents: SlotScheduler; open-jet's slot API, MKEngine::slots_open; libraries before them: none)
-        self.slots = all(hasattr(L, n) for n in ("mk_slots_open2", "mk_slot_begin2", "mk_slot_prefill", "mk_slots_step"))
+        self.slots = all(hasattr(L, n) for n in ("mk_slots_open2", "mk_slot_begin2", "mk_slot_prefill", "mk_slots_step",
+                                                 "mk_slot_sequence"))
         if self.slots:
             ci, cf = ctypes.c_int, ctypes.c_float
             for name, args in (("mk_slots_open2", [vp, ci, ci, ci]),
                                ("mk_slot_begin2", [vp, ci, ip, ci, cf, cf, ci, cf, ctypes.c_ulonglong, ci, ci]),
-                               ("mk_slot_prefill", [vp, ci, ci]), ("mk_slots_step", [vp, ip, ci, ip, ci, ip])):
+                               ("mk_slot_prefill", [vp, ci, ci]), ("mk_slots_step", [vp, ip, ci, ip, ci, ip]),
+                               ("mk_slot_sequence", [vp, ci, ip, ci])):
                 f = getattr(L, name)
                 f.restype, f.argtypes = ci, args
         # each slot's decode cycles and drafts (the reply lines' draft acceptance; libraries before it: none)
@@ -446,11 +448,26 @@ class Engine:
 
     def slot_prefill(self, slot, budget):
         """feeds up to `budget` of the slot's prompt tokens; returns how many are left (0: the slot decodes from the next
-        cycle on, which emits its first token). Budget 0: the rest is abandoned (the slot keeps what was fed)"""
+        cycle on, which emits its first token). Budget 0: the rest is abandoned (the slot keeps what was fed).
+        PrefillCancelled: mk_cancel (cancel_when) stopped it at a chunk boundary, the slot is back at its last
+        checkpoint before the call (slot_sequence)"""
         r = self.L.mk_slot_prefill(self.h, slot, budget)
+        if r == -2:
+            raise PrefillCancelled(self.L.mk_last_error().decode())
         if r < 0:
             raise self._err("slot prefill")
         return r
+
+    def slot_sequence(self, slot):
+        """the slot's tokens as the engine holds them"""
+        n = self.L.mk_slot_sequence(self.h, slot, None, 0)
+        if n < 0:
+            raise self._err("slot sequence")
+        out = (ctypes.c_int * max(n, 1))()
+        n = self.L.mk_slot_sequence(self.h, slot, out, n)
+        if n < 0:
+            raise self._err("slot sequence")
+        return list(out[:n])
 
     def _slot_tokens(self, n, out, cnt):
         return [list(out[i * self.SLOT_PER:i * self.SLOT_PER + cnt[i]]) for i in range(n)]

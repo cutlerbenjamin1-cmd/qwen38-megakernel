@@ -430,7 +430,7 @@ int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * acc
     }
 }
 
-// (test) the slot's sequence -> out (up to cap); returns its length
+// the slot's sequence -> out (up to cap); returns its length (the server reads it after a cancelled mk_slot_prefill)
 int mk_slot_sequence(void * hp, int slot, int * out, int cap) {
     try {
         const auto s = gpu_engine(hp)->slot_sequence(slot); // (lane_in / lane_out synchronise)
