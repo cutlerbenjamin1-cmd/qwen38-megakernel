@@ -16,7 +16,7 @@ import unittest
 import zlib
 from unittest import mock
 
-from test_mk_server import ROOT, _HttpCase, _ScriptEngine, _load_mk_server
+from test_mk_server import ROOT, _FakeVisionLib, _HttpCase, _ScriptEngine, _load_mk_server
 
 UNSLOTH = (ROOT / "tests" / "templates" / "qwen38_unsloth.jinja").read_text(encoding="utf-8")
 ORIGINAL = (ROOT / "tests" / "templates" / "qwen38_original.jinja").read_text(encoding="utf-8")
@@ -477,6 +477,25 @@ class ResponsesHttpTests(_HttpCase):
         names = [n for n, _ in ev]
         first = names.index("response.output_item.added")
         self.assertGreaterEqual(names[:first].count("response.in_progress"), 3, names[:first])
+        self.assertEqual(set(names[1:first]), {"response.in_progress"})
+
+    def test_a_long_image_encode_sends_in_progress_events(self) -> None:
+        class SlowEncode(_FakeVisionLib):  # (1.2 s of CPU encoding before the prefill; the prefill itself is instant)
+            def mkv_image_encode(self, ctx, h):
+                time.sleep(1.2)
+                return super().mkv_image_encode(ctx, h)
+        srv, http_ = self.serve_unsloth(_pieces(self.REPLY))
+        v = object.__new__(self.mk.Vision)
+        v.L, v.ctx, v.cache, v.cache_max = SlowEncode(), 1, {}, 8
+        srv.vision, srv.vis_start, srv.vis_end, srv.img_pad = v, 1001, 1002, 1003
+        img = "data:image/png;base64," + base64.b64encode(b"png").decode()
+        items = CODEX_INPUT + [{"type": "message", "role": "user", "content": [{"type": "input_image", "image_url": img}]}]
+        with mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.3):
+            _, _, ev = _post(http_.port, "/v1/responses", _codex(items))
+        self.check_stream(ev)
+        names = [n for n, _ in ev]
+        first = names.index("response.output_item.added")
+        self.assertGreaterEqual(names[:first].count("response.in_progress"), 3, names[:first])  # (at 0, ~0.5, ~1 s)
         self.assertEqual(set(names[1:first]), {"response.in_progress"})
 
     def test_input_tokens(self) -> None:
