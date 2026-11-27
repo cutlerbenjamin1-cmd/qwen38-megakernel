@@ -138,7 +138,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
         answers, and then requests fail with a CUDA out-of-memory error. Warming up here moves that
         failure to startup.
         The prompt must be at least two tokens: only then does prefill take the batched path, whose
-        buffers are allocated on first use."""
+        kernels load on first use."""
         toks = self.eng.tokenize("Hello, how are you today?")
         assert len(toks) >= 2
         self.eng.prefill(toks)
