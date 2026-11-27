@@ -1183,19 +1183,11 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     mem_mark("decode act bufs, conv, kvgb");
     hb.dstate = dalloc<float>((size_t) 48 * NVH * 128 * 128);
     mem_mark("GDN recurrent state");
-    // stockfix switches (bit-exact): K1 MK_K1, K2 MK_K2 (both default on)
-    hb.k1 = !(getenv("MK_K1") && atoi(getenv("MK_K1")) == 0);
-    hb.k2 = !(getenv("MK_K2") && atoi(getenv("MK_K2")) == 0);
-    if (mk_verbose()) fprintf(stderr, "[mk] stockfix: K1 ab dealing %d, K2 combine %d (tb %d)\n", hb.k1, hb.k2, MK_K2_TB);
-    // stock2 switches: K6 MK_K6 (bits: 2 dealing across blocks, exact; 4 8-row halves of the Q8_0
-    // k / v tiles, exact), K8 MK_K8 (bits, prefill, exact: 1 pk_ab on a second stream, 2 pk_norm_quant reads x once,
-    // 4 pk_dn_prep MK_K8_NT tokens per block); compile-time K7 (state layout), K6_LD (Q8_0 tile loads)
-    hb.k6 = getenv("MK_K6") ? atoi(getenv("MK_K6")) : MK_K6_DEF;
-    if (hb.k6 & 1)
-        throw std::runtime_error("MK_K6=" + std::to_string(hb.k6) + ": bit 1 (the K-split of the Q8_0 k / v tiles) was removed; bits 2 and 4 remain (default 6)");
+    // stock2 switches: K8 MK_K8 (bits, prefill, exact: 1 pk_ab on a second stream, 2 pk_norm_quant reads x once,
+    // 4 pk_dn_prep MK_K8_NT tokens per block)
     k8 = getenv("MK_K8") ? atoi(getenv("MK_K8")) : MK_K8_DEF;
     if (const char * e = getenv("MK_K8_NT")) k8_nt = atoi(e) == 8 ? 8 : 4;
-    if (mk_verbose()) fprintf(stderr, "[mk] stock2: K6 %d, K8 %d (nt %d)\n", hb.k6, k8, k8_nt);
+    if (mk_verbose()) fprintf(stderr, "[mk] stock2: K8 %d (nt %d)\n", k8, k8_nt);
     {
         // [name, default, largest]: past what a matrix holds the loops stop at its end, so the largest values mean "all"
         struct L2Env { const char * name; int * v; int def, hi; };
@@ -1234,7 +1226,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         fprintf(stderr, "[mk] K5: split dn_proj -> dn_core barrier, delta-net heads in dn_proj arrival order\n");
         fprintf(stderr, "[mk] C1: ffn_gu -> ffn_down per-chunk waits instead of a grid barrier\n");
     }
-    CK(mkl::wv_deal_init(nsm)); // (MK_FFNA builds; every mk_cycle launch that runs a wv phase has nsm blocks)
+    CK(mkl::wv_deal_init(nsm)); // (every mk_cycle launch that runs a wv phase has nsm blocks)
     hb.ctx = ctx + KV_PAD; // rows per kv head (KV_PAD: the MTP draft rows written past the last admitted position)
     // the device buffers after the KV cache (MK_RESERVE_EARLY: before it, so that its fit check sees them)
     auto dev_bufs = [&] {
