@@ -234,10 +234,22 @@ def make_handler(srv):
                 self._error(404, "not found")
 
         head_sent = False  # the running POST's status line and headers are out (a stream's: its body follows)
+        waited = 0.0  # seconds the running request's reply has waited for its client to read (_timed_write)
+
+        def handle_one_request(self):
+            self.waited = 0.0
+            super().handle_one_request()
 
         def end_headers(self):
             super().end_headers()
             self.head_sent = True
+
+        def flush_headers(self):
+            # (the stdlib's writes the head with the connection's MK_TIMEOUT_S, or none: a stream's head goes out while
+            # its request holds the engine, behind replies its client may not have read)
+            if getattr(self, "_headers_buffer", None):
+                head, self._headers_buffer = b"".join(self._headers_buffer), []
+                self._timed_write(head)
 
         def do_POST(self):
             self.charged, self.head_sent = 0, False
@@ -477,18 +489,36 @@ def make_handler(srv):
                 self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
 
-        WRITE_PIECE = 1 << 16  # (a reply's body goes out this much at a time: each piece has STREAM_WRITE_S)
+        WRITE_PIECE = 1 << 16  # (a reply goes out this much at a time)
 
         def _timed_write(self, data):
-            """a reply's body (streamed or not: either is written while its request holds the engine). A write that makes
-            no progress for mk_limits.STREAM_WRITE_S times out (TimeoutError: the client is gone, as after a reset),
-            whatever MK_TIMEOUT_S is: that stays the limit of the connection's other reads and writes"""
+            """a reply's bytes, its head too (flush_headers), streamed or not: either is written while its request holds
+            the engine. What the socket takes at once costs nothing; the time the writes wait for the client to read adds
+            up over the whole reply, and past mk_limits.STREAM_WRITE_S (MK_TIMEOUT_S when that is shorter and not 0) a
+            write times out (TimeoutError: the client is gone, as after a reset). So a client that stopped reading cannot
+            hold the engine longer than that, nor one that reads a little before each write would time out; MK_TIMEOUT_S
+            stays the limit of the connection's other reads and writes"""
             sock, view = self.connection, memoryview(data)
             idle = sock.gettimeout()
-            sock.settimeout(mk_limits.STREAM_WRITE_S if idle is None else min(idle, mk_limits.STREAM_WRITE_S))
-            try:  # (a write's timeout counts from its start: a large one goes out in pieces, each one timed)
+            limit = mk_limits.STREAM_WRITE_S if idle is None else min(idle, mk_limits.STREAM_WRITE_S)
+            try:
                 for i in range(0, len(view), self.WRITE_PIECE):
-                    self.wfile.write(view[i:i + self.WRITE_PIECE])
+                    piece = view[i:i + self.WRITE_PIECE]
+                    sock.settimeout(0)
+                    try:
+                        sent = sock.send(piece)
+                    except BlockingIOError:  # (the send buffer is full)
+                        sent = 0
+                    if sent < len(piece):  # (the rest waits for the client)
+                        left = limit - self.waited
+                        if left <= 0:
+                            raise TimeoutError(f"the reply waited {self.waited:.1f} s for its client to read")
+                        sock.settimeout(left)
+                        t0 = time.monotonic()
+                        try:
+                            self.wfile.write(piece[sent:])
+                        finally:
+                            self.waited += time.monotonic() - t0
             finally:
                 sock.settimeout(idle)
 

@@ -314,7 +314,7 @@ Read by the server only (there is no option for them):
 
 | Variable | Default | What it does |
 |---|---|---|
-| `MK_TIMEOUT_S` | `600` | seconds a connection's read or write may make no progress before the connection closes (llama-server's `--timeout`; `0`: none): idle keep-alive connections, stalled requests, a client that stopped reading a reply. A stream's write that makes no progress for 60 s (this, when it is shorter and not `0`) counts as a disconnect: the generation stops and the engine is free |
+| `MK_TIMEOUT_S` | `600` | seconds a connection's read or write may make no progress before the connection closes (llama-server's `--timeout`; `0`: none): idle keep-alive connections, stalled requests. A reply (streamed or not, its headers too) whose writes have waited 60 s in all for its client to read (this, when it is shorter and not `0`) counts as a disconnect: the generation stops and the engine is free |
 | `MK_REQUEST_TIMEOUT_S` | `300` | seconds a request may take to arrive, from its first byte to the last of its body, before the connection closes (`0`: no limit): a client sending a byte at a time never hits `MK_TIMEOUT_S`. Generating the reply does not count |
 | `MK_MAX_BODY_MB` | `128` | largest request body in MB, Content-Length or chunked; larger ones get a 413 |
 | `MK_MAX_INFLIGHT_MB` | `256` | request bodies in memory at once in MB, all connections (at least `MK_MAX_BODY_MB`); a body past it gets a 503 |
@@ -743,5 +743,5 @@ a longer one that replaced a conversation with tools, of that conversation (a sh
 back); a conversation parked with low priority evicts only side conversations and other low-priority ones (it is not
 parked when they do not make room), except the conversation a request without tools has just replaced; a shared prefix
 shorter than 1024 tokens is not pinned. A Responses API stream sends a progress event every 10 s during a long
-prefill; a reply's write that makes no progress for 60 s ends the request (its client counts as gone); browsers may
-keep a CORS preflight's answer for 86400 s.
+prefill; a reply whose writes have waited 60 s in all for its client ends the request (the client counts as gone);
+browsers may keep a CORS preflight's answer for 86400 s.

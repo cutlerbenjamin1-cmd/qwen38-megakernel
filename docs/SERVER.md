@@ -956,10 +956,11 @@ the rest:
   M = C - 17) with the same two fields; on `/v1/responses`, OpenAI's `invalid_request_error` with code
   `context_length_exceeded` and the two fields. Streams get it as the status, before the stream starts.
 - **Disconnects:** before the prefill and before each decode cycle the server checks whether the client closed its
-  connection, and stops. A client that stops reading its reply (streamed or not) counts as a disconnect once a write has
-  made no progress for 60 s ([Limits](#limits)). During the prefill a watcher thread checks every 50 ms and asks the
-  engine to stop at its next prefill chunk (a host flag read between chunks of 2,048 tokens, no device sync); the chunk
-  running and the one queued behind it finish, so the engine is free 1-2 chunks later. Nothing of a stopped prefill
+  connection, and stops. A client that stops reading its reply (streamed or not), or reads it only a little now and
+  then, counts as a disconnect once the reply's writes have waited for it 60 s in all ([Limits](#limits)). During the
+  prefill a watcher thread checks every 50 ms and asks the engine to stop at its next prefill chunk (a host flag read
+  between chunks of 2,048 tokens, no device sync); the chunk running and the one queued behind it finish, so the engine
+  is free 1-2 chunks later. Nothing of a stopped prefill
   counts: the engine drops the checkpoints it saved and goes back to the last checkpoint from before it (or resets),
   with the draft vocabulary as it was at that position, so the next request answers as on a server that never saw it. A
   client that leaves during decoding leaves what was generated in the cache, as after a reply cut by `max_tokens`, and
@@ -1038,8 +1039,8 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 |---|---|---|
 | request body, `MK_MAX_BODY_MB` | 128 MB | 413, refused before the body is read (also on `Expect: 100-continue`) |
 | request bodies in memory at once, all connections, `MK_MAX_INFLIGHT_MB` | 256 MB (at least `MK_MAX_BODY_MB`) | 503 with `Retry-After`, and the connection closes |
-| a connection's read or write without progress, `MK_TIMEOUT_S` | 600 s (llama-server's `--timeout`; 0: none) | the connection closes: an idle keep-alive one, a stalled request, or a client that stopped reading a reply (a disconnect: the generation stops) |
-| a reply's write without progress, streamed or not (fixed) | 60 s, or `MK_TIMEOUT_S` when that is shorter and not 0 | the client counts as gone, as after a disconnect: the generation stops and the engine is free for the requests waiting for it |
+| a connection's read or write without progress, `MK_TIMEOUT_S` | 600 s (llama-server's `--timeout`; 0: none) | the connection closes: an idle keep-alive one, a stalled request (a reply has the limit below) |
+| a reply's writes waiting for its client to read, in all over the reply, its status line and headers included, streamed or not (fixed) | 60 s, or `MK_TIMEOUT_S` when that is shorter and not 0 | the client counts as gone, as after a disconnect: the generation stops and the engine is free for the requests waiting for it. What the socket takes at once does not count, so a client that reads as the reply comes never nears it; one that reads a little before each write would time out reaches it as one that stopped reading does |
 | a request's arrival, first byte to the last of its body, `MK_REQUEST_TIMEOUT_S` | 300 s (0: none) | the connection closes. A client sending a byte at a time never hits `MK_TIMEOUT_S`, but hits this; generating the reply does not count |
 | open connections, `MK_MAX_CONNECTIONS` | 256 | 503 with `Retry-After` as the connection is accepted, and it closes |
 | images per request, `MK_MAX_IMAGES` | 32 | 400 |

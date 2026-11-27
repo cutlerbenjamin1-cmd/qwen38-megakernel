@@ -484,15 +484,15 @@ class ConnectionTests(_GateCase):
     def test_a_stream_whose_write_times_out_is_a_disconnect(self) -> None:
         eng = base._ScriptEngine(["a"], eog=False, delay=0.01)
         srv, http_ = self.serve(eng, 1024)
-        real, writes = socketserver._SocketWriter.write, [0]
+        real, writes = socket.socket.send, [0]
 
-        def write(w, b):
+        def send(sock, b, *a):  # (the server's writes: the clients here use sendall)
             writes[0] += 1
             if writes[0] == 3:  # (the status line and headers went out, then one chunk: the client stopped reading)
                 raise TimeoutError("timed out")
-            return real(w, b)
+            return real(sock, b, *a)
         body = {"messages": [{"role": "user", "content": "long"}], "max_tokens": 100000, "stream": True}
-        with mock.patch.object(socketserver._SocketWriter, "write", write):
+        with mock.patch.object(socket.socket, "send", send):
             out = http_.raw(base._request(body), timeout=10)
         self.assertNotIn(b'"error"', out)  # (no error event: the client is gone, as for a reset)
         c1 = eng.cycles
@@ -539,6 +539,85 @@ class ConnectionTests(_GateCase):
                 time.sleep(0.05)
             self.assertLess(eng.cycles, 150, "it generated the whole reply")
             self.assertEqual(http_.post({"messages": [{"role": "user", "content": "next"}], "max_tokens": 2})[0], 200)
+
+    def test_a_reply_head_its_client_does_not_read_times_out(self) -> None:
+        # (the status line and headers went out with the stdlib's write, under MK_TIMEOUT_S or none: a stream's head
+        # waited there with the engine held, behind replies its client had not read. OPTIONS replies are heads only)
+        _, http_ = self.serve(base._ScriptEngine(["ok"]))
+        real = self.mk.GatedHandler.setup
+
+        def setup(h):
+            real(h)
+            h.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        n = 20000
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 0.5), mock.patch.object(self.mk.GatedHandler, "timeout", 30), \
+                mock.patch.object(self.mk.GatedHandler, "setup", setup):
+            s = socket.socket()
+            self.addCleanup(s.close)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.connect(("127.0.0.1", http_.port))
+
+            def pipeline():
+                try:
+                    s.sendall(b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n" * n)  # (and nothing read for a while)
+                except OSError:
+                    pass
+            threading.Thread(target=pipeline, daemon=True).start()
+            time.sleep(3)
+            s.settimeout(5)
+            out, closed = [], False
+            try:
+                while True:
+                    b = s.recv(1 << 16)
+                    if not b:
+                        closed = True
+                        break
+                    out.append(b)
+            except ConnectionResetError:
+                closed = True
+            except socket.timeout:
+                pass
+        answered = b"".join(out).count(b"HTTP/1.1 200 ")
+        self.assertTrue(closed, f"{answered} of {n} answered, the connection still open: a head waited out the reader")
+        self.assertLess(answered, n)
+        self.assertEqual(http_.post({"messages": [{"role": "user", "content": "next"}], "max_tokens": 2})[0], 200)
+
+    def test_a_client_that_reads_a_little_now_and_then_counts_as_gone(self) -> None:
+        # (the limit was per write: a client that let the next write through before each timeout held the engine for
+        # as long as it kept that up)
+        eng = base._ScriptEngine(["a"], eog=False)
+        srv, http_ = self.serve(eng, 1 << 20)
+        body = {"messages": [{"role": "user", "content": "long"}], "max_tokens": 1 << 19, "stream": True}
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 1.5):
+            s = socket.socket()
+            self.addCleanup(s.close)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.connect(("127.0.0.1", http_.port))
+            s.sendall(base._request(body))
+            s.settimeout(0.05)
+            t0 = time.monotonic()
+            while srv.counters()["requests_cancelled"] == 0:
+                self.assertLess(time.monotonic() - t0, 20, "a client that reads every 0.3 s still holds the engine")
+                time.sleep(0.3)
+                try:
+                    s.recv(1 << 16)  # (what is there: no write waits STREAM_WRITE_S)
+                except socket.timeout:
+                    pass
+            self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(http_.post({"messages": [{"role": "user", "content": "next"}], "max_tokens": 2})[0], 200)
+
+    def test_clients_that_read_are_not_cut_off(self) -> None:
+        # (a write the socket takes at once does not count: only waiting for the client does)
+        eng = base._ScriptEngine(["y" * 200] * 3000)  # (3,000 events of a stream, a reply of 600 KB)
+        srv, http_ = self.serve(eng, 8192)
+        msgs = [{"role": "user", "content": "long"}]
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 1.0):
+            out = http_.raw(base._request({"messages": msgs, "stream": True}), timeout=30, until=b"0\r\n\r\n")
+            _, events = base._sse(out)
+            self.assertEqual((len(events), events[-1]), (3003, b"[DONE]"))  # (the role, 3,000 pieces, the finish)
+            st, data = http_.post({"messages": msgs})
+            self.assertEqual((st, len(json.loads(data)["choices"][0]["message"]["content"])), (200, 600000))
+        self.assertEqual(srv.counters()["requests_cancelled"], 0)
 
     def test_a_reply_its_client_stopped_reading_ends_after_the_write_timeout(self) -> None:
         # (the non-streamed reply is written while the request holds the engine, as a stream is)
