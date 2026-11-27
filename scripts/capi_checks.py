@@ -9,7 +9,7 @@ crashed, 2 on an unknown case, else 0.
 
 The out-of-memory cases never ask the device for more than its free VRAM, so they need no spill and give the same answer on
 every run (on WDDM / WSL2 the driver's CUDA sysmem fallback lets an allocation past the VRAM succeed in system memory, charged
-to Windows commit, so "ask for 30 GB and expect a failure" spilled 20-28 GB and failed only when Windows commit ran out):
+to Windows commit, so a request for 30 GB spills 20-28 GB and fails only when Windows commit runs out):
   slots_oom / ctor_oom      the out-of-memory comes from the device's current memory pool, capped (cuMemPoolCreate maxSize)
                             far below the free VRAM: the engine's own cudaMallocAsync fails part way, on any driver.
   slots_devoom / ctor_devoom  a device out-of-memory: the VRAM is filled to a known margin (a cuMemAlloc sized from
@@ -236,8 +236,8 @@ def nocap_why():
 
 # ------------------------------------------------------------------------------------------------------------------- cases
 def case_penalty(L):
-    # penalties on the engine's own sequence, then slots: the lone-slot step used to apply them to the lane (exit 4) and a
-    # slot reset used to clear the lane's missing counts (-1, slot failed)
+    # penalties on the engine's own sequence, then slots: a lane has no penalty counts, which the lone-slot step must not
+    # apply (exit 4) nor a slot reset clear (-1, slot failed)
     h = new(L)
     if not check(bool(h), "engine", L):
         return False
@@ -260,8 +260,8 @@ def slot_seq(L, h, slot):
 
 
 def case_slots_dup(L):
-    # a slot listed twice is refused before anything runs: five ids used to write past Launch::ln, and two rows of one
-    # batched launch updated one slot's KV cache; mk_slots_step_mixed refuses before it feeds the prompt chunk
+    # a slot listed twice is refused before anything runs (five ids would write past Launch::ln, and two rows of one
+    # batched launch would update one slot's KV cache); mk_slots_step_mixed refuses before it feeds the prompt chunk
     h = new(L)
     if not check(bool(h), "engine", L):
         return False
@@ -302,8 +302,8 @@ def slot_ids(L, h, slot, k):
 
 
 def case_slot_ck(L):
-    # MK_EXACT: a slot prompt fed in chunks whose last chunk would be <= 32 tokens past a grid point (it used to save no
-    # checkpoint, so a repeat of the prompt reused nothing): the chunk before it takes them, which changes no row
+    # MK_EXACT: a slot prompt fed in chunks whose last chunk would be <= 32 tokens past a grid point (it would save no
+    # checkpoint, so a repeat of the prompt would reuse nothing): the chunk before it takes them, which changes no row
     os.environ["MK_EXACT"] = "1"
     h = new(L)
     if not check(bool(h), "engine", L):
@@ -325,7 +325,7 @@ def case_slot_ck(L):
         r = L.mk_slot_begin2(h, s, toks, 100, 0.0, 1.0, 20, 0.0, 1, 0, 0)
         ok &= check(r == 96, f"slot {s}: the prompt again resumes at its checkpoint at 96 (reused {r})", L)
     # a follow-up holding everything slot 0 decoded (its last prompt + reply + a new turn), sent with no slot_begin of the
-    # last prompt first: the engine goes back to the checkpoint inside that prompt itself (it used to keep the reply's
+    # last prompt first: the engine goes back to the checkpoint inside that prompt itself (it keeps none of the reply's
     # decoded rows), so the reply is the one of a slot that prefills the follow-up from scratch
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0 and slot_ids(L, h, 0, 16) is not None, "slot 0: 16 more tokens", L)
     fu = slot_seq(L, h, 0) + list(buf[100:140])
@@ -398,8 +398,8 @@ def slots_rollback(L, D, h, what, devoom=False):
 
 
 def case_slots_oom(L):
-    # slots_open failing part way through its allocations rolls back: a second open succeeds (it used to say "slots are open
-    # already" over the half-built lanes). The failure: the pool the engine allocates from is capped below the free VRAM.
+    # slots_open failing part way through its allocations rolls back: a second open succeeds (no "slots are open already"
+    # over half-built lanes). The failure: the pool the engine allocates from is capped below the free VRAM.
     D = Drv()
     h = new(L)
     if not check(bool(h), "engine", L):
@@ -423,8 +423,8 @@ def case_slots_oom(L):
 
 
 def case_slots_fit(L):
-    # slots that cannot fit in the free device memory are refused before anything is allocated (they used to be
-    # allocated until the device ran out, and with the sysmem fallback went on into system memory). Bounded on any build:
+    # slots that cannot fit in the free device memory are refused before anything is allocated (else they allocate until
+    # the device runs out, and with the sysmem fallback go on into system memory). Bounded on any build:
     # the pool is capped below the free VRAM, so a build without the check fails at the cap instead of spilling.
     D = Drv()
     h = new(L)
@@ -496,7 +496,7 @@ def ctor_rollback(L, D, v0, h1, what, devoom=False, fill=None):
 
 
 def case_ctor_oom(L):
-    # a second engine that runs out of memory part way frees what it allocated (it used to keep it), the first one's free
+    # a second engine that runs out of memory part way frees what it allocated, the first one's free
     # gives everything back, and a third starts. The failure: engine 2 allocates from a pool capped below the free VRAM.
     D = Drv()
     v0 = D.free()
@@ -599,7 +599,7 @@ def case_ctor_devoom(L):
 
 
 def case_policy(L):
-    # a constructor that throws after the engine is built (a bad MK_POLICY) deletes it (it used to leak the whole engine)
+    # a constructor that throws after the engine is built (a bad MK_POLICY) deletes it
     v0 = vram()
     os.environ["MK_POLICY"] = "garbage"  # (no key=value: set_policy throws after the Impl is built)
     h = new(L)
