@@ -912,8 +912,9 @@ lines on a terminal too, with one status line under them that is rewritten in pl
 kept); Ctrl+C ends the server, gives the terminal back and writes those log lines to it. While the view is up nothing
 else writes to the terminal: Python's stderr and the engine library's (file descriptor 2) are shown as messages.
 
-The engine ends the process itself, without any cleanup, when its watchdog fires or CUDA reports an error. For that
-case every console line, the engine's last ones included, is also written at once to a log file (named in the first
+The engine ends the process itself, without any cleanup, when its watchdog fires or a CUDA error is sticky (the CUDA
+context is unusable; other CUDA errors are an HTTP error: [errors](#errors-cancels-and-disconnects)). For that case
+every console line, the engine's last ones included, is also written at once to a log file (named in the first
 line of the log; `MK_CONSOLE_LOG` sets it; it is removed when the view closes). `scripts/serve.bat` then gives the
 terminal back and prints the file. Started another way, the terminal stays in the view after such an exit: `cls` on
 Windows or `reset` elsewhere brings it back, and the file has the log. On Linux and macOS the view is used only when
