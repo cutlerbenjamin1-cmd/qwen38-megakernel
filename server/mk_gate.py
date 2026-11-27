@@ -280,8 +280,8 @@ class GatedHandler(BaseHTTPRequestHandler):
         return True
 
     def has_body(self):
-        """the request declares a body: a Transfer-Encoding, or a Content-Length other than 0 (each one: "0" then "80" is
-        a body)"""
+        """the request declares a body: a Transfer-Encoding, or a Content-Length other than 0 (each one: "0" then "80"
+        is a body)"""
         cl = [v.strip(" \t") for v in self.headers.get_all("Content-Length") or []]
         return bool(self.headers.get_all("Transfer-Encoding") or any(v != "0" for v in cl))
 
