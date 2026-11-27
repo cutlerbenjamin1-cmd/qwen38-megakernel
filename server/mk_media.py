@@ -13,7 +13,7 @@ import threading
 import zlib
 
 import mk_limits
-from mk_errors import BadRequest
+from mk_errors import BadRequest, ClientGone
 from mk_limits import VIDEO_DECODE_S
 
 
@@ -114,10 +114,11 @@ class Vision:
         im.pins += 1
         return im
 
-    def video(self, data, decoder, fps, max_tokens, max_frames):
+    def video(self, data, decoder, fps, max_tokens, max_frames, gone=None):
         """the Video of these file bytes (decoded by decoder (VideoDecoder) at fps, frames resized to at most max_tokens
         tokens (0: the image limit); its images are preprocessed, encoded lazily by rows()), pinned like image(). A
-        video of more than max_frames frames is refused (BadRequest) while it decodes."""
+        video of more than max_frames frames is refused (BadRequest) while it decodes; gone (() -> bool: the client
+        left) is asked after every frame pair, and stops the decode with ClientGone."""
         key = f"{hashlib.sha256(data).hexdigest()}/{fps!r}/{max_tokens}"
         v = self.videos.pop(key, None)
         if v is not None and v.n_frames > max_frames:
@@ -126,8 +127,9 @@ class Vision:
                              f"request (MK_MAX_VIDEO_FRAMES {mk_limits.MAX_VIDEO_FRAMES})")
         if v is None:
             parts, n = [], 0
+            frames = decoder.frames(data, fps, max_frames)
             try:
-                for kind, x in video_parts(decoder.frames(data, fps, max_frames), fps):
+                for kind, x in video_parts(frames, fps):
                     if kind == "text":
                         parts.append(x)
                         continue
@@ -137,11 +139,16 @@ class Vision:
                     if not hd:
                         raise BadRequest(f"video frame: {self.L.mkv_last_error().decode()}")
                     parts.append(Vision.Image(self, hd, f"{key}/{len(parts)}"))
+                    if gone is not None and gone():
+                        raise ClientGone()
             except BaseException:
                 for im in parts:
                     if not isinstance(im, str):
                         im.free()
                 raise
+            finally:
+                if hasattr(frames, "close"):  # (ffmpeg stopped now, also when the decode stops early)
+                    frames.close()
             v = Vision.Video(key, parts, n)
         self.videos[key] = v
         for im in v.images:

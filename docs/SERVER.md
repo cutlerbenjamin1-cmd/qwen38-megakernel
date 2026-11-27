@@ -812,7 +812,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 - **Reuse:** each frame or pair is an image to the reuse logic (its key: the clip's hash, the frame rate, the token
   limit and its place), so a follow-up turn reuses the whole clip. Decoded and encoded clips are cached
   (`--video-cache` [2] clips between requests); a request holds all of its own. A client that disconnects stops the
-  encodes between pairs.
+  decode and the encodes between pairs.
 - **Limits:** at most `MK_MAX_VIDEO_FRAMES` [256] frames per request (all of its videos; 128 s at 2 fps), and frames of
   more than `MK_IMAGE_MAX_PIXELS` pixels are refused from their header ([Limits](#limits)).
 

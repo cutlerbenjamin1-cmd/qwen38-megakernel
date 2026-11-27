@@ -88,12 +88,13 @@ class PromptMixin:
             raise BadRequest(f"the rendered prompt has {text.count(MEDIA_MARKER)} media markers for {len(media)} images / videos")
         return text, thinking, media or []
 
-    def tokenize_prompt(self, text, media):
+    def tokenize_prompt(self, text, media, gone=None):
         """the prompt's token ids and its images [(pos, Vision.Image)]: each MEDIA_MARKER becomes <|vision_start|>, the
         image's rows (<|image_pad|> placeholders, nx * ny of them), <|vision_end|>; the text between is tokenized piece
         by piece, as mtmd_tokenize does. A video's marker becomes its parts (Vision.video: texts, and frames / frame
-        pairs each like an image). The images are pinned (Vision.image / video): the caller releases them. Special-token
-        text from the request's content (a Prompt of LiteralTemplate) is tokenized as text (tokenize_text)."""
+        pairs each like an image; gone (the client left) stops its decode with ClientGone). The images are pinned
+        (Vision.image / video): the caller releases them. Special-token text from the request's content (a Prompt of
+        LiteralTemplate) is tokenized as text (tokenize_text)."""
         lit = getattr(text, "lit", None)
         if not media:
             return self.tokenize_text(lit[0] if lit else text, lit), []
@@ -118,7 +119,7 @@ class PromptMixin:
                         # Qwen3-VL's layout: frame pairs as images, each after its time text (tokenized on its own, as
                         # mtmd_tokenize does)
                         v = self.vision.video(media[i], self.decoder, self.args.video_fps, self.args.video_max_tokens,
-                                              frames_left)
+                                              frames_left, gone)
                         j = len(images)
                         images.extend((None, im) for im in v.images)  # (all pinned now: released below on an error)
                         frames_left -= v.n_frames

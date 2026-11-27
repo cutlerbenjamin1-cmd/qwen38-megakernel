@@ -317,6 +317,30 @@ class VideoRequestTests(_HttpCase):
         self.assertEqual(http_.post(self._req(b"clip2"))[0], 200)
         self.assertEqual((len(v.videos), len(lib.freed), lib.misuse), (1, 3, []))
 
+    def test_a_client_that_leaves_stops_the_decode_between_frame_pairs(self) -> None:
+        srv, eng, v, lib, http_ = self.serve_video(n_frames=9)
+        read = []
+        frames = srv.decoder.frames
+
+        def counted(*a):
+            for fr in frames(*a):
+                read.append(fr[2][:1])
+                yield fr
+        srv.decoder.frames = counted
+        asked = []
+
+        def gone():
+            asked.append(len(lib.loaded))
+            return len(lib.loaded) == 2  # (after the second pair)
+        with self.assertRaises(self.mk.ClientGone):
+            srv.generate(self._req(), lambda kind, text: True, gone)
+        self.assertEqual((asked, len(read)), ([1, 2], 4))  # (asked after each pair: the decode stopped at frame 4 of 9)
+        self.assertEqual((lib.live, lib.misuse, v.videos), ({}, [], {}))  # (its frames freed, nothing cached)
+        self.assertEqual(eng.calls, [])  # (no prefill)
+        # the same video from a client that stays: decoded in full
+        status, _ = http_.post(self._req())
+        self.assertEqual((status, len(lib.loaded)), (200, 2 + 5))
+
     def test_frame_budget_is_a_400(self) -> None:
         srv, eng, v, lib, http_ = self.serve_video(n_frames=5)
         with mock.patch.object(self.mk, "MAX_VIDEO_FRAMES", 4):
