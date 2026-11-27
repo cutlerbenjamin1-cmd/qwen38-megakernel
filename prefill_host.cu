@@ -45,7 +45,7 @@ int MKEngine::Impl::pf_cap_eff(bool ring_ck, int kvrc) const {
 // loader compares the two after pf_init when MK_RESERVE_EARLY is on)
 size_t MKEngine::Impl::pf_scratch_bytes(int cap, bool ex) {
     bool all_fused = true;
-    for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || (glu_mix_on && glu_mix(hw.L[L].fg, hw.L[L].fu, 0));
+    for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);
     const bool y1full = getenv("MK_PF_Y1") && atoi(getenv("MK_PF_Y1")) == 1;
     const size_t c = cap;
     return c * D * 4 * 2 + c * 4 + c * 2 * D * 2 + c * FF * 2 + c * (all_fused ? QG : FF) * 4 +
@@ -95,7 +95,7 @@ void MKEngine::Impl::pf_init() {
     hp.xh = dalloc<__half>((size_t) cap * 2 * D); // GEMM inputs: K = D, VD (attention / delta-net out) or 2 D (MTP eh)
     hp.xh2 = dalloc<__half>((size_t) cap * FF);
     bool all_fused = true;
-    for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || (glu_mix_on && glu_mix(hw.L[L].fg, hw.L[L].fu, 0));
+    for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);
     // y0: [cap][FF] for the two-GEMM gate / up path (gate's output); every pair fused: QG, the most its other users need
     y0_floats = (size_t) cap * (all_fused ? QG : FF);
     hp.y0 = dalloc<float>(y0_floats);
@@ -421,7 +421,7 @@ void MKEngine::Impl::gemm_glu(const Mat & g, const Mat & u, int ntok) {
             default: break;
         }
     }
-    if (glu_mix_on && glu_mix(g, u, ntok)) return;
+    if (glu_mix(g, u, ntok)) return;
     gemm(g, ntok, hp.y0, g.N, pf::OUT_STORE);
     gemm(u, ntok, hp.y1, u.N, pf::OUT_STORE);
     mkl::pk_glu(ntok, hp.y0, hp.y1, hp.xh2, g.N);
@@ -701,7 +701,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             pf_time("norm_quant", [&] { pf_norm_quant(hp.x, W.post_norm, T); });
             // (profile: mixed-type fused gate / up pairs are reported as gemm_ffn_gum, pairs that run as two GEMMs +
             // pk_glu as gemm_ffn_gu2)
-            pf_time(glu_fused(W.fg, W.fu) ? "gemm_ffn_gu" : glu_mix_on && glu_mix(W.fg, W.fu, 0) ? "gemm_ffn_gum" : "gemm_ffn_gu2",
+            pf_time(glu_fused(W.fg, W.fu) ? "gemm_ffn_gu" : glu_mix(W.fg, W.fu, 0) ? "gemm_ffn_gum" : "gemm_ffn_gu2",
                     [&] { gemm_glu(W.fg, W.fu, T); });
             pf_time("gemm_ffn_down", [&] { gemm(W.fd, T, hp.x, D, pf::OUT_ADD, 0, hp.xh2); });
         }

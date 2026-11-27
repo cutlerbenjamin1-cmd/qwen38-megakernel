@@ -407,7 +407,6 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts), t
 | `MK_ATTN_PV16` | `1` | `0`: the attention's P V accumulated in fp32 instead of fp16 | changes | earlier path |
 | `MK_ATTN` | `0` | `1`: the original prefill attention kernel (q8_0 only, no `MK_KV`). The default kernel is 41.6% faster at 101.6k and gives the same bits with `MK_ATTN_S8=0 MK_ATTN_SPLIT=0 MK_ATTN_PV16=0` | changes | earlier path |
 | `MK_PREFILL` | batched | `mk`: prompts go through the decode megakernel instead of the batched prefill kernels; slower even at 42 tokens (460 vs 404 ms) | changes | earlier path (upstream's) |
-| `MK_PF_GLU_MIX` | `1` | `0`: a gate / up pair of two weight types runs as two GEMMs plus a kernel instead of one fused GEMM | same | earlier path |
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
 | `MK_PF_BN` | `0`: by prompt size | force one token tile for every prefill GEMM: 32, 64 or 128 | same (32 checked byte-identical on Q4_K_M) | debug |
 | `MK_PF_SYNC` | `0` | `1`: wait for each prefill chunk before queuing the next (GPU idle per prefill at 38k 11.8 ms vs 0.19 ms on native Windows, no measurable change in prefill time) | same | earlier path |
@@ -484,6 +483,7 @@ warns at load when one is set.
 
 | Former variable | Built in | What it selected | Output against the removed form |
 |---|---|---|---|
+| `MK_PF_GLU_MIX` | `1`: a prefill gate / up pair of two weight types (or layouts) with a mixed-type kernel runs as one fused GEMM | `0`: such a pair as two GEMMs into fp32 rows plus a GLU kernel (and the exact mode's larger y1 buffer) | same |
 
 ## Compile-time flags
 

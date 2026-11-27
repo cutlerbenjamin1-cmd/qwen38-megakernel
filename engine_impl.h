@@ -679,10 +679,9 @@ struct MKEngine::Impl {
     void gemm_glu(const Mat & g, const Mat & u, int ntok);
     // V2: a gate / up pair of different types (or layouts) as one mixed-type fused launch, pf::mmh<TG, true, NB, LG, TU, LU>
     // (warps 0-3 gate rows, 4-7 up rows, each half its own type): the same products, sums and silu * up as the two GEMMs +
-    // pk_glu, so bit-identical, without the fp32 y0 / y1 round trip (y1 can then shrink, pf_init). MK_PF_GLU_MIX=0: off.
+    // pk_glu, so bit-identical, without the fp32 y0 / y1 round trip (y1 can then shrink, pf_init).
     // The pairs of UD-Q4_K_XL (gate / up; main layers are in the wv layout except Q3_K); any other pair takes the two-GEMM
     // path.
-    bool glu_mix_on = !(getenv("MK_PF_GLU_MIX") && atoi(getenv("MK_PF_GLU_MIX")) == 0);
     template <int TG, int LG, int TU, int LU> void mmh_attr_mix() { mkl::pf_mmh_mix_attr<TG, LG, TU, LU>(); }
     template <int TG, int LG, int TU, int LU> void mmh_launch_mix(int nrt, const pf::WMat & Wg, const pf::WMat & Wu, int ntok, const pf::Out & O) {
         mkl::pf_mmh_mix<TG, LG, TU, LU>(pf_nb(ntok, nrt), nrt, &Wg, &Wu, hp.xh, ntok, &O);
