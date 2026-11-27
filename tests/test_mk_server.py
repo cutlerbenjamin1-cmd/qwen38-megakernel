@@ -229,6 +229,18 @@ class MegakernelSamplingTests(unittest.TestCase):
     def test_top_k_above_the_maximum_is_clamped_with_a_warning(self) -> None:
         self.assertEqual(self._top_k({"top_k": 64}), (self.mk.TOPK_MAX, {"top_k"}))
 
+    def test_a_seed_absent_or_negative_is_a_random_one_per_request(self) -> None:
+        def seed(body):
+            srv = object.__new__(self.mk.Server)
+            srv.eng, srv.warned = _FakeSamplingEngine(), set()
+            srv.sampling({"temperature": 0.7, **body})
+            return srv.eng.sampling[4]
+        self.assertEqual([seed({"seed": s}) for s in (0, 7, 2 ** 40)], [0, 7, 2 ** 40])
+        for body in ({}, {"seed": None}, {"seed": -1}, {"seed": -5}):
+            seeds = {seed(body) for _ in range(4)}
+            self.assertEqual(len(seeds), 4, body)  # (63 random bits each: a repeat is a fixed seed)
+            self.assertTrue(all(0 <= s < 2 ** 63 for s in seeds), body)
+
 
 class _FakeVisionEngine(_FakeEngine):
     """_FakeEngine with mk_prefill_img's images argument and a character tokenizer"""
