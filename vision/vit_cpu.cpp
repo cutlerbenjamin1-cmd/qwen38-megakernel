@@ -641,10 +641,18 @@ Vit::Vit(const std::string & mmproj, const Params & prm) {
         I.n_embd > (1 << 16))
         throw std::runtime_error("vit: bad vision hyperparameters in the mmproj");
     if ((long long) I.nH * HD != I.D || I.merge != 2 || I.patch != 16) throw std::runtime_error("vit: unexpected vision tower shape");
-    // llama.cpp's limits for this projector (clip.cpp: set_limit_image_tokens(8, 4096)), per merged token 32 x 32 pixels
+    // llama.cpp's limits for this projector (mtmd-model.cpp: set_limit_image_tokens(8, 4096), per merged token 32 x 32
+    // pixels; the mmproj's clip.vision.image_min_pixels / image_max_pixels instead, when it has them and no limit is set)
     const int area = I.patch * I.patch * I.merge * I.merge;
     I.min_pixels = (long long) (prm.min_tokens > 0 ? prm.min_tokens : 8) * area;
     I.max_pixels = (long long) (prm.max_tokens > 0 ? prm.max_tokens : 4096) * area;
+    for (const char * k : {"clip.vision.image_min_pixels", "clip.vision.image_max_pixels"}) {
+        const bool is_min = std::string(k).find("min") != std::string::npos;
+        if ((is_min ? prm.min_tokens : prm.max_tokens) > 0 || gg.typed(k, GGUF_TYPE_UINT32) < 0) continue;
+        const long long v = gg.u32(k);
+        if (v <= 0 || v > INT32_MAX || (!is_min && v < area)) throw std::runtime_error(std::string("vit: bad ") + k + " in the mmproj");
+        (is_min ? I.min_pixels : I.max_pixels) = v;
+    }
     Pool & pool = I.pool;
     const int D = I.D;
     auto vec = [&](const std::string & n, size_t expect) {
@@ -701,10 +709,11 @@ int Vit::n_embd() const { return p_->n_embd; }
 int Vit::n_threads() const { return p_->pool.size(); }
 
 void Vit::target_size(int width, int height, int & tw, int & th, int max_tokens) const {
-    // mtmd-image.cpp calc_size_preserved_ratio (smart resize), float arithmetic as there
+    // mtmd-image.cpp calc_size_preserved_ratio (smart resize) as libmtmd runs it for Qwen-VL: float arithmetic as there,
+    // rounding half to even (image_round_half_even, Python's round() in Hugging Face's smart_resize)
     const int f = p_->patch * p_->merge;
     const long long max_pixels = max_tokens > 0 ? (long long) max_tokens * f * f : p_->max_pixels;
-    auto round_by = [f](float x) { return static_cast<int>(std::round(x / static_cast<float>(f))) * f; };
+    auto round_by = [f](float x) { return static_cast<int>(std::nearbyint(x / static_cast<float>(f))) * f; };
     auto ceil_by = [f](float x) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; };
     auto floor_by = [f](float x) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; };
     int h_bar = std::max(f, round_by((float) height));
@@ -748,36 +757,114 @@ void Vit::normalize(const uint8_t * px, size_t n, float * img) const {
     }
 }
 
+namespace {
+
+// Pillow's bicubic resampling (a = -0.5, Resample.c) as llama.cpp's mtmd-image.cpp resize_pillow runs it: per output
+// pixel the weights of its input pixels (the filter widened by the scale when shrinking), normalised, in 22-bit fixed
+// point; returns the kernel size (bounds: first input pixel and count per output pixel)
+int bicubic_weights(int in, int out, std::vector<int> & bounds, std::vector<int32_t> & weights) {
+    auto filter = [](double x) -> double {
+        if (x < 0.0) x = -x;
+        constexpr double a = -0.5;
+        if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
+        if (x < 2.0) return (((x - 5) * x + 8) * x - 4) * a;
+        return 0.0;
+    };
+    const double scale = static_cast<double>(in) / out, filterscale = scale < 1.0 ? 1.0 : scale;
+    const double support = 2.0 * filterscale;
+    const int ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
+    std::vector<double> pre((size_t) out * ksize);
+    bounds.resize((size_t) out * 2);
+    for (int xx = 0; xx < out; xx++) {
+        const double center = (xx + 0.5) * scale, ss = 1.0 / filterscale;
+        double ww = 0.0;
+        int xmin = static_cast<int>(center - support + 0.5);
+        if (xmin < 0) xmin = 0;
+        int xmax = static_cast<int>(center + support + 0.5);
+        if (xmax > in) xmax = in;
+        xmax -= xmin;
+        double * k = pre.data() + (size_t) xx * ksize;
+        int x = 0;
+        for (; x < xmax; x++) {
+            const double w = filter((x + xmin - center + 0.5) * ss);
+            k[x] = w;
+            ww += w;
+        }
+        for (x = 0; x < xmax; x++)
+            if (ww != 0.0) k[x] /= ww;
+        for (; x < ksize; x++) k[x] = 0;
+        bounds[xx * 2 + 0] = xmin;
+        bounds[xx * 2 + 1] = xmax;
+    }
+    weights.resize(pre.size());
+    const double fxp = std::ldexp(1.0, 22);
+    for (size_t i = 0; i < pre.size(); i++) // (Pillow adds +/- 0.5, then truncates)
+        weights[i] = static_cast<int32_t>(pre[i] * fxp + (pre[i] < 0 ? -0.5 : 0.5));
+    return ksize;
+}
+
+inline uint8_t clip8(int v) { return v < 0 ? 0 : v > 255 ? 255 : static_cast<uint8_t>(v); }
+
+// RGB8 nx x ny -> tw x th (both > 0): the horizontal pass, then the vertical one, u8 between (a side of the same size
+// is not resampled)
+void resize_bicubic(const uint8_t * rgb, int nx, int ny, uint8_t * dst, int tw, int th) {
+    constexpr int PB = 22;
+    std::vector<uint8_t> tmp;
+    const uint8_t * src = rgb;
+    if (tw != nx) {
+        std::vector<int> b;
+        std::vector<int32_t> w;
+        const int ks = bicubic_weights(nx, tw, b, w);
+        uint8_t * out = th == ny ? dst : (tmp.resize((size_t) tw * ny * 3), tmp.data());
+        for (int y = 0; y < ny; y++) {
+            const uint8_t * row = rgb + (size_t) y * nx * 3;
+            uint8_t * o = out + (size_t) y * tw * 3;
+            for (int xx = 0; xx < tw; xx++) {
+                const int32_t * k = w.data() + (size_t) xx * ks;
+                const uint8_t * p = row + (size_t) b[xx * 2] * 3;
+                int32_t s0 = 1 << (PB - 1), s1 = s0, s2 = s0;
+                for (int x = 0; x < b[xx * 2 + 1]; x++, p += 3) {
+                    s0 += p[0] * k[x];
+                    s1 += p[1] * k[x];
+                    s2 += p[2] * k[x];
+                }
+                o[xx * 3 + 0] = clip8(s0 >> PB);
+                o[xx * 3 + 1] = clip8(s1 >> PB);
+                o[xx * 3 + 2] = clip8(s2 >> PB);
+            }
+        }
+        if (th == ny) return;
+        src = tmp.data();
+    }
+    std::vector<int> b;
+    std::vector<int32_t> w;
+    const int ks = bicubic_weights(ny, th, b, w);
+    const size_t n = (size_t) tw * 3;
+    std::vector<int32_t> acc(n);
+    for (int yy = 0; yy < th; yy++) {
+        const int32_t * k = w.data() + (size_t) yy * ks;
+        std::fill(acc.begin(), acc.end(), 1 << (PB - 1));
+        for (int y = 0; y < b[yy * 2 + 1]; y++) {
+            const uint8_t * row = src + (size_t) (b[yy * 2] + y) * n;
+            const int32_t wy = k[y];
+            for (size_t i = 0; i < n; i++) acc[i] += row[i] * wy;
+        }
+        uint8_t * o = dst + (size_t) yy * n;
+        for (size_t i = 0; i < n; i++) o[i] = clip8(acc[i] >> PB);
+    }
+}
+
+} // namespace
+
 void Vit::resize(const uint8_t * rgb, int nx, int ny, std::vector<uint8_t> & dst, int & tw, int & th, int max_tokens) const {
     target_size(nx, ny, tw, th, max_tokens);
-    // mtmd-image.cpp img_tool::resize with PAD_CEIL (the projector's default): an aspect-preserving bilinear resize,
-    // centred on black; the same size: a copy
-    dst.assign((size_t) tw * th * 3, 0);
-    if (nx == tw && ny == th) {
+    // libmtmd's Qwen-VL preprocessing (mtmd-image.cpp img_tool::resize, PAD_NONE, RESIZE_ALGO_BICUBIC, as Hugging Face's
+    // processor): straight to the smart resize size, Pillow's bicubic; the same size: a copy
+    dst.resize((size_t) tw * th * 3);
+    if (nx == tw && ny == th)
         memcpy(dst.data(), rgb, dst.size());
-    } else {
-        const float scale = std::min(static_cast<float>(tw) / nx, static_cast<float>(th) / ny);
-        const int nw = std::min(static_cast<int>(std::ceil(nx * scale)), tw), nh = std::min(static_cast<int>(std::ceil(ny * scale)), th);
-        const int ox = (tw - nw) / 2, oy = (th - nh) / 2;
-        const float x_ratio = nw > 1 ? static_cast<float>(nx - 1) / (nw - 1) : 0.0f;
-        const float y_ratio = nh > 1 ? static_cast<float>(ny - 1) / (nh - 1) : 0.0f;
-        auto lerp = [](float s, float e, float t) { return s + (e - s) * t; };
-        for (int y = 0; y < nh; ++y)
-            for (int x = 0; x < nw; ++x) {
-                const float px = x * x_ratio, py = y * y_ratio;
-                const int x0 = std::min(static_cast<int>(px), nx - 1), y0 = std::min(static_cast<int>(py), ny - 1);
-                const int x1 = std::min(x0 + 1, nx - 1), y1 = std::min(y0 + 1, ny - 1);
-                const float xf = px - x0, yf = py - y0;
-                const uint8_t * p00 = rgb + ((size_t) y0 * nx + x0) * 3, * p10 = rgb + ((size_t) y0 * nx + x1) * 3;
-                const uint8_t * p01 = rgb + ((size_t) y1 * nx + x0) * 3, * p11 = rgb + ((size_t) y1 * nx + x1) * 3;
-                uint8_t * d = dst.data() + ((size_t) (y + oy) * tw + (x + ox)) * 3;
-                for (int c = 0; c < 3; ++c) {
-                    const float top = lerp(static_cast<float>(p00[c]), static_cast<float>(p10[c]), xf);
-                    const float bottom = lerp(static_cast<float>(p01[c]), static_cast<float>(p11[c]), xf);
-                    d[c] = static_cast<uint8_t>(lerp(top, bottom, yf));
-                }
-            }
-    }
+    else
+        resize_bicubic(rgb, nx, ny, dst.data(), tw, th);
 }
 
 void Vit::encode(const float * img, int tw, int th, float * out) { encode_(img, nullptr, tw, th, out); }

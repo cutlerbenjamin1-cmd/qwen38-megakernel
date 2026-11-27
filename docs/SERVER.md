@@ -749,14 +749,14 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   parts joined by newlines, none next to an image or video), with or without images, so Claude Code's text blocks and
   Codex's `input_text` parts are never run together. Each image becomes `<|vision_start|>`, its rows,
   `<|vision_end|>`, and decoding and preprocessing (stb_image; smart resize to multiples of 32 px within 8 .. 4,096
-  tokens, the padded bilinear resize, normalisation) are llama.cpp b10246's bit for bit: the same token counts and
-  pixels as its `llama-server --mmproj`, except for two images of the same size with no text between them, which
-  llama-server merges into one two-frame temporal pair (half the tokens) and this server keeps as two stills, as Hugging
-  Face transformers does. Later llama.cpp (#27594, #30736; the pinned v1.0.0) resizes Qwen-VL images as Hugging Face's
-  processor does (bicubic, no padding, smart resize rounding half to even), so its `llama-server` and
-  `--vision-backend mtmd` see other pixels than the cpu encoder. EXIF orientation is not applied (as in llama.cpp;
-  Hugging Face's loader applies it): rotate phone photos before sending them.
-  `--image-min-tokens` / `--image-max-tokens` set the limits (fewer tokens encode faster).
+  tokens, rounding half to even; Pillow's bicubic resize straight to that size, no padding; normalisation) are those of
+  the pinned llama.cpp v1.0.0, bit for bit, which resizes Qwen-VL images as Hugging Face's processor does (#27594,
+  #30736): the same token counts and pixels as its `llama-server --mmproj` and `--vision-backend mtmd`. (llama.cpp
+  b10246 and older padded a bilinear resize, rounded half up, and merged two images of the same size with no text
+  between them into one temporal pair; this server and Hugging Face keep them as two stills.) EXIF orientation is not
+  applied (as in llama.cpp; Hugging Face's loader applies it): rotate phone photos before sending them.
+  `--image-min-tokens` / `--image-max-tokens` set the limits (fewer tokens encode faster; without them an mmproj's own
+  `clip.vision.image_min_pixels` / `image_max_pixels`, as llama.cpp reads them, else 8 / 4,096).
 - **Image formats:** PNG, JPEG, GIF (its first frame) and BMP. The other formats stb_image reads (TGA, PSD, HDR, PIC,
   PNM) are refused with a 400: their loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149).
 - **One exception**, where llama.cpp's smart resize breaks its own limit: past an aspect ratio of the token limit

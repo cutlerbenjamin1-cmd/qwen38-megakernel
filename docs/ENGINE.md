@@ -322,6 +322,13 @@ to llama.cpp's graph; how far that form is from the checkpoint's is not measured
 | libmtmd, BF16 mmproj (BF16 GEMM inputs, fp16 K / V, table GELU) | 4e-3 .. 2.7e-2 | 0.903 |
 | libmtmd, Q8_0 mmproj | 1.3e-2 .. 8.4e-2 | 0.889 |
 
+The cpu encoder's pixels are libmtmd's (llama.cpp v1.0.0's Qwen-VL preprocessing, as Hugging Face's: `tools/vit_check`
+finds them identical on 52 test images of 1 x 1 .. 60,000 x 20 pixels, odd sizes, sizes that round half to even, near
+the token limits and in every format, and libmtmd's encoder gives the same rows on them as on its own path; past the
+aspect-ratio limit, where libmtmd fails, the cpu encoder cuts the image: [SERVER.md](SERVER.md#images)). Measured again
+on those pixels (v1.0.0's libmtmd, 5 images of 196 .. 1024 tokens): vit_cpu 6.6e-6 .. 2.2e-5, min row cosine
+1.000000; libmtmd 7.5e-3 .. 2.8e-2, 0.965.
+
 At the output (megakernel, q8 KV, teacher-forced on llama.cpp's distributions given the fp64 rows; `tools/vision_ref`,
 `qwen38_mk --kld --kld-images`): mean KL with the fp64 rows 0.0006 .. 0.0016 (the text-only level, 0.0012), with
 vit_cpu's rows the same, with libmtmd's BF16 rows up to 2.5x that, with Q8_0 rows up to 7x. The BF16 mmproj is the
