@@ -6,7 +6,7 @@ REM   MK_MODEL            the GGUF (default %USERPROFILE%\models\Qwen3.8-27B-UD-
 REM   MK_MMPROJ           the vision projector (default: mmproj-BF16.gguf next to the model; MK_MMPROJ=off turns images off)
 REM   MK_IMAGE_MAX_TOKENS tokens per image (default: the mmproj's, 4096)
 REM   MK_VIDEO_FPS        video input (input_video parts, with the mmproj; needs ffmpeg: on PATH, MK_FFMPEG, or
-REM                       pip install imageio-ffmpeg): frames sampled per second (default 4, llama.cpp's)
+REM                       pip install imageio-ffmpeg): frames sampled per second (default 2, Qwen3-VL's)
 REM   MK_VIDEO_MAX_TOKENS tokens per video frame pair (default: the image limit); fewer fit longer clips
 REM   MK_FFMPEG           the ffmpeg executable (or its directory) for video input
 REM   MK_HOST             listen address (default 127.0.0.1; 0.0.0.0 for other machines on the LAN)

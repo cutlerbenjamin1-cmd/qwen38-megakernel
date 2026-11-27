@@ -91,7 +91,7 @@ what they do.
 | conversation cache | `--exact-reuse` (`MK_EXACT=1`), `--ck-every` [4096], `--ck-msgs` [1], `--ck-pin` [1], `--side-max` [8192] (`MK_SIDE_MAX`), `--park-mib` [8192] (`MK_PARK_MIB`), `--park-min` [1024], `--park-cks` [2]: [the conversation cache](#the-conversation-cache) |
 | templates and output | `--chat-template-file PATH`, `--chat-template TEMPLATE`, `--chat-template-kwargs JSON` (`MK_CHAT_TEMPLATE_KWARGS`), `--reasoning-format` [auto] (`MK_REASONING_FORMAT`), `--content-specials` [text] (`MK_CONTENT_SPECIALS`) |
 | sampling defaults | `--temp` [1.0], `--top-p` [0.95], `--top-k` [20; <= 0: off], `--min-p` [0]: for requests that leave the field out; [sampling](#sampling) |
-| images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--video-fps` [4], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--ffmpeg` (`MK_FFMPEG`) |
+| images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--ffmpeg` (`MK_FFMPEG`) |
 | engine environment | `MK_CK_SLOTS` [8; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
 
 ## The conversation cache
@@ -796,35 +796,37 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 ```
 
 - **Frames:** ffmpeg decodes the clip (written to a temporary file, read with the file protocol only) through its `fps`
-  filter at `--video-fps` [4, llama.cpp's default] into RGB24, as llama.cpp's mtmd-helper does (`-vf fps=4.000000
-  -pix_fmt rgb24`), read as a PPM stream so that no ffprobe is needed: the same frames, byte for byte, as llama.cpp's
-  command. Each frame is resized like an image; `--video-max-tokens` caps a frame's tokens (default: the image limit).
-  A decode that takes over 300 s, or a clip ffmpeg cannot read, is a 400.
-- **Prompt, as llama.cpp b10246 builds it:** the clip becomes the text `Video:`, then the frames, with a timestamp
-  text after each frame that reaches the next 5 s mark (`[0m0.00s]` after frame 0, `[0m5.00s]` after the frame at 5 s,
-  ...). Consecutive frames merge in pairs into one grid of tokens (Qwen-VL's temporal patch of 2): frame 0 stands alone,
-  and a run between two timestamps with an odd number of frames ends with a lone frame. Checked against llama.cpp's own
-  path on 4 clips (H.264, VP9, 12 to 40 frames): the same texts and grids, and llama-server reported the same prompt
-  token counts. This is llama.cpp's layout, not the model's own (Hugging Face's processor puts a `<t seconds>` text
-  before each frame pair, at 2 fps).
+  filter at `--video-fps` [2, Qwen3-VL's: Hugging Face's video processor samples 2 fps, as llama.cpp does for this
+  projector] into RGB24 (`-vf fps=2.000000 -pix_fmt rgb24`), read as a PPM stream so that no ffprobe is needed: frame k
+  is the one at k / fps seconds. Each frame is resized like an image (the pixels libmtmd gives a frame of that size);
+  `--video-max-tokens` caps a frame pair's tokens (default: the image limit). A decode that takes over 300 s, or a clip
+  ffmpeg cannot read, is a 400. (Hugging Face and llama.cpp v1.0.0 pick and size the frames otherwise: 2 fps evenly
+  over the clip from its first frame to its last, at least 4 and at most 768 frames, all of one size from a budget for
+  the whole clip, at most 12,288 tokens over its frame pairs, resized with torchvision's / ffmpeg's bicubic.)
+- **Prompt, Qwen3-VL's** (Hugging Face's Qwen3VLProcessor; llama.cpp's for this projector since #31619): consecutive
+  frames merge in pairs into one grid of tokens (Qwen-VL's temporal patch of 2), each after its time as a text, the mean
+  of its two frames' times: `<0.2 seconds>`, `<|vision_start|>`, the pair's rows, `<|vision_end|>`, `<1.2 seconds>`,
+  ... at 2 fps. An odd last frame is a grid of its own after its own time (the processor pairs it with a copy of
+  itself: the same rows). Nothing else marks the clip; the M-RoPE positions of each pair are an image's. (llama.cpp
+  b10246, and this server before, wrote `Video:`, a lone first frame and a `[0m5.00s]` text after every 5 s.)
 - **Reuse:** each frame or pair is an image to the reuse logic (its key: the clip's hash, the frame rate, the token
   limit and its place), so a follow-up turn reuses the whole clip. Decoded and encoded clips are cached
   (`--video-cache` [2] clips between requests); a request holds all of its own. A client that disconnects stops the
   encodes between pairs.
-- **Limits:** at most `MK_MAX_VIDEO_FRAMES` [256] frames per request (all of its videos; 64 s at 4 fps), and frames of
+- **Limits:** at most `MK_MAX_VIDEO_FRAMES` [256] frames per request (all of its videos; 128 s at 2 fps), and frames of
   more than `MK_IMAGE_MAX_PIXELS` pixels are refused from their header ([Limits](#limits)).
 
 Cost (Ryzen 9 5900XT, BF16 mmproj, 30 threads, steady state; tokens per second of video include each frame
 or pair's `<|vision_start|>` / `<|vision_end|>` and the timestamps):
 
-| frames | tokens per pair | encode per pair | tokens per second of video at 1 / 2 / 4 fps |
+| frames | tokens per pair | encode per pair | tokens per second of a 1-minute clip at 1 / 2 / 4 fps |
 |---|---|---|---|
-| 320 x 240 | 80 | 0.22 s | 51 / 85 / 167 |
-| 640 x 360 | 220 | 0.56 s | 135 / 228 / 450 |
-| 1280 x 720 | 920 | 3.1-3.7 s | 555 / 939 / 1,861 |
+| 320 x 240 | 80 | 0.22 s | 44 / 89 / 177 |
+| 640 x 360 | 220 | 0.56 s | 114 / 229 / 457 |
+| 1280 x 720 (1280 x 704) | 880 | 2.9 s | 444 / 889 / 1,777 |
 
-At 1 fps a clip costs more than half its 2 fps tokens: every 5 s run then has an odd number of frames, and its last
-frame is a grid of its own. A 640 x 360 clip at 4 fps encodes at about real time.
+A pair's time text is 6 tokens below 10 s, 7 below 100 s, 8 beyond. A 640 x 360 clip at 4 fps encodes at about real
+time.
 
 **Live feeds** need no extra API: cut the feed into short segments and append each as a new user message (with the
 stream time as a text part) to the conversation you re-send; send "watching" requests with `max_tokens: 1` and drop
@@ -1042,7 +1044,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | open connections, `MK_MAX_CONNECTIONS` | 256 | 503 with `Retry-After` as the connection is accepted, and it closes |
 | images per request, `MK_MAX_IMAGES` | 32 | 400 |
 | pixels per image or video frame, `MK_IMAGE_MAX_PIXELS` | 100,000,000 | 400, checked from the header before decoding |
-| video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (64 s at 4 fps) | 400 as soon as the frame past it is decoded |
+| video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (128 s at 2 fps) | 400 as soon as the frame past it is decoded |
 | stop strings | 64, of at most 1,024 characters | 400 |
 
 - **Bodies:** a request body needs a `Content-Length` (411 without one; 400 when malformed) or `Transfer-Encoding:

@@ -336,9 +336,9 @@ one to use: vit_cpu widens either file to fp32, so a Q8_0 file is no faster, onl
 
 ## Video
 
-How clips are decoded into frames (ffmpeg, as llama.cpp's mtmd-helper does), how the prompt is laid out (as
-llama.cpp b10246 builds it), reuse, limits, cost and live feeds: [SERVER.md](SERVER.md#video). To the engine each
-frame or frame pair is an image (the same M-RoPE positions, so the engine needs nothing new):
+How clips are decoded into frames (ffmpeg's fps filter), how the prompt is laid out (Qwen3-VL's: Hugging Face's
+processor, and llama.cpp's since #31619), reuse, limits, cost and live feeds: [SERVER.md](SERVER.md#video). To the
+engine each frame or frame pair is an image (the same M-RoPE positions, so the engine needs nothing new):
 
 - **Encoder:** a lone frame is a still image (the patch embedding's two temporal kernels summed); a pair puts the first
   frame through the first kernel and the second through the other (`vit_cpu` `encode_pair`, `mkv_frames_load`).

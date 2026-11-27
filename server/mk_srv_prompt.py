@@ -115,8 +115,8 @@ class PromptMixin:
                     toks += self.tokenize_text(seg, lit)
                 if i < len(media):
                     if isinstance(media[i], VideoBytes):
-                        # llama.cpp's layout: "Video:", frames / frame pairs as images, timestamp texts between (each
-                        # text tokenized on its own, as mtmd_tokenize does)
+                        # Qwen3-VL's layout: frame pairs as images, each after its time text (tokenized on its own, as
+                        # mtmd_tokenize does)
                         v = self.vision.video(media[i], self.decoder, self.args.video_fps, self.args.video_max_tokens,
                                               frames_left)
                         j = len(images)
