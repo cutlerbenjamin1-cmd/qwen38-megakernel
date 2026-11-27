@@ -137,8 +137,22 @@ class VideoDecoderTests(unittest.TestCase):
         self.assertIn("ppm", cmd)
         self.assertEqual(cmd[cmd.index("-protocol_whitelist") + 1], "file")  # (no URLs from inside a "video")
         self.assertLess(cmd.index("-protocol_whitelist"), cmd.index("-i"))
-        self.assertEqual(cmd[cmd.index("-format_whitelist") + 1], self.mk.VideoDecoder.FORMATS)  # (no manifests)
+        # the demuxers: media containers only (the reviewed list), no manifest / playlist / concat list / image sequence
+        # / filter graph (they open other files and URLs)
+        formats = cmd[cmd.index("-format_whitelist") + 1]
+        self.assertEqual(formats, "mov,mp4,matroska,webm,avi,mpegts,mpeg,ogg,flv,gif")
+        for name in ("hls", "applehttp", "dash", "concat", "image2", "lavfi", "sdp", "rtsp", "rtp", "sap", "ffmetadata"):
+            self.assertNotIn(name, formats.split(","))
         self.assertLess(cmd.index("-format_whitelist"), cmd.index("-i"))
+
+    def test_a_container_off_the_whitelist_is_a_400_naming_it(self) -> None:
+        # (ffmpeg 6.1's stderr for a concat list under -format_whitelist; exit code 234)
+        err = (b"[concat @ 0x56244f5c2000] Format not on whitelist 'mov,mp4,matroska,webm,avi,mpegts,mpeg,ogg,flv,gif'\n"
+               b"[in#0 @ 0x56244f5c1f00] Error opening input: Invalid argument\nError opening input file input.\n")
+        with self.assertRaises(self.mk.BadRequest) as cm:
+            self._frames(_FakeProc(b"", err, 234))
+        self.assertEqual(str(cm.exception), "video: concat input is refused (the containers read: mov, mp4, matroska, "
+                                            "webm, avi, mpegts, mpeg, ogg, flv, gif)")
 
     def test_too_many_frames_no_frames_and_bad_streams_are_400(self) -> None:
         mk = self.mk
