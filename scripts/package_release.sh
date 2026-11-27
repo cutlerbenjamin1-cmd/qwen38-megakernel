@@ -102,6 +102,18 @@ Under WSL2 keep the model on the Linux filesystem (not /mnt/c). Client settings:
 docs/CONFIGURATION.md. What is in this package and what it needs: BUILD_INFO.txt, THIRD_PARTY_NOTICES.md.
 EOF
 
-tar -C "$OUT" -czf "$OUT/$NAME.tar.gz" "$NAME"
+# no file names the build machine's folders (llama.cpp's own __FILE__ strings need its cmake run with
+# -ffile-prefix-map, docs/BUILDING.md "Prebuilt packages")
+leak=0
+for p in "${HOME:-}" "$ROOT" "$LLAMA"; do
+    [ "${#p}" -gt 1 ] || continue
+    while IFS= read -r f; do echo "${f#"$STAGE/"} names $p" >&2; leak=1; done < <(grep -rlF -- "$p/" "$STAGE" || true)
+done
+[ $leak = 0 ] || { echo "build paths in the package" >&2; exit 1; }
+
+# owner root, entries by name, the commit's time on every entry, no time stamp in the gzip header: the tarball holds
+# nothing of the builder's account, and the same files give the same bytes
+MTIME="$(git log -1 --format=%ct HEAD)"
+tar -C "$OUT" --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$MTIME" -cf - "$NAME" | gzip -n > "$OUT/$NAME.tar.gz"
 (cd "$OUT" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 echo "$OUT/$NAME.tar.gz ($(du -h "$OUT/$NAME.tar.gz" | cut -f1)), needs $GLIBC / $GLIBCXX"

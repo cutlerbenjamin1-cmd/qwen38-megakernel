@@ -31,10 +31,13 @@ The model is not included: download it as under [model files](#model-files), the
 steps as the README's quick start, without the build).
 
 The packages are made with `scripts/package_release.sh` (after `make`, against a llama.cpp built CPU-only and without
-`-march=native`: `cmake -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON
--DGGML_F16C=ON -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF`; it needs `patchelf`, which re-points the binaries at their own
-folder) and `scripts\package_release.ps1` (after `build.ps1`; it bundles the Visual C++ runtime from Visual Studio
-2022's redistributable folder).
+`-march=native`, its source paths mapped so that its libraries do not name your folders: in the llama.cpp folder,
+`cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
+-DGGML_OPENMP=OFF -DLLAMA_CURL=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
+"-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"`; it needs `patchelf`, which re-points the binaries at their own
+folder, and refuses a package in which a file names your home folder, this tree or the llama.cpp tree) and
+`scripts\package_release.ps1` (after `build.ps1`; it bundles the Visual C++ runtime from Visual Studio 2022's
+redistributable folder).
 
 ## Requirements
 

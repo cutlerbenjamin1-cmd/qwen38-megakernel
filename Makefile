@@ -18,6 +18,10 @@ export CCACHE_DEPEND ?= 1
 # Most of the build is ptxas on the megakernel (one thread, ~21 GiB heap). It runs ~20% faster when glibc's malloc asks
 # for transparent huge pages, which this tunable does (glibc 2.35+; nothing changes where THP is off). Same machine code.
 export GLIBC_TUNABLES ?= glibc.malloc.hugetlb=1
+# g++ writes llama.cpp's header paths (asserts' __FILE__) as llama.cpp/..., not the tree's absolute path under the
+# builder's home; the engine's links give nvcc llama.cpp's folder through -Xlinker, since nvlink records its own -L
+# list in the binary
+LLAMA_MAP = -ffile-prefix-map=$(abspath $(LLAMA))=llama.cpp
 
 all: qwen38_mk libqwen38mk.so tools/vocab_freq tools/llama_ref $(if $(wildcard $(LLAMA)/build/bin/libmtmd.so),vision)
 
@@ -27,7 +31,7 @@ all: qwen38_mk libqwen38mk.so tools/vocab_freq tools/llama_ref $(if $(wildcard $
 # preprocessing's arithmetic exactly llama.cpp's). Built when llama.cpp's build has libmtmd (LLAMA_BUILD_TOOLS, its
 # default); `make vision` builds it explicitly.
 vision: libqwen38vision.so tools/mkv_cli tools/vision_ref
-VISION_INC = -I$(LLAMA)/include -I$(LLAMA)/ggml/include -I$(LLAMA)/tools/mtmd -I$(LLAMA)/vendor
+VISION_INC = -I$(LLAMA)/include -I$(LLAMA)/ggml/include -I$(LLAMA)/tools/mtmd -I$(LLAMA)/vendor $(LLAMA_MAP)
 VISION_LIBS = -L$(LLAMA)/build/bin -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,$(abspath $(LLAMA)/build/bin)
 ifeq ($(shell uname -m),x86_64)
 VIT_OBJ = vision/vit_cpu.o
@@ -74,7 +78,7 @@ $(HOST_OBJ): %.o: %.cu $(HOST_HDR) build/nvflags
 
 qwen38_mk: qwen38_mk.o $(HOST_OBJ) main.cu logit_stats.h
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -I$(LLAMA)/include -I$(LLAMA)/ggml/include main.cu qwen38_mk.o $(HOST_OBJ) \
-		-L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
+		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
 
 # the build's commit and engine flags (capi.cpp mk_build_info, the server's /props); rewritten only when they change
 build/mk_build_info.h: FORCE
@@ -87,15 +91,15 @@ build/mk_build_info.h: FORCE
 # engine + tokenizer as a shared library with a C API (capi.cpp), used by server/mk_server.py
 libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp qwen38_mk.h build/mk_build_info.h
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp qwen38_mk.o $(HOST_OBJ) \
-		-L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
+		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
 
 tools/vocab_freq: tools/vocab_freq.cpp
-	g++ -O2 -std=c++17 -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(LLAMA)/build/bin -lllama \
+	g++ -O2 -std=c++17 $(LLAMA_MAP) -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(LLAMA)/build/bin -lllama \
 		-Wl,-rpath,$(abspath $(LLAMA)/build/bin) -o $@
 
 # llama.cpp's next-token distributions for the accuracy check (see "Correctness" in README.md)
 tools/llama_ref: tools/llama_ref.cpp logit_stats.h
-	g++ -O2 -std=c++17 -pthread -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(LLAMA)/build/bin -lllama \
+	g++ -O2 -std=c++17 -pthread $(LLAMA_MAP) -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(LLAMA)/build/bin -lllama \
 		-Wl,-rpath,$(abspath $(LLAMA)/build/bin) -o $@
 
 # test: the GGUF parser (gguf.h) on malformed files under AddressSanitizer / UBSan, CPU only: tests/gguf_fuzz

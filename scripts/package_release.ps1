@@ -96,9 +96,18 @@ $llamaTag = (git -C $Llama describe --tags 2>$null)
     "BUILD_INFO.txt, THIRD_PARTY_NOTICES.md."
 ) | Set-Content -Encoding utf8 "$stage\QUICKSTART.txt"
 
+# entries named with "/" (Compress-Archive on Windows PowerShell 5.1 writes "\", which unzip on Linux / macOS keeps as
+# part of one flat file name), in name order
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $zip = Join-Path $Out "$name.zip"
 if (Test-Path $zip) { Remove-Item $zip }
-Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
+$archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+try {
+    Get-ChildItem $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+        $entry = "$name/" + $_.FullName.Substring($stage.Length + 1).Replace("\", "/")
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $entry, [IO.Compression.CompressionLevel]::Optimal)
+    }
+} finally { $archive.Dispose() }
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 "$hash  $name.zip" | Set-Content -Encoding ascii "$zip.sha256"
 Write-Host ("{0} ({1:n0} MB)" -f $zip, ((Get-Item $zip).Length / 1MB)) -ForegroundColor Green
