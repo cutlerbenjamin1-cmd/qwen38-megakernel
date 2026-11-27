@@ -232,14 +232,18 @@ void expect_draft(const char * what, const Bytes & b, int vocab, int want, const
     }
 }
 
-void expect(const char * what, const Bytes & b, int want) {
+// a file of these bytes parses (1) or throws (0); why: a part of the message it must throw with, i.e. which check refuses
+// it (where another check refuses the same file too, that one would hide the first one's loss)
+void expect(const char * what, const Bytes & b, int want, const char * why = nullptr) {
     if (!selected(what)) return;
     std::string err;
     const int got = parse(b, &err);
     g_n++;
-    if (got != want) {
+    if (got != want || (!got && why && err.find(why) == std::string::npos)) {
         g_fail++;
-        printf("FAIL %s: %s\n", what, got ? "parsed" : ("threw: " + err).c_str());
+        std::string seen = got ? "parsed" : "threw: " + err;
+        if (!got && !want) seen += std::string(" (another check: expected \"") + why + "\")";
+        printf("FAIL %s: %s\n", what, seen.c_str());
     } else {
         printf("ok   %s%s%s\n", what, got ? "" : ": ", got ? "" : err.substr(err.find("bad gguf") == std::string::npos ? 0 : err.find("bad gguf")).c_str());
     }
@@ -324,7 +328,7 @@ int main(int argc, char ** argv) {
     }
     expect("alignment 0", with([](Spec & s) { s.align = 0; }), 0);
     expect("alignment 3", with([](Spec & s) { s.align = 3; }), 0);
-    expect("alignment 2^31", with([](Spec & s) { s.align = 1u << 31; }), 0);
+    expect("alignment 2^31", with([](Spec & s) { s.align = 1u << 31; }), 0, "is not a power of two up to");
     expect("alignment 16 (offsets still aligned)", with([](Spec & s) { s.align = 16; }), 1);
     expect("version 1", with([](Spec & s) { s.version = 1; }), 0);
     expect("big-endian version", with([](Spec & s) { s.version = 3u << 24; }), 0);
@@ -343,9 +347,14 @@ int main(int argc, char ** argv) {
     expect("0 dimensions", with([](Spec & s) { s.a_dims = 0; }), 0);
     expect("5 dimensions", with([](Spec & s) { s.a_dims = 5; }), 0);
     expect("4 dimensions", with([](Spec & s) { s.a_dims = 4; }), 1);
-    expect("dimension 2^63", with([](Spec & s) { s.b_ne1 = 1ull << 63; }), 0);
-    expect("elements overflow int64", with([](Spec & s) { s.b_ne0 = 1ull << 40; s.b_ne1 = 1ull << 30; }), 0);
+    expect("dimension 2^63", with([](Spec & s) { s.b_ne1 = 1ull << 63; }), 0, "too many elements");
+    expect("elements overflow int64", with([](Spec & s) { s.b_ne0 = 1ull << 40; s.b_ne1 = 1ull << 30; }), 0, "too many elements");
     expect("row bytes overflow", with([](Spec & s) { s.a_ne0 = (1ull << 62) + 8; }), 0);
+    // (without their checks these parse: nbytes 4 x 2^62 and rows 2^62 x 4 wrap to 0)
+    expect("rows x row bytes wraps to 0 (f32 [1, 2^62])", with([](Spec & s) { s.b_type = gguf::F32; s.b_ne0 = 1; s.b_ne1 = 1ull << 62; }), 0,
+           "is larger than the file");
+    expect("element count wraps (q4_k [256, 2^62, 4])", with([](Spec & s) { s.b_ne1 = 1ull << 62; s.b_more = {4}; }), 0,
+           "too many elements");
     expect("unknown type", with([](Spec & s) { s.b_type = 99; }), 0);
     expect("row not whole blocks", with([](Spec & s) { s.b_ne0 = 300; }), 0);
     expect("tensor past the end", with([](Spec & s) { s.b_ne1 = 3; }), 0);
