@@ -422,8 +422,6 @@ These switch single decode kernels back to an earlier form, for A/B measurements
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_DATTN` | `1` | `0`: the earlier, unpipelined decode attention for q8_0 layers (the pipelined one is +18.7% at 101.6k and +7.3% at 38k) | same | earlier path |
-| `MK_K1` | `1` | `0`: DeltaNet input projection deals its alpha / beta work the earlier way | same | earlier path |
-| `MK_K2` | `1` | `0`: the split-K residual combine loads its partial sums token by token (K1 + K2 together: decode +0.98..+1.58%) | same | earlier path |
 | `MK_K6` | `6` | Q8_0 k / v tiles of the attention projection, bits: `4` each tile as two 8-row items (88.5 to 78.0 us per call); `2` the items dealt across the blocks instead of in contiguous runs (per cycle -0.04 ms at 16 rows, -0.06 at 8, -0.02 at 40k context) | same | served (`6`) |
 
 ### Parallel slots (`--agents`)
@@ -484,6 +482,8 @@ warns at load when one is set.
 
 | Former variable | Built in | What it selected | Output against the removed form |
 |---|---|---|---|
+| `MK_K1` | `1` | `0`: the DeltaNet input projection dealt its alpha / beta items to warps 0-3 (+ 4) of every block, which also take a qkv / z tile (`1`: the block's warps with one tile fewer; with `MK_K2`, decode +0.98..+1.58%) | same |
+| `MK_K2` | `1` | `0`: the split-K residual combine loaded its partial sums token by token (`1`: `MK_K2_TB` tokens' loads together) | same |
 
 ## Compile-time flags
 

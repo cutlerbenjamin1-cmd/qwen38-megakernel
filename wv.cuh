@@ -983,12 +983,12 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
     const int n_ab = AB_SPLIT * 2 * NVH;
     // alpha / beta items. Upstream's dealing (gwarp: warps 0-3 (+ 4) of every block) puts them on warps that also take a
     // qkv / z tile below (tiles start at warp NW - 1 going down), so those warps finish after the others.
-    // K1 (cB.k1, every matrix of the phase in the wv layout): block b takes the items [n_ab b / G, n_ab (b + 1) / G) and
+    // With every matrix of the phase in the wv layout, block b takes the items [n_ab b / G, n_ab (b + 1) / G) and
     // deals them round-robin to its warps with one tile fewer than the others (warps 0 .. NW - 1 - nb % NW, nb = the block's
     // tiles: at 82 blocks the 3-4 warps without a tile, <= 2 items each). Each item computes the same row / K-chunk as
     // with upstream's dealing: bit-exact.
     int ab0 = gwarp(), ab1 = n_ab, astep = nwarps();
-    if (cB.k1 && W.qkv.fm && W.gate.fm) {
+    if (W.qkv.fm && W.gate.fm) {
         constexpr int NTL = QKV / 16 + VD / 16; // (the tile space below when both are FM)
         const int nb = NTL * (blockIdx.x + 1) / gridDim.x - NTL * blockIdx.x / gridDim.x;
         const int nl = NW - nb % NW; // warps 0 .. nl - 1 carry nb / NW tiles, the others one more
@@ -1462,28 +1462,15 @@ __device__ __noinline__ void resid_wv(const Mat & Wm, const QBuf & in, const flo
             // partial loads after it: PTX 9.7.13.2)
             __syncwarp();
             const int j = tile >> 1, row = 32 * j + lane;
-            if (cB.k2) {
-                // K2: the K2-off loop below makes one dependent L2 round trip (+ q32_store's shuffle chains) per token,
-                // serially. Here a batch of TB tokens issues all its partial / residual loads first, then runs the tokens'
-                // epilogues (independent: their shuffle chains interleave). Same per-element order (((p0 + p1) + p2) + p3)
-                // + x: bit-exact.
-                constexpr int TB = MK_K2_TB < T ? MK_K2_TB : T;
-                const float wn = wnext[row];
-                constexpr int NB = T / TB, TL = T - NB * TB; // (TB-token batches, then a T % TB tail)
+            // a batch of TB tokens issues all its partial / residual loads first, then runs the tokens' epilogues
+            // (independent: their shuffle chains interleave), so the tokens' dependent L2 round trips overlap. Per element
+            // the order (((p0 + p1) + p2) + p3) + x
+            constexpr int TB = MK_K2_TB < T ? MK_K2_TB : T;
+            const float wn = wnext[row];
+            constexpr int NB = T / TB, TL = T - NB * TB; // (TB-token batches, then a T % TB tail)
 #pragma unroll
-                for (int tb = 0; tb < NB * TB; tb += TB) k2_combine<TB>(x, tb, j, row, wn);
-                if constexpr (TL > 0) k2_combine<TL>(x, NB * TB, j, row, wn);
-            } else {
-#pragma unroll 1
-                for (int t = 0; t < T; t++) {
-                    float s = __ldcg(cB.wvpart + (size_t) t * D + row);
-#pragma unroll
-                    for (int k = 1; k < WV_S; k++) s += __ldcg(cB.wvpart + ((size_t) k * RMAX + t) * D + row);
-                    const float xv = s + __ldcg(x + t * D + row);
-                    x[t * D + row] = xv;
-                    q32_store(cB.qn, t, j, xv * wnext[row], xv * xv, true);
-                }
-            }
+            for (int tb = 0; tb < NB * TB; tb += TB) k2_combine<TB>(x, tb, j, row, wn);
+            if constexpr (TL > 0) k2_combine<TL>(x, NB * TB, j, row, wn);
             if (lane == 0) cnt[j] = 0;
         }
     }
@@ -2005,7 +1992,7 @@ __device__ __noinline__ void attn_proj_ck(const LayerW & W) {
 }
 
 // dn_proj_ck's alpha / beta items it0 .. it0 + NR - 1, all of one K-chunk (ch = it / 2 NVH; rows it % 2 NVH), in one pass
-// over that chunk's x: per row the single item's ops (dn_proj_wv's K1 items), so the same bits
+// over that chunk's x: per row the single item's ops (dn_proj_wv's alpha / beta items), so the same bits
 template <int T, int NR>
 __device__ __forceinline__ void dn_ab_items(const LayerW & W, int it0) {
     const int lane = threadIdx.x & 31, ch = it0 / (2 * NVH);
@@ -2059,19 +2046,15 @@ __device__ __forceinline__ void dn_ab_items(const LayerW & W, int it0) {
     }
 }
 
-// dn_proj_ck: this warp's alpha / beta items (dn_proj_wv's dealing, nb = the block's tiles): K1 the block's items lo ..
-// hi over its nlw tile-less warps (lo + warp, + nlw, ..), else gwarp(), + nwarps() over every warp. K1 and T <= 16:
-// re-dealt so that each 2-item warp gets two consecutive items of one K-chunk (pairs from either side of the chunk
-// boundary bnd, then the singles; nm < 2 nlw: they always fit), run in one pass (dn_ab_items<T, 2>). After the last
-// fill a single item hides behind the last sub-chunk's tiles; a 2-item warp running its items one after the other makes
-// its block the T16 phase's last arrival, ~17 us after the 1-item blocks
+// dn_proj_ck: this warp's alpha / beta items (dn_proj_wv's dealing, nb = the block's tiles): the block's items lo ..
+// hi over its nlw tile-less warps (lo + warp, + nlw, ..). T <= 16: re-dealt so that each 2-item warp gets two
+// consecutive items of one K-chunk (pairs from either side of the chunk boundary bnd, then the singles; nm < 2 nlw: they
+// always fit), run in one pass (dn_ab_items<T, 2>). After the last fill a single item hides behind the last sub-chunk's
+// tiles; a 2-item warp running its items one after the other makes its block the T16 phase's last arrival, ~17 us after
+// the 1-item blocks
 template <int T>
 __device__ __forceinline__ void dn_ab_warp(const LayerW & W, int nb) {
     constexpr int n_ab = AB_SPLIT * 2 * NVH;
-    if (!cB.k1) {
-        for (int it = gwarp(); it < n_ab; it += nwarps()) dn_ab_items<T, 1>(W, it);
-        return;
-    }
     const int warp = threadIdx.x >> 5, nlw = NW - nb % NW;
     if (warp >= nlw) return;
     const int lo = n_ab * blockIdx.x / gridDim.x, hi = n_ab * (blockIdx.x + 1) / gridDim.x, nm = hi - lo;
@@ -2295,7 +2278,7 @@ __device__ __forceinline__ void resid_ck_part(const WvAcc<WvCfg<T, X16>::NG> & a
     }
 }
 // then its arrival: the last of a 32-row group's 2 WV_S (tile, chunk) arrivals adds the chunks in order, adds the residual
-// and re-quantises (resid_wv's K2 epilogue: per-element order (((p0 + p1) + p2) + p3) + x, batches of TB tokens). Out of
+// and re-quantises (resid_wv's epilogue: per-element order (((p0 + p1) + p2) + p3) + x, batches of TB tokens). Out of
 // line, last: its callers keep nothing live across it
 template <int T>
 __device__ __noinline__ void resid_ck_last(int tile, const float * wnext, int role) {
