@@ -694,14 +694,14 @@ struct MKEngine::Impl {
     struct PfEv { const char * cat; cudaEvent_t a, b; };
     std::vector<PfEv> pf_ev;
     bool pf_prof = getenv("MK_PF_PROFILE") != nullptr;
-    // K8 (MK_K8 bits, read at init): 1 pk_ab on pf_s2 (after pf_e0 = the layer's pk_norm_quant; pk_dn_prep waits for
-    // pf_e1 = pk_ab), 2 pk_norm_quant1, 4 pk_dn_prep_t
-    int k8 = MK_K8_DEF;
+    // MK_K8 bit 1 (read at init): pk_ab2 on pf_s2 (after pf_e0 = the layer's pk_norm_quant1; pk_dn_prep_t waits for
+    // pf_e1 = pk_ab2)
+    bool k8_ab = false;
     cudaStream_t pf_s2 = nullptr;
     cudaEvent_t pf_e0 = nullptr, pf_e1 = nullptr;
+    // pk_norm_quant1 / pk_dn_prep_t over the chunk's T rows
     void pf_norm_quant(const float * src, const float * w, int T);
     void pf_dn_prep(int T, int n, int dl, const LayerW & W);
-    int k8_nt = MK_K8_NT; // (MK_K8_NT env: 4 or 8)
     template <class F> void pf_time(const char * cat, F f) {
         if (!pf_prof) { f(); return; }
         // MK_PF_PROFILE=2: idempotent kernels are timed alone (5 repeats, min)

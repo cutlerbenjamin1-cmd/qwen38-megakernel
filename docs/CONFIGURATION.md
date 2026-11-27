@@ -410,8 +410,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts), t
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
 | `MK_PF_BN` | `0`: by prompt size | force one token tile for every prefill GEMM: 32, 64 or 128 | same (32 checked byte-identical on Q4_K_M) | debug |
 | `MK_PF_SYNC` | `0` | `1`: wait for each prefill chunk before queuing the next (GPU idle per prefill at 38k 11.8 ms vs 0.19 ms on native Windows, no measurable change in prefill time) | same | earlier path |
-| `MK_K8` | `6` | prefill small kernels, bits: `2` pk_norm_quant reads its input once, `4` pk_dn_prep handles `MK_K8_NT` tokens per block (each -27..-29% in isolation, no measurable prefill change), `1` pk_ab on a second stream (opt-in, not measured) | same | served (`6`) |
-| `MK_K8_NT` | `4` | tokens per block for `MK_K8` bit 4: 4 or 8 (8 is slower) | same | option |
+| `MK_K8` | `0` | bit `1` (other bits are ignored): the delta-net alpha / beta kernel `pk_ab2` on a second stream next to the in-projection GEMMs (opt-in, not measured) | same | option |
 | `MK_PFX` | `0` | prefill launch order and kernels, bits (each set bit selects a non-default variant): `1` no side streams for a layer's independent GEMMs (the delta-net gate next to qkv, attention k / v next to q), `4` `pk_ab2` after the in-projection join, `8` attention k and v both on side streams, `64` `pk_attn8` instead of `pk_attn9` (the same values, more instructions per tile), `256` `pk_attn2_comb` merging 12 rows per warp (not one row per warp: 45.8 vs 8.6 us per attention layer) | same | earlier path |
 
 ### Decode kernels
@@ -484,6 +483,8 @@ warns at load when one is set.
 | Former variable | Built in | What it selected | Output against the removed form |
 |---|---|---|---|
 | `MK_PF_GLU_MIX` | `1`: a prefill gate / up pair of two weight types (or layouts) with a mixed-type kernel runs as one fused GEMM | `0`: such a pair as two GEMMs into fp32 rows plus a GLU kernel (and the exact mode's larger y1 buffer) | same |
+| `MK_K8` bits `2`, `4` (bit `1` remains) | `pk_norm_quant1` (x read once, kept in registers) and `pk_dn_prep_t` (4 tokens per block, each conv input read once): each -27..-29% in isolation, no measurable prefill change | without bit `2` `pk_norm_quant` (x read twice), without bit `4` `pk_dn_prep` (one token per block) | same |
+| `MK_K8_NT` | `4` tokens per `pk_dn_prep_t` block | `8` tokens per block (slower) | same |
 | `MK_PFX` bits `2`, `16`, `128` (the other bits remain) | the prefill delta-net scan with the `pk_dn_tri` pre-pass of its state-independent chunk matrices (`pk_dn_scan4`); `pk_ab2`; `pk_conv_ring` with every float4 load before the stores | `2` the scan without the pre-pass (`pk_dn_scan` alone); `16` `pk_ab` (the same values in more shared-memory loads); `128` `pk_conv_ring` copying one float per thread and step (14.8 vs 3.4 us per delta-net layer at 1024 tokens) | same |
 
 ## Compile-time flags
@@ -527,6 +528,7 @@ of them stops the build with an error that names it.
 | `MK_MTP_KVC` (the `-D`) | `1` | the K / V-only MTP catch-up rows compiled in; the `MK_MTP_KVC` environment variable turns them off at run time ([Speculation](#speculation-drafts)) | same |
 | `MK_WV_FMK` | `1` | Q4_K / Q5_K main-pass matrices fragment-ordered; `0`: tile-major whole blocks (decode -5.8% at 0 drafts, no gain at 4) | not checked |
 | `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (putting them there: per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) |
+| `MK_K8_DEF`, `MK_K8_NT` | `6`, `4` | the defaults of the `MK_K8` and `MK_K8_NT` environment variables: `MK_K8`'s bits 2 and 4 are built in, bit 1 is off unless the variable sets it; `pk_dn_prep_t` takes 4 tokens per block | same |
 | `MK_PF_FRAG_G` | `-1` | prefill GEMMs: each kernel makes the next stage's scales and fragments after its own MMA group of the stage (`frag_g`, tuned per kernel), not one group for every kernel | not checked |
 
 ### Engine -D flags
@@ -553,7 +555,7 @@ of them stops the build with an error that names it.
 | `MK_PAR_RMAX` | `16` | `16` | rows of a batched slot pass (24 is slower at 3-4 slots); a value up to 8 makes the passes 8 rows (not with `MK_MAXD=16`). The wide pass also needs every main matrix but ffn gate / up in the wide-verify layout and enough SMs | same | served |
 | `MK_K2_TB` | `8` | `8` | tokens per batch of the split-K residual combine | same | option |
 | `MK_CK_PFL` | `12` | `12` | 128-byte lines per warp and matrix that the 16-row phases prefetch to L2 of the next sub-chunk's weights, before each activation fill | same | option |
-| `MK_K6_DEF`, `MK_K8_DEF`, `MK_K8_NT` | `6`, `6`, `4` | same | the defaults of the `MK_K6`, `MK_K8`, `MK_K8_NT` environment variables | - | option |
+| `MK_K6_DEF` | `6` | `6` | the default of the `MK_K6` environment variable | - | option |
 | `MK_PF_NS_IQ4` | `4` | `4` | cp.async stages of the IQ4_XS prefill GEMMs (3 stages are 2-5% slower) | not checked | option |
 | `MK_PF_INFCHK` | `0` | `0` | debug build: counts fp16 overflows (inf / NaN, clamps) per prefill GEMM and layer, and the DeltaNet scan's fp16 MMA operands past 65504 (not clamped), printed after each prefill (the GEMMs count none on 38k and 101.6k prompts) | same | debug |
 | `MK_SPEC_LOG` | `0` | `0` | analysis build: with `MK_SPEC_LOG_FILE=path`, one JSON line per decode cycle (drafts, their MTP top logits, verify rows, outcome) | not checked | debug |

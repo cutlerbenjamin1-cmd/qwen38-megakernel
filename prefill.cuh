@@ -77,27 +77,9 @@ __global__ void pk_embed_img(int T) { MK_VIEW_INIT();
     for (int e = threadIdx.x; e < D / 4; e += blockDim.x) dst[e] = __ldg(src + e);
 }
 
-// RMS-norm (weight w) of rows of src [T][D] -> fp16 xh (K = D); rs per token
-__global__ void __launch_bounds__(256) pk_norm_quant(const float * src, const float * w) { MK_VIEW_INIT();
-    __shared__ float red[8];
-    const int t = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const float * x = src + (size_t) t * D;
-    float ss = 0.f;
-    for (int e = threadIdx.x; e < D; e += 256) {
-        const float v = __ldg(x + e);
-        ss += v * v;
-    }
-    const float rs = rsqrtf(block_sum256(ss, red) / (float) D + EPS);
-    if (threadIdx.x == 0) cP.rs[t] = rs;
-    for (int j = warp; j < D / 32; j += 8) {
-        const int e = 32 * j + lane;
-        hstore32(__ldg(x + e) * rs * __ldg(w + e), cP.xh + (size_t) t * D + 32 * j);
-    }
-}
-
-// MK_K8 bit 2: pk_norm_quant with x read once. Thread tid reads e = tid + 256 i (i = 0 .. D / 256 - 1) in the sum of squares
-// and, as warp w = tid >> 5 / lane, writes the 32-blocks j = w + 8 i (e = 32 j + lane = the same e): the values stay in
-// registers. Same sums in the same order, same products: bit-identical to pk_norm_quant.
+// RMS-norm (weight w) of rows of src [T][D] -> fp16 xh (K = D); rs per token. Thread tid reads e = tid + 256 i (i = 0
+// .. D / 256 - 1) once for the sum of squares and, as warp w = tid >> 5 / lane, writes the 32-blocks j = w + 8 i (e =
+// 32 j + lane = the same e) from its registers.
 __global__ void __launch_bounds__(256) pk_norm_quant1(const float * src, const float * w) { MK_VIEW_INIT();
     __shared__ float red[8];
     constexpr int NE = D / 256;
@@ -216,54 +198,8 @@ __global__ void __launch_bounds__(128, 4) pk_ab2(const float * Wab, const int8_t
     }
 }
 
-// conv1d (kernel 4, causal, continuing from the conv ring) + silu, l2-norm of q / k, log g / beta
-__global__ void __launch_bounds__(256) pk_dn_prep(int T, int n0, int dl, const float * convw, const float * dt,
-                                                  const float * A) { MK_VIEW_INIT();
-    const int t = blockIdx.x, pos = n0 + t, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const float * ring = cB.conv + (size_t) dl * CONV_RING * QKV;
-    auto raw = [&](int j, int c) -> float { // input of position pos - 3 + j
-        const int tt = t - 3 + j, p = pos - 3 + j;
-        if (tt >= 0) return __ldg(cP.y0 + (size_t) tt * QKV + c);
-        if (p >= 0) return __ldg(ring + (size_t) (p % CONV_RING) * QKV + c);
-        return 0.f;
-    };
-    auto conv = [&](int c) {
-        const float4 w = __ldg(reinterpret_cast<const float4 *>(convw + c * 4));
-        return silu(w.x * raw(0, c) + w.y * raw(1, c) + w.z * raw(2, c) + w.w * raw(3, c));
-    };
-    __half * out = cP.dq + (size_t) t * QKV;
-    for (int hh = warp; hh < 2 * NKH; hh += 8) { // q heads then k heads
-        float v[4];
-        float ss = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            v[i] = conv(hh * 128 + lane + 32 * i);
-            ss += v[i] * v[i];
-        }
-        float sc = rsqrtf(fmaxf(wsum(ss), EPS * EPS));
-        if (hh < NKH) sc *= 0.08838834764831845f; // 1/sqrt(128)
-#pragma unroll
-        for (int i = 0; i < 4; i++) out[hh * 128 + lane + 32 * i] = __float2half_rn(v[i] * sc);
-    }
-    for (int c = 2 * NKH * 128 + threadIdx.x; c < QKV; c += 256) out[c] = __float2half_rn(conv(c));
-    if (threadIdx.x < NVH) {
-        const int h = threadIdx.x;
-        float al = 0.f, be = 0.f;
-#pragma unroll
-        for (int c = 0; c < AB_SPLITS; c++) {
-            al += __ldg(cP.ab + ((size_t) c * cP.cap + t) * 96 + h);
-            be += __ldg(cP.ab + ((size_t) c * cP.cap + t) * 96 + NVH + h);
-        }
-        float sp = al + __ldg(dt + h);
-        sp = sp > 20.0f ? sp : logf(1.0f + expf(sp));
-        cP.gb[(size_t) t * 96 + h] = sp * __ldg(A + h); // log g: finite even when g underflows
-        cP.gb[(size_t) t * 96 + NVH + h] = 1.0f / (1.0f + expf(-be));
-    }
-}
-
-// MK_K8 bit 4: pk_dn_prep for NT tokens per block (t0 = NT blockIdx.x ..): each thread loads the NT + 3 conv inputs of a
-// channel once (pk_dn_prep's blocks re-read every input row 4 times through L2) and forms the NT outputs with the same
-// expressions (same products, sums and order per element): bit-identical to pk_dn_prep.
+// conv1d (kernel 4, causal, continuing from the conv ring) + silu, l2-norm of q / k, log g / beta for NT tokens per
+// block (t0 = NT blockIdx.x ..): each thread loads the NT + 3 conv inputs of a channel once and forms the NT outputs.
 template <int NT>
 __global__ void __launch_bounds__(256) pk_dn_prep_t(int T, int n0, int dl, const float * convw, const float * dt,
                                                     const float * A) { MK_VIEW_INIT();

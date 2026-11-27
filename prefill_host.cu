@@ -163,7 +163,7 @@ void MKEngine::Impl::pf_init() {
 #if MK_PF_INFCHK
     pf_fork = false; // (chk_set's site / layer are stream-ordered on stream 0)
 #endif
-    if ((k8 & 1) || pf_fork) { // MK_K8 bit 1: pk_ab's stream; pf_fork: the side GEMMs' (non-blocking: ordered only by events)
+    if (k8_ab || pf_fork) { // MK_K8 bit 1: pk_ab2's stream; pf_fork: the side GEMMs' (non-blocking: ordered by events)
         CK(cudaStreamCreateWithFlags(&pf_s2, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&pf_e0, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&pf_e1, cudaEventDisableTiming));
@@ -447,18 +447,10 @@ if (g.type == TG && gl == LG && u.type == TU && ul == LU) {                     
     return false;
 }
 
-void MKEngine::Impl::pf_norm_quant(const float * src, const float * w, int T) {
-    if (k8 & 2) mkl::pk_norm_quant1(T, src, w);
-    else mkl::pk_norm_quant(T, src, w);
-}
+void MKEngine::Impl::pf_norm_quant(const float * src, const float * w, int T) { mkl::pk_norm_quant1(T, src, w); }
 
 void MKEngine::Impl::pf_dn_prep(int T, int n, int dl, const LayerW & W) {
-    if (k8 & 4) {
-        if (k8_nt == 8) mkl::pk_dn_prep_t<8>(T, n, dl, W.conv, W.dt, W.A);
-        else mkl::pk_dn_prep_t<4>(T, n, dl, W.conv, W.dt, W.A);
-    } else {
-        mkl::pk_dn_prep(T, n, dl, W.conv, W.dt, W.A);
-    }
+    mkl::pk_dn_prep_t<4>(T, n, dl, W.conv, W.dt, W.A);
 }
 
 void MKEngine::Impl::pf_report() {
@@ -626,7 +618,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 // there, next to qkv (y0); pk_ab2 (unless MK_K8 bit 1) on stream 0 before the join (MK_PFX bit 4: after
                 // it). The gate GEMM's blocks are dispatched behind qkv's and finish last; pk_ab2's blocks fill the
                 // gate's last wave, else ~45 us of idle GPU per layer (the cross-stream event wait)
-                const bool k8a = (k8 & 1) && pf_s2 && !pf_prof;
+                const bool k8a = k8_ab && pf_s2 && !pf_prof;
                 const bool abj = !k8a && !(pfx_bits & 4);
                 auto ab = [&](cudaStream_t st) { mkl::pk_ab2(W.ab, W.abq, W.abd, W.attn_norm, T, st); };
                 if (k8a || fk) {

@@ -1188,14 +1188,13 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     hb.k2 = !(getenv("MK_K2") && atoi(getenv("MK_K2")) == 0);
     if (mk_verbose()) fprintf(stderr, "[mk] stockfix: K1 ab dealing %d, K2 combine %d (tb %d)\n", hb.k1, hb.k2, MK_K2_TB);
     // stock2 switches: K6 MK_K6 (bits: 2 dealing across blocks, exact; 4 8-row halves of the Q8_0
-    // k / v tiles, exact), K8 MK_K8 (bits, prefill, exact: 1 pk_ab on a second stream, 2 pk_norm_quant reads x once,
-    // 4 pk_dn_prep MK_K8_NT tokens per block); compile-time K7 (state layout), K6_LD (Q8_0 tile loads)
+    // k / v tiles, exact), K8 MK_K8 (bit 1, prefill, exact: pk_ab2 on a second stream; other bits ignored);
+    // compile-time K7 (state layout), K6_LD (Q8_0 tile loads)
     hb.k6 = getenv("MK_K6") ? atoi(getenv("MK_K6")) : MK_K6_DEF;
     if (hb.k6 & 1)
         throw std::runtime_error("MK_K6=" + std::to_string(hb.k6) + ": bit 1 (the K-split of the Q8_0 k / v tiles) was removed; bits 2 and 4 remain (default 6)");
-    k8 = getenv("MK_K8") ? atoi(getenv("MK_K8")) : MK_K8_DEF;
-    if (const char * e = getenv("MK_K8_NT")) k8_nt = atoi(e) == 8 ? 8 : 4;
-    if (mk_verbose()) fprintf(stderr, "[mk] stock2: K6 %d, K8 %d (nt %d)\n", hb.k6, k8, k8_nt);
+    if (const char * e = getenv("MK_K8")) k8_ab = (atoi(e) & 1) != 0;
+    if (mk_verbose()) fprintf(stderr, "[mk] stock2: K6 %d, K8 bit 1 %d\n", hb.k6, (int) k8_ab);
     {
         // [name, default, largest]: past what a matrix holds the loops stop at its end, so the largest values mean "all"
         struct L2Env { const char * name; int * v; int def, hi; };
