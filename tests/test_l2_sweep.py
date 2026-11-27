@@ -68,8 +68,8 @@ class Units(unittest.TestCase):
 
 class BuildInfoBom(unittest.TestCase):
     def test_the_bom_of_a_package_does_not_reach_the_output(self):
-        # scripts/package_release.ps1 writes BUILD_INFO.txt as PowerShell's utf8, with a BOM: exactness.py printed it last
-        # and died on a cp1252 console
+        # scripts/package_release.ps1 writes BUILD_INFO.txt as PowerShell's utf8, with a BOM: exactness.py prints its line
+        # last, where the BOM would fail on a cp1252 console
         spec2 = importlib.util.spec_from_file_location("exactness", os.path.join(ROOT, "scripts", "exactness.py"))
         ex = importlib.util.module_from_spec(spec2)
         spec2.loader.exec_module(ex)

@@ -1396,7 +1396,7 @@ class _GgufEngine(_ScriptEngine):
 
 class ReplyReserveTests(_HttpCase):
     """the room a reply leaves at the context's end follows the library's build: the engine steps while n + MAXD + 2 <
-    ctx, so a -DMK_MAXD=16 library needs 19 (a reply to the end of the context was a 500 "context full")"""
+    ctx, so a -DMK_MAXD=16 library needs 19 (with less, a reply to the end of the context is a 500 "context full")"""
 
     def test_the_reserve_of_the_build(self) -> None:
         rr = self.mk.reply_reserve
@@ -1792,7 +1792,7 @@ class ConsoleTests(unittest.TestCase):
             done._obj.value, total._obj.value = 5, 9
         eng.L = types.SimpleNamespace(mk_prefill_progress=prog)
         self.assertEqual(eng.prefill_progress(), (5, 9))
-        eng._progress = False  # (a library before mk_prefill_progress)
+        eng._progress = False  # (a library without mk_prefill_progress)
         self.assertIsNone(eng.prefill_progress())
 
     def test_a_reset_connection_is_not_reported_other_errors_are(self) -> None:

@@ -269,7 +269,7 @@ class AnthropicBlockTests(_HttpCase):
             "anthropic-block-web_search_tool_result", "anthropic-doc-base64"])
 
     def test_a_prefill_and_fields_the_server_ignores_are_warnings(self) -> None:
-        # (accepted, as before: Claude Code sends some of these fields; never silent)
+        # (accepted: Claude Code sends some of these fields; never silent)
         body = {"max_tokens": 5, "messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "{"}],
                 "output_format": {"type": "json_schema", "schema": {"type": "object"}},
                 "output_config": {"effort": "high", "format": {"type": "json_schema"}},

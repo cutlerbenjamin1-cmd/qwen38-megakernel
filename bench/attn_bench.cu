@@ -11,8 +11,8 @@
 // any<k><v> (run-time KB / VB, ring), e.g. any45. Per config: ms per launch (min, median of reps, the variants alternating), and the number
 // of output floats that differ from the reference.
 // env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn8, 1 pk_attn9 as built
-// (-D A9_* = the engine's), 2, 3, .. pk_attn9 with A9F = -DA9_TV0=.., -DA9_TV1=.., .. (A9_TV0 default 0: the committed kernel; plain
-// F / D / q8 only), e.g. AB_VARS=21 times the build's variant against the committed one; default "01"), COMB_Y (pk_attn2_comb's grid rows
+// (-D A9_* = the engine's), 2, 3, .. pk_attn9 with A9F = -DA9_TV0=.., -DA9_TV1=.., .. (A9_TV0 default 0: every A9_* off; plain
+// F / D / q8 only), e.g. AB_VARS=21 times the build's variant against A9F 0; default "01"), COMB_Y (pk_attn2_comb's grid rows
 // for the variants other than 0: default 12, a row per warp; 1: 12 rows per warp, as v0), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn8_combx),
 // QROW=1 (QROW form, q8 / low-bit generic), QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
 // K scales), SEED, WARM_MS (default 4000: clocks), NCU_N=<launches> (the first variant of AB_VARS only, for ncu), OUT_REPS (repeat the
@@ -272,7 +272,7 @@ template <> void launch1<1>(Form f, bool klow, bool qrow, bool exa, const Plan &
     ATTR1(K, false, true);             \
     ATTR1(K, false, false)
 // variants 2, 3, .., 9: pk_attn9 with A9F = A9_TV0, A9_TV1, .., A9_TV7 (-DA9_TV<k>=<A9F>: nvcc splits a -D value at commas), in
-// the plain F, D and q8 forms; A9_TV0 is 0 (the committed kernel) unless given, the list ends at the first one not given
+// the plain F, D and q8 forms; A9_TV0 is 0 (every A9_* off) unless given, the list ends at the first one not given
 #ifndef A9_TV0
 #define A9_TV0 0
 #endif

@@ -257,7 +257,7 @@ class RequestMappingTests(unittest.TestCase):
                    "encrypted_content": mk.RESP_REASONING + base64.b64encode(z[:-1] + bytes([z[-1] ^ 1])).decode()}
             user = {"type": "message", "role": "user", "content": "hi"}
             chat, _ = mk.responses_to_chat({"model": "m", "input": [bad, user]})
-            self.assertEqual(chat["messages"][0]["reasoning_content"], "S")  # (the summary, as before)
+            self.assertEqual(chat["messages"][0]["reasoning_content"], "S")  # (the summary in its place)
             with self.assertRaises(mk.BadRequest):
                 mk.responses_to_chat({"model": "m", "input": [bad, user, bad, user]})
             budget = [1 << 20]
@@ -342,8 +342,8 @@ class ResponsesHttpTests(_HttpCase):
         return final
 
     def test_two_tools_of_one_name_are_a_400_while_another_request_has_the_engine(self) -> None:
-        # (the request is converted before the engine's lock, its names checked with a set: 50,000 tools took ~60 s
-        # under the lock with the old list scan)
+        # (the request is converted before the engine's lock, its names checked with a set: a list scan of 50,000 tools
+        # takes ~60 s)
         srv, http_ = self.serve_unsloth(_pieces("ok"))
         tools = [{"type": "function", "name": f"t{i}", "parameters": {}} for i in range(50_000)]
         tools.append({"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "t7"}]})

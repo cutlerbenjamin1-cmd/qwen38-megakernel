@@ -1,7 +1,7 @@
 // Decode attention on low-bit K / V (MK_KV presets D, F, ...): the engine's kernels at a base revision against the working
 // tree's, cut verbatim out of qwen38_mk.cu (bench/kvattn_gen.py), on one random KV cache. Compares partials, (m, l) and the
 // rows written bit for bit, and times both with the same launch shape as the engine (82 blocks x 512 threads).
-//   python3 kvattn_gen.py <repo> fbb8efb <gen>/kvattn_old.inc; python3 kvattn_gen.py <repo> WORK <gen>/kvattn_new.inc
+//   python3 kvattn_gen.py <repo> <rev> <gen>/kvattn_old.inc; python3 kvattn_gen.py <repo> WORK <gen>/kvattn_new.inc
 //   nvcc -O3 -std=c++17 -arch=sm_86 -Xptxas=-dlcm=cg,-v -I.. -I<gen> kvattn_bench.cu -o kvattn_bench
 //   ./kvattn_bench check [smoke]                               exactness matrix (formats x n x T), exit 1 on any difference
 //   ./kvattn_bench time <F|D|q8> <n> <T> <rounds> <reps>       interleaved old / new, ms per call (KVB_Q8M=1: q8 data through new's MIX kernel)

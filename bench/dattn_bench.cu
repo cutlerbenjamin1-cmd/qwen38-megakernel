@@ -1010,7 +1010,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     const int n = atoi(argv[1]), Treq = atoi(argv[2]), reps = atoi(argv[3]);
-    if (Treq < 1 || Treq > MAXT) { // (the copies predate the engine's 6-8 token verify passes: other T launch nothing)
+    if (Treq < 1 || Treq > MAXT) { // (the copies take T <= 5, not the engine's 6-8 token verify passes: other T launch nothing)
         fprintf(stderr, "T must be 1..%d\n", MAXT);
         return 1;
     }

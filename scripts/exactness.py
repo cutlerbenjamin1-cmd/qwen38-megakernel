@@ -304,7 +304,7 @@ class Check:
         self.cli(name, ["-c", str(ctx), "--batch", self.path(name, "jobs")] + list(extra))
 
     def tag(self, preset, key):
-        """a result's key; q8_0's keep their names, so a reference recorded before the presets still compares"""
+        """a result's key; q8_0's stay unprefixed, so a reference without preset results still compares"""
         return key if preset == "q8" else f"{preset}/{key}"
 
     def long_file(self, ask=""):
