@@ -582,14 +582,24 @@ class Check:
         if (om["model"], om["model_bytes"]) != (meta["model"], meta["model_bytes"]):
             self.verdict(False, f"compare: {path} ran another model file ({om['model']}, {om['model_bytes']} bytes)")
             return
-        common = sorted(k for k in set(self.rec) & set(theirs) if self.rec[k] is not None and theirs[k] is not None)
+        # the same legs, presets and depths ran: every result of the other run must be here, and none missing (None) on
+        # either side; else only the results of both are compared
+        full = all(sorted(om.get(k) or []) == sorted(meta[k]) for k in ("legs", "presets", "depths"))
+        both = set(self.rec) & set(theirs)
+        none = sorted(k for k in both if self.rec[k] is None or theirs[k] is None)
+        common = sorted(k for k in both if self.rec[k] is not None and theirs[k] is not None)
         differ = [k for k in common if self.rec[k] != theirs[k]]
-        self.verdict(bool(common) and not differ,
-                     f"compare: {len(common) - len(differ)} of {len(common)} results identical to {path} "
-                     f"({om['build']}, {om['platform']}, {om['time']})", "differ: " + ", ".join(differ))
-        only = sorted(set(self.rec) ^ set(theirs))
+        missing = sorted(set(theirs) - set(self.rec)) if full else []
+        bad = differ + ([f"{k} (no result here or there)" for k in none] if full else []) + [f"{k} (not in this run)" for k in missing]
+        self.verdict(bool(common) and not bad,
+                     f"compare: {len(common) - len(differ)} of {len(common) + len(missing) + (len(none) if full else 0)} results "
+                     f"identical to {path} ({om['build']}, {om['platform']}, {om['time']})", "differ: " + ", ".join(bad))
+        if not full:
+            print(f"     (the runs' legs / presets / depths differ: {om.get('legs')} {om.get('presets')} {om.get('depths')} there; "
+                  "only the results of both are compared)")
+        only = sorted((set(self.rec) - set(theirs)) | (set() if full else set(theirs) - set(self.rec))) + ([] if full else none)
         if only:
-            print(f"     (in one run only, not compared: {', '.join(only)})")
+            print(f"     (not compared: {', '.join(only)})")
         if om.get("env") != meta["env"]:
             print(f"     (the runs' MK_* settings differ: {om.get('env')} there, {meta['env']} here)")
 
