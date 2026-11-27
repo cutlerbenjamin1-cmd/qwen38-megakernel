@@ -526,6 +526,7 @@ of them stops the build with an error that names it.
 | `MK_MTP_KVC` (the `-D`) | `1` | the K / V-only MTP catch-up rows compiled in; the `MK_MTP_KVC` environment variable turns them off at run time ([Speculation](#speculation-drafts)) | same |
 | `MK_WV_FMK` | `1` | Q4_K / Q5_K main-pass matrices fragment-ordered; `0`: tile-major whole blocks (decode -5.8% at 0 drafts, no gain at 4) | not checked |
 | `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (putting them there: per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) |
+| `MK_PF_FRAG_G` | `-1` | prefill GEMMs: each kernel makes the next stage's scales and fragments after its own MMA group of the stage (`frag_g`, tuned per kernel), not one group for every kernel | not checked |
 
 ### Engine -D flags
 
@@ -552,7 +553,6 @@ of them stops the build with an error that names it.
 | `MK_K2_TB` | `8` | `8` | tokens per batch of the split-K residual combine | same | option |
 | `MK_CK_PFL` | `12` | `12` | 128-byte lines per warp and matrix that the 16-row phases prefetch to L2 of the next sub-chunk's weights, before each activation fill | same | option |
 | `MK_K6_DEF`, `MK_K8_DEF`, `MK_K8_NT` | `6`, `6`, `4` | same | the defaults of the `MK_K6`, `MK_K8`, `MK_K8_NT` environment variables | - | option |
-| `MK_PF_FRAG_G` | `-1` | `-1` | prefill GEMMs: the MMA group of a stage after which the next stage's scales and fragments are made (`-1`: the kernel's own) | not checked | option |
 | `MK_PF_NS_IQ4` | `4` | `4` | cp.async stages of the IQ4_XS prefill GEMMs (3 stages are 2-5% slower) | not checked | option |
 | `MK_PF_INFCHK` | `0` | `0` | debug build: counts fp16 overflows (inf / NaN, clamps) per prefill GEMM and layer, and the DeltaNet scan's fp16 MMA operands past 65504 (not clamped), printed after each prefill (the GEMMs count none on 38k and 101.6k prompts) | same | debug |
 | `MK_SPEC_LOG` | `0` | `0` | analysis build: with `MK_SPEC_LOG_FILE=path`, one JSON line per decode cycle (drafts, their MTP top logits, verify rows, outcome) | not checked | debug |

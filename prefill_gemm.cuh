@@ -17,10 +17,6 @@
 #include <cstdint>
 #include <type_traits>
 
-#ifndef MK_PF_FRAG_G
-#define MK_PF_FRAG_G -1 // (tuning) the MMA group of a stage after which the next stage's scales + fragments are made; -1: frag_g
-#endif
-
 namespace pf {
 
 #if MK_PF_INFCHK
@@ -188,7 +184,6 @@ __device__ __forceinline__ unsigned h2u(__half2 h) { return *reinterpret_cast<un
 // The MMA group (0-3) of a stage after which the next stage's scales + fragments are made (pipelined step): tuned per
 // kernel on the microbenchmark (launcher layouts, 1024 tokens).
 __host__ __device__ constexpr int frag_g(int tg, int tu, bool glu, bool mix) {
-    if (MK_PF_FRAG_G >= 0) return MK_PF_FRAG_G;
     if (!mix) return tg == TQ5K || tg == TQ80 || (tg == TIQ4 && !glu) || (tg == TQ4K && glu) ? 1 : 2;
     return (tg == TIQ4 && (tu == TQ5K || tu == TQ4K)) || tg == TIQ4NL || tu == TIQ4NL || (tg == TQ6K && tu == TQ6K) ? 2 : 1;
 }
@@ -666,7 +661,7 @@ __global__ void __launch_bounds__(256, 1)
     static_assert(STG == WPART + hm_x<NB>(), "stage layout");
     static_assert(NB * (BM + 4) * 4 <= (MIX ? hm_smem2<TYPE, TU, NB>() : hm_smem<TYPE, NB>()), "epilogue tile");
     constexpr int HWT = NB / (8 / HNWM), HNI = HWT / 8, XIT = NB * 8 / 256, FG = frag_g(TYPE, TU, GLU, MIX);
-    static_assert(FG >= 0 && FG < 4, "MK_PF_FRAG_G: an MMA group of the stage, 0 .. 3 (else the next stage's fragments are never made)");
+    static_assert(FG >= 0 && FG < 4, "frag_g: an MMA group of the stage, 0 .. 3 (else the next stage's fragments are never made)");
     extern __shared__ __align__(16) uint8_t sm[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t4 = lane & 3;
     const int wm = warp % HNWM, wn = warp / HNWM; // warp tile: rows HWR wm .., tokens HWT wn ..
