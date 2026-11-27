@@ -949,7 +949,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     Ctl & c = p_->hctl;
     CK(cudaMemcpy(&c, p_->hb.ctl, sizeof(Ctl), cudaMemcpyDeviceToHost));
     std::vector<int> & seq = p_->seq;
-    if ((int) (seq.size() + tokens.size()) + 8 > p_->ctx) throw std::runtime_error("prompt exceeds context");
+    if (seq.size() + tokens.size() + 8 > (size_t) p_->ctx) throw std::runtime_error("prompt exceeds context");
     // Everything from the committed delta-net position on is fed: on a continued sequence that is
     // the last emitted token (not yet processed) and any accepted drafts not yet folded into the
     // recurrent state, followed by the new tokens.  Their KV / MTP rows are simply rewritten.
@@ -1255,6 +1255,7 @@ void MKEngine::truncate(int len) {
 }
 
 std::vector<int> MKEngine::score(const std::vector<int> & tokens) {
+    if (tokens.size() + 8 > (size_t) p_->ctx) throw std::runtime_error("sequence exceeds context");
     check_ids(tokens, 0);
     reset();
     std::vector<int> pred;
@@ -1294,8 +1295,8 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
 
 void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int first, const LogitSink & sink,
                             const std::vector<MKImage> & images) {
+    if (tokens.size() + 8 > (size_t) p_->ctx) throw std::runtime_error("sequence exceeds context");
     const int N = (int) tokens.size();
-    if (N + 8 > p_->ctx) throw std::runtime_error("sequence exceeds context");
     check_ids(tokens, 0);
     reset();
     p_->logits_alloc();

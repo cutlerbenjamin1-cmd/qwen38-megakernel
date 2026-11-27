@@ -591,7 +591,7 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
         Impl::Lane & L = I.lanes[slot];
         L.first = -1;
         L.pend.clear();
-        if ((int) toks.size() + 8 > I.ctx) throw std::runtime_error("prompt exceeds the slot's context");
+        if (toks.size() + 8 > (size_t) I.ctx) throw std::runtime_error("prompt exceeds the slot's context");
         if (L.dead) { // (a failed call left its state undefined: from scratch, nothing reused)
             reset();
             L.dead = false;
