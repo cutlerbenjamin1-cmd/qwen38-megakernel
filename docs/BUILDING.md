@@ -233,6 +233,11 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   layouts, past the q8 window) bit for bit against the one it replaced, `pk_attn8`. Each exits 1 on a failure.
 - **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
   3.11 and 3.12). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
+- **Weight layouts:** `tests/test_quant_layouts.py` (in the same run; it needs numpy and a C++ compiler on PATH, else it
+  skips) checks the eight weight types without a GPU: the loader's repacks and the wv re-layout, compiled from
+  `loader.cu` / `wv_host.cuh` themselves, and numpy transcriptions of the kernels' readers (`rows_*`, `wv.cuh`'s loads,
+  the device re-layout) give ggml's integer, scale and min for every element of random blocks. When a transcribed
+  kernel function changes, its check fails until its model in the test is updated.
 - **GGUF parser:** `make tests/gguf_fuzz && tests/gguf_fuzz` feeds `gguf.h` malformed and randomly corrupted files under
   AddressSanitizer and UBSan (CPU only, Linux; the CI runs it as the `gguf-fuzz` job).
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
