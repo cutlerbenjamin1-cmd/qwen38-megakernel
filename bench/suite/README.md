@@ -151,7 +151,7 @@ the question totals and the full-context table, and writes them as JSON with `--
 - **Re-runs.** `--sub LABEL:KEY[,KEY]=OTHER` takes some rows of a column from another label, e.g. a step re-run after
   something disturbed it. Keys: the row keys listed in `summarize.py`'s usage, `qa` (all question sets) or `qa.SET`.
   The 2026-11-12 table needed none; the 2026-10-20 one was made with
-  `--sub D:edit_msg,edit_sys,qa.gsm8k,qa.mmlu_pro=D_rerun` (a browser opened during the first pass) and its from-scratch
+  `--sub D:edit_msg,edit_sys,qa.gsm8k,qa.mmlu_pro=D_rerun` and its from-scratch
   rows came from separate labels (`--sub q8:pf101k=q8_scratch`).
 - **Question time** includes, on this engine, the side requests and parks the questions cause beside the cached long
   conversation of the speed step.

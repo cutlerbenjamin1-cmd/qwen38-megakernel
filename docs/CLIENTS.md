@@ -88,7 +88,7 @@ claude --exclude-dynamic-system-prompt-sections
 
 ## Codex CLI
 
-Tested: 0.163.0. Route: `POST /v1/responses` only (Codex removed its chat-completions wire API).
+Tested: 0.163.0. Route: `POST /v1/responses` only (Codex has no chat-completions wire API).
 
 In `~/.codex/config.toml`:
 
@@ -296,7 +296,7 @@ For images, a custom provider instead, `custom_providers/mk_local.json` in Goose
 - **Side requests:** session naming (no tools, no `max_tokens`) runs beside the session; compaction summaries (no
   tools, the conversation in the system message) run beside it too while they fit `--side-max`.
 - **Quirks:** Goose's compaction summaries think as long as they like (85 s once): the `openai` provider has no
-  per-request thinking switch (`GOOSE_THINKING_EFFORT` was not tried). Goose loads the skills and agents of other tools
+  per-request thinking switch (`GOOSE_THINKING_EFFORT` is untested). Goose loads the skills and agents of other tools
   from the user profile (`~/.claude/skills`, `~/.claude/agents`, ...) into its system prompt (~3k tokens in testing);
   on Windows it finds the profile through the Known Folder API, so a redirected `USERPROFILE` does not change that. Its
   `cmd.exe` shell cuts multi-line commands at the first newline (`GOOSE_SHELL=powershell` avoids it).

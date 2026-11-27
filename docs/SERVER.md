@@ -336,7 +336,7 @@ out. Three server options size it:
   mixed sequences filled 8 GiB.
 - `--park-cks` [2]: checkpoints kept per parked conversation besides its pins. With exact reuse any checkpoint gives
   the same bits, so fewer only cost re-prefill after an edit. With 1, less is copied (47.9 instead of
-  62.0 GiB over the two mixed sequences), but a parked conversation can no longer resume before its last turn: 7% more
+  62.0 GiB over the two mixed sequences), but a parked conversation cannot resume before its last turn: 7% more
   tokens were prefilled (measured without pinned checkpoints).
 - `--park-min` [1024]: conversations shorter than this are not parked, and a parked conversation comes back only when
   the prompt reuses this many more tokens of it than of the cached one. It also bounds side requests from below (a side
@@ -351,7 +351,7 @@ mixed-client sequences, 201 requests, fixed seeds):
 | 4096 | 51 | 81.4 | 8 | 19 | 18 | 709,651 | 489 s |
 
 4096 halved the evictions of real conversations at the same prefill time; five requests cached 1.0-3.3k tokens less (a
-small parked conversation was no longer brought back for them) and one 6.0k more. The server's default is 1024, and the
+small parked conversation was not brought back for them) and one 6.0k more. The server's default is 1024, and the
 launchers do not change it. Do not raise it to 8192: side requests are tied to it, so titles beside a 5-6k-token
 conversation stop being side requests and that conversation is not parked either (on the same sequences: 2.6 times the
 cache misses and 15% more tokens prefilled).
@@ -758,7 +758,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   tokens, rounding half to even; Pillow's bicubic resize straight to that size, no padding; normalisation) are those of
   the pinned llama.cpp v1.0.0, bit for bit, which resizes Qwen-VL images as Hugging Face's processor does (#27594,
   #30736): the same token counts and pixels as its `llama-server --mmproj` and `--vision-backend mtmd`. (llama.cpp
-  b10246 and older padded a bilinear resize, rounded half up, and merged two images of the same size with no text
+  b10246 and older pad a bilinear resize, round half up, and merge two images of the same size with no text
   between them into one temporal pair; this server and Hugging Face keep them as two stills.) EXIF orientation is not
   applied (as in llama.cpp; Hugging Face's loader applies it): rotate phone photos before sending them.
   `--image-min-tokens` / `--image-max-tokens` set the limits (fewer tokens encode faster; without them an mmproj's own
@@ -814,7 +814,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   of its two frames' times: `<0.2 seconds>`, `<|vision_start|>`, the pair's rows, `<|vision_end|>`, `<1.2 seconds>`,
   ... at 2 fps. An odd last frame is a grid of its own after its own time (the processor pairs it with a copy of
   itself: the same rows). Nothing else marks the clip; the M-RoPE positions of each pair are an image's. (llama.cpp
-  b10246, and this server before, wrote `Video:`, a lone first frame and a `[0m5.00s]` text after every 5 s.)
+  b10246 writes `Video:`, a lone first frame and a `[0m5.00s]` text after every 5 s.)
 - **Reuse:** each frame or pair is an image to the reuse logic (its key: the clip's hash, the frame rate, the token
   limit and its place), so a follow-up turn reuses the whole clip. Decoded and encoded clips are cached
   (`--video-cache` [2] clips between requests); a request holds all of its own. A client that disconnects stops the
@@ -1031,10 +1031,10 @@ is that a web page you happen to open cannot use it.
     argument key, or the next string, would complete it. When that render, with the texts put back, is the same text,
     the prompt is tokenized piece by piece between the template's control tokens, a piece holding content's
     special-token text as plain text (one run of text, as llama.cpp tokenizes the text between special tokens), every
-    other piece as before. A template that renders the marked request differently keeps `parse` for it
+    other piece as usual. A template that renders the marked request differently keeps `parse` for it
     (logged once). User-defined tokens (`<think>`, `</think>`, `<tool_call>`, `<tool_response>`) are tokens in any
     text, as in llama.cpp and Hugging Face tokenizers.
-  - Prompts without such text in their content get exactly the token ids they got before (checked on 237 requests: the
+  - Prompts without such text in their content get the same token ids as with `parse` (checked on 237 requests: the
     test suite's, the repro and API test requests, Claude Code's and OpenCode-shaped agent sessions of 10-25k tokens).
     Assistant turns are content too: a reply that quoted `<|im_end|>` as text comes back as the same text tokens, so
     exact reuse keeps it; only a control token the model emitted mid-reply (none of the end-of-turn ones: those end the

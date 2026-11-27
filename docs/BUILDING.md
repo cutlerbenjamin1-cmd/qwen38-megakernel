@@ -62,11 +62,10 @@ file when they share it); upload it with the packages.
   CUDA 13.2; it links the CUDA runtime statically, so at run time only the driver is needed.
 - **OS:** Linux, WSL2, or Windows 10 / 11 x64.
 - **RAM to compile:** most of the build is ptxas on the megakernel (`qwen38_mk.cu`, the device code), one thread with a
-  large heap. For the served configuration it peaked at 20.2 GiB on Linux / WSL2 (a 13.5-minute `make -j4`, 2026-11-11;
-  21.0 GiB on 2026-11-03), the [deep-pass build](EXPERIMENTAL.md#the-deep-pass) the same (21.1 GiB), int8 decode
-  attention ([`-DMK_ATT_I8=1`](EXPERIMENTAL.md#int8-decode-attention)) 26.1 GiB in 17 minutes of ptxas. Natively on
-  Windows the previous engine (6f3b257, 2026-10-30) peaked at 18.8 GiB in a 12-minute `build.ps1`; expect about the
-  Linux figure for this one. A change to the host side alone (`engine.cu`, `engine_impl.h` and the other host files)
+  large heap. For the served configuration it peaks at 20.2 GiB on Linux / WSL2 (a 13.5-minute `make -j4`, 2026-11-11),
+  the [deep-pass build](EXPERIMENTAL.md#the-deep-pass) at 21.1 GiB, int8 decode attention
+  ([`-DMK_ATT_I8=1`](EXPERIMENTAL.md#int8-decode-attention)) 26.1 GiB in 17 minutes of ptxas; natively on Windows
+  expect about the same. A change to the host side alone (`engine.cu`, `engine_impl.h` and the other host files)
   does not recompile it: `make -j2` rebuilds and links in about 10 s for one host file and 30 s for `engine_impl.h` (all
   seven), with under 0.5 GB per compile.
 - **RAM at run time:** parked conversations and side requests use page-locked host memory, up to `--park-mib` /
@@ -230,7 +229,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   `bench/mmq_bench check` tests the engine's own prefill GEMM kernels (`prefill_gemm.cuh`, on random data in the engine's
   layouts) against a scalar fp64 reference (relative error at most 3e-3), and tile sizes bit for bit.
   `bench/attn_bench` tests the engine's prefill attention kernel (`prefill_attn.cuh`, on random data in the engine's KV
-  layouts, past the q8 window) bit for bit against the one it replaced, `pk_attn8`. Each exits 1 on a failure.
+  layouts, past the q8 window) bit for bit against `pk_attn8` (the kernel `MK_PFX` bit 64 selects). Each exits 1 on a
+  failure.
 - **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
   3.11 and 3.12). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
 - **Weight layouts:** `tests/test_quant_layouts.py` (in the same run; it needs numpy and a C++ compiler on PATH, else it
