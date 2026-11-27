@@ -75,8 +75,8 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #define MK_K6_DEF 6
 #endif
 // MK_K8 (prefill small kernels, exact; env bits, default MK_K8_DEF = 6: bit 1 is unmeasured, opt-in): 1 pk_ab on a
-// second stream next to
-// gemm_dn_in, 2 pk_norm_quant keeps x in registers (one read), 4 pk_dn_prep_t: MK_K8_NT tokens per block, conv taps read once
+// second stream next to gemm_dn_in, 2 pk_norm_quant keeps x in registers (one read), 4 pk_dn_prep_t: MK_K8_NT tokens
+// per block, conv taps read once
 #ifndef MK_K8_DEF
 #define MK_K8_DEF 6
 #endif
@@ -89,7 +89,7 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #define MK_ATT_I8 0
 #endif
 // MK_W48X 1 (default): decode attention on low-bit MK_KV slots with cheap K / V copies and expansion (attn_core_q8m, attn_core_w48m:
-// same staged bytes, same partials). 0: the old path. Compile-time: a run-time bit shifts ptxas's register allocation.
+// same staged bytes, same partials). 0: aq_issue / kv_*_expand. Compile-time: a run-time bit shifts ptxas's register allocation.
 #ifndef MK_W48X
 #define MK_W48X 1
 #endif
@@ -102,13 +102,13 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_L2_TUNE
 #define MK_L2_TUNE 0
 #endif
-// Wave 6 (exact, measured as one build against 1ecb507; -D...=0 gives back 1ecb507's code for each). Defined here, before any use:
+// Exact build switches (on by default; -D...=0 turns one off). Defined here, before any use:
 // MK_FORMAL_SYNC is tested in qwen38_mk.cu ahead of its local #ifndef, so a flag-less build needs these to be set first.
 #ifndef MK_Q32N
 #define MK_Q32N 1 // resid K2 combine: a batch's q32_store chains interleaved
 #endif
 #ifndef MK_FORMAL_SYNC
-#define MK_FORMAL_SYNC 1 // correct6's PTX-model fences / __syncwarp (lm_head ticket, softmax, resid last arrival)
+#define MK_FORMAL_SYNC 1 // PTX-model fences / __syncwarp (lm_head ticket, softmax, resid last arrival)
 #endif
 #ifndef MK_FFNA
 #define MK_FFNA 7 // wv phase-top dealing table, ssq loads first, meta-first fill (bit 8, the proj wrappers' dealing: off)
