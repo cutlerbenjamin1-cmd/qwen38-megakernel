@@ -494,8 +494,8 @@ def make_handler(srv):
             the engine. What the socket takes at once costs nothing; the time the writes wait for the client to read
             adds up over the whole reply, and past mk_limits.STREAM_WRITE_S (MK_TIMEOUT_S when that is shorter and not
             0) a write times out (TimeoutError: the client is gone, as after a reset). So a client that stopped reading
-            cannot hold the engine longer than that, nor one that reads a little before each write would time out;
-            MK_TIMEOUT_S stays the limit of the connection's other reads and writes"""
+            cannot hold the engine longer than that, nor can one that reads a little before each write (a per-write limit
+            would never fire); MK_TIMEOUT_S stays the limit of the connection's other reads and writes"""
             sock, view = self.connection, memoryview(data)
             idle = sock.gettimeout()
             limit = mk_limits.STREAM_WRITE_S if idle is None else min(idle, mk_limits.STREAM_WRITE_S)
