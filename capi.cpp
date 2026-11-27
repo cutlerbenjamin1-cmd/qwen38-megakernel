@@ -35,6 +35,18 @@
 #define MK_STR(...) MK_STR2(__VA_ARGS__)
 
 namespace {
+// what() of the exception being handled, for the catch (...) of every C API call (nothing may cross into the caller,
+// ctypes: a throw there ends the process)
+std::string exc_what() {
+    try {
+        throw;
+    } catch (const std::exception & e) {
+        return e.what();
+    } catch (...) {
+        return "unknown exception";
+    }
+}
+
 // libllama's log during mk_new's vocabulary load: warnings and errors as they come; the rest (the GGUF's keys and token
 // lists, ~110 lines) with MK_VERBOSE only, or after a failed load
 struct VocabLog {
@@ -158,8 +170,8 @@ class Warmer {
         }
         try {
             th_ = std::thread([this, dev] { run(dev); });
-        } catch (const std::exception & ex) { // (no thread to be had: this runs inside a C API call, nothing may escape it)
-            fprintf(stderr, "[mk] keep-warm: off (%s)\n", ex.what());
+        } catch (...) { // (no thread to be had: this runs inside a C API call, nothing may escape it)
+            fprintf(stderr, "[mk] keep-warm: off (%s)\n", exc_what().c_str());
             failed_ = true;
             return false;
         }
@@ -256,8 +268,8 @@ template <class F> int guarded(void * hp, F f) {
     } catch (const MKCancelled & e) { // (mk_cancel; the engine put its state back itself)
         g_err = e.what();
         return -2;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -270,8 +282,8 @@ std::vector<int> vec(const int * p, int n) { return n > 0 ? std::vector<int>(p, 
 template <class F> int vocab_call(F f) {
     try {
         return f();
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return INT_MIN;
     }
 }
@@ -316,8 +328,8 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
             fprintf(stderr, "[mk] keep-warm: off (MK_KEEP_WARM_S=%s)\n", ks);
         }
         return h;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         if (!h || !h->lm) fputs(vlog.held.c_str(), stderr); // (the vocabulary load failed: its whole log)
         if (h) { // (what was made before the failure, in mk_free's order)
             delete h->warm;
@@ -346,8 +358,8 @@ void * mk_new2(const char * model, int ctx, int n_draft, const char * draft_voca
 int mk_slots_open2(void * hp, int n, int ctx, int seg_tokens) {
     try {
         return gpu_engine(hp)->slots_open(n, ctx, seg_tokens);
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -359,8 +371,8 @@ int mk_slot_begin2(void * hp, int slot, const int * toks, int n, float temp, flo
                    int share_len, int pin) {
     try {
         return gpu_engine(hp)->slot_begin(slot, vec(toks, n), temp, top_p, top_k, min_p, seed, share_len, pin != 0);
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -376,8 +388,8 @@ int mk_slot_prefill(void * hp, int slot, int budget) {
     } catch (const MKCancelled & e) {
         g_err = e.what();
         return -2;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -385,8 +397,12 @@ int mk_slot_prefill(void * hp, int slot, int budget) {
 // one step of the n slots: out[i * per + j] = the j-th token slot i emitted, counts[i] how many (0: its context is full);
 // a slot listed twice fails the call (-1) before anything runs
 static void slots_out(const std::vector<std::vector<int>> & em, int n, int * out, int per, int * counts) {
+    for (int i = 0; i < n; i++) // (as mk_step: a token dropped here would leave the caller's sequence behind the slot's)
+        if ((int) em[i].size() > per)
+            throw std::runtime_error("mk_slots_step: a slot emitted " + std::to_string(em[i].size()) + " tokens, the buffer holds " +
+                                     std::to_string(per) + " per slot");
     for (int i = 0; i < n; i++) {
-        counts[i] = std::min((int) em[i].size(), per);
+        counts[i] = (int) em[i].size();
         for (int j = 0; j < counts[i]; j++) out[i * per + j] = em[i][j];
     }
 }
@@ -394,8 +410,8 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
     try {
         slots_out(gpu_engine(hp)->slots_step(vec(slots, n)), n, out, per, counts);
         return 0;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -408,8 +424,8 @@ int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int
         slots_out(gpu_engine(hp)->slots_step_mixed(pslot, budget, vec(slots, n), rem), n, out, per, counts);
         *remain = rem;
         return 0;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -424,8 +440,8 @@ int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * acc
         *drafted = s.drafted;
         *accepted = s.accepted;
         return 0;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -436,8 +452,8 @@ int mk_slot_sequence(void * hp, int slot, int * out, int cap) {
         const auto s = gpu_engine(hp)->slot_sequence(slot); // (lane_in / lane_out synchronise)
         for (int i = 0; i < std::min(cap, (int) s.size()); i++) out[i] = s[i];
         return (int) s.size();
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -448,8 +464,8 @@ int mk_slot_h(void * hp, int slot, float * out, int n) {
         const auto h = gpu_engine(hp)->slot_h(slot);
         for (int i = 0; i < std::min(n, (int) h.size()); i++) out[i] = h[i];
         return (int) h.size();
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -475,8 +491,8 @@ int mk_chat_template(void * hp, char * buf, int cap) {
         const int n = (int) strlen(t);
         if (buf && cap > 0) memcpy(buf, t, std::min(n, cap));
         return n;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -518,8 +534,8 @@ int mk_set_sampling(void * hp, float temp, float top_p, int top_k, float min_p, 
     try {
         static_cast<Handle *>(hp)->eng->set_sampling(temp, top_p, top_k, min_p, seed);
         return 0;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -529,8 +545,8 @@ int mk_set_penalty(void * hp, float presence, float frequency) {
     try {
         gpu_engine(hp)->set_penalty(presence, frequency); // (the first non-zero penalty allocates its counts)
         return 0;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -540,8 +556,8 @@ int mk_set_policy(void * hp, const char * spec) {
     try { // (dq4= copies to the draft head's constants: drafts only, the sequence needs no reset after a failure)
         gpu_engine(hp)->set_policy(spec ? spec : "");
         return 0;
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }
@@ -649,8 +665,8 @@ int mk_rewind_to(void * hp, int pos) {
 int mk_ck_pin(void * hp, const int * pos, int n) {
     try { // (host bookkeeping only: no GPU work)
         return static_cast<Handle *>(hp)->eng->ck_pin(n > 0 ? std::vector<int>(pos, pos + n) : std::vector<int>{});
-    } catch (const std::exception & e) {
-        g_err = e.what();
+    } catch (...) {
+        g_err = exc_what();
         return -1;
     }
 }

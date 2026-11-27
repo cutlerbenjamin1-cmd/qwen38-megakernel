@@ -312,7 +312,7 @@ int MKEngine::Impl::pin_count() const {
 int MKEngine::Impl::pin_slot(int P) const {
     int best = -1;
     for (int i = 0; i < (int) ck.size(); i++)
-        if (ck[i].pos > P - 32 && ck[i].pos <= P && (best < 0 || ck[i].pos > ck[best].pos)) best = i;
+        if (ck[i].pos >= 0 && ck[i].pos <= P && P - ck[i].pos < 32 && (best < 0 || ck[i].pos > ck[best].pos)) best = i;
     return best;
 }
 
