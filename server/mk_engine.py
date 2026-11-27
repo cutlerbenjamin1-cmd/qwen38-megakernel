@@ -2,9 +2,17 @@
 import contextlib
 import ctypes
 import json
+import re
 import threading
 
-from mk_errors import PrefillCancelled
+from mk_errors import ContextOverflow, PrefillCancelled
+
+
+def reply_reserve(build):
+    """the positions a reply leaves free at the context's end (ContextOverflow.RESERVE) for a library's build (mk_build_info):
+    the engine steps while n + MAXD + 2 < ctx, MAXD the verify pass's rows, 8, or 16 in a -DMK_MAXD=16 build"""
+    m = re.search(r"-DMK_MAXD=(\d+)", str(build.get("flags", "")) if isinstance(build, dict) else "")
+    return max(ContextOverflow.RESERVE, int(m.group(1)) + 3) if m else ContextOverflow.RESERVE
 
 
 class Engine:
@@ -149,6 +157,7 @@ class Engine:
                 self.build = json.loads(raw)
             except ValueError:
                 self.build = {"raw": raw}
+        self.reserve = reply_reserve(self.build)
 
     def stats(self):
         """(decode cycles, drafted tokens, accepted drafts) since the load, or None (a library without mk_stats)"""

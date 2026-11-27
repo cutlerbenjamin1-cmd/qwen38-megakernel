@@ -1363,6 +1363,28 @@ class _GgufEngine(_ScriptEngine):
         return (0, 0, 0)
 
 
+class ReplyReserveTests(_HttpCase):
+    """the room a reply leaves at the context's end follows the library's build: the engine steps while n + MAXD + 2 <
+    ctx, so a -DMK_MAXD=16 library needs 19 (a reply to the end of the context was a 500 "context full")"""
+
+    def test_the_reserve_of_the_build(self) -> None:
+        rr = self.mk.reply_reserve
+        self.assertEqual([rr(None), rr({"raw": "x"}), rr({"flags": "unknown"}), rr({"flags": "-DMK_SPEC_LOG=1"}),
+                          rr({"flags": "-DMK_MAXD=8"}), rr({"flags": "-DMK_MAXD=16 -DMK_ATT_I8=1"})], [16, 16, 16, 16, 16, 19])
+        CO = self.mk.ContextOverflow
+        self.addCleanup(setattr, CO, "RESERVE", CO.RESERVE)
+        args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=4096, draft=4, draft_vocab=None, kv="q8",
+                                     no_mtp=False, mtp=None, mmproj=None, ck_every=0, ck_msgs=0, chat_template_src=None)
+        for reserve, want in ((None, 16), (16, 16), (19, 19)):
+            eng = _GgufEngine("")
+            if reserve is not None:
+                eng.reserve = reserve
+            with mock.patch.object(self.mk, "Engine", lambda *a: eng):
+                self.mk.Server(args)
+            self.assertEqual(CO.RESERVE, want)
+        self.assertEqual(CO(4078, 4096).anthropic, "prompt is too long: 4078 tokens > 4076 maximum")
+
+
 class ChatTemplateOptionTests(_HttpCase):
     UNSLOTH = (TEMPLATES / "qwen38_unsloth.jinja").read_bytes().decode()
     ORIGINAL = (TEMPLATES / "qwen38_original.jinja").read_bytes().decode()
