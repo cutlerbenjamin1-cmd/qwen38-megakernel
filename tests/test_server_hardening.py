@@ -366,6 +366,46 @@ class GateHttpTests(_GateCase):
         self.assertEqual((st, budget.used), (200, 0))
         self.assertEqual(sum(charged), len(self.CHAT))  # (a route's body is read and charged as before)
 
+    def test_framing_headers_a_proxy_may_read_otherwise_are_refused(self) -> None:
+        # (behind a reverse proxy: the stdlib parser drops a malformed line and every header after it, and str.strip()
+        # took a VT / NBSP from Transfer-Encoding and Content-Length; the old code ran each of these requests)
+        srv, http_ = self.gated()
+        h = b"Host: 127.0.0.1\r\n"
+        inner = b"GET /v1/models HTTP/1.1\r\n" + h + b"\r\n"  # (a second request as the body)
+        chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(self.CHAT), self.CHAT)
+        post = b"POST /v1/chat/completions HTTP/1.1\r\n" + h
+        for data, status in (
+                (b"GET /health HTTP/1.1\r\n" + h + b"X y\r\nContent-Length: %d\r\n\r\n%s" % (len(inner), inner), 400),
+                (b"GET /health HTTP/1.1\r\n" + h + b"X\x00Y: z\r\nContent-Length: %d\r\n\r\n%s" % (len(inner), inner), 400),
+                (post + b"X : y\r\nOrigin: http://attacker.example\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),
+                (post + b"From x\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (an envelope line)
+                (post + b": y\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (no name)
+                (post + b"X-A: y\r\n z\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (obs-fold)
+                (post + b"X-A: a\rb\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (a bare CR)
+                (post + b"X-A: a\rContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (two fields here)
+                (post + b"Content-Length: %d\r\nX-A: a\x00\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (a NUL)
+                (post + b"Transfer-Encoding: \x0bchunked\r\n\r\n" + chunked, 501),
+                (post + b"Transfer-Encoding: chunked\xa0\r\n\r\n" + chunked, 501),
+                (post + b"Content-Length: \xa0%d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),
+                (post + b"Content-Length: %d\x0c\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),
+                (b"GET /health HTTP/1.1\r\n" + h + b"Content-Length: \x0b0\r\n\r\n" + inner, 200)):  # (a body: closes)
+            out, closed = self.exchange(http_, data)
+            self.assertTrue(closed, (data[:80], out[:200]))
+            self.assertEqual(re.findall(rb"HTTP/1\.1 (\d{3}) ", out), [b"%d" % status], (data[:80], out[:300]))
+        self.assertEqual(srv.eng.calls, [])
+        # what clients send is unaffected: spaces and tabs around values, a multipart type (its parse defects are of the
+        # message body), non-ASCII values, LF line ends
+        for extra in (b"Content-Length:  %d \t\r\n" % len(self.CHAT), b"Content-Length: %d\r\nContent-Type: multipart/"
+                      b"form-data; boundary=x\r\n" % len(self.CHAT), b"Content-Length: %d\r\nUser-Agent: caf\xc3\xa9 \xa0\r\n"
+                      % len(self.CHAT)):
+            out, _ = self.exchange(http_, post + extra + b"Connection: close\r\n\r\n" + self.CHAT)
+            self.assertTrue(out.startswith(b"HTTP/1.1 200 "), (extra, out[:200]))
+        out, _ = self.exchange(http_, post.replace(b"\r\n", b"\n") + b"Content-Length: %d\nConnection: close\n\n%s"
+                               % (len(self.CHAT), self.CHAT))
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+        out, _ = self.exchange(http_, post + b"Transfer-Encoding: \tChunked \r\nConnection: close\r\n\r\n" + chunked)
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+
     def test_props_does_not_show_the_api_key(self) -> None:
         _, http_ = self.gated(api_key="s3cret-k3y")
         with mock.patch.dict(os.environ, {"MK_API_KEY": "s3cret-k3y", "MK_TEST_SETTING": "7"}):

@@ -96,15 +96,17 @@ def make_handler(srv):
         def _body_length(self):
             """(the request body's length, or "chunked", None), or (None, (status, message)) when it is not acceptable:
             no Content-Length (411), a malformed one (400), over MK_MAX_BODY_MB (413, refused before reading); a
-            transfer coding other than chunked (501), chunked with a Content-Length too (400: two framings)"""
-            te = [c.strip().lower() for v in self.headers.get_all("Transfer-Encoding") or [] for c in v.split(",")]
+            transfer coding other than chunked (501), chunked with a Content-Length too (400: two framings). Values lose
+            their spaces and tabs only (str.strip() also takes VT, FF, 0x1c-0x1f, NEL and NBSP: a VT before "chunked"
+            would be chunked here and not to a proxy in front)"""
+            te = [c.strip(" \t").lower() for v in self.headers.get_all("Transfer-Encoding") or [] for c in v.split(",")]
             if any(te):
                 if [c for c in te if c] != ["chunked"]:
                     return None, (501, f"Transfer-Encoding {', '.join(c for c in te if c)!r}: only chunked is supported")
                 if self.headers.get_all("Content-Length"):
                     return None, (400, "Content-Length and Transfer-Encoding: chunked together")
                 return "chunked", None
-            vals = [v.strip() for v in self.headers.get_all("Content-Length") or []]
+            vals = [v.strip(" \t") for v in self.headers.get_all("Content-Length") or []]
             if not vals:
                 return None, (411, "a Content-Length header is required")
             if len(set(vals)) > 1 or not re.fullmatch(r"[0-9]+", vals[0]):

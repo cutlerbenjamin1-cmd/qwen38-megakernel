@@ -206,6 +206,31 @@ class RequestReader(io.RawIOBase):
         super().close()
 
 
+# a header field line (RFC 9112 5): a token, a colon, a value without CR, LF or NUL; LF alone ends a line too
+FIELD_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n\x00]*\r?\n")
+
+
+class HeaderLines:
+    """the handler's rfile while the stdlib parses a request's header section (http.client.parse_headers reads it by
+    lines): keeps the lines for malformed()"""
+
+    def __init__(self, f, lines):
+        self.f, self.lines = f, lines
+
+    def readline(self, size=-1):
+        line = self.f.readline(size)
+        self.lines.append(line)
+        return line
+
+
+def malformed(lines):
+    """a request's header section (its lines as read, the empty one that ends it last) has a line that is no field
+    line. The stdlib parser drops such a line and every line after it (a Content-Length or an Origin there goes
+    unseen), splits a line at a bare CR (`X: a<CR>Content-Length: 5` is two fields), joins a folded one (obs-fold),
+    skips a "From " line: a reverse proxy in front may read any of them otherwise (request smuggling)"""
+    return any(not FIELD_LINE.fullmatch(ln) for ln in lines[:-1])
+
+
 class GatedHandler(BaseHTTPRequestHandler):
     """the handlers' base: the server's Gate decides on each request before it is handled (and before a 100 Continue);
     a refused one gets a 403 and the connection closes (its body is not read). An admitted browser origin gets
@@ -238,8 +263,16 @@ class GatedHandler(BaseHTTPRequestHandler):
         super().handle_one_request()
         self.reader.done()
 
+    header_lines = ()  # the request's header section as read (parse_request)
+
     def parse_request(self):
-        if not (super().parse_request() and self.admit()):
+        self.header_lines = []
+        rfile, self.rfile = self.rfile, HeaderLines(self.rfile, self.header_lines)
+        try:  # (super() reads the header section, and may call handle_expect_100 -> admit)
+            parsed = super().parse_request()
+        finally:
+            self.rfile = rfile
+        if not (parsed and self.admit()):
             return False
         self.unread = self.command not in self.BODY_METHODS and self.has_body()
         if self.command not in self.BODY_METHODS:
@@ -249,17 +282,20 @@ class GatedHandler(BaseHTTPRequestHandler):
     def has_body(self):
         """the request declares a body: a Transfer-Encoding, or a Content-Length other than 0 (each one: "0" then "80" is
         a body)"""
-        cl = [v.strip() for v in self.headers.get_all("Content-Length") or []]
+        cl = [v.strip(" \t") for v in self.headers.get_all("Content-Length") or []]
         return bool(self.headers.get_all("Transfer-Encoding") or any(v != "0" for v in cl))
 
     def admit(self):
-        """True if the gate lets the request through (asked once per request); else it is answered with a 403 (host,
-        origin) or a 401 (API key)"""
+        """True if the gate lets the request through (asked once per request); else it is answered with a 400 (a
+        malformed header section), a 403 (host, origin) or a 401 (API key)"""
         if self.admitted is None:
             gate = getattr(self.server, "gate", None)
             why, self.cors = gate.check(self.headers) if gate else (None, None)
             code, kind = 403, "permission_error"
-            if why is None and gate and not gate.authorized(self.command, self.path, self.headers):
+            if malformed(self.header_lines):
+                why, self.cors = "malformed header section (a line that is not a header field, or a folded one)", None
+                code, kind = 400, "invalid_request_error"
+            elif why is None and gate and not gate.authorized(self.command, self.path, self.headers):
                 why = "invalid or missing API key (the server was started with --api-key / MK_API_KEY)"
                 code, kind = 401, "authentication_error"
             self.admitted = why is None
