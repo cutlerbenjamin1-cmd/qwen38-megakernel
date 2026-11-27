@@ -4,11 +4,12 @@
   speed:   n = --nmin .. --n slots on short coding prompts (temperature 0.6, top_p 0.95, top_k 20), each decoding --gen
            tokens: total tok/s over the batched steps (prefill excluded), after a warm-up run per slot count
   exact:   each prompt alone on a slot (greedy), then all of them together on other slots, then again on the same slots
-           (prefix reuse): every slot's tokens must equal its solo run's
+           (prefix reuse: each slot must reuse part of its prompt): every slot's tokens must equal its solo run's
   stagger: the last prompt begins after --lead batched steps of the others and is prefilled in --budget-token chunks
-           between their steps (mk_slots_step_mixed): every slot's tokens must equal its solo run's, whose prompt is
-           prefilled in one piece (with MK_EXACT=1 the chunking changes no row; --ref-chunked: the solo run of the late
-           prompt fed in the same chunks, for engines or modes where it does)
+           between their steps (mk_slots_step_mixed; at least 2 such chunks, else it fails: it would prove nothing):
+           every slot's tokens must equal its solo run's, whose prompt is prefilled in one piece (with MK_EXACT=1 the
+           chunking changes no row; --ref-chunked: the solo run of the late prompt fed in the same chunks, for engines or
+           modes where it does)
   all:     exact, then speed
 
   python3 bench/slots_bench.py MODEL [speed|exact|stagger|all] [--n 4] [--gen 256] [--draft 7] [--long] [--lib LIB]
@@ -115,9 +116,11 @@ def long_prompt(e, i, src):
 
 
 def gen(e, slots, prompts, n_new, temp=0.0, budget=1 << 30):
-    """starts the slots on their prompts and steps them together until each has n_new tokens: (tokens, step seconds)"""
+    """starts the slots on their prompts and steps them together until each has n_new tokens: (tokens, step seconds,
+    the prompt tokens each slot reused)"""
+    reused = {}
     for s, p in zip(slots, prompts):
-        e.begin(s, p, temp, 1234 + s)
+        reused[s] = e.begin(s, p, temp, 1234 + s)
         while e.prefill(s, budget) > 0:
             pass
     outs, t, active = {s: [] for s in slots}, 0.0, list(slots)
@@ -128,11 +131,12 @@ def gen(e, slots, prompts, n_new, temp=0.0, budget=1 << 30):
         for s, toks in zip(active, em):
             outs[s] += toks
         active = [s for s, toks in zip(active, em) if len(outs[s]) < n_new and toks]
-    return {s: outs[s][:n_new] for s in slots}, t
+    return {s: outs[s][:n_new] for s in slots}, t, reused
 
 
 def stagger(e, slots, prompts, n_new, budget, lead):
-    """slots[:-1] start together; after `lead` steps the last one begins, its prompt fed beside their steps"""
+    """slots[:-1] start together; after `lead` steps the last one begins, its prompt fed beside their steps: (tokens,
+    chunks of the late prompt, those fed beside the others' steps)"""
     early, late = slots[:-1], slots[-1]
     for s, p in zip(early, prompts[:-1]):
         e.begin(s, p, 0.0, 1234 + s)
@@ -149,18 +153,19 @@ def stagger(e, slots, prompts, n_new, budget, lead):
     for _ in range(lead):
         if active:
             active = take(active, e.step(active))
-    rem, chunks = len(prompts[-1]) - e.begin(late, prompts[-1], 0.0, 1234 + late), 0
+    rem, chunks, mixed = len(prompts[-1]) - e.begin(late, prompts[-1], 0.0, 1234 + late), 0, 0
     while rem > 0:
         if active:
             em, rem = e.step_mixed(late, budget, active)
             active = take(active, em)
+            mixed += 1
         else:
             rem = e.prefill(late, budget)
         chunks += 1
     active.append(late)
     while active:
         active = take(active, e.step(active))
-    return {s: outs[s][:n_new] for s in slots}, chunks
+    return {s: outs[s][:n_new] for s in slots}, chunks, mixed
 
 
 def compare(tag, got, ref):
@@ -208,24 +213,32 @@ def main():
         slots = [(i + 1) % a.n for i in range(a.n)]  # (together: each prompt on another slot than its solo run's)
         if a.what in ("exact", "all"):
             ref = {i: gen(e, [i], [pr[i]], a.gen)[0][i] for i in range(a.n)}
-            o, _ = gen(e, slots, pr, a.gen)
+            o, _, _ = gen(e, slots, pr, a.gen)
             bad += sum(compare(f"prompt {i}: slot {slots[i]} batched vs solo", o[slots[i]], ref[i]) for i in range(a.n))
-            o, _ = gen(e, slots, pr, a.gen)
-            bad += sum(compare(f"prompt {i}: slot {slots[i]} repeat (prefix reuse) vs solo", o[slots[i]], ref[i])
-                       for i in range(a.n))
+            o, _, ru = gen(e, slots, pr, a.gen)
+            bad += sum(compare(f"prompt {i}: slot {slots[i]} repeat (prefix reuse: {ru[slots[i]]} of {len(pr[i])} prompt "
+                               f"tokens) vs solo", o[slots[i]], ref[i]) for i in range(a.n))
+            for i in range(a.n):
+                if ru[slots[i]] <= 0:
+                    print(f"prompt {i}: slot {slots[i]} repeat reused no prompt token: the prefix reuse proves nothing", flush=True)
+                    bad += 1
         else:  # stagger
             ref = {i: gen(e, [i], [pr[i]], a.gen, budget=a.budget if a.ref_chunked and i == a.n - 1 else 1 << 30)[0][i]
                    for i in range(a.n)}
-            o, chunks = stagger(e, slots, pr, a.gen, a.budget, a.lead)
-            print(f"stagger: slot {slots[-1]} began after {a.lead} steps, prefilled in {chunks} chunks of <= {a.budget}",
-                  flush=True)
+            o, chunks, mixed = stagger(e, slots, pr, a.gen, a.budget, a.lead)
+            print(f"stagger: slot {slots[-1]} began after {a.lead} steps, prefilled in {chunks} chunks of <= {a.budget} "
+                  f"({mixed} beside the others' steps)", flush=True)
+            if mixed < 2:
+                print(f"stagger: fewer than 2 chunks beside the others' steps ({len(pr[-1])} prompt tokens, --budget "
+                      f"{a.budget}): the chunking proves nothing", flush=True)
+                bad += 1
             bad += sum(compare(f"prompt {i}: slot {slots[i]} staggered vs solo", o[slots[i]], ref[i]) for i in range(a.n))
     if a.what in ("speed", "all"):
         for n in range(a.nmin, a.n + 1):
             slots = list(range(n))
             gen(e, slots, prompts(n, lambda i: f" (variant {100 + i})"), 32, temp=a.temp)  # (warm-up: clocks up)
             for rep in range(a.reps):
-                o, t = gen(e, slots, prompts(n, lambda i: f" (take {200 + 10 * rep + i})"), a.gen, temp=a.temp)
+                o, t, _ = gen(e, slots, prompts(n, lambda i: f" (take {200 + 10 * rep + i})"), a.gen, temp=a.temp)
                 tot = sum(len(v) for v in o.values())
                 h = hashlib.sha1(repr(sorted(o.items())).encode()).hexdigest()[:10]
                 print(f"speed n={n}: {tot} tokens in {t:.2f} s of steps = {tot / t:.1f} tok/s total, {tot / t / n:.1f} per slot "

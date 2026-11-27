@@ -206,12 +206,15 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   every output to equal the reference's (`make gate MK_MODEL=<gguf> GATE_ARGS="--ref <dir>"` builds first). It runs
   `make check`, the exactness checks below, MK_EXACT=1 with a prefill cap below two staging slots on q8_0, D and F, sampled CLI runs at
   0 and 7 drafts (with a presence penalty and a draft-chain policy), the four bench prompts' greedy ids at 0, 4 and 7
-  drafts, parallel slots against solo runs (`bench/slots_bench.py`: 4 and 2 slots, the MTP window, a slot prefilled
-  between the others' steps) and their sampled outputs, the C API checks (`scripts/capi_checks.py`: errors, roll-backs,
+  drafts (the drafted runs must draft; with `--model2` on it too), parallel slots against solo runs
+  (`bench/slots_bench.py`: 4 and 2 slots with a prefix reuse that must reuse, 4 slots as `--agents` runs them on
+  3.8k-5.7k-token prompts with the MTP window engaged, a 5.7k-token prompt prefilled in 256-token chunks between the
+  others' steps) and their sampled outputs, the C API checks (`scripts/capi_checks.py`: errors, roll-backs,
   out-of-memory kept inside the free VRAM, the state after a resume, a branch, a park and a side request, bitwise
   against a fresh prefill on q8_0, D, F and with `MK_KV_WIN=1024`, a step right after a restore from a park or a side
   request refused until a prefill, and an `MK_EXACT` slot's prompt fed in short chunks keeping its checkpoint), and
-  with `--kld-ref <file>` the KL report against llama.cpp, q8_0, D and F;
+  with `--kld-ref <file>` the KL reports against llama.cpp within bounds (q8_0; D inside its window, which must be
+  q8_0's report; D and F past a 640-position window);
   `--model2 <gguf>` adds a second model. Each check prints ok / FAIL / skip (the C API leg skips when none of its cases
   can run); the exit status is 1 if one failed, 2 for bad arguments, a stale build or an `--out` that holds a recorded
   reference. A reference is kept only if all its own checks passed, and holds for the GPU, driver, model files and

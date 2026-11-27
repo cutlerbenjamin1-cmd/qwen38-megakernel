@@ -10,17 +10,20 @@
 # Options: --out DIR (default gate-out; --record writes to its DIR), --legs LIST (default: all, see LEGS), --model2 <gguf>
 # (a second model: one more greedy run and the 4-slot checks), --kld-ref FILE (tools/llama_ref's reference: the kld leg),
 # --capi FILE (default scripts/capi_checks.py) and --capi-cases "CASE ..." (default: the script's own), --python PY (with
-# jinja2 for the server checks; default python3), --port N (the server checks, default 18190), --timeout S (per run).
+# jinja2 for the server checks; default python3), --port N (the server checks, default 18190), --timeout S (per run),
+# --kld-max-kl X / --kld-min-top P (the kld leg's bounds on mean KL and top-token agreement %, with or without --ref;
+# defaults 0.002 / 98.0, for the gate's 13-sequence reference: 0.0011 - 0.0012 / 98.7% on q8_0, D and F).
 set -uo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 LEGS_ALL="benches exactness pfcap cli tinv slots capi kld"
 MODEL=${MK_MODEL:-}; MODEL2=; REF=; REC=; O=gate-out; LEGS=$LEGS_ALL; KLD_REF=; PY=python3; PORT=18190; TO=1800
+KLD_MAX_KL=0.002; KLD_MIN_TOP=98.0
 CAPI=$REPO/scripts/capi_checks.py; CAPI_CASES=; ENV_DIFF=
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2; }
 die() { echo "gate: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
     case $1 in
-        -m|--model|--model2|--record|--ref|--out|--legs|--kld-ref|--capi|--capi-cases|--python|--port|--timeout)
+        -m|--model|--model2|--record|--ref|--out|--legs|--kld-ref|--capi|--capi-cases|--python|--port|--timeout|--kld-max-kl|--kld-min-top)
             [ $# -ge 2 ] || die "option $1 needs a value" ;;
     esac
     case $1 in
@@ -36,6 +39,8 @@ while [ $# -gt 0 ]; do
         --python) PY=$2; shift 2 ;;
         --port) PORT=$2; shift 2 ;;
         --timeout) TO=$2; shift 2 ;;
+        --kld-max-kl) KLD_MAX_KL=$2; shift 2 ;;
+        --kld-min-top) KLD_MIN_TOP=$2; shift 2 ;;
         -h|--help) usage ;;
         *) echo "unknown option $1"; usage ;;
     esac
@@ -105,9 +110,11 @@ ok() { echo "ok   $*"; NOK=$((NOK + 1)); }
 fail() { echo "FAIL $*"; NFAIL=$((NFAIL + 1)); FAILED="$FAILED ${1%%:*}"; }
 skip() { echo "skip $*"; NSKIP=$((NSKIP + 1)); }
 [ -z "$ENV_DIFF" ] || fail "env: the inherited MK_* variables differ from the reference's: $ENV_DIFF"
-# ref <name> <file>: with --ref, the file must equal the reference's file of the same path. A check the reference did
-# not run (its leg not recorded, or no such file in a PASS reference: recorded without --model2 / --kld-ref) is a skip.
+# ref <name> <file>: the file must not be empty, and with --ref it must equal the reference's file of the same path. A
+# check the reference did not run (its leg not recorded, or no such file in a PASS reference: recorded without --model2 /
+# --kld-ref) is a skip.
 ref() {
+    [ -s "$2" ] || { fail "$1: empty output (${2#"$O"/})"; return; }
     [ -n "$REF" ] || return 0
     local rel=${2#"$O"/} leg=${2#"$O"/}; leg=${leg%%/*}
     if ! grep -q "^legs:.*\b$leg\b" "$REF/MANIFEST"; then skip "$1 reference: NOTE: leg $leg not recorded"
@@ -118,11 +125,15 @@ ref() {
 run() { timeout -s KILL "$TO" "$@" < /dev/null; }
 
 # the kernel benches' self-checks, no model (Makefile `check`: what each covers is noted there)
+# (attn_bench's HASH lines: its outputs on fixed random data, which with --ref must equal the reference build's bit for bit)
 leg_benches() {
     make -C "$REPO" check > "$O/benches/make_check.log" 2>&1
     local rc=$?
     grep -E 'CHECK|FAIL|T must|rror' "$O/benches/make_check.log" | sed 's/^/   /' | head -20
     [ $rc = 0 ] && ok "benches: make check" || fail "benches: make check exit $rc (benches/make_check.log)"
+    grep '^HASH ' "$O/benches/make_check.log" > "$O/benches/attn_hash.txt"
+    if [ $rc = 0 ] && [ -s "$O/benches/attn_hash.txt" ]; then ref "benches attn_bench outputs ($(wc -l < "$O/benches/attn_hash.txt") configs)" "$O/benches/attn_hash.txt"
+    elif [ $rc = 0 ]; then fail "benches: no attn_bench HASH line in benches/make_check.log"; fi
 }
 
 # README's exact-output claims (scripts/exactness.py), and with --ref every result equal to the reference's run
@@ -181,7 +192,8 @@ leg_cli() {
         run "${X[@]}" "$@" > "$d/$k.out" 2> "$d/$k.err"
         local rc=$?
         if [ $rc != 0 ] || ! grep -q '^IDS:' "$d/$k.out"; then fail "cli $k: exit $rc / no ids (cli/$k.err)"; return; fi
-        ok "cli $k: $(grep -ho 'decode .*' "$d/$k.err" | tail -1)"
+        if [ -n "$REF" ]; then ok "cli $k: $(grep -ho 'decode .*' "$d/$k.err" | tail -1)"
+        else skip "cli $k: ran, a reference check: compared only with --ref ($(grep -ho 'decode .*' "$d/$k.err" | tail -1))"; fi
         ref "cli $k" "$d/$k.out"
     }
     one smp_d0 -m "$MODEL" -d 0 "${S[@]}"
@@ -195,31 +207,42 @@ leg_cli() {
     else fail "cli: -c 262145 not refused (exit $rc, cli/cap.err)"; fi
 }
 
-# greedy ids of the four bench prompts at 0, 4 and 7 drafts on the q8 cache (one process, --batch): identical per prompt
+# greedy ids of the four bench prompts at 0, 4 and 7 drafts on the q8 cache (one process, --batch): identical per prompt,
+# and the 4- and 7-draft runs must have drafted; with --model2 on it too
 leg_tinv() {
-    local d=$O/tinv i k
+    local d=$O/tinv i k mi
     local -a P
     mapfile -t P < <(grep -v '^\s*$' "$REPO/bench/prompts.txt")
-    : > "$d/jobs.txt"
-    for i in 0 1 2 3; do
-        printf '%s' "${P[$i]}" > "$d/prompt_p$i.txt"
-        for k in 0 4 7; do echo "-f '$d/prompt_p$i.txt' -d $k -o '$d/p${i}_d$k'" >> "$d/jobs.txt"; done
-    done
-    run "$BIN" -m "$MODEL" -n 512 --kv q8 -c 8192 --draft-vocab "$DV" --ids --quiet --batch "$d/jobs.txt" > "$d/batch.out" 2> "$d/batch.err" \
-        || { fail "tinv: exit $? (tinv/batch.err)"; return; }
-    for i in 0 1 2 3; do
-        for k in 0 4 7; do grep '^IDS:' "$d/p${i}_d$k.out" > "$d/p${i}_d$k.ids" 2>/dev/null; done
-        if [ -s "$d/p${i}_d0.ids" ] && cmp -s "$d/p${i}_d0.ids" "$d/p${i}_d4.ids" && cmp -s "$d/p${i}_d0.ids" "$d/p${i}_d7.ids"; then
-            ok "tinv p$i: greedy ids identical at 0, 4, 7 drafts ($(grep -ho 'decode.*' "$d/p${i}_d7.err" | tail -1))"
-        else
-            fail "tinv p$i: ids differ between draft depths (or none)"
-        fi
-        ref "tinv p$i" "$d/p${i}_d0.ids"
+    for mi in "" m2_; do
+        local mf=$MODEL
+        if [ -n "$mi" ]; then [ -n "$MODEL2" ] || { skip "tinv m2: no --model2"; continue; }; mf=$MODEL2; fi
+        : > "$d/${mi}jobs.txt"
+        for i in 0 1 2 3; do
+            printf '%s' "${P[$i]}" > "$d/prompt_p$i.txt"
+            for k in 0 4 7; do echo "-f '$d/prompt_p$i.txt' -d $k -o '$d/${mi}p${i}_d$k'" >> "$d/${mi}jobs.txt"; done
+        done
+        run "$BIN" -m "$mf" -n 512 --kv q8 -c 8192 --draft-vocab "$DV" --ids --quiet --batch "$d/${mi}jobs.txt" > "$d/${mi}batch.out" \
+            2> "$d/${mi}batch.err" || { fail "tinv ${mi%_}: exit $? (tinv/${mi}batch.err)"; continue; }
+        for i in 0 1 2 3; do
+            local p=$d/${mi}p$i nd=
+            for k in 0 4 7; do grep '^IDS:' "${p}_d$k.out" > "${p}_d$k.ids" 2>/dev/null; done
+            for k in 4 7; do grep -q 'accepted [0-9]*/[1-9][0-9]* drafts' "${p}_d$k.err" || nd+=" $k"; done
+            if [ -n "$nd" ]; then
+                fail "tinv ${mi}p$i: no drafts at depth$nd (${mi}p${i}_d*.err): nothing is compared"
+            elif [ -s "${p}_d0.ids" ] && cmp -s "${p}_d0.ids" "${p}_d4.ids" && cmp -s "${p}_d0.ids" "${p}_d7.ids"; then
+                ok "tinv ${mi}p$i: greedy ids identical at 0, 4, 7 drafts ($(grep -ho 'decode.*' "${p}_d7.err" | tail -1))"
+            else
+                fail "tinv ${mi}p$i: ids differ between draft depths (or none)"
+            fi
+            ref "tinv ${mi}p$i" "${p}_d0.ids"
+        done
     done
 }
 
-# parallel slots over the C API (bench/slots_bench.py): batched == solo and prefix reuse at 4 and 2 slots, with the MTP
-# window, a slot prefilled between the others' steps; sampled 4 / 2-slot outputs (reference checks)
+# parallel slots over the C API (bench/slots_bench.py): batched == solo and prefix reuse (the repeat must reuse) at 4 and
+# 2 slots; at 4 slots as `--agents` runs them (MK_EXACT=1, MK_PF_CAP=1024) on the 3.8k-5.7k-token prompts with an MTP
+# window of 1024 positions, which they pass; a slot's 5.7k-token prompt prefilled in 256-token chunks between the others'
+# steps (MK_EXACT=1; the served MK_PF_MIX chunk); sampled 4 / 2-slot outputs (reference checks)
 leg_slots() {
     local d=$O/slots m
     sb() { # name, "VAR=value ..." or "", then slots_bench.py's arguments
@@ -228,20 +251,23 @@ leg_slots() {
         # shellcheck disable=SC2086
         env $e timeout -s KILL "$TO" "$PY" "$REPO/bench/slots_bench.py" "$@" --lib "$LIB" > "$d/$k.out" 2>&1 < /dev/null
     }
-    same_as_solo() { # name, env, model, slot count or "stagger"
-        local mode=exact n=$4
+    same_as_solo() { # name, env, model, slot count or "stagger", then more slots_bench.py arguments
+        local k=$1 e=$2 m=$3 mode=exact n=$4
         [ "$4" = stagger ] && mode=stagger && n=4
-        if sb "$1" "$2" "$3" $mode --n $n --draft 7; then ok "slots $1: $(grep -c IDENTICAL "$d/$1.out") IDENTICAL"
-        else fail "slots $1: $(grep -h RESULT "$d/$1.out") (slots/$1.out)"; fi
+        shift 4
+        if sb "$k" "$e" "$m" $mode --n $n --draft 7 "$@"; then
+            ok "slots $k: $(grep -c IDENTICAL "$d/$k.out") IDENTICAL$(grep -ho ', prefilled in .*' "$d/$k.out" | head -1)"
+        else fail "slots $k: $(grep -h RESULT "$d/$k.out") (slots/$k.out)"; fi
     }
     same_as_solo exact4 "" "$MODEL" 4
     same_as_solo exact2 "" "$MODEL" 2
-    same_as_solo exact4_win MK_MTP_WIN=4096 "$MODEL" 4
-    same_as_solo stagger MK_EXACT=1 "$MODEL" stagger
+    same_as_solo exact4_win "MK_EXACT=1 MK_PF_CAP=1024 MK_MTP_WIN=1024" "$MODEL" 4 --long
+    same_as_solo stagger MK_EXACT=1 "$MODEL" stagger --long --budget 256
     for m in 4 2; do
         if sb "speed$m" "" "$MODEL" speed --n $m --nmin $m --draft 7 --temp 0.6; then
             grep -ho '\[outputs [0-9a-f]*\]' "$d/speed$m.out" > "$d/speed$m.hash"
-            ok "slots speed$m: $(grep -ho '[0-9.]* tok/s total' "$d/speed$m.out") $(cat "$d/speed$m.hash")"
+            if [ -n "$REF" ]; then ok "slots speed$m: $(grep -ho '[0-9.]* tok/s total' "$d/speed$m.out") $(cat "$d/speed$m.hash")"
+            else skip "slots speed$m: ran, a reference check: compared only with --ref ($(grep -ho '[0-9.]* tok/s total' "$d/speed$m.out"))"; fi
             ref "slots speed$m outputs" "$d/speed$m.hash"
         else
             fail "slots speed$m: exit $? (slots/speed$m.out)"
@@ -278,20 +304,38 @@ leg_capi() {
     else ok "capi: every case that PASSed in the reference ran here$([ -z "$gone" ] || echo " (--capi-cases; not run here:$gone)")"; fi
 }
 
-# accuracy against llama.cpp (qwen38_mk --kld): the report itself is checked against the reference's
+# accuracy against llama.cpp (qwen38_mk --kld): each report within --kld-max-kl / --kld-min-top and, with --ref, equal to
+# the reference's. The reference's sequences are ~2k tokens: inside preset D's 2,048-position 8-bit window, so D's report
+# there must be q8_0's (README); D and F with MK_KV_WIN=640 (the smallest step: the last 641..1280 positions at 8 bits)
+# read their 6 / 5-bit rows for most keys, so those reports must differ from q8_0's
 leg_kld() {
     [ -n "$KLD_REF" ] || { skip "kld: no --kld-ref"; return; }
     local d=$O/kld
-    run "$BIN" -m "$MODEL" --kld "$KLD_REF" --score-path mixed --kv q8 > "$d/kld.out" 2> "$d/kld.err" || { fail "kld: exit $? (kld/kld.err)"; return; }
-    ok "kld: $(grep -h 'top token agrees' "$d/kld.out" | tr -s ' ') / $(grep -h 'KL(ref' "$d/kld.out" | grep -o 'mean [0-9.]*' | head -1)"
-    ref "kld report" "$d/kld.out"
+    kld_one() { # name, VAR=value ...
+        local k=$1
+        shift
+        env "$@" timeout -s KILL "$TO" "$BIN" -m "$MODEL" --kld "$KLD_REF" --score-path mixed --kv q8 > "$d/$k.out" 2> "$d/$k.err" < /dev/null \
+            || { fail "${k/_/ }: exit $? (kld/$k.err)"; return 1; }
+        local top kl
+        top=$(sed -n 's/^top token agrees .*(\([0-9.]*\)%).*/\1/p' "$d/$k.out"); kl=$(sed -n 's/^KL(ref.* mean \([0-9.]*\) .*/\1/p' "$d/$k.out")
+        if [ -n "$top" ] && [ -n "$kl" ] && awk -v t="$top" -v l="$kl" -v mt="$KLD_MIN_TOP" -v ml="$KLD_MAX_KL" 'BEGIN { exit !(t >= mt && l <= ml) }'; then
+            ok "${k/_/ }: top token agrees $top% / mean KL $kl (bounds >= $KLD_MIN_TOP% / <= $KLD_MAX_KL)"
+        else
+            fail "${k/_/ }: top token agrees ${top:-?}% / mean KL ${kl:-?}: outside >= $KLD_MIN_TOP% / <= $KLD_MAX_KL (kld/$k.out)"
+        fi
+        ref "${k/_/ } report" "$d/$k.out"
+    }
+    kld_one kld || return
+    kld_one kld_D "MK_KV=K*=6,V*=5" MK_KV_WIN=2048 || return
+    if cmp -s "$d/kld.out" "$d/kld_D.out"; then ok "kld D: inside its 8-bit window, the report is q8_0's"
+    else fail "kld D: inside its 8-bit window, the report differs from q8_0's (kld/kld_D.out)"; fi
     local k
-    for k in "D K*=6,V*=5" "F K*=5r,V*=5"; do
+    for k in "D640 K*=6,V*=5" "F640 K*=5r,V*=5"; do
         set -- $k
-        env "MK_KV=$2" MK_KV_WIN=2048 timeout -s KILL "$TO" "$BIN" -m "$MODEL" --kld "$KLD_REF" --score-path mixed --kv q8 > "$d/kld_$1.out" 2> "$d/kld_$1.err" < /dev/null \
-            || { fail "kld $1: exit $? (kld/kld_$1.err)"; return; }
-        ok "kld $1: $(grep -h 'top token agrees' "$d/kld_$1.out" | tr -s ' ') / $(grep -h 'KL(ref' "$d/kld_$1.out" | grep -o 'mean [0-9.]*' | head -1)"
-        ref "kld report $1" "$d/kld_$1.out"
+        kld_one "kld_$1" "MK_KV=$2" MK_KV_WIN=640 || return
+        if ! grep -q 'KV recent window: the last 641\.\.1280 positions' "$d/kld_$1.err"; then fail "kld $1: no 641..1280-position window in kld/kld_$1.err"
+        elif cmp -s "$d/kld.out" "$d/kld_$1.out"; then fail "kld $1: the report is q8_0's: no low-bit row was read"
+        else ok "kld $1: past the window (641..1280 positions at 8 bits), the report differs from q8_0's"; fi
     done
 }
 
