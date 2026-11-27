@@ -14,7 +14,10 @@ sent fresh.
 ## What every client needs
 
 - **Base URL:** `http://127.0.0.1:8080/v1` with the launchers' default port; Claude Code takes it without `/v1`.
-- **API key:** any non-empty value; the server checks none.
+- **API key:** any non-empty value, or the server's key when it runs with one (`--api-key`). Set it in the client's own
+  key setting or variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `MK_CLIENT_KEY` in the configs below, a name only
+  the client reads), not in `MK_API_KEY`: that is the server's variable, so a shell that exports it for a client starts
+  the server with that value as its key (and, with `--host 0.0.0.0`, without the warning that it has none).
 - **Model id:** the GGUF's file name, as `GET /v1/models` reports it (`Qwen3.8-27B-UD-Q4_K_XL.gguf` below). The server
   serves one model and does not check the `model` field, but clients look the id up in their own model tables and find
   nothing, so:
@@ -50,7 +53,7 @@ Tested: 2.1.306. Route: `POST /v1/messages` (streamed, `?beta=true`) and
 
 ```sh
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8080          # no /v1
-export ANTHROPIC_API_KEY=sk-local                        # any value
+export ANTHROPIC_API_KEY=sk-local                        # any value (or the server's --api-key)
 export ANTHROPIC_MODEL=Qwen3.8-27B-UD-Q4_K_XL.gguf
 export ANTHROPIC_SMALL_FAST_MODEL=$ANTHROPIC_MODEL
 export ANTHROPIC_DEFAULT_HAIKU_MODEL=$ANTHROPIC_MODEL
@@ -99,7 +102,7 @@ show_raw_agent_reasoning = true    # show the thinking (not in exec --json outpu
 name = "qwen38-megakernel"
 base_url = "http://127.0.0.1:8080/v1"
 wire_api = "responses"
-env_key = "MK_API_KEY"             # set MK_API_KEY to any value
+env_key = "MK_CLIENT_KEY"          # the variable Codex reads its key from: set it to any value
 ```
 
 - **Needed:** the provider block with `wire_api = "responses"`.
@@ -166,7 +169,7 @@ In `~/.pi/agent/models.json`:
     "mk": {
       "baseUrl": "http://127.0.0.1:8080/v1",
       "api": "openai-completions",
-      "apiKey": "$MK_API_KEY",
+      "apiKey": "$MK_CLIENT_KEY",
       "models": [
         {
           "id": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -206,7 +209,7 @@ In `~/.dsh/cordis.patch.yml`:
     providers:
       mk:
         displayName: Qwen3.8 megakernel
-        apiKeyEnv: MK_API_KEY
+        apiKeyEnv: MK_CLIENT_KEY
         api: openai-completions
         baseURL: http://127.0.0.1:8080/v1
         models:
@@ -240,7 +243,7 @@ In `~/.dsh/cordis.patch.yml`:
 Tested: v0.98.1. Route: chat completions, streamed.
 
 ```sh
-crush provider add mk --type openai-compat --base-url "http://127.0.0.1:8080/v1" --api-key "$MK_API_KEY"
+crush provider add mk --type openai-compat --base-url "http://127.0.0.1:8080/v1" --api-key "$MK_CLIENT_KEY"
 crush model add mk/Qwen3.8-27B-UD-Q4_K_XL.gguf --name "Qwen3.8-27B (megakernel)" --context-window 120000 \
     --default-max-tokens 32768 --supports-images true
 ```
@@ -315,7 +318,7 @@ model:
 providers:
   mk:
     api: http://127.0.0.1:8080/v1
-    api_key: ${MK_API_KEY}
+    api_key: ${MK_CLIENT_KEY}
     discover_models: false
 auxiliary:
   title_generation:

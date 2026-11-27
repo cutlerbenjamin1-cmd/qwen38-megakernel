@@ -34,7 +34,8 @@ There are four layers. Each one passes its settings down to the next:
    when the model loads. The server's `--exact-reuse` works by setting `MK_EXACT=1` for it.
 
 A running server shows what it uses in its `/props` reply: the build's commit and `MKFLAGS` (`build_info`), the
-resolved server settings, and every `MK_*` variable of its environment (`engine.env`).
+resolved server settings, and the `MK_*` variables below that its environment sets (`engine.env`; paths as file names,
+`MK_API_KEY` as `(set)`, names the server, engine and launchers do not read are left out).
 
 Two columns appear in most tables:
 
@@ -730,8 +731,8 @@ code:
 | `_CRT_SECURE_NO_WARNINGS`, `_CRT_NONSTDC_NO_WARNINGS` | MSVC warning switches in `build.ps1` |
 | `NVFLAGS`, `VISION_INC`, `VISION_LIBS`, `VIT_OBJ`, `VIT_DEF` | Makefile internals ([Make and build.ps1 variables](#make-and-buildps1-variables)) |
 
-`MK_API_KEY` in the client examples is only the variable a client (Codex) reads its API key from: the server checks
-no keys.
+`MK_CLIENT_KEY` in the client examples ([CLIENTS.md](CLIENTS.md)) is only the variable those clients read their API key
+from; the server does not read it. `MK_API_KEY` is the server's own key (`--api-key`): do not set it for a client.
 
 Fixed in the server: at most 64 stop strings per request of at most 1024 characters each; a video's ffmpeg decode
 stops after 300 s; the sampling defaults for fields a request leaves out are Unsloth's thinking-mode preset for Qwen3.8

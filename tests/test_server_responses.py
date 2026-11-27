@@ -247,6 +247,23 @@ class RequestMappingTests(unittest.TestCase):
             with self.assertRaises(mk.BadRequest):
                 mk.responses_to_chat({"model": "m", "input": [item, user, item, user]})
 
+    def test_reasoning_budget_charges_a_failing_stream(self) -> None:
+        # a stream whose Adler-32 trailer is bad fails after inflating: it still spends what it inflated, so items that
+        # each inflate to most of the budget and then fail cannot repeat that work without end
+        mk = self.mk
+        with mock.patch.object(mk, "REASONING_MAX_BYTES", 1 << 20):
+            z = zlib.compress(b"\0" * (6 << 17))  # (0.75 of the budget)
+            bad = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "S"}],
+                   "encrypted_content": mk.RESP_REASONING + base64.b64encode(z[:-1] + bytes([z[-1] ^ 1])).decode()}
+            user = {"type": "message", "role": "user", "content": "hi"}
+            chat, _ = mk.responses_to_chat({"model": "m", "input": [bad, user]})
+            self.assertEqual(chat["messages"][0]["reasoning_content"], "S")  # (the summary, as before)
+            with self.assertRaises(mk.BadRequest):
+                mk.responses_to_chat({"model": "m", "input": [bad, user, bad, user]})
+            budget = [1 << 20]
+            self.assertIsNone(mk.reasoning_open(bad["encrypted_content"], budget))
+            self.assertLessEqual(budget[0], (1 << 20) - (6 << 17))
+
     def test_gguf_text_limits(self) -> None:
         mk = self.mk
 

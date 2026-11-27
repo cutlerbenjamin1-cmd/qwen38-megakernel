@@ -418,6 +418,119 @@ class TextPartTests(_HttpCase):
                    {"max_output_tokens": 2, "input": [{"type": "message", "role": "user", "content": parts}]})
 
 
+class RequestTypeTests(_HttpCase):
+    """a field of the wrong type is a 400, never a 500 (a sweep of odd values over valid chat, Anthropic and Responses
+    bodies through what a generation request runs before the engine), and the count routes refuse what the generation
+    routes refuse"""
+
+    CHAT = {"model": "m", "max_tokens": 5, "temperature": 0.5, "stop": ["x"], "modalities": ["text"], "tools": TOOLS,
+            "tool_choice": "auto", "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True},
+            "messages": [{"role": "system", "content": "S"}, {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                         {"role": "assistant", "content": "", "reasoning_content": "r", "tool_calls": [{
+                             "id": "c", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a"}'}}]},
+                         {"role": "tool", "tool_call_id": "c", "content": "r"}]}
+    ANTHROPIC = {"model": "m", "max_tokens": 5, "system": [{"type": "text", "text": "S"}], "stop_sequences": ["x"],
+                 "thinking": {"type": "enabled", "budget_tokens": 100}, "output_config": {"effort": "low"},
+                 "tool_choice": {"type": "auto"}, "chat_template_kwargs": {"preserve_thinking": True},
+                 "tools": [{"name": "read_file", "description": "d", "input_schema": {"type": "object"}}],
+                 "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                              {"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}, {
+                                  "type": "tool_use", "id": "t", "name": "read_file", "input": {"path": "a"}}]},
+                              {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "r"}]}]}
+    RESPONSES = {"model": "m", "instructions": "S", "max_output_tokens": 5, "tool_choice": "auto",
+                 "reasoning": {"effort": "low", "summary": "auto"}, "text": {"format": {"type": "text"}},
+                 "include": ["reasoning.encrypted_content"], "chat_template_kwargs": {},
+                 "tools": [{"type": "function", "name": "read_file", "parameters": {"type": "object"}},
+                           {"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "spawn"}]}],
+                 "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                           {"type": "reasoning", "summary": [{"type": "summary_text", "text": "s"}]},
+                           {"type": "function_call", "call_id": "c", "name": "read_file", "arguments": "{}"},
+                           {"type": "function_call_output", "call_id": "c", "output": "r"}]}
+    ODD = (None, True, False, 0, 1, -1, 2.5, 2 ** 70, float("nan"), float("inf"), "", "x", [], [1], ["x"], [None], [[]],
+           [{}], {}, {"type": 5}, {"a": [1]})
+    FIELDS = ("audio", "modalities", "n", "logprobs", "top_logprobs", "logit_bias", "response_format", "samplers", "id_slot",
+              "t_max_predict_ms", "reasoning_format", "seed", "top_k", "top_p", "min_p", "presence_penalty",
+              "frequency_penalty", "repetition_penalty", "parallel_tool_calls", "output_config", "thinking", "text",
+              "reasoning", "include", "previous_response_id", "stream", "metadata", "mcp_servers", "system")
+
+    def pipeline(self, srv, kind, body):
+        mk = self.mk
+        chat = (mk.anthropic_to_chat(body, []) if kind == "anthropic" else mk.responses_to_chat(body, [])[0]
+                if kind == "responses" else body)
+        mk.check_params(chat)
+        srv.render(chat)
+        srv.sampling_params(chat)
+        mk.stop_strings(chat.get("stop"))
+
+    @staticmethod
+    def paths(x, at=()):
+        """every key / index path into x (3 levels)"""
+        items = x.items() if isinstance(x, dict) else enumerate(x) if isinstance(x, list) else ()
+        for k, v in items:
+            yield at + (k,)
+            if len(at) < 3:
+                yield from RequestTypeTests.paths(v, at + (k,))
+
+    def test_odd_values_are_400s(self) -> None:
+        srv = base_srv = self.serve(_ScriptEngine(["ok"]))[0]
+        srv.template = self.mk.make_template((ROOT / "tests" / "templates" / "qwen38_unsloth.jinja").read_text(encoding="utf-8"))
+        fails, n = [], 0
+        for kind, valid in (("chat", self.CHAT), ("anthropic", self.ANTHROPIC), ("responses", self.RESPONSES)):
+            self.pipeline(base_srv, kind, json.loads(json.dumps(valid)))
+            for path in list(self.paths(valid)) + [(k,) for k in self.FIELDS]:
+                for v in self.ODD:
+                    body = json.loads(json.dumps(valid))
+                    at = body
+                    for k in path[:-1]:
+                        at = at[k]
+                    at[path[-1]] = v
+                    n += 1
+                    try:
+                        self.pipeline(srv, kind, body)
+                    except self.mk.BadRequest:
+                        pass
+                    except Exception as e:  # noqa: BLE001
+                        fails.append((kind, path, v, f"{type(e).__name__}: {e}"))
+        self.assertGreater(n, 3000)
+        self.assertEqual(fails, [])
+
+    def test_the_four_fields_over_http(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        user = [{"role": "user", "content": "hi"}]
+        for path, body, field in (
+                ("/v1/chat/completions", {"messages": user, "modalities": True}, "modalities"),
+                ("/v1/messages", {"max_tokens": 5, "messages": user, "output_config": {"effort": []}}, "effort"),
+                ("/v1/messages", {"max_tokens": 5, "messages": user, "chat_template_kwargs": "x"}, "chat_template_kwargs"),
+                ("/v1/responses", {"input": "hi", "tools": [{"type": "namespace", "name": "n", "tools": 1}]}, "namespace")):
+            status, data = _post(http_.port, path, body)
+            self.assertEqual(status, 400, data)
+            self.assertIn(field, data.decode())
+        self.assertEqual(srv.counters()["requests_failed"], 0)
+
+    def test_count_routes_refuse_what_generation_refuses(self) -> None:
+        _, http_ = self.serve(_ScriptEngine(["ok"]))
+        user = [{"role": "user", "content": "hi"}]
+        cases = {("/v1/chat/completions", "/v1/chat/completions/input_tokens"): [
+                     {"messages": user, "n": 2}, {"messages": user, "logprobs": True}, {"messages": user, "tools": {}},
+                     {"messages": user, "chat_template_kwargs": []}, {"messages": user, "modalities": 1}],
+                 ("/v1/messages", "/v1/messages/count_tokens"): [
+                     {"max_tokens": 5, "messages": user, "tools": [{"name": "t", "input_schema": "oops"}]},
+                     {"max_tokens": 5, "messages": user, "tool_choice": {"type": "any"}},
+                     {"max_tokens": 5, "messages": user, "chat_template_kwargs": []},
+                     {"max_tokens": 5, "messages": user, "output_config": {"effort": {}}}],
+                 ("/v1/responses", "/v1/responses/input_tokens"): [
+                     {"input": "hi", "top_logprobs": 3}, {"input": "hi", "chat_template_kwargs": []},
+                     {"input": "hi", "text": {"format": {"type": "json_object"}}}, {"input": "hi", "tool_choice": "required"},
+                     {"input": "hi", "tools": [{"type": "namespace", "name": "n", "tools": True}]}]}
+        for (gen, count), bodies in cases.items():
+            for body in bodies:
+                self.assertEqual(_post(http_.port, gen, body)[0], 400, (gen, body))
+                status, data = _post(http_.port, count, body)
+                self.assertEqual(status, 400, (count, body, data))
+            ok = {"input": "hi"} if "responses" in gen else {"max_tokens": 5, "messages": user}
+            self.assertEqual(_post(http_.port, count, ok)[0], 200)
+
+
 class CutCharacterTests(_HttpCase):
     """a reply cut by max_tokens inside a character whose bytes span tokens (byte-fallback pieces) ends before that
     character: no U+FFFD for bytes the model never finished"""

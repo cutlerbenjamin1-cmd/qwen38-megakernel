@@ -2,6 +2,7 @@
 import json
 import math
 import re
+import secrets
 import uuid
 
 from mk_errors import BadRequest
@@ -11,9 +12,15 @@ from mk_media import VIDEO_PARTS, image_bytes, video_bytes
 MEDIA_MARKER = "<__media__>"  # llama-server's (mtmd_default_marker)
 
 
-def normalize_messages(messages, media=None, notes=None):
+def request_marker():
+    """a request's own media marker, which no text of the request can hold (text that reads MEDIA_MARKER stays text);
+    private-use characters at its ends, so no control-text edge or trim reaches into it"""
+    return f"\U000F0000{secrets.token_hex(16)}\U000F0000"
+
+
+def normalize_messages(messages, media=None, notes=None, marker=MEDIA_MARKER):
     """media (a list: the server has a vision encoder): image_url parts and video parts (input_video / video_url)
-    become MEDIA_MARKER and their file bytes are appended to media in order (videos as VideoBytes). A part list is
+    become marker and their file bytes are appended to media in order (videos as VideoBytes). A part list is
     flattened to one string as llama-server does (text parts joined by newlines, no newline next to an image or
     video), so the prompt around each is llama-server's; text parts are not run together. notes: gets (key, message)
     for what was converted (the console's one-time warnings)"""
@@ -40,12 +47,12 @@ def normalize_messages(messages, media=None, notes=None):
             for part in content:
                 if part.get("type") in VIDEO_PARTS:
                     media.append(video_bytes(part))
-                    pieces.append(MEDIA_MARKER)
+                    pieces.append(marker)
                     any_text, after_media = True, True
                 elif part.get("type") == "image_url":
                     iu = part.get("image_url")
                     media.append(image_bytes(iu.get("url") if isinstance(iu, dict) else iu))
-                    pieces.append(MEDIA_MARKER)
+                    pieces.append(marker)
                     any_text, after_media = True, True
                 else:
                     if not after_media and any_text:
@@ -448,6 +455,8 @@ def check_params(body):
         bad("functions", "the legacy function-calling fields are not supported: use tools")
     if body.get("ignore_eos"):
         bad("ignore_eos", "not supported by the megakernel")
+    if body.get("modalities") is not None and not isinstance(body["modalities"], list):
+        bad("modalities", "an array of strings")
     if body.get("audio") or "audio" in (body.get("modalities") or []):
         bad("audio", "audio output is not supported")
     if body.get("add_generation_prompt") is False or body.get("continue_final_message"):
