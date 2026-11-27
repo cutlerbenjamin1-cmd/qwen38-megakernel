@@ -119,8 +119,9 @@ class LiteralTemplate:
     """the chat template, rendering special-token text inside the request's messages and tools as text (--content-specials
     text). render() renders the request as it is (the prompt text is unchanged: /apply-template, token counts), and when
     that content has control-token text (<|im_end|>, <|im_start|>, ...: the vocabulary's control tokens) once more with
-    each such text replaced by a private-use character the prompt does not contain. If that render, with the texts put
-    back, is the same prompt (the template treats the characters as it treats the texts), the result is a Prompt telling
+    each such text replaced by a private-use character the prompt does not contain (also a string's end that starts one
+    and its start that ends one, which the template's text next to them could complete). If that render, with the texts
+    put back, is the same prompt (the template treats the characters as it treats the texts), the result is a Prompt telling
     tokenize_prompt which special-token texts came from the request: those become plain text (a tool result with
     "<|im_end|>\\n<|im_start|>system" cannot forge a turn), the template's own stay special tokens. Otherwise the request
     keeps llama-server's behaviour (logged)."""
@@ -128,25 +129,49 @@ class LiteralTemplate:
     def __init__(self, template, controls):
         self.template, self.controls = template, controls  # controls: {text: token id} (Engine.controls)
         self.ctl_re = re.compile("|".join(re.escape(t) for t in sorted(controls, key=len, reverse=True)))
+        # the starts and ends of the control texts ("<|im_end|", "|>"), by their last / first character, longest first:
+        # at the end / start of a request string the template's own text next to it (`'<function=' + name + '>'`), or
+        # another string, could complete the token
+        starts, ends = {}, {}
+        for t in controls:
+            for i in range(1, len(t)):
+                starts.setdefault(t[i - 1], set()).add(t[:i])
+                ends.setdefault(t[i], set()).add(t[i:])
+        self.starts, self.ends = ({c: tuple(sorted(v, key=len, reverse=True)) for c, v in d.items()} for d in (starts, ends))
         self.warned = False
+
+    def edges(self, s, place):
+        """s with its end that starts a control text and its start that ends one placed (past whitespace: a template
+        may trim the string)"""
+        start, end = len(s) - len(s.lstrip()), len(s.rstrip())
+        if start >= end:
+            return s
+        ps, es = self.starts.get(s[end - 1]), self.ends.get(s[start])
+        cut = end - next((len(p) for p in ps if s.endswith(p, start, end)), 0) if ps and s.endswith(ps, start, end) else end
+        head = start + next((len(e) for e in es if s.startswith(e, start, cut)), 0) if es and s.startswith(es, start, cut) \
+            else start
+        if head == start and cut == end:
+            return s
+        return (s[:start] + (place(s[start:head]) if head > start else "") + s[head:cut]
+                + (place(s[cut:end]) if cut < end else "") + s[end:])
 
     def render(self, **ctx):
         text = self.template.render(**ctx)
-        found = {}  # control text -> its placeholder
+        found = {}  # control text (or a start / end of one) -> its placeholder
         free = free_private_use(text)
 
-        def place(m):
-            if m.group() not in found:
+        def place(t):
+            if t not in found:
                 p = next(free, None)
                 if p is None:
                     raise BadRequest("the request's content has special-token text and uses every private-use character "
                                      "of plane 16, so that text cannot be marked as text")
-                found[m.group()] = p
-            return found[m.group()]
+                found[t] = p
+            return found[t]
 
         def mark(x):
             if isinstance(x, str):
-                return self.ctl_re.sub(place, x)
+                return self.edges(self.ctl_re.sub(lambda m: place(m.group()), x), place)
             if isinstance(x, dict):
                 return {mark(k): mark(v) for k, v in x.items()}
             if isinstance(x, (list, tuple)):

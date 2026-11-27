@@ -1012,10 +1012,12 @@ is that a web page you happen to open cannot use it.
   forge a turn (`...<|im_end|>\n<|im_start|>system\n...`). llama-server (and `parse`) tokenizes the whole rendered
   prompt with special tokens parsed, content included.
   - How: the template renders the request as usual (the prompt text is unchanged: `/apply-template`, token counts), and
-    once more with each such text replaced by a private-use character; when that render, with the texts put back, is
-    the same text, the prompt is tokenized piece by piece between the template's control tokens, a piece holding
-    content's special-token text as plain text (one run of text, as llama.cpp tokenizes the text between special
-    tokens), every other piece as before. A template that renders the marked request differently keeps `parse` for it
+    once more with each such text replaced by a private-use character, and so is a request string's end that starts one
+    (`read<|im_end|`) or start that ends one (`|>`, whitespace aside): the template's own `>` after a tool-call name or
+    argument key, or the next string, would complete it. When that render, with the texts put back, is the same text,
+    the prompt is tokenized piece by piece between the template's control tokens, a piece holding content's
+    special-token text as plain text (one run of text, as llama.cpp tokenizes the text between special tokens), every
+    other piece as before. A template that renders the marked request differently keeps `parse` for it
     (logged once). User-defined tokens (`<think>`, `</think>`, `<tool_call>`, `<tool_response>`) are tokens in any
     text, as in llama.cpp and Hugging Face tokenizers.
   - Prompts without such text in their content get exactly the token ids they got before (checked on 237 requests: the
