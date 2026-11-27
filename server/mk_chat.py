@@ -9,6 +9,48 @@ from mk_limits import MAX_STOP, MAX_STOP_LEN
 from mk_media import VIDEO_PARTS, image_bytes, video_bytes
 
 MEDIA_MARKER = "<__media__>"  # llama-server's (mtmd_default_marker)
+SURROGATE = re.compile("[\ud800-\udfff]")  # (in parsed JSON a lone one: json.loads makes a pair one character)
+
+
+def replace_surrogates(value):
+    """(value, n): a JSON value as json.loads made it, with each lone UTF-16 surrogate in its strings and keys replaced
+    by U+FFFD, n of them. Lists and dicts are changed in place (one whose keys change is refilled in its order; two
+    keys that become one keep the last value, as json.loads does), so the value is not held twice; depth first with a
+    stack of iterators: no recursion, however deep it is nested"""
+    if isinstance(value, str):
+        return SURROGATE.subn("\ufffd", value)
+    if not isinstance(value, (dict, list)):
+        return value, 0
+    n, sub, search, stack = 0, SURROGATE.subn, SURROGATE.search, []
+
+    def enter(c):
+        nonlocal n
+        if type(c) is dict:
+            if any(map(search, c)):
+                items = list(c.items())
+                c.clear()
+                for k, v in items:
+                    k, m = sub("\ufffd", k)
+                    n += m
+                    c[k] = v
+            stack.append((c, iter(c.items())))
+        else:
+            stack.append((c, enumerate(c)))
+    enter(value)
+    while stack:
+        node, it = stack[-1]
+        for k, v in it:
+            t = type(v)
+            if t is str:
+                if search(v):
+                    node[k], m = sub("\ufffd", v)
+                    n += m
+            elif (t is list or t is dict) and v:
+                enter(v)  # (its parent's iterator goes on where it stopped)
+                break
+        else:
+            stack.pop()
+    return value, n
 
 
 def normalize_messages(messages, media=None, notes=None):

@@ -18,7 +18,7 @@ from mk_anthropic import (
     ANTHROPIC_ERRORS, anthropic_stop_reason, anthropic_to_chat, anthropic_tool_use, anthropic_usage,
     takes_mid_system,
 )
-from mk_chat import check_params
+from mk_chat import check_params, replace_surrogates
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS
 from mk_gate import BodyBudget, GatedHandler
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
@@ -40,7 +40,6 @@ UNSUPPORTED = {"/completion", "/completions", "/v1/completions", "/v1/responses/
                "/v1/chat/completions/control", "/models", "/v1/streams/lookup", "/tools", "/cors-proxy"}
 # a surrogate in a request body: its JSON escape, or its UTF-8 form (json.loads takes both)
 SURROGATE_RAW = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
-SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def api_shape(path):
@@ -57,14 +56,12 @@ def with_trace(e):
 def fix_surrogates(raw, body):
     """(body, n): the parsed body with each lone UTF-16 surrogate in its keys and strings replaced by U+FFFD (a pair
     is one character by then, untouched), as a JS client's own UTF-8 encoder would (they cut strings inside a pair):
-    text without a UTF-8 form fails the tokenizer and the stream events. raw (the body's bytes) is looked at first"""
+    text without a UTF-8 form fails the tokenizer and the stream events. raw (the body's bytes) is looked at first;
+    the body is changed in place (replace_surrogates): a second copy of it would be memory MK_MAX_INFLIGHT_MB does not
+    count"""
     if not SURROGATE_RAW.search(raw):
         return body, 0
-    try:
-        text, n = SURROGATE.subn("\ufffd", json.dumps(body, ensure_ascii=False))
-        return (json.loads(text) if n else body), n
-    except RecursionError:  # (nested about as deep as json.loads takes: left as it is)
-        return body, 0
+    return replace_surrogates(body)
 
 
 def make_handler(srv):

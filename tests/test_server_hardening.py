@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import types
 import unittest
 from unittest import mock
@@ -653,7 +654,9 @@ class SurrogateTests(_GateCase):
         fix = self.mk.fix_surrogates
         raw = (b'{"a": "x\\udcffy", "\\ud800k": [1, {"b": ["\\ud83d\\ude00", "\\ud83d\\ud83d\\ude00", "\\\\udcff"]}], '
                b'"c": "\xed\xb3\xbf", "d": 1.5}')
-        body, n = fix(raw, json.loads(raw))
+        parsed = json.loads(raw)
+        body, n = fix(raw, parsed)
+        self.assertIs(body, parsed)  # (changed in place: no second copy of the body)
         self.assertEqual(n, 4)
         self.assertEqual(body, {"a": "x\ufffdy", "\ufffdk": [1, {"b": ["\U0001F600", "\ufffd\U0001F600", "\\udcff"]}],
                                 "c": "\ufffd", "d": 1.5})
@@ -662,9 +665,31 @@ class SurrogateTests(_GateCase):
             parsed = json.loads(raw)
             self.assertIs(fix(raw, parsed)[0], parsed)
             self.assertEqual(fix(raw, parsed)[1], 0)
-        lone = json.loads(b'{"a": "\\udcff"}')
-        with mock.patch("json.dumps", side_effect=RecursionError):  # (nested too deep to encode again: as it is)
-            self.assertEqual(fix(b'{"a": "\\udcff"}', lone), (lone, 0))
+        body, n = fix(b'"\\udcff"', {"\ud800": 1, "\udfff": {"x": "\udcff"}, "k": [2]})
+        self.assertEqual((body, n), ({"\ufffd": {"x": "\ufffd"}, "k": [2]}, 3))  # (two keys become one: the last value)
+        # nested deeper than json.dumps goes (it recurses: the body was left as it was, a 500 later)
+        deep = "\udcff"
+        for i in range(100000):
+            deep = [deep] if i % 2 else {"\ud800": deep}
+        body, n = fix(b'"\\udcff"', {"x": deep})
+        self.assertEqual(n, 50001)
+        node = body["x"]
+        while not isinstance(node, str):
+            node = node[0] if isinstance(node, list) else node["\ufffd"]
+        self.assertEqual(node, "\ufffd")
+
+    def test_fix_surrogates_holds_no_second_copy(self) -> None:
+        # (the body was serialized and parsed again: about as much memory as the parse, which MK_MAX_INFLIGHT_MB does not
+        # count; 24 bytes per body byte for [[],[],...])
+        raw = b'{"c": "\\ud800", "x": [' + b"[]," * 700000 + b"[]]}"
+        body = json.loads(raw)
+        tracemalloc.start()
+        try:
+            self.assertEqual(self.mk.fix_surrogates(raw, body)[1], 1)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1 << 20)
 
     def test_lone_surrogates_become_u_fffd_on_every_route(self) -> None:
         srv, http_ = self.serve(base._ScriptEngine(["ok"]))
