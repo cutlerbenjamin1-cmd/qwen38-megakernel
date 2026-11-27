@@ -1438,7 +1438,9 @@ class StartedServerTests(unittest.TestCase):
     Gate of its options and environment refuses (Host, Origin, API key) while the model loads and once it is loaded,
     and special-token text inside content is text unless --content-specials parse / MK_CONTENT_SPECIALS=parse"""
 
-    ENV = ("MK_API_KEY", "MK_ALLOW_HOSTS", "MK_CORS_ORIGINS", "MK_CONTENT_SPECIALS", "MK_AGENTS")
+    ENV = ("MK_API_KEY", "MK_ALLOW_HOSTS", "MK_CORS_ORIGINS", "MK_CONTENT_SPECIALS", "MK_AGENTS", "MK_MAX_BODY_MB",
+           "MK_MAX_INFLIGHT_MB", "MK_MAX_CONNECTIONS", "MK_REQUEST_TIMEOUT_S", "MK_TIMEOUT_S", "MK_MAX_IMAGES",
+           "MK_MAX_VIDEO_FRAMES", "MK_IMAGE_MAX_PIXELS")
     CHAT = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}).encode()
     LOCAL = ("Host", "localhost")
 
@@ -1561,6 +1563,22 @@ class StartedServerTests(unittest.TestCase):
             self.assertEqual(literal, mode == "text", (argv, env))
         # (parse: the tool result's 2 x <|im_end|> + 2 x <|im_start|> are control tokens too)
         self.assertEqual(controls, [controls[0] + (4 if mode == "parse" else 0) for _, _, mode in cases])
+
+    def test_the_limits_it_runs_with_are_the_documented_defaults(self) -> None:
+        """SERVER.md's Limits table (and its engine environment row), none of their variables set"""
+        self.maxDiff = None
+        lim = self.mk.mk_limits
+        with self.started() as run:
+            self.assertEqual({"MK_MAX_BODY_MB": lim.MAX_BODY_MB, "MK_MAX_INFLIGHT_MB": lim.MAX_INFLIGHT_MB,
+                              "in flight (bytes)": run.httpd.bodies.cap, "MK_TIMEOUT_S": self.mk.GatedHandler.timeout,
+                              "reply writes (s)": lim.STREAM_WRITE_S, "MK_REQUEST_TIMEOUT_S": lim.REQUEST_TIMEOUT_S,
+                              "MK_MAX_CONNECTIONS": lim.MAX_CONNECTIONS, "MK_MAX_IMAGES": lim.MAX_IMAGES,
+                              "MK_IMAGE_MAX_PIXELS": lim.IMAGE_MAX_PIXELS, "MK_MAX_VIDEO_FRAMES": lim.MAX_VIDEO_FRAMES,
+                              "stop strings": (lim.MAX_STOP, lim.MAX_STOP_LEN)},
+                             {"MK_MAX_BODY_MB": 128, "MK_MAX_INFLIGHT_MB": 256, "in flight (bytes)": 256 << 20,
+                              "MK_TIMEOUT_S": 600, "reply writes (s)": 60, "MK_REQUEST_TIMEOUT_S": 300,
+                              "MK_MAX_CONNECTIONS": 256, "MK_MAX_IMAGES": 32, "MK_IMAGE_MAX_PIXELS": 100_000_000,
+                              "MK_MAX_VIDEO_FRAMES": 256, "stop strings": (64, 1024)})
 
 
 class EngineTokenizeTests(unittest.TestCase):
