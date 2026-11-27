@@ -1440,7 +1440,7 @@ class StartedServerTests(unittest.TestCase):
 
     ENV = ("MK_API_KEY", "MK_ALLOW_HOSTS", "MK_CORS_ORIGINS", "MK_CONTENT_SPECIALS", "MK_AGENTS", "MK_MAX_BODY_MB",
            "MK_MAX_INFLIGHT_MB", "MK_MAX_CONNECTIONS", "MK_REQUEST_TIMEOUT_S", "MK_TIMEOUT_S", "MK_MAX_IMAGES",
-           "MK_MAX_VIDEO_FRAMES", "MK_IMAGE_MAX_PIXELS")
+           "MK_MAX_VIDEO_FRAMES", "MK_IMAGE_MAX_PIXELS", "MK_EXACT")
     CHAT = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}).encode()
     LOCAL = ("Host", "localhost")
 
@@ -1563,6 +1563,11 @@ class StartedServerTests(unittest.TestCase):
             self.assertEqual(literal, mode == "text", (argv, env))
         # (parse: the tool result's 2 x <|im_end|> + 2 x <|im_start|> are control tokens too)
         self.assertEqual(controls, [controls[0] + (4 if mode == "parse" else 0) for _, _, mode in cases])
+
+    def test_exact_reuse_is_mk_exact_for_the_engine(self) -> None:
+        for argv, want in (((), None), (("--exact-reuse",), "1")):
+            with self.started(*argv):
+                self.assertEqual(os.environ.get("MK_EXACT"), want, argv)  # (the engine reads it at its construction)
 
     def test_the_limits_it_runs_with_are_the_documented_defaults(self) -> None:
         """SERVER.md's Limits table (and its engine environment row), none of their variables set"""
