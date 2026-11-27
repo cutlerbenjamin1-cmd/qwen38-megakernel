@@ -511,13 +511,13 @@ of them stops the build with an error that names it.
 | `MK_W48` | `1` | decode attention for 6-8 tokens in one pass over all 48 query rows instead of two head-group passes: 101.6k at 7 drafts 41.2 -> 38.0 ms per cycle on q8_0 | same | 9dede7f, 2026-10-13 |
 | `MK_DA_ROUTE` | `1` | decode attention chunks of one K / V tile (contexts up to 640) on the simpler kernel: short-context decode +0.4-0.5% | same | c482b97, 2026-10-12 |
 | `MK_DA_Q4` | `1` | low-bit `MK_KV` layers on the pipelined decode attention (q4 budgets 9.8-18.4% faster at 101.6k than on the earlier kernel) | same | 6287651, 2026-10-12 |
-| `MK_AQ_EARLY` | `0` | low-bit decode attention's K / V copies are not all issued at the top of each interval (that is 2% slower per cycle at 101.6k) | same | 5532c21, 2026-10-13 |
-| `MK_XP_SM` | `0` | low-bit tile expansion rows on all 12 non-softmax warps (some on the softmax warps too: no speed difference) | same | 9deb9c0, 2026-10-13 |
+| `MK_AQ_EARLY` | `0` | low-bit decode attention's K / V copies are not all issued at the top of each interval (issuing them there: 2% slower per cycle at 101.6k) | same | 5532c21, 2026-10-13 |
+| `MK_XP_SM` | `0` | low-bit tile expansion rows on all 12 non-softmax warps (putting some on the softmax warps too: no speed difference) | same | 9deb9c0, 2026-10-13 |
 | `MK_K6_LD` | `1` | Q8_0 weight tiles loaded 16 bytes at a time plus one shuffle: the attention projection of the Q8_0-v layers 96 -> 84 us | same | 38d0c26, 2026-10-15 |
 | `MK_W48S` | `1` | the one-pass attention keeps its per-call scalars in shared memory (fewer register spills) | same | 6cc40a7, 2026-10-14 |
 | `MK_MTP_KVC` (the `-D`) | `1` | the K / V-only MTP catch-up rows compiled in; the `MK_MTP_KVC` environment variable turns them off at run time ([Speculation](#speculation-drafts)) | same | 455017a, 2026-10-14 |
 | `MK_WV_FMK` | `1` | Q4_K / Q5_K main-pass matrices fragment-ordered; `0`: tile-major whole blocks (decode -5.8% at 0 drafts, no gain at 4) | not checked | 408fa84, 2026-10-13 |
-| `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (that is per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) | 911d288, 2026-10-14 |
+| `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (putting them there: per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) | 911d288, 2026-10-14 |
 
 ### Engine -D flags
 
