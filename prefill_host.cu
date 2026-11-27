@@ -131,14 +131,14 @@ void MKEngine::Impl::pf_init() {
     CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
     mkl::pk_attn2_occupancy(&occ);
     a2_slots = nsm * occ;
-    // MK_ATTN_S8 (q8 cache): 1 = int8 Q K^T, Q scales per 32-dim block (pk_attn8); 2 = per row; 0 = off
+    // MK_ATTN_S8 (q8 cache): 1 = int8 Q K^T, Q scales per 32-dim block (pk_attn9); 2 = per row; 0 = off (pk_attn2)
     if (const char * e = getenv("MK_ATTN_S8")) attn_s8 = atoi(e);
     if (attn_s8) {
         int occ8 = 0;
         mkl::pk_attn8_occupancy(&occ8);
         if (occ8 != occ) attn_s8 = 0; // the split plan assumes pk_attn2's residency
     }
-    // MK_EXACT: pk_attn8's EXA form (absolute key segments of MK_EXACT_SEG positions, default 4096); other prefill
+    // MK_EXACT: pk_attn9's EXA form (absolute key segments of MK_EXACT_SEG positions, default 4096); other prefill
     // attention kernels run unsplit (one online softmax per row over absolute tiles)
     if (exact) {
         attn_split = false;
@@ -148,10 +148,9 @@ void MKEngine::Impl::pf_init() {
     }
     // MK_PFX (bits, each a non-default variant): 1 pf_fork off, 2 pk_dn_scan (no pk_dn_tri / pk_dn_scan4), 4 pk_ab
     // after the DN in-projection join (not before it), 8 attention k on pf_s2 and v on pf_s3 next to q (not k then q on
-    // stream 0, v on pf_s2), 16 pk_ab (not pk_ab2), 64 pk_attn8 (not pk_attn9), 128 pk_conv_ring's float loop (not
+    // stream 0, v on pf_s2), 16 pk_ab (not pk_ab2), 128 pk_conv_ring's float loop (not
     // float4), 256 pk_attn2_comb with 12 rows per warp (not one)
     if (const char * e = getenv("MK_PFX")) pfx_bits = atoi(e);
-    mkl::pk_attn_old = pfx_bits & 64 ? 1 : 0;
     pf_fork = !(pfx_bits & 1);
 #if MK_PF_INFCHK
     pf_fork = false; // (chk_set's site / layer are stream-ordered on stream 0)
@@ -231,7 +230,7 @@ auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap) -> Ex
 }
 
 void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
-    if (exact && hb.kvq8 && attn_s8 == 1) { // MK_EXACT: pk_attn8's EXA form
+    if (exact && hb.kvq8 && attn_s8 == 1) { // MK_EXACT: pk_attn9's EXA form
         const int N = (T + A2_Q - 1) / A2_Q * NKV;
         const bool pcs = hb.kvrp[0][slot] || hb.kvrp[1][slot]; // (the chunk runs in pieces: pf_run)
         const ExPlan p = ex_plan(T, n, ex_cap(pcs));
@@ -256,8 +255,8 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
         throw std::runtime_error("prefill attention: the split merge (pk_attn2_comb) has no row offset");
     const int grid = nfull + (N - nfull) * S;
     if (hb.kvq8) {
-        // pk_attn8 reads K in any MK_KV format (low-bit tiles are expanded to int8 in its staging) and any V format
-        // (a8_cv_v converts). Rotated K too: pk_attn_prep rotates Q (fp32 fwht256) before its fp16 store to qh, so the
+        // pk_attn9 reads K in any MK_KV format (low-bit tiles are expanded to int8 in its staging) and any V format
+        // (a9_cv converts). Rotated K too: pk_attn_prep rotates Q (fp32 fwht256) before its fp16 store to qh, so the
         // int8 Q fragments are rotated as well; pk_attn_out un-rotates a rotated V's output for every kernel. MK_ATTN_S8=0
         // keeps pk_attn2 (fp16 Q) for comparison.
         const bool kl = hb.kvb[0][slot] != 8; // low-bit K: the expanding instantiation (q8 K: the plain kernel)

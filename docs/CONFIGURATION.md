@@ -410,7 +410,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts), t
 | `MK_PF_SYNC` | `0` | `1`: wait for each prefill chunk before queuing the next (GPU idle per prefill at 38k 11.8 ms vs 0.19 ms on native Windows, no measurable change in prefill time) | same | earlier path |
 | `MK_K8` | `6` | prefill small kernels, bits: `2` pk_norm_quant reads its input once, `4` pk_dn_prep handles `MK_K8_NT` tokens per block (each -27..-29% in isolation, no measurable prefill change), `1` pk_ab on a second stream (opt-in, not measured) | same | served (`6`) |
 | `MK_K8_NT` | `4` | tokens per block for `MK_K8` bit 4: 4 or 8 (8 is slower) | same | option |
-| `MK_PFX` | `0` | prefill launch order and kernels, bits (each set bit selects a non-default variant): `1` no side streams for a layer's independent GEMMs (the delta-net gate next to qkv, attention k / v next to q), `2` the delta-net scan without the `pk_dn_tri` pre-pass of its state-independent chunk matrices, `4` `pk_ab` after the in-projection join, `8` attention k and v both on side streams, `16` `pk_ab` instead of `pk_ab2` (the same values in fewer shared-memory loads), `64` `pk_attn8` instead of `pk_attn9` (the same values, more instructions per tile), `128` `pk_conv_ring` copying one float per thread and step (not ten float4 loads before the stores: 14.8 vs 3.4 us per delta-net layer at 1024 tokens), `256` `pk_attn2_comb` merging 12 rows per warp (not one row per warp: 45.8 vs 8.6 us per attention layer) | same | earlier path |
+| `MK_PFX` | `0` | prefill launch order and kernels, bits (each set bit selects a non-default variant): `1` no side streams for a layer's independent GEMMs (the delta-net gate next to qkv, attention k / v next to q), `2` the delta-net scan without the `pk_dn_tri` pre-pass of its state-independent chunk matrices, `4` `pk_ab` after the in-projection join, `8` attention k and v both on side streams, `16` `pk_ab` instead of `pk_ab2` (the same values in fewer shared-memory loads), `128` `pk_conv_ring` copying one float per thread and step (not ten float4 loads before the stores: 14.8 vs 3.4 us per delta-net layer at 1024 tokens), `256` `pk_attn2_comb` merging 12 rows per warp (not one row per warp: 45.8 vs 8.6 us per attention layer) | same | earlier path |
 
 ### Decode kernels
 
@@ -484,6 +484,7 @@ warns at load when one is set.
 | `MK_ATTN` | `0` | `1`: the original prefill attention kernel (q8_0 only, no `MK_KV`); the served kernels are 41.6% faster at 101.6k | changes |
 | `MK_ATTN_SPLIT` | `1` | `0`: no tail split of long rows in the prefill attention (the last wave of equal items mostly idle; exact mode never splits) | changes |
 | `MK_ATTN_PV16` | `1` | `0`: the prefill attention's P V accumulated in fp32 instead of fp16 per tile (fp16 runs the tensor cores at full rate; no measurable KLD change) | changes |
+| `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0) | same |
 
 ## Compile-time flags
 
@@ -675,7 +676,7 @@ The CUDA microbenchmarks in `bench/` are built by hand (`nvcc ...`, the line is 
 
 | Switch | File | What it does |
 |---|---|---|
-| `AB_VARS=<digits>` (env) | `attn_bench.cu` | prefill attention kernels to run, the first is the reference (0 `pk_attn8`, 1 `pk_attn9`; default `01`) |
+| `AB_VARS=<digits>` (env) | `attn_bench.cu` | prefill attention kernels to run, the first is the reference (0 `pk_attn9` reading the formats at run time, 1 `pk_attn9` as the engine instantiates it for the format; default `01`) |
 | `EXA=1\|2`, `QROW=1`, `QSCALE`, `SPECIAL=1`, `SEED`, `OUT_REPS`, `BETWEEN`, `DIFF_HIST=1`, `WARM_MS`, `NCU_N` (env) | `attn_bench.cu` | MK_EXACT's form (2: split), the per-row Q scales, inputs, repeated comparisons under other launch timing, where outputs differ; the top of the file |
 | `CTX`, `KQ4=1`, `VQ4=1`, `KROT=1`, `TINV=1` (env) | `dattn_bench.cu` | decode attention: cache size, q4 K / V, rotated K, the token-count invariance check |
 | `HINT` (-D) | `ffn_bench.cu` | the load cache hint of the replica (0 none, 1 evict-first L2 policy, 2 256-byte L2 fetch) |

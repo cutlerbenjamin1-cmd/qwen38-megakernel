@@ -597,12 +597,12 @@ struct MKEngine::Impl {
     size_t y1_floats = 0; // hp.y1 in floats (pf_init: cap x FF, or cap x VD in MK_EXACT mode with every gate / up fused)
     size_t y0_floats = 0; // hp.y0 in floats (pf_init: cap x FF, or cap x QG with every gate / up fused)
     // the slot's main buffer holds K q6 / V q5 (the D / D-prime presets) or K q5 / V q5 (preset F, K rotated or not):
-    // pk_attn8's compile-time-format instantiations
+    // pk_attn9's compile-time-format instantiations
     bool kv_k6v5(int slot) const { return hb.kvb[0][slot] == 6 && hb.kvb[1][slot] == 5; }
     bool kv_k5v5(int slot) const { return hb.kvb[0][slot] == 5 && hb.kvb[1][slot] == 5; }
     bool attn_split = true; // a2_plan's tail split (MK_EXACT: off, the attention runs unsplit)
     int attn_s8 = 1;
-    // MK_EXACT: key tiles per absolute attention segment (pk_attn8 EXA). 4096 positions (long-context prefills, fresh or
+    // MK_EXACT: key tiles per absolute attention segment (pk_attn9 EXA). 4096 positions (long-context prefills, fresh or
     // after a restore, are faster than with 8192 or 16384)
     int ex_segt = 128;
     // EXA partials, two buffers: y1 (k, v of the layer, dead after pk_attn_prep) as for a2_plan, then xh (the attention
@@ -615,7 +615,7 @@ struct MKEngine::Impl {
     std::pair<size_t, size_t> ex_cap(bool pieces) const { // (partial slots)
         return {(pieces ? (size_t) hp.cap * FF / 2 : y1_floats) / A2_PART, (size_t) hp.cap * D / A2_PART};
     }
-    // MK_EXACT work split (pk_attn8 EXA): numerically free (every split gives the same rows), so this only balances.
+    // MK_EXACT work split (pk_attn9 EXA): numerically free (every split gives the same rows), so this only balances.
     // The last N - nfull items (blockIdx order) are split into a head unit (segments 0 .. h - 1, folded in registers ->
     // partial slot 0) and single-segment units (segment h + u - 1 -> slot u), launched interleaved (every head, then
     // every item's segment h, ..) so that the CTA scheduler fills the tail evenly; S = 1 + (most segments of a split item)

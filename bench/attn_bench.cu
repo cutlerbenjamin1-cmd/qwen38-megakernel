@@ -1,6 +1,7 @@
-// Correctness + throughput of the prefill attention kernels (prefill_attn.cuh) on a random KV cache in the engine's layouts
-// (one attention slot, view 0): pk_attn8 (the reference, as the engine runs it with MK_PFX bit 64) against pk_attn9, bit for
-// bit, for every format the engine instantiates.
+// Correctness + throughput of the prefill attention kernel pk_attn9 (prefill_attn.cuh) on a random KV cache in the engine's
+// layouts (one attention slot, view 0): its run-time-format instances (KB = VB = 0: the K expansion and V conversion in each
+// tile's tail, the reference) against the compile-time-format ones the engine runs for q8, D and F (inside the P V loop), bit
+// for bit. Vl, any<k><v> and QROW have run-time-format instances only: there both variants are the same kernel.
 //   make bench/attn_bench
 //   bench/attn_bench <fmt> <ctx> <reps> <T:n0> ...     e.g. bench/attn_bench F 262144 5 1024:39000 1024:100000 1024:257000
 //   bench/attn_bench sustain <fmt> <ctx> <T:n0> [secs] [rounds] [pair]    variants in turns of secs seconds (default 5, 4 rounds, pair 01; 00 or 11:
@@ -10,13 +11,13 @@
 // fmt: q8 (all q8, no ring), Vl (K q8, V q5 at run time), D (K q6, V q5, 2048-position q8 ring), F (K q5, V q5, ring),
 // any<k><v> (run-time KB / VB, ring), e.g. any45. Per config: ms per launch (min, median of reps, the variants alternating), and the number
 // of output floats that differ from the reference.
-// env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn8, 1 pk_attn9 as built
-// (-D A9_* = the engine's), 2, 3, .. pk_attn9 with A9F = -DA9_TV0=.., -DA9_TV1=.., .. (A9_TV0 default 0: every A9_* off; plain
+// env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn9 with run-time formats,
+// 1 pk_attn9 as the engine instantiates it for fmt (-D A9_* = the engine's), 2, 3, .. pk_attn9 with A9F = -DA9_TV0=.., -DA9_TV1=.., .. (A9_TV0 default 0: every A9_* off; plain
 // F / D / q8 only), e.g. AB_VARS=21 times the build's variant against A9F 0; default "01"), COMB_Y (pk_attn2_comb's grid rows
 // for the variants other than 0: default 12, a row per warp; 1: 12 rows per warp, as v0), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn8_combx),
 // QROW=1 (QROW form, q8 / low-bit generic), QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
 // K scales), SEED, WARM_MS (default 4000: clocks), NCU_N=<launches> (the first variant of AB_VARS only, for ncu), OUT_REPS (repeat the
-// new kernels' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8), BETWEEN=<n> (n launches of pk_attn8 before each
+// new kernels' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8), BETWEEN=<n> (n launches of v0 before each
 // compared launch).
 #define MK_SHARED_NS // (anonymous, as in qwen38_mk.cu)
 #include "../mk_shared.cuh"
@@ -237,12 +238,18 @@ template <int V> void launch1(Form f, bool klow, bool qrow, bool exa, const Plan
         else if (f == F_Q8) Q8PLN;                                                               \
         else L_(K, false, false);                                                                \
     }
-template <> void launch1<0>(Form f, bool klow, bool qrow, bool exa, const Plan & p) {
-#define Q8EXA L_(pk_attn8, false, false, true)
-#define Q8PLN L_(pk_attn8, false, false)
-    LAUNCH_BODY(pk_attn8)
-#undef Q8EXA
-#undef Q8PLN
+template <> void launch1<0>(Form f, bool klow, bool qrow, bool exa, const Plan & p) { // (run-time formats: KB = VB = 0)
+    (void) f;
+    if (exa) {
+        if (klow) L_(pk_attn9, false, true, true);
+        else L_(pk_attn9, false, false, true);
+    } else if (qrow) {
+        if (klow) L_(pk_attn9, true, true);
+        else L_(pk_attn9, true, false);
+    } else {
+        if (klow) L_(pk_attn9, false, true);
+        else L_(pk_attn9, false, false);
+    }
 }
 template <> void launch1<1>(Form f, bool klow, bool qrow, bool exa, const Plan & p) {
 #define Q8EXA L_(pk_attn9, false, false, true, 0, 8)
@@ -481,7 +488,6 @@ int main(int argc, char ** argv) {
         cfg.push_back({T, n0});
         maxT = std::max(maxT, T);
     }
-    ATTR_ALL(pk_attn8);
     ATTR_ALL(pk_attn9);
     ATTR1(pk_attn9, false, false, false, 0, 8);
     ATTR1(pk_attn9, false, false, true, 0, 8);
@@ -489,7 +495,7 @@ int main(int argc, char ** argv) {
     const int comb_y = getenv("COMB_Y") ? std::max(1, atoi(getenv("COMB_Y"))) : 6 * A2_Q / 8;
     int nsm = 0, occ = 0;
     CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pk_attn8<false, false>, A2_NT, A8_SMEM));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pk_attn9<false, false>, A2_NT, A8_SMEM));
     const int slots = nsm * occ;
     printf("fmt %s (K %d V %d win %d) ctx %d SMs %d CTAs/SM %d smem %d exa %d qrow %d qscale %g special %d\n", fs.c_str(), kb, vb, win, ctx, nsm, occ, A8_SMEM, exa_mode, qrow, qscale, special);
     fflush(stdout);

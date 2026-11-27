@@ -130,7 +130,7 @@ bench/dattn_bench: bench/dattn_bench.cu
 bench/mmq_bench: bench/mmq_bench.cu prefill_gemm.cuh mk_shared.cuh mk_launch.h wv_host.cuh
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $(MMQFLAGS) $< -o $@
 
-# attn_bench: pk_attn9 (prefill_attn.cuh, the engine's own kernels) bit for bit against pk_attn8 on random data in the engine's KV layouts, past the q8 window
+# attn_bench: pk_attn9 (prefill_attn.cuh, the engine's own kernel) as the engine runs it for q8 / D / F bit for bit against its run-time-format instances on random data in the engine's KV layouts, past the q8 window
 bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh mk_shared.cuh
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $< -o $@
 

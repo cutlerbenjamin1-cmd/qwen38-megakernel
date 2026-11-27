@@ -229,8 +229,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   `bench/mmq_bench check` tests the engine's own prefill GEMM kernels (`prefill_gemm.cuh`, on random data in the engine's
   layouts) against a scalar fp64 reference (relative error at most 3e-3), and tile sizes bit for bit.
   `bench/attn_bench` tests the engine's prefill attention kernel (`prefill_attn.cuh`, on random data in the engine's KV
-  layouts, past the q8 window) bit for bit against `pk_attn8` (the kernel `MK_PFX` bit 64 selects). Each exits 1 on a
-  failure.
+  layouts, past the q8 window): the instances it runs for q8_0, D and F bit for bit against its instances that read the
+  formats at run time. Each exits 1 on a failure.
 - **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
   3.11 and 3.12). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
 - **Weight layouts:** `tests/test_quant_layouts.py` (in the same run; it needs numpy and a C++ compiler on PATH, else it
