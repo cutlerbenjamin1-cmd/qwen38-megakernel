@@ -4,6 +4,7 @@ takes file descriptor 2, and the screen's writes to a stream."""
 import io
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -278,6 +279,10 @@ class ConsoleViewTests(_Case):
         with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch.object(mk, "CON", con):
             self.assertEqual(http_.post({"messages": [{"role": "user", "content": "hi"}], "model": "m1"})[0], 200)
             self.assertEqual(http_.post({"messages": [], "top_k": "x"})[0], 400)
+            # (the handler sends a reply before its request's "end" event: wait for both while CON is still the board's)
+            t0 = time.time()
+            while (len(b.done) < 2 or b.live) and time.time() - t0 < 10:
+                time.sleep(0.01)
         self.assertEqual(([r.state for r in b.done], b.live, b.n_gen), (["refused", "done"], {}, 3))
         self.assertIn("top_k", b.done[0].text)
         self.frame(b)
