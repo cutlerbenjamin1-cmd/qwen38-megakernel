@@ -843,10 +843,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                                      " only: rebuild for it (make ARCH=..., build.ps1 -Arch ...; docs/BUILDING.md)");
     }
 #endif
-    // MK_RESERVE_EARLY (default 1; 0 = 1ecb507's order): the driver reserves local memory for every thread slot by the stack
-    // limit and grows it at the first launch whose frame needs more; set to mk_cycle's frame (the largest; prefill kernels'
-    // <= 40 B) here, before the weights, and kept, it no longer comes last, where a full device leaves it to system memory
-    // (Windows / WSL2 sysmem fallback)
+    // MK_RESERVE_EARLY (default 1; 0: the reservation and kernel loads after the KV cache): the driver reserves local memory
+    // for every thread slot by the stack limit and grows it at the first launch whose frame needs more; set to mk_cycle's
+    // frame (the largest; prefill kernels' <= 40 B) here, before the weights, and kept, it does not come last, where a full
+    // device leaves it to system memory (Windows / WSL2 sysmem fallback)
     reserve_early = !getenv("MK_RESERVE_EARLY") || atoi(getenv("MK_RESERVE_EARLY")) != 0;
     if (reserve_early) {
         cudaFuncAttributes fa{};
@@ -1280,7 +1280,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.prof = profiling ? dalloc<unsigned long long>(4096 + 1024 * 128) : nullptr;
         mem_mark("logits, sampling, ctl");
     };
-    size_t free_pre = 0; // (MK_RESERVE_EARLY: the free memory where the default order sizes the cache, for its auto type)
+    size_t free_pre = 0; // (MK_RESERVE_EARLY: the free memory where MK_RESERVE_EARLY=0 sizes the cache, for its auto type)
     if (reserve_early) {
         size_t t = 0;
         CK(cudaMemGetInfo(&free_pre, &t));
@@ -1304,9 +1304,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         const bool q8 = kv_mode == 1 || (kv_mode < 0 && (want_kv || rows * HD * 4 + (size_t) 1536 * 1024 * 1024 > (reserve_early ? free_pre : free_b)));
         hb.kvq8 = q8;
         hb.dattn = !(getenv("MK_DATTN") && atoi(getenv("MK_DATTN")) == 0);
-        // MK_ATT_I8=1 (q8 cache, -DMK_ATT_I8=1 builds): int8 Q.K^T in the decode attention of the all-q8 slots, in every
-        // kernel (aq_i8_s): exact across draft depths and lanes, not bit-identical to the default fp16 Q (KLD-gated). (2: the
-        // same; it selected early K / V copies, which measured slower and were removed)
+        // MK_ATT_I8=1 or 2 (q8 cache, -DMK_ATT_I8=1 builds): int8 Q.K^T in the decode attention of the all-q8 slots, in
+        // every kernel (aq_i8_s): exact across draft depths and lanes, not bit-identical to the default fp16 Q (KLD-gated)
         {
             const int ai8 = getenv("MK_ATT_I8") ? atoi(getenv("MK_ATT_I8")) : 0;
 #if MK_ATT_I8
@@ -1412,7 +1411,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             const double MiB = 1048576.0;
             const char * mg = getenv("MK_VRAM_MARGIN");
             // (384: the pool reserves ~100 MiB over the cache's bytes, and the free figure moves by up to ~150 MiB between processes
-            // with the desktop's use; D at the -c a 256 MiB margin printed dropped to 4.7 MiB free in one of four processes)
+            // with the desktop's use; at the -c a 256 MiB margin gives, free memory can drop below 5 MiB)
             const long long margin = (long long) ((mg ? std::max(0.0, atof(mg)) : 384.0) * MiB);
             const long long avail = (long long) fr + (long long) (res > used ? res - used : 0);
             const long long left = avail - (long long) (fit_b + post);

@@ -252,7 +252,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // the slots' device memory against the device's free memory (+ what the allocation pool holds unused), before any of
     // it is allocated: past it a driver with the CUDA sysmem fallback (Windows and WSL2, on by default) does not fail but
     // puts the rest in system memory, charged to Windows commit, and the KV cache is then read over PCIe (4 x 200000
-    // positions beside a ctx 8192 engine on a 24 GB GPU: ~26 GB of it, Windows commit down to 0 free, 2026-11-01).
+    // positions beside a ctx 8192 engine on a 24 GB GPU: ~26 GB of it, Windows commit down to 0 free).
     // MK_SLOT_SPILL=1: no check (the driver decides).
     if (!(getenv("MK_SLOT_SPILL") && atoi(getenv("MK_SLOT_SPILL")) != 0)) {
         const size_t need = slots_need(lctx);

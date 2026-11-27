@@ -154,7 +154,7 @@ void MKEngine::Impl::pf_init() {
         if (const char * e = getenv("MK_EXACT_SPLIT")) ex_split = atoi(e) != 0;
         mkl::pk_attn8_exa_attr();
     }
-    // MK_PFX (bits; a set bit keeps the old path): 1 pf_fork off, 2 pk_dn_scan (no pk_dn_tri / pk_dn_scan4), 4 pk_ab
+    // MK_PFX (bits, each a non-default variant): 1 pf_fork off, 2 pk_dn_scan (no pk_dn_tri / pk_dn_scan4), 4 pk_ab
     // after the DN in-projection join (not before it), 8 attention k on pf_s2 and v on pf_s3 next to q (not k then q on
     // stream 0, v on pf_s2), 16 pk_ab (not pk_ab2), 64 pk_attn8 (not pk_attn9), 128 pk_conv_ring's float loop (not
     // float4), 256 pk_attn2_comb with 12 rows per warp (not one)
@@ -578,7 +578,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             if (W.attn) {
                 // k (y1 columns 0 .. KVD - 1), v (y1 columns KVD ..), q (y0) all read xh, which is final at pf_e0. pf_fork:
                 // v on pf_s2 next to k then q on stream 0, so q's blocks finish last and on stream 0 and the join waits for
-                // nothing (k / v on the side streams were dispatched behind q's blocks and finished last: their join cost
+                // nothing (k / v on the side streams are dispatched behind q's blocks and finish last: their join costs
                 // ~45 us of idle GPU per layer). MK_PFX bit 8: k on pf_s2, v on pf_s3, q on stream 0.
                 const bool kq = fk && !(pfx_bits & 8);
                 if (fk) {
@@ -625,8 +625,8 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 // read xh; pk_dn_prep waits for it. (MK_PF_PROFILE: in order on stream 0, so it is timed alone.)
                 // pf_fork: the gate GEMM (y1, read by pk_dn_out) on pf_s2 too, after pk_ab if that is there, next to qkv (y0)
                 // pk_ab (unless MK_K8 bit 1) on stream 0 before the join (MK_PFX bit 4: after it). The gate GEMM's blocks
-                // are dispatched behind qkv's and finish last; waiting for them cost ~45 us of idle GPU per layer (the
-                // cross-stream event wait), and pk_ab's blocks now fill the gate's last wave instead
+                // are dispatched behind qkv's and finish last; pk_ab's blocks fill the gate's last wave, else ~45 us of
+                // idle GPU per layer (the cross-stream event wait)
                 const bool k8a = (k8 & 1) && pf_s2 && !pf_prof;
                 const bool abj = !k8a && !(pfx_bits & 4);
                 auto ab = [&](cudaStream_t st) { // (MK_PFX bit 16: pk_ab, else pk_ab2: the same values)

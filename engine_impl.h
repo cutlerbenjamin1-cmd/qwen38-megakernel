@@ -38,8 +38,8 @@ struct MKEngine::Impl {
     bool stale_replay = false, stale_pcnt = false;
     // draft-depth policy (MKEngine::set_policy). Default: up to n_draft drafts, the on-device gate on the running
     // product c_k of the MTP's own top-1 probabilities stops drafting after draft k >= 2 when c_k < 0.4 and drops
-    // the 4th draft (the T = 5 verify row) when c_4 < 0.4; sampled drafts when sampling. Tuned on replayed logs
-    // + live A/B. "depth=0,drop=0,stop=0,chain=0,h1=0": depth rule 0, no stop gates, top-1 drafts when sampling; the
+    // the 4th draft (the T = 5 verify row) when c_4 < 0.4; sampled drafts when sampling.
+    // "depth=0,drop=0,stop=0,chain=0,h1=0": depth rule 0, no stop gates, top-1 drafts when sampling; the
     // one gate left drops the deepest draft when its own probability (chain=0, not the product) is below droplast 0.4.
     struct Policy {
         int depth = 1;       // 0: n_draft - 1 after a cycle with a rejection (at least 3), 1: always n_draft,
@@ -59,8 +59,8 @@ struct MKEngine::Impl {
         int dctx = INT_MAX;
         // g7 (default on): at depth > 5 (the wide tier T 6-8 costs the same per cycle, a draft there only its ~0.5 ms MTP
         // pass) the gates are stop after drafts 2-4 below 0.25, drop draft 5 below 0.3 (stay at T <= 5), stop after drafts
-        // 5-6 below 0.3, never drop the deepest draft (from an offline policy search on open-policy logs; greedy output
-        // is unchanged). Any explicit stop / drop key turns it off.
+        // 5-6 below 0.3, never drop the deepest draft (greedy output is unchanged).
+        // Any explicit stop / drop key turns it off.
         int g7 = 1;
         float dstop = 0.5f, tier = 3.0f; // deep chain: g7's stop past draft 7; drafts 8.. verified if their chain sum >= tier
         int gate_chain = 1;
@@ -382,8 +382,8 @@ struct MKEngine::Impl {
         return (T *) p;
     }
 
-    // A tensor of the file in a type the kernels read. Q3_K and IQ3_S are re-encoded as Q6_K and
-    // IQ4_NL as Q8_0, exactly: every weight is a small integer times an fp16 scale in both (checked
+    // A tensor of the file in a type the kernels read. Q4_0 is re-encoded as Q8_0 (MK_IQ4NL_Q8: IQ4_NL too;
+    // MK_REENC3: Q3_K and IQ3_S as Q6_K), exactly: every weight is a small integer times an fp16 scale in both (checked
     // bit for bit against ggml's dequantization of the source row). `to == T_F32` dequantizes
     // (ssm_alpha / ssm_beta, which are folded into fp32 rows).
     struct Src {
@@ -665,8 +665,8 @@ struct MKEngine::Impl {
     // y[t][row] (+)= W x_t for the first ntok fp16 rows of xh (token offset t0), on stream st
     void gemm(const Mat & m, int ntok, float * y, int ldy, int mode, int t0 = 0, const __half * xin = nullptr, cudaStream_t st = 0);
     // pf_fork (MK_PFX bit 1 clear): a layer's independent GEMMs run side by side, so their CTAs share one partial last wave
-    // instead of one each (DN: gate on pf_s2 next to qkv; attention: k on pf_s2 and v on pf_s3 next to q; joined by
-    // pf_e1 / pf_e2 before their outputs are read). Launch placement only: the same kernels on the same data.
+    // instead of one each (DN: gate on pf_s2 next to qkv; attention: v on pf_s2 next to k and q; joined by pf_e1 /
+    // pf_e2 before their outputs are read). Launch placement only: the same kernels on the same data.
     int pfx_bits = 0;
     bool pf_fork = false;
     cudaStream_t pf_s3 = nullptr;
