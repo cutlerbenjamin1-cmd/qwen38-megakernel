@@ -111,17 +111,19 @@ tests/gguf_fuzz: tests/gguf_fuzz.cpp gguf.h load_checks.h
 exactness: qwen38_mk libqwen38mk.so
 	python3 scripts/exactness.py $(if $(MK_MODEL),-m $(MK_MODEL)) $(EXACTNESS_ARGS)
 
-# The benches' GPU self-checks without a model (the GPU to itself). wvgemm_bench check: its own tensor-core verify
-# kernel (a counterpart of wv.cuh, not the engine's code) bit-identical at every T, and it and the engine's dp4a GEMVs
-# within error bounds of fp64; wv_ref.cuh, its copy of the engine's dp4a code, is regenerated from mk_shared.cuh +
-# qwen38_mk.cu every time and rewritten only when it changes. dattn_bench TINV=1: its own copies of the decode
-# attention kernels (not regenerated: older than the engine's, up to T 5) bit-identical to each other and T-invariant.
+# The benches' GPU self-checks without a model (the GPU to itself). wvgemm_bench check, built with the engine's weight
+# layout: its own tensor-core verify kernel (a counterpart of wv.cuh, not the engine's code) on bytes that must equal the
+# engine's load-time re-layout (wv_host.cuh, the file itself), bit-identical at every T <= 8 (each must launch), the
+# engine's dp4a GEMVs bit-identical at every T that launches (1..8), both within error bounds of fp64; wv_ref.cuh, its
+# copy of the engine's dp4a code, is regenerated from mk_shared.cuh + qwen38_mk.cu every time and rewritten only when it
+# changes. dattn_bench TINV=1: its own copies of the decode attention kernels (not regenerated: older than the engine's,
+# up to T 5) bit-identical to each other and T-invariant.
 bench/wv_ref.cuh: FORCE
 	@python3 bench/wv_extract.py qwen38_mk.cu $@.tmp > /dev/null
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
-bench/wvgemm_bench: bench/wvgemm_bench.cu bench/wv_ref.cuh
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo $< -o $@
+bench/wvgemm_bench: bench/wvgemm_bench.cu bench/wv_ref.cuh wv_host.cuh
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -DWV_TILEMAJ=2 -DWV_PF=0 -DWV_Q6FM=4 -DWV_Q6HP=1 $< -o $@
 
 bench/dattn_bench: bench/dattn_bench.cu
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas -dlcm=cg $< -o $@

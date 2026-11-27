@@ -220,17 +220,22 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   WSL2, the GPU to itself, about 75 minutes on an RTX 3090, most of it the exactness checks. Not in it: the sampled
   distribution tests ([BENCHMARKS.md](BENCHMARKS.md#speculation): one-off runs), a prefill stopped because its client
   left, and Windows against Linux (below).
-- **Kernels without a model:** `make check` builds and runs the benches' self-checks. `bench/wvgemm_bench check` tests
-  its own tensor-core verify kernel (a counterpart of `wv.cuh`, not the engine's code) for bit-identical output at
-  every token count, and it and the engine's dp4a GEMVs (copied from `mk_shared.cuh` and `qwen38_mk.cu` by
-  `bench/wv_extract.py` first) against fp64 within error bounds (rms 1e-5 and max 1e-4 of the rows' rms; |wv - dp4a|
-  at most 1e-4; a NaN fails). `bench/dattn_bench` with `TINV=1` tests its own, older copies of the decode attention
-  kernels (up to 5 tokens) for bit-identical output across variants and token counts, at 4 and 5 tokens.
+- **Kernels without a model:** `make check` builds and runs the benches' self-checks. `bench/wvgemm_bench check`, built
+  with the engine's weight layout, tests its own tensor-core verify kernel (a counterpart of `wv.cuh`, not the engine's
+  code) on bytes that must equal the engine's load-time re-layout (`wv_host.cuh` itself) for bit-identical output at
+  every token count up to 8 (each must launch), the engine's dp4a GEMVs (copied from `mk_shared.cuh` and `qwen38_mk.cu` by
+  `bench/wv_extract.py` first) likewise at 1 to 8 tokens, and both against fp64 within error bounds (rms 1e-5 and max
+  1e-4 of the rows' rms; |wv - dp4a| at most 1e-4; a NaN fails). `bench/dattn_bench` with `TINV=1` tests its own, older
+  copies of the decode attention kernels (up to 5 tokens) for bit-identical output across variants and token counts, at
+  4 and 5 tokens.
   `bench/mmq_bench check` tests the engine's own prefill GEMM kernels (`prefill_gemm.cuh`, on random data in the engine's
   layouts) against a scalar fp64 reference (relative error at most 3e-3), and tile sizes bit for bit.
   `bench/attn_bench` tests the engine's prefill attention kernel (`prefill_attn.cuh`, on random data in the engine's KV
-  layouts, past the q8 window): the instances it runs for q8_0, D and F bit for bit against its instances that read the
-  formats at run time. Each exits 1 on a failure.
+  layouts, past the q8 window) against a host fp64 attention over the stored bytes, within a bound built from the
+  kernel's fp16 / int8 arithmetic (3 rows of every 16-row query tile, every head), every output element written and none
+  NaN, the instances it runs for q8_0, D and F bit for bit against its instances that read the formats at run time, and
+  `MK_EXACT`'s form bit for bit whether split or not and whether the chunk runs whole or in pieces; its `HASH` lines let
+  `scripts/gate.sh --ref` compare its outputs with the reference build's. Each exits 1 on a failure.
 - **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
   3.11 and 3.12). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
 - **Weight layouts:** `tests/test_quant_layouts.py` (in the same run; it needs numpy and a C++ compiler on PATH, else it

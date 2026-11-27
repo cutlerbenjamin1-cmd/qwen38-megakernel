@@ -20,6 +20,7 @@ SEGMENTS = [
     (r"^enum \{ T_F32 = 0", r"^enum \{ MODE_PREFILL", "enum T_F32 .."),
     (r"^struct Mat \{", r"^struct LayerW \{", "struct Mat"),
     (r"^constexpr int Q6_BLK = ", r"^constexpr int EMB_UB = ", "Q6_BLK, Q3_BLK, IQ3S_META"),
+    (r"^// the wv layout \(wv\.cuh\)", r"^constexpr int WV_S = ", "wv_fm, Q6F_* (for wv_host.cuh)"),
     (r"^__device__ __forceinline__ unsigned long long l2_evict_first\(\)", r"^__device__ __forceinline__ float wmax\(",
      "l2_evict_first .."),
     (r"^struct SX \{", r"^__device__ __forceinline__ SX make_sx\(", "struct SX"),

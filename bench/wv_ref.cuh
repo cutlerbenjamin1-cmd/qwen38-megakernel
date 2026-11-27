@@ -16,6 +16,13 @@ constexpr int Q6_BLK = 192, Q6_META = 18;
 constexpr int Q3_BLK = 96;
 constexpr int IQ3S_META = 16;
 
+// ---- mk_shared.cuh: wv_fm, Q6F_* (for wv_host.cuh) ----
+// the wv layout (wv.cuh)
+// fragment-ordered (FM) types; the other wv types are tile-major whole blocks
+__host__ __device__ constexpr bool wv_fm(int t) { return t == T_IQ4X || t == T_Q4K || t == T_Q5K; }
+// FM Q6_K units (wv.cuh "FM Q6_K")
+constexpr int Q6F_UNIT = 3360, Q6F_D = 256, Q6F_LO = 288, Q6F_HI = 2336;
+
 // ---- qwen38_mk.cu: l2_evict_first .. ----
 __device__ __forceinline__ unsigned long long l2_evict_first() {
     unsigned long long pol;
