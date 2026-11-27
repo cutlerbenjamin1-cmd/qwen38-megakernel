@@ -10,6 +10,9 @@ from mk_media import VIDEO_PARTS, image_bytes, video_bytes
 
 MEDIA_MARKER = "<__media__>"  # llama-server's (mtmd_default_marker)
 SURROGATE = re.compile("[\ud800-\udfff]")  # (in parsed JSON a lone one: json.loads makes a pair one character)
+# a surrogate in JSON text held in a string (tool-call arguments): itself, or its escape, which the body's replacement
+# took for text and json.loads makes a lone one of
+SURROGATE_TEXT = re.compile(r"\\u[dD][89a-fA-F]|[\ud800-\udfff]")
 
 
 def replace_surrogates(value):
@@ -115,6 +118,8 @@ def normalize_messages(messages, media=None, notes=None):
                         args = json.loads(args) if args.strip() else {}
                     except (ValueError, RecursionError):  # (not JSON, an integer past the digit limit, nested too deep)
                         args = None
+                    if SURROGATE_TEXT.search(given):  # (a lone one has no UTF-8 form: the tokenizer would fail)
+                        args = replace_surrogates(args)[0]
                 if not isinstance(args, dict) and given is not None:
                     notes.append(("tool-call-arguments", f"a tool call's arguments in a request's history are not a JSON "
                                   f"object ({str(given)[:40]!r}...): the call is rendered without arguments"))
@@ -319,6 +324,9 @@ class ToolCallParser:
             val = json.loads(val)
         except (ValueError, RecursionError):  # (not JSON: the text itself)
             pass
+        else:  # (the model wrote a lone surrogate's escape: U+FFFD, as in a request; the stream's events need UTF-8)
+            if SURROGATE_TEXT.search(t, c["vstart"], upto):
+                val = replace_surrogates(val)[0]
         self._arg((", " if c["n"] else "{") + key + ": " + json.dumps(val, ensure_ascii=False), out)
         c["n"] += 1
         c["args"][c["key"]] = val

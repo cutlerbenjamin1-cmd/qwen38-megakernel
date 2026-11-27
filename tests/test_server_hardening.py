@@ -750,6 +750,63 @@ class SurrogateTests(_GateCase):
         self.assertEqual(srv.counters()["requests_failed"], 1)
         self.assertEqual(http_.post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2})[0], 200)
 
+    def test_lone_surrogates_inside_tool_call_arguments(self) -> None:
+        # (a lone surrogate's escape inside JSON text in a string, a history call's arguments, is text to the body's
+        # replacement, and json.loads made a lone surrogate of it: the tokenizer's UTF-8 encode failed, a 500 on every
+        # turn that carried the call; one in a JSON parameter the model wrote made the stream's tool-call event fail)
+        class Utf8Engine(base._ScriptEngine):
+            def tokenize(self, text):
+                text.encode()  # (mk_engine's: a lone surrogate raises)
+                return super().tokenize(text)
+
+        srv, http_ = self.serve(Utf8Engine(["ok"]))
+        srv.template = self.mk.make_template((base.TEMPLATES / "qwen38_unsloth.jinja").read_text())
+        args = '{"a": "x\\ud83d", "\\udcffk": ["\\ud83d\\ude00", "\\\\ud83d"]}'
+        call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": args}}
+        msgs = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "c1", "content": "done"}]
+        st, out = self.post(http_, "/apply-template", {"messages": msgs})
+        self.assertEqual(st, 200, out[:300])
+        prompt = json.loads(out)["prompt"]
+        self.assertIn("x\ufffd", prompt)
+        self.assertIn("\ufffdk", prompt)
+        self.assertIn("\U0001F600", prompt)  # (a pair: one character, kept)
+        self.assertIn("\\ud83d", prompt)  # (an escaped backslash: text)
+        self.assertIsNone(re.search("[\ud800-\udfff]", prompt))
+        for path, body in (("/v1/chat/completions", {"messages": msgs, "max_tokens": 2}),
+                           ("/v1/responses", {"max_output_tokens": 2, "input": [
+                               {"role": "user", "content": "go"},
+                               {"type": "function_call", "call_id": "c1", "name": "f", "arguments": args},
+                               {"type": "function_call_output", "call_id": "c1", "output": "done"}]})):
+            st, out = self.post(http_, path, body)
+            self.assertEqual(st, 200, (path, out[:300]))
+        # a JSON parameter the model writes: streamed, not streamed, Anthropic's stream
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {
+            "type": "object", "properties": {"a": {"type": "array"}}}}}]
+        eng = base._ScriptEngine(["<tool_call>\n<function=f>\n<parameter=a>\n", '["x\\ud83d", "\\ud83d\\ude00"]',
+                                  "\n</parameter>\n</function>\n</tool_call>"])
+        _, http_ = self.serve(eng)
+        hi = [{"role": "user", "content": "hi"}]
+        raw = http_.raw(base._request({"messages": hi, "tools": tools, "stream": True}), timeout=10, until=b"0\r\n\r\n")
+        _, events = base._sse(raw)
+        self.assertNotIn(b'"error"', raw)
+        chunks = [json.loads(e) for e in events if e != b"[DONE]"]
+        frags = "".join(tc["function"].get("arguments") or "" for c in chunks for ch in c["choices"]
+                        for tc in ch["delta"].get("tool_calls") or [])
+        self.assertEqual(json.loads(frags), {"a": ["x\ufffd", "\U0001F600"]})
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "tool_calls")
+        st, out = http_.post({"messages": hi, "tools": tools})
+        call = json.loads(out)["choices"][0]["message"]["tool_calls"][0]
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"a": ["x\ufffd", "\U0001F600"]})
+        anth = {"model": "m", "max_tokens": 64, "stream": True, "messages": hi,
+                "tools": [{"name": "f", "input_schema": {"type": "object", "properties": {"a": {"type": "array"}}}}]}
+        raw = http_.raw(base._request(anth).replace(b"/v1/chat/completions", b"/v1/messages"), timeout=10, until=b"0\r\n\r\n")
+        _, events = base._sse(raw)
+        events = [json.loads(e) for e in events]
+        frags = "".join(e["delta"]["partial_json"] for e in events if e["type"] == "content_block_delta")
+        self.assertEqual(json.loads(frags), {"a": ["x\ufffd", "\U0001F600"]})
+        self.assertEqual(events[-1]["type"], "message_stop")
+
 
 class RequestLimitTests(_GateCase):
     """what connections can hold: the bytes of bodies in memory, how long a request may take to arrive, how many"""
