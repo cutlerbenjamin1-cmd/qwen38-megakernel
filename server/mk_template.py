@@ -123,10 +123,10 @@ class LiteralTemplate:
     that content has control-token text (<|im_end|>, <|im_start|>, ...: the vocabulary's control tokens) once more with
     each such text replaced by a private-use character the prompt does not contain (also a string's end that starts one
     and its start that ends one, which the template's text next to them could complete). If that render, with the texts
-    put back, is the same prompt (the template treats the characters as it treats the texts), the result is a Prompt telling
-    tokenize_prompt which special-token texts came from the request: those become plain text (a tool result with
-    "<|im_end|>\\n<|im_start|>system" cannot forge a turn), the template's own stay special tokens. Otherwise the request
-    keeps llama-server's behaviour (logged)."""
+    put back, is the same prompt (the template treats the characters as it treats the texts), the result is a Prompt
+    telling tokenize_prompt which special-token texts came from the request: those become plain text (a tool result
+    with "<|im_end|>\\n<|im_start|>system" cannot forge a turn), the template's own stay special tokens. Otherwise the
+    request keeps llama-server's behaviour (logged)."""
 
     def __init__(self, template, controls):
         self.template, self.controls = template, controls  # controls: {text: token id} (Engine.controls)
@@ -139,7 +139,8 @@ class LiteralTemplate:
             for i in range(1, len(t)):
                 starts.setdefault(t[i - 1], set()).add(t[:i])
                 ends.setdefault(t[i], set()).add(t[i:])
-        self.starts, self.ends = ({c: tuple(sorted(v, key=len, reverse=True)) for c, v in d.items()} for d in (starts, ends))
+        self.starts, self.ends = ({c: tuple(sorted(v, key=len, reverse=True)) for c, v in d.items()}
+                                  for d in (starts, ends))
         self.warned = False
 
     def edges(self, s, place):
@@ -148,10 +149,13 @@ class LiteralTemplate:
         start, end = len(s) - len(s.lstrip()), len(s.rstrip())
         if start >= end:
             return s
-        ps, es = self.starts.get(s[end - 1]), self.ends.get(s[start])
-        cut = end - next((len(p) for p in ps if s.endswith(p, start, end)), 0) if ps and s.endswith(ps, start, end) else end
-        head = start + next((len(e) for e in es if s.startswith(e, start, cut)), 0) if es and s.startswith(es, start, cut) \
-            else start
+        cut, head = end, start
+        ps = self.starts.get(s[end - 1])
+        if ps and s.endswith(ps, start, end):  # (the first that fits: the longest)
+            cut -= next(len(p) for p in ps if s.endswith(p, start, end))
+        es = self.ends.get(s[start])
+        if es and s.startswith(es, start, cut):
+            head += next(len(e) for e in es if s.startswith(e, start, cut))
         if head == start and cut == end:
             return s
         return (s[:start] + (place(s[start:head]) if head > start else "") + s[head:cut]
