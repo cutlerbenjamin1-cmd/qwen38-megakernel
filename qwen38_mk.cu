@@ -3420,8 +3420,8 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
         // the q loads and land under the prologue (MIX: after the prologue)
         const bool kv0 = !MIX && c1 <= n;
         // ---- item prologue, attn_core_t's (q rows -> sQ, this cycle's K / V rows -> cache, m / l init)
-        // the q rows' loads first, then the q-norm and RoPE ones (Nsight Compute, 40k context, T5: the q loads went out
-        // last, behind those at lg throttle, and the first row's math waited on them: ~4% of attn_core_q8<5>)
+        // the q rows' loads first, then the q-norm and RoPE ones (issued last, the q loads queue behind those at lg
+        // throttle and the first row's math waits on them: ~4% of attn_core_q8<5> at 40k context)
         const float * const qb = cB.qbuf;
         float qv[2][8], qw[8];
         float2 rc[2][8];
@@ -3860,7 +3860,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
         if (warp >= 4 && warp < 12) {
             const int wn = warp - 4;
             // tile j's columns 2 tig, 2 tig + 1 are dims d0 + j, d0 + j + 4: the lane's 8 dims of a row are one 32-byte
-            // sector, stored as two 16-byte words (8 scalar stores per row had the LSU queue full: lg throttle)
+            // sector, stored as two 16-byte words (8 scalar stores per row fill the LSU queue: lg throttle)
 #pragma unroll
             for (int i = 0; i < MT; i++) {
                 const int r0 = 16 * i + g8, d0 = 32 * wn + 8 * tig;
@@ -3985,7 +3985,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
     if ((threadIdx.x & 31) == 8) reinterpret_cast<const float **>(sm + SM_ATTN_W48)[8 * (threadIdx.x >> 5) + 4] = cB.qbuf;
     __syncwarp();
     auto w48s = [&](int i) -> int { return reinterpret_cast<volatile const int *>(sm + SM_ATTN_W48)[16 * (tid_x() >> 5) + i]; };
-    // the q buffer from the scalar block: cB is cBs[s_view], so cB.qbuf at the item start was an LDS (queued behind the
+    // the q buffer from the scalar block: cB is cBs[s_view], so cB.qbuf at the item start is an LDS (queued behind the
     // q-norm / RoPE loads) -> LDC -> the q rows' address chain
     auto w48qb = [&]() -> const float * {
         return reinterpret_cast<const float * const volatile *>(sm + SM_ATTN_W48)[8 * (tid_x() >> 5) + 4];
@@ -4030,10 +4030,10 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
         int c0, c1;
         attn_chunk(c, W48_WS, W48_CS, W48_LC, c0, c1);
         // ---- item prologue, attn_core_t's (q rows -> sQ, this cycle's K / V rows -> cache, m / l init)
-        // The three q rows' loads first, then the q-norm and RoPE ones (Nsight Compute, 40k context, T8: the q rows
-        // went out last, behind those and the cB.qbuf chain; the first row's sum waited ~3.5% of the kernel at
-        // long_sb). Every row is loaded unconditionally (r clamped; for T = 8 every r < R): a row array assigned under
-        // `r < R` was carried across the item loop in local memory (an earlier version).
+        // The three q rows' loads first, then the q-norm and RoPE ones (issued last, behind those and the cB.qbuf chain,
+        // the q rows hold the first row's sum at long_sb for ~3.5% of the kernel at 40k context, T8). Every row is loaded
+        // unconditionally (r clamped; for T = 8 every r < R): a row array assigned under `r < R` is carried across the
+        // item loop in local memory.
         float qv[3][8];
         {
             const float * const qb = w48qb();
@@ -4618,8 +4618,8 @@ __device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0 = 0) {
     attn_dims_w(L_ctx, ws, nch, CS);
     // Four items per block and round: group q = tid / 128 (warps 4 q .. 4 q + 3) runs items 4 rank + q, + 4 gridDim.x, ..,
     // its warp wq = warp % 4 the dims d0 = 32 wq + lane and d1 = d0 + 128 (units 8 h + wq, 8 h + wq + 4). NH T = 192 items
-    // at T 8 fit one round of 82 blocks (two per block took a second round on 14 blocks: 40k T8 attn_comb 9.2 us vs 6.1
-    // on the one-round blocks). Each dim's sums, the rotation, the gate and each unit's q32_store are the old ones.
+    // at T 8 fit one round of 82 blocks (two per block take a second round on 14 blocks: 9.2 us vs 6.1 at 40k, T8).
+    // Each dim's sums, the rotation, the gate and each unit's q32_store do not depend on the grouping.
     const int tid = threadIdx.x, lane = tid & 31, wq = (tid >> 5) & 3, grp = tid >> 7, d0 = 32 * wq + lane, d1 = d0 + 128;
     // V stored rotated (MK_KV "r" on V): the head's output is rotated back (WHT, its own inverse) before the gate; the
     // group's 4 warps meet at their own named barrier 1 + grp (the groups' item counts differ)
@@ -4638,11 +4638,11 @@ __device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0 = 0) {
         const float gate0 = __ldcg(pg + d0), gate1 = __ldcg(pg + d1);
         // all of an item's loads in one round trip: lane c holds chunk c's (m, l), and the nch partials go to shared memory
         // by cp.async, not to registers: this out-of-line function gets only the registers its call sites leave free, which
-        // moves between builds (earlier versions' (m, l) batches spilled at R77, their 21 register partials at R33).
+        // moves between builds ((m, l) batches in registers spill at R77, 21 register partials at R33).
         // Warp wq copies and reads only its dims d0, d1 of every chunk (16 x 16 B per chunk): a __syncwarp orders its
         // copies and reads.
-        // Same floats: M is the max of the same values (exact, order-free; its zero sign cannot change expf(x - M)), lane c
-        // evaluates chunk c's old weight expression, and the sums run over c in the old order with the old expressions.
+        // The floats of a sequential per-chunk combine: M is the max of the same values (exact, order-free; its zero sign
+        // cannot change expf(x - M)), lane c evaluates chunk c's weight, and the sums run over c in ascending order.
         const float2 * const pml = cB.aml + (size_t) g * nch * AR + r;                    // chunk c: pml[c AR]
         const float * const ppa = cB.apart + ((size_t) g * nch * AR + r) * 256 + 32 * wq; // chunk c: ppa[c AR 256]
         const float2 ml = lane < nch ? __ldcg(pml + (size_t) lane * AR) : make_float2(-INFINITY, 0.f);
@@ -4710,7 +4710,7 @@ __device__ __noinline__ void write_h_rows(const float * x, const QBuf & q, const
     __syncthreads();
 }
 // write_h_rows (ring) over the whole grid: every block computes the T row scales (block 0's sums, the same order) and
-// writes a slice of the T x D values (block 0 alone delayed its lm_head<16> rows by ~90 us)
+// writes a slice of the T x D values (block 0 alone delays its lm_head<16> rows by ~90 us)
 template <int T>
 __device__ __noinline__ void write_h_rows_g(const float * x, const QBuf & q, const float * w, float * dst_base, int pos0) {
     static_assert(T <= NW, "one warp per row");
@@ -4858,8 +4858,8 @@ __device__ __forceinline__ float pen_logit(float a, float sc, int c, float pres,
 // lm_head<16>'s (greedy) warp sums of rows [0, H) as a reduce-scatter: wsum's butterfly (offsets 16, 8, 4, 2, 1), but the
 // step at offset H keeps only the half of the rows the lane's H bit picks (packed to the front), so lanes 2j and 2j + 1
 // end with row j's sums in a[k][0]. Each kept value is wsum's (own + the partner's value of the same row: the partner
-// kept that row in every earlier step). Selects on lane bits, fixed indices: a stays in registers (lane-indexed reads of
-// a were rewritten by cicc into a dynamic index, putting a in local memory)
+// kept that row in every earlier step). Selects on lane bits, fixed indices: a stays in registers (cicc rewrites
+// lane-indexed reads of a into a dynamic index, which puts a in local memory)
 template <int H, int R>
 __device__ __forceinline__ void wsum_rows16(float (&a)[R][16]) {
     if constexpr (H == 1) {
@@ -4912,7 +4912,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     }
     // H16 TOPK: the stream writes each row pair's 16 true logits (lane 2j + p: row j, vocab row r + p) as one 128 B line of
     // cB.lmscr, line k * nwarps + gwarp for the warp's k-th pair; the top-32 lists are built from those lines afterwards
-    // (kept in registers across the stream, the 16 lists spilled: ~300 MB of local loads per launch)
+    // (kept in registers across the stream, the 16 lists spill: ~300 MB of local loads per launch)
     float * scr = nullptr;
     if constexpr (H16 && TOPK) scr = cB.lmscr + (size_t) gwarp() * 32 + lane;
     float lm_m = -INFINITY, lm_s = 0.f; // LSE: running max / sum of exp (warp-uniform)
@@ -4923,15 +4923,14 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     if constexpr (LSE) nq4 = draft ? cW.dq4_n : 0;
     // pen: the drafts tok[1..MAXD - 1] (only the first nx0 + t count for row t); H16 and the draft head (LSE): in shared
     // memory (volatile: not hoisted into 15 registers across the row loop). In registers, the conditionally assigned array
-    // went to local memory in the draft head: every call (pen or not) loaded its 15 old words after the fill, the pen
-    // loads waited on them (Nsight Compute, 8-row code prompt: ~1.3 us per draft step before the row loop, 2.5 MB of
-    // local traffic)
+    // goes to local memory in the draft head: every call (pen or not) loads its 15 old words after the fill and the pen
+    // loads wait on them (8-row code prompt: ~1.3 us per draft step before the row loop, 2.5 MB of local traffic)
     constexpr bool XS = H16 || LSE;
 #ifndef MK_LMH8
 #define MK_LMH8 1 // (default: mk_shared.cuh)
 #endif
     // MK_LMH8 (TL = MAXT): the drafts in shared memory too, loaded into registers inside the pen block of each row pair: the
-    // MAXD - 1 registers are no longer live across the row loop (lm_head<8> spills 5 address offsets, reloaded per pair)
+    // MAXD - 1 registers are not live across the row loop (lm_head<8> spills 5 address offsets, reloaded per pair)
     constexpr bool XR = MK_LMH8 && !XS && TL == MAXT;
     int xt[XS || XR ? 1 : MAXD - 1];
     volatile int * const xts = reinterpret_cast<volatile int *>(m + LM_XT);
@@ -5066,8 +5065,8 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             }
         }
     }
-    if constexpr (H16 && TOPK) { // second pass over the warp's lines: the same topk_insert sequence per row as the one the
-        // stream made in the base (ascending r, vocab row r before r + 1; the rows' lists are independent), so the lists,
+    if constexpr (H16 && TOPK) { // second pass over the warp's lines: the same topk_insert sequence per row as the
+        // in-stream inserts of !H16 (ascending r, vocab row r before r + 1; the rows' lists are independent), so the lists,
         // the merges and the candidates are the same bit for bit. Only the lists are live here: no spills.
         static_assert(TL == 16, "one 128 B line = 16 rows x 2 vocab rows");
         __syncwarp(); // (the lines were written by all lanes)
@@ -5172,7 +5171,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
 #define MK_FORMAL_SYNC 1 // (default: mk_shared.cuh)
 #endif
 #if MK_FORMAL_SYNC
-    // the ticket in the PTX model's terms (correct6 F4): the block's stores -> bar.sync -> thread 0's fence + ticket is a release
+    // the ticket in the PTX model's terms: the block's stores -> bar.sync -> thread 0's fence + ticket is a release
     // pattern for every thread's stores (causality); thread 0's ticket + fence -> bar.sync an acquire for every reading lane
     __syncthreads();
     int * s_last = reinterpret_cast<int *>(m + LM_LAST);
@@ -5199,7 +5198,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     if constexpr (LSE) { // the blocks' (max, sum of exp) -> shared memory in one parallel load; the sum stays in block order
         // On the last warp alone (warp syncs only): warp 0's argmax below runs alongside. The max and the sum stay chains in
         // block order (every lane chains the max, its loads batched ahead; lane l takes the exps of blocks l, l + 32, ..:
-        // the same operations on the same values, the sum's step the FFMA it compiled to). Was ~2.6 us serial on one thread.
+        // the same operations on the same values, the sum's step the FFMA it compiles to). Serial on one thread: ~2.6 us.
         if (warp == NW - 1) {
             float2 * const sl = reinterpret_cast<float2 *>(sm + SM_LSE);
             const int G = gridDim.x;
@@ -5538,9 +5537,9 @@ __device__ void main_control(int mode, int last, int T, const int * tgt, bool pe
 }
 
 // The main loops' layer state lives in shared memory and is re-read after every phase call (ml_*): a value held in a
-// register across the out-of-line phase calls is spilled, and its reload after the next grid barrier went to L2 at the
-// start of every phase (Nsight Compute, an earlier version: ~140 us of long_sb per T5 launch in mk_cycle's inlined
-// loops, ~115 us per T16 launch in main_forward_d). Per warp, written by all its lanes (no cross-warp race): layer L,
+// register across the out-of-line phase calls is spilled, and its reload after the next grid barrier goes to L2 at the
+// start of every phase (~140 us of long_sb per T5 launch in mk_cycle's inlined loops, ~115 us per T16 launch in
+// main_forward_d). Per warp, written by all its lanes (no cross-warp race): layer L,
 // delta-net layer dl.
 // Per pass, written by thread 0 before the pass's first grid barrier, read after it: n, dn_c, n_commit, the pass's view.
 __shared__ volatile int s_mlw[NW][2];
@@ -5706,8 +5705,8 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
 // lines of the rows it reads first in the next weight phase, from inside the idle phase or right before the barrier:
 // ~3-4 MB per phase, normal priority (the weight loads' evict_first lines go first), addresses inside the rows. Warps
 // 1.. only: thread 0 runs the barrier's fence right after. Hints: no value changes. (thread / block index read afresh,
-// tid_x / ctaid_x: a copy kept across the phase calls was spilled, and its reload after the barrier's L1 invalidation
-// sat on the way to the next barrier)
+// tid_x / ctaid_x: a copy kept across the phase calls is spilled, and its reload after the barrier's L1 invalidation
+// sits on the way to the next barrier)
 
 #if MK_L2_TUNE
 // the same lines as the constant build's below at the default budgets; more lines than threads 32..: a thread takes several
@@ -5777,7 +5776,7 @@ __device__ __forceinline__ void mtp_pf_resid(const Mat & m, int lines) {
 // eh's first rows, from the M0 phase. The 4 MB go out while the M0 blocks' latency chain runs (h, token_embd, norm
 // weights, instruction fetches: ~10 serial misses behind the flood): mtp_m0 +2.2 .. 2.6 us per draft step, mtp_eh
 // -0.5 .. -0.7 us. Folding the draft passes' M0 into the previous lm_head phase (no M0 phase, so no prefetch from it)
-// measured +0.06 .. 0.09 ms per launch
+// costs +0.06 .. 0.09 ms per launch
 __device__ __forceinline__ void mtp_pf_m0eh() { mtp_pf_resid(cW.eh, MTP_PFR); }
 // row-pair phases (gemv_pairs, ffn_gu_q4k, the draft head): warp w's first pair (rows a, b), its first MTP_PFL lines of
 // each row (2880 B Q4_K rows: the first half), prefetched by thread 32 + 2 MTP_PFL w + l of the block
@@ -5835,7 +5834,7 @@ __device__ __forceinline__ void mtp_pf_embd(int tok) {
 // quantises its two units per warp (one block doing all 320 units of a row would keep the grid waiting). The h row, the
 // token_embd row (PCIe) and the units' norm weights load together; the h half (sum, norm, its unit) runs before the
 // token_embd row is staged: same values, same arithmetic in the same order.
-// Out of line: inlined, its registers (ten h loads in flight) pushed the callers' long-lived values to local memory
+// Out of line: inlined, its registers (ten h loads in flight) push the callers' long-lived values to local memory
 // (mtp_pass<1> +32 / +28 B, mtp_pass_b<4> +48 / +36 B spill st / ld: pos0 reloaded before attn_proj / core / combine).
 // Only ints and a pointer cross the call (no float value): the same arithmetic.
 static_assert(D % NT == 0 && 2 * U_D == 2 * MTP_M0_NB * NW, "mtp_m0_block: D / NT elements per thread, two units per warp");
@@ -5852,9 +5851,9 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
     for (int k = 0; k < D / NT; k++) hp[k] = hsrc ? __ldcg(hsrc + tid + k * NT) : 0.f;
     uint4 erw = make_uint4(0u, 0u, 0u, 0u); // (stage_embd_row's load)
     if (eq4 && tid < EMBD_RB / 16) erw = reinterpret_cast<const uint4 *>(cW.embd + (size_t) tok * EMBD_RB)[tid];
-    // unit j = s NW + warp + m M0_NB NW, m = 0, 1 (the former j loop's two iterations): m = 0 an embedding unit (j < U_D,
-    // s < M0_NB), m = 1 an h unit (M0_NB NW == U_D). The norm weights load with the rows (were issued after the element
-    // loop, their latency ahead of the quantisation)
+    // unit j = s NW + warp + m M0_NB NW, m = 0, 1: m = 0 an embedding unit (j < U_D, s < M0_NB), m = 1 an h unit
+    // (M0_NB NW == U_D). The norm weights load with the rows (issued after the element loop, their latency would sit
+    // ahead of the quantisation)
     float nwt[2];
 #pragma unroll
     for (int m = 0; m < 2; m++) {
@@ -5862,8 +5861,8 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
         nwt[m] = j < U_D ? cW.enorm[e] : cW.hnorm[e];
     }
     // the h half first: its sum, norm and unit need only the h row (L2), so they run while the token_embd row (mapped host
-    // memory, PCIe) is in flight. The same values in the same order: ah chains hp[k] = sh[tid + k NT] over k, as the
-    // former element loop did (ah += hv * hv), bsum over the same partials, the same expressions for rsh and v
+    // memory, PCIe) is in flight. The same values in the same order: ah chains hp[k] = sh[tid + k NT] over k ascending
+    // (ah += hv * hv), bsum over the same partials, the same expressions for rsh and v
     float ah = 0.f;
 #pragma unroll
     for (int k = 0; k < D / NT; k++) {
@@ -5884,7 +5883,7 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
     }
     float ae = 0.f;
 #pragma unroll
-    for (int k = 0; k < D / NT; k++) { // (element e = tid + k NT: the order of the former e loop)
+    for (int k = 0; k < D / NT; k++) { // (element e = tid + k NT, k ascending)
         const int e = tid + k * NT;
         const float v = eq4 ? dequant_q4k(erow, e) : se[e];
         se[e] = v;
@@ -5899,8 +5898,8 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
 }
 
 // The MTP passes' state in shared memory, re-read after every phase call (main_forward's ml_* pattern). Values held in
-// registers across the out-of-line phase calls were spilled, and the grid barrier's acquire poll invalidates L1 (CCTL.IVALL),
-// so each reload after a barrier went to L2 / DRAM on every block's path (Nsight Compute, 8-row code prompt:
+// registers across the out-of-line phase calls are spilled, and the grid barrier's acquire poll invalidates L1 (CCTL.IVALL),
+// so each reload after a barrier goes to L2 / DRAM on every block's path (8-row code prompt:
 // mtp_pass<1> after PH_MTP_FFN_DOWN li, the launch pointer, its sampling / penalty fields, the draft index: ~2.9 us per
 // draft step before the draft head streams; logits and the prefetch's warp index before that barrier ~0.6 us;
 // mtp_tail's draft loop i, ndraft, li, the ctl pointer: ~2.2 us per draft step before M0). Thread 0 writes, a later
@@ -6965,7 +6964,7 @@ cudaError_t set_cView(const void * src, size_t count, size_t offset) { return cu
 #if MK_L2_TUNE
 cudaError_t set_cL2(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cL2, src, count, offset); }
 #endif
-// MK_FFNA (wv.cuh WvDeal): the wv phase tops' per-block dealing for nsm blocks with the old prologues' integer formulas,
+// MK_FFNA (wv.cuh WvDeal): the wv phase tops' per-block dealing for nsm blocks with the MK_FFNA=0 prologues' formulas,
 // then k_deal_check compares every entry with the device formulas (a difference: a message and cudaErrorInvalidValue)
 cudaError_t wv_deal_init(int nsm) {
 #if MK_FFNA & 9
