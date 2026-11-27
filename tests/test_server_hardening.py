@@ -1036,6 +1036,34 @@ class ConsoleInputTests(_GateCase):
         self.assertIn("\\x1b]0;owned\\x07x -> 401", err.getvalue())
         self.assertNotIn("\x1b", err.getvalue())
 
+    def test_a_clients_text_stays_on_its_log_line(self) -> None:
+        # (tab and newline are let through for tracebacks: a 4xx message forged a console line, and a path or a method
+        # of any length went to the console whole)
+        srv, http_ = self.gated(api_key="k")
+        forged = "\n[mk-server] 12:00:00 #7 reply: forged\tline\N{LINE SEPARATOR}"
+        h = [("Host", "127.0.0.1"), ("x-api-key", "k"), ("Content-Type", "application/json")]
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+            st, _, out = self.ask(http_, "POST", "/v1/messages", h, json.dumps({"max_tokens": 4, "messages": [
+                {"role": "user", "content": "hi"}], "tools": [{"name": "t" + forged, "input_schema": "oops"}]}).encode())
+            self.assertEqual(st, 400)
+            self.assertIn("t" + forged, json.loads(out)["error"]["message"])  # (the client gets it as it was)
+            self.assertEqual(self.ask(http_, "GET", "/" + "p" * 60000, h)[0], 404)
+            self.assertEqual(self.ask(http_, "POST", "/nope/" + "q" * 60000, h, b"{}")[0], 404)
+            self.assertEqual(self.ask(http_, "M" * 30000, "/v1/models", [("Host", "127.0.0.1")])[0], 401)
+            srv.warn_once("from-a-request", "a tool named " + forged)
+        lines = err.getvalue().splitlines()
+        self.assertEqual([ln for ln in lines if not ln.startswith("[mk-server] ")], [])
+        self.assertEqual([ln for ln in lines if ln.startswith("[mk-server] 12:00:00 #7")], [])
+        self.assertLess(max(map(len, lines)), self.mk.LOG_TEXT_MAX + 300)  # (a 404's message holds its path too)
+        shown = "\\x0a[mk-server] 12:00:00 #7 reply: forged\\x09line\\" + "u2028"
+        self.assertEqual(sum(shown in ln for ln in lines), 2, lines)  # (the 400 and the warning, each on its line)
+        self.assertEqual(sum("-> 404" in ln and "more characters)" in ln for ln in lines), 2)  # (the paths, cut)
+        self.assertEqual(sum(ln.split()[2] == "M" * 40 + "..." for ln in lines), 1)  # (the method)
+        self.assertEqual(srv.eng.calls, [])
+        self.assertEqual(self.mk.one_line("a\tb\n" + "c" * 3000, 10), "a\\x09b\\x0acccccc... (2,994 more characters)")
+        self.assertEqual(self.mk.one_line("as it is \x1b[0m"), "as it is \x1b[0m")  # (Console.line escapes that)
+
     def test_warnings_from_requests_stay_bounded(self) -> None:
         srv, _ = self.serve(base._ScriptEngine(["ok"]))
         err = io.StringIO()

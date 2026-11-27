@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 
 import mk_limits
-from mk_log import log
+from mk_log import log, one_line
 
 
 # ---- the request gate: Host (DNS rebinding) and Origin (other sites' web pages) checks, CORS for listed origins ----
@@ -301,7 +301,7 @@ class GatedHandler(BaseHTTPRequestHandler):
             self.admitted = why is None
             if why:
                 path = self.path.split("?")[0]
-                log(f"{self.command} {path[:200]} -> {code}: {why}")
+                log(f"{one_line(self.command, 40)} {one_line(path, 200)} -> {code}: {why}")
                 err = ({"type": "error", "error": {"type": kind, "message": why}} if path.startswith("/v1/messages")
                        else {"error": {"code": code, "message": why, "type": kind}})
                 data = json.dumps(err).encode()

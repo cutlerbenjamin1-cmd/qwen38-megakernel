@@ -22,7 +22,7 @@ from mk_chat import check_params
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS
 from mk_gate import BodyBudget, GatedHandler
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
-from mk_log import CON, log, plural, rlog
+from mk_log import CON, log, one_line, plural, rlog
 from mk_responses import (
     RESP_KEEPALIVE_S, response_object, responses_call, responses_message, responses_reasoning, responses_to_chat,
     responses_usage,
@@ -121,7 +121,7 @@ def make_handler(srv):
 
         def _refuse(self, code, msg, kind="invalid_request_error", headers=()):
             """answers a request whose body is not read (further) and closes the connection"""
-            log(f"{self.command} {self.path.split('?')[0]} -> {code}: {msg}")
+            log(f"{self.command} {one_line(self.path.split('?')[0], 200)} -> {code}: {one_line(msg)}")
             self._json(code, {"error": {"code": code, "message": msg, "type": kind}}, close=True, headers=headers)
 
         def _read_into(self, buf, n):
@@ -348,7 +348,7 @@ def make_handler(srv):
                     srv.count(requests_bad=1)
                     how = "refused"
                     if self.head_sent:  # (a stream's status and part of its body are out: no second response in it)
-                        log(f"#{rid} 400 after the stream started: {e}; closing the connection")
+                        log(f"#{rid} 400 after the stream started: {one_line(e)}; closing the connection")
                         self.close_connection = True
                     else:
                         self._bad(e, anth, rid)
@@ -378,8 +378,9 @@ def make_handler(srv):
             """answers with an error (OpenAI / llama-server's shape with its code, Anthropic's, or with anthropic
             "responses" the OpenAI API's: code a string or null); a 4xx is also logged (a 5xx was logged with its
             exception). kind: the type instead of the code's; extra: more fields"""
-            if code < 500:
-                log(f"#{rid} {code}: {message}" if rid else f"{self.command} {self.path.split('?')[0]} -> {code}: {message}")
+            if code < 500:  # (the message can hold a client's text: on one line, cut)
+                log(f"#{rid} {code}: {one_line(message)}" if rid else
+                    f"{self.command} {one_line(self.path.split('?')[0], 200)} -> {code}: {one_line(message)}")
             if anthropic == "responses":
                 kind = kind or {400: "invalid_request_error", 404: "not_found_error", 501: "not_supported"}.get(code, "server_error")
                 self._json(code, {"error": {"message": message, "type": kind, "param": None, "code": None, **(extra or {})}})
@@ -604,7 +605,7 @@ def make_handler(srv):
                 if not st["started"] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise
                 bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {e}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
                 event("error", {"type": "error", "error": {"type": "invalid_request_error" if bad else "api_error",
                                                          "message": str(e)}}, last=True)
                 return
@@ -784,7 +785,7 @@ def make_handler(srv):
                 if not st["started"] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise  # nothing sent yet: do_POST answers with a status (400 / 500)
                 bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {e}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
                 event({"type": "response.failed", "response": response("failed", error={
                     "code": "invalid_prompt" if bad else "server_error", "message": str(e)})}, last=True)
                 return
@@ -869,7 +870,7 @@ def make_handler(srv):
                     raise  # nothing sent yet: do_POST answers with a status (400 / 500)
                 # the status (200) and part of the reply are out: the error is the stream's last event, OpenAI style
                 bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {e}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
                 err = {"message": str(e), "type": "invalid_request_error" if bad else "server_error", "code": 400 if bad else 500}
                 send(b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\n")
                 send(b"data: [DONE]\n\n", last=True)

@@ -873,6 +873,9 @@ With `-v` each park, restore, eviction and side request also logs a line of its 
 of room, a side request whose kept sequence or own conversation was dropped). A request that waits for the engine, 4xx
 answers and disconnects are logged with the request number; each token count logs a line without one. A client
 resetting an idle keep-alive connection is not logged. Written to a file or a pipe, these log lines are all there is.
+Text from a request stays on its line: control characters show escaped (`\x1b`, and in a 4xx message, a path or a
+warning also `\x0a` for a line break and `\x09` for a tab), and a 4xx message or warning shows at most 2,000 of its
+characters, a path 200 (the client's error body has the whole message).
 
 #### The full-screen view
 
