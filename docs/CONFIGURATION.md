@@ -498,26 +498,26 @@ Wide verify measured against a dp4a verify pass of at most 4 drafts (another sum
 These compile-time switches are built in at their served values; the other arms are not in the source. A `-D` for one
 of them stops the build with an error that names it.
 
-| Former flag | Built in | What it does | Output against the removed arm | Since |
-|---|---|---|---|---|
-| `MK_WV` | `1` | wide verify: the main-pass matrix products run as int8 tensor-core GEMMs on a weight layout made at load, at every token count | changes (another summation order; still depth-invariant) | 44e319f, 2026-10-13 |
-| `MK_MAXT` | `8` | most tokens of one verify pass, 1 + drafts: 8 allows 7 drafts (more: [`MK_MAXD`](#engine--d-flags)). Above 5, every ffn_down runs on the tensor-core path | changes | 408fa84, 2026-10-13 |
-| `MK_C1` | `1` | per-chunk waits instead of a grid barrier between the ffn gate / up and ffn_down phases: +0.41% at 38k, +0.59% at 101.6k, +0.44% short | same | e7fec18, 2026-10-20 |
-| `MK_EGRESS` | `1` | each launch's control block reaches the host through mapped memory, barrier counts carry across launches, draft-vocabulary uploads run asynchronously (+2 MiB): +0.74..+1.34% on Linux over two holds, +0.8..+1.0% native Windows | same | 816aced, 2026-10-20 |
-| `MK_WV_Q6F` | `1` | every main-layer Q6_K matrix fragment-ordered on the tensor-core path: ms per cycle -1.5% at 101.6k, -2.6% at 38k (q8_0) | changes (KL 0.00119 mixed after it) | f30440d, 2026-10-14 |
-| `MK_K5` | `1` | the DeltaNet projection -> core grid barrier becomes a split barrier: the 48 heads go to the first 48 blocks that finish, which load their state and replay accepted drafts before they wait. +1.11% at 38k, +0.75% at 101.6k | same | 4f2d6f9, 2026-10-17 |
-| `MK_GSYNC` | `0` | the grid barrier's form: `0` upstream's; `1`-`3` flag-broadcast and relaxed-polling variants, measured slower (0.61-0.94 us against 0.51-0.55 us per barrier). The barrier benchmark (`MK_GSB`) runs every form | same | e374f27, 2026-10-15 |
-| `MK_K7` | `1` | the DeltaNet state laid out so that each warp access is contiguous: the core phase 26.7 -> 18.3 us per call; `0`: upstream's layout | same | 38d0c26, 2026-10-15 |
-| `MK_W48` | `1` | decode attention for 6-8 tokens in one pass over all 48 query rows instead of two head-group passes: 101.6k at 7 drafts 41.2 -> 38.0 ms per cycle on q8_0 | same | 9dede7f, 2026-10-13 |
-| `MK_DA_ROUTE` | `1` | decode attention chunks of one K / V tile (contexts up to 640) on the simpler kernel: short-context decode +0.4-0.5% | same | c482b97, 2026-10-12 |
-| `MK_DA_Q4` | `1` | low-bit `MK_KV` layers on the pipelined decode attention (q4 budgets 9.8-18.4% faster at 101.6k than on the earlier kernel) | same | 6287651, 2026-10-12 |
-| `MK_AQ_EARLY` | `0` | low-bit decode attention's K / V copies are not all issued at the top of each interval (issuing them there: 2% slower per cycle at 101.6k) | same | 5532c21, 2026-10-13 |
-| `MK_XP_SM` | `0` | low-bit tile expansion rows on all 12 non-softmax warps (putting some on the softmax warps too: no speed difference) | same | 9deb9c0, 2026-10-13 |
-| `MK_K6_LD` | `1` | Q8_0 weight tiles loaded 16 bytes at a time plus one shuffle: the attention projection of the Q8_0-v layers 96 -> 84 us | same | 38d0c26, 2026-10-15 |
-| `MK_W48S` | `1` | the one-pass attention keeps its per-call scalars in shared memory (fewer register spills) | same | 6cc40a7, 2026-10-14 |
-| `MK_MTP_KVC` (the `-D`) | `1` | the K / V-only MTP catch-up rows compiled in; the `MK_MTP_KVC` environment variable turns them off at run time ([Speculation](#speculation-drafts)) | same | 455017a, 2026-10-14 |
-| `MK_WV_FMK` | `1` | Q4_K / Q5_K main-pass matrices fragment-ordered; `0`: tile-major whole blocks (decode -5.8% at 0 drafts, no gain at 4) | not checked | 408fa84, 2026-10-13 |
-| `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (putting them there: per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) | 911d288, 2026-10-14 |
+| Former flag | Built in | What it does | Output against the removed arm |
+|---|---|---|---|
+| `MK_WV` | `1` | wide verify: the main-pass matrix products run as int8 tensor-core GEMMs on a weight layout made at load, at every token count | changes (another summation order; still depth-invariant) |
+| `MK_MAXT` | `8` | most tokens of one verify pass, 1 + drafts: 8 allows 7 drafts (more: [`MK_MAXD`](#engine--d-flags)). Above 5, every ffn_down runs on the tensor-core path | changes |
+| `MK_C1` | `1` | per-chunk waits instead of a grid barrier between the ffn gate / up and ffn_down phases: +0.41% at 38k, +0.59% at 101.6k, +0.44% short | same |
+| `MK_EGRESS` | `1` | each launch's control block reaches the host through mapped memory, barrier counts carry across launches, draft-vocabulary uploads run asynchronously (+2 MiB): +0.74..+1.34% on Linux over two holds, +0.8..+1.0% native Windows | same |
+| `MK_WV_Q6F` | `1` | every main-layer Q6_K matrix fragment-ordered on the tensor-core path: ms per cycle -1.5% at 101.6k, -2.6% at 38k (q8_0) | changes (KL 0.00119 mixed after it) |
+| `MK_K5` | `1` | the DeltaNet projection -> core grid barrier becomes a split barrier: the 48 heads go to the first 48 blocks that finish, which load their state and replay accepted drafts before they wait. +1.11% at 38k, +0.75% at 101.6k | same |
+| `MK_GSYNC` | `0` | the grid barrier's form: `0` upstream's; `1`-`3` flag-broadcast and relaxed-polling variants, measured slower (0.61-0.94 us against 0.51-0.55 us per barrier). The barrier benchmark (`MK_GSB`) runs every form | same |
+| `MK_K7` | `1` | the DeltaNet state laid out so that each warp access is contiguous: the core phase 26.7 -> 18.3 us per call; `0`: upstream's layout | same |
+| `MK_W48` | `1` | decode attention for 6-8 tokens in one pass over all 48 query rows instead of two head-group passes: 101.6k at 7 drafts 41.2 -> 38.0 ms per cycle on q8_0 | same |
+| `MK_DA_ROUTE` | `1` | decode attention chunks of one K / V tile (contexts up to 640) on the simpler kernel: short-context decode +0.4-0.5% | same |
+| `MK_DA_Q4` | `1` | low-bit `MK_KV` layers on the pipelined decode attention (q4 budgets 9.8-18.4% faster at 101.6k than on the earlier kernel) | same |
+| `MK_AQ_EARLY` | `0` | low-bit decode attention's K / V copies are not all issued at the top of each interval (issuing them there: 2% slower per cycle at 101.6k) | same |
+| `MK_XP_SM` | `0` | low-bit tile expansion rows on all 12 non-softmax warps (putting some on the softmax warps too: no speed difference) | same |
+| `MK_K6_LD` | `1` | Q8_0 weight tiles loaded 16 bytes at a time plus one shuffle: the attention projection of the Q8_0-v layers 96 -> 84 us | same |
+| `MK_W48S` | `1` | the one-pass attention keeps its per-call scalars in shared memory (fewer register spills) | same |
+| `MK_MTP_KVC` (the `-D`) | `1` | the K / V-only MTP catch-up rows compiled in; the `MK_MTP_KVC` environment variable turns them off at run time ([Speculation](#speculation-drafts)) | same |
+| `MK_WV_FMK` | `1` | Q4_K / Q5_K main-pass matrices fragment-ordered; `0`: tile-major whole blocks (decode -5.8% at 0 drafts, no gain at 4) | not checked |
+| `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (putting them there: per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) |
 
 ### Engine -D flags
 
