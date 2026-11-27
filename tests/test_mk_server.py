@@ -107,6 +107,8 @@ class _FakeEngine:
         return True
 
     def prefill(self, toks, ck_at=-1, cks=()):
+        if not toks:  # (MKEngine::prefill's "empty prompt": a prefill feeds the token that produces the next one)
+            raise RuntimeError("prefill: empty prompt")
         n0 = len(self.seq)
         self.seq += toks
         self.cks += [c for c in [*cks, ck_at] if n0 < c < len(self.seq)]
@@ -162,6 +164,29 @@ class MegakernelPromptReuseTests(unittest.TestCase):
         srv.eng.dn_c += 3
         self.assertEqual(srv.load_prompt([self.IM, 6, 6, self.IM, 9]), (7, 0))
         self.assertEqual(srv.eng.calls[-2][0], "reset")
+
+    def test_the_same_prompt_again_feeds_from_a_checkpoint_before_its_end(self) -> None:
+        """a client's retry: the engine holds the whole prompt, yet the reply's first token comes from a prefill of at
+        least one token (the engine refuses an empty one), here from the generation prompt's checkpoint"""
+        for every in (0, 8):
+            srv = self._server(every=every)
+            toks = [self.IM, 5, 5, 5, 5, 5, 5, 5, 5, 5, self.IM, 9, 9]
+            srv.load_prompt(toks)
+            self.assertEqual(srv.load_prompt(list(toks)), (7, 10), every)
+            self.assertEqual(srv.eng.calls[-2:], [("rewind", 10), ("prefill", 10, 3, 10, ())], every)
+
+    def test_an_exact_engine_resumes_at_a_checkpoint_instead_of_appending(self) -> None:
+        """MK_EXACT (--exact-reuse): a follow-up that extends the sequence is not appended to the rows the decode kernels
+        wrote (the reply); it resumes at the last checkpoint before them, or without one prefills from 0"""
+        first = [self.IM, 5, 5, self.IM, 9]
+        for im_start, ck in ((self.IM, 3), (None, 0)):  # (no <|im_start|>: no checkpoint at all)
+            srv = self._server(every=0)
+            srv.eng.exact, srv.im_start = True, im_start
+            srv.load_prompt(first)
+            second = srv.eng.sequence() + [self.IM, 6, self.IM, 9]  # (the reply kept: a plain engine appends here)
+            self.assertEqual(srv.load_prompt(second), (7, ck), im_start)
+            self.assertEqual(srv.eng.calls[-2], ("rewind", ck) if ck else ("reset",), im_start)
+            self.assertEqual(srv.eng.calls[-1][1:3], (ck, len(second) - ck), im_start)
 
 
 class _FakeSamplingEngine:
@@ -286,17 +311,25 @@ class MegakernelVisionTests(unittest.TestCase):
         self.assertEqual(images, [(3, im)])
 
     def test_a_different_image_at_the_same_place_is_not_reused(self) -> None:
-        a, b = _FakeImage("a", 2, 2), _FakeImage("b", 2, 2)
-        srv = self._server({b"A": a, b"B": b})
+        """image B in image A's place has A's placeholder ids: the sequence is reused at most up to the image, where a
+        checkpoint after the image (the same prompt again) or the append path (a prompt that extends the cached one)
+        reuses past it for image A itself"""
         m = self.mk.MEDIA_MARKER
-        toks, images = srv.tokenize_prompt(f"x{m}yz", [b"A"])
-        srv.load_prompt(toks, images)
-        self.assertEqual(srv.eng.calls[-2], ("images", ((2, 2, 2),)))
-        toks2, images2 = srv.tokenize_prompt(f"x{m}yz", [b"B"])
-        self.assertEqual(toks2, toks)  # (the placeholders are alike)
-        _, reused = srv.load_prompt(toks2, images2)
-        self.assertEqual(reused, 0)  # (no checkpoint before the image: a full prefill)
-        self.assertEqual(b.encoded, 1)
+        for follow_up, ck_after in ((f"x{m}yz", True), (f"x{m}yzw", False)):
+            for key, past in ((b"A", True), (b"B", False)):
+                a, b = _FakeImage("a", 2, 2), _FakeImage("b", 2, 2)
+                srv = self._server({b"A": a, b"B": b})
+                toks, images = srv.tokenize_prompt(f"x{m}yz", [b"A"])
+                srv.load_prompt(toks, images)
+                self.assertEqual(srv.eng.calls[-2], ("images", ((2, 2, 2),)))
+                pos = images[0][0]
+                if ck_after:
+                    srv.eng.cks.append(pos + a.n + 1)  # (past the image and its end token)
+                toks2, images2 = srv.tokenize_prompt(follow_up, [key])
+                self.assertEqual(toks2[:len(toks)], toks)  # (the placeholders are alike)
+                _, reused = srv.load_prompt(toks2, images2)
+                self.assertEqual(reused > pos, past, (follow_up, key, reused))
+                self.assertEqual(b.encoded, 0 if past else 1, (follow_up, key))
 
     def test_the_same_image_is_reused_and_a_rewind_into_it_feeds_it_again(self) -> None:
         a = _FakeImage("a", 4, 4)
