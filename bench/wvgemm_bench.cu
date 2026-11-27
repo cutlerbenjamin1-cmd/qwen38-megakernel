@@ -6,7 +6,7 @@
 //                                   (exit status 1 on a failure; `make check` runs it)
 //   ./wvgemm_bench time [roles] [types] [reps]
 // The engine's layout / loop: -DWV_TILEMAJ=2 -DWV_PF=0; -DWV_PF=2: a 2-deep loop (q32 roles only: X16 kernels keep the
-// plain loop; measured slower in the engine, which runs the plain one); -DWV_L2PF=d: an L2 prefetch d super-blocks ahead (with WV_TILEMAJ 2: whole FM units)
+// plain loop; slower in the engine, which runs the plain one); -DWV_L2PF=d: an L2 prefetch d super-blocks ahead (with WV_TILEMAJ 2: whole FM units)
 //
 // Weights are random bytes in the engine's on-device layouts (native Q4_K / Q5_K, the load-time repacks of IQ4_XS, IQ4_NL,
 // Q8_0, Q6_K, Q3_K, IQ3_S), so both kernels read exactly the bytes they would read in mk_cycle. Activations are random
