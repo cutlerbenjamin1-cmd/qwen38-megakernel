@@ -123,7 +123,7 @@ the output. All 282 of its answers are the same at 7 drafts as with none:
 
 - **Drafting never changes the answer.** Greedy token ids are identical at 0, 4 and 7 drafts, over about 2,000 tokens of
   output and under every draft policy. Sampled output keeps the distribution of sampling without drafts (chi-square
-  tests of a CPU replica of the loop and a PIT test on the engine, 2026-10-17; not part of the gate).
+  tests of a CPU replica of the loop and a PIT test on the engine; not part of the gate).
 - **A cached conversation answers like a fresh one.** With exact reuse (the launchers' default), follow-ups, edits,
   resumed sessions and conversations restored from host memory all continue bit for bit like the same request sent
   fresh, greedy or sampled with the same seed.
@@ -194,7 +194,7 @@ same request sent fresh would.
   Claude Code session starts with 8,288 of its 11,850 prompt tokens already cached, a new Codex CLI session with 8,672
   of 8,847.
 - **Several conversations** take turns: the inactive ones are parked in host memory. A 120k-token conversation comes
-  back in 0.18 s instead of the 98 s it took to read it again (2026-10-19).
+  back in 0.18 s instead of the 98 s it takes to read it again (2026-10-19).
 - **Title, tag and summary requests** run beside the session (side requests) instead of throwing its cache away.
 
 How it works and how to size it: [docs/SERVER.md](docs/SERVER.md#the-conversation-cache).
