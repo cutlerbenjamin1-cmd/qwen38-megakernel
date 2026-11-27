@@ -412,7 +412,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts), t
 | `MK_PF_SYNC` | `0` | `1`: wait for each prefill chunk before queuing the next (GPU idle per prefill at 38k 11.8 ms vs 0.19 ms on native Windows, no measurable change in prefill time) | same | earlier path |
 | `MK_K8` | `6` | prefill small kernels, bits: `2` pk_norm_quant reads its input once, `4` pk_dn_prep handles `MK_K8_NT` tokens per block (each -27..-29% in isolation, no measurable prefill change), `1` pk_ab on a second stream (opt-in, not measured) | same | served (`6`) |
 | `MK_K8_NT` | `4` | tokens per block for `MK_K8` bit 4: 4 or 8 (8 is slower) | same | option |
-| `MK_PFX` | `0` | prefill launch order and kernels, bits (each set bit selects a non-default variant): `1` no side streams for a layer's independent GEMMs (the delta-net gate next to qkv, attention k / v next to q), `2` the delta-net scan without the `pk_dn_tri` pre-pass of its state-independent chunk matrices, `4` `pk_ab` after the in-projection join, `8` attention k and v both on side streams, `16` `pk_ab` instead of `pk_ab2` (the same values in fewer shared-memory loads), `64` `pk_attn8` instead of `pk_attn9` (the same values, more instructions per tile), `128` `pk_conv_ring` copying one float per thread and step (not ten float4 loads before the stores: 14.8 vs 3.4 us per delta-net layer at 1024 tokens), `256` `pk_attn2_comb` merging 12 rows per warp (not one row per warp: 45.8 vs 8.6 us per attention layer) | same | earlier path |
+| `MK_PFX` | `0` | prefill launch order and kernels, bits (each set bit selects a non-default variant): `1` no side streams for a layer's independent GEMMs (the delta-net gate next to qkv, attention k / v next to q), `4` `pk_ab2` after the in-projection join, `8` attention k and v both on side streams, `64` `pk_attn8` instead of `pk_attn9` (the same values, more instructions per tile), `256` `pk_attn2_comb` merging 12 rows per warp (not one row per warp: 45.8 vs 8.6 us per attention layer) | same | earlier path |
 
 ### Decode kernels
 
@@ -484,6 +484,7 @@ warns at load when one is set.
 | Former variable | Built in | What it selected | Output against the removed form |
 |---|---|---|---|
 | `MK_PF_GLU_MIX` | `1`: a prefill gate / up pair of two weight types (or layouts) with a mixed-type kernel runs as one fused GEMM | `0`: such a pair as two GEMMs into fp32 rows plus a GLU kernel (and the exact mode's larger y1 buffer) | same |
+| `MK_PFX` bits `2`, `16`, `128` (the other bits remain) | the prefill delta-net scan with the `pk_dn_tri` pre-pass of its state-independent chunk matrices (`pk_dn_scan4`); `pk_ab2`; `pk_conv_ring` with every float4 load before the stores | `2` the scan without the pre-pass (`pk_dn_scan` alone); `16` `pk_ab` (the same values in more shared-memory loads); `128` `pk_conv_ring` copying one float per thread and step (14.8 vs 3.4 us per delta-net layer at 1024 tokens) | same |
 
 ## Compile-time flags
 

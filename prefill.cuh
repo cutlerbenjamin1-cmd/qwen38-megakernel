@@ -120,73 +120,13 @@ __global__ void __launch_bounds__(256) pk_norm_quant1(const float * src, const f
 }
 
 // delta-net alpha / beta: ab[c][t][r] = rs[t] * sum_{k in split c} Wab[r][k] x[t][k] (attn_norm folded
-// into Wab).  Block = 64 tokens x 96 rows x one of AB_SPLITS K-splits; thread = 4 tokens x 6 rows.
+// into Wab).  Block = 64 tokens x 96 rows x one of AB_SPLITS K-splits.
 constexpr int AB_SPLITS = 8, AB_KS = D / AB_SPLITS;
-// Q8_0 alpha / beta (abq != nullptr): weights (q * d) * attn_norm formed while filling sw, the folded fp32 values
-__global__ void __launch_bounds__(256) pk_ab(const float * Wab, const int8_t * abq, const __half * abd, const float * fn, int T) { MK_VIEW_INIT();
-    __shared__ __align__(16) float sx[32][64 + 4]; // read as float4
-    __shared__ __align__(16) float sw[32][96 + 4];
-    const int tid = threadIdx.x, tg = tid & 15, rg = tid >> 4; // tokens 4 tg .. , rows 6 rg ..
-    const int t0 = blockIdx.x * 64, k00 = blockIdx.y * AB_KS;
-    float acc[4][6];
-#pragma unroll
-    for (int i = 0; i < 4; i++)
-#pragma unroll
-        for (int j = 0; j < 6; j++) acc[i][j] = 0.f;
-    for (int k0 = k00; k0 < k00 + AB_KS; k0 += 32) {
-        for (int i = tid; i < 64 * 8; i += 256) { // x tile, transposed to [k][token]
-            const int tt = i >> 3, kk = (i & 7) * 4;
-            const float4 v = t0 + tt < T ? __ldg(reinterpret_cast<const float4 *>(cP.x + (size_t) (t0 + tt) * D + k0 + kk))
-                                         : make_float4(0.f, 0.f, 0.f, 0.f);
-            sx[kk][tt] = v.x; sx[kk + 1][tt] = v.y; sx[kk + 2][tt] = v.z; sx[kk + 3][tt] = v.w;
-        }
-        for (int i = tid; i < 96 * 8; i += 256) {
-            const int rr = i >> 3, kk = (i & 7) * 4;
-            float4 v;
-            if (abq) {
-                const int qw = __ldg(reinterpret_cast<const int *>(abq + (size_t) rr * D + k0 + kk));
-                const float d = __half2float(abd[(size_t) rr * (D / 32) + ((k0 + kk) >> 5)]);
-                const float4 f = __ldg(reinterpret_cast<const float4 *>(fn + k0 + kk));
-                v.x = ((float) (int8_t) (qw) * d) * f.x;
-                v.y = ((float) (int8_t) (qw >> 8) * d) * f.y;
-                v.z = ((float) (int8_t) (qw >> 16) * d) * f.z;
-                v.w = ((float) (int8_t) (qw >> 24) * d) * f.w;
-            } else {
-                v = __ldg(reinterpret_cast<const float4 *>(Wab + (size_t) rr * D + k0 + kk));
-            }
-            sw[kk][rr] = v.x; sw[kk + 1][rr] = v.y; sw[kk + 2][rr] = v.z; sw[kk + 3][rr] = v.w;
-        }
-        __syncthreads();
-#pragma unroll 4
-        for (int kk = 0; kk < 32; kk++) {
-            const float4 xv = *reinterpret_cast<const float4 *>(&sx[kk][4 * tg]);
-            float wv[6];
-#pragma unroll
-            for (int j = 0; j < 6; j++) wv[j] = sw[kk][6 * rg + j];
-            const float xa[4] = {xv.x, xv.y, xv.z, xv.w};
-#pragma unroll
-            for (int i = 0; i < 4; i++)
-#pragma unroll
-                for (int j = 0; j < 6; j++) acc[i][j] = fmaf(xa[i], wv[j], acc[i][j]);
-        }
-        __syncthreads();
-    }
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const int t = t0 + 4 * tg + i;
-        if (t >= T) continue;
-        const float rs = __ldg(cP.rs + t);
-#pragma unroll
-        for (int j = 0; j < 6; j++) cP.ab[((size_t) blockIdx.y * cP.cap + t) * 96 + 6 * rg + j] = acc[i][j] * rs;
-    }
-}
-
-// pk_ab with blocks of 128 threads of 8 tokens x 6 rows (MK_PFX bit 16 off; Q8: abq != nullptr). Every output is the same
-// chain as pk_ab's (from 0, fmaf(x, w, acc) over its split's k in order, times rs; w formed by the same expression), but
-// a k step costs 2 x float4 + 3 x float2 shared loads per 48 FMAs (pk_ab: 1 + 3 per 24; it is bound by its shared-memory
-// wavefronts), the x tile is stored without bank conflicts, and the next tile's global loads are in flight during the
-// FMAs (pk_ab loads, stores, then computes). Thread (tg, rg): tokens 4 tg + {0..3} and 32 + 4 tg + {0..3} (8 lanes read 128
-// contiguous bytes), rows 6 rg + {0..5}.
+// pk_ab2: blocks of 128 threads of 8 tokens x 6 rows. Q8 (abq != nullptr): the Q8_0 rows' weights (q * d) * attn_norm
+// formed while filling sw, the folded fp32 values. Each output is one chain from 0, fmaf(x, w, acc) over its split's k
+// in order, times rs. A k step costs 2 x float4 + 3 x float2 shared loads per 48 FMAs, the x tile is stored without
+// bank conflicts, and the next tile's global loads are in flight during the FMAs. Thread (tg, rg): tokens 4 tg + {0..3}
+// and 32 + 4 tg + {0..3} (8 lanes read 128 contiguous bytes), rows 6 rg + {0..5}.
 template <bool Q8>
 __global__ void __launch_bounds__(128, 4) pk_ab2(const float * Wab, const int8_t * abq, const __half * abd, const float * fn, int T) { MK_VIEW_INIT();
     __shared__ __align__(16) float sx[32][64 + 4]; // [k][token]
@@ -194,7 +134,7 @@ __global__ void __launch_bounds__(128, 4) pk_ab2(const float * Wab, const int8_t
     const int tid = threadIdx.x, tg = tid & 7, rg = tid >> 3;
     const int t0 = blockIdx.x * 64, k00 = blockIdx.y * AB_KS;
     const int xt = tid & 63, xk = 4 * (tid >> 6); // x fill: token xt, k quads xk + 8 m (lanes along tokens)
-    const int wk = 4 * (tid & 7), wr = tid >> 3;  // w fill: rows wr + 16 m, k quad wk (as pk_ab)
+    const int wk = 4 * (tid & 7), wr = tid >> 3;  // w fill: rows wr + 16 m, k quad wk
     float acc[8][6];
 #pragma unroll
     for (int i = 0; i < 8; i++)
@@ -387,27 +327,20 @@ __global__ void __launch_bounds__(256) pk_dn_prep_t(int T, int n0, int dl, const
     }
 }
 
-// raw qkv rows of the chunk's last positions -> conv ring (after pk_dn_prep consumed the old ones). F4 (MK_PFX bit 128 off, 256
-// threads): a row as QKV / 1024 float4 per thread, every load issued before the first store (the float loop: ~40 dependent
-// round trips per thread); the same bytes to the same slots.
-template <bool F4>
+// raw qkv rows of the chunk's last positions -> conv ring (after pk_dn_prep_t consumed the old ones). 256 threads:
+// a row as QKV / 1024 float4 per thread, every load issued before the first store.
 __global__ void pk_conv_ring(int T, int n0, int dl) { MK_VIEW_INIT();
     float * ring = cB.conv + (size_t) dl * CONV_RING * QKV;
     const int nt = min(T, CONV_RING), t = T - nt + blockIdx.x;
-    if constexpr (F4) {
-        static_assert(QKV % 1024 == 0, "pk_conv_ring F4");
-        constexpr int NV = QKV / 1024;
-        const float4 * src = reinterpret_cast<const float4 *>(cP.y0 + (size_t) t * QKV) + threadIdx.x;
-        float4 * dst = reinterpret_cast<float4 *>(ring + (size_t) ((n0 + t) % CONV_RING) * QKV) + threadIdx.x;
-        float4 v[NV];
+    static_assert(QKV % 1024 == 0, "pk_conv_ring");
+    constexpr int NV = QKV / 1024;
+    const float4 * src = reinterpret_cast<const float4 *>(cP.y0 + (size_t) t * QKV) + threadIdx.x;
+    float4 * dst = reinterpret_cast<float4 *>(ring + (size_t) ((n0 + t) % CONV_RING) * QKV) + threadIdx.x;
+    float4 v[NV];
 #pragma unroll
-        for (int i = 0; i < NV; i++) v[i] = __ldg(src + 256 * i);
+    for (int i = 0; i < NV; i++) v[i] = __ldg(src + 256 * i);
 #pragma unroll
-        for (int i = 0; i < NV; i++) dst[256 * i] = v[i];
-    } else {
-        for (int c = threadIdx.x; c < QKV; c += blockDim.x)
-            ring[(size_t) ((n0 + t) % CONV_RING) * QKV + c] = __ldg(cP.y0 + (size_t) t * QKV + c);
-    }
+    for (int i = 0; i < NV; i++) dst[256 * i] = v[i];
 }
 
 // Checkpoint at position P inside the chunk at n0 (pf_run): the conv ring as it is after position P - 1, i.e. slot
@@ -694,7 +627,7 @@ __global__ void __launch_bounds__(256, 2) pk_dn_scan(int T, int t0, const float 
     }
 }
 
-// pk_dn_scan's S-independent per-chunk matrices for every 32-row chunk of rows 0 .. T - 1 at once (MK_PFX bit 2 off):
+// pk_dn_scan's S-independent per-chunk matrices for every 32-row chunk of rows 0 .. T - 1 at once:
 // per value head h and chunk c the fp16 [32][32] matrices T0 = T diag(beta), T1 = T diag(beta gamma) and P at
 // tri + ((c NVH + h) 3 + {0, 1, 2}) 1024. Block = (key head, chunk): K K^T and Q K^T once for the DN_GV value heads that
 // share the key head (pk_dn_scan makes them per value head and column half with the same MMAs: the same values), then
@@ -776,7 +709,7 @@ __global__ void __launch_bounds__(256) pk_dn_tri(int T, __half * tri) { MK_VIEW_
     }
 }
 
-// pk_dn_scan with pk_dn_tri's matrices (MK_PFX bit 2 off): rows t0 .. t0 + T - 1 must lie on pk_dn_tri's 32-row grid and
+// pk_dn_scan with pk_dn_tri's matrices: rows t0 .. t0 + T - 1 must lie on pk_dn_tri's 32-row grid and
 // end at its T (t0 % 32 == 0; a piece ending elsewhere has its padding elsewhere: pk_dn_scan). Block = (value head, 32
 // value columns), warp = 8 columns with pk_dn_scan's per-column code. 192 blocks of 4 warps (<= 3 per SM: <= 3 warps of
 // fp32-accumulating MMAs per SMSP; pk_dn_scan's 96 blocks of 8 warps put 4 per SMSP on 14 SMs), and per chunk two block
