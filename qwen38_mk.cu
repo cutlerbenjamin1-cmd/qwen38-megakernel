@@ -163,7 +163,7 @@ __shared__ unsigned s_bar0, s_c1b;
 #define MK_BAR_LT(v, e) ((int) ((v) - (e)) < 0)
 #define MK_EPOCH(e) ((e) + s_bar0)
 // blockIdx.x read where it is used (asm volatile: not hoisted ahead of the branch that guards it; a copy held in a register
-// across the phase calls is spilled, and reloading it put a local-memory load on the barrier's release path)
+// across the phase calls is spilled, and reloading it puts a local-memory load on the barrier's release path)
 __device__ __forceinline__ unsigned ctaid_x() {
     unsigned b;
     asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(b));
@@ -171,7 +171,7 @@ __device__ __forceinline__ unsigned ctaid_x() {
 }
 template <int V>
 __device__ __forceinline__ void gs_arrive_wait(unsigned epoch) {
-    unsigned * const bar = cB.bar; // (read once: the asm's memory clobbers made every poll re-read s_view and the view's pointer)
+    unsigned * const bar = cB.bar; // (read once: the asm's memory clobbers make each poll re-read s_view and the view's pointer)
     unsigned v;
     if constexpr (V == 0 || V == 3) {
         asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(bar) : "memory");
@@ -204,10 +204,10 @@ __device__ __forceinline__ void gs_arrive_wait(unsigned epoch) {
 }
 
 // Grid barrier: every block's writes before it are visible to every block's reads after it. Barrier k of the launch
-// completes at the count MK_EPOCH(k gridDim.x); thread 0 keeps k in shared memory (s_bar_k). (It was the callers' epoch:
-// in the out-of-line passes a reference into mk_cycle's frame, so every arrival first did two dependent local-memory
-// loads, the pointer's spill slot and then epoch, plus a store, and the profiling stamps a division.) epoch: unused (the
-// callers' signatures stay).
+// completes at the count MK_EPOCH(k gridDim.x); thread 0 keeps k in shared memory (s_bar_k), not in the callers' epoch:
+// in the out-of-line passes that is a reference into mk_cycle's frame, so every arrival would first do two dependent
+// local-memory loads, the pointer's spill slot and then epoch, plus a store, and the profiling stamps a division. epoch:
+// unused (the callers' signatures keep it).
 __device__ __forceinline__ void gsync(unsigned & /*epoch*/, int tag) {
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -376,7 +376,7 @@ __device__ __forceinline__ SX make_sx(uint8_t * /*sm*/, int U) {
 // 0; the meta split in two: the half2 scales once per unit pair below misc() (units 2m and 2m + 1 hold the two halves of
 // the same natural 32-blocks, so q32_store, the only writer of qn, gives them the same d) and the short2 chunk sums of
 // every unit above it (15 KB in all; the uint2 meta of all 16 rows, 20 KB, does not fit, and re-summing rows 8..15's
-// int8 values instead cost 64 dp4a per unit)
+// int8 values instead costs 64 dp4a per unit)
 struct SXH {
     int4 * xa;
     int4 * xb;
@@ -1014,8 +1014,8 @@ __device__ __noinline__ void gemv_pairs(const Mat m, int lo, int hi, Out out) {
 // hybrid types and the MTP block only; the loader refuses any matrix they would not read. Plain switches: a capturing
 // lambda would take the address of the caller's locals and push them to local memory.
 // (mk_cycle's stack frame is the deepest call chain incl. the callees' spills: a spilling GEMV instantiation of any
-// type raises the local memory of the whole kernel, ~0.12 MiB per byte. A second out-of-line switch for the newer types
-// raises it, 816 -> 1232 B.)
+// type raises the local memory of the whole kernel, ~0.12 MiB per byte. A second out-of-line switch for part of the
+// types raises it, 816 -> 1232 B.)
 template <int T, int IT, class Out>
 __device__ __forceinline__ void gemv_pairs_any(const Mat & m, int lo, int hi, Out out) {
     switch (m.type) {
@@ -1566,14 +1566,14 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
 // float index of state element (col, row) within a head's 128 x 128 block. The DeltaNet state of each head (64 KB,
 // logical S[col][row], col = value, row = key dim) is permuted so that a warp's float4 loads are runs of whole sectors:
 // float4 (8 w + i) 32 + 4 (col & 7) + r holds rows 32 r + 4 i .. + 3 of col (w = col >> 3; dn_core's lanes read it in
-// 64-byte runs); upstream's [col][row] gave a warp's float4 load / store 32 lines 512 B apart (50% sector efficiency).
+// 64-byte runs); upstream's [col][row] gives a warp's float4 load / store 32 lines 512 B apart (50% sector efficiency).
 // dn_core and pk_dn_scan (prefill) address it through dn_sidx; every other user copies whole layers.
 __host__ __device__ __forceinline__ int dn_sidx(int col, int row) {
     return (((col >> 3) * 256 + ((row >> 2) & 7) * 32 + (col & 7) * 4 + (row >> 5)) << 2) + (row & 3);
 }
 
-// dn_core's recurrence ops in the exact forms cicc / ptxas gave the plain expressions in every instantiation (d16w1 PTX
-// and SASS): s.x k.x + s.y k.y + s.z k.z + s.w k.w and g s + k dlt; _rn intrinsics pin them where the code is reordered
+// dn_core's recurrence ops in the exact forms cicc / ptxas give the plain expressions in every instantiation (PTX and
+// SASS): s.x k.x + s.y k.y + s.z k.z + s.w k.w and g s + k dlt; _rn intrinsics pin them where the code is reordered
 __device__ __forceinline__ float dn_dot4(const float4 & s, const float4 & k) {
     return __fmaf_rn(k.w, s.w, __fmaf_rn(k.z, s.z, __fmaf_rn(k.x, s.x, __fmul_rn(k.y, s.y))));
 }
@@ -1661,7 +1661,7 @@ __device__ __forceinline__ void dn_q32_store(const QBuf & q, const int (&t)[R], 
 
 // the gate z of head h (output norm only) into s_z: this thread's loads, then its stores. FULL (T 128 a multiple of NT:
 // every i < T 128, as tid < NT): no guards; else zr defined on both paths. A guarded load into an otherwise undefined zr
-// (ptxas: a predicated def, the register's old value live into it) kept two K5 replay-loop shuffle results live across
+// (ptxas: a predicated def, the register's old value live into it) keeps two K5 replay-loop shuffle results live across
 // k5_wait: 2 spill stores per replayed event (dn_core<8,true>: 66 MB STL per T8 launch)
 template <int T>
 __device__ __forceinline__ void dn_z(float * s_z, int h) {
@@ -1683,9 +1683,8 @@ __device__ __forceinline__ void dn_z(float * s_z, int h) {
 }
 // dn_core's new-token inputs: conv1d + silu -> s_raw (tid < 384), alpha / beta -> g / beta in s_gb (the next T), z ->
 // s_z (all); RP (K5 false) also the replayed events' g / beta (tid 448 ..). Each thread's branch issues its loads,
-// stores its z, then computes: nothing crosses from one branch to another, since every value that did in earlier
-// versions (z, then all of the branches' loads) went to local memory around the silu / softplus divisions' slow-path
-// calls
+// stores its z, then computes: nothing crosses from one branch to another, since a value that does (z, or a branch's
+// loads) goes to local memory around the silu / softplus divisions' slow-path calls
 template <int T, bool RP>
 __device__ __forceinline__ void dn_inputs(const LayerW & W, int h, int kh, int n, int np, int dn_c, const float * conv,
                                           const float * ring, float * s_raw, float * s_gb, float * s_z) {
@@ -1894,8 +1893,8 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
     if constexpr (K5) {
         // ---- gated delta rule over the new tokens' events (the replayed ones ran before the wait), pipelined:
         // step e applies event e, then forms o_e and the next event's kv from the new state together (independent dot
-        // products and shuffle chains) while the next event's k / v / g / beta load, so one event's chain no longer
-        // waits for the previous event's o reduction and loads. The commit event's state is stored between the loop's
+        // products and shuffle chains) while the next event's k / v / g / beta load, so one event's chain does not
+        // wait for the previous event's o reduction and loads. The commit event's state is stored between the loop's
         // two parts (no store in its body). Per value the plain loop's ops in its order (dn_dot4 / dn_upd4 / dn_sum2).
         const int e1 = np + T, ec = np + n_commit - 1; // (n_commit >= 1: ec in [np, e1))
         float4 kn[4]; // k (the lane's 16 rows) of the event the next step applies
@@ -2636,8 +2635,7 @@ __device__ __forceinline__ void rope8(float (&v)[8], int lane, int pos) {
 }
 
 // the RoPE pairs (lane & 3) * 8 .. + 7 of position pos (a q row's rc[]) as 4 16-byte loads (rows are 256-byte aligned):
-// the decode attention prologues' 8-byte loads per pair filled the LSU queue (Nsight Compute at 40k context: lg
-// throttle 68% there)
+// 8-byte loads per pair fill the LSU queue in the decode attention prologues (lg throttle 68% there at 40k context)
 __device__ __forceinline__ void rope_row(float2 (&rc)[8], int pos, int lane) {
     const float4 * tab = reinterpret_cast<const float4 *>(cB.rope + (size_t) pos * 32 + (lane & 3) * 8);
 #pragma unroll
@@ -2655,7 +2653,7 @@ __device__ __forceinline__ void load8(const float * p, float (&v)[8]) {
     v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
 }
 // load8 through the read-only (L1-cached) path, for data no phase writes (the q-norm weights: every warp of every working
-// block reads the same 1 KB at its item start, which __ldcg sent to L2 1,280 times at once at 40k)
+// block reads the same 1 KB at its item start, which __ldcg sends to L2 1,280 times at once at 40k)
 __device__ __forceinline__ void load8_ro(const float * p, float (&v)[8]) {
     const float4 a = __ldg(reinterpret_cast<const float4 *>(p));
     const float4 b = __ldg(reinterpret_cast<const float4 *>(p + 4));
@@ -2754,10 +2752,10 @@ __device__ __forceinline__ void aq_i8_s(float (&s)[MT][4], const int8_t * q8, co
 }
 
 // Split-K flash decoding over (kv head, chunk) items.  The 6*T query rows of a kv head form the
-// M dimension of tensor-core MMAs: S = Q K^T and O += P V per 64-position tile of K / V staged
+// M dimension of tensor-core MMAs: S = Q K^T and O += P V per ATP-position tile of K / V staged
 // in shared memory (fp16 operands, fp32 accumulation, online softmax).  Also writes this cycle's K/V.
 // I8 (attn_core_ti, all-q8 slots with MK_ATT_I8): int8 q rows and S = aq_i8_s from the tile's q8 stage (the fp16 K tile
-// is converted as before but not read).
+// is converted as in the fp16 form but not read).
 template <int T, bool Q8, bool I8 = false>
 __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, int b0 = 0) { // b0: att_rank
     static_assert(!I8 || Q8, "int8 Q.K^T reads the q8 stage");
@@ -3119,8 +3117,8 @@ __device__ __forceinline__ void aq_issue(int t, uint8_t * dk, const int8_t * Kq,
         const int i = t + NTH * k;
         if (i < 2 * ATP * 17) {
             // the value chunks of K then V (chunk c of row r), then the 2 ATP rows' scale chunks (c = 16): a warp's 32 chunks
-            // are 512 contiguous bytes of one array (17 chunks per row mixed values and scales in every warp request: ncu
-            // L2 theoretical sectors 1.53 x ideal on these copies). Same destinations: the staged bytes do not change.
+            // are 512 contiguous bytes of one array (17 chunks per row would mix values and scales in every warp request:
+            // 1.53 x the ideal L2 sectors on these copies). The order does not change the staged bytes.
             const bool sc = i >= 2 * ATP * 16;
             const int s = sc ? i - 2 * ATP * 16 : i;
             const int which = sc ? s >= ATP : s >= ATP * 16, r = sc ? s % ATP : (s / 16) % ATP, c = sc ? 16 : s % 16;
@@ -3179,8 +3177,8 @@ __device__ __forceinline__ void aqx_conv(float (&acc)[MTA][4][4], const uint8_t 
 }
 // S = Q K^T from the fragments above (the same MMAs in the same order: k-step ks, then row tile i). The Q loads go out AQX_LA MMAs
 // ahead in the program text: a small module keeps that, in the engine ptxas moves each load back in front of its MMA (no effect
-// measured there; the stall is ~30% of the S warps' samples at 101k). KS (MK_W48Z): k-step ks + 1's Q loads before k-step ks's MMAs,
-// two k-steps of fragments; with attn_core_w48's acc[2] relief ptxas then keeps w48m<8>'s loads a k-step ahead (wave 6, r5).
+// there; the stall is ~30% of the S warps' samples at 101k). KS (MK_W48Z): k-step ks + 1's Q loads before k-step ks's MMAs,
+// two k-steps of fragments; with attn_core_w48's acc[2] relief ptxas keeps w48m<8>'s loads a k-step ahead.
 constexpr int AQX_LA = 4;
 template <int MT, int MTA, int LDH, bool KS = false>
 __device__ __forceinline__ void aqx_mma(float (&s)[MT][4], const float (&acc)[MTA][4][4], unsigned qaddr) {
@@ -3225,7 +3223,7 @@ __device__ __forceinline__ void aqx_mma(float (&s)[MT][4], const float (&acc)[MT
 }
 // MK_W48Z: a row tile of acc that the S / softmax-group warps never read (attn_core_w48 MIX: acc[2]) re-zeroed at the end of their
 // branches: its value (0 since the item start for those warps) is unchanged, its registers are dead inside the branches (with aqx_mma's
-// KS order: the S warp's Q-fragment loads a k-step ahead of their MMAs; 258k F T8 attn_core -0.8 ms in wave 6)
+// KS order: the S warp's Q-fragment loads a k-step ahead of their MMAs)
 __device__ __forceinline__ void aqx_zero(float (&a)[4][4]) {
 #pragma unroll
     for (int j = 0; j < 4; j++)
@@ -3282,7 +3280,7 @@ constexpr int AQX_CP = 2, AQX_VH = 2;
 // the low-bit tiles) and skips the K / V store (the first pass of the same item, in the same block, wrote those rows, the
 // MK_KV_WIN ring's q8 copies included). Per-row arithmetic is unchanged.
 // I8 (attn_core_q8i, all-q8 slots with MK_ATT_I8): int8 q rows (sQ's place) and S = aq_i8_s; the fp16 form's copy
-// schedule (copies issued early by the S warps measured slower).
+// schedule (copies issued early by the S warps are slower).
 template <int T, bool MIX = false, bool I8 = false>
 __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n, int b0 = 0) { // b0: att_rank
     static_assert(!(MIX && I8), "int8 Q.K^T: all-q8 slots only");
@@ -3295,9 +3293,8 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
     constexpr int LDP = TP + 8;
     constexpr int LDS = AQ_LDS;
     // 4 K stages in both forms (SM_ATTN_Q8 reserves them): MIX expands K(t) in interval t - 1; all-q8 slots issue K(t)
-    // in t - 3 and wait for it at the end of t - 1, so every copy has two intervals to land (Nsight Compute, 40k
-    // context, 5-row int8 attention: the copies issued one interval ahead were late, a WARPSYNC long_sb wait before the
-    // interval barrier)
+    // in t - 3 and wait for it at the end of t - 1, so every copy has two intervals to land (issued one interval ahead,
+    // the copies are late at 40k context, 5-row int8 attention: a WARPSYNC long_sb wait before the interval barrier)
     constexpr int NSK = AQ_NSKM, NSV = AQ_NSV;
     static_assert(R <= 32 && TP == 32 && MT <= 2, "8 rows per softmax warp, 32-position tiles");
     const int L_ctx = n + T;
