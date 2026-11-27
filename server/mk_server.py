@@ -28,7 +28,7 @@ MK_MAX_VIDEO_FRAMES (video frames per request, default 256), MK_TIMEOUT_S (a con
 for this long is closed, default 600, 0 = never), MK_REQUEST_TIMEOUT_S (a request must arrive within this long of its
 first byte, default 300, 0 = no limit), MK_MAX_INFLIGHT_MB (request bodies in memory at once, default 256: past it a
 503), MK_MAX_CONNECTIONS (open connections, default 256: past it a 503); --api-key / MK_API_KEY requires that key on
-every request but /health;
+every request but GET /health;
 the image library refuses images over MK_IMAGE_MAX_PIXELS (default 100,000,000) before decoding them. A request
 whose client disconnects stops at the next prefill chunk (2048 tokens) or engine cycle. A connection the server closes
 while the client is still sending (an early 4xx for a body it does not read) is half-closed and drained first (bounded),
@@ -127,8 +127,9 @@ def main():
                          "get a 403 (default: none, only the server's own origin; clients that are not web pages send no "
                          "Origin and are not affected)")
     ap.add_argument("--api-key", default=os.environ.get("MK_API_KEY") or None, metavar="KEY",
-                    help="require this key on every request but /health, as 'Authorization: Bearer KEY' or 'x-api-key: "
-                         "KEY'; others get a 401 (env MK_API_KEY, which keeps the key out of the process list)")
+                    help="require this key on every request but GET /health, as 'Authorization: Bearer KEY' or "
+                         "'x-api-key: KEY'; others get a 401 (env MK_API_KEY, which keeps the key out of the process "
+                         "list)")
     ap.add_argument("-c", "--ctx", type=int, default=None,
                     help="context positions (default 32768; with --agents: per slot, 0 = the most that fit, the default "
                          "there)")
@@ -351,7 +352,7 @@ def main():
         if gate.origins:
             log(f"CORS: pages of {', '.join(sorted(gate.origins))} may call the server")
         if gate.api_key:
-            log("API key: required on every request but /health")
+            log("API key: required on every request but GET /health")
         exposed = exposure_warning(args.host, gate.api_key)
         if exposed:
             log("warning:", exposed)

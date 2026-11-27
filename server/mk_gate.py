@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 
 import mk_limits
-from mk_log import log
+from mk_log import log, one_line
 
 
 # ---- the request gate: Host (DNS rebinding) and Origin (other sites' web pages) checks, CORS for listed origins ----
@@ -64,7 +64,7 @@ class Gate:
     on this machine, file: pages) get a 403, including the simple requests (a text/plain POST) a page may send without a
     preflight. Requests without an Origin are not from a web page (curl, the SDKs, agents) and are answered. An
     admitted origin gets CORS headers (GatedHandler).
-    API key (--api-key): every request but /health and CORS preflights must carry it (authorized)."""
+    API key (--api-key): every request but a GET of /health and CORS preflights must carry it (authorized)."""
 
     def __init__(self, host="127.0.0.1", allow_hosts=(), cors_origins=(), api_key=None):
         self.api_key = api_key.encode() if api_key else None
@@ -114,9 +114,11 @@ class Gate:
                 f"with --cors-origin {shown} (env MK_CORS_ORIGINS) to accept it"), None
 
     def authorized(self, command, path, headers):
-        """the request may be answered: no API key set, /health or a CORS preflight (browsers send no credentials with
-        those), or the key as `Authorization: Bearer <key>` (OpenAI's clients) or `x-api-key: <key>` (Anthropic's)"""
-        if self.api_key is None or command == "OPTIONS" or path.split("?")[0] in ("/health", "/v1/health"):
+        """the request may be answered: no API key set, a GET / HEAD of /health or a CORS preflight (browsers send no
+        credentials with those), or the key as `Authorization: Bearer <key>` (OpenAI's clients) or `x-api-key: <key>`
+        (Anthropic's). Any other method on /health needs the key: a POST's body would be read for a 404"""
+        if (self.api_key is None or command == "OPTIONS"
+                or command in ("GET", "HEAD") and path.split("?")[0] in ("/health", "/v1/health")):
             return True
         auth = (headers.get("Authorization") or "").strip()
         given = [auth[7:].strip()] if auth[:7].lower() == "bearer " else []
@@ -204,6 +206,31 @@ class RequestReader(io.RawIOBase):
         super().close()
 
 
+# a header field line (RFC 9112 5): a token, a colon, a value without CR, LF or NUL; LF alone ends a line too
+FIELD_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n\x00]*\r?\n")
+
+
+class HeaderLines:
+    """the handler's rfile while the stdlib parses a request's header section (http.client.parse_headers reads it by
+    lines): keeps the lines for malformed()"""
+
+    def __init__(self, f, lines):
+        self.f, self.lines = f, lines
+
+    def readline(self, size=-1):
+        line = self.f.readline(size)
+        self.lines.append(line)
+        return line
+
+
+def malformed(lines):
+    """a request's header section (its lines as read, the empty one that ends it last) has a line that is no field
+    line. The stdlib parser drops such a line and every line after it (a Content-Length or an Origin there goes
+    unseen), splits a line at a bare CR (`X: a<CR>Content-Length: 5` is two fields), joins a folded one (obs-fold),
+    skips a "From " line: a reverse proxy in front may read any of them otherwise (request smuggling)"""
+    return any(not FIELD_LINE.fullmatch(ln) for ln in lines[:-1])
+
+
 class GatedHandler(BaseHTTPRequestHandler):
     """the handlers' base: the server's Gate decides on each request before it is handled (and before a 100 Continue);
     a refused one gets a 403 and the connection closes (its body is not read). An admitted browser origin gets
@@ -236,30 +263,45 @@ class GatedHandler(BaseHTTPRequestHandler):
         super().handle_one_request()
         self.reader.done()
 
+    header_lines = ()  # the request's header section as read (parse_request)
+
     def parse_request(self):
-        if not (super().parse_request() and self.admit()):
+        self.header_lines = []
+        rfile, self.rfile = self.rfile, HeaderLines(self.rfile, self.header_lines)
+        try:  # (super() reads the header section, and may call handle_expect_100 -> admit)
+            parsed = super().parse_request()
+        finally:
+            self.rfile = rfile
+        if not (parsed and self.admit()):
             return False
-        cl = [v.strip() for v in self.headers.get_all("Content-Length") or []]  # (each one: "0" then "80" is a body)
-        self.unread = self.command not in self.BODY_METHODS and bool(self.headers.get_all("Transfer-Encoding")
-                                                                      or any(v != "0" for v in cl))
+        self.unread = self.command not in self.BODY_METHODS and self.has_body()
         if self.command not in self.BODY_METHODS:
             self.reader.done()
         return True
 
+    def has_body(self):
+        """the request declares a body: a Transfer-Encoding, or a Content-Length other than 0 (each one: "0" then "80"
+        is a body)"""
+        cl = [v.strip(" \t") for v in self.headers.get_all("Content-Length") or []]
+        return bool(self.headers.get_all("Transfer-Encoding") or any(v != "0" for v in cl))
+
     def admit(self):
-        """True if the gate lets the request through (asked once per request); else it is answered with a 403 (host,
-        origin) or a 401 (API key)"""
+        """True if the gate lets the request through (asked once per request); else it is answered with a 400 (a
+        malformed header section), a 403 (host, origin) or a 401 (API key)"""
         if self.admitted is None:
             gate = getattr(self.server, "gate", None)
             why, self.cors = gate.check(self.headers) if gate else (None, None)
             code, kind = 403, "permission_error"
-            if why is None and gate and not gate.authorized(self.command, self.path, self.headers):
+            if malformed(self.header_lines):
+                why, self.cors = "malformed header section (a line that is not a header field, or a folded one)", None
+                code, kind = 400, "invalid_request_error"
+            elif why is None and gate and not gate.authorized(self.command, self.path, self.headers):
                 why = "invalid or missing API key (the server was started with --api-key / MK_API_KEY)"
                 code, kind = 401, "authentication_error"
             self.admitted = why is None
             if why:
                 path = self.path.split("?")[0]
-                log(f"{self.command} {path[:200]} -> {code}: {why}")
+                log(f"{one_line(self.command, 40)} {one_line(path, 200)} -> {code}: {why}")
                 err = ({"type": "error", "error": {"type": kind, "message": why}} if path.startswith("/v1/messages")
                        else {"error": {"code": code, "message": why, "type": kind}})
                 data = json.dumps(err).encode()

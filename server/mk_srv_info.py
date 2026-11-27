@@ -7,7 +7,7 @@ import time
 import mk_limits
 from mk_chat import MEDIA_MARKER
 from mk_limits import MAX_STOP, WARN_KEYS, WARN_KEY_LEN, WARN_TEXT_LEN
-from mk_log import log
+from mk_log import log, one_line
 
 # the MK_* variables /props shows (engine.env): the ones the server, the engine and the launchers read (tests/
 # test_mk_server.py checks the list against the sources). Any other MK_* name is not shown (another program's token in
@@ -51,7 +51,7 @@ class InfoMixin:
         key = key[:WARN_KEY_LEN]
         if key not in self.warned and len(self.warned) < WARN_KEYS:
             self.warned.add(key)
-            log("warning:", msg[:WARN_TEXT_LEN])
+            log("warning:", one_line(msg, WARN_TEXT_LEN))
 
     # ---- reporting: /props, /v1/models, /slots, /metrics ----
     METRICS = ("requests", "requests_bad", "requests_failed", "requests_cancelled", "deferred", "prompt_tokens",

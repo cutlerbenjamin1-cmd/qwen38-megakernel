@@ -709,7 +709,10 @@ missing `messages` array are 400s too, and so is a tool that is not an object wh
 object with a non-empty string `name` and `parameters` absent, null or an object (Anthropic: `input_schema`), checked
 before the prompt is rendered. A lone UTF-16 surrogate in a request body (a `\ud800`-`\udfff` escape without its pair,
 or its raw UTF-8 bytes: JS clients send them when they cut a string inside a pair) is replaced with U+FFFD, as a JS
-client's UTF-8 encoder would, and the request runs (a one-time console warning).
+client's UTF-8 encoder would, and the request runs (a one-time console warning). The same goes for one written as an
+escape inside JSON text in a string (a tool call's `arguments` in the history, as a client got them back) and for one
+the model writes as an escape in a tool-call parameter that is JSON (an array, an object): the history renders, the
+stream's events encode.
 
 Handled by the server: llama-server's `return_progress` (a stream gets `prompt_progress` chunks while the prompt is
 processed: `{"total", "cache", "processed", "time_ms"}` with a `{"role": "assistant", "content": null}` delta, at the
@@ -878,6 +881,9 @@ With `-v` each park, restore, eviction and side request also logs a line of its 
 of room, a side request whose kept sequence or own conversation was dropped). A request that waits for the engine, 4xx
 answers and disconnects are logged with the request number; each token count logs a line without one. A client
 resetting an idle keep-alive connection is not logged. Written to a file or a pipe, these log lines are all there is.
+Text from a request stays on its line: control characters show escaped (`\x1b`, and in a 4xx message, a path or a
+warning also `\x0a` for a line break and `\x09` for a tab), and a 4xx message or warning shows at most 2,000 of its
+characters, a path 200 (the client's error body has the whole message).
 
 #### The full-screen view
 
@@ -963,10 +969,11 @@ the rest:
   M = C - 17) with the same two fields; on `/v1/responses`, OpenAI's `invalid_request_error` with code
   `context_length_exceeded` and the two fields. Streams get it as the status, before the stream starts.
 - **Disconnects:** before the prefill and before each decode cycle the server checks whether the client closed its
-  connection, and stops. A client that stops reading its reply (streamed or not) counts as a disconnect once a write has
-  made no progress for 60 s ([Limits](#limits)). During the prefill a watcher thread checks every 50 ms and asks the
-  engine to stop at its next prefill chunk (a host flag read between chunks of 2,048 tokens, no device sync); the chunk
-  running and the one queued behind it finish, so the engine is free 1-2 chunks later. Nothing of a stopped prefill
+  connection, and stops. A client that stops reading its reply (streamed or not), or reads it only a little now and
+  then, counts as a disconnect once the reply's writes have waited for it 60 s in all ([Limits](#limits)). During the
+  prefill a watcher thread checks every 50 ms and asks the engine to stop at its next prefill chunk (a host flag read
+  between chunks of 2,048 tokens, no device sync); the chunk running and the one queued behind it finish, so the engine
+  is free 1-2 chunks later. Nothing of a stopped prefill
   counts: the engine drops the checkpoints it saved and goes back to the last checkpoint from before it (or resets),
   with the draft vocabulary as it was at that position, so the next request answers as on a server that never saw it. A
   client that leaves during decoding leaves what was generated in the cache, as after a reply cut by `max_tokens`, and
@@ -984,8 +991,8 @@ the rest:
 The server is meant for one machine or a trusted LAN. It checks an API key only when given one; what it always checks
 is that a web page you happen to open cannot use it.
 
-- **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but `/health` and CORS preflights must
-  carry the key, as `Authorization: Bearer KEY` (the OpenAI clients' `api_key`) or `x-api-key: KEY` (the Anthropic
+- **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET /health` and CORS preflights
+  must carry the key, as `Authorization: Bearer KEY` (the OpenAI clients' `api_key`) or `x-api-key: KEY` (the Anthropic
   clients'); others get a 401 with `WWW-Authenticate: Bearer` (llama-server's error shape; Anthropic's on
   `/v1/messages`) before the body is read. Prefer the environment variable: an option shows in the process list. Over
   plain HTTP the key crosses the network in clear text: beyond a trusted LAN, put a TLS reverse proxy in front. A server
@@ -1032,9 +1039,11 @@ is that a web page you happen to open cannot use it.
     Assistant turns are content too: a reply that quoted `<|im_end|>` as text comes back as the same text tokens, so
     exact reuse keeps it; only a control token the model emitted mid-reply (none of the end-of-turn ones: those end the
     reply) would re-prefill from there.
-- **Bodies that are not read:** only POST bodies are read. Any other request with a body (a `Content-Length` other than
-  0, or a `Transfer-Encoding`), e.g. a `GET`, is answered with `Connection: close` and the connection closes, so the
-  body is never taken for the next request (behind a reverse proxy: a request the proxy never saw).
+- **Bodies that are not read:** only the bodies of POSTs to the server's routes are read. Any other request with a body
+  (a `Content-Length` other than 0, or a `Transfer-Encoding`), e.g. a `GET`, or a POST to another path (404, or 501 for
+  llama-server's routes this server lacks, answered before a byte of the body is read or charged to
+  `MK_MAX_INFLIGHT_MB`), is answered with `Connection: close` and the connection closes, so the body is never taken for
+  the next request (behind a reverse proxy: a request the proxy never saw).
 - **Untrusted uploads:** the limits below refuse oversized bodies, images and video frames before they are decoded.
 
 ## Limits
@@ -1045,8 +1054,8 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 |---|---|---|
 | request body, `MK_MAX_BODY_MB` | 128 MB | 413, refused before the body is read (also on `Expect: 100-continue`) |
 | request bodies in memory at once, all connections, `MK_MAX_INFLIGHT_MB` | 256 MB (at least `MK_MAX_BODY_MB`) | 503 with `Retry-After`, and the connection closes |
-| a connection's read or write without progress, `MK_TIMEOUT_S` | 600 s (llama-server's `--timeout`; 0: none) | the connection closes: an idle keep-alive one, a stalled request, or a client that stopped reading a reply (a disconnect: the generation stops) |
-| a reply's write without progress, streamed or not (fixed) | 60 s, or `MK_TIMEOUT_S` when that is shorter and not 0 | the client counts as gone, as after a disconnect: the generation stops and the engine is free for the requests waiting for it |
+| a connection's read or write without progress, `MK_TIMEOUT_S` | 600 s (llama-server's `--timeout`; 0: none) | the connection closes: an idle keep-alive one, a stalled request (a reply has the limit below) |
+| a reply's writes waiting for its client to read, in all over the reply, its status line and headers included, streamed or not (fixed) | 60 s, or `MK_TIMEOUT_S` when that is shorter and not 0 | the client counts as gone, as after a disconnect: the generation stops and the engine is free for the requests waiting for it. What the socket takes at once does not count, so a client that reads as the reply comes never nears it; one that reads a little before each write would time out reaches it as one that stopped reading does |
 | a request's arrival, first byte to the last of its body, `MK_REQUEST_TIMEOUT_S` | 300 s (0: none) | the connection closes. A client sending a byte at a time never hits `MK_TIMEOUT_S`, but hits this; generating the reply does not count |
 | open connections, `MK_MAX_CONNECTIONS` | 256 | 503 with `Retry-After` as the connection is accepted, and it closes |
 | images per request, `MK_MAX_IMAGES` | 32 | 400 |
@@ -1059,7 +1068,11 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
   decoded into a buffer of at most `MK_MAX_BODY_MB` (413 as soon as a chunk would pass it); extensions and trailers are
   dropped; a malformed size line (not hex, over 16 digits, no CRLF within 4,096 bytes), chunk data without its CRLF or
   more than 64 trailer lines is a 400 that closes the connection; another transfer coding is a 501, and a
-  `Content-Length` next to it a 400. A refused upload still gets its answer (the server drains the rest, bounded).
+  `Content-Length` next to it a 400. Only spaces and tabs around a `Transfer-Encoding` or `Content-Length` value are
+  ignored (`\x0bchunked` is a 501, `\xa05` a 400). A header section with a line that is no `name: value` field, a
+  folded line, a bare CR or a NUL is a 400 that closes the connection: Python's parser drops such a line and the ones
+  after it, or splits it, where a reverse proxy in front may read it otherwise. A refused upload still gets its answer
+  (the server drains the rest, bounded).
 - **Bodies in memory:** a body counts as it arrives, not by the size it declares, until its request ends, queued or
   running. Parsed JSON takes up to 24 times the bytes (`[[],[],...]`, measured; text about once), so the default keeps
   all requests together under about 6 GB of Python objects; ten bodies of 128 MB at once would be 30 GB.

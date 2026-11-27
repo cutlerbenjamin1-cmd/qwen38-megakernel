@@ -8,6 +8,10 @@ import time
 
 # control characters in a log line (a request's path or fields reach the console): shown escaped, but for tab and newline
 LOG_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# what LOG_CONTROL lets through (a traceback's lines) that a client's text in a line must not have: it could start a
+# line of its own (a forged one); Unicode's line and paragraph separators too
+LOG_BREAKS = re.compile("[\t\n\u2028\u2029]")
+LOG_TEXT_MAX = 2000  # characters of a client's text (a 4xx message, a warning) in a log line
 
 
 class Console:
@@ -83,6 +87,16 @@ class Console:
 
 CON = Console()
 VERBOSE = False  # -v / MK_VERBOSE: vlog's lines too (the cache's bookkeeping, the load's details)
+
+
+def one_line(text, n=LOG_TEXT_MAX):
+    """a client's text (a path, a method, a 4xx message) for a log line: kept on that line (tabs and line breaks shown
+    escaped, as Console.line shows the other control characters) and cut to n characters"""
+    text, cut = str(text), ""
+    if len(text) > n:
+        text, cut = text[:n], f"... ({len(text) - n:,} more characters)"
+    return LOG_BREAKS.sub(lambda m: f"\\x{ord(m.group()):02x}" if m.group() < "\x80" else f"\\u{ord(m.group()):04x}",
+                          text) + cut
 
 
 def log(*a):

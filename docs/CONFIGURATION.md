@@ -262,7 +262,7 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--port` | - | `18080` (launchers 8080) | listen port; a port in use ends the server before the model loads | - |
 | `--allow-host NAME` | `MK_ALLOW_HOSTS` | none | host names clients may use besides localhost, IP addresses and `--host`'s (repeatable or comma-separated; `*` = any name, which turns the DNS-rebinding check off); other names get a 403 | - |
 | `--cors-origin`, `--cors-origins ORIGIN` | `MK_CORS_ORIGINS` | none | web origins (`scheme://host[:port]`) whose pages may call the server (CORS headers, preflights; `*` is refused); pages of other origins get a 403. Clients that are not web pages send no Origin and are not affected | - |
-| `--api-key KEY` | `MK_API_KEY` | none | every request but `/health` and CORS preflights must carry the key (`Authorization: Bearer KEY` or `x-api-key: KEY`); others get a 401 | - |
+| `--api-key KEY` | `MK_API_KEY` | none | every request but a `GET /health` and CORS preflights must carry the key (`Authorization: Bearer KEY` or `x-api-key: KEY`); others get a 401 | - |
 | `-c`, `--ctx` | - | `32768` (launchers 120000); with `--agents` `0` (with `--parallel` 32768) | context in tokens, at least 1 and at most the model's full context of 262,144 (else the engine refuses to start; a KV cache larger than the free device memory loads with a warning where the driver falls back to system memory, Windows and WSL2, and elsewhere stops the load with an error naming what fits: [ENGINE.md](ENGINE.md#kv-cache)); with `--agents` each slot's, 0 = the most that fits | - |
 | `-d`, `--draft` | - | `4` (launchers 7) | MTP drafts per cycle: 0-7, or 0-15 in a [deep-pass build](EXPERIMENTAL.md#the-deep-pass); more than 4 needs the q8_0 cache, more than 7 also no `MK_KV` | drafts only (8-15: [deep-pass build](EXPERIMENTAL.md#the-deep-pass)) |
 | `--draft-vocab` | - | `draft_vocab_32k.bin` in the repo | the draft head's vocabulary (the 32k most frequent tokens; tokens of the current conversation are added) | drafts only |
@@ -317,7 +317,7 @@ Read by the server only (there is no option for them):
 
 | Variable | Default | What it does |
 |---|---|---|
-| `MK_TIMEOUT_S` | `600` | seconds a connection's read or write may make no progress before the connection closes (llama-server's `--timeout`; `0`: none): idle keep-alive connections, stalled requests, a client that stopped reading a reply. A stream's write that makes no progress for 60 s (this, when it is shorter and not `0`) counts as a disconnect: the generation stops and the engine is free |
+| `MK_TIMEOUT_S` | `600` | seconds a connection's read or write may make no progress before the connection closes (llama-server's `--timeout`; `0`: none): idle keep-alive connections, stalled requests. A reply (streamed or not, its headers too) whose writes have waited 60 s in all for its client to read (this, when it is shorter and not `0`) counts as a disconnect: the generation stops and the engine is free |
 | `MK_REQUEST_TIMEOUT_S` | `300` | seconds a request may take to arrive, from its first byte to the last of its body, before the connection closes (`0`: no limit): a client sending a byte at a time never hits `MK_TIMEOUT_S`. Generating the reply does not count |
 | `MK_MAX_BODY_MB` | `128` | largest request body in MB, Content-Length or chunked; larger ones get a 413 |
 | `MK_MAX_INFLIGHT_MB` | `256` | request bodies in memory at once in MB, all connections (at least `MK_MAX_BODY_MB`); a body past it gets a 503 |
@@ -746,5 +746,5 @@ a longer one that replaced a conversation with tools, of that conversation (a sh
 back); a conversation parked with low priority evicts only side conversations and other low-priority ones (it is not
 parked when they do not make room), except the conversation a request without tools has just replaced; a shared prefix
 shorter than 1024 tokens is not pinned. A Responses API stream sends a progress event every 10 s during a long
-prefill; a reply's write that makes no progress for 60 s ends the request (its client counts as gone); browsers may
-keep a CORS preflight's answer for 86400 s.
+prefill; a reply whose writes have waited 60 s in all for its client ends the request (the client counts as gone);
+browsers may keep a CORS preflight's answer for 86400 s.

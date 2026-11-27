@@ -18,11 +18,11 @@ from mk_anthropic import (
     ANTHROPIC_ERRORS, anthropic_stop_reason, anthropic_to_chat, anthropic_tool_use, anthropic_usage,
     takes_mid_system,
 )
-from mk_chat import check_params
+from mk_chat import check_params, replace_surrogates
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS
 from mk_gate import BodyBudget, GatedHandler
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
-from mk_log import CON, log, plural, rlog
+from mk_log import CON, log, one_line, plural, rlog
 from mk_responses import (
     RESP_KEEPALIVE_S, response_object, responses_call, responses_message, responses_reasoning, responses_to_chat,
     responses_usage,
@@ -40,7 +40,12 @@ UNSUPPORTED = {"/completion", "/completions", "/v1/completions", "/v1/responses/
                "/v1/chat/completions/control", "/models", "/v1/streams/lookup", "/tools", "/cors-proxy"}
 # a surrogate in a request body: its JSON escape, or its UTF-8 form (json.loads takes both)
 SURROGATE_RAW = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
-SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def api_shape(path):
+    """the error shape of a POST path (_error's `anthropic`): Anthropic's on /v1/messages, OpenAI's Responses API's on
+    /v1/responses, else llama-server's"""
+    return "responses" if path.startswith(("/v1/responses", "/responses")) else path.startswith("/v1/messages")
 
 
 def with_trace(e):
@@ -51,14 +56,12 @@ def with_trace(e):
 def fix_surrogates(raw, body):
     """(body, n): the parsed body with each lone UTF-16 surrogate in its keys and strings replaced by U+FFFD (a pair
     is one character by then, untouched), as a JS client's own UTF-8 encoder would (they cut strings inside a pair):
-    text without a UTF-8 form fails the tokenizer and the stream events. raw (the body's bytes) is looked at first"""
+    text without a UTF-8 form fails the tokenizer and the stream events. raw (the body's bytes) is looked at first;
+    the body is changed in place (replace_surrogates): a second copy of it would be memory MK_MAX_INFLIGHT_MB does not
+    count"""
     if not SURROGATE_RAW.search(raw):
         return body, 0
-    try:
-        text, n = SURROGATE.subn("\ufffd", json.dumps(body, ensure_ascii=False))
-        return (json.loads(text) if n else body), n
-    except RecursionError:  # (nested about as deep as json.loads takes: left as it is)
-        return body, 0
+    return replace_surrogates(body)
 
 
 def make_handler(srv):
@@ -90,15 +93,17 @@ def make_handler(srv):
         def _body_length(self):
             """(the request body's length, or "chunked", None), or (None, (status, message)) when it is not acceptable:
             no Content-Length (411), a malformed one (400), over MK_MAX_BODY_MB (413, refused before reading); a
-            transfer coding other than chunked (501), chunked with a Content-Length too (400: two framings)"""
-            te = [c.strip().lower() for v in self.headers.get_all("Transfer-Encoding") or [] for c in v.split(",")]
+            transfer coding other than chunked (501), chunked with a Content-Length too (400: two framings). Values lose
+            their spaces and tabs only (str.strip() also takes VT, FF, 0x1c-0x1f, NEL and NBSP: a VT before "chunked"
+            would be chunked here and not to a proxy in front)"""
+            te = [c.strip(" \t").lower() for v in self.headers.get_all("Transfer-Encoding") or [] for c in v.split(",")]
             if any(te):
                 if [c for c in te if c] != ["chunked"]:
                     return None, (501, f"Transfer-Encoding {', '.join(c for c in te if c)!r}: only chunked is supported")
                 if self.headers.get_all("Content-Length"):
                     return None, (400, "Content-Length and Transfer-Encoding: chunked together")
                 return "chunked", None
-            vals = [v.strip() for v in self.headers.get_all("Content-Length") or []]
+            vals = [v.strip(" \t") for v in self.headers.get_all("Content-Length") or []]
             if not vals:
                 return None, (411, "a Content-Length header is required")
             if len(set(vals)) > 1 or not re.fullmatch(r"[0-9]+", vals[0]):
@@ -113,7 +118,7 @@ def make_handler(srv):
 
         def _refuse(self, code, msg, kind="invalid_request_error", headers=()):
             """answers a request whose body is not read (further) and closes the connection"""
-            log(f"{self.command} {self.path.split('?')[0]} -> {code}: {msg}")
+            log(f"{self.command} {one_line(self.path.split('?')[0], 200)} -> {code}: {one_line(msg)}")
             self._json(code, {"error": {"code": code, "message": msg, "type": kind}}, close=True, headers=headers)
 
         def _read_into(self, buf, n):
@@ -175,8 +180,16 @@ def make_handler(srv):
                     return refuse(400, "chunked body: a trailer line without its CRLF (or over 4096 bytes)")
             return refuse(400, f"chunked body: more than {self.TRAILER_LINES} trailer lines")
 
-        def _refuse_body(self):
-            """answers an unacceptable request body (_body_length) without reading it; True if it did"""
+        def _refuse_post(self):
+            """answers a POST whose body is not read, True if it did: a path without a POST route (404; 501 for
+            llama-server's routes this server does not have) and an unacceptable body (_body_length). The connection
+            closes when a body was sent"""
+            path = self.path.split("?")[0]
+            if path not in POST_ROUTES:
+                known = path in UNSUPPORTED or path.startswith(("/slots", "/props", "/models/"))
+                self.unread = self.has_body()  # (Connection: close: GatedHandler.end_headers)
+                self._error(501 if known else 404, f"{path} is not supported by the megakernel server", api_shape(path))
+                return True
             refused = self._body_length()[1]
             if refused:
                 self._refuse(*refused)
@@ -184,7 +197,7 @@ def make_handler(srv):
 
         def handle_expect_100(self):
             # (curl sends large bodies after a 100 Continue: a refused one is answered before it is sent)
-            if not self.admit() or self.command == "POST" and self._refuse_body():
+            if not self.admit() or self.command == "POST" and self._refuse_post():
                 return False
             return super().handle_expect_100()
 
@@ -218,10 +231,22 @@ def make_handler(srv):
                 self._error(404, "not found")
 
         head_sent = False  # the running POST's status line and headers are out (a stream's: its body follows)
+        waited = 0.0  # seconds the running request's reply has waited for its client to read (_timed_write)
+
+        def handle_one_request(self):
+            self.waited = 0.0
+            super().handle_one_request()
 
         def end_headers(self):
             super().end_headers()
             self.head_sent = True
+
+        def flush_headers(self):
+            # (the stdlib's writes the head with the connection's MK_TIMEOUT_S, or none: a stream's head goes out while
+            # its request holds the engine, behind replies its client may not have read)
+            if getattr(self, "_headers_buffer", None):
+                head, self._headers_buffer = b"".join(self._headers_buffer), []
+                self._timed_write(head)
 
         def do_POST(self):
             self.charged, self.head_sent = 0, False
@@ -232,7 +257,7 @@ def make_handler(srv):
 
         def _post(self):
             path = self.path.split("?")[0]
-            if self._refuse_body():
+            if self._refuse_post():  # (the route is known before a byte of the body is read)
                 return
             n = self._body_length()[0]
             if n == "chunked":
@@ -244,13 +269,7 @@ def make_handler(srv):
                 if not self._read_into(raw, n):
                     return
             self.reader.done()
-            route = POST_ROUTES.get(path)
-            # (errors in Anthropic's shape on /v1/messages, OpenAI's on /v1/responses: _error)
-            anth = "responses" if path.startswith(("/v1/responses", "/responses")) else path.startswith("/v1/messages")
-            if route is None:
-                known = path in UNSUPPORTED or path.startswith(("/slots", "/props", "/models/"))
-                self._error(501 if known else 404, f"{path} is not supported by the megakernel server", anth)
-                return
+            route, anth = POST_ROUTES[path], api_shape(path)
             try:
                 body = json.loads(raw or b"{}")
             except (ValueError, RecursionError):  # (not JSON or UTF-8, an integer past the digit limit, nested too deep)
@@ -326,7 +345,7 @@ def make_handler(srv):
                     srv.count(requests_bad=1)
                     how = "refused"
                     if self.head_sent:  # (a stream's status and part of its body are out: no second response in it)
-                        log(f"#{rid} 400 after the stream started: {e}; closing the connection")
+                        log(f"#{rid} 400 after the stream started: {one_line(e)}; closing the connection")
                         self.close_connection = True
                     else:
                         self._bad(e, anth, rid)
@@ -356,8 +375,9 @@ def make_handler(srv):
             """answers with an error (OpenAI / llama-server's shape with its code, Anthropic's, or with anthropic
             "responses" the OpenAI API's: code a string or null); a 4xx is also logged (a 5xx was logged with its
             exception). kind: the type instead of the code's; extra: more fields"""
-            if code < 500:
-                log(f"#{rid} {code}: {message}" if rid else f"{self.command} {self.path.split('?')[0]} -> {code}: {message}")
+            if code < 500:  # (the message can hold a client's text: on one line, cut)
+                log(f"#{rid} {code}: {one_line(message)}" if rid else
+                    f"{self.command} {one_line(self.path.split('?')[0], 200)} -> {code}: {one_line(message)}")
             if anthropic == "responses":
                 kind = kind or {400: "invalid_request_error", 404: "not_found_error", 501: "not_supported"}.get(code, "server_error")
                 self._json(code, {"error": {"message": message, "type": kind, "param": None, "code": None, **(extra or {})}})
@@ -467,18 +487,36 @@ def make_handler(srv):
                 self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
 
-        WRITE_PIECE = 1 << 16  # (a reply's body goes out this much at a time: each piece has STREAM_WRITE_S)
+        WRITE_PIECE = 1 << 16  # (a reply goes out this much at a time)
 
         def _timed_write(self, data):
-            """a reply's body (streamed or not: either is written while its request holds the engine). A write that makes
-            no progress for mk_limits.STREAM_WRITE_S times out (TimeoutError: the client is gone, as after a reset),
-            whatever MK_TIMEOUT_S is: that stays the limit of the connection's other reads and writes"""
+            """a reply's bytes, its head too (flush_headers), streamed or not: either is written while its request holds
+            the engine. What the socket takes at once costs nothing; the time the writes wait for the client to read
+            adds up over the whole reply, and past mk_limits.STREAM_WRITE_S (MK_TIMEOUT_S when that is shorter and not
+            0) a write times out (TimeoutError: the client is gone, as after a reset). So a client that stopped reading
+            cannot hold the engine longer than that, nor one that reads a little before each write would time out;
+            MK_TIMEOUT_S stays the limit of the connection's other reads and writes"""
             sock, view = self.connection, memoryview(data)
             idle = sock.gettimeout()
-            sock.settimeout(mk_limits.STREAM_WRITE_S if idle is None else min(idle, mk_limits.STREAM_WRITE_S))
-            try:  # (a write's timeout counts from its start: a large one goes out in pieces, each one timed)
+            limit = mk_limits.STREAM_WRITE_S if idle is None else min(idle, mk_limits.STREAM_WRITE_S)
+            try:
                 for i in range(0, len(view), self.WRITE_PIECE):
-                    self.wfile.write(view[i:i + self.WRITE_PIECE])
+                    piece = view[i:i + self.WRITE_PIECE]
+                    sock.settimeout(0)
+                    try:
+                        sent = sock.send(piece)
+                    except BlockingIOError:  # (the send buffer is full)
+                        sent = 0
+                    if sent < len(piece):  # (the rest waits for the client)
+                        left = limit - self.waited
+                        if left <= 0:
+                            raise TimeoutError(f"the reply waited {self.waited:.1f} s for its client to read")
+                        sock.settimeout(left)
+                        t0 = time.monotonic()
+                        try:
+                            self.wfile.write(piece[sent:])
+                        finally:
+                            self.waited += time.monotonic() - t0
             finally:
                 sock.settimeout(idle)
 
@@ -564,7 +602,7 @@ def make_handler(srv):
                 if not st["started"] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise
                 bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {e}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
                 event("error", {"type": "error", "error": {"type": "invalid_request_error" if bad else "api_error",
                                                          "message": str(e)}}, last=True)
                 return
@@ -746,7 +784,7 @@ def make_handler(srv):
                 if not st["started"] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise  # nothing sent yet: do_POST answers with a status (400 / 500)
                 bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {e}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
                 event({"type": "response.failed", "response": response("failed", error={
                     "code": "invalid_prompt" if bad else "server_error", "message": str(e)})}, last=True)
                 return
@@ -831,7 +869,7 @@ def make_handler(srv):
                     raise  # nothing sent yet: do_POST answers with a status (400 / 500)
                 # the status (200) and part of the reply are out: the error is the stream's last event, OpenAI style
                 bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {e}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
                 err = {"message": str(e), "type": "invalid_request_error" if bad else "server_error", "code": 400 if bad else 500}
                 send(b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\n")
                 send(b"data: [DONE]\n\n", last=True)

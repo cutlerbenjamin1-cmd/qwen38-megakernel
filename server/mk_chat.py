@@ -10,6 +10,51 @@ from mk_limits import MAX_STOP, MAX_STOP_LEN
 from mk_media import VIDEO_PARTS, image_bytes, video_bytes
 
 MEDIA_MARKER = "<__media__>"  # llama-server's (mtmd_default_marker)
+SURROGATE = re.compile("[\ud800-\udfff]")  # (in parsed JSON a lone one: json.loads makes a pair one character)
+# a surrogate in JSON text held in a string (tool-call arguments): itself, or its escape, which the body's replacement
+# took for text and json.loads makes a lone one of
+SURROGATE_TEXT = re.compile(r"\\u[dD][89a-fA-F]|[\ud800-\udfff]")
+
+
+def replace_surrogates(value):
+    """(value, n): a JSON value as json.loads made it, with each lone UTF-16 surrogate in its strings and keys replaced
+    by U+FFFD, n of them. Lists and dicts are changed in place (one whose keys change is refilled in its order; two
+    keys that become one keep the last value, as json.loads does), so the value is not held twice; depth first with a
+    stack of iterators: no recursion, however deep it is nested"""
+    if isinstance(value, str):
+        return SURROGATE.subn("\ufffd", value)
+    if not isinstance(value, (dict, list)):
+        return value, 0
+    n, sub, search, stack = 0, SURROGATE.subn, SURROGATE.search, []
+
+    def enter(c):
+        nonlocal n
+        if type(c) is dict:
+            if any(map(search, c)):
+                items = list(c.items())
+                c.clear()
+                for k, v in items:
+                    k, m = sub("\ufffd", k)
+                    n += m
+                    c[k] = v
+            stack.append((c, iter(c.items())))
+        else:
+            stack.append((c, enumerate(c)))
+    enter(value)
+    while stack:
+        node, it = stack[-1]
+        for k, v in it:
+            t = type(v)
+            if t is str:
+                if search(v):
+                    node[k], m = sub("\ufffd", v)
+                    n += m
+            elif (t is list or t is dict) and v:
+                enter(v)  # (its parent's iterator goes on where it stopped)
+                break
+        else:
+            stack.pop()
+    return value, n
 
 
 def request_marker():
@@ -80,6 +125,8 @@ def normalize_messages(messages, media=None, notes=None, marker=MEDIA_MARKER):
                         args = json.loads(args) if args.strip() else {}
                     except (ValueError, RecursionError):  # (not JSON, an integer past the digit limit, nested too deep)
                         args = None
+                    if SURROGATE_TEXT.search(given):  # (a lone one has no UTF-8 form: the tokenizer would fail)
+                        args = replace_surrogates(args)[0]
                 if not isinstance(args, dict) and given is not None:
                     notes.append(("tool-call-arguments", f"a tool call's arguments in a request's history are not a JSON "
                                   f"object ({str(given)[:40]!r}...): the call is rendered without arguments"))
@@ -284,6 +331,9 @@ class ToolCallParser:
             val = json.loads(val)
         except (ValueError, RecursionError):  # (not JSON: the text itself)
             pass
+        else:  # (the model wrote a lone surrogate's escape: U+FFFD, as in a request; the stream's events need UTF-8)
+            if SURROGATE_TEXT.search(t, c["vstart"], upto):
+                val = replace_surrogates(val)[0]
         self._arg((", " if c["n"] else "{") + key + ": " + json.dumps(val, ensure_ascii=False), out)
         c["n"] += 1
         c["args"][c["key"]] = val

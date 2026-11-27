@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import types
 import unittest
 from unittest import mock
@@ -93,7 +94,10 @@ class GateUnitTests(unittest.TestCase):
         why = self.refused(g, Host="attacker.example:18151")
         self.assertIn("--allow-host attacker.example", why)
         self.assertIn("MK_ALLOW_HOSTS", why)
-        for h in ("evil.localhost", "127.0.0.1.nip.io", "a b", "x/y", "[::1", "localhost:99999x", "user@localhost"):
+        for h in ("evil.localhost", "127.0.0.1.nip.io", "a b", "x/y", "[::1", "localhost:99999x", "user@localhost",
+                  # (forms a looser parser reads as localhost / an IP; lists and userinfo: another name in them)
+                  "127.1", "2130706433", "0x7f000001", "0177.0.0.1", "0", "localhost,evil.example",
+                  "localhost evil.example", "evil.example@localhost", "localhost@evil.example", ""):
             self.refused(g, Host=h)
         self.assertIn("more than one Host", self.refused(g, Host=["localhost", "evil.example"]))
         # --host's own name, --allow-host names, '*'
@@ -146,6 +150,11 @@ class GateUnitTests(unittest.TestCase):
             self.assertFalse(ok(**h), h)
         self.assertTrue(ok("/health", "GET"))
         self.assertTrue(ok("/v1/health?x=1", "GET"))
+        self.assertTrue(ok("/health", "HEAD"))
+        for method in ("POST", "PUT", "DELETE", "PATCH"):  # (only reading /health is free: a POST's body would be read)
+            for path in ("/health", "/v1/health"):
+                self.assertFalse(ok(path, method), (method, path))
+                self.assertTrue(ok(path, method, x_api_key="s3cret"), (method, path))
         self.assertTrue(ok(method="OPTIONS"))  # (a CORS preflight carries no credentials)
         self.assertFalse(ok("/props", "GET"))
         self.assertTrue(self.mk.Gate().authorized("POST", "/v1/messages", _headers()))  # (no key: authorized)
@@ -302,6 +311,105 @@ class GateHttpTests(_GateCase):
         st, h, _ = self.ask(http_, "POST", "/v1/chat/completions", o, self.CHAT)  # (the 401 is readable by the page)
         self.assertEqual((st, h["Access-Control-Allow-Origin"]), (401, "http://localhost:5173"))
 
+    @staticmethod
+    def exchange(http_, data, timeout=10):
+        """sends data on a new connection and reads until the server closes it; (what came back, closed: True, or False
+        when the connection was still open after `timeout`)"""
+        out = b""
+        with socket.create_connection(("127.0.0.1", http_.port), timeout=timeout) as s:
+            s.sendall(data)
+            try:
+                while True:
+                    b = s.recv(65536)
+                    if not b:
+                        return out, True
+                    out += b
+            except ConnectionResetError:
+                return out, True
+            except socket.timeout:
+                return out, False
+
+    def test_a_post_without_a_route_is_answered_before_its_body(self) -> None:
+        # (a keyless POST /health was authorized, its body read and charged to MK_MAX_INFLIGHT_MB, then a 404: three
+        # stalled uploads of 128 MB made every keyed POST a 503)
+        srv, http_ = self.gated(api_key="k")
+        budget, charged = http_.httpd.bodies, []
+        real = budget.charge
+        budget.charge = lambda n: charged.append(n) or real(n)
+        body = b"x" * (1 << 20)
+        host, key = b"Host: 127.0.0.1\r\n", b"Authorization: Bearer k\r\n"
+        cl = b"Content-Length: %d\r\n" % len(body)
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        for head, framing, data, status, shape in (
+                (b"POST /health", cl, body, 401, "error"), (b"POST /v1/health", chunked, b"100000\r\n" + body, 401, "error"),
+                (b"POST /health", key + cl, body, 404, "error"), (b"POST /nope?x=1", key + chunked, b"100000\r\n" + body, 404, "error"),
+                (b"POST /v1/completions", key + cl, body, 501, "error"), (b"POST /props", key + cl, body, 501, "error"),
+                (b"POST /v1/messages/batches", key + cl, body, 404, "type"),  # (Anthropic's shape)
+                (b"POST /v1/responses/compact", key + cl, body, 501, "error")):
+            out, closed = self.exchange(http_, head + b" HTTP/1.1\r\n" + host + framing + b"\r\n" + data)
+            self.assertTrue(closed, (head, framing, out[:200]))
+            self.assertEqual(re.findall(rb"HTTP/1\.1 (\d{3}) ", out), [b"%d" % status], (head, out[:300]))
+            self.assertIn(shape, json.loads(out.partition(b"\r\n\r\n")[2]), head)
+            self.assertEqual(charged, [], head)
+        # curl's Expect: 100-continue: the answer instead of the 100
+        out, closed = self.exchange(http_, b"POST /nope HTTP/1.1\r\n" + host + key + cl + b"Expect: 100-continue\r\n\r\n")
+        self.assertTrue(closed)
+        self.assertTrue(out.startswith(b"HTTP/1.1 404 "), out[:100])
+        self.assertNotIn(b"100 Continue", out)
+        # without a body the connection stays open
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
+        self.addCleanup(c.close)
+        for method, path, status in (("POST", "/nope", 404), ("GET", "/health", 200)):
+            c.request(method, path, headers={"Authorization": "Bearer k"})
+            r = c.getresponse()
+            r.read()
+            self.assertEqual((r.status, r.getheader("Connection")), (status, None))
+        self.assertEqual(charged, [])
+        self.assertEqual(srv.eng.calls, [])
+        st, _, _ = self.ask(http_, "POST", "/v1/chat/completions", [("Host", "127.0.0.1"), ("x-api-key", "k")], self.CHAT)
+        self.assertEqual((st, budget.used), (200, 0))
+        self.assertEqual(sum(charged), len(self.CHAT))  # (a route's body is read and charged as before)
+
+    def test_framing_headers_a_proxy_may_read_otherwise_are_refused(self) -> None:
+        # (behind a reverse proxy: the stdlib parser drops a malformed line and every header after it, and str.strip()
+        # took a VT / NBSP from Transfer-Encoding and Content-Length; the old code ran each of these requests)
+        srv, http_ = self.gated()
+        h = b"Host: 127.0.0.1\r\n"
+        inner = b"GET /v1/models HTTP/1.1\r\n" + h + b"\r\n"  # (a second request as the body)
+        chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(self.CHAT), self.CHAT)
+        post = b"POST /v1/chat/completions HTTP/1.1\r\n" + h
+        for data, status in (
+                (b"GET /health HTTP/1.1\r\n" + h + b"X y\r\nContent-Length: %d\r\n\r\n%s" % (len(inner), inner), 400),
+                (b"GET /health HTTP/1.1\r\n" + h + b"X\x00Y: z\r\nContent-Length: %d\r\n\r\n%s" % (len(inner), inner), 400),
+                (post + b"X : y\r\nOrigin: http://attacker.example\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),
+                (post + b"From x\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (an envelope line)
+                (post + b": y\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (no name)
+                (post + b"X-A: y\r\n z\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (obs-fold)
+                (post + b"X-A: a\rb\r\nContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (a bare CR)
+                (post + b"X-A: a\rContent-Length: %d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (two fields here)
+                (post + b"Content-Length: %d\r\nX-A: a\x00\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),  # (a NUL)
+                (post + b"Transfer-Encoding: \x0bchunked\r\n\r\n" + chunked, 501),
+                (post + b"Transfer-Encoding: chunked\xa0\r\n\r\n" + chunked, 501),
+                (post + b"Content-Length: \xa0%d\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),
+                (post + b"Content-Length: %d\x0c\r\n\r\n%s" % (len(self.CHAT), self.CHAT), 400),
+                (b"GET /health HTTP/1.1\r\n" + h + b"Content-Length: \x0b0\r\n\r\n" + inner, 200)):  # (a body: closes)
+            out, closed = self.exchange(http_, data)
+            self.assertTrue(closed, (data[:80], out[:200]))
+            self.assertEqual(re.findall(rb"HTTP/1\.1 (\d{3}) ", out), [b"%d" % status], (data[:80], out[:300]))
+        self.assertEqual(srv.eng.calls, [])
+        # what clients send is unaffected: spaces and tabs around values, a multipart type (its parse defects are of the
+        # message body), non-ASCII values, LF line ends
+        for extra in (b"Content-Length:  %d \t\r\n" % len(self.CHAT), b"Content-Length: %d\r\nContent-Type: multipart/"
+                      b"form-data; boundary=x\r\n" % len(self.CHAT), b"Content-Length: %d\r\nUser-Agent: caf\xc3\xa9 \xa0\r\n"
+                      % len(self.CHAT)):
+            out, _ = self.exchange(http_, post + extra + b"Connection: close\r\n\r\n" + self.CHAT)
+            self.assertTrue(out.startswith(b"HTTP/1.1 200 "), (extra, out[:200]))
+        out, _ = self.exchange(http_, post.replace(b"\r\n", b"\n") + b"Content-Length: %d\nConnection: close\n\n%s"
+                               % (len(self.CHAT), self.CHAT))
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+        out, _ = self.exchange(http_, post + b"Transfer-Encoding: \tChunked \r\nConnection: close\r\n\r\n" + chunked)
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+
     def test_props_does_not_show_the_api_key(self) -> None:
         _, http_ = self.gated(api_key="s3cret-k3y")
         with mock.patch.dict(os.environ, {"MK_API_KEY": "s3cret-k3y", "MK_CK_EVERY": "7"}):
@@ -380,15 +488,15 @@ class ConnectionTests(_GateCase):
     def test_a_stream_whose_write_times_out_is_a_disconnect(self) -> None:
         eng = base._ScriptEngine(["a"], eog=False, delay=0.01)
         srv, http_ = self.serve(eng, 1024)
-        real, writes = socketserver._SocketWriter.write, [0]
+        real, writes = socket.socket.send, [0]
 
-        def write(w, b):
+        def send(sock, b, *a):  # (the server's writes: the clients here use sendall)
             writes[0] += 1
             if writes[0] == 3:  # (the status line and headers went out, then one chunk: the client stopped reading)
                 raise TimeoutError("timed out")
-            return real(w, b)
+            return real(sock, b, *a)
         body = {"messages": [{"role": "user", "content": "long"}], "max_tokens": 100000, "stream": True}
-        with mock.patch.object(socketserver._SocketWriter, "write", write):
+        with mock.patch.object(socket.socket, "send", send):
             out = http_.raw(base._request(body), timeout=10)
         self.assertNotIn(b'"error"', out)  # (no error event: the client is gone, as for a reset)
         c1 = eng.cycles
@@ -436,6 +544,85 @@ class ConnectionTests(_GateCase):
             self.assertLess(eng.cycles, 150, "it generated the whole reply")
             self.assertEqual(http_.post({"messages": [{"role": "user", "content": "next"}], "max_tokens": 2})[0], 200)
 
+    def test_a_reply_head_its_client_does_not_read_times_out(self) -> None:
+        # (the status line and headers went out with the stdlib's write, under MK_TIMEOUT_S or none: a stream's head
+        # waited there with the engine held, behind replies its client had not read. OPTIONS replies are heads only)
+        _, http_ = self.serve(base._ScriptEngine(["ok"]))
+        real = self.mk.GatedHandler.setup
+
+        def setup(h):
+            real(h)
+            h.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        n = 20000
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 0.5), mock.patch.object(self.mk.GatedHandler, "timeout", 30), \
+                mock.patch.object(self.mk.GatedHandler, "setup", setup):
+            s = socket.socket()
+            self.addCleanup(s.close)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.connect(("127.0.0.1", http_.port))
+
+            def pipeline():
+                try:
+                    s.sendall(b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n" * n)  # (and nothing read for a while)
+                except OSError:
+                    pass
+            threading.Thread(target=pipeline, daemon=True).start()
+            time.sleep(3)
+            s.settimeout(5)
+            out, closed = [], False
+            try:
+                while True:
+                    b = s.recv(1 << 16)
+                    if not b:
+                        closed = True
+                        break
+                    out.append(b)
+            except ConnectionResetError:
+                closed = True
+            except socket.timeout:
+                pass
+        answered = b"".join(out).count(b"HTTP/1.1 200 ")
+        self.assertTrue(closed, f"{answered} of {n} answered, the connection still open: a head waited out the reader")
+        self.assertLess(answered, n)
+        self.assertEqual(http_.post({"messages": [{"role": "user", "content": "next"}], "max_tokens": 2})[0], 200)
+
+    def test_a_client_that_reads_a_little_now_and_then_counts_as_gone(self) -> None:
+        # (the limit was per write: a client that let the next write through before each timeout held the engine for
+        # as long as it kept that up)
+        eng = base._ScriptEngine(["a"], eog=False)
+        srv, http_ = self.serve(eng, 1 << 20)
+        body = {"messages": [{"role": "user", "content": "long"}], "max_tokens": 1 << 19, "stream": True}
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 1.5):
+            s = socket.socket()
+            self.addCleanup(s.close)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.connect(("127.0.0.1", http_.port))
+            s.sendall(base._request(body))
+            s.settimeout(0.05)
+            t0 = time.monotonic()
+            while srv.counters()["requests_cancelled"] == 0:
+                self.assertLess(time.monotonic() - t0, 20, "a client that reads every 0.3 s still holds the engine")
+                time.sleep(0.3)
+                try:
+                    s.recv(1 << 16)  # (what is there: no write waits STREAM_WRITE_S)
+                except socket.timeout:
+                    pass
+            self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(http_.post({"messages": [{"role": "user", "content": "next"}], "max_tokens": 2})[0], 200)
+
+    def test_clients_that_read_are_not_cut_off(self) -> None:
+        # (a write the socket takes at once does not count: only waiting for the client does)
+        eng = base._ScriptEngine(["y" * 200] * 3000)  # (3,000 events of a stream, a reply of 600 KB)
+        srv, http_ = self.serve(eng, 8192)
+        msgs = [{"role": "user", "content": "long"}]
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 1.0):
+            out = http_.raw(base._request({"messages": msgs, "stream": True}), timeout=30, until=b"0\r\n\r\n")
+            _, events = base._sse(out)
+            self.assertEqual((len(events), events[-1]), (3003, b"[DONE]"))  # (the role, 3,000 pieces, the finish)
+            st, data = http_.post({"messages": msgs})
+            self.assertEqual((st, len(json.loads(data)["choices"][0]["message"]["content"])), (200, 600000))
+        self.assertEqual(srv.counters()["requests_cancelled"], 0)
+
     def test_a_reply_its_client_stopped_reading_ends_after_the_write_timeout(self) -> None:
         # (the non-streamed reply is written while the request holds the engine, as a stream is)
         eng = base._ScriptEngine(["y" * (1 << 18)] * 40)  # (a 10 MB reply: the socket buffers fill)
@@ -470,7 +657,9 @@ class SurrogateTests(_GateCase):
         fix = self.mk.fix_surrogates
         raw = (b'{"a": "x\\udcffy", "\\ud800k": [1, {"b": ["\\ud83d\\ude00", "\\ud83d\\ud83d\\ude00", "\\\\udcff"]}], '
                b'"c": "\xed\xb3\xbf", "d": 1.5}')
-        body, n = fix(raw, json.loads(raw))
+        parsed = json.loads(raw)
+        body, n = fix(raw, parsed)
+        self.assertIs(body, parsed)  # (changed in place: no second copy of the body)
         self.assertEqual(n, 4)
         self.assertEqual(body, {"a": "x\ufffdy", "\ufffdk": [1, {"b": ["\U0001F600", "\ufffd\U0001F600", "\\udcff"]}],
                                 "c": "\ufffd", "d": 1.5})
@@ -479,9 +668,31 @@ class SurrogateTests(_GateCase):
             parsed = json.loads(raw)
             self.assertIs(fix(raw, parsed)[0], parsed)
             self.assertEqual(fix(raw, parsed)[1], 0)
-        lone = json.loads(b'{"a": "\\udcff"}')
-        with mock.patch("json.dumps", side_effect=RecursionError):  # (nested too deep to encode again: as it is)
-            self.assertEqual(fix(b'{"a": "\\udcff"}', lone), (lone, 0))
+        body, n = fix(b'"\\udcff"', {"\ud800": 1, "\udfff": {"x": "\udcff"}, "k": [2]})
+        self.assertEqual((body, n), ({"\ufffd": {"x": "\ufffd"}, "k": [2]}, 3))  # (two keys become one: the last value)
+        # nested deeper than json.dumps goes (it recurses: the body was left as it was, a 500 later)
+        deep = "\udcff"
+        for i in range(100000):
+            deep = [deep] if i % 2 else {"\ud800": deep}
+        body, n = fix(b'"\\udcff"', {"x": deep})
+        self.assertEqual(n, 50001)
+        node = body["x"]
+        while not isinstance(node, str):
+            node = node[0] if isinstance(node, list) else node["\ufffd"]
+        self.assertEqual(node, "\ufffd")
+
+    def test_fix_surrogates_holds_no_second_copy(self) -> None:
+        # (the body was serialized and parsed again: about as much memory as the parse, which MK_MAX_INFLIGHT_MB does not
+        # count; 24 bytes per body byte for [[],[],...])
+        raw = b'{"c": "\\ud800", "x": [' + b"[]," * 700000 + b"[]]}"
+        body = json.loads(raw)
+        tracemalloc.start()
+        try:
+            self.assertEqual(self.mk.fix_surrogates(raw, body)[1], 1)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1 << 20)
 
     def test_lone_surrogates_become_u_fffd_on_every_route(self) -> None:
         srv, http_ = self.serve(base._ScriptEngine(["ok"]))
@@ -541,6 +752,63 @@ class SurrogateTests(_GateCase):
         self.assertFalse(raw.endswith(b"0\r\n\r\n"))  # (no last chunk: the client sees the stream cut off)
         self.assertEqual(srv.counters()["requests_failed"], 1)
         self.assertEqual(http_.post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2})[0], 200)
+
+    def test_lone_surrogates_inside_tool_call_arguments(self) -> None:
+        # (a lone surrogate's escape inside JSON text in a string, a history call's arguments, is text to the body's
+        # replacement, and json.loads made a lone surrogate of it: the tokenizer's UTF-8 encode failed, a 500 on every
+        # turn that carried the call; one in a JSON parameter the model wrote made the stream's tool-call event fail)
+        class Utf8Engine(base._ScriptEngine):
+            def tokenize(self, text):
+                text.encode()  # (mk_engine's: a lone surrogate raises)
+                return super().tokenize(text)
+
+        srv, http_ = self.serve(Utf8Engine(["ok"]))
+        srv.template = self.mk.make_template((base.TEMPLATES / "qwen38_unsloth.jinja").read_text())
+        args = '{"a": "x\\ud83d", "\\udcffk": ["\\ud83d\\ude00", "\\\\ud83d"]}'
+        call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": args}}
+        msgs = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "c1", "content": "done"}]
+        st, out = self.post(http_, "/apply-template", {"messages": msgs})
+        self.assertEqual(st, 200, out[:300])
+        prompt = json.loads(out)["prompt"]
+        self.assertIn("x\ufffd", prompt)
+        self.assertIn("\ufffdk", prompt)
+        self.assertIn("\U0001F600", prompt)  # (a pair: one character, kept)
+        self.assertIn("\\ud83d", prompt)  # (an escaped backslash: text)
+        self.assertIsNone(re.search("[\ud800-\udfff]", prompt))
+        for path, body in (("/v1/chat/completions", {"messages": msgs, "max_tokens": 2}),
+                           ("/v1/responses", {"max_output_tokens": 2, "input": [
+                               {"role": "user", "content": "go"},
+                               {"type": "function_call", "call_id": "c1", "name": "f", "arguments": args},
+                               {"type": "function_call_output", "call_id": "c1", "output": "done"}]})):
+            st, out = self.post(http_, path, body)
+            self.assertEqual(st, 200, (path, out[:300]))
+        # a JSON parameter the model writes: streamed, not streamed, Anthropic's stream
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {
+            "type": "object", "properties": {"a": {"type": "array"}}}}}]
+        eng = base._ScriptEngine(["<tool_call>\n<function=f>\n<parameter=a>\n", '["x\\ud83d", "\\ud83d\\ude00"]',
+                                  "\n</parameter>\n</function>\n</tool_call>"])
+        _, http_ = self.serve(eng)
+        hi = [{"role": "user", "content": "hi"}]
+        raw = http_.raw(base._request({"messages": hi, "tools": tools, "stream": True}), timeout=10, until=b"0\r\n\r\n")
+        _, events = base._sse(raw)
+        self.assertNotIn(b'"error"', raw)
+        chunks = [json.loads(e) for e in events if e != b"[DONE]"]
+        frags = "".join(tc["function"].get("arguments") or "" for c in chunks for ch in c["choices"]
+                        for tc in ch["delta"].get("tool_calls") or [])
+        self.assertEqual(json.loads(frags), {"a": ["x\ufffd", "\U0001F600"]})
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "tool_calls")
+        st, out = http_.post({"messages": hi, "tools": tools})
+        call = json.loads(out)["choices"][0]["message"]["tool_calls"][0]
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"a": ["x\ufffd", "\U0001F600"]})
+        anth = {"model": "m", "max_tokens": 64, "stream": True, "messages": hi,
+                "tools": [{"name": "f", "input_schema": {"type": "object", "properties": {"a": {"type": "array"}}}}]}
+        raw = http_.raw(base._request(anth).replace(b"/v1/chat/completions", b"/v1/messages"), timeout=10, until=b"0\r\n\r\n")
+        _, events = base._sse(raw)
+        events = [json.loads(e) for e in events]
+        frags = "".join(e["delta"]["partial_json"] for e in events if e["type"] == "content_block_delta")
+        self.assertEqual(json.loads(frags), {"a": ["x\ufffd", "\U0001F600"]})
+        self.assertEqual(events[-1]["type"], "message_stop")
 
 
 class RequestLimitTests(_GateCase):
@@ -687,10 +955,11 @@ class RequestLimitTests(_GateCase):
     def test_a_network_listener_without_a_key_is_warned_about(self) -> None:
         for host in ("127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST.", "::1", "[::1]"):
             self.assertIsNone(self.mk.exposure_warning(host, None), host)
-        for host in ("0.0.0.0", "::", "192.168.1.5", "gpu-box"):
+        for host in ("0.0.0.0", "::", "", "192.168.1.5", "gpu-box"):  # ("": every interface, as "0.0.0.0")
             why = self.mk.exposure_warning(host, None)
             self.assertIn(host, why)
             self.assertIn("MK_API_KEY", why)
+            self.assertEqual(self.mk.exposure_warning(host, b""), why)  # (an empty key is no key)
             self.assertIsNone(self.mk.exposure_warning(host, b"key"), host)
 
     def test_limits_are_in_props(self) -> None:
@@ -852,6 +1121,34 @@ class ConsoleInputTests(_GateCase):
         self.assertEqual(st, 401)
         self.assertIn("\\x1b]0;owned\\x07x -> 401", err.getvalue())
         self.assertNotIn("\x1b", err.getvalue())
+
+    def test_a_clients_text_stays_on_its_log_line(self) -> None:
+        # (tab and newline are let through for tracebacks: a 4xx message forged a console line, and a path or a method
+        # of any length went to the console whole)
+        srv, http_ = self.gated(api_key="k")
+        forged = "\n[mk-server] 12:00:00 #7 reply: forged\tline\N{LINE SEPARATOR}"
+        h = [("Host", "127.0.0.1"), ("x-api-key", "k"), ("Content-Type", "application/json")]
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+            st, _, out = self.ask(http_, "POST", "/v1/messages", h, json.dumps({"max_tokens": 4, "messages": [
+                {"role": "user", "content": "hi"}], "tools": [{"name": "t" + forged, "input_schema": "oops"}]}).encode())
+            self.assertEqual(st, 400)
+            self.assertIn("t" + forged, json.loads(out)["error"]["message"])  # (the client gets it as it was)
+            self.assertEqual(self.ask(http_, "GET", "/" + "p" * 60000, h)[0], 404)
+            self.assertEqual(self.ask(http_, "POST", "/nope/" + "q" * 60000, h, b"{}")[0], 404)
+            self.assertEqual(self.ask(http_, "M" * 30000, "/v1/models", [("Host", "127.0.0.1")])[0], 401)
+            srv.warn_once("from-a-request", "a tool named " + forged)
+        lines = err.getvalue().splitlines()
+        self.assertEqual([ln for ln in lines if not ln.startswith("[mk-server] ")], [])
+        self.assertEqual([ln for ln in lines if ln.startswith("[mk-server] 12:00:00 #7")], [])
+        self.assertLess(max(map(len, lines)), self.mk.LOG_TEXT_MAX + 300)  # (a 404's message holds its path too)
+        shown = "\\x0a[mk-server] 12:00:00 #7 reply: forged\\x09line\\" + "u2028"
+        self.assertEqual(sum(shown in ln for ln in lines), 2, lines)  # (the 400 and the warning, each on its line)
+        self.assertEqual(sum("-> 404" in ln and "more characters)" in ln for ln in lines), 2)  # (the paths, cut)
+        self.assertEqual(sum(ln.split()[2] == "M" * 40 + "..." for ln in lines), 1)  # (the method)
+        self.assertEqual(srv.eng.calls, [])
+        self.assertEqual(self.mk.one_line("a\tb\n" + "c" * 3000, 10), "a\\x09b\\x0acccccc... (2,994 more characters)")
+        self.assertEqual(self.mk.one_line("as it is \x1b[0m"), "as it is \x1b[0m")  # (Console.line escapes that)
 
     def test_warnings_from_requests_stay_bounded(self) -> None:
         srv, _ = self.serve(base._ScriptEngine(["ok"]))
