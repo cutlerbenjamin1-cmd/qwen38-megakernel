@@ -609,14 +609,15 @@ def make_handler(srv):
                 responses_usage(usage, srv.reasoning_tokens), incomplete=None if done else {"reason": "max_output_tokens"}))
 
         def _responses_stream(self, body, chat, info, rid, created, sealed):
-            """the Responses API's SSE: response.created and response.in_progress when the prefill starts (a request
-            refused before that is an HTTP error), response.in_progress every RESP_KEEPALIVE_S during a long prefill (a
-            client times out a silent stream: Codex after 300 s), then the output items as they are generated, each
-            opened with output_item.added and closed with its done events: reasoning (reasoning_text deltas, trimmed at
-            both ends as the non-streamed item), message (output_text deltas), function_call (its arguments' JSON
-            text as it is generated) or custom_tool_call (its input whole at the end); then response.completed
-            (response.incomplete after max_output_tokens) with the usage. An error once it has started is
-            response.failed (code server_error, invalid_prompt for a bad request). Every event has its sequence_number."""
+            """the Responses API's SSE: response.created and response.in_progress when the image encodes or the prefill
+            start (a request refused before that is an HTTP error), response.in_progress every RESP_KEEPALIVE_S during
+            long encodes and prefills (a client times out a silent stream: Codex after 300 s), then the output items as
+            they are generated, each opened with output_item.added and closed with its done events: reasoning
+            (reasoning_text deltas, trimmed at both ends as the non-streamed item), message (output_text deltas),
+            function_call (its arguments' JSON text as it is generated) or custom_tool_call (its input whole at the
+            end); then response.completed (response.incomplete after max_output_tokens) with the usage. An error once it
+            has started is response.failed (code server_error, invalid_prompt for a bad request). Every event has its
+            sequence_number."""
             st = {"started": False, "seq": 0, "items": [], "open": None, "ws": "", "t": 0.0}
             send = self._stream_send
 
@@ -648,6 +649,7 @@ def make_handler(srv):
                         event({"type": "response.in_progress", "response": response("in_progress")})
                 except DISCONNECTS:  # (generate notices the disconnect)
                     pass
+            progress.encoding = lambda: progress(0, 0, 0)  # (Server.encode_progress: every 0.5 s of image encodes)
 
             def where():
                 o = st["open"]

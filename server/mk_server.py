@@ -218,9 +218,10 @@ def main():
                     help="maximum tokens per image (0: the mmproj's default, 4096 for Qwen3.x; fewer encode faster)")
     ap.add_argument("--image-cache", type=int, default=8,
                     help="images kept decoded / encoded for reuse (a request holds all of its own while it runs)")
-    ap.add_argument("--video-fps", type=float, default=4.0,
+    ap.add_argument("--video-fps", type=float, default=2.0,
                     help="video input (input_video / video_url parts; --mmproj and ffmpeg): frames sampled per second "
-                         "(llama.cpp's default 4); every two frames are one grid of tokens")
+                         "(Qwen3-VL's 2, as Hugging Face's processor and llama.cpp); every two frames are one grid of "
+                         "tokens")
     ap.add_argument("--video-max-tokens", type=int, default=0,
                     help="maximum tokens per video frame (pair) (0: --image-max-tokens, as llama.cpp; fewer encode faster "
                          "and fit longer clips; cpu vision backend)")

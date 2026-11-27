@@ -1,4 +1,4 @@
-"""Tests of server/mk_server.py's video input without a GPU: content parts, llama.cpp's frame layout and timestamps,
+"""Tests of server/mk_server.py's video input without a GPU: content parts, Qwen3-VL's frame layout and timestamps,
 the PPM frame stream, the ffmpeg decoder (a fake process; the real ffmpeg when one is installed), the frame budget,
 caching / pinning of a video's frame pairs, and requests end to end over a scripted engine and a fake vision library."""
 import base64
@@ -21,39 +21,46 @@ def _ppm(w, h, fill=0):
     return b"P6\n%d %d\n255\n" % (w, h) + bytes([fill]) * (w * h * 3)
 
 
+def _hf_times(n, fps, merge=2):
+    """Hugging Face's Qwen3VLProcessor._calculate_timestamps for frames 0 .. n - 1 at fps (its frame indices padded with
+    the last to a multiple of the temporal patch, each pair's time the mean of its two frames')"""
+    idx = list(range(n))
+    idx += [idx[-1]] * (-len(idx) % merge)
+    ts = [i / fps for i in idx]
+    return [(ts[i] + ts[i + merge - 1]) / 2 for i in range(0, len(ts), merge)]
+
+
 class VideoLayoutTests(unittest.TestCase):
-    """video_parts / video_timestamp: llama.cpp b10246's layout (mtmd-helper.cpp read_next + mtmd_tokenize's merge)"""
+    """video_parts / video_timestamp: Qwen3-VL's layout (Hugging Face's Qwen3VLProcessor; llama.cpp's mtmd since #31619)"""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.mk = _load_mk_server()
 
-    def _layout(self, n, fps=4.0, sizes=None):
+    def _layout(self, n, fps=2.0, sizes=None):
         frames = [((sizes or {}).get(i, (64, 48)) + (i,)) for i in range(n)]
         out = []
         for kind, x in self.mk.video_parts(iter(frames), fps):
             out.append(x if kind == "text" else tuple(f[2] for f in x if f is not None))
         return out
 
-    def test_frame_0_is_alone_then_pairs_and_a_timestamp_after_each_5_s_mark(self) -> None:
-        self.assertEqual(self._layout(1), ["Video:", (0,), "[0m0.00s]"])
-        self.assertEqual(self._layout(3), ["Video:", (0,), "[0m0.00s]", (1, 2)])
-        self.assertEqual(self._layout(16), ["Video:", (0,), "[0m0.00s]"] + [(i, i + 1) for i in range(1, 15, 2)] + [(15,)])
-        pairs = [(i, i + 1) for i in range(1, 21, 2)]  # (frame 20 = 5.00 s ends the first run: its stamp follows it)
-        self.assertEqual(self._layout(21), ["Video:", (0,), "[0m0.00s]"] + pairs + ["[0m5.00s]"])
-        self.assertEqual(self._layout(24), ["Video:", (0,), "[0m0.00s]"] + pairs + ["[0m5.00s]", (21, 22), (23,)])
+    def test_frame_pairs_each_after_its_time(self) -> None:
+        self.assertEqual(self._layout(1), ["<0.0 seconds>", (0,)])
+        self.assertEqual(self._layout(2), ["<0.2 seconds>", (0, 1)])  # (0.25: Python's and printf's %.1f, half to even)
+        self.assertEqual(self._layout(5), ["<0.2 seconds>", (0, 1), "<1.2 seconds>", (2, 3), "<2.0 seconds>", (4,)])
+        self.assertEqual(self._layout(4, fps=4.0), ["<0.1 seconds>", (0, 1), "<0.6 seconds>", (2, 3)])
+        self.assertEqual(self._layout(3, fps=0.1), ["<5.0 seconds>", (0, 1), "<20.0 seconds>", (2,)])
+        self.assertNotIn("Video:", self._layout(7))
 
-    def test_timestamps_use_float32_math_and_minutes(self) -> None:
-        ts = self.mk.video_timestamp
-        self.assertEqual(ts(240, self.mk.f32(4.0), 60000.0)[0], "[1m0.00s]")
-        self.assertEqual(ts(13, self.mk.f32(2.5), 5000.0)[0], "[0m5.20s]")
-        self.assertEqual(ts(19, self.mk.f32(4.0), 5000.0), (None, 5000.0))
-        # a slow rate stamps every frame (each reaches the next 5 s mark), the threshold advancing 5 s at a time
-        lay = self._layout(3, fps=0.1)
-        self.assertEqual(lay, ["Video:", (0,), "[0m0.00s]", (1,), "[0m10.00s]", (2,), "[0m20.00s]"])
+    def test_the_times_are_hugging_faces(self) -> None:
+        for fps in (0.5, 1.0, 2.0, 3.0, 4.0, 7.5, 30.0):
+            for n in range(1, 41):
+                texts = [x for x in self._layout(n, fps) if isinstance(x, str)]
+                self.assertEqual(texts, [f"<{t:.1f} seconds>" for t in _hf_times(n, fps)], (fps, n))
 
     def test_frames_of_different_sizes_do_not_merge(self) -> None:
-        self.assertEqual(self._layout(5, sizes={2: (32, 32)}), ["Video:", (0,), "[0m0.00s]", (1,), (2,), (3, 4)])
+        self.assertEqual(self._layout(5, sizes={2: (32, 32)}),
+                         ["<0.2 seconds>", (0, 1), "<1.0 seconds>", (2,), "<1.8 seconds>", (3, 4)])
 
 
 class VideoPartTests(unittest.TestCase):
@@ -313,20 +320,23 @@ class VideoRequestTests(_HttpCase):
         part = {"type": "input_video", "input_video": {"data": base64.b64encode(data).decode()}}
         return {"messages": [{"role": "user", "content": [{"type": "text", "text": "Q"}, part]}], "max_tokens": 2}
 
-    def test_a_video_is_laid_out_as_llama_cpp_does(self) -> None:
+    def test_a_video_is_laid_out_as_qwen3_vl_does(self) -> None:
         srv, eng, v, lib, http_ = self.serve_video(n_frames=5)
         status, data = http_.post(self._req())
         self.assertEqual(status, 200, data[:300])
-        # Video: [F0] [0m0.00s] [F1 F2] [F3 F4]: each text on its own, each frame / pair as an image of 2 x 1
-        pre, t = [ord(c) for c in "<|im_start|>user\nQ"], [ord(c) for c in "Video:"]
+        # <0.1 seconds> [F0 F1] <0.6 seconds> [F2 F3] <1.0 seconds> [F4] at 4 fps: each text on its own, each pair /
+        # frame as an image of 2 x 1
+        pre = [ord(c) for c in "<|im_start|>user\nQ"]
+        t0, t1, t2 = ([ord(c) for c in f"<{s} seconds>"] for s in ("0.1", "0.6", "1.0"))
         img = [1001, 1003, 1003, 1002]
-        prompt = pre + t + img + [ord(c) for c in "[0m0.00s]"] + img + img
+        prompt = pre + t0 + img + t1 + img + t2 + img
         toks = eng.last_toks
         self.assertEqual(toks[:len(prompt)], prompt)
-        self.assertEqual([(a[0], b[0] if b else None) for a, b, *_ in lib.loaded], [(0, None), (1, 2), (3, 4)])
-        p0 = len(pre) + len(t) + 1
-        p1 = p0 + 3 + 9 + 1
-        self.assertEqual([c for c in eng.calls if c[0] == "images"][-1], ("images", ((p0, 2, 1), (p1, 2, 1), (p1 + 4, 2, 1))))
+        self.assertEqual([(a[0], b[0] if b else None) for a, b, *_ in lib.loaded], [(0, 1), (2, 3), (4, None)])
+        p0 = len(pre) + len(t0) + 1
+        p1 = p0 + 3 + len(t1) + 1
+        p2 = p1 + 3 + len(t2) + 1
+        self.assertEqual([c for c in eng.calls if c[0] == "images"][-1], ("images", ((p0, 2, 1), (p1, 2, 1), (p2, 2, 1))))
         # the same video again: decoded once (cached), its images released after each request
         self.assertEqual(http_.post(self._req())[0], 200)
         self.assertEqual((srv.decoder.calls, len(lib.loaded)), (1, 3))
@@ -334,6 +344,30 @@ class VideoRequestTests(_HttpCase):
         # another video: the cache keeps one, the first one's images are freed
         self.assertEqual(http_.post(self._req(b"clip2"))[0], 200)
         self.assertEqual((len(v.videos), len(lib.freed), lib.misuse), (1, 3, []))
+
+    def test_a_client_that_leaves_stops_the_decode_between_frame_pairs(self) -> None:
+        srv, eng, v, lib, http_ = self.serve_video(n_frames=9)
+        read = []
+        frames = srv.decoder.frames
+
+        def counted(*a):
+            for fr in frames(*a):
+                read.append(fr[2][:1])
+                yield fr
+        srv.decoder.frames = counted
+        asked = []
+
+        def gone():
+            asked.append(len(lib.loaded))
+            return len(lib.loaded) == 2  # (after the second pair)
+        with self.assertRaises(self.mk.ClientGone):
+            srv.generate(self._req(), lambda kind, text: True, gone)
+        self.assertEqual((asked, len(read)), ([1, 2], 4))  # (asked after each pair: the decode stopped at frame 4 of 9)
+        self.assertEqual((lib.live, lib.misuse, v.videos), ({}, [], {}))  # (its frames freed, nothing cached)
+        self.assertEqual(eng.calls, [])  # (no prefill)
+        # the same video from a client that stays: decoded in full
+        status, _ = http_.post(self._req())
+        self.assertEqual((status, len(lib.loaded)), (200, 2 + 5))
 
     def test_frame_budget_is_a_400(self) -> None:
         srv, eng, v, lib, http_ = self.serve_video(n_frames=5)

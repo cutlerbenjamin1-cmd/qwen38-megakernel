@@ -17,14 +17,13 @@ FLT_MAX = 3.4028234663852886e38  # (the engine takes sampling values as fp32)
 WARN_KEYS, WARN_KEY_LEN, WARN_TEXT_LEN = 256, 128, 2000  # warn_once: its keys and texts can come from a request
 MAX_IMAGES = 32  # MK_MAX_IMAGES: images per request
 MAX_STOP, MAX_STOP_LEN = 64, 1024  # stop strings per request, characters per stop string
-MAX_VIDEO_FRAMES = 256  # MK_MAX_VIDEO_FRAMES: video frames per request (all of its videos; 64 s at 4 fps)
+MAX_VIDEO_FRAMES = 256  # MK_MAX_VIDEO_FRAMES: video frames per request (all of its videos; 128 s at 2 fps)
 IMAGE_MAX_PIXELS = 100_000_000  # MK_IMAGE_MAX_PIXELS (the vision library's too): larger video frames are not decoded
 VIDEO_DECODE_S = 300  # a video's ffmpeg decode is stopped after this many seconds (400)
 TIMEOUT_S = 600  # MK_TIMEOUT_S: a read or write stalled this long closes the connection (llama-server's --timeout)
 # a stream's write that makes no progress this long: its client stopped reading and is gone (MK_TIMEOUT_S would hold the
 # engine, and every request waiting for it, that long)
 STREAM_WRITE_S = 60
-VIDEO_TS_MS = 5000  # llama.cpp's video timestamp interval (mtmd_helper_video_init_params_default)
 # lingering close (HTTPServer.shutdown_request): what a client still sends after the server's last answer is read and
 # dropped for at most LINGER_S seconds / LINGER_BYTES bytes, LINGER_IDLE_S seconds without data (nginx's defaults)
 LINGER_S, LINGER_IDLE_S, LINGER_BYTES = 30.0, 5.0, 1 << 30

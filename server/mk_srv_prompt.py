@@ -99,12 +99,13 @@ class PromptMixin:
             text = shown
         return text, thinking, media or []
 
-    def tokenize_prompt(self, text, media):
+    def tokenize_prompt(self, text, media, gone=None):
         """the prompt's token ids and its images [(pos, Vision.Image)]: each MEDIA_MARKER becomes <|vision_start|>, the
         image's rows (<|image_pad|> placeholders, nx * ny of them), <|vision_end|>; the text between is tokenized piece
         by piece, as mtmd_tokenize does. A video's marker becomes its parts (Vision.video: texts, and frames / frame
-        pairs each like an image). The images are pinned (Vision.image / video): the caller releases them. Special-token
-        text from the request's content (a Prompt of LiteralTemplate) is tokenized as text (tokenize_text)."""
+        pairs each like an image; gone (the client left) stops its decode with ClientGone). The images are pinned
+        (Vision.image / video): the caller releases them. Special-token text from the request's content (a Prompt of
+        LiteralTemplate) is tokenized as text (tokenize_text)."""
         lit = getattr(text, "lit", None)
         if not media:
             return self.tokenize_text(lit[0] if lit else text, lit), []
@@ -127,10 +128,10 @@ class PromptMixin:
                     toks += self.tokenize_text(seg, lit)
                 if i < len(media):
                     if isinstance(media[i], VideoBytes):
-                        # llama.cpp's layout: "Video:", frames / frame pairs as images, timestamp texts between (each
-                        # text tokenized on its own, as mtmd_tokenize does)
+                        # Qwen3-VL's layout: frame pairs as images, each after its time text (tokenized on its own, as
+                        # mtmd_tokenize does)
                         v = self.vision.video(media[i], self.decoder, self.args.video_fps, self.args.video_max_tokens,
-                                              frames_left)
+                                              frames_left, gone)
                         j = len(images)
                         images.extend((None, im) for im in v.images)  # (all pinned now: released below on an error)
                         frames_left -= v.n_frames
@@ -220,6 +221,30 @@ class PromptMixin:
                 CON.status(self.prefill_text(n_new, p, el))
                 CON.event("prefill", rid, new=n_new, pf_done=p[0] if p else 0, pf_total=p[1] if p else 0, pf_el=el)
         th = threading.Thread(target=show, name="mk-status", daemon=True)
+        th.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            th.join()
+
+    @contextlib.contextmanager
+    def encode_progress(self, todo):
+        """the todo image encodes before a prefill: a request's on_progress.encoding (the Responses stream's keep-alive),
+        when it has one and todo > 0, is called as they start and from a watcher thread every 0.5 s while they run (the
+        encoder's C call releases the GIL). The watcher is joined before the prefill (prompt_progress), so the two never
+        write to the client at once."""
+        cb = getattr(getattr(self, "on_progress", None), "encoding", None)
+        if cb is None or not todo:
+            yield
+            return
+        stop = threading.Event()
+
+        def watch():
+            while not stop.wait(0.5):
+                cb()
+        cb()
+        th = threading.Thread(target=watch, name="mk-encode-progress", daemon=True)
         th.start()
         try:
             yield
@@ -320,18 +345,20 @@ class PromptMixin:
                 eng.keep_warm()
             imgs, armed = [], time.monotonic()
             todo, k = sum(1 for _, im in fed if im.encode_s is None), 0
-            for p, im in fed:  # (a video's frame pairs encode for seconds to minutes: a client that left stops them)
-                if imgs and im.encode_s is None:
-                    if gone is not None and gone():
-                        raise PrefillCancelled(f"the client left during the image encodes ({len(imgs)} of {len(fed)} done)")
-                    if time.monotonic() - armed > 30:  # (keep-warm re-armed through long encodes)
-                        eng.keep_warm()
-                        armed = time.monotonic()
-                if im.encode_s is None:
-                    k += 1
-                    CON.status(f"#{self.rid} encoding image {k} / {todo} on the CPU ({im.nx}x{im.ny} tok)")
-                    CON.event("encode", self.rid, note=f"encoding image {k} / {todo} on the CPU ({im.nx}x{im.ny} tok)")
-                imgs.append((p, im.nx, im.ny, im.rows()))
+            with self.encode_progress(todo):
+                for p, im in fed:  # (a video's frame pairs encode for seconds to minutes: a client that left stops them)
+                    if imgs and im.encode_s is None:
+                        if gone is not None and gone():
+                            raise PrefillCancelled(f"the client left during the image encodes ({len(imgs)} of "
+                                                   f"{len(fed)} done)")
+                        if time.monotonic() - armed > 30:  # (keep-warm re-armed through long encodes)
+                            eng.keep_warm()
+                            armed = time.monotonic()
+                    if im.encode_s is None:
+                        k += 1
+                        CON.status(f"#{self.rid} encoding image {k} / {todo} on the CPU ({im.nx}x{im.ny} tok)")
+                        CON.event("encode", self.rid, note=f"encoding image {k} / {todo} on the CPU ({im.nx}x{im.ny} tok)")
+                    imgs.append((p, im.nx, im.ny, im.rows()))
             # (a side request saves the generation prompt's checkpoint only: where its own conversation's follow-up resumes)
             cks = self.ck_positions(toks, start) if self.side is None else []
             pins = self.ck_pins(toks, lcp, spans) if self.side is None else []

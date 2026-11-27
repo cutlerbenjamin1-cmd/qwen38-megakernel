@@ -12,8 +12,8 @@ import threading
 import zlib
 
 import mk_limits
-from mk_errors import BadRequest
-from mk_limits import VIDEO_DECODE_S, VIDEO_TS_MS
+from mk_errors import BadRequest, ClientGone
+from mk_limits import VIDEO_DECODE_S
 
 
 class Vision:
@@ -48,8 +48,8 @@ class Vision:
                 self.h = None
 
     class Video:
-        """a decoded video in llama.cpp's layout: parts [str | Image], each Image one frame or a frame pair (Qwen-VL's
-        temporal patch of 2: one grid of tokens); owned by Vision.videos (its images are pinned like images)"""
+        """a decoded video in Qwen3-VL's layout (video_parts): parts [str | Image], each Image one frame or a frame pair
+        (Qwen-VL's temporal patch of 2: one grid of tokens); owned by Vision.videos (its images are pinned like images)"""
 
         def __init__(self, key, parts, n_frames):
             self.key, self.parts, self.n_frames = key, parts, n_frames
@@ -113,10 +113,11 @@ class Vision:
         im.pins += 1
         return im
 
-    def video(self, data, decoder, fps, max_tokens, max_frames):
+    def video(self, data, decoder, fps, max_tokens, max_frames, gone=None):
         """the Video of these file bytes (decoded by decoder (VideoDecoder) at fps, frames resized to at most max_tokens
         tokens (0: the image limit); its images are preprocessed, encoded lazily by rows()), pinned like image(). A
-        video of more than max_frames frames is refused (BadRequest) while it decodes."""
+        video of more than max_frames frames is refused (BadRequest) while it decodes; gone (() -> bool: the client
+        left) is asked after every frame pair, and stops the decode with ClientGone."""
         key = f"{hashlib.sha256(data).hexdigest()}/{fps!r}/{max_tokens}"
         v = self.videos.pop(key, None)
         if v is not None and v.n_frames > max_frames:
@@ -125,8 +126,9 @@ class Vision:
                              f"request (MK_MAX_VIDEO_FRAMES {mk_limits.MAX_VIDEO_FRAMES})")
         if v is None:
             parts, n = [], 0
+            frames = decoder.frames(data, fps, max_frames)
             try:
-                for kind, x in video_parts(decoder.frames(data, fps, max_frames), fps):
+                for kind, x in video_parts(frames, fps):
                     if kind == "text":
                         parts.append(x)
                         continue
@@ -136,11 +138,16 @@ class Vision:
                     if not hd:
                         raise BadRequest(f"video frame: {self.L.mkv_last_error().decode()}")
                     parts.append(Vision.Image(self, hd, f"{key}/{len(parts)}"))
+                    if gone is not None and gone():
+                        raise ClientGone()
             except BaseException:
                 for im in parts:
                     if not isinstance(im, str):
                         im.free()
                 raise
+            finally:
+                if hasattr(frames, "close"):  # (ffmpeg stopped now, also when the decode stops early)
+                    frames.close()
             v = Vision.Video(key, parts, n)
         self.videos[key] = v
         for im in v.images:
@@ -223,48 +230,35 @@ def video_bytes(part):
     return VideoBytes(data)
 
 
-def f32(x):
-    """x rounded to float32 (llama.cpp computes the video timestamps in float)"""
-    return struct.unpack("f", struct.pack("f", x))[0]
-
-
-def video_timestamp(k, fps, nxt):
-    """mtmd-helper's timestamp text after frame k (0-based) at fps (float32) given the next threshold nxt (ms):
-    (text or None, the next threshold); float32 arithmetic as there"""
-    elapsed = f32(f32(f32(k) / fps) * 1000.0)
-    if elapsed < nxt:
-        return None, nxt
-    s = f32(elapsed / 1000.0)
-    minutes = int(f32(s / 60.0))
-    sec = f32(s - f32(minutes * 60.0))
-    return f"[{minutes}m{sec:.2f}s]", f32(nxt + VIDEO_TS_MS)
+def video_timestamp(k0, k1, fps):
+    """the text before a frame pair (frames k0 and k1 at k / fps; a lone frame: k1 = k0): its time, the mean of the two
+    frames' (Qwen3VLProcessor._calculate_timestamps, llama.cpp's mtmd-helper since #31619)"""
+    return f"<{(k0 / fps + k1 / fps) / 2:.1f} seconds>"
 
 
 def video_parts(frames, fps):
-    """a video's parts as llama.cpp lays them out: ("text", "Video:"), then each frame with a timestamp text
-    ("[0m5.00s]") after every frame that reaches the next 5 s mark (frame 0 included); consecutive frames of one size
-    (no text between) merge in pairs ("frames", (a, b)), a run's odd last frame stays alone ("frames", (a, None)).
-    frames: (width, height, rgb bytes) in order; fps: the sampling rate (float32 in the timestamps)."""
-    fps = f32(fps)
-    yield "text", "Video:"
-    nxt, pend = 0.0, None
+    """a video's parts in Qwen3-VL's layout (Hugging Face's Qwen3VLProcessor; llama.cpp's mtmd for qwen3vl_merger since
+    #31619): consecutive frames in pairs, each pair ("frames", (a, b)) one grid of tokens after its time as a text
+    ("text", "<0.2 seconds>"); an odd last frame, or one whose neighbour has another size, alone ("frames", (a, None))
+    after its own time (as the processor's pair of the frame and its copy). No text around the whole video.
+    frames: (width, height, rgb bytes) in order, frame k at k / fps seconds."""
+    pend = None
     for k, fr in enumerate(frames):
-        if pend is not None and pend[:2] != fr[:2]:  # (frames of different sizes do not merge)
-            yield "frames", (pend, None)
-            pend = None
         if pend is None:
-            pend = fr
-        else:
-            yield "frames", (pend, fr)
+            pend = (k, fr)
+            continue
+        k0, a = pend
+        if a[:2] == fr[:2]:
+            yield "text", video_timestamp(k0, k, fps)
+            yield "frames", (a, fr)
             pend = None
-        ts, nxt = video_timestamp(k, fps, nxt)
-        if ts:
-            if pend is not None:
-                yield "frames", (pend, None)
-                pend = None
-            yield "text", ts
+        else:  # (frames of different sizes do not merge)
+            yield "text", video_timestamp(k0, k0, fps)
+            yield "frames", (a, None)
+            pend = (k, fr)
     if pend is not None:
-        yield "frames", (pend, None)
+        yield "text", video_timestamp(pend[0], pend[0], fps)
+        yield "frames", (pend[1], None)
 
 
 class FrameTooLarge(ValueError):

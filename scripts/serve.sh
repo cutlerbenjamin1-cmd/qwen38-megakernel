@@ -8,7 +8,7 @@
 #                       ~/models, else ~/models/mmproj-Qwen3.8-27B-BF16.gguf; MK_MMPROJ= turns images off)
 #   MK_IMAGE_MAX_TOKENS tokens per image (default: the mmproj's, 4096); fewer tokens encode faster
 #   MK_VIDEO_FPS        video input (input_video parts, with the mmproj; needs ffmpeg: on PATH, MK_FFMPEG, or
-#                       pip install imageio-ffmpeg): frames sampled per second (default 4, llama.cpp's)
+#                       pip install imageio-ffmpeg): frames sampled per second (default 2, Qwen3-VL's)
 #   MK_VIDEO_MAX_TOKENS tokens per video frame pair (default: the image limit); fewer fit longer clips
 #   MK_FFMPEG           the ffmpeg executable (or its directory) for video input
 #   MK_HOST             listen address (default 127.0.0.1; 0.0.0.0 for other machines on the LAN)

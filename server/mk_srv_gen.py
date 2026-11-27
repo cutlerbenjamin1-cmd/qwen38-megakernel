@@ -106,7 +106,11 @@ class GenerateMixin:
         self.status(f"#{self.rid} preparing the prompt (template, tokens, media)")
         CON.event("prepare", self.rid)
         text, thinking, media = self.render(body)
-        toks, images = self.tokenize_prompt(text, media)
+        try:
+            toks, images = self.tokenize_prompt(text, media, gone)
+        except ClientGone:  # (Vision.video: between its frame pairs)
+            log(f"#{self.rid} the client disconnected during the video decode")
+            raise
         replied = False
         try:
             out = self._generate(body, emit, gone, thinking, toks, images, media)

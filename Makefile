@@ -50,7 +50,8 @@ libqwen38vision.so: vision/mk_vision.cpp vision/mk_vision.h $(VIT_OBJ)
 tools/mkv_cli: vision/mkv_cli.cpp vision/mk_vision.h libqwen38vision.so
 	g++ -O2 -std=c++17 -Ivision $< -L. -lqwen38vision -Wl,-rpath,'$$ORIGIN/..' $(VISION_LIBS) -o $@
 
-# test: vit_cpu against libmtmd (pixels, rows, time) on images; uses libmtmd's internal clip API (not shipped)
+# test: vit_cpu against libmtmd (pixels, rows, time) on images; uses libmtmd's internal headers (its model loader,
+# encoder and preprocessor: mtmd-model.h, mtmd-subcontext.h, mtmd-image.h; not shipped)
 tools/vit_check: vision/vit_check.cpp vision/vit_cpu.o
 	g++ -O2 -std=c++17 -pthread $(VISION_INC) -Ivision $< vision/vit_cpu.o $(VISION_LIBS) -o $@
 

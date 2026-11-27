@@ -1,6 +1,7 @@
 // CPU vision encoder (see mk_vision.h). Two backends:
-// - cpu (vit_cpu.cpp, x86-64 with AVX2 + FMA): llama.cpp b10246's preprocessing bit for bit, then the tower in fp32 with
-//   hand-written kernels; faster than libmtmd's and ~1000x closer to an fp64 forward of the checkpoint
+// - cpu (vit_cpu.cpp, x86-64 with AVX2 + FMA): libmtmd's Qwen-VL preprocessing bit for bit (llama.cpp v1.0.0's, as
+//   Hugging Face's processor), then the tower in fp32 with hand-written kernels; faster than libmtmd's and ~1000x closer
+//   to an fp64 forward of the checkpoint
 // - mtmd: libmtmd's own encoder (any CPU llama.cpp builds for)
 #include "mk_vision.h"
 
@@ -31,13 +32,19 @@
 #endif
 
 // image decoding for both backends: llama.cpp's vendored stb_image (llama-server's decode: stbi_load_from_memory, 3
-// channels) with PNG, JPEG, GIF and BMP only; its TGA / HDR / PIC loaders have unfixed bugs (GHSL-2023-147 / -149)
+// channels) with PNG, JPEG, GIF and BMP only; its TGA / HDR / PIC loaders have unfixed bugs (GHSL-2023-147 / -149).
+// GIF: the first frame only (stbi_load_from_memory: no previous frames to dispose of; animated GIFs are videos, which
+// ffmpeg decodes), never stbi_load_gif_from_memory, the multi-frame path of CVE-2026-5185 (stb_image 2.30, still the
+// vendored version in llama.cpp v1.0.0). The header checks refuse a side longer than MK_IMAGE_MAX_PIXELS' default (no
+// image within that pixel cap has one; stb's own default, 2^24, refused some it allows)
+#define MKV_MAX_PIXELS_DEFAULT 100000000
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_GIF
 #define STBI_ONLY_BMP
+#define STBI_MAX_DIMENSIONS MKV_MAX_PIXELS_DEFAULT
 #include "stb/stb_image.h"
 
 namespace {
@@ -57,7 +64,7 @@ double now_ms() {
 // decode allocates ~2.4 GB. 100 megapixels covers phone cameras; the encoder resizes to at most 4096 tokens (~4 MP).
 long long max_pixels_env() {
     const char * s = getenv("MK_IMAGE_MAX_PIXELS");
-    if (!s || !*s) return 100000000;
+    if (!s || !*s) return MKV_MAX_PIXELS_DEFAULT;
     char * end = nullptr;
     const long long v = strtoll(s, &end, 10);
     if (*end || v <= 0) throw std::runtime_error(std::string("MK_IMAGE_MAX_PIXELS: expected a positive number, not ") + s);
@@ -73,14 +80,13 @@ int default_threads() {
     return hw >= 8 ? hw - 2 : std::max(1, hw - 1);
 }
 
-// the image tokens of libmtmd's smart resize of a w x h image (mtmd-image.cpp calc_size_preserved_ratio, float arithmetic
-// as there; Qwen-VL: 32 x 32 pixels per token). Past an aspect ratio of max_tokens its clamp of the short side to 32
-// gives more than max_tokens (1,000,000 x 1 -> 64,000 tokens of 4096, hours of encoding), so the mtmd backend refuses
-// those images and frames; the cpu backend cuts them to fit (Vit::target_size).
-long long mtmd_resize_tokens(int width, int height, int min_tokens, int max_tokens) {
+// the image tokens of libmtmd's smart resize of a w x h image (mtmd-image.cpp calc_size_preserved_ratio as it runs for
+// Qwen-VL: float arithmetic as there, rounding half to even; 32 x 32 pixels per token). Past an aspect ratio of its
+// max tokens its clamp of the short side to 32 gives more (1,000,000 x 1 -> 64,000 tokens of 4096, hours of encoding),
+// so the mtmd backend refuses those images and frames; the cpu backend cuts them to fit (Vit::target_size).
+long long mtmd_resize_tokens(int width, int height, long long min_pixels, long long max_pixels) {
     const int f = 32;
-    const long long max_pixels = (long long) max_tokens * f * f, min_pixels = (long long) min_tokens * f * f;
-    auto round_by = [f](float x) { return static_cast<int>(std::round(x / static_cast<float>(f))) * f; };
+    auto round_by = [f](float x) { return static_cast<int>(std::nearbyint(x / static_cast<float>(f))) * f; };
     auto ceil_by = [f](float x) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; };
     auto floor_by = [f](float x) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; };
     int h_bar = std::max(f, round_by((float) height));
@@ -98,8 +104,8 @@ long long mtmd_resize_tokens(int width, int height, int min_tokens, int max_toke
 }
 
 // the mtmd backend's check of an image or frame size (an empty string: fine)
-std::string mtmd_size_error(const char * what, int w, int h, int min_tokens, int max_tokens) {
-    const long long n = mtmd_resize_tokens(w, h, min_tokens, max_tokens);
+std::string mtmd_size_error(const char * what, int w, int h, long long min_pixels, long long max_pixels) {
+    const long long n = mtmd_resize_tokens(w, h, min_pixels, max_pixels), max_tokens = max_pixels / (32 * 32);
     if (n <= max_tokens) return "";
     return std::string(what) + " of " + std::to_string(w) + " x " + std::to_string(h) + " pixels: its aspect ratio gives " +
            std::to_string(n) + " image tokens with the mtmd vision backend, over the limit of " + std::to_string(max_tokens) +
@@ -116,9 +122,10 @@ bool cpu_has_avx2_fma() {
 #endif
 }
 
-// only the Qwen3.x projector reaches libmtmd (others trust file sizes: llama.cpp #27166), read as clip.cpp reads it;
-// returns libmtmd's row width for it (clip_n_mmproj_embd: mm.2.bias times 1 + deepstack layers, which are refused)
-int check_mtmd_projector(const char * mmproj) {
+// only the Qwen3.x projector reaches libmtmd (others trust file sizes: llama.cpp #27166), read as libmtmd reads it;
+// returns libmtmd's row width for it (n_mmproj_embd: mm.2.bias times 1 + deepstack layers, which are refused) and
+// sets the mmproj's clip.vision.image_min_pixels / image_max_pixels in min_px / max_px (left alone when absent)
+int check_mtmd_projector(const char * mmproj, long long & min_px, long long & max_px) {
     ggml_context * meta = nullptr;
     gguf_init_params gp = {true, &meta};
     std::unique_ptr<gguf_context, void (*)(gguf_context *)> g(gguf_init_from_file(mmproj, gp), gguf_free);
@@ -150,6 +157,14 @@ int check_mtmd_projector(const char * mmproj) {
     const int64_t pd = find("clip.vision.projection_dim", GGUF_TYPE_UINT32);
     if (!b || ggml_n_dims(b) != 1 || b->ne[0] < 1 || b->ne[0] > (1 << 16) || pd < 0 || b->ne[0] != (int64_t) gguf_get_val_u32(g.get(), pd))
         throw std::runtime_error("mmproj: mm.2.bias does not match clip.vision.projection_dim");
+    for (const char * k : {"clip.vision.image_min_pixels", "clip.vision.image_max_pixels"}) {
+        const int64_t i = find(k, GGUF_TYPE_UINT32);
+        if (i < 0) continue;
+        const long long v = gguf_get_val_u32(g.get(), i);
+        const bool is_min = strstr(k, "_min_") != nullptr;
+        if (v <= 0 || v > INT32_MAX || (!is_min && v < 32 * 32)) throw std::runtime_error(std::string("mmproj: bad ") + k);
+        (is_min ? min_px : max_px) = v;
+    }
     return (int) b->ne[0];
 }
 } // namespace
@@ -157,7 +172,7 @@ int check_mtmd_projector(const char * mmproj) {
 struct mkv_ctx {
     int backend = 0; // MKV_BACKEND_CPU or MKV_BACKEND_MTMD
     long long max_pixels = 0; // MK_IMAGE_MAX_PIXELS
-    int min_tokens = 8, max_tokens = 4096; // mtmd: the resize's image-token limits (mtmd_size_error)
+    long long min_px = 8 * 1024, max_px = 4096 * 1024; // mtmd: the resize's limits in pixels (mtmd_size_error)
     int n_embd = 0;
     int n_threads = 0;
     // mtmd
@@ -228,7 +243,7 @@ mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_param
         if (params.backend == MKV_BACKEND_CPU) throw std::runtime_error("built without the cpu backend (MKV_NO_VIT)");
 #endif
         c->backend = MKV_BACKEND_MTMD;
-        c->n_embd = check_mtmd_projector(mmproj);
+        c->n_embd = check_mtmd_projector(mmproj, c->min_px, c->max_px); // (the projector's 8 / 4096 tokens, or its own)
         mtmd_helper_log_set(log_filtered, nullptr);
         llama_log_set(log_filtered, nullptr);
         llama_backend_init();
@@ -248,8 +263,8 @@ mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_param
         cp.warmup = false; // (the first encode pays the graph allocation, ~10 ms)
         cp.image_min_tokens = params.min_tokens > 0 ? params.min_tokens : -1;
         cp.image_max_tokens = params.max_tokens > 0 ? params.max_tokens : -1;
-        if (params.min_tokens > 0) c->min_tokens = params.min_tokens; // (else the projector's 8 / 4096, as above)
-        if (params.max_tokens > 0) c->max_tokens = params.max_tokens;
+        if (params.min_tokens > 0) c->min_px = (long long) params.min_tokens * 1024; // (custom limits win, as in libmtmd)
+        if (params.max_tokens > 0) c->max_px = (long long) params.max_tokens * 1024;
         c->mt = mtmd_init_from_file(mmproj, c->vocab, cp);
         if (!c->mt) throw std::runtime_error(std::string("cannot load the mmproj: ") + mmproj);
         if (!mtmd_support_vision(c->mt)) throw std::runtime_error("the mmproj has no vision encoder");
@@ -311,7 +326,7 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
         return im;
     }
 #endif
-    g_err = mtmd_size_error("image", w, h, c->min_tokens, c->max_tokens);
+    g_err = mtmd_size_error("image", w, h, c->min_px, c->max_px);
     if (!g_err.empty()) return nullptr;
     // (not mtmd_helper_bitmap_init_from_buf: its stb has every loader, and a failed decode goes to an ffmpeg on PATH)
     int nx = 0, ny = 0, nc = 0;
@@ -357,10 +372,13 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
     return im;
 }
 
-// mtmd backend: libmtmd's own merge of consecutive same-size bitmaps (mtmd_tokenize, [QWEN_VIDEO]) into one image chunk
+// mtmd backend: libmtmd's own merge of consecutive same-size mergeable bitmaps (mtmd_tokenize, [QWEN_VIDEO]) into one
+// image chunk (not marked is_video: libmtmd would then only snap them to the grid, without the token limits)
 static mkv_image * frames_mtmd(mkv_ctx * c, const unsigned char * rgb0, const unsigned char * rgb1, int nx, int ny) {
     mtmd_bitmap * bm[2] = {mtmd_bitmap_init((uint32_t) nx, (uint32_t) ny, rgb0), rgb1 ? mtmd_bitmap_init((uint32_t) nx, (uint32_t) ny, rgb1) : nullptr};
     const int nb = rgb1 ? 2 : 1;
+    for (mtmd_bitmap * b : bm)
+        if (b) mtmd_bitmap_set_mergeable(b, true);
     std::string text;
     for (int i = 0; i < nb; i++) text += mtmd_default_marker();
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
@@ -425,7 +443,7 @@ mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsig
         g_err = "the mtmd backend resizes video frames with the image token limit only (no per-frame max_tokens)";
         return nullptr;
     }
-    g_err = mtmd_size_error("frame", nx, ny, c->min_tokens, c->max_tokens);
+    g_err = mtmd_size_error("frame", nx, ny, c->min_px, c->max_px);
     if (!g_err.empty()) return nullptr;
     try {
         return frames_mtmd(c, rgb0, rgb1, nx, ny);

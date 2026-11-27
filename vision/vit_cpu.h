@@ -1,6 +1,7 @@
 // The Qwen3.x vision tower (mmproj projector "qwen3vl_merger") on the CPU, in fp32 with hand-written AVX2 / FMA
-// kernels: llama.cpp b10246's image preprocessing bit for bit, then the ViT (patch embedding, learned position embedding,
-// 27 pre-LN blocks with 2D vision RoPE and full attention, GELU MLP) and the 2x2 patch merger.
+// kernels: libmtmd's Qwen-VL image preprocessing bit for bit (llama.cpp v1.0.0: Hugging Face's smart resize and Pillow's
+// bicubic, no padding), then the ViT (patch embedding, learned position embedding, 27 pre-LN blocks with 2D vision RoPE
+// and full attention, GELU MLP) and the 2x2 patch merger.
 //
 // Why not libmtmd's encoder: on Zen 3 its ggml kernels run at ~25% of the cores' fp32 peak (latency-bound: 32 threads
 // beat 16, and its static work split stalls on the slowest thread). Here every matrix product runs through a packed
@@ -30,12 +31,12 @@ class Vit {
     Vit(const std::string & mmproj, const Params & p);
     ~Vit();
 
-    // llama.cpp's smart resize: the size an image of w x h is resized to (multiples of 32; past an aspect ratio of
-    // max_tokens the long side is cut to keep within max_tokens); max_tokens > 0: that limit instead of
+    // llama.cpp's smart resize: the size an image of w x h is resized to (multiples of 32, rounding half to even; past an
+    // aspect ratio of max_tokens the long side is cut to keep within max_tokens); max_tokens > 0: that limit instead of
     // Params::max_tokens (video frames)
     void target_size(int w, int h, int & tw, int & th, int max_tokens = 0) const;
-    // RGB8 (nx * ny * 3, as stb_image decodes it) -> llama.cpp's preprocessed image: bilinear resize to target_size,
-    // u8, then (x / 255 - mean) / std; fp32, HWC. preprocess = resize, then normalize.
+    // RGB8 (nx * ny * 3, as stb_image decodes it) -> llama.cpp's preprocessed image: Pillow's bicubic resize to
+    // target_size (no padding), u8, then (x / 255 - mean) / std; fp32, HWC. preprocess = resize, then normalize.
     void preprocess(const uint8_t * rgb, int nx, int ny, std::vector<float> & img, int & tw, int & th) const;
     void resize(const uint8_t * rgb, int nx, int ny, std::vector<uint8_t> & dst, int & tw, int & th, int max_tokens = 0) const;
     void normalize(const uint8_t * px, size_t n, float * img) const;
