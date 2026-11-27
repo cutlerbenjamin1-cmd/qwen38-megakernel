@@ -450,18 +450,18 @@ __host__ __device__ constexpr int wv_smem() {
     return 2 * C::NTOKP * (US + 2) * 16 + T * (US + 2) * 8 + US * C::NG * 4 * (!X16 ? 40 : 24);
 }
 
-// MK_FFNA bits (wave 6, top6; exact: integer bookkeeping and load order only; 15 = all, 0 = the old prologues):
+// MK_FFNA bits (exact: integer bookkeeping and load order only; 15 = all, 0 = none):
 // 1 ffn_gu_wv / c1_arrive_mine / resid_wv without run-time divisions (cDeal, the per-block dealing table) and ffn_gu_wv's
 //   loop state in one word; 2 wv_fill's ssq loads ahead of its copies; 4 wv_fill's meta group first (md / mx / mx4 while
 //   xa / xb land, as wv_fill_ckp); 8 dn_proj_wv / attn_proj_wv without run-time divisions (cDeal; the row-half split by a
-//   shift). (8 apart: with every bit on, their T = 8 instances kept more values in stack slots and their tile parts ran
-//   ~1 us longer per call; 8 is the suspect)
+//   shift). (8 is off by default: with every bit on, their T = 8 instances keep more values in stack slots and their
+//   tile parts run ~1 us longer per call, likely 8's doing)
 #ifndef MK_FFNA
 #define MK_FFNA 7 // (default: mk_shared.cuh)
 #endif
 #if MK_FFNA & 9
 // The wv phase tops' dealing per block b of the engine's grid (nsm blocks: every mk_cycle launch that runs a wv phase),
-// each range [t0, t1) as t0 | t1 << 16: the old prologues' integer formulas evaluated on the host (mkl::wv_deal_init) and
+// each range [t0, t1) as t0 | t1 << 16: the bit-off integer formulas evaluated on the host (mkl::wv_deal_init) and
 // compared with the device formulas once at init (k_deal_check). One LDC instead of the two division chains (gridDim, the
 // chunk's G) ahead of every phase top's first prefetch.
 struct WvDeal {
@@ -495,7 +495,7 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, SX * 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 #if MK_FFNA & 2
     // the norm warps' ssq loads first (in flight with the copies; the same sum below). (pp defined on every path: left
-    // undefined on the other warps' path, ptxas parked it in stack slots, an STL behind each load that made the copies wait)
+    // undefined on the other warps' path, ptxas parks it in stack slots, an STL behind each load that makes the copies wait)
     float pp[U_D / 32] = {};
     if (norm && warp < T) {
 #pragma unroll
@@ -518,8 +518,8 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, SX * 
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 #else
-    // (int unit index, widened once per address: the size_t sum kept a sign word live that resid_wv spilled at its register
-    // budget; unroll 1: T US <= 3 NT at T <= MAXT, the compiler's 4-way body never ran)
+    // (int unit index, widened once per address: a size_t sum keeps a sign word live that resid_wv spills at its register
+    // budget; unroll 1: T US <= 3 NT at T <= MAXT, a 4-way body would never run)
 #pragma unroll 1
     for (int i = tid; i < T * US; i += NT) {
         const int t = i / US, u = i - t * US, gi = t * q.U + u0 + u;
@@ -709,7 +709,7 @@ __device__ __forceinline__ void wv_q6f_acc(const Mat & m, int tile, int sb0, int
     const int8_t * xra = xs.xa + tok * xs.ld + co + 4 * tq;
     const int8_t * xrb = xs.xb + tok * xs.ld + co + 4 * tq;
     // k16: lanes g >= 4 load chunk 1's word first. Token rows g and g + 4 share banks (the fill's token stride is 8 banks), so
-    // each LDS.32 of chunk 0 (and of chunk 1) was 2 wavefronts; mixing the chunks puts the 32 lanes on 32 banks
+    // an LDS.32 of chunk 0 alone (or chunk 1 alone) is 2 wavefronts; mixing the chunks puts the 32 lanes on 32 banks
     const bool sw = !X16 && g >= 4;
     const int o0 = sw ? 16 : 0;
 #pragma unroll 1
@@ -875,8 +875,8 @@ __host__ __device__ constexpr int wv_ubytes(int t) {
 }
 __device__ __forceinline__ void pf_l2n(const void * p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 // Phase top: the warp's first weight unit (tile, sb) of m to L2, one 128-B line per lane (the whole unit, <= 32 lines),
-// issued before the activation fill: the fill reads only L2-resident activations, so DRAM idled through it (~2.5-7 us at
-// T8, ~12 us at T16) and the weight stream started cold after it. ~3-4 MB per phase (one unit per warp; normal priority:
+// issued before the activation fill, which reads only L2-resident activations: else DRAM idles through it (~2.5-7 us at
+// T8, ~12 us at T16) and the weight stream starts cold after it. ~3-4 MB per phase (one unit per warp; normal priority:
 // the weight loads' evict_first lines go first). part / nparts: that share of the unit only (attn_kv_rh's row halves).
 // Addresses stay inside the tile's own units. MK_L2_TUNE builds: cL2.top units at every top instead.
 __device__ __forceinline__ void wv_pf_unit(const Mat & m, int tile, int sb, int part = 0, int nparts = 1) {
@@ -980,10 +980,10 @@ __device__ __forceinline__ bool dn_tile(int p, int nt_q, int & lt) {
     return p < nt_q;
 }
 
-// MK_WVREMAT 1 (wave 6, top6; exact: integer bookkeeping only): dn_proj_wv and attn_proj_wv take the layer's index li (W =
-// cW.L[li]) instead of W, keep only a packed loop word (and n / dn_c) across their tile calls and rebuild W, the dealing range
-// (cDeal) and the derived counts after each call. 0: the old loops and signatures. Callers pass WV_LAYER_ARG(W, L): L under
-// MK_WVREMAT, W otherwise (W == cW.L[L] at every call site)
+// MK_WVREMAT 1 (exact: integer bookkeeping only): dn_proj_wv and attn_proj_wv take the layer's index li (W = cW.L[li])
+// instead of W, keep only a packed loop word (and n / dn_c) across their tile calls and rebuild W, the dealing range (cDeal)
+// and the derived counts after each call. 0: they take W and keep their loop state live across the calls. Callers pass
+// WV_LAYER_ARG(W, L): L under MK_WVREMAT, W otherwise (W == cW.L[L] at every call site)
 #ifndef MK_WVREMAT
 #define MK_WVREMAT 1 // (default: mk_shared.cuh)
 #endif
@@ -1013,7 +1013,7 @@ __device__ __noinline__ void dn_proj_wv(const LayerW & W, int dl, int n, int dn_
     const int ntile = (W.qkv.fm ? QKV / 16 : 0) + (W.gate.fm ? VD / 16 : 0);
 #if MK_FFNA & 8
     // (the range of ntile b / G: both in the wv layout dn, qkv only qk, gate only ab (n_ab == VD / 16), neither empty; selects,
-    // no branch: a branch's two definitions of t0 / t1 met in stack slots)
+    // no branch: a branch's two definitions of t0 / t1 meet in stack slots)
     static_assert(AB_SPLIT * 2 * NVH == VD / 16, "dn_proj_wv: the gate-only range is the K1 alpha / beta range");
     const WvDeal & dd = cDeal[blockIdx.x];
     const unsigned dw = W.qkv.fm ? (W.gate.fm ? dd.dn : dd.qk) : (W.gate.fm ? dd.ab : 0u);
@@ -1109,12 +1109,12 @@ __device__ __noinline__ void dn_proj_wv(const LayerW & W, int dl, int n, int dn_
         store_lane_t<T>(cB.ab + ch * RMAX * 2 * NVH, 2 * NVH, row, acc);
     }
     if (!W.qkv.fm) gemv_pairs_dp<T, 5>(W.qkv, n_ab, n_ab + QKV / 2, PairOut{conv, QKV, n});
-    if (!W.gate.fm) { // (lo from W, not carried across the call above: it was a spill store per warp and layer)
+    if (!W.gate.fm) { // (lo from W, not carried across the call above: that costs a spill store per warp and layer)
         const int lo = n_ab + (W.qkv.fm ? 0 : QKV / 2);
         gemv_pairs_dp<T, 5>(W.gate, lo, lo + VD / 2, PairOut{cB.z, VD, -1});
     }
-    // (the lane read afresh after the tile call, tid_x: its ring rows / offsets hoisted before the loop had no register to
-    // live in across the tile functions and were spilled)
+    // (the lane read afresh after the tile call, tid_x: its ring rows / offsets hoisted before the loop have no register
+    // to live in across the tile functions and spill)
 #if MK_WVREMAT
     // MK_WVREMAT: across the tile calls only the loop word lw = tile | layer << 11 | dl << 18 (and n, dn_c); W, t1 (the dealing
     // table), nt_q and conv are rebuilt from it after each call (the shadowing declarations below), so ptxas has no W / t0 / t1
@@ -1450,7 +1450,7 @@ __device__ __noinline__ void ffn_gu_wv(const LayerW & W, bool c1 = false) {
     if (t0 + (NW - 1 - warp) < t1 && (gw || uw)) wv_pf_unit(gw ? W.fg : W.fu, t0 + (NW - 1 - warp), 0); // (its first pair)
 #if MK_FFNA & 1
     // the loop's state in one word, j | t1 << 12 | gw << 24 | uw << 25 | c1 << 26, made opaque here: W and st are all that
-    // crosses the fill (its norm's division call) and the tile calls (W.fg.fm and t1 were stack slots)
+    // crosses the fill (its norm's division call) and the tile calls (unpacked, W.fg.fm and t1 go to stack slots)
     static_assert(NJ + NW < 4096, "ffn_gu_wv's loop word");
     unsigned st = (unsigned) (t0 + (NW - 1 - warp)) | (unsigned) t1 << 12 | (unsigned) gw << 24 | (unsigned) uw << 25 |
                   (unsigned) c1 << 26;
@@ -1520,7 +1520,7 @@ __device__ __noinline__ void ffn_gu_wv(const LayerW & W, bool c1 = false) {
 
 // A warp's arrival at a resid group counter after its partial stores (returns the count before it, in every lane): the
 // lanes' stores are ordered before lane 0's release by __syncwarp (as c1_arrive / the grid barrier order a block's stores
-// before thread 0's release), so the last arrival's fence + loads see every chunk's partials. (Was a __threadfence in
+// before thread 0's release), so the last arrival's fence + loads see every chunk's partials. (Not a __threadfence in
 // every lane + a relaxed atomicAdd: MEMBAR.SC + CCTL.IVALL per arrival, the L1 invalidation hitting the SM's other warps.)
 __device__ __forceinline__ unsigned wv_arrive(unsigned * c, int lane) {
     __syncwarp();
@@ -1530,14 +1530,14 @@ __device__ __forceinline__ unsigned wv_arrive(unsigned * c, int lane) {
 }
 __device__ __forceinline__ unsigned wv_arrive(unsigned * c) { return wv_arrive(c, threadIdx.x & 31); }
 // MK_FORMAL_SYNC 1: a __syncwarp after the last arrival's fence (lane 0's atom -> fence is the acquire; bar.warp.sync,
-// unlike the SHFL of the count, orders lanes 1-31's partial loads after it: PTX 9.7.13.2; correct6 F3)
+// unlike the SHFL of the count, orders lanes 1-31's partial loads after it: PTX 9.7.13.2)
 #ifndef MK_FORMAL_SYNC
 #define MK_FORMAL_SYNC 1 // (default: mk_shared.cuh)
 #endif
 
 #if MK_Q32N
 // K2 combine of tokens t0 .. t0 + N - 1 at row `row` of 32-row group j (resid_wv / resid_ck_last): their partial and residual
-// loads, the sums (((p0 + p1) + p2) + p3) + x and x stores, then one q32_store_n. ss as an uncontracted FMUL (today's SASS)
+// loads, the sums (((p0 + p1) + p2) + p3) + x and x stores, then one q32_store_n. ss as an uncontracted FMUL (K2-off SASS)
 template <int N>
 __device__ __forceinline__ void k2_combine(float * x, int t0, int j, int row, float wn) {
     float p[N][WV_S], xo[N], v[N], ss[N];
@@ -1758,8 +1758,8 @@ __device__ __forceinline__ WvXS wv_xs_ck(int us) {
 // layout of us units (token stride us + 2; nu <= us, a multiple of 8), then md / mx (/ mx4) of those units (wv_fill's).
 // Every _ck phase calls it (attn_proj_ck / dn_proj_ck, ffn_gu_ck_sums, resid_wv_ck, wv_ck_x16: ~7 calls per T16 layer), so
 // it stays warm in the instruction cache. Inline copies (one per phase and ffn_down tile type, each run once or twice per
-// layer) were fetched cold every layer: in Nsight Compute the 16-row FFN's fill-carrying functions went from ~350 to
-// ~600 us of no_inst stalls per launch and the FFN phases +0.30 ms (an earlier shared fill had no_inst only at its entry).
+// layer) are fetched cold every layer (Nsight Compute, 16-row FFN: ~600 vs ~350 us of no_inst stalls per launch in the
+// fill-carrying functions, +0.30 ms in the FFN phases).
 // The meta goes first in its own cp.async group, so md / mx are built while xa / xb still land. Loops unroll 1 (T nu <=
 // 3 NT: no dead 4-way bodies to jump over); t = i / nu as a multiply-high (exact for i nu < 2^32).
 // flags: WVC_X16 the split layout, WVC_MIN2 / WVC_Q6 wv_fill's min2 / q6, WVC_NORM s_rs (rs_rows) while the copies fly.
@@ -2072,7 +2072,7 @@ __device__ __forceinline__ void x8_fill_ck(const QBuf & q, int r0) {
 }
 
 // a hybrid (dp4a) matrix's rows 16 j .. + 15 for token group grp (rows 8 grp .. + 7) on x8_fill_ck's activations: the
-// per-lane unit order and warp sums of rows16. (It read them from global memory before: the same values, but 8 row pairs x
+// per-lane unit order and warp sums of rows16. (Not from global memory: the same values there, but 8 row pairs x
 // 8 rows x 6.4 KB of L2 reads per warp and group, ~0.9 GB per hybrid layer at 16 rows.)
 template <int TYPE>
 __device__ __noinline__ LaneT<8> rows16_x8(const Mat & m, int j, int grp) {
@@ -2116,7 +2116,7 @@ __device__ __forceinline__ void wv_pf_next(const Mat & m, int tile, int sb) {
 #else
     if (lane >= MK_CK_PFL) return;
 #endif
-    // (X16 Q6_K too is FM, Q6F_UNIT: its units were taken as 16 x Q6_BLK, prefetching the wrong lines)
+    // (X16 Q6_K too is FM, Q6F_UNIT: units of 16 x Q6_BLK would prefetch the wrong lines)
     const int ub = wv_ubytes(m.type);
     const size_t nsb = (size_t) (m.K >> 8), off = ((size_t) tile * nsb + sb) * ub + 128 * lane;
     if (off < ((size_t) tile + 1) * nsb * ub) pf_l2n(m.w + off);
@@ -2234,8 +2234,8 @@ __device__ __forceinline__ void dn_ab_items(const LayerW & W, int it0) {
 // hi over its nlw tile-less warps (lo + warp, + nlw, ..), else gwarp(), + nwarps() over every warp. K1 and T <= 16:
 // re-dealt so that each 2-item warp gets two consecutive items of one K-chunk (pairs from either side of the chunk
 // boundary bnd, then the singles; nm < 2 nlw: they always fit), run in one pass (dn_ab_items<T, 2>). After the last
-// fill a single item hides behind the last sub-chunk's tiles; a 2-item warp's second item (a sub-chunk earlier, in an
-// earlier version) made its block the T16 phase's last arrival, ~17 us after the 1-item blocks
+// fill a single item hides behind the last sub-chunk's tiles; a 2-item warp running its items one after the other makes
+// its block the T16 phase's last arrival, ~17 us after the 1-item blocks
 template <int T>
 __device__ __forceinline__ void dn_ab_warp(const LayerW & W, int nb) {
     constexpr int n_ab = AB_SPLIT * 2 * NVH;
@@ -2322,7 +2322,7 @@ __device__ __noinline__ void dn_proj_ck(const LayerW & W, int dl, RowTab rt) {
         }
     }
     // the alpha / beta items after the warp's last fill (and its tile's stores): none inside the sub-chunk loop, whose state
-    // crossed the inline fills (72 B of spills when it did)
+    // would cross the inline fills (72 B of spills)
     dn_ab_warp<T>(W, t1 - t0);
 }
 
@@ -2333,12 +2333,11 @@ template <int NG> struct WvGU { WvAcc<NG> g, u; };
 template <int T, bool Q6>
 __device__ __noinline__ WvGU<WvCfg<T, false>::NG> ffn_gu_ck_sums(const LayerW & W, int j, bool have) {
     constexpr int NSB = D / 256, CSB = wv_csb<T, false, NSB>(), NCH = (NSB + CSB - 1) / CSB, US = 8 * CSB;
-    // (have folded into the per-matrix flags: tested on its own, the parameter was re-read from the caller's stack slot
+    // (have folded into the per-matrix flags: tested on its own, the parameter is re-read from the caller's stack slot
     // twice per sub-chunk, ~49 MB of LDL per T16 launch)
     const bool gw = have && W.fg.fm, uw = have && W.fu.fm;
-    // Q6 (4 layers): the inline fill and s_rs up front, as before the shared fill body (a fill call inside its loop
-    // spilled the 2 x 16 Q6 sums around it too: ptxas 260 / 268 -> 436 / 416 B); else s_rs inside the first fill (its
-    // loads in flight with the copies)
+    // Q6 (4 layers): the inline fill and s_rs up front (a fill call inside its loop spills the 2 x 16 Q6 sums around it
+    // too: ptxas 260 / 268 -> 436 / 416 B); else s_rs inside the first fill (its loads in flight with the copies)
     if constexpr (Q6) rs_rows<T>(cB.qn);
     WvSt<T, false> sg, su;
     wv_st_zero<T, false>(sg);
@@ -2374,7 +2373,7 @@ __device__ __forceinline__ void glu_store8(int j, int n, const float (&act)[8]) 
 
 // ffn_gu_ck on a hybrid layer (gate or up on dp4a; ffn_gu_wv's dp4a branch): the wv matrix's sums (ffn_gu_ck_sums), then
 // per 8-row group a full-K fill (x8_fill_ck), the dp4a matrix's rows (rows16_x8) and the group's GLU and stores. Only the
-// wv matrix's 8 C-fragment sums cross the rows16_x8 calls (whole-T lane rows of both matrices crossed them: 452 B of
+// wv matrix's 8 C-fragment sums cross the rows16_x8 calls (whole-T lane rows of both matrices across them: 452 B of
 // spill stores per call)
 template <int T>
 __device__ __noinline__ void ffn_gu_ck_hyb(const LayerW & W, int j, bool have) {
@@ -2515,8 +2514,8 @@ __device__ __noinline__ void resid_ck_last(int tile, const float * wnext, int ro
 
 // ffn_down's (X16) split-K chunk kc of tile `tile` in one out-of-line function per weight type: the sub-chunk fills, the
 // tile's sums over them (wv_tile_st's body) and its ending. No calls inside the sub-chunk loop and none to return to: the
-// per-sub-chunk tile calls (X16 footprints up to 118 of the 128 registers) left resid_wv_ck's loop and epilogue state in
-// local memory, ~30 LDL + 16 STL per warp and call
+// per-sub-chunk tile calls (X16 footprints up to 118 of the 128 registers) would leave resid_wv_ck's loop and epilogue
+// state in local memory, ~30 LDL + 16 STL per warp and call
 template <int TYPE, int T, int K>
 __device__ __noinline__ void wv_ck_x16(const Mat & m, const QBuf & in, int tile, int kc, bool have, const float * wnext, int role) {
     constexpr int NSB = K / 256, CH = NSB / WV_S, CSB = wv_csb<T, true, CH>(), NCH = (CH + CSB - 1) / CSB, US = 8 * CSB;
@@ -2526,7 +2525,7 @@ __device__ __noinline__ void wv_ck_x16(const Mat & m, const QBuf & in, int tile,
     for (int c = 0; c < NCH; c++) {
         const int s0 = CH * c / NCH, s1 = CH * (c + 1) / NCH;
         if (have && c > 0) wv_pf_next<true>(m, tile, CH * kc + s0);
-        if constexpr (TYPE == T_IQ3S) // (1 layer; the call spilled its sums: ptxas 0 / 24 -> 12 / 48 B)
+        if constexpr (TYPE == T_IQ3S) // (1 layer; the call spills its sums: ptxas 0 / 24 -> 12 / 48 B)
             wv_fill_ck_inl<T, true, US>(in, 8 * (CH * kc + s0), 8 * (s1 - s0), wv_min2(TYPE), false);
         else
             wv_fill_ck<T, true, US>(in, 8 * (CH * kc + s0), 8 * (s1 - s0), wv_min2(TYPE), false);
@@ -2560,7 +2559,7 @@ __device__ __forceinline__ void wv_ck_x16_any(const Mat & m, const QBuf & in, in
 
 // out / ssm_out / ffn_down with the residual add, RT rows (resid_wv's split-K WV_S chunks; each chunk's K range in
 // sub-chunk fills, the tile's sums carried across them: its partial is resid_wv's). Wm / in by reference: every caller
-// passes the layer's / view's constant-memory structs (by value they came through the stack, ~3 LDL.64 per warp and call)
+// passes the layer's / view's constant-memory structs (by value they come through the stack, ~3 LDL.64 per warp and call)
 template <int T, bool X16, int K>
 __device__ __noinline__ void resid_wv_ck(const Mat & Wm, const QBuf & in, const float * wnext, int role) {
     constexpr int NSB = K / 256, CH = NSB / WV_S, CSB = wv_csb<T, X16, CH>(), NCH = (CH + CSB - 1) / CSB, US = 8 * CSB;
