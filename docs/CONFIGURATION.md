@@ -63,6 +63,7 @@ on when the vision projector is found. These are the settings worth knowing:
 | Images and video | `MK_MMPROJ` | `--mmproj` | `mmproj-BF16.gguf` next to the model | another projector file, or images off |
 | Exact reuse | `MK_EXACT_REUSE=0` turns it off | `--exact-reuse` | on | off: a follow-up turn appends to the previous reply instead of re-reading it (faster, but not bit-identical to the same request sent fresh) |
 | Keep-warm | `MK_KEEP_WARM_S` | (engine) | 120 s | 0: no extra draw after a request (an RTX 3090 held ~165 W instead of 30-35 W), but a reply after a pause starts at low clocks |
+| A CPU core while generating | `MK_WATCHDOG_SPIN` | (engine) | 0.25 s: the engine's waits for the GPU spin, one core at 100% while it works | 0: the waits sleep and the core is free for other work (6-8% of one core on Linux, decode 0.2% slower; 1.1% slower on Windows). [Why it spins](#keep-warm-and-watchdog) |
 | Parked conversations | `MK_PARK_MIB` | `--park-mib` | 8192 MiB of host memory | less RAM to spare, or more conversations to keep |
 | Side requests | `MK_SIDE_MAX` | `--side-max` | 8192 tokens | 0 turns them off (benchmarks of from-scratch prefill) |
 | Smallest parked conversation | (not passed) | `--park-min` | 1024 tokens | 4096 halved the real evictions in a replay of recorded client sessions |
@@ -86,6 +87,7 @@ MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 262144   # preset D, the 
 MK_HOST=0.0.0.0 MK_ALLOW_HOSTS=gpu-box scripts/serve.sh         # the LAN, reached as http://gpu-box:8080
 MK_CHAT_TEMPLATE_KWARGS='{"enable_thinking": false}' scripts/serve.sh   # thinking off unless a request asks
 MK_PARK_MIB=4096 MK_KEEP_WARM_S=0 scripts/serve.sh              # less host memory, no keep-warm
+MK_WATCHDOG_SPIN=0 scripts/serve.sh                             # no CPU core held at 100% while it generates
 ```
 
 Windows (`cmd`; `set` keeps the value for the rest of the window):
@@ -472,7 +474,7 @@ them). With them the CLI loads in 11.9 s cold / 7.4-8.3 s warm (59.7 / 32.4 s wi
 | `MK_KEEP_WARM_S` | `120` | seconds the engine keeps the GPU's clocks up after each server request with a one-block, 32-thread polling kernel (`0`: off; the CLI never warms). A short reply after 65 s idle started in ~65 ms instead of 391-397 ms and decoded at 80.2 instead of 61-63 tok/s (native Windows); an RTX 3090 draws ~165 W while warm instead of 30-35 W idle | same (reply text identical) | served |
 | `MK_KEEP_WARM_LOAD` | `1,32,50,0,0` | the warm load as `blocks,threads,on_ms,off_ms,spin` (measurement knob: only a continuous load holds the clocks) | - | debug |
 | `MK_WATCHDOG` | `60` | seconds a decode launch may take before the engine stops with an error and exit code 3 (prefill chunks, checkpoint copies and the weight upload get at least 120 s; `0`: plain blocking waits). It turns a GPU fault the runtime does not report into a message instead of a hang | - | served |
-| `MK_WATCHDOG_SPIN` | `0.25` | seconds a device wait spins before it sleeps between polls | - | option |
+| `MK_WATCHDOG_SPIN` | `0.25` | seconds a device wait polls the GPU without pause before it sleeps between polls (100 us, 2 ms after 2 s). A decode launch takes 20-35 ms, so with the default the wait sees each launch end at once, at the cost of one CPU core at 100% while the engine generates (and for the first 0.25 s of each wait while it reads a prompt). The CUDA runtime's blocking waits, which the watchdog replaced, do the same: they spin when the machine has more logical CPUs than GPU contexts, and `MK_WATCHDOG=0` kept the core at 100% too. `0`: the waits sleep from the start, which frees the core. A 3,071-token decode used 6-8% of one core at 97.0 instead of 97.2 tok/s (Linux, WSL2), and 1% of one core at 89.1 instead of 90.1 tok/s on native Windows, whose high-resolution timer wakes later | - | option |
 
 ## Compile-time flags
 

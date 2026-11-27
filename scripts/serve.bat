@@ -22,6 +22,8 @@ REM   MK_PF_CAP           prefill chunk tokens (default 2048; 1024 above 96k con
 REM   MK_KV, MK_KV_WIN    low-bit KV cache, preset D': set MK_KV=K*=6,V*=5,*16=8 and MK_KV_WIN=2048; above 240k
 REM                       context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
 REM   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
+REM   MK_WATCHDOG_SPIN=0  the engine's waits for the GPU sleep instead of spinning: frees the CPU core they hold at
+REM                       100% while it generates, for ~1% fewer tok/s on Windows (docs/CONFIGURATION.md)
 REM   MK_DRAFT_Q4=0       the draft head reads lm_head instead of its Q4_K copy (saves 90 MiB; the copy is on
 REM                       by default, off above 240k context with your own MK_KV)
 REM   MK_MTP              the MTP draft layer from a separate GGUF of the same model (e.g. an mtp-*.gguf)
