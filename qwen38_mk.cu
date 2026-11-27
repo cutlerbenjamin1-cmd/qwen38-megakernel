@@ -3137,7 +3137,6 @@ __device__ __forceinline__ void aq_issue(int t, uint8_t * dk, const int8_t * Kq,
     }
 }
 
-#if MK_W48X
 // one async copy when c < lim: a predicate, no branch (divergent lanes through BSSY / BRA cost more than the copy)
 __device__ __forceinline__ void aqx_cp16(unsigned d, const void * s, unsigned c, unsigned lim) {
     asm volatile("{ .reg .pred p; setp.lt.u32 p, %2, %3; @p cp.async.cg.shared.global [%0], [%1], 16; }" ::"r"(d), "l"(s), "r"(c), "r"(lim) : "memory");
@@ -3177,7 +3176,7 @@ __device__ __forceinline__ void aqx_conv(float (&acc)[MTA][4][4], const uint8_t 
 }
 // S = Q K^T from the fragments above (the same MMAs in the same order: k-step ks, then row tile i). The Q loads go out AQX_LA MMAs
 // ahead in the program text: a small module keeps that, in the engine ptxas moves each load back in front of its MMA (no effect
-// there; the stall is ~30% of the S warps' samples at 101k). KS (MK_W48Z): k-step ks + 1's Q loads before k-step ks's MMAs,
+// there; the stall is ~30% of the S warps' samples at 101k). KS: k-step ks + 1's Q loads before k-step ks's MMAs,
 // two k-steps of fragments; with attn_core_w48's acc[2] relief ptxas keeps w48m<8>'s loads a k-step ahead.
 constexpr int AQX_LA = 4;
 template <int MT, int MTA, int LDH, bool KS = false>
@@ -3221,7 +3220,7 @@ __device__ __forceinline__ void aqx_mma(float (&s)[MT][4], const float (&acc)[MT
         }
     }
 }
-// MK_W48Z: a row tile of acc that the S / softmax-group warps never read (attn_core_w48 MIX: acc[2]) re-zeroed at the end of their
+// a row tile of acc that the S / softmax-group warps never read (attn_core_w48 MIX: acc[2]) re-zeroed at the end of their
 // branches: its value (0 since the item start for those warps) is unchanged, its registers are dead inside the branches (with aqx_mma's
 // KS order: the S warp's Q-fragment loads a k-step ahead of their MMAs)
 __device__ __forceinline__ void aqx_zero(float (&a)[4][4]) {
@@ -3269,12 +3268,12 @@ __device__ __forceinline__ void kvx_tile(uint8_t * st, int bits, int r0) {
 // AQX_CP the K and V copies run on the P V warps (the converting group's warp 0 holds all of the softmax there), above on the
 // converting group; up to T AQX_VH the multiplying group expands V; the P V warps expand the rest after their MMAs
 constexpr int AQX_CP = 2, AQX_VH = 2;
-#endif
 
 // MIX = false: all-q8 slots (attn_core_q8). MIX = true (attn_core_q8m): K and V of the slot each q8 or q4 .. q7 (MK_KV), the
-// low-bit tiles staged in their packed layout and expanded to int8 once in shared memory (kv_row_expand: q = n - 2^(bits-1)
-// with the scale unchanged, by warps 4 - 15 one interval before the tile is read; the K pipeline is one stage deeper for
-// it), so the MMA path is the q8 one for every tile and the partials equal attn_core_t's for every MK_KV format.
+// low-bit tiles staged in their packed layout and expanded once in shared memory to kv_rows_expand<_, false>'s
+// biased bytes (n = q + 2^(bits-1), the scale unchanged; which warps expand and convert which tile in which interval:
+// the MIX ring prologue below), so the MMA path is the q8 one for every tile and the partials equal attn_core_t's for
+// every MK_KV format.
 // T >= 6 (both forms): 6 T > 32 query rows do not fit shared memory, so the items run twice, over query
 // heads 0-2 and 3-5 of each kv head (HG = 3, partial rows ho T ..); the second pass re-reads K / V (MIX: and re-expands
 // the low-bit tiles) and skips the K / V store (the first pass of the same item, in the same block, wrote those rows, the
@@ -3292,7 +3291,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
     constexpr int LDH = HD + 8;
     constexpr int LDP = TP + 8;
     constexpr int LDS = AQ_LDS;
-    // 4 K stages in both forms (SM_ATTN_Q8 reserves them): MIX expands K(t) in interval t - 1; all-q8 slots issue K(t)
+    // 4 K stages in both forms (SM_ATTN_Q8 reserves them): MIX issues K(t) in interval t - 4; all-q8 slots issue K(t)
     // in t - 3 and wait for it at the end of t - 1, so every copy has two intervals to land (issued one interval ahead,
     // the copies are late at 40k context, 5-row int8 attention: a WARPSYNC long_sb wait before the interval barrier)
     constexpr int NSK = AQ_NSKM, NSV = AQ_NSV;
@@ -3353,7 +3352,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             if (nth_tid == NT) aq_issue<NT, MIX>(t_, dk, kq, ks, tnp(tk), dv, vq, vs, tv < 0 ? -1 : tnp(tv), kb_, vb_);
             else aq_issue<NT - 128, MIX>(t_, dk, kq, ks, tnp(tk), dv, vq, vs, tv < 0 ? -1 : tnp(tv), kb_, vb_);
         };
-#if MK_W48X
         // MIX: tiles below jff are full (aqx_side; the partial last tile of a chunk: aq_issue); the first row of this (kv head, chunk) in 32 bits
         const int jff = MIX ? (c1 - c0) / TP : 0;
         const unsigned rowb = (unsigned) g * (unsigned) ctx + (unsigned) c0;
@@ -3406,7 +3404,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 aq_issue<256, true>((warp - 4) * 32 + lane, kring, vq, vs, -1, dv, vq, vs, tnp(tv), 8, vbt(tv));
             }
         };
-#endif
         auto issue012 = [&]() { // all-q8: commit groups {K(0)}, {K(1)}, {K(2), V(0)}
             issue(tid, kring, 0, vring, -1, NT);
             asm volatile("cp.async.commit_group;" ::: "memory");
@@ -3525,11 +3522,8 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
         __syncthreads();
 
         // ---- ring prologue: commit groups {K(0)}, {K(1)}, {K(2), V(0)} (kv0: already out); then per interval jt {K(jt + 3),
-        // V(jt + 1)}, at its end waiting for {K(jt + 1), V(jt - 1)} (cp.async.wait_group 2)
-        // (MIX: {K(0), K(1)}, {K(2), V(0)}; per interval {K(jt + 3), V(jt + 1)}, waiting for {K(jt + 2), V(jt)}, and the
-        // low-bit tiles that landed at the end of interval jt - 1, K(jt + 1) and V(jt - 1), are expanded to int8 in interval jt)
+        // V(jt + 1)}, at its end waiting for {K(jt + 1), V(jt - 1)} (cp.async.wait_group 2). MIX: its own, below
         if constexpr (MIX) {
-#if MK_W48X
             // Warp groups 0 - 3, 12 - 15: S(t) on the group of t's parity; in t + 1 the same group runs softmax(t) and converts K(t + 2)
             // (AQX_CP, AQX_VH: who else does what). K(t): issued in interval t - 4, landed by the end of t - 3, to bytes in t - 2,
             // converted to fp16 fragments in t - 1, its stage free from then on (S(t) reads the fragments in registers). V(t): issued
@@ -3542,26 +3536,14 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             issue(tid, kring + 3 * AQ_STG, 3, vring, 0, NT);
             asm volatile("cp.async.commit_group;" ::: "memory");
             asm volatile("cp.async.wait_group 0;" ::: "memory");
-#else
-            issue(tid, kring, 0, vring, -1, NT);
-            issue(tid, kring + AQ_STG, 1, vring, -1, NT);
-            asm volatile("cp.async.commit_group;" ::: "memory");
-            issue(tid, kring + 2 * AQ_STG, 2, vring, 0, NT);
-            asm volatile("cp.async.commit_group;" ::: "memory");
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
-#endif
             __syncthreads();
-            const int kb0 = kbt(0); // K(0) -> bytes now (all warps); K(1) in interval 0
-#if MK_W48X
+            const int kb0 = kbt(0); // K(0) and K(1) -> bytes now (all warps)
             const int kb1 = ntl > 1 ? kbt(1) : 8;
             if (kb1 != 8) kv_tile_expand<false>(kring + AQ_STG, kb1, TP, warp, NW, KVQ_ROW);
-#endif
             if (kb0 != 8) {
                 kv_tile_expand<false>(kring, kb0, TP, warp, NW, KVQ_ROW);
-#if MK_W48X
             }
             if (kb0 != 8 || kb1 != 8) {
-#endif
                 __syncthreads();
             }
         } else if (!kv0) {
@@ -3570,11 +3552,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             __syncthreads();
         }
 
-#if MK_W48X
         constexpr int MTA = MIX ? (MT > 2 ? MT : 2) : MT; // MIX: the S / softmax groups keep their 32 B fragments here
-#else
-        constexpr int MTA = MT;
-#endif
         float acc[MTA][4][4]; // P V warps: O rows 16 i + {g8, g8 + 8}, dims 32 wn + 8 tig + jj and + 4
 #pragma unroll
         for (int i = 0; i < MTA; i++)
@@ -3583,7 +3561,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
 #pragma unroll
                 for (int k = 0; k < 4; k++) acc[i][j][k] = 0.f;
 
-#if MK_W48X
         if constexpr (MIX) { // (a barrier: interval 0's first copy goes into K(0)'s stage)
             if (warp < 4) {
                 const int kbj = kbt(0);
@@ -3627,10 +3604,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 }
             }
             if (!MIX && warp < 4) {
-#else
-        for (int jt = 0; jt < ntl + 2; jt++) {
-            if (warp < 4) {
-#endif
                 // ---- S(jt) = Q K(jt)^T: B = positions 8 wn + g8 (all 16 k-steps converted first), all row tiles
                 if (jt < ntl) {
                     const int wn = warp;
@@ -3649,8 +3622,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                     const uint8_t * krow = kring + (jt % NSK) * AQ_STG + (8 * wn + g8) * KVQ_ROW;
                     const uint4 scv = *reinterpret_cast<const uint4 *>(krow + 256);
                     const unsigned scw[4] = {scv.x, scv.y, scv.z, scv.w};
-                    // MIX: a low-bit tile was expanded to biased bytes n = q + 2^(b-1) in interval jt - 1; its xm / sub make
-                    // the conversion below yield the same fp16 q (aq_q8x2). All-q8: the constants fold.
+                    // all-q8 slots only (MIX: aqx_conv / aqx_mma above): kbt(jt) is 8, the constants fold (aq_q8x2)
                     const int kbj = kbt(jt);
                     const unsigned kxm = kbj == 8 ? 0x8080u : 0u, ksub = aq_sub(kbj);
                     unsigned kb[HD / 16][2];
@@ -3688,11 +3660,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                     }
                     }
                 }
-#if MK_W48X
             } else if (warp >= 4 && warp < 12) {
-#else
-            } else if (warp < 12) {
-#endif
                 // ---- O = O * alpha + P(jt - 2) V(jt - 2): B = dims 32 wn + 4 g8 + jj of n8 tile jj, all row tiles
                 if (jt >= 2) {
                     const int wn = warp - 4, jp = jt - 2, b = jp & 1;
@@ -3741,13 +3709,8 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                         }
                     }
                 }
-#if MK_W48X
             } else if (!MIX || rC) {
                 const int sn_ = MIX ? warp & 3 : warp - 12;
-#else
-            } else {
-                const int sn_ = warp - 12;
-#endif
                 // ---- online softmax of tile jt - 1 (causal mask: row token t sees positions <= n + t); lane l4 of the
                 // row's quad holds positions l4 + 4 k
                 if (jt >= 1 && jt <= ntl && 8 * sn_ < R) {
@@ -3801,10 +3764,10 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             }
             // ---- copies: K(jt + 3) into the stage of K(jt - 1), V(jt + 1) into the stage of V(jt - 3) (both read in
             // interval jt - 1), issued by warps 4-15 (the S warps carry the longest MMA chains);
-            // then wait for K(jt + 1) and V(jt - 1) (MIX: K(jt + 2) and V(jt), expanded in interval jt + 1)
+            // then wait for K(jt + 1) and V(jt - 1) (all-q8; MIX: the P V warps expand K(jt + 2) and V(jt - 1)
+            // and, up to T AQX_CP, issue the copies)
             if (warp >= 4) {
                 if constexpr (MIX) {
-#if MK_W48X
                     if (warp < 12) {
                         // K(jt + 2) and V(jt - 1) -> bytes (both landed by the end of jt - 1; all TP rows: stale ones past np stay finite
                         // under zero scales)
@@ -3824,37 +3787,18 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                             if (jt + 1 < ntl) issue_vp(jt + 1, vring + ((jt + 1) % NSV) * AQ_STG);
                         }
                     }
-#else
-                    // K(jt + 3) into the stage of K(jt - 1); then the
-                    // low-bit tiles that landed at the end of interval jt - 1 are expanded to bytes for interval jt + 1: K(jt + 1)
-                    // (S warps) and V(jt - 1) (P V warps), up to 3 rows per warp per call; all TP rows (rows >= np hold stale
-                    // but finite bytes under zero scales: masked S, P = 0). Their stages are not touched by any copy in flight.
-                    if (jt + 1 < ntl) issue(tid - 128, kring + ((jt + 3) % NSK) * AQ_STG, jt + 3, vring + ((jt + 1) % NSV) * AQ_STG, jt + 1, NT - 128);
-                    // row split of each tile: rows round-robin over the 12 warps 4-15
-                    int r0 = warp - 4, rs = NW - 4, r1 = TP;
-                    if (jt + 1 < ntl) {
-                        const int kb_ = kbt(jt + 1);
-                        if (kb_ != 8) kv_tile_expand<false>(kring + ((jt + 1) % NSK) * AQ_STG, kb_, r1, r0, rs, KVQ_ROW);
-                    }
-                    if (jt >= 1 && jt - 1 < ntl) {
-                        const int vb_ = vbt(jt - 1);
-                        if (vb_ != 8) kv_tile_expand<false>(vring + ((jt - 1) % NSV) * AQ_STG, vb_, r1, r0, rs, KVQ_ROW);
-                    }
-#endif
                 } else {
                     if (jt + 1 < ntl) issue(tid - 128, kring + ((jt + 3) % NSK) * AQ_STG, jt + 3, vring + ((jt + 1) % NSV) * AQ_STG, jt + 1, NT - 128);
                 }
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
-#if MK_W48X
             if constexpr (MIX) { // (the copies this group issued in jt - 1: expanded in jt + 1)
                 if constexpr (T > AQX_CP) {
                     if (sg >= 0 && !rC) asm volatile("cp.async.wait_group 0;" ::: "memory");
                 }
-            } else
-#endif
-            if constexpr (MIX) asm volatile("cp.async.wait_group 1;" ::: "memory");
-            else asm volatile("cp.async.wait_group 2;" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 2;" ::: "memory");
+            }
             __syncthreads();
         }
         if (warp >= 4 && warp < 12) {
@@ -3903,60 +3847,13 @@ __device__ __noinline__ void attn_core_ti(const LayerW & W, int slot, int n, int
 }
 #endif
 
-// attn_core_w48 (MIX): P V warp wn expands dims 32 wn .. 32 wn + 31 of all 32 staged rows of a low-bit V tile in place to the
-// biased bytes n (kv_rows_expand<BITS, false>'s bytes): lane = row, its lane words 4 wn .. 4 wn + 3 and their high bits are
-// loaded first, then a named barrier of the 8 P V warps (a slice's output overlaps other slices' input), then the stores.
-template <int BITS>
-__device__ __forceinline__ void kv_slice_expand(uint8_t * st, int wn) {
-    constexpr int HB = BITS - 4;
-    const int lane = threadIdx.x & 31;
-    uint8_t * row = st + lane * KVQ_ROW;
-    const uint4 w = *reinterpret_cast<const uint4 *>(row + 16 * wn);
-    unsigned h[4] = {0u, 0u, 0u, 0u};
-    if constexpr (HB == 1) {
-        const unsigned x = *reinterpret_cast<const unsigned *>(row + 128 + 4 * wn);
-#pragma unroll
-        for (int k = 0; k < 4; k++) h[k] = (x >> (8 * k)) & 0xffu;
-    }
-    if constexpr (HB == 2) {
-        const uint2 x = *reinterpret_cast<const uint2 *>(row + 128 + 8 * wn);
-        h[0] = x.x & 0xffffu;
-        h[1] = x.x >> 16;
-        h[2] = x.y & 0xffffu;
-        h[3] = x.y >> 16;
-    }
-    if constexpr (HB == 3) {
-        const unsigned * p = reinterpret_cast<const unsigned *>(row + 128 + 12 * wn);
-        const unsigned a = p[0], b = p[1], c = p[2];
-        h[0] = a & 0xffffffu;
-        h[1] = (a >> 24) | ((b & 0xffffu) << 8);
-        h[2] = (b >> 16) | ((c & 0xffu) << 16);
-        h[3] = c >> 8;
-    }
-    asm volatile("bar.sync 1, 256;" ::: "memory");
-    const unsigned wd[4] = {w.x, w.y, w.z, w.w};
-    unsigned o[8];
-#pragma unroll
-    for (int k = 0; k < 4; k++) {
-        unsigned lo = wd[k] & 0x0f0f0f0fu, hv = (wd[k] >> 4) & 0x0f0f0f0fu;
-        if constexpr (HB > 0) {
-            lo |= kv_spread4<HB>(h[k]);
-            hv |= kv_spread4<HB>(h[k] >> (4 * HB));
-        }
-        o[2 * k] = lo;
-        o[2 * k + 1] = hv;
-    }
-    *reinterpret_cast<uint4 *>(row + 32 * wn) = make_uint4(o[0], o[1], o[2], o[3]);
-    *reinterpret_cast<uint4 *>(row + 32 * wn + 16) = make_uint4(o[4], o[5], o[6], o[7]);
-}
-
 // T >= 6: decode attention over all R = 6 T <= 48 query rows of a kv head in ONE pass, so K / V are read
 // once (attn_core_q8_t's two head-group passes read them twice). Shared memory: 48-row sQ, sS,
 // sP, 3 K and 3 V stages (99,072 B): V(t) is issued in interval t (not t - 1), lands by the end of t + 1, read in t + 2. MIX:
-// no expansion stage; the consumers expand in place right before use: S warp wn its K rows 8 wn .. 8 wn + 7 of K(jt)
-// (kv_rows_expand, row-local), P V warp wn its dims of V(jt - 2) (kv_slice_expand), both to the biased bytes the MIX
-// conversions take (xm / sub). The softmax warps take 12 rows each (two sub-passes). Per-row arithmetic is attn_core_t's
-// (the same S / softmax / P V code per row): the partials equal attn_core_q8_t's and attn_core_t's for every format.
+// attn_core_q8_t's two warp groups in the same stages, the low-bit tiles expanded in place to the biased bytes the MIX
+// conversions take (xm / sub; the schedule: the MIX ring prologue below). The softmax warps take 12 rows each (two
+// sub-passes). Per-row arithmetic is attn_core_t's (the same S / softmax / P V code per row): the partials equal
+// attn_core_q8_t's and attn_core_t's for every format.
 constexpr int SM_ATTN_W48 = 48 * (256 + 8) * 2 + 6 * AQ_STG + 2 * 48 * AQ_LDS * 4 + 2 * 48 * (ATP + 8) * 2;
 static_assert(SM_ATTN_W48 + NW * 16 * 4 <= SM_TOTAL, "attn_core_w48 shared memory (+ the per-warp call scalars)");
 template <int T, bool MIX, bool I8 = false>
@@ -4166,7 +4063,6 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
         asm volatile("cp.async.commit_group;" ::: "memory");
         issue(tid, kring + AQ_STG, 1, vring, -1, NT);
         asm volatile("cp.async.commit_group;" ::: "memory");
-#if MK_W48X
         // MIX: attn_core_q8_t's warp groups, in the same three K and three V stages, so one interval for a copy to land: K(t + 3)
         // goes into K(t)'s stage at the start of interval t (K(t) was converted in t - 1), V(t) into V(t - 3)'s (read in t - 1).
         // Prologue: K(0) .. K(2) landed, K(0) and K(1) -> bytes, K(0) converted.
@@ -4212,10 +4108,6 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                 aq_issue<128, true>((warp & 3) * 32 + lane, kring, vq, vs, -1, dv, vq, vs, tnp(tv), 8, vbt(tv));
             }
         };
-#else
-        asm volatile("cp.async.wait_group 1;" ::: "memory");
-        __syncthreads();
-#endif
 
         float acc[MT][4][4]; // P V warps: O rows 16 i + {g8, g8 + 8}, dims 32 wn + 8 tig + jj and + 4
 #pragma unroll
@@ -4225,7 +4117,6 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
 #pragma unroll
                 for (int k = 0; k < 4; k++) acc[i][j][k] = 0.f;
 
-#if MK_W48X
         if constexpr (MIX) { // (a barrier: interval 0's first copy goes into K(0)'s stage)
             if (warp < 4) {
                 const int kbj = kbt(0);
@@ -4247,15 +4138,9 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                     }
                     if (jt + 2 < ntl) {
                         const int kbx = kbt(jt + 2);
-#if MK_K6X
                         if (kbx != 8 && kbx != 6) kvx_tile<8>(kring + ((jt + 2) % NSK) * AQ_STG, kbx, 8 * (warp & 3)); // (6: the P V warps)
-#else
-                        if (kbx != 8) kvx_tile<8>(kring + ((jt + 2) % NSK) * AQ_STG, kbx, 8 * (warp & 3));
-#endif
                     }
-#if MK_W48Z
                     aqx_zero(acc[2]);
-#endif
                 } else if (sg < 0) { // V -> bytes before the P V MMAs: the S warps get the tensor pipe first, two warps share its tail
                     if (jt >= 1 && jt - 1 < ntl) {
                         const int vbx = vbt(jt - 1);
@@ -4264,11 +4149,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                 } else if (jt < ntl) {
                     {
                         float s[MT][4];
-#if MK_W48Z
                         aqx_mma<MT, MT, LDH, true>(s, acc, (unsigned) __cvta_generic_to_shared(sQ + (lane & 15) * LDH + (lane >> 4) * 8));
-#else
-                        aqx_mma<MT, MT, LDH>(s, acc, (unsigned) __cvta_generic_to_shared(sQ + (lane & 15) * LDH + (lane >> 4) * 8));
-#endif
 #pragma unroll
                         for (int i = 0; i < MT; i++) {
                             float * so = sS + (jt & 1) * RP * LDS + (16 * i + g8) * LDS + 8 * (warp & 3) + 2 * tig;
@@ -4278,27 +4159,15 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                             so[8 * LDS + 1] = s[i][3];
                         }
                     }
-#if MK_W48Z
                     aqx_zero(acc[2]);
-#endif
                 }
             }
             if (!MIX && warp < 4) {
-#else
-        for (int jt = 0; jt < ntl + 2; jt++) {
-            if (warp < 4) {
-#endif
                 // ---- S(jt) = Q K(jt)^T: B = positions 8 wn + g8 (all 16 k-steps converted first), all row tiles
                 if (jt < ntl) {
                     const int wn = warp;
                     uint8_t * kst = kring + (jt % NSK) * AQ_STG;
                     const int kbj = kbt(jt);
-                    if constexpr (MIX) { // this warp's rows of a low-bit tile -> biased bytes (row-local: no other warp reads them)
-                        if (kbj != 8) {
-                            kv_tile_expand<false>(kst, kbj, 8 * wn + 8, 8 * wn, 1, KVQ_ROW);
-                            __syncwarp();
-                        }
-                    }
                     if constexpr (I8) { // int8 Q.K^T (aq_i8_s: the S of every I8 kernel)
                         float s[MT][4];
                         aq_i8_s<MT, RP>(s, sQ8, sQs, kst, wn);
@@ -4350,28 +4219,12 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                     }
                     }
                 }
-#if MK_W48X
             } else if (warp >= 4 && warp < 12) {
-#else
-            } else if (warp < 12) {
-#endif
                 // ---- O = O * alpha + P(jt - 2) V(jt - 2): B = dims 32 wn + 4 g8 + jj of n8 tile jj, all row tiles
                 if (jt >= 2) {
                     const int wn = warp - 4, jp = jt - 2, b = jp & 1;
                     uint8_t * vstg = vring + (jp % NSV) * AQ_STG;
                     const int vbj = vbt(jp);
-#if !MK_W48X
-                    if constexpr (MIX) { // this warp's dims of a low-bit tile -> biased bytes (block-uniform branch: named barrier)
-                        switch (vbj) {
-                        case 4: kv_slice_expand<4>(vstg, wn); break;
-                        case 5: kv_slice_expand<5>(vstg, wn); break;
-                        case 6: kv_slice_expand<6>(vstg, wn); break;
-                        case 7: kv_slice_expand<7>(vstg, wn); break;
-                        default: break;
-                        }
-                        __syncwarp();
-                    }
-#endif
 #pragma unroll
                     for (int i = 0; i < MT; i++) {
                         const float al0 = sAl(b, 16 * i + g8), al1 = sAl(b, 16 * i + g8 + 8);
@@ -4415,18 +4268,11 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                         }
                     }
                 }
-#if MK_K6X && MK_W48X
-                if constexpr (MIX) { // MK_K6X: a 6-bit K(jt + 2) -> bytes here, not on the converting group (after the MMAs, as T <= 5)
+                if constexpr (MIX) { // a 6-bit K(jt + 2) -> bytes here, not on the converting group (after the MMAs, as T <= 5)
                     if (jt + 2 < ntl && kbt(jt + 2) == 6) kvx_rows<6, 4>(kring + ((jt + 2) % NSK) * AQ_STG, 4 * (warp - 4));
                 }
-#endif
-#if MK_W48X
             } else if (!MIX || rC) {
                 const int sn_ = MIX ? warp & 3 : warp - 12;
-#else
-            } else {
-                const int sn_ = warp - 12;
-#endif
                 // ---- online softmax of tile jt - 1 (causal mask: row token t sees positions <= n + t); lane l4 of the
                 // row's quad holds positions l4 + 4 k. Rows 8 (warp - 12) + q, then 32 + 8 (warp - 12) + q.
                 if (jt >= 1 && jt <= ntl) {
@@ -4481,20 +4327,16 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                         }
                     }
                 }
-#if MK_W48Z && MK_W48X
                 if constexpr (MIX) aqx_zero(acc[2]);
-#endif
             }
             // ---- copies: K(jt + 2) into the stage of K(jt - 1), V(jt) into the stage of V(jt - 3) (both read in interval
             // jt - 1), issued by warps 4-15; then wait for K(jt + 1) and V(jt - 1)
-#if MK_W48X
             if constexpr (MIX) { // attn_core_q8_t's
                 asm volatile("cp.async.commit_group;" ::: "memory");
                 if (sg >= 0) asm volatile("cp.async.wait_group 0;" ::: "memory");
                 __syncthreads();
                 continue;
             }
-#endif
             if (warp >= 4 && jt < ntl) issue(tid - 128, kring + ((jt + 2) % NSK) * AQ_STG, jt + 2, vring + (jt % NSV) * AQ_STG, jt, NT - 128);
             asm volatile("cp.async.commit_group;" ::: "memory");
             asm volatile("cp.async.wait_group 1;" ::: "memory");
@@ -4575,11 +4417,7 @@ __device__ __noinline__ void attn_core(const LayerW & W, int slot, int n, uint8_
         else if (cB.att_i8) attn_core_w48i<T>(W, slot, n, -1, b0);
 #endif
         else
-#if MK_W48X_Q8 // (all-q8 slots through the MIX form: the same partials)
-        attn_core_w48m<T>(W, slot, n, b0);
-#else
         attn_core_w48q<T>(W, slot, n, -1, b0);
-#endif
         return;
     } else if (attn_idle<T>(W, slot, n, b0)) {
         return;
@@ -4597,11 +4435,7 @@ __device__ __noinline__ void attn_core(const LayerW & W, int slot, int n, uint8_
         if (cB.dattn && n + T > ATT_BUCKET) {
             if (!q8) attn_core_q8m<T>(W, slot, n, b0);
             else
-#if MK_W48X_Q8
-            attn_core_q8m<T>(W, slot, n, b0);
-#else
             attn_core_q8<T>(W, slot, n, b0);
-#endif
         } else {
             attn_core_t<T, true>(W, slot, n, b0);
         }

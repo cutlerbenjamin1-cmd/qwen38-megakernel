@@ -48,20 +48,22 @@ __shared__ int s_args[4]; // the call's scalars through shared memory, as in the
 
 namespace kold {
 __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
+// a base revision whose kernels still test these switches: their served values (mk_shared.cuh has no defaults)
 #undef MK_W48X
-#define MK_W48X 0
+#define MK_W48X 1
+#undef MK_W48Z
+#define MK_W48Z 1
+#undef MK_K6X
+#define MK_K6X 1
 #include "kvattn_old.inc"
+#undef MK_W48X
+#undef MK_W48Z
+#undef MK_K6X
 } // namespace kold
 
 namespace knew {
 __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
-#undef MK_W48X
-#ifndef KVB_NEW_X
-#define KVB_NEW_X 1
-#endif
-#define MK_W48X KVB_NEW_X
 #include "kvattn_new.inc"
-#undef MK_W48X
 } // namespace knew
 
 #define KVB_KERNEL(NAME, NS)                                                                                        \

@@ -16,7 +16,7 @@ lines = src.split('\n')
 NAMES = '''wsum tid_x cp_async16 load8 load8_ro rope8 rope_row mma16816 aq_i8_q aq_i8_q0 aq_i8_acc mma_s8z aq_i8_s
 kv_store_q8 kv_store_q4 fwht256 kv_store_qn kv_store kv_ws kv_wsm kv_fmt kv_ring_tile kv_tile_src
 kv_spread4 kv_rows_expand kv_tile_expand attn_dims mtp_ws attn_dims_w attn_chunk att_rank
-aq_q8x2 aq_q8x2p aq_sub aq_issue attn_core_q8_t attn_core_q8 attn_core_q8m kv_slice_expand attn_core_w48
+aq_q8x2 aq_q8x2p aq_sub aq_issue attn_core_q8_t attn_core_q8 attn_core_q8m attn_core_w48
 attn_core_w48q attn_core_w48m'''.split()
 PAT = re.compile(r'^__device__ .*?\b(' + '|'.join(NAMES) + r'|aqx_\w+|kvx_\w+)\s*\(')
 ONE = re.compile(r'^(constexpr (int|float) (SM_ATTN_W48|AQ_I8_QS|AQ_I8_LDQ|AQX_\w+)\b|static_assert\(SM_ATTN_W48|struct KvFmt\b)')
