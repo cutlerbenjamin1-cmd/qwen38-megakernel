@@ -223,15 +223,24 @@ class RequestReader(io.RawIOBase):
 FIELD_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n\x00]*\r?\n")
 
 
+class HeaderSectionTooLarge(Exception):
+    """a request's header section is over mk_limits.HEADER_MAX_BYTES (GatedHandler.parse_request answers a 431)"""
+
+
 class HeaderLines:
     """the handler's rfile while the stdlib parses a request's header section (http.client.parse_headers reads it by
-    lines): keeps the lines for malformed()"""
+    lines): keeps the lines for malformed(), and reads at most mk_limits.HEADER_MAX_BYTES of them in all (the stdlib
+    bounds each line and their number only), then raises HeaderSectionTooLarge"""
 
     def __init__(self, f, lines):
-        self.f, self.lines = f, lines
+        self.f, self.lines, self.left = f, lines, mk_limits.HEADER_MAX_BYTES
 
     def readline(self, size=-1):
-        line = self.f.readline(size)
+        n = self.left + 1 if size is None or size < 0 else min(size, self.left + 1)
+        line = self.f.readline(n)
+        self.left -= len(line)
+        if self.left < 0:
+            raise HeaderSectionTooLarge()
         self.lines.append(line)
         return line
 
@@ -283,6 +292,9 @@ class GatedHandler(BaseHTTPRequestHandler):
         rfile, self.rfile = self.rfile, HeaderLines(self.rfile, self.header_lines)
         try:  # (super() reads the header section, and may call handle_expect_100 -> admit)
             parsed = super().parse_request()
+        except HeaderSectionTooLarge:  # (before the gate: none of it was parsed)
+            self.refuse(431, f"the request's header section is over {mk_limits.HEADER_MAX_BYTES:,} bytes")
+            return False
         finally:
             self.rfile = rfile
         if not (parsed and self.admit()):

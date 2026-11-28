@@ -1066,6 +1066,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | a reply's writes waiting for its client to read, in all over the reply, its status line and headers included, streamed or not (fixed) | 60 s, or `MK_TIMEOUT_S` when that is shorter and not 0 | the client counts as gone, as after a disconnect: the generation stops and the engine is free for the requests waiting for it. What the socket takes at once does not count, so a client that reads as the reply comes never nears it; one that reads a little before each write would time out reaches it as one that stopped reading does |
 | a request's arrival, first byte to the last of its body, `MK_REQUEST_TIMEOUT_S` | 300 s (0: none) | the connection closes. A client sending a byte at a time never hits `MK_TIMEOUT_S`, but hits this; generating the reply does not count |
 | open connections, `MK_MAX_CONNECTIONS` | 256 | 503 with `Retry-After` as the connection is accepted, and it closes |
+| a request's header section, all of its lines (fixed) | 64 KiB (Python's parser alone takes 100 lines of 64 KiB; llama-server's 8 KiB each) | 431 before the gate (API key, `Host`, `Origin`) reads it, and the connection closes |
 | images per request, `MK_MAX_IMAGES` | 32 | 400 |
 | pixels per image or video frame, `MK_IMAGE_MAX_PIXELS` | 100,000,000 | 400, checked from the header before decoding |
 | video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (128 s at 2 fps) | 400 as soon as the frame past it is decoded |
@@ -1086,7 +1087,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
   all requests together under about 6 GB of Python objects; ten bodies of 128 MB at once would be 30 GB.
 - **What the connection limits are for:** they keep the process alive, they do not keep a port open to strangers usable.
   The API key is checked once the headers have arrived, so anyone who can reach the port can hold connections up to
-  `MK_MAX_CONNECTIONS` until they time out.
+  `MK_MAX_CONNECTIONS` until they time out, each with at most 64 KiB of headers.
 - **Why the pixel limit:** without it, a 446 KB PNG declaring 12000 x 12000 pixels took 39 s and
   0.9 GB of server memory (decode, then 4,096 tokens encoded); a 20000 x 20000 one asks stb_image for ~2.4 GB. For
   video, ffmpeg does not decode frames past the limit plus 8 Mpx (its `-max_pixels`; the slack covers its decoders' row

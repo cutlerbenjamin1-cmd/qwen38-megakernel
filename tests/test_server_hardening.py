@@ -1215,6 +1215,51 @@ class TransportTests(_GateCase):
             self.assertEqual(got, {c: (kinds[path], k) for c, k in codes.items()}, path)
         self.assertEqual(srv.eng.calls, [])
 
+    def test_a_header_section_is_read_up_to_its_limit(self) -> None:
+        cap = self.mk.HEADER_MAX_BYTES
+        f, lines = io.BytesIO((b"X-Pad: " + b"p" * 64990 + b"\r\n") * 98), []
+        h = self.mk.HeaderLines(f, lines)
+        with self.assertRaises(self.mk.HeaderSectionTooLarge):
+            while h.readline(65537):  # (http.client.parse_headers' calls)
+                pass
+        self.assertLessEqual(f.tell(), cap + 1)  # (the line that passes it is read only up to the limit)
+        self.assertLessEqual(sum(map(len, lines)), cap)
+        f, lines = io.BytesIO(b"A: b\r\n" * 10 + b"\r\n"), []  # (a section under it: every line, as read)
+        h = self.mk.HeaderLines(f, lines)
+        while h.readline(65537) not in (b"\r\n", b""):
+            pass
+        self.assertEqual(lines, [b"A: b\r\n"] * 10 + [b"\r\n"])
+
+    def test_a_header_section_past_its_limit_is_a_431_before_the_gate(self) -> None:
+        # (Python's parser alone takes 100 lines of 64 KiB, 6.4 MB, held while it arrives and ~48 MB while parsed,
+        # before the API key is looked at)
+        srv, http_ = self.gated(api_key="k")
+        pad = b"".join(b"X-Pad-%d: %s\r\n" % (i, b"p" * 65000) for i in range(96))
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            req = (b"POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\n" % path.encode()) + pad + b"Content-Length: 2\r\n\r\n{}"
+            tracemalloc.start()
+            try:
+                out = http_.raw(req, timeout=20)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            head, _, body = out.partition(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 431 "), head[:200])
+            self.assertIn(b"Connection: close", head)
+            err = json.loads(body)
+            msg = err["error"]["message"]
+            self.assertIn(f"{self.mk.HEADER_MAX_BYTES:,} bytes", msg)
+            self.assertEqual(self.shape(path, body)[1], "invalid_request_error")
+            self.assertLess(peak, 4 << 20, path)  # (the server held at most the limit of it)
+        # a section near the limit (an SDK's is a few hundred bytes) is read and admitted as before
+        near = b"".join(b"X-Pad-%d: %s\r\n" % (i, b"p" * 1900) for i in range(32))
+        self.assertLess(len(near), self.mk.HEADER_MAX_BYTES - 1000)
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}).encode()
+        out = http_.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: k\r\n" + near +
+                        b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body), timeout=20)
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+        self.assertTrue(srv.eng.calls)
+
 
 # === special-token text in message content ===
 class _VocabEngine(base._ScriptEngine):

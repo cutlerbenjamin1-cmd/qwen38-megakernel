@@ -13,6 +13,10 @@ MAX_BODY_MB = 128  # MK_MAX_BODY_MB: request body (several screenshots as base64
 MAX_INFLIGHT_MB = 256  # MK_MAX_INFLIGHT_MB: request bodies in memory at once, all connections (at least MK_MAX_BODY_MB)
 MAX_CONNECTIONS = 256  # MK_MAX_CONNECTIONS: open connections (each holds a thread)
 REQUEST_TIMEOUT_S = 300  # MK_REQUEST_TIMEOUT_S: a request's headers and body arrive within this long of its first byte
+# a request's header section, all of its lines: past it a 431 before the gate (Host, Origin, API key) has seen it.
+# Python's parser bounds only each line (64 KiB) and their number (100): 6.4 MB a connection. llama-server's
+# cpp-httplib takes 8 KiB a line; clients send a few hundred bytes (SDKs, curl) to a few KB (a browser's cookies)
+HEADER_MAX_BYTES = 64 << 10
 FLT_MAX = 3.4028234663852886e38  # (the engine takes sampling values as fp32)
 WARN_KEYS, WARN_KEY_LEN, WARN_TEXT_LEN = 256, 128, 2000  # warn_once: its keys and texts can come from a request
 MAX_IMAGES = 32  # MK_MAX_IMAGES: images per request
