@@ -74,19 +74,7 @@ void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, 
     cudaDeviceProp prop; // (a build for several architectures runs on other GPUs too)
     CK(cudaGetDeviceProperties(&prop, cuda_dev));
     k << " gpu " << prop.name << " sm_" << prop.major << prop.minor << " " << prop.multiProcessorCount;
-    struct stat st{};
-    char rp[PATH_MAX];
-    if (!realpath(model_path.c_str(), rp)) snprintf(rp, sizeof rp, "%s", model_path.c_str());
-    stat(rp, &st);
-    const size_t edge = std::min<size_t>(file.size, (size_t) 4 << 20);
-    unsigned long long mh = wd_hash(file.base, edge);
-    mh = wd_hash(file.base + file.size - edge, edge, mh);
-#ifdef _WIN32
-    k << " model " << rp << " " << (long long) st.st_size << " " << (long long) st.st_mtime << ".0"
-#else
-    k << " model " << rp << " " << (long long) st.st_size << " " << (long long) st.st_mtim.tv_sec << "." << (long long) st.st_mtim.tv_nsec
-#endif
-      << " " << hex64(mh);
+    k << " model " << file_ident(model_path, file);
     k << " mtp " << mtp_desc; // (the MTP block's weights decide its KV slot; none: no slot)
     k << " ctx " << ctx << " kvq8 " << hb.kvq8 << " kvb";
     for (int w = 0; w < 2; w++)
@@ -96,7 +84,7 @@ void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, 
     // environment: every MK_* setting except those that only change decode, logging, timing or the load path, and no
     // variable whose name marks a secret
     static const char * const skip[] = {"MK_STATE", "MK_POLICY", "MK_PROFILE", "MK_SPEC_LOG", "MK_MEMLOG", "MK_LOADLOG", "MK_LOAD_",
-                                        "MK_WDIGEST", "MK_WATCHDOG", "MK_CK_SLOTS", "MK_BENCH", "MK_STACK_LIMIT",
+                                        "MK_WDIGEST", "MK_WATCHDOG", "MK_CK_SLOTS", "MK_STACK_LIMIT",
                                         "MK_RESERVE_EARLY", "MK_VRAM_", // (device memory placement / load checks)
                                         "MK_GSB",                     // (gsync bench: decode only)
                                         "MK_K1=", "MK_K2=", "MK_K6=", "MK_DATTN=", "MK_PF_GLU_MIX", "MK_K8_NT", "MK_ATTN=",
@@ -289,7 +277,7 @@ bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, 
     // MK_STATE_WARM_MS (default 1000; 0: off): GPU warm-up before the decode (st_warm)
     const double wms = getenv("MK_STATE_WARM_MS") ? atof(getenv("MK_STATE_WARM_MS")) : 1000.0;
     if (wms > 0) {
-        mkl::st_warm(nsm * 4, (unsigned long long) (wms * 1e6));
+        mkl::st_warm(nsm * 4, (unsigned long long) (std::min(wms, 1e12) * 1e6)); // (ns; 1e12 ms: in range, never reached)
         CK(cudaGetLastError());
         CK(cudaDeviceSynchronize());
     }
