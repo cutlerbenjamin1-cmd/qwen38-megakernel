@@ -16,7 +16,8 @@
 #                       requests for other names get a 403 (DNS rebinding)
 #   MK_CORS_ORIGINS     web origins whose pages may call the server (comma-separated, e.g. http://localhost:5173):
 #                       requests from pages of other origins get a 403
-#   MK_API_KEY          require this key on every request but /health (clients send it as their API key); default none
+#   MK_API_KEY          require this key on every request but GET / HEAD /health (clients send it as their API key);
+#                       default none
 #   MK_DRAFT            MTP drafts per cycle (default 7)
 #   MK_EXACT_REUSE=0    turn exact reuse off: a reused prompt then appends the previous reply instead of re-prefilling it
 #                       (faster follow-up turns, but not bit-identical to the same request sent fresh)
@@ -31,9 +32,9 @@
 #   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off): denser ones re-read less
 #                       after an edit of a long prompt (the pool holds MK_CK_SLOTS of them, default 8)
 #   MK_PF_CAP           prefill chunk tokens (default 2048; 1024 above 96k context: 0.34 GB less VRAM, prefill ~0.2-0.45% slower)
-#   MK_KV, MK_KV_WIN    low-bit KV cache (opt-in), preset D': MK_KV='K*=6,V*=5,*16=8' MK_KV_WIN=2048 (6-bit K, 5-bit V,
-#                       8-bit MTP layer and recent window: ~1.0 GB less VRAM at 120k, ~162k context in the same VRAM,
-#                       up to 262,144 tokens on 24 GB; near-lossless, see README)
+#   MK_KV, MK_KV_WIN    low-bit KV cache (opt-in), preset D: MK_KV='K*=6,V*=5' MK_KV_WIN=2048 (6-bit K, 5-bit V, the
+#                       recent window at 8 bits: ~1.1 GB less VRAM at 120k, up to 262,144 tokens on 24 GB; near-lossless,
+#                       see README; the other presets: docs/CONFIGURATION.md)
 #   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
 #   MK_WATCHDOG_SPIN=0  the engine's waits for the GPU sleep instead of spinning: frees the CPU core they hold at 100%
 #                       while it generates (6-8% of one core instead, decode ~0.2% slower; docs/CONFIGURATION.md)
@@ -48,7 +49,8 @@
 #                       1.0 / 0.95 / 20 / 0); values a request sends win
 #   MK_CONTENT_SPECIALS special-token text (<|im_end|>, ...) inside messages: text (default: tokenized as text, so content
 #                       cannot forge turns) or parse (as the special tokens, as llama-server does)
-#   MK_REASONING_FORMAT auto (default: the thinking as reasoning_content), none (left in the content), deepseek-legacy
+#   MK_REASONING_FORMAT auto (default) or deepseek (the thinking as reasoning_content), none (left in the content),
+#                       deepseek-legacy
 #   MK_MAX_BODY_MB, MK_MAX_IMAGES, MK_IMAGE_MAX_PIXELS, MK_MAX_VIDEO_FRAMES
 #                       request limits: body size (default 128 MB), images per request (32), pixels per image
 #                       (100,000,000; checked before decoding), video frames per request (256)
@@ -64,6 +66,9 @@ PORT="${1:-8080}"
 CTX="${2:-120000}"
 MODEL="${MK_MODEL:-$HOME/models/Qwen3.8-27B-UD-Q4_K_XL.gguf}"
 PY="${MK_PYTHON:-python3}"
+case "$PORT$CTX${MK_DRAFT:-7}" in
+    *[!0-9]*) echo "the port, the context and MK_DRAFT must be whole numbers: \"$PORT\" \"$CTX\" \"${MK_DRAFT:-7}\"" >&2; exit 2 ;;
+esac
 [ -f "$HERE/libqwen38mk.so" ] || { echo "missing $HERE/libqwen38mk.so: run make (see README)" >&2; exit 1; }
 [ -f "$MODEL" ] || { echo "missing model $MODEL (set MK_MODEL)" >&2; exit 1; }
 if [ "$CTX" -gt 96000 ]; then export MK_PF_CAP="${MK_PF_CAP:-1024}"; fi
