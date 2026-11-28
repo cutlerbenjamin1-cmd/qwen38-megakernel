@@ -102,6 +102,10 @@ class GateUnitTests(unittest.TestCase):
                   "localhost evil.example", "evil.example@localhost", "localhost@evil.example", ""):
             self.refused(g, Host=h)
         self.assertIn("more than one Host", self.refused(g, Host=["localhost", "evil.example"]))
+        # (a value loses its spaces and tabs only, as Transfer-Encoding's and Content-Length's do)
+        self.ok(g, Host="localhost \t")
+        for h in ("localhost\x0b", "localhost\x0c", "\xa0localhost", "localhost\x1f", "localhost\x85"):
+            self.assertIn("bad Host header", self.refused(g, Host=h), repr(h))
         # --host's own name, --allow-host names, '*'
         self.ok(self.mk.Gate("MyBox.lan"), Host="mybox.lan:18151")
         g = self.mk.Gate("0.0.0.0", allow_hosts=["Box.Example", "other"])
@@ -164,6 +168,17 @@ class GateUnitTests(unittest.TestCase):
         self.assertFalse(ok("/props", "GET"))
         self.assertTrue(self.mk.Gate().authorized("POST", "/v1/messages", _headers()))  # (no key: authorized)
         self.assertTrue(self.mk.Gate(api_key="").authorized("POST", "/v1/messages", _headers()))
+        # a configured key loses its surrounding spaces as a client's does (`set MK_API_KEY=s3cret ` in a .bat matched
+        # no client); one of spaces only still matches none: it does not turn the key off
+        g = self.mk.Gate(api_key=" s3cret\t ")
+        self.assertTrue(ok(Authorization="Bearer s3cret"))
+        self.assertTrue(ok(x_api_key="s3cret"))
+        self.assertFalse(ok(x_api_key="s3cre"))
+        g = self.mk.Gate(api_key="   ")
+        self.assertIsNotNone(g.api_key)
+        for h in ({}, {"x_api_key": "   "}, {"Authorization": "Bearer    "}, {"x_api_key": "x"}):
+            self.assertFalse(ok(**h), h)
+        self.assertTrue(ok("/health", "GET"))
 
     def test_bad_lists(self) -> None:
         for bad in ("*", "localhost:5173", "http://", "http://x/y", "http://x:70000"):

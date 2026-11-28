@@ -68,7 +68,8 @@ class Gate:
     API key (--api-key): every request but a GET / HEAD of /health and CORS preflights must carry it (authorized)."""
 
     def __init__(self, host="127.0.0.1", allow_hosts=(), cors_origins=(), api_key=None):
-        self.api_key = api_key.encode() if api_key else None
+        # (stripped as a client's is, `set MK_API_KEY=abc ` in a .bat matched none; a key of spaces only matches none)
+        self.api_key = (api_key.strip() or api_key).encode() if api_key else None
         names = [h.strip().lower().rstrip(".") for h in allow_hosts if h.strip()]
         self.any_host = "*" in names
         self.hosts = {"localhost"} | {h for h in names if h != "*"}
@@ -93,10 +94,11 @@ class Gate:
         hosts, auth = headers.get_all("Host") or [], None
         if len(hosts) > 1:
             return "more than one Host header", None
-        if hosts:
-            m = AUTHORITY_RE.fullmatch(hosts[0].strip())
+        if hosts:  # (its spaces and tabs only, as Transfer-Encoding's and Content-Length's: a VT or a NBSP is no Host)
+            value = hosts[0].strip(" \t")
+            m = AUTHORITY_RE.fullmatch(value)
             if not m:
-                return f"bad Host header {hosts[0].strip()[:100]!r}", None
+                return f"bad Host header {value[:100]!r}", None
             name = m.group(1).lower().rstrip(".")
             auth = name, int(m.group(2)) if m.group(2) else None
             if not (self.any_host or is_ip(name) or name in self.hosts):
