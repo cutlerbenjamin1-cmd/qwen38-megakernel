@@ -1337,6 +1337,36 @@ class TransportTests(_GateCase):
             with srv.lock:  # (the request is over: the engine is free)
                 pass
 
+    def test_the_stdlibs_errors_are_json_and_no_version_is_shown(self) -> None:
+        # (Python's HTML error page, and a Server header naming its exact version)
+        srv, http_ = self.serve(base._ScriptEngine(["ok"]))
+        many = b"".join(b"X-%d: y\r\n" % i for i in range(101))
+        for req, code, kind in (
+                (b"PUT /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n", 501, ("llama", "not_supported")),
+                (b"DELETE /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n", 501, ("anthropic", "api_error")),
+                (b"GET /health HTTP/1.1\r\n" + many + b"\r\n", 431, ("llama", "invalid_request_error")),
+                (b"GET /v1/responses HTTP/1.1\r\nX: " + b"y" * 70000 + b"\r\n\r\n", 431,
+                 ("responses", "invalid_request_error")),
+                (b"GET /" + b"p" * 70000 + b" HTTP/1.1\r\n\r\n", 414, ("llama", "invalid_request_error"))):
+            out = http_.raw(req, timeout=10)
+            head, _, body = out.partition(b"\r\n\r\n")
+            path = req.split(b" ")[1].decode() if len(req.split(b" ")[1]) < 100 else ""
+            self.assertTrue(head.startswith(b"HTTP/1.1 %d " % code), (req[:40], head[:200]))
+            self.assertIn(b"Content-Type: application/json", head)
+            self.assertIn(b"Connection: close", head)
+            self.assertIn(b"\r\nServer: mk-server\r\n", head + b"\r\n")
+            self.assertEqual(self.shape(path, body), kind, req[:40])
+        # a request line without a valid HTTP/1.x version: the stdlib answers HTTP/0.9's way, the body alone
+        for req, code, kind in ((b"GET /health HTTP/9.9\r\n\r\n", 505, "not_supported"),
+                                (b"GET /health HTTP/x\r\n\r\n", 400, "invalid_request_error"),
+                                (b"what\r\n\r\n", 400, "invalid_request_error")):
+            err = json.loads(http_.raw(req, timeout=10))["error"]
+            self.assertEqual((err["code"], err["type"]), (code, kind), req)
+        out = http_.raw(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        self.assertIn(b"\r\nServer: mk-server\r\n", out)
+        self.assertNotIn(b"Python", out)
+        self.assertEqual(srv.eng.calls, [])
+
 
 # === special-token text in message content ===
 class _VocabEngine(base._ScriptEngine):

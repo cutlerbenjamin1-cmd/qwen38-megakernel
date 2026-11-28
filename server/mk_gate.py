@@ -261,13 +261,26 @@ class GatedHandler(BaseHTTPRequestHandler):
     is answered with Connection: close and the connection closes, so that the body is not taken for the next request
     (behind a proxy: a smuggled one)."""
     protocol_version = "HTTP/1.1"
+    server_version = "mk-server"  # (the Server header, without the stdlib's Python version: version_string)
     cors = None  # the request's admitted Origin: CORS headers on the response
     admitted = None  # the gate's verdict on the request (None: not asked yet)
     BODY_METHODS = ("POST",)  # the methods whose handlers read the request body
     unread = False  # the request has a body its handler does not read: the response closes the connection
+    path = ""  # the request's target ("" until its request line is parsed)
 
     def log_message(self, *a):
         pass
+
+    def version_string(self):
+        return self.server_version
+
+    def send_error(self, code, message=None, explain=None):
+        """the stdlib's own errors (a malformed request line 400, one over 64 KiB 414, a header line over 64 KiB or more
+        than 100 of them 431, a method without a handler 501, HTTP/2 or later 505) as the server's other refusals:
+        JSON (refuse), not Python's HTML page"""
+        code, text = int(code), message or self.responses.get(code, ("error",))[0]  # (code: an HTTPStatus)
+        self.refuse(code, f"{text}: {explain}" if explain else text,
+                    "invalid_request_error" if code < 500 else "not_supported")
 
     def setup(self):
         super().setup()
@@ -281,7 +294,7 @@ class GatedHandler(BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self.cors = self.admitted = None
-        self.unread = False
+        self.unread, self.path = False, ""
         super().handle_one_request()
         self.reader.done()
 
@@ -331,7 +344,7 @@ class GatedHandler(BaseHTTPRequestHandler):
     def refuse(self, code, message, kind="invalid_request_error", headers=()):
         """answers the request with an error before its body is read and closes the connection: logged, the body in the
         shape of the API of its path (error_object: the path is known from the request line), none for a HEAD"""
-        path = getattr(self, "path", "").split("?")[0]
+        path = self.path.split("?")[0]
         log(f"{one_line(self.command or '', 40)} {one_line(path, 200)} -> {code}: {one_line(message)}")
         data = json.dumps(error_object(path, code, message, kind)).encode()
         self.send_response(code)
