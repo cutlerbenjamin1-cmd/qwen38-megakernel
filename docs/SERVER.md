@@ -671,7 +671,7 @@ Qwen3.8 thinks before it answers unless told not to. The controls, strongest fir
 |---|---|
 | `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given |
 | Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled` or absent: off |
-| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | `none` turns thinking off, as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template |
+| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | `none` turns thinking off, as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one (Qwen's original template answers `high` with a 400: [Chat template](#chat-template)) |
 | Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them |
 | `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others are refused at startup) |
 | nothing | the template's default: Unsloth's Qwen3.8 template thinks, at `xhigh`, its highest effort (it knows `low`, `medium` and `xhigh`, and reads `high` as `xhigh`) |
@@ -724,9 +724,10 @@ stream's events encode.
 Handled by the server: llama-server's `return_progress` (a stream gets `prompt_progress` chunks while the prompt is
 processed: `{"total", "cache", "processed", "time_ms"}` with a `{"role": "assistant", "content": null}` delta, at the
 start, about every 0.5 s and at the end, as llama-server's web UI shows them), `timings_per_token` (a stream's chunks
-carry the `timings` so far) and `t_max_predict_ms` (past it, the reply ends at the next token with a newline,
-`finish_reason` "length", as in llama-server). Accepted without effect on the output: `user`, `metadata`, `store`,
-`cache_prompt` (the cache is always used), `stream_options`, llama-server's `n_keep` / `n_discard` (there is no context
+carry the `timings` so far), `t_max_predict_ms` (past it, the reply ends at the next token with a newline,
+`finish_reason` "length", as in llama-server) and `stream_options.include_usage` (a stream's last chunk carries the
+`usage`, as OpenAI's). Accepted without effect on the output: `user`, `metadata`, `store`,
+`cache_prompt` (the cache is always used), llama-server's `n_keep` / `n_discard` (there is no context
 shift: a prompt too long for the context is a 400), `response_fields` / `return_tokens` (they shape llama-server's
 `/completion` replies only), `n_cache_reuse`, `sse_ping_interval`, `verbose`, and other bookkeeping fields.
 
