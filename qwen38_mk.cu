@@ -3237,18 +3237,15 @@ constexpr int AQX_CP = 2, AQX_VH = 2;
 // biased bytes (n = q + 2^(bits-1), the scale unchanged; which warps expand and convert which tile in which interval:
 // the MIX ring prologue below), so the MMA path is the q8 one for every tile and the partials equal attn_core_t's for
 // every MK_KV format.
-// T >= 6 (both forms): 6 T > 32 query rows do not fit shared memory, so the items run twice, over query
-// heads 0-2 and 3-5 of each kv head (HG = 3, partial rows ho T ..); the second pass re-reads K / V (MIX: and re-expands
-// the low-bit tiles) and skips the K / V store (the first pass of the same item, in the same block, wrote those rows, the
-// MK_KV_WIN ring's q8 copies included). Per-row arithmetic is unchanged.
+// T <= 5 (6 T <= 32 query rows: one 32-row softmax tile; attn_core runs T > 5 on attn_core_w48).
 // I8 (attn_core_q8i, all-q8 slots with MK_ATT_I8): int8 q rows (sQ's place) and S = aq_i8_s; the fp16 form's copy
 // schedule (copies issued early by the S warps are slower).
 template <int T, bool MIX = false, bool I8 = false>
 __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n, int b0 = 0) { // b0: att_rank
     static_assert(!(MIX && I8), "int8 Q.K^T: all-q8 slots only");
     uint8_t * const sm = smem;
-    constexpr int HG = T > 5 ? 3 : 6; // query heads per pass
-    constexpr int R = HG * T;
+    static_assert(T <= 5, "attn_core_q8_t: T <= 5 (attn_core_w48 above)");
+    constexpr int R = 6 * T;
     constexpr int MT = (R + 15) / 16; // 16-row MMA tiles of query rows
     constexpr int TP = ATP;
     constexpr int LDH = HD + 8;
@@ -3283,7 +3280,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
     const int wsr = MIX ? kv_ws(L_ctx) : 0, wsm = MIX ? kv_wsm(wsr) : 0;
     const KvFmt kf = MIX ? kv_fmt(slot) : KvFmt{8, 8, 0, 0}; // per-slot formats, once per launch (kv_ring_tile per item)
 
-    for (int ho = 0; ho < 6; ho += HG) // (T <= 5: one pass, ho = 0)
     for (int item = att_rank(b0); item < NKV * nch; item += gridDim.x) {
         const int g = item / nch, c = item % nch;
         int c0, c1;
@@ -3389,7 +3385,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
         for (int k2 = 0; k2 < 2; k2++) {
             if (k2 >= MT) continue;
             const int r = min(warp + 16 * k2, R - 1);
-            load8(qb + (r % T) * QG + (g * 6 + ho + r / T) * 512 + lane * 8, qv[k2]);
+            load8(qb + (r % T) * QG + (g * 6 + r / T) * 512 + lane * 8, qv[k2]);
         }
         load8_ro(W.qn + lane * 8, qw);
         constexpr bool RT1 = 16 % T == 0; // (attn_core_t's: one RoPE row per warp; k2 >= MT: rows no MMA tile reads)
@@ -3446,7 +3442,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 }
             }
         }
-        const int pn0 = max(c0, n), np = ho ? 0 : min(c1, n + T) - pn0; // (the first head-group pass stores)
+        const int pn0 = max(c0, n), np = min(c1, n + T) - pn0;
         for (int j = NW - 1 - warp; j < 2 * np; j += NW) { // attn_core_t's K / V row jobs
             const bool vr = j >= np;
             const int pp = pn0 + (vr ? j - np : j), t = pp - n;
@@ -3770,18 +3766,18 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             for (int i = 0; i < MT; i++) {
                 const int r0 = 16 * i + g8, d0 = 32 * wn + 8 * tig;
                 if (r0 < R) {
-                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + ho * T + r0) * 256 + d0);
+                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + r0) * 256 + d0);
                     o[0] = make_float4(acc[i][0][0], acc[i][1][0], acc[i][2][0], acc[i][3][0]);
                     o[1] = make_float4(acc[i][0][1], acc[i][1][1], acc[i][2][1], acc[i][3][1]);
                 }
                 if (r0 + 8 < R) {
-                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + ho * T + r0 + 8) * 256 + d0);
+                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + r0 + 8) * 256 + d0);
                     o[0] = make_float4(acc[i][0][2], acc[i][1][2], acc[i][2][2], acc[i][3][2]);
                     o[1] = make_float4(acc[i][0][3], acc[i][1][3], acc[i][2][3], acc[i][3][3]);
                 }
             }
         }
-        if (tid < R) cB.aml[item * AR + ho * T + tid] = make_float2(sM(tid), sL(tid));
+        if (tid < R) cB.aml[item * AR + tid] = make_float2(sM(tid), sL(tid));
         __syncthreads();
     }
 }
@@ -3809,7 +3805,7 @@ __device__ __noinline__ void attn_core_ti(const LayerW & W, int slot, int n, int
 #endif
 
 // T >= 6: decode attention over all R = 6 T <= 48 query rows of a kv head in ONE pass, so K / V are read
-// once (attn_core_q8_t's two head-group passes read them twice). Shared memory: 48-row sQ, sS,
+// once (32-row tiles would need two passes over query heads 0-2 / 3-5, each reading them). Shared memory: 48-row sQ, sS,
 // sP, 3 K and 3 V stages (99,072 B): V(t) is issued in interval t (not t - 1), lands by the end of t + 1, read in t + 2. MIX:
 // attn_core_q8_t's two warp groups in the same stages, the low-bit tiles expanded in place to the biased bytes the MIX
 // conversions take (xm / sub; the schedule: the MIX ring prologue below). The softmax warps take 12 rows each (two
