@@ -217,6 +217,13 @@ def gpu_info():
         return ""
 
 
+def recorded_env():
+    """the MK_* environment results.json records, sorted, without any variable whose name marks a secret: KEY, TOKEN,
+    SECRET, PASS or PASSWORD as one of its _-separated words (MK_API_KEY, MK_CLIENT_KEY; exactness.py's rule)"""
+    secret = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"}
+    return {k: v for k, v in sorted(os.environ.items()) if k.startswith("MK_") and not secret & set(k.upper().split("_"))}
+
+
 def main():
     ap = argparse.ArgumentParser(description=DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter)
     dv = os.path.join(HERE, "draft_vocab_32k.bin")
@@ -264,7 +271,7 @@ def main():
                 f.write(long_text(a.long_chars))
     order = schedule(grid, a.rounds)
     info = {"gpu_before": gpu_info(), "model": os.path.basename(a.model), "draft": a.draft, "n": a.n, "ctx": a.ctx, "kv": a.kv,
-            "env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("MK_") and k != "MK_API_KEY"}}
+            "env": recorded_env()}
     build = os.path.join(HERE, "BUILD_INFO.txt")
     if os.path.isfile(build):
         with open(build, encoding="utf-8-sig", errors="replace") as f:

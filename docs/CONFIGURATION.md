@@ -416,7 +416,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts), t
 |---|---|---|---|---|
 | `MK_SLOT_RESERVE_MIB` | `1536` | device memory left free when the slots take the most context that fits (`-c 0`), for the prefill and the runtime | - | option |
 | `MK_SLOT_SPILL` | `0` | `1`: no check that the slots fit in the free device memory (plus the memory pool's unused reserve) before they are allocated. Without it a `-c` that does not fit is refused at once, naming what it needs and what is free; with it a Windows / WSL2 driver's CUDA sysmem fallback (on by default) puts the rest in system memory (charged to Windows commit; the KV cache is then read over PCIe) | same | option |
-| `MK_SLOT_CK` | `2` | DeltaNet checkpoints per slot (where a slot's next prompt resumes when it diverges inside the slot's sequence), in pinned host memory: when that runs out, a slot keeps fewer, with a warning | same with exact reuse | option |
+| `MK_SLOT_CK` | `2` | DeltaNet checkpoints per slot (1-64; where a slot's next prompt resumes when it diverges inside the slot's sequence), in pinned host memory: when that runs out, a slot keeps fewer, with a warning | same with exact reuse | option |
 | `MK_PAR_RMAX` | unset | a value up to 8: batched slot passes of 8 rows (the verify pass's width) instead of the build's `MK_PAR_RMAX` (16). The engine prints which it runs at load (`parallel slots: batched passes of ...`) | same | debug |
 
 ### Memory and host store
@@ -635,10 +635,14 @@ Exit codes: 1 for an error the engine reports (bad arguments, a prompt over the 
 A `--state-dir` file is keyed by the binary, the GPU (name, compute capability, SM count), the model file, the context,
 the KV formats, the prompt, and every `MK_*` variable in the environment except those that only change decode,
 logging, timing or the load path: names starting with `MK_STATE`, `MK_POLICY`, `MK_PROFILE`, `MK_SPEC_LOG`,
-`MK_MEMLOG`, `MK_LOADLOG`, `MK_LOAD_`, `MK_WDIGEST`, `MK_WATCHDOG`, `MK_CK_SLOTS`, `MK_BENCH`, `MK_STACK_LIMIT`,
+`MK_MEMLOG`, `MK_LOADLOG`, `MK_LOAD_`, `MK_WDIGEST`, `MK_WATCHDOG`, `MK_CK_SLOTS`, `MK_STACK_LIMIT`,
 `MK_RESERVE_EARLY`, `MK_VRAM_`, `MK_GSB`, `MK_PF_PROFILE`, `MK_PF_GAPS`, `MK_PF_SYNC`, `MK_CK_DEVICE`, `MK_STORE_`,
-`MK_SLOT_RESERVE`, `MK_CUDAMALLOC`, `MK_VERBOSE`, `MK_AGENTS`, and the former `MK_K1`, `MK_K2`, `MK_K6`. Any other change
-saves a new file instead of restoring a stale one.
+`MK_SLOT_RESERVE`, `MK_CUDAMALLOC`, `MK_VERBOSE`, `MK_AGENTS`, and the former `MK_K1`, `MK_K2`, `MK_K6`, `MK_DATTN`,
+`MK_PF_GLU_MIX`, `MK_K8_NT`, `MK_ATTN`, `MK_ATTN_SPLIT`, `MK_ATTN_PV16`; nor any variable whose name marks a secret
+(`KEY`, `TOKEN`, `SECRET`, `PASS` or `PASSWORD` as one of the `_`-separated words of its name, as `MK_API_KEY` and
+`MK_CLIENT_KEY`: the key is stored in the file in clear text). Any other change saves a new file instead of restoring a
+stale one. A file is on the disk before it takes its name (on Linux readable by its owner only: `0600`, a new directory
+`0700`), and one whose contents fail their checksum (a crash during a save) is a miss: it is saved again.
 
 ## Tools and benchmarks
 
@@ -729,7 +733,7 @@ code:
 | `MK_LANE_OUT` | macro in `lanes.cu`: a scope guard that leaves the engine's own sequence live again when a slot call returns |
 | `MK_STR`, `MK_STR2` | stringify helpers |
 | `MTP_KVC` | derived: not `MK_KV_EMU` (the K / V-only MTP catch-up rows are compiled in) |
-| `MK_STATE`, `MK_LOAD_`, `MK_BENCH` | prefixes in the state-file key's list of ignored variables (`MK_STATE_WARM_MS`, the `MK_LOAD_*` family). No variable named `MK_BENCH...` is read anywhere |
+| `MK_STATE`, `MK_LOAD_` | prefixes in the state-file key's list of ignored variables (`MK_STATE_WARM_MS`, the `MK_LOAD_*` family) |
 | `environ` | a Windows compatibility name (`compat_win32.h`) |
 | `_CRT_SECURE_NO_WARNINGS`, `_CRT_NONSTDC_NO_WARNINGS` | MSVC warning switches in `build.ps1` |
 | `NVFLAGS`, `VISION_INC`, `VISION_LIBS`, `VIT_OBJ`, `VIT_DEF` | Makefile internals ([Make and build.ps1 variables](#make-and-buildps1-variables)) |

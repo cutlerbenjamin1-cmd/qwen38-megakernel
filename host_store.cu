@@ -161,7 +161,7 @@ void MKEngine::Impl::book_set(const Book & k) {
 }
 
 void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
-    if (dv_in.empty()) return;
+    if (dv_in.empty() || dv_frozen) return; // (parallel slots: the base list for every sequence, as in dv_add)
     dv_truncate(dv_base);
     for (size_t i = dv_base; i < ids.size(); i++) {
         dv_in[ids[i]] = 1;
@@ -332,6 +332,8 @@ void MKEngine::kv_sizes(size_t * per_token, size_t * rings, size_t * state, size
 bool MKEngine::side_begin() {
     Impl & I = *p_;
     if (I.sw_on) throw std::runtime_error("side_begin: a side request is already running");
+    // (a slot call swaps a lane's rows and checkpoints in, which the side request would keep aside as its own)
+    if (!I.lanes.empty()) throw std::runtime_error("side_begin: parallel slots are open");
     const auto t0 = std::chrono::steady_clock::now();
     I.hs_quiesce();
     I.sw_book = I.book_get();

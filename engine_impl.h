@@ -751,7 +751,8 @@ struct MKEngine::Impl {
     // n0 < P <= hend, `exact` as it is (saved by a side scan), every other one moved down onto the DeltaNet scan's
     // 32-token grid from its chunk's start; ascending, without duplicates or existing checkpoints, at most stg_n per
     // chunk (one less with `exact`, whose side scan may need a staging slot; dropping the earliest).
-    // pins: pin requests (pin_req) to save too, never dropped; *vpin marks their positions in the result.
+    // pins: pin requests (pin_req) to save too, dropped only from a chunk that has nothing else left to drop; *vpin marks
+    // their positions in the result.
     std::vector<int> ck_positions(const std::vector<int> & cks, int exact, int n0, int hend, const std::vector<int> & pins = {},
                                   std::vector<char> * vpin = nullptr);
 
@@ -790,7 +791,8 @@ struct MKEngine::Impl {
     void st_name(const std::vector<int> & head, std::string & path, std::string & key);
     // the device regions of the state after a batched prefill of 0 .. hend - 1 (pointer, bytes), in file order
     std::vector<std::pair<char *, size_t>> st_regions(int hend);
-    // file: magic "MKSTATE1" | u64 key bytes | key | u64 hend | u64 regions | u64 bytes of each region | the regions' bytes
+    // file: magic "MKSTATE2" | u64 key bytes | key | u64 hend | u64 regions | u64 bytes of each region | the regions' bytes |
+    // u64 checksum of the regions' bytes (verified before any reaches the device; written durably before the rename)
     void st_save(const std::string & path, const std::string & key, int hend);
     bool st_load(const std::string & path, const std::string & key, int hend);
     // ---- conversation state in host memory (MKEngine::side_begin / park) ----
