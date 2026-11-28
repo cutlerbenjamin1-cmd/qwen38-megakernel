@@ -806,7 +806,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
     {"type": "input_video", "input_video": {"data": "'"$VID"'"}}]}]}'
 ```
 
-- **Frames:** ffmpeg decodes the clip (written to a temporary file, read with the file protocol only) through its `fps`
+- **Frames:** ffmpeg decodes the clip (written to a temporary file, `mkvideo*` in the system's temporary folder, read
+  with the file protocol only, and removed after the decode; a server killed during one leaves it there) through its `fps`
   filter at `--video-fps` [2, Qwen3-VL's: Hugging Face's video processor samples 2 fps, as llama.cpp does for this
   projector] into RGB24 (`-vf fps=2.000000 -pix_fmt rgb24`), read as a PPM stream so that no ffprobe is needed: frame k
   is the one at k / fps seconds. Each frame is resized like an image (the pixels libmtmd gives a frame of that size);

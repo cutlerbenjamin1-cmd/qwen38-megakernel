@@ -38,7 +38,7 @@ class Vision:
                 raise RuntimeError("image encode: the image was freed")
             if self.encode_s is None:
                 if L.mkv_image_encode(self.v.ctx, self.h) != 0:
-                    raise RuntimeError(f"image encode: {L.mkv_last_error().decode()}")
+                    raise RuntimeError(f"image encode: {L.mkv_last_error().decode(errors='replace')}")
                 self.encode_s = L.mkv_image_encode_ms(self.h) / 1e3
             return L.mkv_image_rows(self.h)
 
@@ -90,7 +90,7 @@ class Vision:
         p.n_threads, p.min_tokens, p.max_tokens, p.backend = threads, min_tokens, max_tokens, Vision.BACKENDS[backend]
         self.ctx = L.mkv_new(mmproj.encode(), model.encode(), p)
         if not self.ctx:
-            raise RuntimeError(f"vision: {L.mkv_last_error().decode()}")
+            raise RuntimeError(f"vision: {L.mkv_last_error().decode(errors='replace')}")
         self.n_embd = L.mkv_n_embd(self.ctx)
         self.n_threads = L.mkv_n_threads(self.ctx)
         self.backend = {1: "libmtmd", 2: "vit_cpu"}.get(L.mkv_backend(self.ctx), "?")
@@ -107,7 +107,7 @@ class Vision:
         if im is None:
             h = self.L.mkv_image_load(self.ctx, data, len(data))
             if not h:
-                raise BadRequest(f"image: {self.L.mkv_last_error().decode()}")
+                raise BadRequest(f"image: {self.L.mkv_last_error().decode(errors='replace')}")
             im = Vision.Image(self, h, key)
         self.cache[key] = im
         im.pins += 1
@@ -138,7 +138,7 @@ class Vision:
                     n += 2 if b else 1
                     hd = self.L.mkv_frames_load(self.ctx, a, b[2] if b else None, w, h, max_tokens)
                     if not hd:
-                        raise BadRequest(f"video frame: {self.L.mkv_last_error().decode()}")
+                        raise BadRequest(f"video frame: {self.L.mkv_last_error().decode(errors='replace')}")
                     parts.append(Vision.Image(self, hd, f"{key}/{len(parts)}"))
                     tokens += parts[-1].n
                     if gone is not None and gone():
@@ -183,7 +183,10 @@ class Vision:
                + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
         hd = self.L.mkv_image_load(self.ctx, png, len(png))
         if not hd or self.L.mkv_image_encode(self.ctx, hd) != 0:
-            raise RuntimeError(f"vision warm-up: {self.L.mkv_last_error().decode()}")
+            err = self.L.mkv_last_error().decode(errors="replace")
+            if hd:
+                self.L.mkv_image_free(hd)
+            raise RuntimeError(f"vision warm-up: {err}")
         self.L.mkv_image_free(hd)
 
 
@@ -378,8 +381,8 @@ class VideoDecoder:
             try:
                 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            except OSError as e:
-                raise BadRequest(f"video: cannot run ffmpeg ({e})")
+            except OSError as e:  # (its reason only: str(e) names the server's ffmpeg path)
+                raise BadRequest(f"video: cannot run ffmpeg ({e.strerror or type(e).__name__})")
             err = bytearray()
 
             def drain():  # (stderr in a thread: a chatty ffmpeg must not block on a full pipe)
@@ -432,6 +435,6 @@ class VideoDecoder:
             if fmt and n == 0:  # (-format_whitelist: a manifest, a playlist, another container)
                 raise BadRequest(f"video: {fmt[1][:40]} input is refused (the containers read: "
                                  f"{self.FORMATS.replace(',', ', ')})")
-            if n == 0:
-                msg = err.decode(errors="replace").strip().splitlines()
+            if n == 0:  # (ffmpeg's last line; the temporary file as "input": ffmpeg <= 6.0 names it in full)
+                msg = err.decode(errors="replace").replace(path, "input").replace(d, ".").strip().splitlines()
                 raise BadRequest("video: no frames decoded" + (f" ({msg[-1][:300]})" if msg else ""))

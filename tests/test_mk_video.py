@@ -109,6 +109,22 @@ class _FakeProc:
         return self.returncode
 
 
+class _HangingProc(_FakeProc):
+    """a fake ffmpeg that writes one frame, then nothing until it is killed (its stdout ends then)"""
+
+    def __init__(self):
+        r, self.w = os.pipe()
+        os.write(self.w, _ppm(2, 2))
+        super().__init__(b"", code=None)
+        self.stdout = os.fdopen(r, "rb")
+
+    def kill(self):
+        self.killed, self.returncode = True, -9
+        if self.w is not None:
+            os.close(self.w)
+            self.w = None
+
+
 class VideoDecoderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -165,6 +181,38 @@ class VideoDecoderTests(unittest.TestCase):
         with self.assertRaises(mk.BadRequest) as cm:
             self._frames(_FakeProc(b"garbage!"))
         self.assertIn("bad frame stream", str(cm.exception))
+
+    def test_a_decode_over_the_time_limit_is_killed_and_a_400(self) -> None:
+        mk, proc, out, cmds = self.mk, _HangingProc(), {}, []
+
+        def run():
+            try:
+                with mock.patch.object(mk.subprocess, "Popen", side_effect=lambda cmd, **kw: cmds.append(cmd) or proc):
+                    out["frames"] = list(mk.VideoDecoder("ffmpeg").frames(b"video", 4.0, 10, timeout=0.2))
+            except mk.BadRequest as e:
+                out["error"] = str(e)
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(10)
+        if th.is_alive():
+            proc.kill()  # (lets it end)
+            self.fail("the decode's time limit did not stop ffmpeg")
+        self.assertEqual((out, proc.killed), ({"error": "video: decoding took over 0.2 s"}, True))
+        self.assertFalse(os.path.exists(os.path.dirname(cmds[0][cmds[0].index("-i") + 1])))  # (the clip's copy is gone)
+
+    def test_ffmpegs_errors_name_no_server_path(self) -> None:
+        mk = self.mk
+
+        def popen(cmd, **kw):  # (ffmpeg <= 6.0 ends a failed open with the input's path)
+            return _FakeProc(b"", (cmd[cmd.index("-i") + 1] + ": Invalid data found when processing input\n").encode(), 1)
+        with mock.patch.object(mk.subprocess, "Popen", side_effect=popen), self.assertRaises(mk.BadRequest) as cm:
+            list(mk.VideoDecoder("ffmpeg").frames(b"video", 4.0, 10))
+        self.assertEqual(str(cm.exception), "video: no frames decoded (input: Invalid data found when processing input)")
+        exe = os.path.join("/home", "someone", "bin", "ffmpeg")
+        denied = PermissionError(13, "Permission denied", exe)
+        with mock.patch.object(mk.subprocess, "Popen", side_effect=denied), self.assertRaises(mk.BadRequest) as cm:
+            list(mk.VideoDecoder(exe).frames(b"video", 4.0, 10))
+        self.assertEqual(str(cm.exception), "video: cannot run ffmpeg (Permission denied)")
 
     def test_ffmpeg_discovery(self) -> None:
         mk = self.mk
@@ -277,6 +325,41 @@ class VideoDecoderTests(unittest.TestCase):
                     self.assertIn(len(frames), (4, 5), ext)
                     decoded.add(ext)
             self.assertLessEqual({"mp4", "mov", "mkv", "avi", "ts", "mpg", "flv", "gif"}, decoded)
+
+
+class VisionBindingTests(unittest.TestCase):
+    """mk_media.Vision over a fake library: the startup warm-up frees its image (also when its encode fails), and an
+    error text that is not UTF-8 (a path in another locale) still reaches the client"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = _load_mk_server()
+
+    def _vision(self, lib):
+        v = object.__new__(self.mk.Vision)
+        v.L, v.ctx, v.cache, v.cache_max = lib, 1, {}, 8
+        return v
+
+    def test_the_warm_up_frees_its_image(self) -> None:
+        lib = _FakeVisionLib()
+        self._vision(lib).warm_up()
+        self.assertEqual((lib.live, len(lib.freed), lib.freed[0][:4]), ({}, 1, b"\x89PNG"))
+
+        class EncodeFails(_FakeVisionLib):
+            def mkv_image_encode(self, ctx, h):
+                return -1
+        lib = EncodeFails()
+        with self.assertRaises(RuntimeError) as cm:
+            self._vision(lib).warm_up()
+        self.assertEqual((str(cm.exception), lib.live, len(lib.freed)), ("vision warm-up: cannot decode the image", {}, 1))
+
+    def test_an_error_text_that_is_not_utf8_is_a_400(self) -> None:
+        class Latin1(_FakeVisionLib):
+            def mkv_last_error(self):
+                return b"cannot read /tmp/caf\xe9.png"
+        with self.assertRaises(self.mk.BadRequest) as cm:
+            self._vision(Latin1()).image(b"bad image")
+        self.assertEqual(str(cm.exception), "image: cannot read /tmp/caf\ufffd.png")
 
 
 class _VideoEngine(_ScriptEngine):
