@@ -84,6 +84,7 @@ if defined PYB for %%P in ("%MK_PYTHON%") do (
     for %%X in (%PXT:;= %) do if /i "%%~xP"=="%%X" set "PYN=%%~P"
 )
 if defined PYB call :findpy
+set "PXT=" & set "PL=" & set "PW=" & set "PD="
 if not defined MK_PYTHON (
     echo no "%PYN%" on PATH: install Python 3.10+ or set MK_PYTHON to its full path
     exit /b 1
