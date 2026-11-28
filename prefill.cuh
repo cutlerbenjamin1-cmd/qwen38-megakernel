@@ -104,7 +104,7 @@ __global__ void __launch_bounds__(256) pk_norm_quant1(const float * src, const f
 // delta-net alpha / beta: ab[c][t][r] = rs[t] * sum_{k in split c} Wab[r][k] x[t][k] (attn_norm folded
 // into Wab).  Block = 64 tokens x 96 rows x one of AB_SPLITS K-splits.
 constexpr int AB_SPLITS = 8, AB_KS = D / AB_SPLITS;
-// pk_ab2: blocks of 128 threads of 8 tokens x 6 rows. Q8 (abq != nullptr): the Q8_0 rows' weights (q * d) * attn_norm
+// pk_ab2: blocks of 128 threads, each thread 8 tokens x 6 rows. Q8 (abq != nullptr): the Q8_0 rows' weights (q * d) * attn_norm
 // formed while filling sw, the folded fp32 values. Each output is one chain from 0, fmaf(x, w, acc) over its split's k
 // in order, times rs. A k step costs 2 x float4 + 3 x float2 shared loads per 48 FMAs, the x tile is stored without
 // bank conflicts, and the next tile's global loads are in flight during the FMAs. Thread (tg, rg): tokens 4 tg + {0..3}
