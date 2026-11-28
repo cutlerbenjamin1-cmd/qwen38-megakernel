@@ -1110,7 +1110,7 @@ C API (`capi.cpp`). Where each feature lives, for reading the code:
 | stopping a prefill | `mk_cancel` (a host flag read between prefill chunks, no device sync) | `MKEngine::cancel` |
 | the console's prefill progress | `mk_prefill_progress` (host counters per chunk, no device sync) | `MKEngine::prefill_progress` |
 | keep-warm | `mk_keep_warm` | `capi.cpp` |
-| `--agents` | `mk_slots_open2`, `mk_slot_begin2`, `mk_slot_prefill`, `mk_slots_step`, `mk_slots_step_mixed` (open-jet's slot API) | `MKEngine::slots_open`, the lanes and their batched launch |
+| `--agents` | `mk_slots_open2`, `mk_slot_begin2`, `mk_slot_prefill`, `mk_slots_step`, `mk_slot_sequence`, `mk_slot_stats` (open-jet's slot API, which also has `mk_slots_step_mixed`) | `MKEngine::slots_open`, the lanes and their batched launch |
 | `/props` `build_info` | `mk_build_info` (from `mk_build_info.h`, which the Makefile and `build.ps1` write) | - |
 | special-token text as text | `mk_tokenize2`, `mk_token_attr` | - |
 | the reuse probe | `mk_state_digest` | - |
