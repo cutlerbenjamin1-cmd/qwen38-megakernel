@@ -73,11 +73,13 @@ exec > >(tee "$O/gate.log") 2>&1
 # a model file's identity without reading 17 GB: size and the SHA-256 of its first and last 16 MiB
 fid() { echo "$(basename "$1") $(stat -c %s "$1") $({ head -c 16M "$1"; tail -c 16M "$1"; } | sha256sum | cut -c1-16)"; }
 gpu=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)
-# the MK_* environment the gate inherited, sorted (MK_MODEL: the model line; MK_API_KEY is not written down), and the
-# CAPI_* switches of scripts/capi_checks.py (they turn cases off)
+# the MK_* environment the gate inherited, sorted (MK_MODEL: the model line; a variable whose name marks a secret, with
+# KEY, TOKEN, SECRET, PASS or PASSWORD as one of its _-separated words, as MK_API_KEY and MK_CLIENT_KEY, is not written
+# down), and the CAPI_* switches of scripts/capi_checks.py (they turn cases off)
+secret='_(KEY|TOKEN|SECRET|PASS|PASSWORD)_'
 mkenv=
 for v in $(compgen -e | LC_ALL=C sort); do
-    [[ ($v == MK_* || $v == CAPI_*) && $v != MK_MODEL && $v != MK_API_KEY ]] && mkenv+=" $v=${!v//$'\n'/\\n}"
+    [[ ($v == MK_* || $v == CAPI_*) && $v != MK_MODEL && ! _${v^^}_ =~ $secret ]] && mkenv+=" $v=${!v//$'\n'/\\n}"
 done
 {
     echo "head: $(git -C "$REPO" describe --always --dirty 2>/dev/null) ($(git -C "$REPO" branch --show-current 2>/dev/null))"

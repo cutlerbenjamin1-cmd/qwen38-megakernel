@@ -47,6 +47,21 @@ std::string MKEngine::Impl::hex64(unsigned long long v) {
     return b;
 }
 
+// an environment entry whose name marks a secret: KEY, TOKEN, SECRET, PASS or PASSWORD as one of the _-separated words of
+// the name (MK_API_KEY, MK_CLIENT_KEY, MK_HF_TOKEN). The engine reads no such variable, and the key is stored in clear text.
+static bool secret_name(const char * e) {
+    std::string w;
+    for (const char * c = e;; c++) {
+        if (*c && *c != '=' && *c != '_') {
+            w += (char) std::toupper((unsigned char) *c);
+            continue;
+        }
+        if (w == "KEY" || w == "TOKEN" || w == "SECRET" || w == "PASS" || w == "PASSWORD") return true;
+        if (!*c || *c == '=') return false;
+        w.clear();
+    }
+}
+
 void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, std::string & key) {
     std::ostringstream k;
     k << "mkstate 1 bin " << hex64(self_hash());
@@ -72,7 +87,8 @@ void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, 
         for (int s = 0; s < N_ATT_SLOTS; s++) k << " " << hb.kvb[w][s] << (w ? hb.kvrv[s] : hb.kvr[s]);
     k << " win " << hb.kvwin << " " << hb.kvrc << " exact " << exact << " cap " << hp.cap << " slots " << N_ATT_SLOTS << " nkv " << NKV
       << " hring " << H_RING << " conv " << CONV_RING;
-    // environment: every MK_* setting except those that only change decode, logging, timing or the load path
+    // environment: every MK_* setting except those that only change decode, logging, timing or the load path, and no
+    // variable whose name marks a secret
     static const char * const skip[] = {"MK_STATE", "MK_POLICY", "MK_PROFILE", "MK_SPEC_LOG", "MK_MEMLOG", "MK_LOADLOG", "MK_LOAD_",
                                         "MK_WDIGEST", "MK_WATCHDOG", "MK_CK_SLOTS", "MK_BENCH", "MK_STACK_LIMIT",
                                         "MK_RESERVE_EARLY", "MK_VRAM_", // (device memory placement / load checks)
@@ -85,7 +101,7 @@ void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, 
     std::vector<std::string> env;
     for (char ** e = environ; *e; e++) {
         if (strncmp(*e, "MK_", 3)) continue;
-        bool sk = false;
+        bool sk = secret_name(*e);
         for (const char * s : skip) sk = sk || !strncmp(*e, s, strlen(s));
         if (!sk) env.push_back(*e);
     }

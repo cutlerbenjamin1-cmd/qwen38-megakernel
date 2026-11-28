@@ -139,6 +139,14 @@ def build_info():
         return "unknown"
 
 
+def recorded_env():
+    """the MK_* environment a result records, sorted, without any variable whose name marks a secret: KEY, TOKEN, SECRET,
+    PASS or PASSWORD as one of its _-separated words (MK_API_KEY, MK_CLIENT_KEY; the rule of gate.sh's MANIFEST and the
+    state-file key)"""
+    secret = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"}
+    return {k: v for k, v in sorted(os.environ.items()) if k.startswith("MK_") and not secret & set(k.upper().split("_"))}
+
+
 def user(text):
     return {"role": "user", "content": text}
 
@@ -573,7 +581,7 @@ class Check:
         meta = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "build": build_info(), "bin_sha256": sha256(a.bin),
                 "model": os.path.basename(a.model), "model_bytes": os.path.getsize(a.model), "depths": a.depths,
                 "legs": a.legs, "presets": a.presets, "platform": sys.platform,
-                "env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("MK_") and k != "MK_API_KEY"}}
+                "env": recorded_env()}
         with open(self.path("exactness", "json"), "w", encoding="utf-8", newline="\n") as f:
             json.dump({"meta": meta, "results": self.rec}, f, indent=1)
         return meta
