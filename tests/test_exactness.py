@@ -370,16 +370,34 @@ class CompareRuleTests(unittest.TestCase):
         self.assertIn("PASS compare: 3 of 3 results identical", out)
         self.assertIn("(not compared: cli/code/d4)", out)
 
-    def test_other_legs_compare_the_results_of_both(self) -> None:
+    def test_a_reference_of_fewer_legs_compares_in_full_within_them(self) -> None:
+        # (a reference that ran fewer legs, or was recorded before a leg was added: every result it has must be here)
         their_meta = {**self.META, "legs": ["depth"]}
-        theirs = {"cli/code/d0": "IDS: 1 2 3", "cli/code/d7": "IDS: 1 2 3", "cli/story/d0": "IDS: 5", "cli/story/d7": None}
+        theirs = {"cli/code/d0": "IDS: 1 2 3", "cli/code/d7": "IDS: 1 2 3"}
+        ok, bad, out = self.compare(self.RESULTS, theirs, their_meta=their_meta)
+        self.assertEqual((ok, bad), (1, 0), out)
+        self.assertIn("PASS compare: 2 of 2 results identical", out)
+        self.assertIn("(not compared: server/follow-up)", out)
+        self.assertIn("(legs the other run did not run: server)", out)
+        self.assertNotIn("legs / presets / depths differ", out)
+        for extra, why in (({"cli/story/d0": "IDS: 5"}, "cli/story/d0 (not in this run)"),
+                           ({"cli/code/d0": None}, "cli/code/d0 (no result here or there)"),
+                           ({"cli/code/d7": "IDS: 9"}, "differ: cli/code/d7\n")):
+            ok, bad, out = self.compare(self.RESULTS, {**theirs, **extra}, their_meta=their_meta)
+            self.assertEqual((ok, bad), (0, 1), out)
+            self.assertIn(why, out)
+
+    def test_a_reference_with_a_leg_this_run_lacks_compares_the_results_of_both(self) -> None:
+        their_meta = {**self.META, "legs": ["depth", "park"]}
+        theirs = {"cli/code/d0": "IDS: 1 2 3", "cli/code/d7": "IDS: 1 2 3", "cli/story/d7": None, "park/A back": "x",
+                  "park/B back": None}
         mine = {**self.RESULTS, "cli/story/d7": "IDS: 5"}
         ok, bad, out = self.compare(mine, theirs, their_meta=their_meta)
         self.assertEqual((ok, bad), (1, 0), out)
         self.assertIn("PASS compare: 2 of 2 results identical", out)
-        self.assertIn("(the runs' legs / presets / depths differ: ['depth'] ['q8'] [0, 4, 7] there; only the results of both are "
-                      "compared)", out)
-        self.assertIn("(not compared: cli/story/d0, server/follow-up, cli/story/d7)", out)
+        self.assertIn("(the runs' legs / presets / depths differ: ['depth', 'park'] ['q8'] [0, 4, 7] there; only the results "
+                      "of both are compared)", out)
+        self.assertIn("(not compared: park/A back, park/B back, server/follow-up, cli/story/d7)", out)
         ok, bad, out = self.compare({**mine, "cli/code/d7": "IDS: 9"}, theirs, their_meta=their_meta)
         self.assertEqual((ok, bad), (0, 1), out)  # (a common result that differs still fails)
         ok, bad, out = self.compare({"server/follow-up": "x"}, theirs, their_meta=their_meta)
