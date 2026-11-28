@@ -230,8 +230,8 @@ Notes:
 - **Short prompts:** four chat prompts (a Python prime check with doctests, how a hash map works, a 300-word story, a
   Flask-to-FastAPI migration plan): greedy without thinking, 512 tokens each; then sampled with thinking (temperature
   1.0, top_p 0.95, top_k 20) with seeds 11 and 22, up to 768 tokens each. First token: three one-word questions,
-  `max_tokens` 1; the row is each server's own `timings.prompt_ms` (the client waits longer on both sides: HTTP, the chat
-  template and tokenization come on top).
+  `max_tokens` 1; the row is each server's own `timings.prompt_ms` (the client waits longer on both sides: HTTP, the
+  chat template and tokenization come on top).
 - **Long context:** an 11.6k-token excerpt of a 38k-token document with a summary request (greedy, thinking on, 200
   tokens) and a follow-up question; the whole 38k-token document, then a 101.6k-token one, each with a 256-token answer
   (greedy, no thinking). In the main pass the 101.6k prompt reuses the 38k one's prefix; the from-scratch row is the
