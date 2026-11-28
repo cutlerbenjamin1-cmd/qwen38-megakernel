@@ -1437,6 +1437,22 @@ class TransportTests(_GateCase):
         self.assertTrue(out.startswith(b"HTTP/1.1 503 "), out[:100])
         self.assertTrue(out.endswith(b"\r\n\r\n"), out[-100:])
 
+    def test_stream_options_must_be_an_object(self) -> None:
+        # (a string, a list or a number ran the whole generation, then the stream ended in an AttributeError: no usage
+        # chunk, no [DONE], a 500-style log line)
+        srv, http_ = self.serve(base._ScriptEngine(["o", "k"] * 8))
+        msg = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "stream": True}
+        for bad in ("yes", [1], 5, True):
+            out = http_.raw(base._request({**msg, "stream_options": bad}, {"Connection": "close"}), timeout=10)
+            self.assertTrue(out.startswith(b"HTTP/1.1 400 "), (bad, out[:200]))
+            self.assertIn(b"stream_options", out)
+        self.assertEqual(srv.eng.calls, [])  # (refused before the prefill)
+        for ok in (None, {}, {"include_usage": True}, [], ""):
+            _, events = base._sse(http_.raw(base._request({**msg, "stream_options": ok}), until=b"0\r\n\r\n"))
+            self.assertEqual(events[-1], b"[DONE]", ok)
+            usage = [json.loads(e)["usage"] for e in events[:-1] if "usage" in json.loads(e)]
+            self.assertEqual(len(usage), 1 if ok else 0, ok)
+
     def test_chunk_extensions_and_trailers_hold_no_control_characters(self) -> None:
         # (the header section's rule: a bare CR, a NUL or a line that is no field is a 400, where a proxy in front may
         # read the bytes otherwise; extensions and trailers took any byte)

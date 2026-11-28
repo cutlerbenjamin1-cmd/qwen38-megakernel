@@ -854,6 +854,8 @@ def make_handler(srv):
                              "usage": usage, "timings": timings})
 
         def _stream(self, body):
+            if body.get("stream_options") and not isinstance(body["stream_options"], dict):  # (read after the reply)
+                raise BadRequest("stream_options: an object")
             cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
             started = [False]
             send = self._stream_send
