@@ -20,7 +20,7 @@ from mk_anthropic import (
 )
 from mk_chat import check_params, replace_surrogates
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS
-from mk_gate import BodyBudget, GatedHandler, error_object
+from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, error_object
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
 from mk_log import CON, log, one_line, plural, rlog
 from mk_responses import (
@@ -40,6 +40,8 @@ UNSUPPORTED = {"/completion", "/completions", "/v1/completions", "/v1/responses/
                "/v1/chat/completions/control", "/models", "/v1/streams/lookup", "/tools", "/cors-proxy"}
 # a surrogate in a request body: its JSON escape, or its UTF-8 form (json.loads takes both)
 SURROGATE_RAW = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
+# a byte a chunk extension may not hold (RFC 9112 7.1.1: tokens and quoted strings): a control character other than tab
+CHUNK_EXT_BAD = re.compile(rb"[^\t\x20-\x7e\x80-\xff]")
 # client_gone looks for input with poll (POSIX): select() refuses a descriptor >= 1024 (FD_SETSIZE) on Linux, which a
 # process with ~1000 files open hands out. Windows has no poll; its select takes any socket
 POLL = hasattr(select, "poll")
@@ -156,8 +158,9 @@ def make_handler(srv):
 
         def _read_chunked(self):
             """a Transfer-Encoding: chunked body (RFC 9112 7.1), decoded into a buffer of at most MK_MAX_BODY_MB (413 as
-            soon as a chunk would pass it); a malformed size line (not hex, over 16 digits, no CRLF), data without its
-            CRLF or a malformed trailer section is a 400; trailers are read and dropped. Both close the connection (the
+            soon as a chunk would pass it); a malformed size line (not hex, over 16 digits, no CRLF, a control character
+            in its extensions), data without its CRLF or a malformed trailer section (a line that is no header field)
+            is a 400, as a malformed header section is; trailers are read and dropped. Both close the connection (the
             lingering close drains what the client still sends). None: answered, or the client left mid-body"""
             cap, buf, refuse = mk_limits.MAX_BODY_MB << 20, bytearray(), self._refuse
             while True:
@@ -167,9 +170,12 @@ def make_handler(srv):
                     return None
                 if not line.endswith(b"\r\n"):
                     return refuse(400, "chunked body: a chunk-size line without its CRLF (or over 4096 bytes)")
-                size = line[:-2].split(b";", 1)[0].rstrip(b" \t")
+                size, _, ext = line[:-2].partition(b";")
+                size = size.rstrip(b" \t")
                 if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size):
                     return refuse(400, f"chunked body: bad chunk size {size[:40].decode('latin-1')!r}")
+                if CHUNK_EXT_BAD.search(ext):  # (a bare CR or a NUL a proxy in front may read otherwise)
+                    return refuse(400, "chunked body: a control character in a chunk extension")
                 n = int(size, 16)
                 if n == 0:
                     break
@@ -192,6 +198,9 @@ def make_handler(srv):
                     return None
                 if not line.endswith(b"\r\n"):
                     return refuse(400, "chunked body: a trailer line without its CRLF (or over 4096 bytes)")
+                if not FIELD_LINE.fullmatch(line):
+                    return refuse(400, "chunked body: a trailer line that is not a header field (a bare CR, a NUL, a "
+                                       "folded line or no name)")
             return refuse(400, f"chunked body: more than {self.TRAILER_LINES} trailer lines")
 
         def _refuse_post(self):

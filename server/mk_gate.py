@@ -265,7 +265,9 @@ class GatedHandler(BaseHTTPRequestHandler):
     cors = None  # the request's admitted Origin: CORS headers on the response
     admitted = None  # the gate's verdict on the request (None: not asked yet)
     BODY_METHODS = ("POST",)  # the methods whose handlers read the request body
-    unread = False  # the request has a body its handler does not read: the response closes the connection
+    # the request's body may be read otherwise by a proxy in front (one its handler does not read; a Transfer-Encoding in
+    # an HTTP/1.0 request, RFC 9112 6.1: faulty framing to an HTTP/1.0 proxy): the response closes the connection
+    unread = False
     path = ""  # the request's target ("" until its request line is parsed)
 
     def log_message(self, *a):
@@ -312,7 +314,8 @@ class GatedHandler(BaseHTTPRequestHandler):
             self.rfile = rfile
         if not (parsed and self.admit()):
             return False
-        self.unread = self.command not in self.BODY_METHODS and self.has_body()
+        self.unread = (self.command not in self.BODY_METHODS and self.has_body()
+                       or self.request_version == "HTTP/1.0" and bool(self.headers.get_all("Transfer-Encoding")))
         if self.command not in self.BODY_METHODS:
             self.reader.done()
         return True

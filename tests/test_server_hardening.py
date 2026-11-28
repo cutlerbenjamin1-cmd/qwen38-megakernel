@@ -1410,6 +1410,45 @@ class TransportTests(_GateCase):
         self.assertTrue(out.startswith(b"HTTP/1.1 503 "), out[:100])
         self.assertTrue(out.endswith(b"\r\n\r\n"), out[-100:])
 
+    def test_chunk_extensions_and_trailers_hold_no_control_characters(self) -> None:
+        # (the header section's rule: a bare CR, a NUL or a line that is no field is a 400, where a proxy in front may
+        # read the bytes otherwise; extensions and trailers took any byte)
+        srv, http_ = self.serve(base._ScriptEngine(["ok"]))
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}).encode()
+
+        def post(size_line, trailers=b""):
+            req = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+                   b"Connection: close\r\n\r\n" + size_line + b"\r\n" + body + b"\r\n0\r\n" + trailers + b"\r\n")
+            out = http_.raw(req, timeout=10)
+            return int(out.split(b" ", 2)[1]), out
+        n = b"%x" % len(body)
+        for line, trailers in ((n + b";ext=a\rb", b""), (n + b";e\x00", b""), (n + b";a\x7f", b""),
+                               (n, b"X-T: a\rb\r\n"), (n, b"X-T: a\x00\r\n"), (n, b"no field\r\n"),
+                               (n, b"X-T: a\r\n folded\r\n")):
+            st, out = post(line, trailers)
+            self.assertEqual(st, 400, (line, trailers, out[:300]))
+            self.assertIn(b"chunked body", out)
+        self.assertEqual(srv.eng.calls, [])
+        for line, trailers in ((n + b' ; name=val;q="a b\t\xe9"', b""), (n, b"X-T: v\r\nX-U:\r\n")):
+            st, out = post(line, trailers)
+            self.assertEqual(st, 200, (line, trailers, out[:300]))
+
+    def test_transfer_encoding_in_http_1_0_closes_the_connection(self) -> None:
+        # (RFC 9112 6.1: an HTTP/1.0 proxy in front does not know Transfer-Encoding, so its body may be the next
+        # request to it: the body is read, as llama-server reads it, and the connection ends with the answer)
+        _, http_ = self.serve(base._ScriptEngine(["ok"] * 4))
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}).encode()
+        chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+        nxt = b"GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+        out = http_.raw(b"POST /v1/chat/completions HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n" + chunked + nxt, timeout=10)
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+        self.assertEqual(out.count(b"HTTP/1.1 "), 1, out[:600])
+        self.assertIn(b"\r\nConnection: close\r\n", out)
+        out = http_.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + chunked +
+                        b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", timeout=10)
+        self.assertEqual(out.count(b"HTTP/1.1 200 "), 2, out[:600])  # (HTTP/1.1: kept as before)
+
 
 # === special-token text in message content ===
 class _VocabEngine(base._ScriptEngine):
