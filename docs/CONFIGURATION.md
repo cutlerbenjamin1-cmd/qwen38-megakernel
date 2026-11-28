@@ -587,6 +587,10 @@ speed; it also scores the engine against reference files. It reads the same engi
 server, keeps 1 checkpoint slot unless `MK_CK_SLOTS` is set, and never runs the keep-warm load. Sampling is greedy
 unless `--temp` is given. "upstream" marks options that come from open-jet's original engine.
 
+The CLI's defaults (no exact reuse, `--kv auto`, `-d 2`, one checkpoint slot) run another engine path than the server.
+A measurement of what the launchers serve gives it their settings: `MK_EXACT=1` with `--kv q8 -d 7`, and `MK_PF_CAP=1024`
+above 96k context and the preset's `MK_KV` / `MK_KV_WIN` where the launcher sets them.
+
 Model and engine (one per process; in `--batch` mode these stay the command line's):
 
 | Option | Default | What it does |
