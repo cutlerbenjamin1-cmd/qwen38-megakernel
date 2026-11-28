@@ -14,10 +14,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cxx_probe import EXPORT, NO_CXX, compiler, unload  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 # name -> is it a secret's
@@ -53,28 +57,22 @@ def _engine_names():
 
 
 def _secret_lib(d):
-    """state_files.cu's secret_name as a shared library (None: no compiler on PATH)"""
+    """state_files.cu's secret_name as a shared library (None: no usable compiler on PATH)"""
+    cmd = compiler(d)
+    if cmd is None:
+        return None
     fn = _cut((ROOT / "state_files.cu").read_text(encoding="utf-8"), "static bool secret_name(const char * e) {")
     src = Path(d, "secret.cpp")
-    src.write_text("#include <cctype>\n#include <string>\n" + fn + "\n#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
-                   'extern "C" int mkt_secret(const char * e) { return secret_name(e); }\n', encoding="utf-8")
+    src.write_text(EXPORT + "#include <cctype>\n#include <string>\n" + fn +
+                   '\nEXPORT int mkt_secret(const char * e) { return secret_name(e); }\n', encoding="utf-8")
     lib = Path(d, "secret.dll" if os.name == "nt" else "secret.so")
-    for cxx in ("cl", "g++", "clang++") if os.name == "nt" else ("c++", "g++", "clang++"):
-        exe = shutil.which(cxx)
-        if not exe:
-            continue
-        if cxx == "cl":
-            cmd = [exe, "/nologo", "/EHsc", "/LD", src.name, "/Fe" + lib.name]
-        else:
-            cmd = [exe, "-O1", "-std=c++14", "-shared", src.name, "-o", lib.name] + (["-static"] if os.name == "nt" else ["-fPIC"])
-        r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=120)
-        if r.returncode:
-            raise RuntimeError(f"{' '.join(cmd)} failed:\n{r.stdout}{r.stderr}")
-        L = ctypes.CDLL(str(lib))
-        L.mkt_secret.argtypes = [ctypes.c_char_p]
-        L.mkt_secret.restype = ctypes.c_int
-        return L
-    return None
+    r = subprocess.run(cmd(src.name, lib.name), cwd=d, capture_output=True, text=True, timeout=120)
+    if r.returncode:
+        raise RuntimeError(f"{' '.join(cmd(src.name, lib.name))} failed:\n{r.stdout}{r.stderr}")
+    L = ctypes.CDLL(str(lib))
+    L.mkt_secret.argtypes = [ctypes.c_char_p]
+    L.mkt_secret.restype = ctypes.c_int
+    return L
 
 
 class StateFileKey(unittest.TestCase):
@@ -88,12 +86,11 @@ class StateFileKey(unittest.TestCase):
             raise
         if cls.lib is None:
             shutil.rmtree(cls.dir, ignore_errors=True)
-            raise unittest.SkipTest("no C++ compiler on PATH (c++ / g++ / clang++; Windows: cl, g++, clang++)")
+            raise unittest.SkipTest(NO_CXX)
 
     @classmethod
     def tearDownClass(cls) -> None:
-        import _ctypes
-        (_ctypes.FreeLibrary if os.name == "nt" else _ctypes.dlclose)(cls.lib._handle)
+        unload(cls.lib)
         shutil.rmtree(cls.dir, ignore_errors=True)
 
     def secret(self, entry):
@@ -276,15 +273,14 @@ class StateFileRoundTrip(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.dir = tempfile.mkdtemp(prefix="mk-state-rt-")
         cls.addClassCleanup(shutil.rmtree, cls.dir, True)
-        cxx = next((shutil.which(c) for c in ("c++", "g++", "clang++") if shutil.which(c)), None)
-        if cxx is None:
-            raise unittest.SkipTest("no C++ compiler on PATH (c++ / g++ / clang++)")
+        cmd = compiler(cls.dir)
+        if cmd is None:
+            raise unittest.SkipTest(NO_CXX)
         src, exe = Path(cls.dir, "rt.cpp"), Path(cls.dir, "rt")
         src.write_text(_roundtrip_tu(), encoding="utf-8")
-        r = subprocess.run([cxx, "-O1", "-std=c++17", "-pthread", str(src), "-o", str(exe)], capture_output=True, text=True,
-                           timeout=300)
+        r = subprocess.run(cmd(src, exe, shared=False), capture_output=True, text=True, timeout=300)
         if r.returncode:
-            raise RuntimeError(f"{cxx} failed:\n{r.stdout}{r.stderr}")
+            raise RuntimeError(f"{' '.join(cmd(src, exe, shared=False))} failed:\n{r.stdout}{r.stderr}")
         r = subprocess.run([str(exe), str(Path(cls.dir, "states"))], capture_output=True, text=True, timeout=300)
         if r.returncode:
             raise RuntimeError(f"the harness failed ({r.returncode}):\n{r.stdout}{r.stderr}")
