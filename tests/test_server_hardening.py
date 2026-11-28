@@ -1356,8 +1356,8 @@ class TransportTests(_GateCase):
         h = self.handler_on(a)
         with mock.patch.object(self.mk, "STREAM_WRITE_S", 0.3):
             self.assertFalse(h.client_gone())
-            with self.assertRaises(TimeoutError):
-                h._stream_send(b"A" * 200000)
+            with self.assertRaises(TimeoutError):  # (2 MB: Windows' socket pair takes 256 KB with these buffers)
+                h._stream_send(b"A" * (2 << 20))
             self.assertTrue(h.client_gone())
             self.assertTrue(h.close_connection)
             b.settimeout(2)
@@ -1367,7 +1367,7 @@ class TransportTests(_GateCase):
                 if not x:
                     break
                 got += x
-            self.assertLess(len(got), 200000)
+            self.assertLess(len(got), 2 << 20)
             with self.assertRaises(self.mk.DISCONNECTS):  # (nothing goes out after the cut frame)
                 h._stream_send(b'data: {"next": 1}\n\n')
 
