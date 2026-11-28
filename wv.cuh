@@ -1,7 +1,8 @@
 // wv: int8 tensor-core verify GEMM (mma.m16n8k32, tokens on N) for the main-pass GEMV phases.
 // Included by qwen38_mk.cu inside its anonymous namespace, after the dp4a phases. Counterpart of the bench kernel
-// bench/wvgemm_bench.cu (k_wv<TYPE, T, X16, PF = 0>, -DWV_TILEMAJ=2), which checks
-// T = 1..8 bit-identical per row and errors vs fp64 at fp32-rounding level.
+// bench/wvgemm_bench.cu (k_wv<TYPE, T, X16, PF = 0>; the engine's forms with -DWV_TILEMAJ=2 -DWV_PF=0 -DWV_Q6FM=4
+// -DWV_Q6HP=1, as the Makefile builds it), which checks T = 1..8 and 16 bit-identical per row and errors vs fp64 at
+// fp32-rounding level.
 //
 // A warp computes a 16-row tile (thread (g, tq): rows g, g + 8) x 8 tokens (one C column per token) per MMA over a K
 // range, sequentially in K: every output is the same sequence of integer 32-sums and float FMAs at any T, so the path
@@ -25,6 +26,7 @@
 
 constexpr int WV_MAGIC = 0x4B400000;
 constexpr float WV_FMAGIC = 12582912.0f;
+static_assert(MK_K2_TB >= 1, "MK_K2_TB: tokens per batch of resid_wv's split-K combine, at least 1");
 
 __device__ __forceinline__ void mma16832(int (&d)[4], const int (&a)[4], int b0, int b1, const int (&c)[4]) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
@@ -904,9 +906,8 @@ __device__ __forceinline__ bool dn_tile(int p, int nt_q, int & lt) {
 
 // dn_proj_wv and attn_proj_wv take the layer's index li (W = cW.L[li]) instead of W, keep only a packed loop word (and
 // n / dn_c) across their tile calls and rebuild W, the dealing range (cDeal) and the derived counts after each call, so
-// ptxas has no loop state to park in stack slots (exact: integer bookkeeping only). Callers pass WV_LAYER_ARG(W, L) = L
-// (W == cW.L[L] at every call site)
-#define WV_LAYER_ARG(W, L) (L)
+// ptxas has no loop state to park in stack slots (exact: integer bookkeeping only). Callers pass L (W == cW.L[L] at
+// every call site)
 
 // delta-net input projections: alpha / beta (fp32 path, as dn_proj), qkv -> conv ring and z (wv tiles, or dp4a pairs
 // for a hybrid-type matrix)
@@ -2081,7 +2082,7 @@ __device__ __noinline__ WvGU<WvCfg<T, false>::NG> ffn_gu_ck_sums(const LayerW & 
     // twice per sub-chunk, ~49 MB of LDL per T16 launch)
     const bool gw = have && W.fg.fm, uw = have && W.fu.fm;
     // Q6 (4 layers): the inline fill and s_rs up front (a fill call inside its loop spills the 2 x 16 Q6 sums around it
-    // too: ptxas 260 / 268 -> 436 / 416 B); else s_rs inside the first fill (its loads in flight with the copies)
+    // too); else s_rs inside the first fill (its loads in flight with the copies)
     if constexpr (Q6) rs_rows<T>(cB.qn);
     WvSt<T, false> sg, su;
     wv_st_zero<T, false>(sg);
