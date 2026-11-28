@@ -258,6 +258,9 @@ class GenerateMixin:
         calls = parser.calls
         if body.get("parallel_tool_calls") is False:
             calls = calls[:1]  # (the first call only)
+            if len(parser.calls) > 1:  # (never silent, as the dropped text below)
+                log(f"#{rid} dropped {plural(len(parser.calls) - 1, 'complete tool call')} after the first "
+                    "(parallel_tool_calls false)")
         rest = parser.unparsed()
         lost = parser.stray()
         if lost:  # (Qwen's template tells the model not to write after a call: rare, but never silent)
