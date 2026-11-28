@@ -98,8 +98,15 @@ int physical_cores() {
     return n > 0 ? n : (int) std::max(1u, std::thread::hardware_concurrency());
 }
 #else
+// CPU c is one the process may run on (its affinity mask: taskset, a container's cpuset; a pin to another fails)
+bool cpu_allowed(int c) {
+    cpu_set_t cs;
+    if (sched_getaffinity(0, sizeof cs, &cs) != 0) return true; // (unknown, e.g. more CPUs than a cpu_set_t: any)
+    return c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, &cs);
+}
+
 std::vector<int> cpu_order() {
-    // the first SMT sibling of each core, then the second siblings (Linux sysfs topology)
+    // the first SMT sibling of each core, then the second siblings (Linux sysfs topology), of the allowed CPUs
     std::vector<int> first, second;
     std::set<std::string> seen;
     for (int c = 0; c < 4096; c++) {
@@ -108,6 +115,7 @@ std::vector<int> cpu_order() {
             if (c >= (int) std::thread::hardware_concurrency()) break;
             continue;
         }
+        if (!cpu_allowed(c)) continue;
         std::string s;
         std::getline(f, s);
         (seen.insert(s).second ? first : second).push_back(c);
@@ -117,13 +125,14 @@ std::vector<int> cpu_order() {
 }
 
 int physical_cores() {
-    std::set<std::string> cores;
+    std::set<std::string> cores; // (of the allowed CPUs)
     for (int c = 0; c < 4096; c++) {
         std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
         if (!f) {
             if (c >= (int) std::thread::hardware_concurrency()) break;
             continue;
         }
+        if (!cpu_allowed(c)) continue;
         std::string s;
         std::getline(f, s);
         cores.insert(s);
@@ -232,7 +241,8 @@ inline float hmax(__m256 v) {
 // e^x of one float, bit for bit glibc's expf (2.27 and later: sysdeps/ieee754/flt-32/e_expf.c from Arm's
 // optimized-routines, computed as its x86-64 FMA variant does; checked against glibc 2.39 on all 2^32 inputs). The C
 // libraries' expf differ in the last bit (glibc vs Microsoft's UCRT would make the g++ and MSVC builds' rows differ by ~1e-5),
-// so the encoder calls no libm function whose result is not exactly specified (sqrt is); this one keeps the g++ rows.
+// so the encoder's exponentials are its own code; this one keeps the g++ rows. (The C library's pow / cos / sin, which no
+// last-bit guarantee covers, build only the RoPE table in encode_: ENGINE.md.)
 inline double fma_sd(double a, double b, double c) {
     return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)));
 }
@@ -635,6 +645,12 @@ Vit::Vit(const std::string & mmproj, const Params & prm) {
         if (i >= 0)
             for (size_t j = 0; j < gguf_get_arr_n(gg.g, i); j++)
                 if (static_cast<const int8_t *>(gguf_get_arr_data(gg.g, i))[j]) throw std::runtime_error("vit: deepstack layers are not implemented");
+        // (as mk_vision's check of the mtmd backend's mmproj: a vision-only tower, no deepstack tensors without the key)
+        for (int64_t t = 0; t < gguf_get_n_tensors(gg.g); t++)
+            if (strncmp(gguf_get_tensor_name(gg.g, t), "v.deepstack.", 12) == 0) throw std::runtime_error("vit: deepstack layers are not implemented");
+        const int64_t hv = gg.typed("clip.has_vision_encoder", GGUF_TYPE_BOOL), ha = gg.typed("clip.has_audio_encoder", GGUF_TYPE_BOOL);
+        if (hv >= 0 && !gguf_get_val_bool(gg.g, hv)) throw std::runtime_error("vit: the mmproj has no vision encoder");
+        if (ha >= 0 && gguf_get_val_bool(gg.g, ha)) throw std::runtime_error("vit: the mmproj has an audio encoder (a vision-only one is supported)");
     }
     // (before any division by them or allocation sized by them: a crafted mmproj gets an error, not a SIGFPE)
     if (I.D <= 0 || I.nH <= 0 || I.FF <= 0 || I.nL <= 0 || I.nL > 1024 || I.n_embd <= 0 || I.D > (1 << 16) || I.FF > (1 << 18) ||

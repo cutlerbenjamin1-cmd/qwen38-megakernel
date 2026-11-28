@@ -1,0 +1,269 @@
+// Checks of the vision library's C API (mk_vision.h) on the CPU, with a tiny qwen3vl_merger tower that the test writes
+// itself (no model files, no GPU; the cpu backend, so x86-64 with AVX2 + FMA): images and frames refused from their
+// size before any decode (MK_IMAGE_MAX_PIXELS, an aspect ratio over 200), sizes at the limits accepted, a lone video
+// frame encoded as the still image of its pixels, frame pairs, rows independent of the thread count, the default thread
+// count from the CPUs the process may run on (Linux). Prints one line per check and a hash of each encode's rows.
+// Build (after `make vision`, with the same llama.cpp), from the repo root, as one line:
+//   g++ -O2 -std=c++17 -Ivision -I$LLAMA/ggml/include vision/mkv_test.cpp -L. -lqwen38vision -Wl,-rpath,'$ORIGIN/..'
+//       -L$LLAMA/build/bin -lggml-base -Wl,-rpath,$LLAMA/build/bin -o tools/mkv_test
+// Run: tools/mkv_test [scratch dir for the tower's GGUF, default /tmp]; exit 0 when every check passed.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+#endif
+
+#include "ggml.h"
+#include "gguf.h"
+#include "mk_vision.h"
+
+namespace {
+
+int g_fails = 0;
+
+void check(bool ok, const std::string & what) {
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    fflush(stdout);
+    g_fails += !ok;
+}
+
+uint32_t g_rng = 12345;
+float urand() { // (-1, 1)
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return (float) ((g_rng >> 8) & 0xffffff) / (float) (1 << 23) - 1.0f;
+}
+
+// the tiny tower: 2 heads of 72 (D 144), 2 blocks, FF 96, a 4 x 4 position grid, rows of 32; F32 tensors, random.
+// odd: "deepstack" adds a deepstack layer's tensor (without the key that names it), "audio" an audio encoder's key
+bool write_tower(const std::string & path, const std::string & odd = "") {
+    const int D = 144, FF = 96, nL = 2, out = 32, S = 4;
+    ggml_init_params ip = {64u << 20, nullptr, false};
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return false;
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", "clip");
+    gguf_set_val_bool(g, "clip.has_vision_encoder", true);
+    if (odd == "audio") gguf_set_val_bool(g, "clip.has_audio_encoder", true);
+    gguf_set_val_str(g, "clip.projector_type", "qwen3vl_merger");
+    gguf_set_val_u32(g, "clip.vision.embedding_length", D);
+    gguf_set_val_u32(g, "clip.vision.attention.head_count", 2);
+    gguf_set_val_u32(g, "clip.vision.feed_forward_length", FF);
+    gguf_set_val_u32(g, "clip.vision.block_count", nL);
+    gguf_set_val_u32(g, "clip.vision.patch_size", 16);
+    gguf_set_val_u32(g, "clip.vision.projection_dim", out);
+    gguf_set_val_u32(g, "clip.vision.spatial_merge_size", 2);
+    gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+    const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f}, stdv[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+    gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean, 3);
+    gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, stdv, 3);
+    auto add = [&](const std::string & name, int64_t n, float scale, float offset = 0.0f) {
+        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_set_name(t, name.c_str());
+        float * v = static_cast<float *>(t->data);
+        for (int64_t i = 0; i < n; i++) v[i] = offset + scale * urand();
+        gguf_add_tensor(g, t);
+    };
+    add("v.patch_embd.weight", (int64_t) D * 768, 0.03f);
+    add("v.patch_embd.weight.1", (int64_t) D * 768, 0.03f);
+    add("v.patch_embd.bias", D, 0.1f);
+    add("v.position_embd.weight", (int64_t) S * S * D, 0.5f);
+    for (int l = 0; l < nL; l++) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        add(p + "attn_qkv.weight", (int64_t) 3 * D * D, 0.08f), add(p + "attn_qkv.bias", 3 * D, 0.1f);
+        add(p + "attn_out.weight", (int64_t) D * D, 0.08f), add(p + "attn_out.bias", D, 0.1f);
+        add(p + "ffn_up.weight", (int64_t) FF * D, 0.08f), add(p + "ffn_up.bias", FF, 0.1f);
+        add(p + "ffn_down.weight", (int64_t) D * FF, 0.1f), add(p + "ffn_down.bias", D, 0.1f);
+        add(p + "ln1.weight", D, 0.1f, 1.0f), add(p + "ln1.bias", D, 0.1f);
+        add(p + "ln2.weight", D, 0.1f, 1.0f), add(p + "ln2.bias", D, 0.1f);
+    }
+    add("v.post_ln.weight", D, 0.1f, 1.0f), add("v.post_ln.bias", D, 0.1f);
+    add("mm.0.weight", (int64_t) 4 * D * 4 * D, 0.04f), add("mm.0.bias", 4 * D, 0.1f);
+    add("mm.2.weight", (int64_t) out * 4 * D, 0.05f), add("mm.2.bias", out, 0.1f);
+    if (odd == "deepstack") add("v.deepstack.0.fc1.weight", (int64_t) 4 * D * 4 * D, 0.04f);
+    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    gguf_free(g);
+    ggml_free(ctx);
+    return ok;
+}
+
+// RGB8 w x h, every pixel different from its neighbours
+std::vector<unsigned char> pixels(int w, int h, uint32_t seed) {
+    std::vector<unsigned char> p((size_t) w * h * 3);
+    uint32_t r = seed;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            for (int c = 0; c < 3; c++) {
+                r = r * 1664525u + 1013904223u;
+                p[((size_t) y * w + x) * 3 + c] = (unsigned char) ((x * 3 + y * 5 + c * 85) / 2 + (r >> 26));
+            }
+    return p;
+}
+
+// a 24-bit BMP of the pixels; rgb empty: the header of a w x h image only (no pixel data)
+std::vector<unsigned char> bmp(int w, int h, const std::vector<unsigned char> & rgb) {
+    const size_t row = ((size_t) w * 3 + 3) / 4 * 4, data = rgb.empty() ? 0 : row * h;
+    std::vector<unsigned char> b(54 + data, 0);
+    auto le = [&](size_t at, uint32_t v, int n) {
+        for (int i = 0; i < n; i++) b[at + i] = (unsigned char) (v >> (8 * i));
+    };
+    b[0] = 'B', b[1] = 'M';
+    le(2, (uint32_t) (54 + row * h), 4);
+    le(10, 54, 4);
+    le(14, 40, 4);
+    le(18, (uint32_t) w, 4);
+    le(22, (uint32_t) h, 4);
+    le(26, 1, 2);
+    le(28, 24, 2);
+    le(34, (uint32_t) (row * h), 4);
+    for (size_t y = 0; data && y < (size_t) h; y++) // (bottom-up, BGR)
+        for (size_t x = 0; x < (size_t) w; x++)
+            for (int c = 0; c < 3; c++) b[54 + ((size_t) h - 1 - y) * row + x * 3 + c] = rgb[(y * w + x) * 3 + 2 - c];
+    return b;
+}
+
+std::string size_str(int w, int h) { return std::to_string(w) + " x " + std::to_string(h); }
+
+uint64_t fnv(const float * p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    const auto * b = reinterpret_cast<const unsigned char *>(p);
+    for (size_t i = 0; i < n * sizeof(float); i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+// encodes and frees im; its rows (empty on an error)
+std::vector<float> rows_of(mkv_ctx * c, mkv_image * im) {
+    std::vector<float> r;
+    if (im && mkv_image_encode(c, im) == 0) {
+        const int n = mkv_image_grid(im, nullptr, nullptr);
+        r.assign(mkv_image_rows(im), mkv_image_rows(im) + (size_t) n * mkv_n_embd(c));
+    }
+    mkv_image_free(im);
+    return r;
+}
+
+bool refused(mkv_image * im, const char * part) {
+    const bool r = im == nullptr && strstr(mkv_last_error(), part) != nullptr;
+    if (!r) printf("     (got %s: %s)\n", im ? "an image" : "NULL", mkv_last_error());
+    mkv_image_free(im);
+    return r;
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    const std::string dir = argc > 1 ? argv[1] : "/tmp";
+#ifdef __linux__
+    const std::string tower = dir + "/mkv_test_tower." + std::to_string((long) getpid()) + ".gguf";
+#else
+    const std::string tower = dir + "/mkv_test_tower.gguf";
+#endif
+    if (!write_tower(tower)) {
+        fprintf(stderr, "cannot write %s\n", tower.c_str());
+        return 2;
+    }
+    mkv_params p = mkv_params_default();
+    p.backend = MKV_BACKEND_CPU;
+    p.n_threads = 3;
+    mkv_ctx * c = mkv_new(tower.c_str(), "", p);
+    if (!c) {
+        fprintf(stderr, "mkv_new: %s\n", mkv_last_error());
+        remove(tower.c_str());
+        return 2;
+    }
+    check(mkv_n_embd(c) == 32 && mkv_n_threads(c) == 3, "the tower loads on the cpu backend (rows of 32, 3 threads)");
+    for (const char * odd : {"deepstack", "audio"}) { // (towers the cpu backend does not implement are refused)
+        const std::string t2 = tower + "." + odd;
+        mkv_ctx * c2 = write_tower(t2, odd) ? mkv_new(t2.c_str(), "", p) : nullptr;
+        check(!c2 && strstr(mkv_last_error(), odd), std::string("a tower with ") + odd + " is refused (" + mkv_last_error() + ")");
+        mkv_free(c2);
+        remove(t2.c_str());
+    }
+
+    // refused from the header alone (no pixel data in these files): over 200:1, either side
+    for (auto wh : {std::pair<int, int>{1, 201}, {201, 1}, {3, 601}, {1, 100000}, {100000, 7}}) {
+        const std::vector<unsigned char> b = bmp(wh.first, wh.second, {});
+        check(refused(mkv_image_load(c, b.data(), b.size()), "aspect ratio"), "image " + size_str(wh.first, wh.second) + " refused (aspect ratio)");
+    }
+    {
+        const std::vector<unsigned char> b = bmp(20000, 20000, {});
+        check(refused(mkv_image_load(c, b.data(), b.size()), "MK_IMAGE_MAX_PIXELS"), "image 20000 x 20000 refused (MK_IMAGE_MAX_PIXELS)");
+    }
+    // at the limit: decoded and encoded
+    for (auto wh : {std::pair<int, int>{1, 200}, {200, 1}, {3, 600}, {600, 3}}) {
+        const std::vector<unsigned char> px = pixels(wh.first, wh.second, 7), b = bmp(wh.first, wh.second, px);
+        mkv_image * im = mkv_image_load(c, b.data(), b.size());
+        const int n = mkv_image_grid(im, nullptr, nullptr);
+        const std::vector<float> r = rows_of(c, im);
+        check(n > 0 && r.size() == (size_t) n * 32, "image " + size_str(wh.first, wh.second) + " accepted, " + std::to_string(n) + " tokens");
+    }
+    // video frames: the same limits
+    {
+        const std::vector<unsigned char> a = pixels(2, 401, 1), b = pixels(2, 401, 2);
+        check(refused(mkv_frames_load(c, a.data(), b.data(), 2, 401, 0), "aspect ratio"), "frame pair 2 x 401 refused (aspect ratio)");
+        check(refused(mkv_frames_load(c, a.data(), nullptr, 401, 2, 0), "aspect ratio"), "frame 401 x 2 refused (aspect ratio)");
+        const std::vector<unsigned char> a2 = pixels(2, 400, 1), b2 = pixels(2, 400, 2);
+        const std::vector<float> r = rows_of(c, mkv_frames_load(c, a2.data(), b2.data(), 2, 400, 0));
+        check(!r.empty(), "frame pair 2 x 400 accepted");
+    }
+
+    // a lone video frame is encoded as the still image of its pixels; rows do not depend on the thread count
+    p.n_threads = 1;
+    p.max_tokens = 256;
+    mkv_ctx * c1 = mkv_new(tower.c_str(), "", p);
+    p.n_threads = 7;
+    mkv_ctx * c7 = mkv_new(tower.c_str(), "", p);
+    check(c1 && c7, "contexts of 1 and 7 threads with max_tokens 256");
+    const std::pair<int, int> sizes[] = {{64, 64}, {333, 277}, {50, 40}, {1000, 37}, {1500, 1100}, {37, 1000}};
+    uint32_t seed = 100;
+    for (auto wh : sizes) {
+        const int w = wh.first, h = wh.second;
+        const std::vector<unsigned char> px = pixels(w, h, seed++), b = bmp(w, h, px);
+        int gx = 0, gy = 0;
+        mkv_image * im = mkv_image_load(c, b.data(), b.size());
+        mkv_image_grid(im, &gx, &gy);
+        const std::vector<float> still = rows_of(c, im), frame = rows_of(c, mkv_frames_load(c, px.data(), nullptr, w, h, 0));
+        check(!still.empty() && still == frame, "image " + size_str(w, h) + " (" + size_str(gx, gy) + " tokens): a lone frame's rows equal the still image's");
+        printf("     rows %s: %016llx\n", size_str(w, h).c_str(), (unsigned long long) fnv(still.data(), still.size()));
+        if (c1 && c7) {
+            const std::vector<float> r1 = rows_of(c1, mkv_image_load(c1, b.data(), b.size()));
+            const std::vector<float> r7 = rows_of(c7, mkv_image_load(c7, b.data(), b.size()));
+            check(!r1.empty() && r1 == r7, "image " + size_str(w, h) + " at max_tokens 256: the same rows with 1 and 7 threads");
+            printf("     rows %s at 256: %016llx\n", size_str(w, h).c_str(), (unsigned long long) fnv(r1.data(), r1.size()));
+        }
+    }
+    {
+        const std::vector<unsigned char> a = pixels(333, 277, 1), b = pixels(333, 277, 2);
+        const std::vector<float> r = rows_of(c, mkv_frames_load(c, a.data(), b.data(), 333, 277, 0));
+        check(!r.empty(), "frame pair 333 x 277 encoded");
+        printf("     rows pair 333 x 277: %016llx\n", (unsigned long long) fnv(r.data(), r.size()));
+    }
+    mkv_free(c1);
+    mkv_free(c7);
+
+#ifdef __linux__
+    // the default thread count: every CPU the process may run on but two (8 or more; else all but one); e.g. under
+    // taskset -c 0-5: 5
+    {
+        cpu_set_t cs;
+        if (sched_getaffinity(0, sizeof cs, &cs) == 0) {
+            const int k = CPU_COUNT(&cs), want = k >= 8 ? k - 2 : std::max(1, k - 1);
+            p.n_threads = 0;
+            p.max_tokens = 0;
+            mkv_ctx * c0 = mkv_new(tower.c_str(), "", p);
+            check(c0 && mkv_n_threads(c0) == want, "default threads " + std::to_string(c0 ? mkv_n_threads(c0) : -1) + " for " +
+                                                         std::to_string(k) + " allowed CPUs (want " + std::to_string(want) + ")");
+            mkv_free(c0);
+        }
+    }
+#endif
+    mkv_free(c);
+    remove(tower.c_str());
+    printf("%s: %d failed\n", g_fails ? "FAIL" : "PASS", g_fails);
+    return g_fails ? 1 : 0;
+}

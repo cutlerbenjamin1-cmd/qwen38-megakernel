@@ -129,9 +129,13 @@ class PromptMixin:
                 if i < len(media):
                     if isinstance(media[i], VideoBytes):
                         # Qwen3-VL's layout: frame pairs as images, each after its time text (tokenized on its own, as
-                        # mtmd_tokenize does)
+                        # mtmd_tokenize does); its decode stops at the first frame pair whose image tokens alone (n so
+                        # far) leave the prompt no room, refused as below
+                        def room(n, n0=len(toks)):
+                            if n0 + n + ContextOverflow.RESERVE >= self.args.ctx:
+                                raise ContextOverflow(n0 + n, self.args.ctx, at_least=True)
                         v = self.vision.video(media[i], self.decoder, self.args.video_fps, self.args.video_max_tokens,
-                                              frames_left, gone)
+                                              frames_left, gone, room)
                         j = len(images)
                         images.extend((None, im) for im in v.images)  # (all pinned now: released below on an error)
                         frames_left -= v.n_frames

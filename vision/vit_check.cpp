@@ -278,7 +278,10 @@ int main(int argc, char ** argv) {
             dump(p + ".mtmd.f32", ra.data(), ra.size());
             dump(p + ".vit.f32", rc.data(), rc.size());
             FILE * f = fopen((p + ".txt").c_str(), "w");
-            fprintf(f, "%d %d %zu %d\n", tw, th, nt, ne);
+            if (!f || fprintf(f, "%d %d %zu %d\n", tw, th, nt, ne) < 0) {
+                fprintf(stderr, "cannot write %s.txt\n", p.c_str());
+                exit(1);
+            }
             fclose(f);
         }
         fflush(stdout);
@@ -355,7 +358,10 @@ int main(int argc, char ** argv) {
             dump(p + ".mtmd.f32", ra.data(), ra.size());
             dump(p + ".vit.f32", rc.data(), rc.size());
             FILE * f = fopen((p + ".txt").c_str(), "w");
-            fprintf(f, "%d %d %zu %d\n", tw, th, nt, ne);
+            if (!f || fprintf(f, "%d %d %zu %d\n", tw, th, nt, ne) < 0) {
+                fprintf(stderr, "cannot write %s.txt\n", p.c_str());
+                exit(1);
+            }
             fclose(f);
         }
         fflush(stdout);

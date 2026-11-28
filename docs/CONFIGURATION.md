@@ -297,7 +297,7 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--min-p` | - | `0` | min_p of a request that sends none; [0, 1] | - (sampling) |
 | `--mmproj` | `MK_MMPROJ` (launchers) | none: no images | the vision projector GGUF: image and video input, encoded on the CPU (no VRAM) | - |
 | `--vision-lib` | - | `libqwen38vision.so` / `qwen38vision.dll` in the repo root | the vision library | - |
-| `--vision-threads` | - | `0`: every logical CPU but two | CPU threads of the image encoder | same |
+| `--vision-threads` | - | `0`: every logical CPU but two (Linux: of those the process may run on: taskset, a container's cpuset) | CPU threads of the image encoder | same |
 | `--vision-backend` | - | `auto` | `cpu` (the AVX2 / FMA encoder), `mtmd` (llama.cpp's), `auto` (cpu when the CPU has AVX2 and FMA) | changes (image rows) |
 | `--image-min-tokens` | - | `0`: the projector's | fewest tokens per image | changes (image rows) |
 | `--image-max-tokens` | `MK_IMAGE_MAX_TOKENS` (launchers) | `0`: the projector's (4096 for Qwen3.x) | most tokens per image; fewer encode faster | changes (image rows) |

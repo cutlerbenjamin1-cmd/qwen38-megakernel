@@ -749,7 +749,9 @@ With `--mmproj <mmproj GGUF>` (projector `qwen3vl_merger`, e.g. Unsloth's `mmpro
 they find it) the server accepts OpenAI `image_url` parts, Anthropic `image` blocks and Responses `input_image` parts,
 base64 only (`data:` URLs; Anthropic's base64 source; no remote URLs), and `/props` reports `modalities.vision`. The
 vision tower runs on the CPU, so the encoder takes no GPU memory (an image's tokens take KV cache positions, as text
-does).
+does). Host memory of the cpu backend with Qwen3.8-27B's tower: ~1.85 GB for its weights (widened to fp32 from the
+mmproj's BF16), up to ~1.1 GB of encoder scratch for a 4,096-token image (kept for the next encode), and ~20 KB per
+token of every cached image's rows.
 
 ```sh
 IMG=$(base64 -w0 photo.jpg)
@@ -773,11 +775,16 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   `clip.vision.image_min_pixels` / `image_max_pixels`, as llama.cpp reads them, else 8 / 4,096).
 - **Image formats:** PNG, JPEG, GIF (its first frame) and BMP. The other formats stb_image reads (TGA, PSD, HDR, PIC,
   PNM) are refused with a 400: their loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149).
+- **Aspect ratio:** an image or video frame whose long side is more than 200 times its short side is refused (400)
+  from its size, before it is decoded or resized, as Hugging Face's Qwen-VL processor refuses it (llama-server v1.0.0
+  takes more): the bicubic resize's memory grows with the long side (~140 bytes per pixel of it), so a ~400 KB PNG of
+  1 x 100,000,000 pixels would take ~14 GB.
 - **One exception**, where llama.cpp's smart resize breaks its own limit: past an aspect ratio of the token limit
-  (4096:1 by default) it clamps the short side up to 32 px after scaling, so a 1,000,000 x 1 PNG of a few KB became
-  64,000 tokens (hours of CPU encoding, ~16 GB). Here the long side is cut so that the image gets at most the limit
-  (the cpu encoder; video frames too), and the mtmd backend, which resizes inside libmtmd, refuses such an image (400).
-  Every image within the limit keeps llama.cpp's size and pixels.
+  (4096:1 by default; within 200:1 with a low `--image-max-tokens` / `--video-max-tokens`) it clamps the short side up
+  to 32 px after scaling, so a 1,000,000 x 1 PNG of a few KB became 64,000 tokens (hours of CPU encoding, ~16 GB).
+  Here the long side is cut so that the image gets at most the limit (the cpu encoder; video frames too), and the mtmd
+  backend, which resizes inside libmtmd, refuses such an image (400). Every image within the limit keeps llama.cpp's
+  size and pixels.
 - **Reuse:** an image's placeholder tokens are all alike, so the reused prefix ends at the first image that is not the
   same file (content hash) at the same place. Decoded and encoded images are cached (`--image-cache` [8] images between
   requests; a request holds every image it references until it ends, so it may use more).
@@ -809,7 +816,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
     {"type": "input_video", "input_video": {"data": "'"$VID"'"}}]}]}'
 ```
 
-- **Frames:** ffmpeg decodes the clip (written to a temporary file, read with the file protocol only) through its `fps`
+- **Frames:** ffmpeg decodes the clip (written to a temporary file, `mkvideo*` in the system's temporary folder, read
+  with the file protocol only, and removed after the decode; a server killed during one leaves it there) through its `fps`
   filter at `--video-fps` [2, Qwen3-VL's: Hugging Face's video processor samples 2 fps, as llama.cpp does for this
   projector] into RGB24 (`-vf fps=2.000000 -pix_fmt rgb24`), read as a PPM stream so that no ffprobe is needed: frame k
   is the one at k / fps seconds. Each frame is resized like an image (the pixels libmtmd gives a frame of that size);
@@ -828,7 +836,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   (`--video-cache` [2] clips between requests); a request holds all of its own. A client that disconnects stops the
   decode and the encodes between pairs.
 - **Limits:** at most `MK_MAX_VIDEO_FRAMES` [256] frames per request (all of its videos; 128 s at 2 fps), and frames of
-  more than `MK_IMAGE_MAX_PIXELS` pixels are refused from their header ([Limits](#limits)).
+  more than `MK_IMAGE_MAX_PIXELS` pixels or an aspect ratio over 200 are refused from their header ([Limits](#limits)).
+  A clip whose frames' tokens alone pass the context stops decoding at the first pair that does (the context's 400).
 
 Cost (Ryzen 9 5900XT, BF16 mmproj, 30 threads, steady state; tokens per second of video include each frame
 or pair's `<|vision_start|>` / `<|vision_end|>` and the timestamps):
@@ -1081,6 +1090,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | open connections, `MK_MAX_CONNECTIONS` | 256 | 503 with `Retry-After` as the connection is accepted, and it closes |
 | images per request, `MK_MAX_IMAGES` | 32 | 400 |
 | pixels per image or video frame, `MK_IMAGE_MAX_PIXELS` | 100,000,000 | 400, checked from the header before decoding |
+| aspect ratio of an image or video frame, long side / short side (fixed: Hugging Face's Qwen-VL processor's) | 200 | 400, checked from the size before decoding or resizing |
 | video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (128 s at 2 fps) | 400 as soon as the frame past it is decoded |
 | stop strings | 64, of at most 1,024 characters | 400 |
 

@@ -27,7 +27,7 @@
 static void usage() {
     fprintf(stderr, "usage: vision_ref -m model.gguf --mmproj mmproj.gguf --prompt-file p.txt --image f [--image f ...]\n"
                     "                  [--cont-file f] --ref-out ref --images-out imgs [--kv q8|f16] [-ngl n] [-t threads]\n"
-                    "                  [--image-max-tokens n]\n");
+                    "                  [--image-max-tokens n] [--text-batch n] [--rows-in imgs]\n");
     exit(1);
 }
 
@@ -77,19 +77,21 @@ int main(int argc, char ** argv) {
         FILE * f = fopen(rows_file.c_str(), "rb");
         char magic[8];
         int hdr[2];
-        if (!f || fread(magic, 1, 8, f) != 8 || memcmp(magic, "MKIMG01", 8) || fread(hdr, sizeof(hdr), 1, f) != 1) {
+        if (!f || fread(magic, 1, 8, f) != 8 || memcmp(magic, "MKIMG01", 8) || fread(hdr, sizeof(hdr), 1, f) != 1 ||
+            hdr[0] <= 0 || hdr[1] < 0) {
             fprintf(stderr, "bad --rows-in\n");
             return 1;
         }
         for (int k = 0; k < hdr[1]; k++) {
             int v[4];
-            bool ok = fread(v, sizeof(v), 1, f) == 1;
+            bool ok = fread(v, sizeof(v), 1, f) == 1 && v[2] > 0 && v[3] > 0 &&
+                      (size_t) v[2] * v[3] <= ((size_t) 1 << 32) / hdr[0]; // (its grid: nx, ny > 0, rows within 16 GB)
             if (ok) {
                 rows_in.emplace_back((size_t) v[2] * v[3] * hdr[0]);
                 ok = fread(rows_in.back().data(), sizeof(float), rows_in.back().size(), f) == rows_in.back().size();
             }
             if (!ok) {
-                fprintf(stderr, "truncated --rows-in\n");
+                fprintf(stderr, "bad or truncated --rows-in\n");
                 return 1;
             }
         }

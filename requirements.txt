@@ -1,2 +1,3 @@
 # server/mk_server.py (the chat template is rendered with jinja2; the server warns about older ones); pytest only for tests/
 jinja2>=3.1.6
+# optional, not installed from here: imageio-ffmpeg (its bundled ffmpeg decodes video input when there is no ffmpeg on PATH)

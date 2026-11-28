@@ -30,6 +30,9 @@
 #ifdef _WIN32
 #include "win32.h"
 #endif
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 // image decoding for both backends: llama.cpp's vendored stb_image (llama-server's decode: stbi_load_from_memory, 3
 // channels) with PNG, JPEG, GIF and BMP only; its TGA / HDR / PIC loaders have unfixed bugs (GHSL-2023-147 / -149).
@@ -71,12 +74,17 @@ long long max_pixels_env() {
     return v;
 }
 
-// the encoder's default thread count: every logical CPU but two (8 or more; else all but one). The cpu backend's workers
-// are pinned and meet at a barrier after every step, so a single other busy thread on one of their CPUs (e.g. the
-// server's keep-warm load) about doubles the encode time, while an idle machine encodes as fast with two CPUs fewer.
-// The rows do not depend on the thread count.
+// the encoder's default thread count: every logical CPU but two (8 or more; else all but one); on Linux of the CPUs the
+// process may run on (its affinity mask: taskset, a container's cpuset). The cpu backend's workers are pinned and meet
+// at a barrier after every step, so a single other busy thread on one of their CPUs (e.g. the server's keep-warm load)
+// about doubles the encode time, while an idle machine encodes as fast with two CPUs fewer. The rows do not depend on
+// the thread count.
 int default_threads() {
-    const int hw = (int) std::max(1u, std::thread::hardware_concurrency());
+    int hw = (int) std::max(1u, std::thread::hardware_concurrency());
+#ifdef __linux__
+    cpu_set_t cs;
+    if (sched_getaffinity(0, sizeof cs, &cs) == 0 && CPU_COUNT(&cs) > 0) hw = CPU_COUNT(&cs);
+#endif
     return hw >= 8 ? hw - 2 : std::max(1, hw - 1);
 }
 
@@ -101,6 +109,19 @@ long long mtmd_resize_tokens(int width, int height, long long min_pixels, long l
         w_bar = ceil_by(width * beta);
     }
     return (long long) (h_bar / f) * (w_bar / f);
+}
+
+// both backends' check of an image or frame size, from the size alone (an empty string: fine): Hugging Face's Qwen-VL
+// smart_resize refuses an absolute aspect ratio over 200 (image_processing_qwen2_vl.py, the video processor too); it
+// runs before any pixel is decoded or resized, as the resize's memory grows with the long side, not with the pixel
+// count (a 1 x 100,000,000 PNG of ~400 KB: ~14 GB in the cpu backend's bicubic passes)
+std::string aspect_error(const char * what, int w, int h) {
+    const int lo = std::min(w, h), hi = std::max(w, h);
+    if ((long long) hi <= 200LL * lo) return "";
+    char ratio[32];
+    snprintf(ratio, sizeof ratio, "%.10g", (double) hi / lo);
+    return std::string(what) + " of " + std::to_string(w) + " x " + std::to_string(h) + " pixels: aspect ratio " + ratio +
+           ", over the limit of 200 (as Hugging Face's Qwen-VL processor)";
 }
 
 // the mtmd backend's check of an image or frame size (an empty string: fine)
@@ -186,8 +207,7 @@ struct mkv_ctx {
 struct mkv_image {
     int nx = 0, ny = 0, n = 0;
     mtmd_input_chunk * chunk = nullptr; // mtmd: the image chunk of mtmd_tokenize (owned copy)
-    std::vector<float> pix;             // cpu: the preprocessed image (HWC)
-    std::vector<uint8_t> f0, f1;        // cpu, video: the resized frame(s), u8 HWC (normalized at encode: 1/4 the memory)
+    std::vector<uint8_t> f0, f1;        // cpu: the resized image or frame(s), u8 HWC (normalized at encode: 1/4 the memory)
     int tw = 0, th = 0;
     std::vector<float> rows;
     double encode_ms = 0;
@@ -208,7 +228,9 @@ struct mkv_params mkv_params_default(void) {
 
 const char * mkv_last_error(void) { return g_err.c_str(); }
 
-mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_params params) {
+// (the C API's functions that do work end in a function-try-block: an exception that none of their own handlers takes,
+// e.g. a bad_alloc outside them or one not from std::exception, is their error instead of crossing into C / ctypes)
+mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_params params) try {
     g_err.clear();
     auto * c = new mkv_ctx;
     try {
@@ -275,6 +297,12 @@ mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_param
         mkv_free(c);
         return nullptr;
     }
+} catch (const std::exception & e) {
+    g_err = e.what();
+    return nullptr;
+} catch (...) {
+    g_err = "unknown error";
+    return nullptr;
 }
 
 void mkv_free(mkv_ctx * c) {
@@ -288,9 +316,10 @@ int mkv_n_embd(const mkv_ctx * c) { return c->n_embd; }
 int mkv_n_threads(const mkv_ctx * c) { return c->n_threads; }
 int mkv_backend(const mkv_ctx * c) { return c->backend; }
 
-mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) {
+mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) try {
     g_err.clear();
-    // the header first (both backends decode with stb_image): an image over MK_IMAGE_MAX_PIXELS is refused undecoded
+    // the header first (both backends decode with stb_image): an image over MK_IMAGE_MAX_PIXELS or with an aspect ratio
+    // over 200 is refused undecoded
     int w = 0, h = 0, comp = 0;
     if (!data || len == 0 || len > (size_t) INT_MAX || !stbi_info_from_memory(data, (int) len, &w, &h, &comp)) {
         g_err = len > (size_t) INT_MAX ? "cannot decode the image (over 2 GB)" : "cannot decode the image (PNG, JPEG, GIF or BMP)";
@@ -301,6 +330,8 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
                 std::to_string(c->max_pixels) + " pixels (MK_IMAGE_MAX_PIXELS)";
         return nullptr;
     }
+    g_err = aspect_error("image", w, h);
+    if (!g_err.empty()) return nullptr;
 #ifndef MKV_NO_VIT
     if (c->backend == MKV_BACKEND_CPU) {
         int nx = 0, ny = 0, nc = 0;
@@ -312,7 +343,7 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
         }
         auto * im = new mkv_image;
         try {
-            c->vit->preprocess(rgb, nx, ny, im->pix, im->tw, im->th);
+            c->vit->resize(rgb, nx, ny, im->f0, im->tw, im->th); // (Vit::preprocess's resize; its normalize at encode)
         } catch (const std::exception & e) {
             g_err = e.what();
             stbi_image_free(rgb);
@@ -370,6 +401,12 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
     }
     mtmd_input_chunks_free(chunks);
     return im;
+} catch (const std::exception & e) {
+    g_err = e.what();
+    return nullptr;
+} catch (...) {
+    g_err = "unknown error";
+    return nullptr;
 }
 
 // mtmd backend: libmtmd's own merge of consecutive same-size mergeable bitmaps (mtmd_tokenize, [QWEN_VIDEO]) into one
@@ -413,7 +450,7 @@ static mkv_image * frames_mtmd(mkv_ctx * c, const unsigned char * rgb0, const un
     return im;
 }
 
-mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsigned char * rgb1, int nx, int ny, int max_tokens) {
+mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsigned char * rgb1, int nx, int ny, int max_tokens) try {
     g_err.clear();
     if (!rgb0 || nx <= 0 || ny <= 0 || (long long) nx * ny > c->max_pixels) {
         g_err = !rgb0 || nx <= 0 || ny <= 0 ? "no frame"
@@ -421,6 +458,8 @@ mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsig
                                                  std::to_string(c->max_pixels) + " pixels (MK_IMAGE_MAX_PIXELS)";
         return nullptr;
     }
+    g_err = aspect_error("frame", nx, ny);
+    if (!g_err.empty()) return nullptr;
 #ifndef MKV_NO_VIT
     if (c->backend == MKV_BACKEND_CPU) {
         auto * im = new mkv_image;
@@ -451,6 +490,12 @@ mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsig
         g_err = e.what();
         return nullptr;
     }
+} catch (const std::exception & e) {
+    g_err = e.what();
+    return nullptr;
+} catch (...) {
+    g_err = "unknown error";
+    return nullptr;
 }
 
 int mkv_image_grid(const mkv_image * im, int * nx, int * ny) {
@@ -459,7 +504,7 @@ int mkv_image_grid(const mkv_image * im, int * nx, int * ny) {
     return im ? im->n : 0;
 }
 
-int mkv_image_encode(mkv_ctx * c, mkv_image * im) {
+int mkv_image_encode(mkv_ctx * c, mkv_image * im) try {
     g_err.clear();
     if (!im) {
         g_err = "no image";
@@ -471,25 +516,21 @@ int mkv_image_encode(mkv_ctx * c, mkv_image * im) {
     if (c->backend == MKV_BACKEND_CPU) {
         try {
             im->rows.resize((size_t) im->n * c->n_embd);
-            if (!im->f0.empty()) { // video: the frame(s) normalized now (as preprocess does)
-                std::vector<float> p0(im->f0.size()), p1(im->f1.size());
-                c->vit->normalize(im->f0.data(), im->f0.size(), p0.data());
-                if (!im->f1.empty()) {
-                    c->vit->normalize(im->f1.data(), im->f1.size(), p1.data());
-                    c->vit->encode_pair(p0.data(), p1.data(), im->tw, im->th, im->rows.data());
-                } else {
-                    c->vit->encode(p0.data(), im->tw, im->th, im->rows.data());
-                }
+            // the image or frame(s) normalized now (as preprocess does)
+            std::vector<float> p0(im->f0.size()), p1(im->f1.size());
+            c->vit->normalize(im->f0.data(), im->f0.size(), p0.data());
+            if (!im->f1.empty()) {
+                c->vit->normalize(im->f1.data(), im->f1.size(), p1.data());
+                c->vit->encode_pair(p0.data(), p1.data(), im->tw, im->th, im->rows.data());
             } else {
-                c->vit->encode(im->pix.data(), im->tw, im->th, im->rows.data());
+                c->vit->encode(p0.data(), im->tw, im->th, im->rows.data());
             }
         } catch (const std::exception & e) {
             im->rows.clear();
             g_err = e.what();
             return -1;
         }
-        std::vector<float>().swap(im->pix); // (not needed again)
-        std::vector<uint8_t>().swap(im->f0);
+        std::vector<uint8_t>().swap(im->f0); // (not needed again)
         std::vector<uint8_t>().swap(im->f1);
         im->encode_ms = now_ms() - t0;
         return 0;
@@ -503,6 +544,12 @@ int mkv_image_encode(mkv_ctx * c, mkv_image * im) {
     im->rows.assign(e, e + (size_t) im->n * c->n_embd);
     im->encode_ms = now_ms() - t0;
     return 0;
+} catch (const std::exception & e) {
+    g_err = e.what();
+    return -1;
+} catch (...) {
+    g_err = "unknown error";
+    return -1;
 }
 
 const float * mkv_image_rows(const mkv_image * im) { return !im || im->rows.empty() ? nullptr : im->rows.data(); }
