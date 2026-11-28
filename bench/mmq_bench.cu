@@ -305,6 +305,17 @@ static std::vector<__half> gen_x(int ntok, int K, XS & r, bool wide) {
     return x;
 }
 
+// X on the device: mmh reads the rows of its last token tile up to the tile's end (roundup(ntok, NB) < ntok + BN rows), so
+// BN zero rows follow the ntok of xh (their columns are computed and dropped)
+static __half * upload_x(const std::vector<__half> & xh, int ntok, int K) {
+    const size_t bytes = ((size_t) ntok + BN) * K * 2;
+    __half * dx;
+    CK(cudaMalloc(&dx, bytes));
+    CK(cudaMemset(dx, 0, bytes));
+    CK(cudaMemcpy(dx, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+    return dx;
+}
+
 static const KR * find_k(const char * n) {
     for (const KR & k : g_k)
         if (!strcmp(k.name, n)) return &k;
@@ -323,9 +334,7 @@ static int check_one(const KR & k, int ntok) {
         Mx u;
         if (k.glu) u = gen(k.type2 >= 0 ? k.type2 : k.type, k.type2 >= 0 ? k.lay2 : k.lay, K, N, r, wide);
         auto xh = gen_x(ntok, K, r, wide);
-        __half * dx;
-        CK(cudaMalloc(&dx, xh.size() * 2));
-        CK(cudaMemcpy(dx, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+        __half * dx = upload_x(xh, ntok, K);
         const int ldy = N + 64;
         const size_t esz = k.glu ? 2 : 4, ysz = (size_t) ntok * ldy * esz;
         float * dy, * dy2;
@@ -420,9 +429,7 @@ static void time_k(const KR & k, int K, int N, int ntok, int reps, int nlay) {
         if (k.glu) us.push_back(gen(k.type2 >= 0 ? k.type2 : k.type, k.type2 >= 0 ? k.lay2 : k.lay, K, N, r, false));
     }
     auto xh = gen_x(ntok, K, r, false);
-    __half * dx;
-    CK(cudaMalloc(&dx, xh.size() * 2));
-    CK(cudaMemcpy(dx, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+    __half * dx = upload_x(xh, ntok, K);
     float * dy;
     const size_t ysz = (size_t) ntok * N * 4;
     CK(cudaMalloc(&dy, ysz));
@@ -491,9 +498,7 @@ static void sustain_k(const KR & k, int K, int N, int ntok, double secs, int nla
         if (k.glu) us.push_back(gen(k.type2 >= 0 ? k.type2 : k.type, k.type2 >= 0 ? k.lay2 : k.lay, K, N, r, false));
     }
     auto xh = gen_x(ntok, K, r, false);
-    __half * dx;
-    CK(cudaMalloc(&dx, xh.size() * 2));
-    CK(cudaMemcpy(dx, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+    __half * dx = upload_x(xh, ntok, K);
     float * dy;
     CK(cudaMalloc(&dy, (size_t) ntok * N * 4));
     const Out O = k.glu ? Out{nullptr, N, OUT_STORE, reinterpret_cast<__half *>(dy)} : Out{dy, N, OUT_STORE, nullptr};
