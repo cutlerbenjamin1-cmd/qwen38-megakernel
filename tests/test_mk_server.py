@@ -1533,6 +1533,35 @@ class EngineMarshalTests(unittest.TestCase):
         gc.collect()
         self.assertEqual(list(a), list(range(1000)))  # (the ctypes array keeps its buffer alive)
 
+    def test_a_piece_the_library_failed_to_give_is_asked_again(self) -> None:
+        calls = []
+
+        def mk_piece(h, tok, buf, cap):
+            calls.append(tok)
+            if len(calls) == 1:
+                return -2 ** 31  # (an error: INT_MIN)
+            buf.value = b"ok"
+            return 2
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng._pieces, eng.L = 1, {}, types.SimpleNamespace(mk_piece=mk_piece)
+        self.assertEqual([eng.piece(5), eng.piece(5), eng.piece(5)], [b"", b"ok", b"ok"])
+        self.assertEqual(calls, [5, 5])  # (the error was not kept; the piece is)
+
+    def test_a_text_past_2_gib_is_refused_before_the_tokenizer(self) -> None:
+        class HugeBytes(bytes):
+            def __len__(self):
+                return 2 ** 31
+
+        class Huge(str):  # (its UTF-8 is 2 GiB: an int length would wrap)
+            def encode(self, *a):
+                return HugeBytes()
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng.tok_flags = 1, False
+        eng.L = types.SimpleNamespace(mk_tokenize=mock.Mock(side_effect=AssertionError("the library was called")))
+        with self.assertRaises(self.mk.BadRequest) as cm:
+            eng.tokenize(Huge("x"))
+        self.assertIn("at most 2 GiB", str(cm.exception))
+
     def test_the_engine_passes_and_reads_token_arrays(self) -> None:
         seen, held = [], list(range(7, 70_007))
 

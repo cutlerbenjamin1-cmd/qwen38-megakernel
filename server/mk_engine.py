@@ -6,7 +6,7 @@ import json
 import re
 import threading
 
-from mk_errors import ContextOverflow, PrefillCancelled
+from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 
 # a -DMK_MAXD definition in the build's flags (nvcc's -D NAME=VALUE or -DNAME=VALUE; a C integer: decimal, hex, octal)
 MAXD_FLAG = re.compile(r"-D\s*MK_MAXD=(0[xX][0-9a-fA-F]+|\d+)(?![\w.])")
@@ -94,7 +94,7 @@ class Engine:
         else:
             self.h = L.mk_new(model.encode(), ctx, n_draft, dv, kv_mode)
         if not self.h:
-            raise RuntimeError(L.mk_last_error().decode())
+            raise RuntimeError(L.mk_last_error().decode(errors="replace"))
         self.has_mtp = True  # False: no MTP layer, plain decoding at depth 0
         if hasattr(L, "mk_has_mtp"):
             L.mk_has_mtp.restype, L.mk_has_mtp.argtypes = ctypes.c_int, [vp]
@@ -191,7 +191,7 @@ class Engine:
         return c.value, d.value, a.value
 
     def _err(self, what):
-        return RuntimeError(f"{what}: {self.L.mk_last_error().decode()}")
+        return RuntimeError(f"{what}: {self.L.mk_last_error().decode(errors='replace')}")
 
     def chat_template(self):
         n = self.L.mk_chat_template(self.h, None, 0)
@@ -204,6 +204,8 @@ class Engine:
         add_special: the vocabulary's BOS / EOS where it adds them (llama_tokenize's parse_special / add_special;
         other than the defaults they need mk_tokenize2: ValueError without it)"""
         b = text.encode()
+        if len(b) > 2 ** 31 - 1:  # (the C API takes the length as an int)
+            raise BadRequest(f"a prompt text of {len(b):,} bytes: the tokenizer takes at most 2 GiB")
         if special and not add_special:
             def run(out, cap):
                 return self.L.mk_tokenize(self.h, b, len(b), out, cap)
@@ -247,7 +249,9 @@ class Engine:
             if -2 ** 31 < n < 0:  # (-size: a longer piece, read again into its size, as tokenize does; INT_MIN: an error)
                 buf = ctypes.create_string_buffer(-n)
                 n = self.L.mk_piece(self.h, tok, buf, -n)
-            p = self._pieces[tok] = buf.raw[:max(n, 0)]
+            p = buf.raw[:max(n, 0)]
+            if n >= 0:  # (an error, INT_MIN, is not kept: the next call asks the library again)
+                self._pieces[tok] = p
         return p
 
     def is_eog(self, tok):
@@ -316,7 +320,7 @@ class Engine:
         else:
             r = self.L.mk_prefill_ck(self.h, arr, len(toks), ck_at)
         if r == -2:  # (mk_cancel)
-            raise PrefillCancelled(self.L.mk_last_error().decode())
+            raise PrefillCancelled(self.L.mk_last_error().decode(errors="replace"))
         if r < 0:
             raise self._err("prefill")
         return r
@@ -485,7 +489,7 @@ class Engine:
         checkpoint before the call (slot_sequence)"""
         r = self.L.mk_slot_prefill(self.h, slot, budget)
         if r == -2:
-            raise PrefillCancelled(self.L.mk_last_error().decode())
+            raise PrefillCancelled(self.L.mk_last_error().decode(errors="replace"))
         if r < 0:
             raise self._err("slot prefill")
         return r
