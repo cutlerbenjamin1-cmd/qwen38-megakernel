@@ -10,7 +10,8 @@ import time
 from http.server import BaseHTTPRequestHandler
 
 import mk_limits
-from mk_log import log, one_line
+from mk_anthropic import ANTHROPIC_ERRORS
+from mk_log import log, one_line, plural
 
 
 # ---- the request gate: Host (DNS rebinding) and Origin (other sites' web pages) checks, CORS for listed origins ----
@@ -64,10 +65,11 @@ class Gate:
     on this machine, file: pages) get a 403, including the simple requests (a text/plain POST) a page may send without a
     preflight. Requests without an Origin are not from a web page (curl, the SDKs, agents) and are answered. An
     admitted origin gets CORS headers (GatedHandler).
-    API key (--api-key): every request but a GET of /health and CORS preflights must carry it (authorized)."""
+    API key (--api-key): every request but a GET / HEAD of /health and CORS preflights must carry it (authorized)."""
 
     def __init__(self, host="127.0.0.1", allow_hosts=(), cors_origins=(), api_key=None):
-        self.api_key = api_key.encode() if api_key else None
+        # (stripped as a client's is, `set MK_API_KEY=abc ` in a .bat matched none; a key of spaces only matches none)
+        self.api_key = (api_key.strip() or api_key).encode() if api_key else None
         names = [h.strip().lower().rstrip(".") for h in allow_hosts if h.strip()]
         self.any_host = "*" in names
         self.hosts = {"localhost"} | {h for h in names if h != "*"}
@@ -92,10 +94,11 @@ class Gate:
         hosts, auth = headers.get_all("Host") or [], None
         if len(hosts) > 1:
             return "more than one Host header", None
-        if hosts:
-            m = AUTHORITY_RE.fullmatch(hosts[0].strip())
+        if hosts:  # (its spaces and tabs only, as Transfer-Encoding's and Content-Length's: a VT or a NBSP is no Host)
+            value = hosts[0].strip(" \t")
+            m = AUTHORITY_RE.fullmatch(value)
             if not m:
-                return f"bad Host header {hosts[0].strip()[:100]!r}", None
+                return f"bad Host header {value[:100]!r}", None
             name = m.group(1).lower().rstrip(".")
             auth = name, int(m.group(2)) if m.group(2) else None
             if not (self.any_host or is_ip(name) or name in self.hosts):
@@ -132,6 +135,18 @@ class Gate:
         return auth is not None and p[2] is not None and p[1] == auth[0] and p[2] == (auth[1] or 80)
 
 
+def error_object(path, code, message, kind):
+    """the body of an error answered before a request's body is read (the gate's, the size and framing limits'), in the
+    shape of the API of its path: Anthropic's on /v1/messages (its type for the status where it has one: 413
+    request_too_large, 503 overloaded_error), the OpenAI Responses API's on /v1/responses (code a string or null), else
+    llama-server's"""
+    if path.startswith("/v1/messages"):
+        return {"type": "error", "error": {"type": ANTHROPIC_ERRORS.get(code, kind), "message": message}}
+    if path.startswith(("/v1/responses", "/responses")):
+        return {"error": {"message": message, "type": kind, "param": None, "code": None}}
+    return {"error": {"code": code, "message": message, "type": kind}}
+
+
 def exposure_warning(host, api_key):
     """the startup warning for a listener other machines may reach with no API key; None when it is not one"""
     name = host.lower().rstrip(".").strip("[]")
@@ -165,6 +180,33 @@ class BodyBudget:
     def release(self, n):
         with self.lock:
             self.used -= n
+
+
+class RefusalLines:
+    """the console lines of refused requests (HTTPServer.refusals): the first mk_limits.REFUSAL_LINES of every
+    mk_limits.REFUSAL_WINDOW_S seconds are logged, then one line says the rest are counted; the first refusal after the
+    window logs their number. A client looping refused requests cannot flood the console, its log file or the view's
+    last 2,000 lines."""
+
+    def __init__(self):
+        self.lock, self.start, self.seen, self.hidden = threading.Lock(), None, 0, 0
+
+    def __call__(self, text):
+        most, window, now = mk_limits.REFUSAL_LINES, mk_limits.REFUSAL_WINDOW_S, time.monotonic()
+        with self.lock:
+            hidden = 0
+            if self.start is None or now - self.start >= window:
+                hidden, self.start, self.seen, self.hidden = self.hidden, now, 0, 0
+            self.seen += 1
+            if self.seen > most:
+                self.hidden += 1
+            seen = self.seen
+        if hidden:
+            log(f"{plural(hidden, 'more refused request')} not shown (over {most} in {window} s)")
+        if seen <= most:
+            log(text)
+        if seen == most:
+            log(f"{most} refused requests in {window} s: the next ones in this time are counted, not shown")
 
 
 class RequestReader(io.RawIOBase):
@@ -210,15 +252,24 @@ class RequestReader(io.RawIOBase):
 FIELD_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n\x00]*\r?\n")
 
 
+class HeaderSectionTooLarge(Exception):
+    """a request's header section is over mk_limits.HEADER_MAX_BYTES (GatedHandler.parse_request answers a 431)"""
+
+
 class HeaderLines:
     """the handler's rfile while the stdlib parses a request's header section (http.client.parse_headers reads it by
-    lines): keeps the lines for malformed()"""
+    lines): keeps the lines for malformed(), and reads at most mk_limits.HEADER_MAX_BYTES of them in all (the stdlib
+    bounds each line and their number only), then raises HeaderSectionTooLarge"""
 
     def __init__(self, f, lines):
-        self.f, self.lines = f, lines
+        self.f, self.lines, self.left = f, lines, mk_limits.HEADER_MAX_BYTES
 
     def readline(self, size=-1):
-        line = self.f.readline(size)
+        n = self.left + 1 if size is None or size < 0 else min(size, self.left + 1)
+        line = self.f.readline(n)
+        self.left -= len(line)
+        if self.left < 0:
+            raise HeaderSectionTooLarge()
         self.lines.append(line)
         return line
 
@@ -239,13 +290,32 @@ class GatedHandler(BaseHTTPRequestHandler):
     is answered with Connection: close and the connection closes, so that the body is not taken for the next request
     (behind a proxy: a smuggled one)."""
     protocol_version = "HTTP/1.1"
+    server_version = "mk-server"  # (the Server header, without the stdlib's Python version: version_string)
     cors = None  # the request's admitted Origin: CORS headers on the response
     admitted = None  # the gate's verdict on the request (None: not asked yet)
     BODY_METHODS = ("POST",)  # the methods whose handlers read the request body
-    unread = False  # the request has a body its handler does not read: the response closes the connection
+    # the request's body may be read otherwise by a proxy in front (one its handler does not read; a Transfer-Encoding
+    # in an HTTP/1.0 request, RFC 9112 6.1: faulty framing to an HTTP/1.0 proxy): the response closes the connection
+    unread = False
+    path = ""  # the request's target ("" until its request line is parsed)
 
     def log_message(self, *a):
         pass
+
+    def refused(self, text):
+        """a refused request's console line: through the server's RefusalLines (HTTPServer.refusals) when it has them"""
+        (getattr(getattr(self, "server", None), "refusals", None) or log)(text)
+
+    def version_string(self):
+        return self.server_version
+
+    def send_error(self, code, message=None, explain=None):
+        """the stdlib's own errors (a malformed request line 400, one over 64 KiB 414, a header line over 64 KiB or more
+        than 100 of them 431, a method without a handler 501, HTTP/2 or later 505) as the server's other refusals:
+        JSON (refuse), not Python's HTML page"""
+        code, text = int(code), message or self.responses.get(code, ("error",))[0]  # (code: an HTTPStatus)
+        self.refuse(code, f"{text}: {explain}" if explain else text,
+                    "invalid_request_error" if code < 500 else "not_supported")
 
     def setup(self):
         super().setup()
@@ -259,7 +329,7 @@ class GatedHandler(BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self.cors = self.admitted = None
-        self.unread = False
+        self.unread, self.path = False, ""
         super().handle_one_request()
         self.reader.done()
 
@@ -270,11 +340,15 @@ class GatedHandler(BaseHTTPRequestHandler):
         rfile, self.rfile = self.rfile, HeaderLines(self.rfile, self.header_lines)
         try:  # (super() reads the header section, and may call handle_expect_100 -> admit)
             parsed = super().parse_request()
+        except HeaderSectionTooLarge:  # (before the gate: none of it was parsed)
+            self.refuse(431, f"the request's header section is over {mk_limits.HEADER_MAX_BYTES:,} bytes")
+            return False
         finally:
             self.rfile = rfile
         if not (parsed and self.admit()):
             return False
-        self.unread = self.command not in self.BODY_METHODS and self.has_body()
+        self.unread = (self.command not in self.BODY_METHODS and self.has_body()
+                       or self.request_version == "HTTP/1.0" and bool(self.headers.get_all("Transfer-Encoding")))
         if self.command not in self.BODY_METHODS:
             self.reader.done()
         return True
@@ -300,21 +374,25 @@ class GatedHandler(BaseHTTPRequestHandler):
                 code, kind = 401, "authentication_error"
             self.admitted = why is None
             if why:
-                path = self.path.split("?")[0]
-                log(f"{one_line(self.command, 40)} {one_line(path, 200)} -> {code}: {why}")
-                err = ({"type": "error", "error": {"type": kind, "message": why}} if path.startswith("/v1/messages")
-                       else {"error": {"code": code, "message": why, "type": kind}})
-                data = json.dumps(err).encode()
-                self.send_response(code)
-                if code == 401:
-                    self.send_header("WWW-Authenticate", "Bearer")
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Connection", "close")
-                self.close_connection = True
-                self.end_headers()
-                self.wfile.write(data)
+                self.refuse(code, why, kind, [("WWW-Authenticate", "Bearer")] if code == 401 else ())
         return self.admitted
+
+    def refuse(self, code, message, kind="invalid_request_error", headers=()):
+        """answers the request with an error before its body is read and closes the connection: logged, the body in the
+        shape of the API of its path (error_object: the path is known from the request line), none for a HEAD"""
+        path = self.path.split("?")[0]
+        self.refused(f"{one_line(self.command or '', 40)} {one_line(path, 200)} -> {code}: {one_line(message)}")
+        data = json.dumps(error_object(path, code, message, kind)).encode()
+        self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def end_headers(self):
         if self.cors:

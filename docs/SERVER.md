@@ -510,7 +510,7 @@ prompt got its first token after 13.1 s while the other request decoded at 13.4 
 | `POST /v1/responses` (also `/responses`) | OpenAI Responses API, stateless, streamed or not |
 | `POST /v1/messages/count_tokens`, `/v1/responses/input_tokens`, `/v1/chat/completions/input_tokens` | the prompt's token count (`input_tokens`), without generating; a request its generation route refuses before rendering (unsupported fields, wrong types) is a 400 here too (sampling values and `max_tokens` are checked when generating) |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | llama-server's: token ids, text, the rendered prompt |
-| `GET /health` (also `/v1/health`) | 503 `Loading model` until the model is loaded, then 200 `{"status": "ok"}` |
+| `GET /health` (also `/v1/health`) | 503 `Loading model` until the model is loaded, then 200 `{"status": "ok"}`; a `HEAD` of it (or of any GET route) the same without the body |
 | `GET /v1/models` (also `/models`) | the one model, with llama-server's `meta` (`n_ctx`, file size, `n_embd`) |
 | `GET /props` | llama-server's fields plus an `engine` block ([Monitoring](#monitoring)) |
 | `GET /slots` | one slot, `is_processing` (`?fail_on_no_slot=1`: 503 while busy); with `--agents`, every slot and its state |
@@ -711,15 +711,15 @@ it) and `n_indent`, and llama.cpp's other samplers (`mirostat`, `typical_p` / `t
 `dry_multiplier`, `top_n_sigma`, `dynatemp_range`, `min_tokens`) unless they have their "off" value (llama.cpp's web UI
 sends them all). `samplers` (names, or a string of their letters) is accepted only when it asks for what the engine
 does: top_k, top_p, min_p and temperature in llama.cpp's default order (others in their default places, penalties first
-when one is set), e.g. the web UI's "edkypmxt". A body that is not a JSON object, non-numeric sampling values and a
-missing `messages` array are 400s too, and so is a tool that is not an object whose function (wrapped or flat) is an
-object with a non-empty string `name` and `parameters` absent, null or an object (Anthropic: `input_schema`), checked
-before the prompt is rendered. A lone UTF-16 surrogate in a request body (a `\ud800`-`\udfff` escape without its pair,
-or its raw UTF-8 bytes: JS clients send them when they cut a string inside a pair) is replaced with U+FFFD, as a JS
-client's UTF-8 encoder would, and the request runs (a one-time console warning). The same goes for one written as an
-escape inside JSON text in a string (a tool call's `arguments` in the history, as a client got them back) and for one
-the model writes as an escape in a tool-call parameter that is JSON (an array, an object): the history renders, the
-stream's events encode.
+when one is set), e.g. the web UI's "edkypmxt". A body that is not a JSON object (or not in UTF-8: UTF-16 and UTF-32 are
+refused, as RFC 8259 asks), non-numeric sampling values and a missing `messages` array are 400s too, and so is a tool
+that is not an object whose function (wrapped or flat) is an object with a non-empty string `name` and `parameters`
+absent, null or an object (Anthropic: `input_schema`), checked before the prompt is rendered. A lone UTF-16 surrogate in
+a request body (a `\ud800`-`\udfff` escape without its pair, or its raw UTF-8 bytes: JS clients send them when they cut
+a string inside a pair) is replaced with U+FFFD, as a JS client's UTF-8 encoder would, and the request runs (a one-time
+console warning). The same goes for one written as an escape inside JSON text in a string (a tool call's `arguments` in
+the history, as a client got them back) and for one the model writes as an escape in a tool-call parameter that is JSON
+(an array, an object): the history renders, the stream's events encode.
 
 Handled by the server: llama-server's `return_progress` (a stream gets `prompt_progress` chunks while the prompt is
 processed: `{"total", "cache", "processed", "time_ms"}` with a `{"role": "assistant", "content": null}` delta, at the
@@ -1021,13 +1021,13 @@ is that a web page you happen to open cannot use it. One server is one trust dom
 cache, so a client can tell from its reply's cached-token count (and prompt time) how much of its prompt another
 client's cached conversation begins with.
 
-- **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET /health` and CORS preflights
-  must carry the key, as `Authorization: Bearer KEY` (the OpenAI clients' `api_key`) or `x-api-key: KEY` (the Anthropic
-  clients'); others get a 401 with `WWW-Authenticate: Bearer` (llama-server's error shape; Anthropic's on
-  `/v1/messages`) before the body is read. Prefer the environment variable: an option shows in the process list. Over
-  plain HTTP the key crosses the network in clear text: beyond a trusted LAN, put a TLS reverse proxy in front. A server
-  listening on anything but a loopback address without a key says so in a warning at startup: anyone who can reach the
-  port can use the model and read its replies.
+- **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET` / `HEAD` of `/health` and
+  CORS preflights must carry the key, as `Authorization: Bearer KEY` (the OpenAI clients' `api_key`) or `x-api-key: KEY`
+  (the Anthropic clients'); others get a 401 with `WWW-Authenticate: Bearer` (llama-server's error shape; Anthropic's on
+  `/v1/messages`, the Responses API's on `/v1/responses`) before the body is read. Prefer the environment variable: an
+  option shows in the process list. Over plain HTTP the key crosses the network in clear text: beyond a trusted LAN, put
+  a TLS reverse proxy in front. A server listening on anything but a loopback address without a key says so in a
+  warning at startup: anyone who can reach the port can use the model and read its replies.
 
 - **Host names (DNS rebinding):** a request whose `Host` is not `localhost`, an IP address, the `--host` name or an
   `--allow-host` name (any port; repeatable or comma-separated, env `MK_ALLOW_HOSTS`) gets a 403 naming the option. A
@@ -1088,6 +1088,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | a reply's writes waiting for its client to read, in all over the reply, its status line and headers included, streamed or not (fixed) | 60 s, or `MK_TIMEOUT_S` when that is shorter and not 0 | the client counts as gone, as after a disconnect: the generation stops and the engine is free for the requests waiting for it. What the socket takes at once does not count, so a client that reads as the reply comes never nears it; one that reads a little before each write would time out reaches it as one that stopped reading does |
 | a request's arrival, first byte to the last of its body, `MK_REQUEST_TIMEOUT_S` | 300 s (0: none) | the connection closes. A client sending a byte at a time never hits `MK_TIMEOUT_S`, but hits this; generating the reply does not count |
 | open connections, `MK_MAX_CONNECTIONS` | 256 | 503 with `Retry-After` as the connection is accepted, and it closes |
+| a request's header section, all of its lines (fixed) | 64 KiB (Python's parser alone takes 100 lines of 64 KiB; llama-server's 8 KiB each) | 431 before the gate (API key, `Host`, `Origin`) reads it, and the connection closes |
 | images per request, `MK_MAX_IMAGES` | 32 | 400 |
 | pixels per image or video frame, `MK_IMAGE_MAX_PIXELS` | 100,000,000 | 400, checked from the header before decoding |
 | aspect ratio of an image or video frame, long side / short side (fixed: Hugging Face's Qwen-VL processor's) | 200 | 400, checked from the size before decoding or resizing |
@@ -1097,19 +1098,23 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 - **Bodies:** a request body needs a `Content-Length` (411 without one; 400 when malformed) or `Transfer-Encoding:
   chunked` (Node's `fetch` with a stream body, Go clients, proxies that do not buffer; as llama-server). Chunks are
   decoded into a buffer of at most `MK_MAX_BODY_MB` (413 as soon as a chunk would pass it); extensions and trailers are
-  dropped; a malformed size line (not hex, over 16 digits, no CRLF within 4,096 bytes), chunk data without its CRLF or
-  more than 64 trailer lines is a 400 that closes the connection; another transfer coding is a 501, and a
-  `Content-Length` next to it a 400. Only spaces and tabs around a `Transfer-Encoding` or `Content-Length` value are
-  ignored (`\x0bchunked` is a 501, `\xa05` a 400). A header section with a line that is no `name: value` field, a
-  folded line, a bare CR or a NUL is a 400 that closes the connection: Python's parser drops such a line and the ones
-  after it, or splits it, where a reverse proxy in front may read it otherwise. A refused upload still gets its answer
-  (the server drains the rest, bounded).
+  dropped; a malformed size line (not hex, over 16 digits, no CRLF within 4,096 bytes, a control character but tab in an
+  extension), chunk data without its CRLF, a trailer line that is no `name: value` field or more than 64 of them is a
+  400 that closes the connection; another transfer coding is a 501, and a `Content-Length` next to it a 400. A chunked
+  HTTP/1.0 request is read, then the connection closes (RFC 9112 6.1). Only spaces and tabs around a `Transfer-Encoding`
+  or `Content-Length` value are ignored (`\x0bchunked` is a 501, `\xa05` a 400). A header section with a line that is no
+  `name: value` field, a folded line, a bare CR or a NUL is a 400 that closes the connection: Python's parser drops such
+  a line and the ones after it, or splits it, where a reverse proxy in front may read it otherwise. A refused upload
+  still gets its answer (the server drains the rest, bounded).
 - **Bodies in memory:** a body counts as it arrives, not by the size it declares, until its request ends, queued or
   running. Parsed JSON takes up to 24 times the bytes (`[[],[],...]`, measured; text about once), so the default keeps
   all requests together under about 6 GB of Python objects; ten bodies of 128 MB at once would be 30 GB.
 - **What the connection limits are for:** they keep the process alive, they do not keep a port open to strangers usable.
   The API key is checked once the headers have arrived, so anyone who can reach the port can hold connections up to
-  `MK_MAX_CONNECTIONS` until they time out.
+  `MK_MAX_CONNECTIONS` until they time out, each with at most 64 KiB of headers.
+- **Refusals on the console:** a request refused before it runs (the gate's 400 / 401 / 403, the limits above, a
+  malformed request, an unknown route) is one log line, at most 20 a minute: past them one line says the rest are
+  counted, and the first refusal after the minute logs how many were not shown.
 - **Why the pixel limit:** without it, a 446 KB PNG declaring 12000 x 12000 pixels took 39 s and
   0.9 GB of server memory (decode, then 4,096 tokens encoded); a 20000 x 20000 one asks stb_image for ~2.4 GB. For
   video, ffmpeg does not decode frames past the limit plus 8 Mpx (its `-max_pixels`; the slack covers its decoders' row

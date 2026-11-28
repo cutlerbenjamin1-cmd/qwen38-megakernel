@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import socketserver
@@ -101,6 +102,10 @@ class GateUnitTests(unittest.TestCase):
                   "localhost evil.example", "evil.example@localhost", "localhost@evil.example", ""):
             self.refused(g, Host=h)
         self.assertIn("more than one Host", self.refused(g, Host=["localhost", "evil.example"]))
+        # (a value loses its spaces and tabs only, as Transfer-Encoding's and Content-Length's do)
+        self.ok(g, Host="localhost \t")
+        for h in ("localhost\x0b", "localhost\x0c", "\xa0localhost", "localhost\x1f", "localhost\x85"):
+            self.assertIn("bad Host header", self.refused(g, Host=h), repr(h))
         # --host's own name, --allow-host names, '*'
         self.ok(self.mk.Gate("MyBox.lan"), Host="mybox.lan:18151")
         g = self.mk.Gate("0.0.0.0", allow_hosts=["Box.Example", "other"])
@@ -163,6 +168,17 @@ class GateUnitTests(unittest.TestCase):
         self.assertFalse(ok("/props", "GET"))
         self.assertTrue(self.mk.Gate().authorized("POST", "/v1/messages", _headers()))  # (no key: authorized)
         self.assertTrue(self.mk.Gate(api_key="").authorized("POST", "/v1/messages", _headers()))
+        # a configured key loses its surrounding spaces as a client's does (`set MK_API_KEY=s3cret ` in a .bat matched
+        # no client); one of spaces only still matches none: it does not turn the key off
+        g = self.mk.Gate(api_key=" s3cret\t ")
+        self.assertTrue(ok(Authorization="Bearer s3cret"))
+        self.assertTrue(ok(x_api_key="s3cret"))
+        self.assertFalse(ok(x_api_key="s3cre"))
+        g = self.mk.Gate(api_key="   ")
+        self.assertIsNotNone(g.api_key)
+        for h in ({}, {"x_api_key": "   "}, {"Authorization": "Bearer    "}, {"x_api_key": "x"}):
+            self.assertFalse(ok(**h), h)
+        self.assertTrue(ok("/health", "GET"))
 
     def test_bad_lists(self) -> None:
         for bad in ("*", "localhost:5173", "http://", "http://x/y", "http://x:70000"):
@@ -685,6 +701,20 @@ class SurrogateTests(_GateCase):
             node = node[0] if isinstance(node, list) else node["\ufffd"]
         self.assertEqual(node, "\ufffd")
 
+    def test_a_body_in_utf_16_or_utf_32_is_a_400(self) -> None:
+        # (json.loads decodes those, and fix_surrogates looks for the UTF-8 forms only: a lone surrogate stayed, and the
+        # tokenizer's UTF-8 encode failed in a 500)
+        srv, http_ = self.serve(base._ScriptEngine(["ok"]))
+        text = '{"messages": [{"role": "user", "content": "a\\ud800b"}], "max_tokens": 2}'
+        for enc in ("utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be", "utf-32"):
+            for path in ("/v1/chat/completions", "/tokenize"):
+                st, out = self.post(http_, path, text.encode(enc))
+                self.assertEqual(st, 400, (enc, path, out[:200]))
+                self.assertIn("UTF-8", json.loads(out)["error"]["message"])
+        self.assertEqual(srv.eng.calls, [])
+        st, out = self.post(http_, "/v1/chat/completions", text.encode("utf-8-sig"))  # (a UTF-8 BOM: taken, RFC 8259)
+        self.assertEqual(st, 200, out[:300])
+
     def test_fix_surrogates_holds_no_second_copy(self) -> None:
         # (serializing and parsing the body again costs about as much memory as the parse, which MK_MAX_INFLIGHT_MB does
         # not count; 24 bytes per body byte for [[],[],...])
@@ -932,22 +962,22 @@ class RequestLimitTests(_GateCase):
                 time.sleep(1.2)
 
     def test_connections_past_the_cap_get_a_503(self) -> None:
-        _, http_ = self.serve(base._ScriptEngine(["ok"]))
-        http_.httpd.slots = threading.BoundedSemaphore(2)
-        a, b = self.conn(http_), self.conn(http_)
-        self.until(lambda: not http_.httpd.slots._value, "both slots")
-        for _ in range(3):
-            t0 = time.monotonic()
-            out = self.conn(http_).recv(65536)
-            self.assertLess(time.monotonic() - t0, 2)  # (the accept loop never waits on one)
-            self.assertTrue(out.startswith(b"HTTP/1.1 503 "), out[:100])
-            self.assertIn(b"MK_MAX_CONNECTIONS", out)
-        a.close()
-        self.until(lambda: http_.httpd.slots._value == 1, "the closed connection's slot")
-        self.assertEqual(http_.post(self.OK)[0], 200)
-        self.until(lambda: http_.httpd.slots._value == 1, "the finished connection's slot")
-        b.close()
-        self.until(lambda: http_.httpd.slots._value == 2, "every slot back")
+        with mock.patch.object(self.mk, "MAX_CONNECTIONS", 2):  # (MK_MAX_CONNECTIONS: HTTPServer builds its semaphore)
+            _, http_ = self.serve(base._ScriptEngine(["ok"]))
+            a, b = self.conn(http_), self.conn(http_)
+            self.until(lambda: not http_.httpd.slots._value, "both slots")
+            for _ in range(3):
+                t0 = time.monotonic()
+                out = self.conn(http_).recv(65536)
+                self.assertLess(time.monotonic() - t0, 2)  # (the accept loop never waits on one)
+                self.assertTrue(out.startswith(b"HTTP/1.1 503 "), out[:100])
+                self.assertIn(b"more than 2 connections (MK_MAX_CONNECTIONS)", out)
+            a.close()
+            self.until(lambda: http_.httpd.slots._value == 1, "the closed connection's slot")
+            self.assertEqual(http_.post(self.OK)[0], 200)
+            self.until(lambda: http_.httpd.slots._value == 1, "the finished connection's slot")
+            b.close()
+            self.until(lambda: http_.httpd.slots._value == 2, "every slot back")
 
     def test_a_failed_thread_start_returns_its_slot(self) -> None:
         _, http_ = self.serve(base._ScriptEngine(["ok"]))
@@ -1155,6 +1185,33 @@ class ConsoleInputTests(_GateCase):
         self.assertEqual(self.mk.one_line("a\tb\n" + "c" * 3000, 10), "a\\x09b\\x0acccccc... (2,994 more characters)")
         self.assertEqual(self.mk.one_line("as it is \x1b[0m"), "as it is \x1b[0m")  # (Console.line escapes that)
 
+    def test_refusals_are_logged_up_to_a_rate_then_counted(self) -> None:
+        # (a client looping keyless requests wrote ~1,000 lines a second: the console, its log file, the view's log)
+        srv, http_ = self.gated(api_key="k")
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()), \
+                mock.patch.object(self.mk, "REFUSAL_LINES", 5), mock.patch.object(self.mk, "REFUSAL_WINDOW_S", 1.0):
+            t0 = time.monotonic()
+            for i in range(12):
+                st = self.ask(http_, "GET", "/props" if i % 2 else "/nope", [("Host", "127.0.0.1")])[0]
+                self.assertEqual(st, 401)
+            self.assertLess(time.monotonic() - t0, 0.9)  # (all in the first window)
+            lines = err.getvalue().splitlines()
+            self.assertEqual(sum("-> 401" in ln for ln in lines), 5, lines)
+            self.assertEqual(sum("counted, not shown" in ln for ln in lines), 1, lines)
+            time.sleep(1.1)
+            self.assertEqual(self.ask(http_, "GET", "/props", [("Host", "rebound.example")])[0], 403)
+            lines = err.getvalue().splitlines()
+            self.assertTrue(lines[-2].endswith("7 more refused requests not shown (over 5 in 1.0 s)"), lines[-2:])
+            self.assertIn("-> 403", lines[-1])
+            # a request's own 400 (it has a request number) is not a refusal: always logged
+            for _ in range(6):
+                st, _, _ = self.ask(http_, "POST", "/v1/chat/completions", [("Host", "127.0.0.1"), ("x-api-key", "k")],
+                                    json.dumps({"messages": "no"}).encode())
+                self.assertEqual(st, 400)
+        self.assertEqual(sum(" 400: messages" in ln for ln in err.getvalue().splitlines()), 6)
+        self.assertEqual(srv.eng.calls, [])
+
     def test_warnings_from_requests_stay_bounded(self) -> None:
         srv, _ = self.serve(base._ScriptEngine(["ok"]))
         err = io.StringIO()
@@ -1167,6 +1224,388 @@ class ConsoleInputTests(_GateCase):
         self.assertEqual(len(srv.warned), self.mk.WARN_KEYS)
         self.assertLessEqual(max(map(len, srv.warned)), self.mk.WARN_KEY_LEN)
         self.assertLessEqual(max(map(len, err.getvalue().splitlines())), self.mk.WARN_TEXT_LEN + 100)
+
+
+class TransportTests(_GateCase):
+    """the transport's answers around the routes' handlers: refusals before the body in each API's shape, the header
+    section's limit, the stdlib's errors, HEAD, the write guard once it fired, client_gone, chunk extensions"""
+
+    HOST = ("Host", "127.0.0.1")
+
+    @staticmethod
+    def shape(path, body):
+        """(the API whose shape an error body has, its type): Anthropic's, the Responses API's or llama-server's, each
+        checked against the shape path's API answers in"""
+        o = json.loads(body)
+        if path == "/v1/messages":
+            assert set(o) == {"type", "error"} and o["type"] == "error", o
+            return "anthropic", o["error"]["type"]
+        if path == "/v1/responses":
+            assert set(o["error"]) == {"message", "type", "param", "code"} and o["error"]["code"] is None, o
+            return "responses", o["error"]["type"]
+        assert isinstance(o["error"]["code"], int), o
+        return "llama", o["error"]["type"]
+
+    def test_refusals_before_the_body_take_the_routes_error_shape(self) -> None:
+        srv, http_ = self.gated(api_key="k")
+        key = ("x-api-key", "k")
+        want = {"/v1/chat/completions": {411: "invalid_request_error", 413: "invalid_request_error",
+                                         401: "authentication_error", 503: "unavailable_error"},
+                "/v1/messages": {411: "invalid_request_error", 413: "request_too_large", 401: "authentication_error",
+                                 503: "overloaded_error"},
+                "/v1/responses": {411: "invalid_request_error", 413: "invalid_request_error",
+                                  401: "authentication_error", 503: "unavailable_error"}}
+        kinds = {"/v1/chat/completions": "llama", "/v1/messages": "anthropic", "/v1/responses": "responses"}
+        for path, codes in want.items():
+            got = {}
+            st, _, body = self.ask(http_, "POST", path, [self.HOST, key])  # (no Content-Length)
+            got[st] = self.shape(path, body)
+            st, _, body = self.ask(http_, "POST", path, [self.HOST, key, ("Content-Length", str(1 << 40))])
+            got[st] = self.shape(path, body)
+            st, _, body = self.ask(http_, "POST", path, [self.HOST], b"{}")
+            got[st] = self.shape(path, body)
+            budget, http_.httpd.bodies = http_.httpd.bodies, self.mk.BodyBudget(0)
+            st, h, body = self.ask(http_, "POST", path, [self.HOST, key], b"{}")
+            http_.httpd.bodies = budget
+            got[st] = self.shape(path, body)
+            self.assertEqual(h["Retry-After"], "5")
+            self.assertEqual(got, {c: (kinds[path], k) for c, k in codes.items()}, path)
+        self.assertEqual(srv.eng.calls, [])
+
+    def test_a_header_section_is_read_up_to_its_limit(self) -> None:
+        cap = self.mk.HEADER_MAX_BYTES
+        f, lines = io.BytesIO((b"X-Pad: " + b"p" * 64990 + b"\r\n") * 98), []
+        h = self.mk.HeaderLines(f, lines)
+        with self.assertRaises(self.mk.HeaderSectionTooLarge):
+            while h.readline(65537):  # (http.client.parse_headers' calls)
+                pass
+        self.assertLessEqual(f.tell(), cap + 1)  # (the line that passes it is read only up to the limit)
+        self.assertLessEqual(sum(map(len, lines)), cap)
+        f, lines = io.BytesIO(b"A: b\r\n" * 10 + b"\r\n"), []  # (a section under it: every line, as read)
+        h = self.mk.HeaderLines(f, lines)
+        while h.readline(65537) not in (b"\r\n", b""):
+            pass
+        self.assertEqual(lines, [b"A: b\r\n"] * 10 + [b"\r\n"])
+
+    def test_a_header_section_past_its_limit_is_a_431_before_the_gate(self) -> None:
+        # (Python's parser alone takes 100 lines of 64 KiB, 6.4 MB, held while it arrives and ~48 MB while parsed,
+        # before the API key is looked at)
+        srv, http_ = self.gated(api_key="k")
+        pad = b"".join(b"X-Pad-%d: %s\r\n" % (i, b"p" * 65000) for i in range(96))
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            req = (b"POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\n" % path.encode()) + pad + b"Content-Length: 2\r\n\r\n{}"
+            tracemalloc.start()
+            try:
+                out = http_.raw(req, timeout=20)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            head, _, body = out.partition(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 431 "), head[:200])
+            self.assertIn(b"Connection: close", head)
+            err = json.loads(body)
+            msg = err["error"]["message"]
+            self.assertIn(f"{self.mk.HEADER_MAX_BYTES:,} bytes", msg)
+            self.assertEqual(self.shape(path, body)[1], "invalid_request_error")
+            self.assertLess(peak, 4 << 20, path)  # (the server held at most the limit of it)
+        # a section near the limit (an SDK's is a few hundred bytes) is read and admitted as before
+        near = b"".join(b"X-Pad-%d: %s\r\n" % (i, b"p" * 1900) for i in range(32))
+        self.assertLess(len(near), self.mk.HEADER_MAX_BYTES - 1000)
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}).encode()
+        out = http_.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: k\r\n" + near +
+                        b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body), timeout=20)
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+        self.assertTrue(srv.eng.calls)
+
+    def handler_on(self, sock):
+        """the routes' handler on one end of a socket pair, as after its request was read (no thread, no server)"""
+        h = object.__new__(self.mk.make_handler(base._chat_server(self.mk, base._ScriptEngine(["ok"]))))
+        h.connection, h.wfile, h.waited, h.request_version = sock, socketserver._SocketWriter(sock), 0.0, "HTTP/1.1"
+        return h
+
+    @unittest.skipUnless(hasattr(select, "poll"), "POSIX: select() and FD_SETSIZE")
+    def test_client_gone_on_a_descriptor_past_1024(self) -> None:
+        # (select() raised ValueError there, read as gone: every request on such a connection was cancelled)
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, min(hard, 4096)), hard))
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        pad = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+        self.addCleanup(lambda: [os.close(fd) for fd in pad])
+        (a, b), (c, d) = socket.socketpair(), socket.socketpair()
+        for s in (a, b, c, d):
+            self.addCleanup(s.close)
+        self.assertGreaterEqual(min(a.fileno(), c.fileno()), 1024)
+        live, closed = self.handler_on(a), self.handler_on(c)
+        self.assertFalse(live.client_gone())  # (connected, nothing sent)
+        b.sendall(b"GET /health HTTP/1.1\r\n\r\n")
+        time.sleep(0.05)
+        self.assertFalse(live.client_gone())  # (a keep-alive client's next request)
+        d.close()
+        self.assertTrue(closed.client_gone())
+
+    def test_the_write_guard_is_final_once_it_fired(self) -> None:
+        # (a later write that fit the socket's buffer went out after the part of a chunk frame that had, and
+        # client_gone did not know: a prefill went on for a client its progress callbacks had found gone)
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        a.settimeout(600)
+        h = self.handler_on(a)
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 0.3):
+            self.assertFalse(h.client_gone())
+            with self.assertRaises(TimeoutError):  # (2 MB: Windows' socket pair takes 256 KB with these buffers)
+                h._stream_send(b"A" * (2 << 20))
+            self.assertTrue(h.client_gone())
+            self.assertTrue(h.close_connection)
+            b.settimeout(2)
+            got = b""
+            while True:  # (the client reads what went out, then the end of the stream)
+                x = b.recv(1 << 20)
+                if not x:
+                    break
+                got += x
+            self.assertLess(len(got), 2 << 20)
+            with self.assertRaises(self.mk.DISCONNECTS):  # (nothing goes out after the cut frame)
+                h._stream_send(b'data: {"next": 1}\n\n')
+
+    def test_a_prefill_stops_once_its_progress_write_timed_out(self) -> None:
+        eng = base._ChunkedEngine(self.mk, ["a", "b"], n_chunks=40, chunk_s=0.1)
+        srv, http_ = self.serve(eng)
+        # (a Responses stream echoes metadata in response.created / in_progress, written when the prefill starts: 2 x
+        # 8 MB fill both sockets' buffers of a client that does not read)
+        body = {"model": "m", "input": "hi", "stream": True, "max_output_tokens": 4, "metadata": {"pad": "x" * (8 << 20)}}
+        data = json.dumps(body).encode()
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.connect(("127.0.0.1", http_.port))
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 0.3):
+            s.sendall(b"POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(data), data))
+            t0 = time.monotonic()
+            while not (eng.cancelled or eng.chunks_run == eng.n_chunks) and time.monotonic() - t0 < 10:
+                time.sleep(0.01)
+            self.assertEqual(eng.cancelled, 1, "the prefill ran on after its client counted as gone")
+            self.assertLess(eng.chunks_run, 15)
+            self.assertEqual(eng.sequence(), [])  # (nothing of it kept)
+            with srv.lock:  # (the request is over: the engine is free)
+                pass
+
+    def test_the_stdlibs_errors_are_json_and_no_version_is_shown(self) -> None:
+        # (Python's HTML error page, and a Server header naming its exact version)
+        srv, http_ = self.serve(base._ScriptEngine(["ok"]))
+        many = b"".join(b"X-%d: y\r\n" % i for i in range(101))
+        for req, code, kind in (
+                (b"PUT /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n", 501, ("llama", "not_supported")),
+                (b"DELETE /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n", 501, ("anthropic", "api_error")),
+                (b"GET /health HTTP/1.1\r\n" + many + b"\r\n", 431, ("llama", "invalid_request_error")),
+                (b"GET /v1/responses HTTP/1.1\r\nX: " + b"y" * 70000 + b"\r\n\r\n", 431,
+                 ("responses", "invalid_request_error")),
+                (b"GET /" + b"p" * 70000 + b" HTTP/1.1\r\n\r\n", 414, ("llama", "invalid_request_error"))):
+            out = http_.raw(req, timeout=10)
+            head, _, body = out.partition(b"\r\n\r\n")
+            path = req.split(b" ")[1].decode() if len(req.split(b" ")[1]) < 100 else ""
+            self.assertTrue(head.startswith(b"HTTP/1.1 %d " % code), (req[:40], head[:200]))
+            self.assertIn(b"Content-Type: application/json", head)
+            self.assertIn(b"Connection: close", head)
+            self.assertIn(b"\r\nServer: mk-server\r\n", head + b"\r\n")
+            self.assertEqual(self.shape(path, body), kind, req[:40])
+        # a request line without a valid HTTP/1.x version: the stdlib answers HTTP/0.9's way, the body alone
+        for req, code, kind in ((b"GET /health HTTP/9.9\r\n\r\n", 505, "not_supported"),
+                                (b"GET /health HTTP/x\r\n\r\n", 400, "invalid_request_error"),
+                                (b"what\r\n\r\n", 400, "invalid_request_error")):
+            err = json.loads(http_.raw(req, timeout=10))["error"]
+            self.assertEqual((err["code"], err["type"]), (code, kind), req)
+        out = http_.raw(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        self.assertIn(b"\r\nServer: mk-server\r\n", out)
+        self.assertNotIn(b"Python", out)
+        self.assertEqual(srv.eng.calls, [])
+
+    def test_head_is_a_get_without_its_body(self) -> None:
+        # (HEAD /health was free of the key but a 501 once the model was loaded: a monitor saw it unhealthy)
+        _, http_ = self.gated(api_key="k")
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
+        self.addCleanup(c.close)
+        for path, key in (("/health", None), ("/v1/health", None), ("/v1/models", "k"), ("/props", "k"), ("/nope", "k")):
+            h = {"x-api-key": key} if key else {}
+            c.request("GET", path, headers=h)
+            r = c.getresponse()
+            body = r.read()
+            c.request("HEAD", path, headers=h)  # (the same connection: no stray body bytes after a HEAD's head)
+            hr = c.getresponse()
+            self.assertEqual((hr.status, hr.read()), (r.status, b""), path)
+            self.assertEqual(hr.getheader("Content-Type"), r.getheader("Content-Type"), path)
+            if path != "/props":  # (its uptime and counters move)
+                self.assertEqual(int(hr.getheader("Content-Length")), len(body), path)
+        # refused or while loading: the head alone, too
+        out = http_.raw(b"HEAD /props HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.1 401 "), out[:100])
+        self.assertTrue(out.endswith(b"\r\n\r\n"), out[-100:])
+        httpd = self.mk.HTTPServer(("127.0.0.1", 0), self.mk.make_loading_handler())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        loading = types.SimpleNamespace(port=httpd.server_address[1])
+        out = base._Http.raw(loading, b"HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.1 503 "), out[:100])
+        self.assertTrue(out.endswith(b"\r\n\r\n"), out[-100:])
+
+    def test_stream_options_must_be_an_object(self) -> None:
+        # (a string, a list or a number ran the whole generation, then the stream ended in an AttributeError: no usage
+        # chunk, no [DONE], a 500-style log line)
+        srv, http_ = self.serve(base._ScriptEngine(["o", "k"] * 8))
+        msg = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "stream": True}
+        for bad in ("yes", [1], 5, True):
+            out = http_.raw(base._request({**msg, "stream_options": bad}, {"Connection": "close"}), timeout=10)
+            self.assertTrue(out.startswith(b"HTTP/1.1 400 "), (bad, out[:200]))
+            self.assertIn(b"stream_options", out)
+        self.assertEqual(srv.eng.calls, [])  # (refused before the prefill)
+        for ok in (None, {}, {"include_usage": True}, [], ""):
+            _, events = base._sse(http_.raw(base._request({**msg, "stream_options": ok}), until=b"0\r\n\r\n"))
+            self.assertEqual(events[-1], b"[DONE]", ok)
+            usage = [json.loads(e)["usage"] for e in events[:-1] if "usage" in json.loads(e)]
+            self.assertEqual(len(usage), 1 if ok else 0, ok)
+
+    def test_streams_ask_a_proxy_not_to_buffer_them(self) -> None:
+        # (llama-server's X-Accel-Buffering: no: behind nginx, the docs' TLS proxy, an event stream was buffered)
+        _, http_ = self.serve(base._ScriptEngine(["o", "k"] * 8))
+        hi = [{"role": "user", "content": "hi"}]
+        for path, body in (("/v1/chat/completions", {"messages": hi, "max_tokens": 2, "stream": True}),
+                           ("/v1/messages", {"model": "m", "messages": hi, "max_tokens": 2, "stream": True}),
+                           ("/v1/responses", {"model": "m", "input": "hi", "max_output_tokens": 2, "stream": True})):
+            data = json.dumps(body).encode()
+            out = http_.raw(b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (path.encode(), len(data), data),
+                            until=b"0\r\n\r\n")
+            self.assertIn(b"\r\nX-Accel-Buffering: no\r\n", out.partition(b"\r\n\r\n")[0] + b"\r\n", path)
+        out = http_.raw(base._request({"messages": hi, "max_tokens": 2}, {"Connection": "close"}))
+        self.assertNotIn(b"X-Accel-Buffering", out)  # (a reply that is not a stream)
+
+    def test_the_body_bytes_are_not_held_through_the_generation(self) -> None:
+        # (the parsed body holds the request; its bytes, up to MK_MAX_BODY_MB, were held as well until it ended)
+        seen = []
+
+        class Measured(base._ScriptEngine):
+            def prefill(self, toks, ck_at=-1, cks=(), images=()):
+                seen.append(tracemalloc.get_traced_memory()[0])
+                return super().prefill(toks, ck_at, cks, images)
+        _, http_ = self.serve(Measured(["ok"]))
+        pad = 16 << 20
+        req = base._request({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+                             "metadata": {"pad": "x" * pad}}, {"Connection": "close"})
+        tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            out = http_.raw(req, timeout=20)
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+        self.assertEqual(len(seen), 1)
+        self.assertLess(seen[0] - before, pad * 3 // 2)  # (the parsed pad string, not its bytes too)
+
+    def test_the_listen_backlog_holds_a_burst_of_connects(self) -> None:
+        # (socketserver's 5: past 6 a connect waited for the accept loop, e.g. while a large body's json.loads held the GIL)
+        httpd = self.mk.HTTPServer(("127.0.0.1", 0), self.mk.make_loading_handler())  # (not serving: nothing accepts)
+        self.addCleanup(httpd.server_close)
+        socks = []
+        try:
+            for _ in range(40):
+                socks.append(socket.create_connection(httpd.server_address, timeout=2))
+        finally:
+            for s in socks:
+                s.close()
+        self.assertEqual(len(socks), 40)
+
+    def test_listen_says_why_a_port_cannot_be_had(self) -> None:
+        with self.assertRaises(SystemExit) as cm:
+            self.mk.listen("127.0.0.1", 70000, self.mk.make_loading_handler())  # (bind: OverflowError, no traceback)
+        self.assertEqual(cm.exception.code, "cannot listen on 127.0.0.1:70000: a port is 0-65535")
+
+        class Reserved(OSError):  # (WSAEACCES: held exclusively by another server, or in a range Windows reserves)
+            winerror = 10013
+        with mock.patch.object(self.mk, "HTTPServer", side_effect=Reserved(13, "forbidden by its access permissions")):
+            with self.assertRaises(SystemExit) as cm:
+                self.mk.listen("127.0.0.1", 8080, self.mk.make_loading_handler())
+        self.assertIn("another server is using the port, or Windows reserves it", cm.exception.code)
+        self.assertIn("excludedportrange", cm.exception.code)
+
+    def test_the_loading_handler_answers_an_expect_100_request_before_its_body(self) -> None:
+        httpd = self.mk.HTTPServer(("127.0.0.1", 0), self.mk.make_loading_handler())
+        httpd.gate = self.mk.Gate()
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        loading = types.SimpleNamespace(port=httpd.server_address[1])
+        for host, code in ((b"localhost", 503), (b"rebound.example", 403)):  # (loading; refused by the gate)
+            out = base._Http.raw(loading, b"POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Length: 1000000\r\n"
+                                          b"Expect: 100-continue\r\n\r\n" % host, timeout=10)
+            self.assertTrue(out.startswith(b"HTTP/1.1 %d " % code), out[:100])
+            self.assertNotIn(b"100 Continue", out)
+            self.assertEqual(out.count(b"HTTP/1.1 "), 1, out[:300])
+
+    def test_an_error_after_a_stream_started_closes_it(self) -> None:
+        # (no second response inside the stream's body: the connection closes; and a failure converting an Anthropic
+        # body that is no BadRequest is a 500 in its shape)
+        srv, http_ = self.serve(base._ScriptEngine(["o", "k"] * 8))
+        body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+                           "stream": True}).encode()
+        req = b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+            for exc, line in ((self.mk.BadRequest("late"), "400 after the stream started: late; closing the connection"),
+                              (RuntimeError("late"), "the stream had started: closing the connection")):
+                with mock.patch.object(self.mk, "anthropic_stop_reason", side_effect=exc):  # (after the reply)
+                    out = http_.raw(req, timeout=10)  # (the server closes it)
+                self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+                self.assertEqual(out.count(b"HTTP/1.1 "), 1, out[-300:])
+                self.assertIn(b"content_block_delta", out)
+                self.assertNotIn(b"message_stop", out)
+                self.assertIn(line, err.getvalue())
+            with mock.patch.object(self.mk, "anthropic_to_chat", side_effect=RuntimeError("conversion")):
+                st, _, out = self.ask(http_, "POST", "/v1/messages", [("Host", "x")], body)
+        self.assertEqual((st, json.loads(out)), (500, {"type": "error", "error": {"type": "api_error",
+                                                                                  "message": "conversion"}}))
+        self.assertIn("RuntimeError: conversion", err.getvalue())  # (with its traceback)
+
+    def test_chunk_extensions_and_trailers_hold_no_control_characters(self) -> None:
+        # (the header section's rule: a bare CR, a NUL or a line that is no field is a 400, where a proxy in front may
+        # read the bytes otherwise; extensions and trailers took any byte)
+        srv, http_ = self.serve(base._ScriptEngine(["ok"]))
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}).encode()
+
+        def post(size_line, trailers=b""):
+            req = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+                   b"Connection: close\r\n\r\n" + size_line + b"\r\n" + body + b"\r\n0\r\n" + trailers + b"\r\n")
+            out = http_.raw(req, timeout=10)
+            return int(out.split(b" ", 2)[1]), out
+        n = b"%x" % len(body)
+        for line, trailers in ((n + b";ext=a\rb", b""), (n + b";e\x00", b""), (n + b";a\x7f", b""),
+                               (n, b"X-T: a\rb\r\n"), (n, b"X-T: a\x00\r\n"), (n, b"no field\r\n"),
+                               (n, b"X-T: a\r\n folded\r\n")):
+            st, out = post(line, trailers)
+            self.assertEqual(st, 400, (line, trailers, out[:300]))
+            self.assertIn(b"chunked body", out)
+        self.assertEqual(srv.eng.calls, [])
+        for line, trailers in ((n + b' ; name=val;q="a b\t\xe9"', b""), (n, b"X-T: v\r\nX-U:\r\n")):
+            st, out = post(line, trailers)
+            self.assertEqual(st, 200, (line, trailers, out[:300]))
+
+    def test_transfer_encoding_in_http_1_0_closes_the_connection(self) -> None:
+        # (RFC 9112 6.1: an HTTP/1.0 proxy in front does not know Transfer-Encoding, so its body may be the next
+        # request to it: the body is read, as llama-server reads it, and the connection ends with the answer)
+        _, http_ = self.serve(base._ScriptEngine(["ok"] * 4))
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}).encode()
+        chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+        nxt = b"GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+        out = http_.raw(b"POST /v1/chat/completions HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n" + chunked + nxt, timeout=10)
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+        self.assertEqual(out.count(b"HTTP/1.1 "), 1, out[:600])
+        self.assertIn(b"\r\nConnection: close\r\n", out)
+        out = http_.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + chunked +
+                        b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", timeout=10)
+        self.assertEqual(out.count(b"HTTP/1.1 200 "), 2, out[:600])  # (HTTP/1.1: kept as before)
 
 
 # === special-token text in message content ===
@@ -1571,21 +2010,40 @@ class StartedServerTests(unittest.TestCase):
             with self.started(*argv):
                 self.assertEqual(os.environ.get("MK_EXACT"), want, argv)  # (the engine reads it at its construction)
 
+    @staticmethod
+    def documented_limits():
+        """SERVER.md's Limits table: {variable or fixed limit: its default}"""
+        text = (base.ROOT / "docs" / "SERVER.md").read_text(encoding="utf-8").split("\n## Limits\n", 1)[1]
+        table = text.split("\n## ", 1)[0]
+        out = {m.group(1): int(m.group(2).replace(",", ""))
+               for m in re.finditer(r"^\| [^|`]*`(MK_[A-Z_]+)` \| ([0-9][0-9,]*)", table, re.M)}
+        for name, row in (("reply writes (s)", r"a reply's writes [^|]*\| ([0-9]+) s"),
+                          ("header section (KiB)", r"a request's header section[^|]*\| ([0-9]+) KiB")):
+            out[name] = int(re.search(r"^\| " + row, table, re.M).group(1))
+        m = re.search(r"^\| stop strings \| ([0-9]+), of at most ([0-9,]+) characters", table, re.M)
+        out["stop strings"] = (int(m.group(1)), int(m.group(2).replace(",", "")))
+        return out
+
     def test_the_limits_it_runs_with_are_the_documented_defaults(self) -> None:
-        """SERVER.md's Limits table (and its engine environment row), none of their variables set"""
+        """SERVER.md's Limits table and CONFIGURATION.md's sampling defaults, none of their variables or options set:
+        the values the running server was built with (its connection semaphore, its body budget), read from the docs"""
         self.maxDiff = None
         lim = self.mk.mk_limits
+        doc = self.documented_limits()
+        self.assertEqual(len(doc), 11, doc)  # (the table's 8 variables and 3 fixed limits: a row the parse missed fails)
+        conf = (base.ROOT / "docs" / "CONFIGURATION.md").read_text(encoding="utf-8")
+        sampling = {m.group(1): float(m.group(2))
+                    for m in re.finditer(r"^\| `--(temp|top-p|top-k|min-p)` \| - \| `([0-9.]+)` \|", conf, re.M)}
         with self.started() as run:
-            self.assertEqual({"MK_MAX_BODY_MB": lim.MAX_BODY_MB, "MK_MAX_INFLIGHT_MB": lim.MAX_INFLIGHT_MB,
-                              "in flight (bytes)": run.httpd.bodies.cap, "MK_TIMEOUT_S": self.mk.GatedHandler.timeout,
-                              "reply writes (s)": lim.STREAM_WRITE_S, "MK_REQUEST_TIMEOUT_S": lim.REQUEST_TIMEOUT_S,
-                              "MK_MAX_CONNECTIONS": lim.MAX_CONNECTIONS, "MK_MAX_IMAGES": lim.MAX_IMAGES,
+            self.assertEqual({"MK_MAX_BODY_MB": lim.MAX_BODY_MB, "MK_MAX_INFLIGHT_MB": run.httpd.bodies.cap >> 20,
+                              "MK_TIMEOUT_S": self.mk.GatedHandler.timeout, "reply writes (s)": lim.STREAM_WRITE_S,
+                              "MK_REQUEST_TIMEOUT_S": lim.REQUEST_TIMEOUT_S,
+                              "MK_MAX_CONNECTIONS": run.httpd.slots._initial_value,  # (the semaphore built from it)
+                              "header section (KiB)": lim.HEADER_MAX_BYTES >> 10, "MK_MAX_IMAGES": lim.MAX_IMAGES,
                               "MK_IMAGE_MAX_PIXELS": lim.IMAGE_MAX_PIXELS, "MK_MAX_VIDEO_FRAMES": lim.MAX_VIDEO_FRAMES,
-                              "stop strings": (lim.MAX_STOP, lim.MAX_STOP_LEN)},
-                             {"MK_MAX_BODY_MB": 128, "MK_MAX_INFLIGHT_MB": 256, "in flight (bytes)": 256 << 20,
-                              "MK_TIMEOUT_S": 600, "reply writes (s)": 60, "MK_REQUEST_TIMEOUT_S": 300,
-                              "MK_MAX_CONNECTIONS": 256, "MK_MAX_IMAGES": 32, "MK_IMAGE_MAX_PIXELS": 100_000_000,
-                              "MK_MAX_VIDEO_FRAMES": 256, "stop strings": (64, 1024)})
+                              "stop strings": (lim.MAX_STOP, lim.MAX_STOP_LEN)}, doc)
+            self.assertEqual({"temp": lim.DEF_TEMP, "top-p": lim.DEF_TOP_P, "top-k": lim.DEF_TOP_K, "min-p": lim.DEF_MIN_P},
+                             sampling)
 
 
 class EngineTokenizeTests(unittest.TestCase):
