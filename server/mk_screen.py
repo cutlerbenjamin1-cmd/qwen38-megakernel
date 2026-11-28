@@ -228,7 +228,8 @@ class Board:
         # model, url, ctx, slots, then the ready event's: drafts, exact, images, video, gauges
         self.info = {k: clean(v) if isinstance(v, str) else v for k, v in info.items()}
         self.clock = clock
-        self.lock = threading.Lock()
+        # (re-entrant: what a Board method writes to stderr while it holds the lock, a warning, comes back as a line)
+        self.lock = threading.RLock()
         self.t0, self.t_ready = clock(), None
         self.live = {}  # rid -> Req, in arrival order
         self.done = collections.deque(maxlen=KEPT_REQUESTS)  # the newest first
@@ -1001,7 +1002,7 @@ class Screen:
                     step()
             except Exception:
                 pass
-        if self.thread is not None:
+        if self.thread is not None and self.thread.is_alive():  # (one start() could not start cannot be joined)
             self.thread.join(2)
         feed, capture, self.capture = sys.stderr, self.capture, None
         if capture is not None:  # (file descriptor 2 first: then sys.stderr has the terminal again)
@@ -1072,7 +1073,11 @@ def open_screen(info):
         except (OSError, ValueError):
             return 80, 24
     screen = Screen(Board(info), out, size, Keys(), capture, restore)
-    screen.start()
+    try:
+        screen.start()
+    except BaseException:  # (descriptor 2, sys.stderr and the terminal as they were; then the error, where it is seen)
+        screen.close()
+        raise
     if os.name != "nt":  # (a kill: the default ends the process with the terminal still in the screen)
         import signal
         try:

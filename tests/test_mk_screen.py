@@ -5,6 +5,7 @@ import io
 import os
 import re
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -12,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_mk_server as base  # noqa: E402  (its helpers; its test cases are not collected from here)
 
-FULL, HALF, SHADE = chr(0x2588), chr(0x2584), chr(0x2591)
+FULL, HALF = chr(0x2588), chr(0x2584)
 # the screen's own sequences in what it writes: colors, a row's position, the clear and reset, synchronized output
 OWN = re.compile(r"\x1b\[(?:38;2;\d+;\d+;\d+;48;2;\d+;\d+;\d+m|\d+;1H|0m|2J|\?2026[hl])")
 INFO = {"model": "model.gguf", "url": "http://127.0.0.1:8089", "ctx": 100000, "slots": 0}
@@ -494,6 +495,46 @@ class ScreenTests(_Case):
         with mock.patch.object(sys, "stderr", tty), mock.patch.object(sys, "__stderr__", tty), \
                 mock.patch.dict(os.environ, {"TERM": "xterm"}):  # (no file descriptor behind it)
             self.assertIsNone(mk.open_screen(INFO))
+
+    @unittest.skipUnless(hasattr(os, "openpty"), "a pseudo-terminal")
+    def test_a_screen_that_fails_to_start_gives_everything_back(self) -> None:
+        mk = self.mk
+        for where in ("paint", "thread"):  # (its first frame; its thread)
+            master, slave = os.openpty()
+            tty, saved, ino = open(slave, "w", encoding="utf-8"), os.dup(2), os.fstat(2).st_ino
+            error = RuntimeError(f"a test's fault in the {where}")
+            fault = (mock.patch.object(mk.Screen, "paint", side_effect=error) if where == "paint" else
+                     mock.patch.object(threading.Thread, "start", side_effect=error))
+            foreground = mock.patch.object(os, "tcgetpgrp", lambda fd: os.getpgrp())  # (the pty is no one's terminal)
+            try:
+                with mock.patch.object(sys, "stderr", tty), mock.patch.object(sys, "__stderr__", tty), foreground, \
+                        mock.patch.dict(os.environ, {"TERM": "xterm", "MK_CONSOLE_LOG": ""}), fault:
+                    with self.assertRaises(RuntimeError) as raised:
+                        mk.open_screen(INFO)
+                    self.assertIs(raised.exception, error)
+                    self.assertIs(sys.stderr, tty, where)
+                self.assertEqual(os.fstat(2).st_ino, ino, where)  # (descriptor 2 back on what it was)
+            finally:
+                os.dup2(saved, 2)
+                for fd in (saved, master):
+                    os.close(fd)
+                tty.close()
+
+    def test_a_line_from_inside_the_board_does_not_stop_the_screen(self) -> None:
+        mk = self.mk
+        b = self.board()
+        s = mk.Screen(b, io.StringIO(), lambda: (100, 24))
+        title = b.draw_title
+
+        def draw_title(c):  # (as a warning printed while a frame is drawn)
+            print("a warning", file=sys.stderr)
+            title(c)
+        with mock.patch.object(sys, "stderr", mk.Feed(s.line)), mock.patch.object(b, "draw_title", draw_title):
+            t = threading.Thread(target=s.paint, daemon=True)
+            t.start()
+            t.join(5)
+        self.assertFalse(t.is_alive())  # (a lock that is not re-entrant waits for itself)
+        self.assertIn("a warning", b.lines)
 
 
 class CaptureTests(_Case):
