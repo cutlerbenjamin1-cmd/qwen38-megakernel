@@ -70,9 +70,12 @@ def fix_surrogates(raw, body):
 def make_handler(srv):
     class H(GatedHandler):
         def client_gone(self):
-            """True once the client has closed its connection (end of file or reset). The request was read in full, so
-            anything readable is the next request of a keep-alive client (still connected) or the close. (A poll object
-            per call: CPython refuses two threads in one object's poll(), and --agents asks from two.)"""
+            """True once the client has closed its connection (end of file or reset), or a write of a reply to it timed
+            out (_timed_write). The request was read in full, so anything readable is the next request of a keep-alive
+            client (still connected) or the close. (A poll object per call: CPython refuses two threads in one object's
+            poll(), and --agents asks from two.)"""
+            if self.dead:
+                return True
             try:
                 if POLL:
                     p = select.poll()
@@ -242,6 +245,7 @@ def make_handler(srv):
 
         head_sent = False  # the running POST's status line and headers are out (a stream's: its body follows)
         waited = 0.0  # seconds the running request's reply has waited for its client to read (_timed_write)
+        dead = False  # a write of a reply timed out (_timed_write): the client is gone, the connection ends
 
         def handle_one_request(self):
             self.waited = 0.0
@@ -527,6 +531,14 @@ def make_handler(srv):
                             self.wfile.write(piece[sent:])
                         finally:
                             self.waited += time.monotonic() - t0
+            except TimeoutError:  # (for good: the sending side is shut, so no later write follows the part of a frame
+                # that may be out, and client_gone says so to a prefill whose progress callbacks drop the error)
+                self.dead = self.close_connection = True
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                raise
             finally:
                 sock.settimeout(idle)
 

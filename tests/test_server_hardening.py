@@ -1288,6 +1288,55 @@ class TransportTests(_GateCase):
         d.close()
         self.assertTrue(closed.client_gone())
 
+    def test_the_write_guard_is_final_once_it_fired(self) -> None:
+        # (a later write that fit the socket's buffer went out after the part of a chunk frame that had, and
+        # client_gone did not know: a prefill went on for a client its progress callbacks had found gone)
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        a.settimeout(600)
+        h = self.handler_on(a)
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 0.3):
+            self.assertFalse(h.client_gone())
+            with self.assertRaises(TimeoutError):
+                h._stream_send(b"A" * 200000)
+            self.assertTrue(h.client_gone())
+            self.assertTrue(h.close_connection)
+            b.settimeout(2)
+            got = b""
+            while True:  # (the client reads what went out, then the end of the stream)
+                x = b.recv(1 << 20)
+                if not x:
+                    break
+                got += x
+            self.assertLess(len(got), 200000)
+            with self.assertRaises(self.mk.DISCONNECTS):  # (nothing goes out after the cut frame)
+                h._stream_send(b'data: {"next": 1}\n\n')
+
+    def test_a_prefill_stops_once_its_progress_write_timed_out(self) -> None:
+        eng = base._ChunkedEngine(self.mk, ["a", "b"], n_chunks=40, chunk_s=0.1)
+        srv, http_ = self.serve(eng)
+        # (a Responses stream echoes metadata in response.created / in_progress, written when the prefill starts: 2 x
+        # 8 MB fill both sockets' buffers of a client that does not read)
+        body = {"model": "m", "input": "hi", "stream": True, "max_output_tokens": 4, "metadata": {"pad": "x" * (8 << 20)}}
+        data = json.dumps(body).encode()
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.connect(("127.0.0.1", http_.port))
+        with mock.patch.object(self.mk, "STREAM_WRITE_S", 0.3):
+            s.sendall(b"POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(data), data))
+            t0 = time.monotonic()
+            while not (eng.cancelled or eng.chunks_run == eng.n_chunks) and time.monotonic() - t0 < 10:
+                time.sleep(0.01)
+            self.assertEqual(eng.cancelled, 1, "the prefill ran on after its client counted as gone")
+            self.assertLess(eng.chunks_run, 15)
+            self.assertEqual(eng.sequence(), [])  # (nothing of it kept)
+            with srv.lock:  # (the request is over: the engine is free)
+                pass
+
 
 # === special-token text in message content ===
 class _VocabEngine(base._ScriptEngine):
