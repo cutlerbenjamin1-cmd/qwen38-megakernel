@@ -65,9 +65,8 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_KV_EMU
 #define MK_KV_EMU 0
 #endif
-// wv: the main-pass GEMV phases run the int8 tensor-core verify GEMM (wv.cuh) on a load-time fragment-ordered
-// tile-major weight layout, at every T (T-invariant, not bit-identical to the dp4a GEMVs).
-// MK_K2_TB: tokens per batch of resid_wv's last-arrival combine (their partial loads issued together)
+// MK_K2_TB: tokens per batch of resid_wv's last-arrival combine (their partial loads issued together; wv.cuh: the
+// main-pass GEMV phases' int8 tensor-core verify GEMM on the load-time weight layout, T-invariant at every T)
 #ifndef MK_K2_TB
 #define MK_K2_TB 8
 #endif
@@ -203,8 +202,8 @@ constexpr int NH = 24, NKV = 4, HD = 256;
 constexpr int NKH = 16, NVH = 48, HK = 128;
 constexpr int QKV = 10240, VD = 6144, QG = 12288, KVD = 1024;
 // MAXT: the most tokens of one verify pass (1 + up to 7 drafts). The dp4a ffn_down cannot hold T >= 6 rows, so every
-// main-layer ffn_down runs on wv (its Q6_K / Q3_K / IQ3_S too, tile-major), the conv ring has 16 slots, and the
-// attention cores run two head-group passes at T >= 6 (48 query rows do not fit).
+// main-layer ffn_down runs on wv (Q6_K FM, Q3_K / IQ3_S tile-major), the rings below have 2 MAXD slots, and T >= 6
+// runs the 48-row decode attention (attn_core_w48: all 6 T query rows of a kv head in one pass).
 constexpr int MAXT = 8;
 #ifndef MK_MAXD
 #define MK_MAXD 8 // 16: the deep build (T 9 .. 16 run as one 16-row pass, main_forward_d)
@@ -562,7 +561,7 @@ struct Out {
 constexpr unsigned long long mk_abi_sig() {
     const unsigned long long v[] = {sizeof(ModelW), sizeof(Bufs), sizeof(PBufs), sizeof(Launch), sizeof(Ctl), sizeof(pf::WMat),
                                     sizeof(pf::Out), NVIEW, MAXT, MAXD, RMAX, NSEQ, MK_SPEC_LOG, MK_TEST_NAN, MK_TEST_SLOTS_FAIL, MK_KV_EMU,
-                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE,
+                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE,
 #ifdef __CUDA_ARCH_LIST__
                                     __CUDA_ARCH_LIST__, // (nvcc: the -arch list, e.g. 860)
 #endif

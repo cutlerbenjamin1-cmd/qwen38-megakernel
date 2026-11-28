@@ -5,9 +5,10 @@
 // One kernel launch executes an entire speculative decoding cycle:
 //   main forward over T = 1 + n_draft tokens  ->  lm_head + greedy verify on device
 //   -> MTP catch-up rows  ->  n_draft MTP draft steps.
-// Phases inside the launch are separated by a software grid barrier.  Weights stay in their
-// GGUF k-quant encodings (Q6_K / Q8_0 are re-laid-out for aligned loads, values unchanged)
-// and are streamed once per cycle with int8 dp4a dot products against q8 activations.
+// Phases inside the launch are separated by a software grid barrier.  Weights keep their GGUF
+// quantised values and are streamed once per cycle against q8 activations: the main pass's matrices
+// on a load-time layout through int8 tensor-core GEMMs (wv.cuh), the hybrid Q3_K / IQ3_S matrices
+// (all but ffn_down), the MTP block and the output head through int8 dp4a dot products.
 //
 // Gated-DeltaNet rollback after rejected drafts is done by lazy replay: the committed state
 // only ever includes surely-accepted tokens; accepted drafts are replayed from a small ring
@@ -634,6 +635,9 @@ __device__ __forceinline__ void rows_q4k(const uint8_t * const (&rp)[R], const S
     }
 }
 
+// (rows_q5k, rows_iq4nl: no engine instance, every main-layer Q5_K / IQ4_NL matrix is in the wv layout and the MTP
+// block's are re-quantised to Q4_K; bench/wvgemm_bench.cu's dp4a reference through wv_ref.cuh, and
+// tests/test_quant_layouts.py transcribes them)
 template <int T, int IT, int R, int XP = 0>
 __device__ __forceinline__ void rows_q5k(const uint8_t * const (&rp)[R], const SX & s, float (&acc)[R][T]) {
     const int lane = threadIdx.x & 31;
@@ -812,7 +816,7 @@ __device__ __forceinline__ void rows_iq4x(const uint8_t * const (&rp)[R], const 
 // IQ4_NL re-laid-out at load into 144-byte blocks of 256 weights (repack_iq4nl): the fp16 scales d of the eight
 // 32-weight blocks, then the 128 index bytes in Q4_K order (as IQ4_XS).  A weight is d * kvalues_iq4nl[index].
 // Same integer products and the same float arithmetic (accR with zero mins) as a Q8_0 re-encode of these tensors,
-// so the results are bit-identical to it at 0.53x the bytes.
+// so the results are bit-identical to it at 0.53x the bytes (no engine instance: see rows_q5k).
 template <int T, int IT, int R, int XP = 0>
 __device__ __forceinline__ void rows_iq4nl(const uint8_t * const (&rp)[R], const SX & s, float (&acc)[R][T]) {
     const int lane = threadIdx.x & 31;
@@ -1000,9 +1004,10 @@ __device__ __noinline__ void gemv_pairs(const Mat m, int lo, int hi, Out out) {
 }
 
 // Runtime dispatch on a matrix's type (uniform across the grid). Every main-layer matrix of Q4_K, Q5_K, Q8_0, IQ4_NL,
-// IQ4_XS and Q6_K is in the wv layout and the MTP block is re-quantised to Q4_K, so these read the
-// hybrid types and the MTP block only; the loader refuses any matrix they would not read. Plain switches: a capturing
-// lambda would take the address of the caller's locals and push them to local memory.
+// IQ4_XS and Q6_K is in the wv layout and the MTP block's wider types are re-quantised to Q4_K (its Q3_K / IQ3_S /
+// IQ4_XS stay as stored), so these read the hybrid types and the MTP block only; the loader refuses any matrix they
+// would not read. Plain switches: a capturing lambda would take the address of the caller's locals and push them to
+// local memory.
 // (mk_cycle's stack frame is the deepest call chain incl. the callees' spills: a spilling GEMV instantiation of any
 // type raises the local memory of the whole kernel, ~0.12 MiB per byte. A second out-of-line switch for part of the
 // types raises it, 816 -> 1232 B.)
