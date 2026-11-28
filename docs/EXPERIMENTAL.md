@@ -3,7 +3,8 @@
 Two opt-in source builds are in active development and on the list for the served build: the deep pass (up to 15 drafts
 per step) and int8 decode attention. A third, the L2 prefetch budgets, is a tool for tuning on other GPUs. None is in
 the regular release packages; each builds from source with one flag ([BUILDING.md](BUILDING.md) has the rest of the
-build), and the L2 budgets also have a [Windows pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune).
+build), and the L2 budgets also have a [Windows pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune)
+(the code of 2026-11-04, on llama.cpp b10246).
 The default build stays the served one: 7 drafts, every KV preset, the full 262,144-token context.
 
 Contents: [the deep pass](#the-deep-pass) - [int8 decode attention](#int8-decode-attention) - [both
@@ -62,8 +63,8 @@ bit-identical to the default fp16 Q.
   (Windows), then `MK_ATT_I8=1` in the environment at run time (the q8_0 KV cache; slots of a low-bit `MK_KV` preset
   keep fp16 Q). Without the variable an int8 build runs the default attention and gives the default build's output. A
   default build prints that `MK_ATT_I8` is ignored.
-- **Cost to compile:** ptxas peaked at 26.1 GiB in 17 minutes, against 21.0 GiB in 12 for the default build (its eleven
-  extra attention kernels). This is why it is not in the default build.
+- **Cost to compile** (2026-11-03): ptxas peaked at 26.1 GiB in 17 minutes, against 21.0 GiB in 12 for the default build
+  (its eleven extra attention kernels). This is why it is not in the default build.
 - **Accuracy** (2026-11-02, an earlier build of the same code): against llama.cpp's reference distributions on five
   reference sets, KL divergence within +0.00002 of the fp16 path, and top-1 agreement with llama.cpp as high as fp16's
   (100k context: 0.05 points lower). Its top token matched the fp16 path's at 99.27% of positions (99.24% in decode),
@@ -131,8 +132,9 @@ each one. This is a tool for tuning, not a faster build: on an RTX 3090 no setti
   (Windows), then the variables below at run time. The load prints the values in use (`[mk] MK_L2_TUNE: ...`) and
   refuses a value out of range. A server reports the build in `/props` (`build_info`). A default build prints that the
   variables are ignored; its device code is unchanged, the same PTX as without this feature.
-- **Cost to compile:** ptxas peaked at 21.5 GiB in 13 minutes, against 21.0 GiB in 12 for the default build. The numeric
-  budgets compile to almost the same code: 8 of 587 functions changed their spills, by 20 bytes or less.
+- **Cost to compile** (2026-11-04): ptxas peaked at 21.5 GiB in 13 minutes, against 21.0 GiB in 12 for the default
+  build. The numeric budgets compile to almost the same code: 8 of 587 functions changed their spills, by 20 bytes or
+  less.
 - **Not covered:** prompt processing, which has its own kernels. Also not the eviction hint on the weight loads
   themselves: they load `evict_first`, compiled in, because a run-time switch in the hottest loads would slow the thing
   being measured.
@@ -196,10 +198,10 @@ question.
 
 ### Trying it on another GPU
 
-The [v2026.11.04-l2tune pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune) is this build for Windows, so
-this takes no compiler: `scripts/l2_sweep.py` needs Python, the build's CLI and the GPU to itself. On an RTX 40 card an sm_86
-build runs the same code as an sm_89 one: with CUDA 13.2.2 all 157 code sections of this build are byte-identical for
-the two architectures, and only the ELF header's architecture differs.
+The [v2026.11.04-l2tune pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune) is this build for Windows, of
+the code of 2026-11-04 (llama.cpp b10246), so this takes no compiler: `scripts/l2_sweep.py` needs Python, the build's
+CLI and the GPU to itself. On an RTX 40 card an sm_86 build runs the same code as an sm_89 one: with CUDA 13.2.2 all
+157 code sections of this build are byte-identical for the two, and only the ELF header's architecture differs.
 
 ```
 python scripts/l2_sweep.py -m <gguf>                  # 7 settings, about 25 minutes

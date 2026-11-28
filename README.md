@@ -4,8 +4,8 @@
 
 A CUDA engine and server built for one model. On an RTX 3090 it decodes 169 tok/s on short prompts and 118 tok/s with
 100k tokens of context, and fits the model's full 262k context on the card: older K / V drop to 5-6 bits (K
-Hadamard-rotated in preset F) while the newest 2,048 positions stay in a q8_0 ring, where attention puts most of its
-weight. It speaks the OpenAI, Anthropic and OpenAI Responses APIs, so coding agents and chat UIs connect to it
+Hadamard-rotated in preset F) while the newest 2,561 to 3,200 positions stay in a q8_0 ring, where attention puts most
+of its weight. It speaks the OpenAI, Anthropic and OpenAI Responses APIs, so coding agents and chat UIs connect to it
 directly.
 
 **And it's exact, bit for bit.** Greedy output is the same at 0 drafts or 7, a cached, edited or resumed conversation
@@ -31,7 +31,7 @@ drafts, with the q8_0 KV cache and with [preset F](#the-full-262k-context-on-24-
 | decode at 38k context | 66.1 tok/s | **129.3 tok/s** (2.0x) | **112.8 tok/s** (1.7x) |
 | decode at 101.6k context | 55.2 tok/s | **117.5 tok/s** (2.1x) | **124.8 tok/s** (2.3x) |
 | read a 101.6k-token prompt | 95.6 s | **67.4 s** (1.4x) | **69.8 s** (1.4x) |
-| first token, short prompt | 140 ms | **61 ms** (2.3x) | **61 ms** (2.3x) |
+| first token, short prompt (the server's `prompt_ms`) | 140 ms | **61 ms** (2.3x) | **61 ms** (2.3x) |
 | edit an earlier message in an 11.7k-token chat | 303 ms | **69 ms** (4.4x) | **72 ms** (4.2x) |
 | 282 benchmark questions (GSM8K, MMLU-Pro, ARC-C, MATH-500, HumanEval, NIAH, LongBench v2) | 229 right, 2,537 s | **230 right, 1,544 s** (1.6x) | **229 right, 1,580 s** (1.6x) |
 | VRAM, idle at 120k context | 23.1 GiB | **21.4 GiB** | **20.1 GiB** |
@@ -62,39 +62,47 @@ desktop's 0.9 GiB. Token-weighted rates, the no-draft table and the method are i
   ([`-DMK_ATT_I8=1`](docs/CONFIGURATION.md#engine--d-flags), q8_0 KV cache) and
   [L2 prefetch budgets](docs/EXPERIMENTAL.md#l2-prefetch-budgets) you can set at run time, to tune a GPU other than the
   RTX 3090. All are opt-in source builds, not in the regular packages; the L2 build also has a
-  [Windows pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune).
+  [Windows pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune) (the
+  code of 2026-11-04, on llama.cpp b10246).
 
 ## Quick start
 
 **Prebuilt packages** for Windows and Linux are on the
 [releases page](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases), built for RTX 30-series GPUs (sm_86;
-RTX 40-series cards can run that code but are untested). Unpack one, `pip install -r requirements.txt`, download the
-model as below and run `scripts/serve.sh` or `scripts\serve.bat`. What they need:
+RTX 40-series cards can run that code but are untested). Unpack one, make the Python environment and download the
+model as below (the `.venv` and `hf download` lines) and run `scripts/serve.sh` or `scripts\serve.bat`. What they need:
 [docs/BUILDING.md](docs/BUILDING.md#prebuilt-packages).
 
 **From source on Linux or WSL2** (CUDA 13.2, llama.cpp next to this repository for its tokenizer and image library):
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout v1.0.0
-cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=ON
-cmake --build ../llama.cpp/build -j
+cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF
+cmake --build ../llama.cpp/build --target llama mtmd -j4
 make -j2                          # the served configuration: about 14 minutes, up to ~21 GiB of RAM in ptxas
-pip install -r requirements.txt
-hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
-scripts/serve.sh                  # http://127.0.0.1:8080: 120k context, 7 drafts, exact reuse, images on
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_hub
+.venv/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
+MK_PYTHON=$PWD/.venv/bin/python scripts/serve.sh # http://127.0.0.1:8080: 120k context, 7 drafts, exact reuse, images on
 ```
+
+The engine needs only llama.cpp's tokenizer and image library, so a CPU-only llama.cpp is enough (a CUDA one,
+`-DGGML_CUDA=ON` and all its targets, only speeds up `tools/llama_ref`'s reference runs). The virtual environment keeps
+the server's packages off the system Python, which Ubuntu 24.04 and Debian 12 refuse to `pip install` into (on those,
+`sudo apt install python3-venv` first).
 
 **From source on Windows 10 / 11** (Visual Studio 2022 Build Tools, CUDA 13.2, CMake + Ninja, Python), in PowerShell
 from an "x64 Native Tools" prompt, then the server from cmd:
 
 ```powershell
 git clone https://github.com/ggml-org/llama.cpp ..\llama.cpp; git -C ..\llama.cpp checkout v1.0.0
-cmake -S ..\llama.cpp -B ..\llama.cpp\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
+cmake -S ..\llama.cpp -B ..\llama.cpp\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF
 cmake --build ..\llama.cpp\build --target llama mtmd
-.\build.ps1                       # uses $env:CUDA_PATH, or -Cuda <toolkit folder>
-python -m venv .venv; .venv\Scripts\pip install -r requirements.txt
-hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir D:\models
+powershell -ExecutionPolicy Bypass -File .\build.ps1   # uses $env:CUDA_PATH, or -Cuda <toolkit folder>
+python -m venv .venv; .venv\Scripts\pip install -r requirements.txt huggingface_hub
+.venv\Scripts\hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir D:\models
 ```
+
+(`-ExecutionPolicy Bypass`: Windows' default execution policy refuses to run a script such as `build.ps1`.)
 
 ```bat
 set MK_MODEL=D:\models\Qwen3.8-27B-UD-Q4_K_XL.gguf
@@ -102,11 +110,18 @@ set MK_PYTHON=%CD%\.venv\Scripts\python.exe
 scripts\serve.bat
 ```
 
-Then ask it something:
+Then ask it something (a Linux or WSL2 shell):
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "messages": [{"role": "user", "content": "Write quicksort in C."}], "max_tokens": 512}'
+```
+
+or in PowerShell:
+
+```powershell
+(Invoke-RestMethod http://127.0.0.1:8080/v1/chat/completions -Method Post -ContentType application/json -Body '{
+  "messages": [{"role": "user", "content": "Write quicksort in C."}], "max_tokens": 512}').choices[0].message.content
 ```
 
 The launchers take the port and the context size as arguments (`scripts/serve.sh 8080 64000`) and everything else from
@@ -152,13 +167,14 @@ Evidence and the tests behind each line: [docs/BENCHMARKS.md](docs/BENCHMARKS.md
 ## The full 262k context on 24 GB
 
 Qwen3.8-27B reads up to 262,144 tokens, but a q8_0 KV cache that long doesn't fit next to the weights on a 24 GB card.
-The low-bit presets store older K / V at 5-6 bits and keep the newest 2,048 positions at 8 bits, because that's where
-attention puts most of its weight and where low-bit storage costs accuracy.
+The low-bit presets store older K / V at 5-6 bits and keep the newest 2,561 to 3,200 positions at 8 bits
+(`MK_KV_WIN=2048`, rounded up to the attention's 640-position tiles), because that's where attention puts most of its
+weight and where low-bit storage costs accuracy.
 
 | | q8_0 (default) | preset D | preset F |
 |---|---|---|---|
-| K / V bits (newest 2k positions at 8) | 8 / 8 | 6 / 5 | 5, rotated / 5 |
-| VRAM, idle server at 120k context (2026-11-06) | 21.2 GiB | 20.1 GiB | 19.8 GiB |
+| K / V bits (newest 2.5k-3.2k positions at 8) | 8 / 8 | 6 / 5 | 5, rotated / 5 |
+| VRAM, idle server at 120k context (a 2026-11-06 session; the speed table's is of 2026-11-12) | 21.2 GiB | 20.1 GiB | 19.8 GiB |
 | full 262,144-token context on 24 GB | no | yes | yes |
 | KL against llama.cpp at 32k / 100k context | 0.00219 / 0.00217 | 0.00236 / 0.00226 | 0.00242 / 0.00218 |
 | 282 benchmark questions | 230 right | 230 right | 229 right |

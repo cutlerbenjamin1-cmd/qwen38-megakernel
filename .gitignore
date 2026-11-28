@@ -31,9 +31,10 @@ bench/*_tmp/
 bench/suite/data/
 # experimental draft vocabulary (the engine uses draft_vocab_32k.bin)
 draft_vocab_48k.bin
-# python
+# python (.venv: the virtual environment of the README's quick start)
 __pycache__/
 .pytest_cache/
+.venv/
 # Windows build outputs (build.ps1)
 build_win/
 *.dll

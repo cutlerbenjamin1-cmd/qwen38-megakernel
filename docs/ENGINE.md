@@ -94,18 +94,20 @@ The prefill and decode kernels do not compute identical arithmetic. Their matrix
 decode quantizes the activations to int8 (one scale per 16 or 32 values, as llama.cpp's q8_1) and sums integer
 products, scaled in fp32; prefill multiplies fp16 activations with fp16 weights (the quantized integers exactly, but
 each sub-block's scale and min, the block's `d` times an integer scale, rounded to fp16) and adds 128 products in fp16
-before fp32 ([Prefill](#prefill)). The prefill DeltaNet scan (`pk_dn_scan`) feeds the recurrent state to fp16
-tensor-core MMAs and uses `__expf`, decode's `dn_core` keeps it in fp32 and uses `expf`, and the two attention paths
-fold their partial sums in different orders. A position's state and KV rows therefore differ depending on which path
-computed them, by operand precision and not only by summation order, though little at the output: against llama.cpp
-the prefill-only path scores a KL of 0.00124 and the mixed one, what a generation runs, 0.00119
+before fp32 ([Prefill](#prefill)). The prefill DeltaNet scan (`pk_dn_tri` and `pk_dn_scan4`) feeds the recurrent state
+to fp16 tensor-core MMAs and uses `__expf`, decode's `dn_core` keeps it in fp32 and uses `expf`, and the two attention
+paths fold their partial sums in different orders. A position's state and KV rows therefore differ depending on which
+path computed them, by operand precision and not only by summation order, though little at the output: against
+llama.cpp the prefill-only path scores a KL of 0.00124 and the mixed one, what a generation runs, 0.00119
 ([BENCHMARKS.md](BENCHMARKS.md#against-llamacpp)). This is why exact reuse prefills a reply's rows again instead of
 keeping the decoded ones.
 
-Speculative verification is exact: greedy output is the main model's greedy choice at every draft depth, and with
-sampling a draft is accepted with probability p(draft) and a rejected one is resampled from the rest of the
-distribution, so the sampled distribution is the same as without drafts (chi-square and PIT tests, below; one-off
-runs, not part of the gate: [BENCHMARKS.md](BENCHMARKS.md#speculation)).
+Speculative verification is exact: greedy output is the main model's greedy choice at every draft depth. With
+sampling each draft is drawn from the MTP's own sampling distribution q' (the request's sampling settings on the MTP's
+logits) and accepted with probability min(1, p / q'), a rejected position is resampled from the residual max(0, p - q')
+(normalized), and the sampled distribution is the same as without drafts (chi-square and PIT tests, below; one-off
+runs, not part of the gate: [BENCHMARKS.md](BENCHMARKS.md#speculation)). With the policy key `h1=0` the drafts are the
+MTP's top-1 tokens instead, each accepted with probability p(draft) and a rejected one resampled from the rest of p.
 
 The random numbers come from a counter-based generator keyed by the seed and the position: a row's acceptance and
 resampling numbers by its position, a sampled draft's by the position it drafts. Each position is decided once, and a
@@ -141,17 +143,18 @@ frees could hang on a failing driver).
 
 ### The GGUF
 
-The kernels take the weight type as a template argument and dispatch on each matrix's type at run time
-(`gemv_pairs_any`, `resid_any`, `ffn_gu`, prefill `gemm`), so every projection of the trunk and the MTP block can be
-any of:
+The kernels take the weight type as a template argument and pick each matrix's reader from its type at run time (wide
+verify's tiles for most main-pass matrices, the dp4a GEMVs `gemv_pairs_any`, `resid_any` and `ffn_gu` for the rest and
+the MTP block, the prefill `gemm` for all), so every projection of the trunk and the MTP block can be any of:
 
 | type | how the kernels read it |
 |---|---|
-| Q4_K, Q5_K | as stored; in the wide-verify build the main-pass matrices are re-laid-out at load into fragment-ordered tiles (values unchanged) |
+| Q4_K, Q5_K | the main-pass matrices re-laid-out at load into fragment-ordered tiles (values unchanged); the MTP block's as stored (Q5_K re-quantised to Q4_K) |
 | Q6_K, Q8_0 | re-laid-out at load (values unchanged) |
 | IQ4_XS | re-laid-out at load in pairs of 256-weight blocks, 272 B per pair (both block headers, then each block's index bytes in Q4_K order); 4-bit indices mapped to int8 weights with `__byte_perm` |
 | Q3_K, IQ3_S | re-laid-out at load (values + scales streams, 114 / 112 B per 256 weights); the GEMV and the prefill GEMM feed exactly the integers and scales of the Q6_K re-encode they replace (`MK_REENC3=1`): bit-identical results at ~0.54x the bytes |
 | IQ4_NL | re-laid-out at load into 144-byte blocks of 256 weights (the eight fp16 scales, then the index bytes); bit-identical to the Q8_0 re-encode it replaces (`MK_IQ4NL_Q8=1`) at 0.53x the bytes |
+| Q4_0 | re-encoded to Q8_0 at load (the same values, ~1.9x the bytes in VRAM), then read as Q8_0; in the MTP block re-quantized to Q4_K (below) |
 
 `token_embd` can be Q4_K, Q6_K or Q8_0: it stays in mapped pinned host memory (not in VRAM) as stored, and each lookup
 (the decode embed phase, the MTP block's input, the prefill embed kernels) stages the token's row and dequantizes it the
@@ -273,20 +276,24 @@ well, so recent tokens are read at 8 bits. The window moves in steps of the atte
 640`, so every row of a launch and every draft depth sees the same split of tiles between the ring and the main buffer,
 and greedy output stays independent of the draft depth. Each ring holds `(ceil(W / 640) + 1) x 640 + 32` rows per KV
 head; the 32 take the draft rows a launch writes past its partition. Why the presets use W = 2048:
-[CONFIGURATION.md](CONFIGURATION.md#choosing-the-window-and-rotation). The decode attention expands low-bit tiles to
-int8 in shared memory and runs the same pipelined kernel as the q8_0 cache; the prefill attention reads them too. With
+[CONFIGURATION.md](CONFIGURATION.md#choosing-the-window-and-rotation). The decode attention expands low-bit tiles in
+shared memory to bytes in the q8_0 layout (left biased, q + 2^(bits - 1): its fp16 conversion subtracts the bias for
+free) and runs the same pipelined kernel as the q8_0 cache; the prefill attention expands low-bit K tiles to int8. With
 exact reuse, each checkpoint also holds the window rings as of its position. The `MK_KV` syntax and the presets C, D,
 D', E and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accuracy, VRAM and speed:
 [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
-A cache that takes more device memory than was free before it was allocated gets a warning at load, and the load goes
-on: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the rest in system memory, read over PCIe and much
-slower. Without the fallback (Linux) the allocation fails and the load stops with an error that names the cache's
-size, the free memory and what fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits.
+Before the cache is allocated, the engine checks it against the free device memory (`MK_RESERVE_EARLY`, on by
+default): its bytes, the window rings, the prefill scratch and `MK_VRAM_MARGIN` must fit, else the load stops with an
+error naming the `-c` that fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1` (or
+`MK_RESERVE_EARLY=0`) the load goes on with a warning: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the
+rest in system memory, read over PCIe and much slower, and without the fallback (Linux) the allocation fails with an
+error that names the cache's size, the free memory and what fits. `--agents`' slots have their own check
+(`MK_SLOT_SPILL`).
 
-Each layer's cache and the RoPE table hold 2 x MAXT rows (16, ~0.6 MB in all) past the
-context: with more than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to 4
-positions past it.
+Each layer's cache and the RoPE table hold 2 x MAXD rows (`KV_PAD`: 16, ~0.6 MB in all; 32 in the deep-pass build)
+past the context: with more than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to
+4 positions past it.
 
 In the per-layer scans made for the low-bit formats, K was ~2.3x as sensitive as V, and no setting that saved 0.5 GB
 or more stayed within the KL-divergence noise of the q8_0 cache, so the presets are opt-in.
@@ -294,8 +301,8 @@ or more stayed within the KL-divergence noise of the q8_0 cache, so the presets 
 ## Images (vision)
 
 What the server accepts, how a prompt with images is built (as llama-server builds it), the limits, reuse and encode
-times: [SERVER.md](SERVER.md#images). Inside, the vision tower runs on the CPU (no GPU memory: the 120k-context VRAM
-is unchanged) and the engine takes its output rows in the batched prefill. `make vision` builds
+times: [SERVER.md](SERVER.md#images). Inside, the vision tower runs on the CPU (no GPU memory: the VRAM is the same
+at any context) and the engine takes its output rows in the batched prefill. `make vision` builds
 `libqwen38vision.so` (+ `tools/mkv_cli`, `tools/vision_ref`); `make` builds it when llama.cpp has libmtmd.
 
 - **Engine** (`MKImage`, `MKEngine::prefill(tokens, cks, ck_exact, images)`, `mk_prefill_img`): an image's positions
@@ -353,7 +360,7 @@ engine each frame or frame pair is an image (the same M-RoPE positions, so the e
 - **Encoder:** a lone frame is a still image (the patch embedding's two temporal kernels summed); a pair puts the first
   frame through the first kernel and the second through the other (`vit_cpu` `encode_pair`, `mkv_frames_load`).
   Against an fp64 forward (`vision/vit_ref.py`, 3 pairs of 220 .. 880 tokens, on v1.0.0's pixels): vit_cpu 4.8e-6 ..
-  1.2e-5, min row cosine 1.000000; libmtmd 7.0e-3 .. 1.2e-2, 0.999: the same as for images.
+  1.2e-5, min row cosine 1.000000 (as for images); libmtmd 7.0e-3 .. 1.2e-2, 0.999.
 
 ## How it gets its speed
 
@@ -361,9 +368,10 @@ engine each frame or frame pair is an image (the same M-RoPE positions, so the e
   read once per cycle regardless of T. Q6_K, Q8_0, IQ4_XS, IQ4_NL, Q3_K and IQ3_S are re-laid-out at load time (values
   unchanged) so every lane does aligned 16/8-byte loads; IQ4_XS indices become int8 weights through two `__byte_perm`
   table lookups per 4 bytes (llama.cpp's `get_int_from_table_16`).
-- **Wide verify**: the main-pass phases run int8 tensor-core GEMMs over the fragment-ordered weights
-  (every lane load one 16-byte LDG of contiguous bytes; integer to float without I2F through a magic-number add), so
-  the cost of a verify pass grows little from 1 to 8 rows.
+- **Wide verify**: the main-pass phases run int8 tensor-core GEMMs over the re-laid-out weights (Q4_K, Q5_K, Q6_K and
+  IQ4_XS in fragment order, every lane load one 16-byte LDG of contiguous bytes; Q8_0, IQ4_NL, Q3_K and IQ3_S in
+  tile-major blocks; integer to float without I2F through a magic-number add), so the cost of a verify pass grows
+  little from 1 to 8 rows.
 - **dp4a GEMV with shared activations** (the matrices wide verify does not take: the hybrid types, the MTP block):
   activations are int8 (per-16/32 scales, as llama.cpp's q8_1), each warp streams 2-4 weight rows at once and reuses
   every shared-memory activation load across them, so T = 4 costs almost the same memory time as T = 1. Weight loads
@@ -389,16 +397,18 @@ engine each frame or frame pair is an image (the same M-RoPE positions, so the e
   one barrier per tile (S of tile j, softmax of tile j - 1 and P V of tile j - 2 on specialised warps), the raw q8 K
   and V tiles stream through cp.async rings and both MMA operands are converted from int8 in registers. Same
   arithmetic as the simple loop (bit-identical output), about twice its KV bandwidth at 100K context: decode 18.7%
-  faster at 101.6K depth and 7.3% at 38K. Chunks of a single tile (context <= 640) keep the
-  simple loop, which has no pipeline to fill; low-bit `MK_KV` slots run the pipelined kernel too (`attn_core_q8m`).
-  At T > 5 (up to 48 query rows) one pass over K / V serves all rows (`attn_core_w48`).
+  faster at 101.6K depth and 7.3% at 38K. At T <= 5, chunks of a single tile (context <= 640)
+  keep the simple loop, which has no pipeline to fill; low-bit `MK_KV` slots run the pipelined kernel too
+  (`attn_core_q8m`). At T > 5 (up to 48 query rows) one pipelined pass over K / V serves all rows at every context
+  (`attn_core_w48`).
 - **MTP drafting on device**, with the draft lm_head restricted to the 32,768 most frequent tokens
   (`draft_vocab_32k.bin`, open-jet's file, built by `tools/vocab_freq` from local code + docs whose list is not
   recorded; covers ~99.4% of tokens), plus the tokens of the current sequence that are missing from it, added on the fly
   (identifiers of pasted code; up to 4,096 rows of them, after which new ones are not added). Verification always uses
   the full vocabulary, so this affects only the acceptance rate, never the output.
-- **Sampling** keeps the 32 best logits of each verified row; a draft is accepted with probability p(draft) and a
-  rejected one is resampled from the rest of the distribution, which keeps the sampled distribution exact.
+- **Sampling** keeps the 32 best logits of each verified row; a sampled draft is accepted with probability
+  min(1, p / q') and a rejected position resampled from max(0, p - q') ([Correctness](#correctness)), which keeps the
+  sampled distribution exact.
 - **L2 warm-up**: before each barrier, blocks prefetch (evict-last) what their next latency-bound phase reads first
   (DeltaNet state, conv weights, norm weights, RoPE rows, first K/V tile).
 
@@ -430,10 +440,13 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
   need four cp.async stages); the other kernels keep one block barrier per stage. Same products in the same order:
   bit-identical outputs.
 - **DeltaNet in chunked (WY) form on tensor cores**: per 32-token chunk, `A = tril(beta K K^T)` with the gate decays,
-  `T = (I + A)^-1` (one warp, forward substitution), then `U = T beta V - T beta gamma (K S)`, `O = gamma Q S + P U` and
-  `S <- gamma_last S + K^T (decay U)`. Value columns are independent, so a block owns (head, 64 columns) and each warp
-  keeps its 128 x 8 slice of the state in fp32 MMA accumulators, turning it (and K S, U) into fp16 MMA operands in
-  registers with `movmatrix`; gates are carried as log g, so tiny or zero gates are exact.
+  `T = (I + A)^-1` (forward substitution), then `U = T beta V - T beta gamma (K S)`, `O = gamma Q S + P U` and
+  `S <- gamma_last S + K^T (decay U)`. A pre-pass (`pk_dn_tri`, a block per key head and chunk) forms the matrices
+  that do not depend on the state (`T beta`, `T beta gamma`, `P`) for every chunk at once; the recurrence
+  (`pk_dn_scan4`) then runs over the chunks. Value columns are independent, so a block owns (value head, 32 columns)
+  and each of its 4 warps keeps its 128 x 8 slice of the state in fp32 MMA accumulators, turning it (and K S, U) into
+  fp16 MMA operands in registers with `movmatrix`; gates are carried as log g, so tiny or zero gates are exact.
+  `pk_dn_scan`, both in one kernel with the same arithmetic, scans the rows up to an off-grid checkpoint.
 - **Attention**: causal flash attention over the KV cache on tensor cores (`prefill_attn.cuh`). A block takes 16 query
   positions of one KV head (6 q heads x 16 rows); two warps per q head split S by key positions and P V by head-dim
   halves, so 12 warps keep 64 fp32 accumulators each and K / V of the next phase load during the MMAs. P V accumulates
@@ -487,7 +500,9 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
 - `server/mk_http.py`, `mk_gate.py` - the HTTP layer and the request gate; `mk_chat.py` - the chat request and reply;
   `mk_anthropic.py`, `mk_responses.py` - the other two APIs' translation to and from them
 - `server/mk_engine.py`, `mk_media.py`, `mk_template.py`, `mk_slots.py` - the engine's binding, image and video input,
-  chat templates, the slot scheduler; `mk_limits.py`, `mk_log.py`, `mk_errors.py` - shared by the others
+  chat templates, the slot scheduler; `mk_limits.py`, `mk_log.py`, `mk_errors.py` - shared by the others;
+  `mk_screen.py` - the console's [full-screen view](SERVER.md#the-full-screen-view) (`scripts/console_demo.py` shows it
+  on made-up requests, without a model or a GPU)
 - `main.cu` - CLI (tokenization via libllama)
 - `compat_win32.h` / `.cpp`, `vision/win32.h` / `.cpp`, `build.ps1` - the native Windows build
 - `draft_vocab_32k.bin` - MTP draft-head token subset (int32 ids)
