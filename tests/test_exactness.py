@@ -1,5 +1,6 @@
 """Tests of scripts/exactness.py without a GPU: stub programs stand in for qwen38_mk and for the Python that runs
 server/mk_server.py, and STUB_* variables make them break one claim at a time."""
+import json
 import os
 import re
 import socket
@@ -62,7 +63,9 @@ else:
 
 # the server's Python: answers /health and chat requests, reporting reused prompt tokens from a server's second request
 # on; STUB_BREAK=warm changes every reply after a server's first, STUB_BREAK=nocache reports no reuse, STUB_BREAK=solo<n>
-# changes the replies of a server started with MK_PF_SOLO=n, STUB_BREAK=nolog logs no park or side request
+# changes the replies of a server started with MK_PF_SOLO=n, STUB_BREAK=nolog logs no park or side request; /v1/messages
+# and /v1/responses answer with thinking (STUB_BREAK=nothink: without); a request with an image to a server started
+# without --mmproj is refused
 STUB_SERVER = r'''
 import hashlib, json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -95,6 +98,21 @@ class H(BaseHTTPRequestHandler):
         if os.environ.get("STUB_BREAK") == "warm" and served[0] > 1: text += "!"
         if os.environ.get("STUB_BREAK") == "solo" + os.environ.get("MK_PF_SOLO", "-"): text += "?"
         cached = 0 if served[0] == 1 or os.environ.get("STUB_BREAK") == "nocache" else 2000
+        think = [] if os.environ.get("STUB_BREAK") == "nothink" else ["t" + text]
+        if b"image_url" in body and "--mmproj" not in sys.argv:
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path == "/v1/messages":
+            self.send({"content": [{"type": "thinking", "thinking": t, "signature": ""} for t in think] + [{"type": "text", "text": text}],
+                       "stop_reason": "end_turn", "usage": {"output_tokens": 7, "cache_read_input_tokens": cached}})
+            return
+        if self.path == "/v1/responses":
+            self.send({"status": "completed", "output": [{"type": "reasoning", "content": [{"type": "reasoning_text", "text": t}]} for t in think]
+                       + [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+                       "usage": {"output_tokens": 7, "input_tokens_details": {"cached_tokens": cached}}})
+            return
         self.send({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
                    "usage": {"completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": cached}}})
 
@@ -129,7 +147,8 @@ class ExactnessScriptTests(unittest.TestCase):
 
     def run_script(self, out, *args, **env):
         cmd = [sys.executable, SCRIPT, "-m", self.model, "--bin", self.cli, "--python", self.py, "--port", str(free_port()),
-               "--out", os.path.join(self.tmp.name, out), "--timeout", "60", "--long-min", "5", "--deep-tokens", "400", "--full-tokens", "600", *args]
+               "--out", os.path.join(self.tmp.name, out), "--timeout", "60", "--long-min", "5", "--deep-tokens", "400", "--full-tokens", "600",
+               "--mmproj", "", *args]  # (no image check unless a test asks: the machine's own projector would decide it)
         env = {k: v for k, v in os.environ.items() if not k.startswith("STUB_")} | env
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
         return r.returncode, r.stdout + r.stderr
@@ -137,10 +156,11 @@ class ExactnessScriptTests(unittest.TestCase):
     def test_every_check_passes_on_an_exact_build(self) -> None:
         rc, out = self.run_script("pass")
         self.assertEqual(rc, 0, out)
-        # depth 2 + D, F; mtp 2; long q8 2 + D, F; policy 1; chunks 2 per cache; server 3 per cache; per cache: park 3 + side 2,
-        # resume 3, deep 4; full 1; agents 1
-        self.assertEqual(out.count("PASS "), 4 + 2 + 4 + 1 + 6 + 9 + 15 + 9 + 12 + 1 + 1, out)
-        self.assertIn("64 passed, 0 failed", out)
+        # depth 2 + D, F; mtp 2 + D, F; long q8 2 + D, F; policy 1 + F; chunks 2 per cache; server 3 per cache; per cache: park
+        # 3 + side 2, resume 3, deep 4; full 1; agents 1 + F; thinking 2 (image: skipped, no --mmproj)
+        self.assertEqual(out.count("PASS "), 4 + 4 + 4 + 2 + 6 + 9 + 15 + 9 + 12 + 1 + 2 + 2, out)
+        self.assertIn("70 passed, 0 failed", out)
+        self.assertIn("SKIP image: no vision projector", out)
 
     def test_a_depth_that_changes_the_ids_fails(self) -> None:
         rc, out = self.run_script("d4", "--legs", "depth,mtp", STUB_BREAK="d4")
@@ -154,7 +174,7 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertEqual(out.count("FAIL depth, "), 4, out)  # (two prompts, and the presets D and F)
         self.assertIn("d4, d7 made no drafts (no MTP layer in the model, or MK_NO_MTP is set), so depth independence is untested", out)
-        self.assertEqual(out.count("FAIL mtp, "), 2, out)  # (both of its sides then ran plain decoding)
+        self.assertEqual(out.count("FAIL mtp, "), 4, out)  # (both of its sides then ran plain decoding: two prompts, D and F)
         self.assertIn("d7 made no drafts", out)
 
     def test_a_chunk_size_that_changes_the_state_fails(self) -> None:
@@ -262,6 +282,74 @@ class ExactnessScriptTests(unittest.TestCase):
         rc, out = self.run_script("other", "--compare", ref, STUB_SALT="x")
         self.assertEqual(rc, 1, out)
         self.assertIn(f"FAIL compare: 0 of {m[2]} results identical", out)
+
+    def test_compare_with_a_reference_of_fewer_legs_misses_none_of_its_results(self) -> None:
+        self.assertEqual(self.run_script("sub", "--legs", "depth,mtp")[0], 0)
+        ref = os.path.join(self.tmp.name, "sub", "exactness.json")
+        rc, out = self.run_script("sup", "--legs", "depth,mtp,long", "--compare", ref)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(legs the other run did not run: long)", out)
+        self.assertIn("(not compared: long/", out)
+        with open(ref, encoding="utf-8") as f:
+            d = json.load(f)
+        d["results"]["cli/code/d9"] = "IDS: 1 2 3"  # (a result of a leg both ran that this run does not have)
+        with open(ref, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        rc, out = self.run_script("sup2", "--legs", "depth,mtp,long", "--compare", ref)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cli/code/d9 (not in this run)", out)
+
+    def test_a_preset_run_without_the_mtp_layer_that_differs_fails(self) -> None:
+        rc, out = self.run_script("mtpf", "--legs", "depth,mtp", "--presets", "q8,F", STUB_BREAK="K*=5r,V*=5/d0")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL mtp, preset F past its window: greedy ids without the MTP layer equal those at 7 drafts", out)
+        self.assertIn("PASS mtp, code prompt", out)
+
+    def test_a_draft_policy_that_changes_the_ids_on_preset_f_fails(self) -> None:
+        rc, out = self.run_script("polf", "--legs", "long,policy", "--presets", "q8,F", STUB_BREAK="policy stop=0.9,drop=0.9")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL policy F past its window: greedy ids under every draft policy equal no drafts", out)
+        self.assertEqual(out.count("tight gates vs no drafts: first difference at output token 5"), 2, out)
+
+    def test_slot_prefill_chunks_on_preset_f_that_answer_differently_fail(self) -> None:
+        rc, out = self.run_script("solof", "--legs", "agents", "--presets", "q8,F", STUB_BREAK="solo100")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL agents F: the chunks prompt fed in slot prefill chunks of 100 (MK_PF_SOLO)", out)
+
+    def test_a_thinking_follow_up_that_answers_differently_fails(self) -> None:
+        rc, out = self.run_script("think", "--legs", "thinking")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 passed, 0 failed", out)
+        rc, out = self.run_script("thinkw", "--legs", "thinking", STUB_BREAK="warm")
+        self.assertEqual(rc, 1, out)
+        for r in ("messages", "responses"):
+            self.assertIn(f"FAIL thinking, {r} follow-up: the warm server's reply (exact reuse) equals a fresh server's", out)
+
+    def test_a_thinking_check_whose_first_turn_did_not_think_fails(self) -> None:
+        rc, out = self.run_script("nothink", "--legs", "thinking", STUB_BREAK="nothink")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL thinking, messages: the first turn thought", out)
+        self.assertIn("FAIL thinking, responses: the first turn thought", out)
+        self.assertNotIn("follow-up", out)
+
+    def test_the_image_check_without_a_vision_projector_or_library_is_skipped(self) -> None:
+        rc, out = self.run_script("noimg", "--legs", "image")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SKIP image: no vision projector", out)
+        self.assertIn("0 passed, 0 failed", out)
+        rc, out = self.run_script("nolib", "--legs", "image", "--mmproj", self.model, "--vision-lib", os.path.join(self.tmp.name, "none.so"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SKIP image: no vision library", out)
+
+    def test_an_image_conversation_that_answers_differently_fails(self) -> None:
+        img = ("--legs", "image", "--mmproj", self.model, "--vision-lib", self.model)  # (any files: the stub server ignores them)
+        rc, out = self.run_script("img", *img)  # (the stub refuses an image to a server without --mmproj: fresh ones too)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("PASS image, "), 3, out)
+        rc, out = self.run_script("imgw", *img, STUB_BREAK="warm")
+        self.assertEqual(rc, 1, out)
+        for k in ("follow-up", "edit after the image", "another image"):
+            self.assertIn(f"FAIL image, {k}: the warm server's reply (exact reuse) equals a fresh server's", out)
 
     def test_mtp_needs_the_depth_check(self) -> None:
         rc, out = self.run_script("bad", "--legs", "mtp")
