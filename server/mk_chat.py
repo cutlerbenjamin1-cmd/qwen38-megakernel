@@ -178,7 +178,11 @@ class ToolCallParser:
 
     def feed(self, text, final=False):
         """the stream events of text (all of them by the final call)"""
-        self.text += text
+        # (appended through a local holding the only reference, which CPython grows in place: `self.text += text` copies
+        # the whole text every time, quadratic in a long call's length)
+        t, self.text = self.text, ""
+        t += text
+        self.text = t
         out = []
         step = {"seek": self._seek, "head": self._head, "between": self._between, "value": self._value}
         while self.state != "done" and step[self.state](final, out):
@@ -589,7 +593,6 @@ class OutputParser:
         self.tools = tools
         self.tc = ToolCallParser(tools, calls, one) if tools else None
         self.buf = ""
-        self.tool_text = ""
         self.tool_sep = ""  # the whitespace between the content and the first <tool_call>
         self.content_seen = False
 
@@ -645,7 +648,6 @@ class OutputParser:
                     self.buf = seg[len(head):] + self.buf[len(self.buf) - keep:]
                 break
             # tools: everything from the first <tool_call>
-            self.tool_text += self.buf
             for ev in self.tc.feed(self.buf, final):
                 if ev[0] == "start":
                     out.append(("tool_call", {"index": ev[1], "id": ev[2], "type": "function",

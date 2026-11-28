@@ -27,8 +27,9 @@ def reasoning_seal(text):
     return RESP_REASONING + base64.b64encode(zlib.compress(text.encode(), 6)).decode()
 
 
-def reasoning_open(s, budget=None):
-    """this server's encrypted_content as text, else None; budget: [bytes left for the request], past it a BadRequest"""
+def reasoning_open(s, budget=None, hold=None):
+    """this server's encrypted_content as text, else None; budget: [bytes left for the request], past it a BadRequest;
+    hold(n): n more inflated bytes held for the request (the server's in-flight budget: it raises when that is full)"""
     if not isinstance(s, str) or not s.startswith(RESP_REASONING):
         return None
     budget = [mk_limits.REASONING_MAX_BYTES] if budget is None else budget
@@ -53,6 +54,8 @@ def reasoning_open(s, budget=None):
         if budget[0] < 0:
             raise BadRequest(f"reasoning encrypted_content: the request's reasoning inflates to more than the model's "
                              f"full context could hold ({mk_limits.REASONING_MAX_BYTES} bytes in all)")
+        if hold and piece:
+            hold(len(piece))
         raw.append(piece)
         tail = d.unconsumed_tail
         if not piece and not tail and pos >= len(data):
@@ -149,7 +152,7 @@ def responses_tools(tools, notes):
     return out, ns, custom
 
 
-def responses_to_chat(body, notes=None, mid_system=True):
+def responses_to_chat(body, notes=None, mid_system=True, hold=None):
     """a Responses API request as the server's chat request: (chat body, {"ns": function namespaces, "custom": custom
     tool names}: what the output items need). input: a string (one user message) or items: messages (roles user,
     assistant, system, developer -> system), reasoning (-> reasoning_content: its reasoning_text content, else this
@@ -159,7 +162,7 @@ def responses_to_chat(body, notes=None, mid_system=True):
     newlines, as Qwen's templates merge them); a later one becomes a user message in its place when the template takes
     a system message only at the start (mid_system False). Whatever would change the output and cannot be honoured is
     a BadRequest (stored state, forced tool calls, JSON output, logprobs, files). notes: gets (key, message) for what was
-    dropped or converted (the console's one-time warnings)"""
+    dropped or converted (the console's one-time warnings); hold: reasoning_open's, for the reasoning it inflates"""
     notes = [] if notes is None else notes
 
     def bad(field, why):
@@ -212,7 +215,7 @@ def responses_to_chat(body, notes=None, mid_system=True):
         elif t == "reasoning":
             parts = it.get("content") if isinstance(it.get("content"), list) else []
             texts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("type") == "reasoning_text"]
-            text = "".join(texts) if texts else reasoning_open(it.get("encrypted_content"), budget)
+            text = "".join(texts) if texts else reasoning_open(it.get("encrypted_content"), budget, hold)
             if text is None:
                 summary = it.get("summary") if isinstance(it.get("summary"), list) else []
                 text = "\n\n".join(str(p.get("text") or "") for p in summary if isinstance(p, dict))

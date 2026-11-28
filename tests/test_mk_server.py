@@ -51,7 +51,7 @@ class MegakernelServerParsingTests(unittest.TestCase):
                 "<parameter=max_lines>\n10\n</parameter>\n</function>\n</tool_call>")
         merged = self._feed_all(parser, [text[i:i + 5] for i in range(0, len(text), 5)])
         self.assertEqual(merged["content"], "Let me look.")
-        calls = self.mk.parse_tool_calls(parser.tool_text, tools)
+        calls = self.mk.parse_tool_calls(parser.tc.text, tools)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["function"]["name"], "read_file")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"path": "/etc/hostname", "max_lines": 10})

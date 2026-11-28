@@ -164,16 +164,17 @@ def exposure_warning(host, api_key):
 
 class BodyBudget:
     """the bytes of request bodies in memory, over all connections (MK_MAX_INFLIGHT_MB): a body counts as it arrives, not
-    by the size it declares, until its request ends. It bounds the JSON parsed from them too (24 times the bytes at
-    worst, measured: [[],[],...])"""
+    by the size it declares, until its request ends, and so does the reasoning a Responses request's encrypted_content
+    inflates to. It bounds the JSON parsed from them too (24 times the bytes at worst, measured: [[],[],...])"""
 
     def __init__(self, cap):
         self.cap, self.used, self.lock = cap, 0, threading.Lock()
 
-    def charge(self, n):
-        """True if n more bytes fit; they count from now"""
+    def charge(self, n, held=None):
+        """True if n more bytes fit; they count from now. held: the bytes the caller holds already; one that holds all
+        that is charged gets n past the cap too (a request alone is bounded by its own limits)"""
         with self.lock:
-            if self.used + n > self.cap:
+            if self.used + n > self.cap and self.used != held:
                 return False
             self.used += n
             return True

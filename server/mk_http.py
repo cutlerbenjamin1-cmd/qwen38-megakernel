@@ -19,7 +19,7 @@ from mk_anthropic import (
     takes_mid_system,
 )
 from mk_chat import check_params, replace_surrogates
-from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS
+from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS, Overloaded
 from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, RefusalLines, error_object
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
 from mk_log import CON, log, one_line, plural, rlog
@@ -155,6 +155,15 @@ def make_handler(srv):
                 buf += data
                 n -= piece
             return True
+
+        def _hold(self, n):
+            """n more bytes held for the request (the reasoning its encrypted_content inflates to), charged to the server's
+            budget as its body is and released with it; past the budget an Overloaded (a 503), unless the request holds
+            all that is charged"""
+            if not self.server.bodies.charge(n, self.charged):
+                raise Overloaded(f"the server holds {self.server.bodies.cap >> 20} MB of request bodies and the reasoning "
+                                 "they inflate to at once (MK_MAX_INFLIGHT_MB): try again later")
+            self.charged += n
 
         def _read_chunked(self):
             """a Transfer-Encoding: chunked body (RFC 9112 7.1), decoded into a buffer of at most MK_MAX_BODY_MB (413 as
@@ -328,6 +337,8 @@ def make_handler(srv):
                         ms = (time.time() - t0) * 1e3
                         rlog(f"{path}: {out['input_tokens']:,} tok ({', '.join(what)}) in {ms:.0f} ms")
                     self._json(200, out)
+                except Overloaded as e:
+                    self._refuse(503, str(e), "unavailable_error", [("Retry-After", "5")])
                 except BadRequest as e:
                     self._bad(e, anth)
                 except DISCONNECTS:
@@ -343,6 +354,9 @@ def make_handler(srv):
             try:  # (an Anthropic / Responses body as a chat request before the engine's lock: a large one keeps no one waiting)
                 conv = (self._anthropic_chat(body) if route == "messages" else
                         self._responses_chat(body) if route == "responses" else None)
+            except Overloaded as e:  # (as a body that does not fit)
+                self._refuse(503, str(e), "unavailable_error", [("Retry-After", "5")])
+                return
             except Exception as e:
                 bad = isinstance(e, BadRequest)
                 CON.event("arrive", rid, route=route, waiting=False)
@@ -663,7 +677,7 @@ def make_handler(srv):
             notes = []
             if getattr(srv, "mid_system", None) is None:  # (the template's answer, once)
                 srv.mid_system = takes_mid_system(srv.template)
-            chat, info = responses_to_chat(body, notes, srv.mid_system)
+            chat, info = responses_to_chat(body, notes, srv.mid_system, self._hold)
             for key, msg in notes:
                 srv.warn_once(key, msg)
             return chat, info
@@ -739,7 +753,7 @@ def make_handler(srv):
 
             def open_item(item):
                 close()
-                st["open"] = {"index": len(st["items"]), "item": item, "text": ""}
+                st["open"] = {"index": len(st["items"]), "item": item, "text": []}  # (its pieces: joined in close())
                 st["items"].append(item)
                 event({"type": "response.output_item.added", "output_index": st["open"]["index"], "item": item})
 
@@ -747,7 +761,7 @@ def make_handler(srv):
                 o = st["open"]
                 if o is None:
                     return
-                item, text, at = o["item"], o["text"], where()
+                item, text, at = o["item"], "".join(o["text"]), where()
                 if item["type"] == "reasoning":
                     event({"type": "response.reasoning_text.done", **at, "content_index": 0, "text": text})
                     event({"type": "response.content_part.done", **at, "content_index": 0,
@@ -792,7 +806,7 @@ def make_handler(srv):
                         piece = t.rstrip()
                         st["ws"] = t[len(piece):]
                         if piece:
-                            st["open"]["text"] += piece
+                            st["open"]["text"].append(piece)
                             event({"type": "response.reasoning_text.delta", **where(), "content_index": 0, "delta": piece})
                     elif kind == "tool_call":  # (ToolCallParser's events: a call's start, then its arguments' JSON text)
                         if "id" in x:
@@ -802,7 +816,7 @@ def make_handler(srv):
                             open_item(item)
                         frag = x["function"].get("arguments")
                         if frag:
-                            st["open"]["text"] += frag
+                            st["open"]["text"].append(frag)
                             if st["open"]["item"]["type"] == "function_call":  # (a custom tool's input: at its end)
                                 event({"type": "response.function_call_arguments.delta", **where(), "delta": frag})
                     else:
@@ -810,7 +824,7 @@ def make_handler(srv):
                             open_item(responses_message("", "msg_" + uuid.uuid4().hex, "in_progress") | {"content": []})
                             event({"type": "response.content_part.added", **where(), "content_index": 0,
                                    "part": {"type": "output_text", "text": "", "annotations": [], "logprobs": []}})
-                        st["open"]["text"] += x
+                        st["open"]["text"].append(x)
                         event({"type": "response.output_text.delta", **where(), "content_index": 0, "delta": x,
                                "logprobs": []})
                 except DISCONNECTS:

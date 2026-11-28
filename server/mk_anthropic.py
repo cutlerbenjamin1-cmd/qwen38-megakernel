@@ -128,7 +128,7 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
             continue
         if not isinstance(content, list):
             raise BadRequest("message content: a string or an array of content blocks")
-        parts, calls, results, thinking = [], [], [], ""
+        parts, calls, results, thinking = [], [], [], []  # (thinking: its blocks' texts, joined below)
         for b in content:
             if not isinstance(b, dict):
                 raise BadRequest("message content: content blocks must be objects")
@@ -138,7 +138,7 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
             elif t == "image":
                 parts.append({"type": "image_url", "image_url": {"url": _anthropic_image(b.get("source"))}})
             elif t == "thinking":
-                thinking += str(b.get("thinking") or "")
+                thinking.append(str(b.get("thinking") or ""))
             elif t == "redacted_thinking":
                 pass
             elif t == "tool_use":
@@ -147,6 +147,9 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
             elif t == "tool_result":
                 results.append({"role": "tool", "tool_call_id": str(b.get("tool_use_id") or ""),
                                 "content": _tool_result(b.get("content"), notes)})
+                if b.get("is_error"):
+                    notes.append(("anthropic-tool-error", "Anthropic tool_result is_error is not passed to the model (the "
+                                  "chat template has no field for it, as in llama-server): the result's text is"))
             elif t == "document":
                 text = _anthropic_document(b, notes)
                 if text is not None:
@@ -154,6 +157,7 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
             else:  # (server tool blocks, search results, container uploads, ...)
                 _skipped_block(t, notes)
         msgs += results
+        thinking = "".join(thinking)
         if parts or calls or thinking:
             nm = {"role": role, "content": parts[0]["text"] if len(parts) == 1 and parts[0]["type"] == "text"
                   else (parts or "")}
