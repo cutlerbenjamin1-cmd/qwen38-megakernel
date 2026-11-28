@@ -587,6 +587,7 @@ struct MKEngine::Impl {
     std::atomic<int> pf_cancel{0};
     bool pf_cancelled = false;
     int pf_stop = 0; // (the position it stopped at)
+    bool pf_dirty = false; // MKEngine::prefill has begun to change the sequence's state (its error handler reads it)
     // MKEngine::prefill_progress (read from any thread): the batched part of the running prefill() covers positions
     // pf_from .. pf_to - 1; pf_run moves pf_pos past each chunk once the GPU finished it. Host counters only.
     std::atomic<int> pf_from{0}, pf_to{0}, pf_pos{0};

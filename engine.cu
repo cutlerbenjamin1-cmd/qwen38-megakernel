@@ -982,7 +982,8 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
 }
 
 int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact,
-                      const std::vector<MKImage> & images_in) {
+                      const std::vector<MKImage> & images_in) try {
+    p_->pf_dirty = false;
     struct PinClear { // (ck_pin's requests are for this call only, whatever happens to it)
         Impl * p;
         ~PinClear() { p->pin_req.clear(); }
@@ -1094,6 +1095,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     };
     p_->pcnt_clear(); // a new response: the penalties count its generated tokens only
     if (p_->fault_at && ++p_->fault_seen == p_->fault_at) p_->fault_now = true;
+    p_->pf_dirty = true;
     seq.insert(seq.end(), tokens.begin(), tokens.end());
     const bool dv_fresh = p_->dv_n == s0; // (after a reset, rewind or truncate: as a fresh prefill of seq[0, end) builds it)
     if (dv_fresh) {
@@ -1231,6 +1233,16 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     p_->slog_prompt(n0);
 #endif
     return c.out[0];
+} catch (const MKCancelled &) { // (the state is back where it was: stop_if_cancelled)
+    throw;
+} catch (const MKCudaError &) {
+    throw;
+} catch (const std::exception & e) {
+    // another failure (std::bad_alloc, a check in pf_run) once the sequence, the draft vocabulary, the image spans, the
+    // checkpoints or the device state began to change: the sequence is undefined as after a CUDA error, so it is reported
+    // as one (the C API then resets it, a slot call fails its slot); before that the call changed nothing
+    if (!p_->pf_dirty) throw;
+    throw MKCudaError(std::string("prefill stopped part way: ") + e.what() + " (the sequence needs a reset)");
 }
 
 void MKEngine::set_sampling(float temp, float top_p, int top_k, float min_p, unsigned long long seed) {
@@ -1303,6 +1315,7 @@ void MKEngine::truncate(int len) {
 }
 
 std::vector<int> MKEngine::score(const std::vector<int> & tokens) {
+    if (tokens.empty()) throw std::runtime_error("score: no tokens");
     if (tokens.size() + 8 > (size_t) p_->ctx) throw std::runtime_error("sequence exceeds context");
     check_ids(tokens, 0);
     reset();
@@ -1326,6 +1339,7 @@ std::vector<int> MKEngine::score(const std::vector<int> & tokens) {
         for (int k = 0; k < T; k++) pred.push_back(c.tgt[k]);
         i += T;
     }
+    reset(); // (as the batched branch: the launches moved the device's position, the sequence holds none of it)
     return pred;
 }
 
@@ -1421,6 +1435,11 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
         (stale_pcnt && (pen_pres != 0.f || pen_freq != 0.f)))
         throw std::runtime_error("step: the sequence was brought back (unpark / side_end) without the state this "
                                  "step reads (DeltaNet replay rows, the drafts' q', penalty counts): prefill first");
+    // a step continues where a prefill or step left the device: the sequence's last token at position c.n, not yet
+    // processed (truncate, rewind_to, reset and a cancelled prefill leave other positions until the next prefill)
+    if (seq.size() != (size_t) c.n + 1 || c.dn_c > c.n)
+        throw std::runtime_error("step: the sequence does not end where the device decodes next (a truncate, rewind, reset "
+                                 "or cancelled prefill since the last prefill or step): prefill first");
     // verify the previous launch's drafts, minus any that would put this launch's rows across an
     // attention-partition boundary (once per ATT_BUCKET positions; keeps greedy output depth-independent)
     // T >= 6 runs as one MAXT-row pass (padding rows): the whole n + 1 .. n + MAXT must lie in one partition, else at most 5
@@ -1476,8 +1495,9 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
 }
 
 std::vector<float> MKEngine::last_hidden() {
-    std::vector<float> h(D);
     const int pos = p_->hctl.dn_c - 1;
+    if (pos < 0) throw std::runtime_error("last_hidden: no position processed yet");
+    std::vector<float> h(D);
     p_->ck_wait_restore();
     CK(cudaMemcpy(h.data(), p_->hb.h_hist + (size_t) (pos % H_RING) * D, D * 4, cudaMemcpyDeviceToHost));
     return h;
