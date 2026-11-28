@@ -667,6 +667,7 @@ These are for measuring and checking, not for serving. Each one's usage text is 
 | `bench/suite/maxctx_client.py` (speed, needles and LongBench v2 at the full context) | `--ctx N` (the server's context; decides which items fit), `--label`, `--out`, `--url`, `--data`, `--gpu`, `--limit N` |
 | `bench/suite/score.py` (scores the question runs offline) | the clients' files, `--data DIR`, `--labels L ...`, `--exec-humaneval` (runs the model-written HumanEval code; without it HumanEval is not scored), `--timeout S` (per HumanEval task, default 15), `--out FILE` (default `scores.json` next to the first file) |
 | `bench/suite/summarize.py` (the published tables from the clients' files) | the clients' files (each one a session; a label in several files gets its best session per row), `--scores FILE ...`, `--col LABEL[=TITLE]` (repeatable), `--sub LABEL:KEY[,KEY]=OTHER` (rows of a column from another label), `--out FILE` |
+| `scripts/console_demo.py` (the server's full-screen console with made-up requests, on a terminal: no model, no GPU) | `--agents N` (the screen of `--agents N`: N requests at once), `--seconds S` (end after S seconds; default: at Ctrl+C), `--speed X` (time runs X times faster), `--die S` (after S seconds, end as the engine does on a stuck GPU: a line on stderr and `_exit`, the screen not closed) |
 
 The CUDA microbenchmarks in `bench/` are built by hand (`nvcc ...`, the line is at the top of each file; `attn_bench.cu`:
 `make bench/attn_bench`) and take these switches:
