@@ -18,6 +18,7 @@
 static void usage() {
     fprintf(stderr,
             "usage: llama_ref -m model.gguf (-f text ... --ref-out f | --kld ref [--ref-out f])\n"
+            "                 (several -f: their texts are read as one, so a sequence can span two files)\n"
             "                 [--chunk n]        (tokens per sequence when reading text, default 2048)\n"
             "                 [--max-chunks n]   (default: all)\n"
             "                 [--score-from i]   (first scored position of each sequence, default 0)\n"
