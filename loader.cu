@@ -1064,6 +1064,18 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // (Q3_K / IQ3_S: wv.cuh gemv_pairs_dp), the MTP block (solo and batched passes: gemv_pairs_any,
     // resid_any, rows16_any) after its re-quantisation also Q4_K / IQ4_XS. The loader above guarantees it for every file
     // it accepts; anything else is refused here rather than mis-read.
+    // Likewise every matrix in the wv layout must be of a type the wv phases decode (wv.cuh wv_tile_any, wv_tile_any_st,
+    // wv_ck_x16_any: Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS; ffn_down also Q3_K / IQ3_S; they read any other type as
+    // IQ4_XS), and the MTP block and lm_head are never in it (none).
+    auto wv_need = [&](const std::string & name, const Mat & m, bool fd, bool none) {
+        if (!m.fm) return;
+        const int t = m.type;
+        if (!none && (t == T_Q4K || t == T_Q5K || t == T_Q6K || t == T_Q8_0 || t == T_IQ4NL || t == T_IQ4X ||
+                      (fd && (t == T_Q3K || t == T_IQ3S))))
+            return;
+        throw std::runtime_error(name + " is " + tname(t) + " in the wv layout" +
+                                 (none ? ": its kernels do not read that layout" : ": no wv kernel reads it"));
+    };
     {
         auto dp4a_need = [&](const std::string & name, const Mat & m, bool mtp) {
             const int t = m.type;
@@ -1073,7 +1085,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         };
         for (int i = 0; i < (has_mtp ? NLA : NL); i++) {
             const LayerW & L = hw.L[i];
-            auto chk = [&](const char * r, const Mat & m) { dp4a_need(blk(i, r), m, i == NL); };
+            auto chk = [&](const char * r, const Mat & m) {
+                dp4a_need(blk(i, r), m, i == NL);
+                wv_need(blk(i, r), m, &m == &L.fd, i == NL);
+            };
             if (L.attn) {
                 chk("attn_q.weight", L.q);
                 chk("attn_k.weight", L.k);
@@ -1088,13 +1103,17 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             chk("ffn_up.weight", L.fu);
             chk("ffn_down.weight", L.fd);
         }
-        if (has_mtp) dp4a_need(blk(NL, "nextn.eh_proj.weight"), hw.eh, true);
+        if (has_mtp) {
+            dp4a_need(blk(NL, "nextn.eh_proj.weight"), hw.eh, true);
+            wv_need(blk(NL, "nextn.eh_proj.weight"), hw.eh, false, true);
+        }
     }
     hw.onorm = up_f32("output_norm.weight", D);
     hw.head = up_mat("output.weight", D, VOCAB);
     // Q8_0: some fine-tunes (~0.3 GB more than Q6_K); lm_head reads either type
     if (hw.head.type != T_Q6K && hw.head.type != T_Q8_0)
         throw std::runtime_error("output.weight is " + tname(hw.head.type) + ", the kernel needs Q6_K or Q8_0 (see README: the GGUF)");
+    wv_need("output.weight", hw.head, false, true); // (head_d is a copy of it)
     mem_mark("weights: eh, norms, lm_head");
     hw.head_d = hw.head;
     hw.draft_ids = nullptr;
