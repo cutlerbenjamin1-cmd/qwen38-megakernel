@@ -887,7 +887,9 @@ Preset F at 262,144 tokens: the 260,896-token prompt in 279 s, decode at that de
   fetched by `fetch.py`); without a server, `python3 bench/slots_bench.py <gguf> all` checks the engine's slots against
   each conversation alone and times them.
 - **Speed, CLI:** `python3 bench/bench.py mk --draft 4 -n 512 --draft-vocab draft_vocab_32k.bin --model <gguf>` (the
-  four chat prompts through the CLI; it runs the CLI's default KV cache, so at most 4 drafts); `bench/code_bench.py` and
+  four chat prompts through the CLI; it runs the CLI's default KV cache, so at most 4 drafts, and no exact reuse: not
+  the engine path the launchers serve, which the server benchmarks above measure; a CLI run of that path takes the
+  launchers' settings, [CONFIGURATION.md](CONFIGURATION.md#the-cli-qwen38_mk)); `bench/code_bench.py` and
   `bench/think_bench.py` are upstream's scripts; `bench/*.cu` are kernel microbenchmarks.
 - **Accuracy against llama.cpp:**
 
