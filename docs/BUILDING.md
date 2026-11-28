@@ -42,15 +42,16 @@ Get-Content SHA256SUMS.txt | ForEach-Object { $h, $f = -split $_; if (Test-Path 
 
 Anything but OK means the file is not the one released: download it again. The packages are not signed.
 
-The packages are made with `scripts/package_release.sh` (after `make`, against a llama.cpp built CPU-only and without
-`-march=native`, its source paths mapped so that its libraries do not name your folders: in the llama.cpp folder,
-`cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
--DGGML_OPENMP=OFF -DLLAMA_CURL=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
+The packages are made with `scripts/package_release.sh` (after `make RELEASE=1`, against a llama.cpp built CPU-only
+and without `-march=native`, its source paths mapped so that its libraries do not name your folders: in the llama.cpp
+folder, `cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON
+-DGGML_F16C=ON -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
 "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"`; it needs `patchelf`, which re-points the binaries at their own
-folder, and refuses a package in which a file names your home folder, this tree or the llama.cpp tree) and
-`scripts\package_release.ps1` (after `build.ps1`; it bundles the Visual C++ runtime from Visual Studio 2022's
-redistributable folder). Each writes its package's line into `SHA256SUMS.txt` in the output folder (both into the same
-file when they share it); upload it with the packages.
+folder, and refuses a package in which a file, or the engine's device code, names your home folder, this tree or the
+llama.cpp tree) and `scripts\package_release.ps1` (after `build.ps1 -Release`; it bundles the Visual C++ runtime from
+Visual Studio 2022's redistributable folder and makes the same checks, with `dumpbin` for the DLLs' imports). Both
+refuse a build that is not a release build and text files that are not the commit's. Each writes its package's line
+into `SHA256SUMS.txt` in the output folder (both into the same file when they share it); upload it with the packages.
 
 ## Requirements
 
@@ -105,7 +106,11 @@ Build settings:
 - **In active development, opt-in:** the deep pass (`-DMK_MAXD=16`) and int8 decode attention
   (`-DMK_ATT_I8=1`), alone or together: [EXPERIMENTAL.md](EXPERIMENTAL.md).
 - **Architecture:** `make` asks `nvidia-smi` for the first GPU's compute capability (sm_86 if it is missing); override
-  it with `ARCH=sm_89` or similar.
+  it with `ARCH=sm_89` (or `ARCH=89`) or similar.
+- **Release build:** `make RELEASE=1` (the packages') builds the engine's machine code only. The default build also
+  embeds the device code as PTX (63 MB, which the driver never compiles: the engine refuses a GPU its machine code
+  cannot run on) and `-lineinfo`'s line tables for profiling; both name this tree's files. The machine code is the
+  default build's (`cuobjdump -sass` of the two).
 - **Huge pages:** the Makefile sets `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, which lets ptxas's heap use transparent
   huge pages and runs it ~20% faster with the same machine code (glibc 2.35+; it needs THP in `madvise` or `always`
   mode, `/sys/kernel/mm/transparent_hugepage/enabled`; nothing changes where THP is off).
@@ -143,7 +148,8 @@ python -m venv .venv; .venv\Scripts\pip install -r requirements.txt
   to the outputs. It finds Visual Studio 2022 itself (vswhere) and sets up its environment.
 - **Parameters:** `-MkFlags` sets `MKFLAGS`; `-Targets engine|vision|tools` builds one part (`vision`
   needs no CUDA compile); `-Arch sm_86` overrides the GPU architecture (default: the first GPU's); `-Llama` points at
-  another llama.cpp build; `-Cuda` at the toolkit. An engine object that is newer than the sources and was built with
+  another llama.cpp build; `-Cuda` at the toolkit; `-Release` is the packages' build (as `make RELEASE=1`, and source
+  file names without this folder or llama.cpp's). An engine object that is newer than the sources and was built with
   the same flags is reused.
 - **The Windows-only files** are `compat_win32.h` / `.cpp` and `vision/win32.h` / `.cpp` (POSIX / Win32 shims); the
   Linux build does not compile them.
