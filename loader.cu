@@ -858,9 +858,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             fprintf(stderr, "[mk] MK_RESERVE_EARLY: stack limit %zu B per thread (mk_cycle's frame %zu B), kernel loads before the KV cache\n",
                     stack_res, (size_t) fa.localSizeBytes);
     }
-    upl.start(!(getenv("MK_LOAD_ASYNC") && atoi(getenv("MK_LOAD_ASYNC")) == 0));
+    upl.start(!(getenv("MK_LOAD_ASYNC") && atoi(getenv("MK_LOAD_ASYNC")) == 0), cuda_dev);
     // token_embd's mapped pinned table (0.7 GB: ~0.8 s under WSL2) allocated by a helper thread while the weights load
-    // (MK_LOAD_PINBG=0: at its turn)
+    // (MK_LOAD_PINBG=0: at its turn). The thread selects the engine's device first: a new thread's current device is 0.
     const bool embd_dev = getenv("MK_EMBD_DEVICE") && getenv("MK_EMBD_DEVICE")[0] == '1';
     Joiner embd_th;
     cudaError_t embd_err = cudaSuccess;
@@ -868,7 +868,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     const size_t embd_nb = file.get("token_embd.weight", {(uint64_t) D, (uint64_t) VOCAB}).nbytes; // (rows are read by token id)
     auto embd_alloc = [&] {
         const auto t0 = lclk::now();
-        embd_err = cudaHostAlloc(&embd_host, embd_nb, cudaHostAllocMapped | cudaHostAllocWriteCombined);
+        embd_err = cudaSetDevice(cuda_dev);
+        if (embd_err == cudaSuccess) embd_err = cudaHostAlloc(&embd_host, embd_nb, cudaHostAllocMapped | cudaHostAllocWriteCombined);
         embd_pin_s = lsec(t0);
     };
     if (!embd_dev && !(getenv("MK_LOAD_PINBG") && atoi(getenv("MK_LOAD_PINBG")) == 0)) embd_th.t = std::thread(embd_alloc);

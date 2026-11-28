@@ -315,11 +315,13 @@ struct Uploader {
     double busy_s = 0; // time spent in the copies (worker or caller)
     size_t bytes = 0;
     double wd_s = 0; // watchdog (MK_WATCHDOG): a wait that sees no copy finish for wd_s seconds ends the process (0: off)
-    void start(bool want_async) {
+    // dev: the engine's device (the worker selects it: a new thread's current device is 0, and a kernel launch into a
+    // stream of another device fails)
+    void start(bool want_async, int dev) {
         if (!want_async) return;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         async = true;
-        th = std::thread([this] { run(); });
+        th = std::thread([this, dev] { run(dev); });
     }
     void raise() {
         if (err != cudaSuccess) mk_cuda_fail(err, "weight upload (cudaMemcpyAsync)", __FILE__, __LINE__);
@@ -423,7 +425,11 @@ struct Uploader {
         st = nullptr;
     }
     ~Uploader() { halt(); }
-    void run() {
+    void run(int dev) {
+        if (const cudaError_t e = cudaSetDevice(dev); e != cudaSuccess) { // (raised in the caller's thread, as a failed copy)
+            std::lock_guard<std::mutex> l(mu);
+            err = e;
+        }
         for (;;) {
             Job j;
             {
