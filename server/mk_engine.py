@@ -8,12 +8,21 @@ import threading
 
 from mk_errors import ContextOverflow, PrefillCancelled
 
+# a -DMK_MAXD definition in the build's flags (nvcc's -D NAME=VALUE or -DNAME=VALUE; a C integer: decimal, hex, octal)
+MAXD_FLAG = re.compile(r"-D\s*MK_MAXD=(0[xX][0-9a-fA-F]+|\d+)(?![\w.])")
+
 
 def reply_reserve(build):
     """the positions a reply leaves free at the context's end (ContextOverflow.RESERVE) for a library's build (mk_build_info):
-    the engine steps while n + MAXD + 2 < ctx, MAXD the verify pass's rows, 8, or 16 in a -DMK_MAXD=16 build"""
-    m = re.search(r"-DMK_MAXD=(\d+)", str(build.get("flags", "")) if isinstance(build, dict) else "")
-    return max(ContextOverflow.RESERVE, int(m.group(1)) + 3) if m else ContextOverflow.RESERVE
+    the engine steps while n + MAXD + 2 < ctx, MAXD the verify pass's rows, 8, or 16 in a -DMK_MAXD=16 build (the last
+    definition in the flags counts, as for the compiler; build info that is not JSON is searched as text)"""
+    text = (build.get("flags", build.get("raw", "")) if isinstance(build, dict) else "")
+    found = MAXD_FLAG.findall(str(text))
+    if not found:
+        return ContextOverflow.RESERVE
+    v = found[-1]
+    maxd = int(v, 16) if v[:2] in ("0x", "0X") else int(v, 8) if len(v) > 1 and v[0] == "0" else int(v)
+    return max(ContextOverflow.RESERVE, maxd + 3)
 
 
 def c_ints(values):

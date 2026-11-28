@@ -1488,6 +1488,13 @@ class ReplyReserveTests(_HttpCase):
         rr = self.mk.reply_reserve
         self.assertEqual([rr(None), rr({"raw": "x"}), rr({"flags": "unknown"}), rr({"flags": "-DMK_SPEC_LOG=1"}),
                           rr({"flags": "-DMK_MAXD=8"}), rr({"flags": "-DMK_MAXD=16 -DMK_ATT_I8=1"})], [16, 16, 16, 16, 16, 19])
+        # the compiler's spellings of the definition: -D NAME=VALUE, hex and octal values, the last definition counts;
+        # build info that is not JSON (MKFLAGS with a quote) is searched as text; a value that is not an integer is none
+        self.assertEqual([rr({"flags": "-D MK_MAXD=16"}), rr({"flags": "-DMK_MAXD=0x10"}), rr({"flags": "-DMK_MAXD=020"}),
+                          rr({"flags": "-DMK_MAXD=16 -DMK_MAXD=8"}), rr({"flags": "-DMK_MAXD=8 -DMK_MAXD=16"}),
+                          rr({"raw": '{"commit": "x", "flags": "-DMK_MAXD=16 -DMK_TAG="a""}'}),
+                          rr({"flags": "-DMK_MAXD=16x"}), rr({"flags": "-DMK_MAXD=1.5"}), rr({"flags": "-DMK_MAXD_X=16"})],
+                         [19, 19, 19, 16, 19, 19, 16, 16, 16])
         CO = self.mk.ContextOverflow
         self.addCleanup(setattr, CO, "RESERVE", CO.RESERVE)
         args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=4096, draft=4, draft_vocab=None, kv="q8",
