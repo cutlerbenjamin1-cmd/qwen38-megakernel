@@ -39,9 +39,10 @@ all: qwen38_mk libqwen38mk.so tools/vocab_freq tools/llama_ref $(if $(wildcard $
 
 # CPU vision encoder (no CUDA, no GPU memory) for server/mk_server.py --mmproj: vision/mk_vision.cpp (C API, image
 # decoding, libmtmd backend) + on x86-64 vision/vit_cpu.cpp (the AVX2 / FMA backend, compiled for x86-64-v3 in its
-# own object so that the library still loads on older CPUs, which then use libmtmd; -ffp-contract=off keeps the
-# preprocessing's arithmetic exactly llama.cpp's). Built when llama.cpp's build has libmtmd (LLAMA_BUILD_TOOLS, its
-# default); `make vision` builds it explicitly.
+# own object so that the library still loads on older CPUs, which then use libmtmd; -mtune=znver3 only schedules its
+# instructions for Zen 3, any x86-64-v3 CPU runs them; -ffp-contract=off keeps the preprocessing's arithmetic exactly
+# llama.cpp's). Built when llama.cpp's build has libmtmd (LLAMA_BUILD_TOOLS, its default); `make vision` builds it
+# explicitly.
 vision: libqwen38vision.so tools/mkv_cli tools/vision_ref
 VISION_INC = -I$(LLAMA)/include -I$(LLAMA)/ggml/include -I$(LLAMA)/tools/mtmd -I$(LLAMA)/vendor $(LLAMA_MAP)
 VISION_LIBS = -L$(LLAMA)/build/bin -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,$(abspath $(LLAMA)/build/bin)
@@ -74,6 +75,9 @@ tools/vision_ref: tools/vision_ref.cpp logit_stats.h
 # the engine's compile flags, rewritten only when they change: another MKFLAGS or ARCH rebuilds the engine's objects
 build/nvflags: FORCE
 	@mkdir -p build
+	@v=$$($(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\),.*/\1 \2/p'); set -- $$v; \
+		[ $$# != 2 ] || [ $$1 -gt 13 ] || { [ $$1 = 13 ] && [ $$2 -ge 2 ]; } || \
+		echo "warning: $(NVCC) is CUDA $$1.$$2; the engine is built and tested with CUDA 13.2 (docs/BUILDING.md)" >&2
 	@echo '$(NVCC) $(NVFLAGS)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
@@ -97,7 +101,7 @@ qwen38_mk: qwen38_mk.o $(HOST_OBJ) main.cu logit_stats.h
 build/mk_build_info.h: FORCE
 	@mkdir -p build
 	@printf '#define MK_BUILD_COMMIT "%s"\n#define MK_BUILD_FLAGS "%s"\n' \
-		"$$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)$$(git diff --quiet HEAD -- 2>/dev/null || echo -dirty)" \
+		"$$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)$$(git rev-parse -q --verify HEAD > /dev/null 2>&1 && ! git diff --quiet HEAD -- 2>/dev/null && echo -dirty)" \
 		"$(strip $(MKFLAGS))" > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
@@ -183,3 +187,5 @@ clean:
 		bench/wvgemm_bench bench/dattn_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv
 
 .PHONY: all vision clean exactness check gate FORCE
+# a recipe that fails after writing to its target leaves no half-made file that the next make would take as built
+.DELETE_ON_ERROR:
