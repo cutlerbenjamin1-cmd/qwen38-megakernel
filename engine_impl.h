@@ -790,7 +790,8 @@ struct MKEngine::Impl {
     void st_name(const std::vector<int> & head, std::string & path, std::string & key);
     // the device regions of the state after a batched prefill of 0 .. hend - 1 (pointer, bytes), in file order
     std::vector<std::pair<char *, size_t>> st_regions(int hend);
-    // file: magic "MKSTATE1" | u64 key bytes | key | u64 hend | u64 regions | u64 bytes of each region | the regions' bytes
+    // file: magic "MKSTATE2" | u64 key bytes | key | u64 hend | u64 regions | u64 bytes of each region | the regions' bytes |
+    // u64 checksum of the regions' bytes (verified before any reaches the device; written durably before the rename)
     void st_save(const std::string & path, const std::string & key, int hend);
     bool st_load(const std::string & path, const std::string & key, int hend);
     // ---- conversation state in host memory (MKEngine::side_begin / park) ----
