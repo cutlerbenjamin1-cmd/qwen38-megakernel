@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Decode-speed benchmark: llama.cpp llama-server (open-jet launch flags) vs the megakernel.
 
-Both engines get the identical chat-templated prompt and greedy sampling, so their outputs
-can be compared token for token.
+Both engines get the identical chat-templated prompt and greedy sampling. The sides differ in more than the
+engine: the CLI runs its default KV cache (fp16 at the default --ctx 8192) and llama-server q8_0, each CLI
+prompt is a process of its own (a model load each), and neither side warms up first, so the outputs need
+not match token for token.
 
   python3 bench/bench.py llama --spec 2      # llama-server with MTP (open-jet default)
   python3 bench/bench.py llama --spec 0      # llama-server without speculation

@@ -73,7 +73,7 @@ class Eng:
     def tokenize(self, text):
         b = text.encode()
         out = (ctypes.c_int * (len(b) + 16))()
-        return list(out[:self.L.mk_tokenize(self.h, b, len(b), out, len(b) + 16)])
+        return list(out[:self.check(self.L.mk_tokenize(self.h, b, len(b), out, len(b) + 16), "mk_tokenize")])
 
     def slots_open(self, n, ctx):
         return self.check(self.L.mk_slots_open2(self.h, n, ctx, 0), "mk_slots_open2")
