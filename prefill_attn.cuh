@@ -1,7 +1,8 @@
 // Prefill attention kernels.  Included from prefill.cuh inside qwen38_mk.cu's anonymous namespace (and by the
 // standalone microbenchmark bench/attn_bench.cu with a minimal environment).  Uses NH, NKV, HD, VD,
-// cB (kc, vc, ksc, vsc, ctx), cP (qh, y2), cp_async16, mma16816 and pf:: cpa_commit, cpa_wait,
-// ldsm_x4, hmma16, hmma16z, u2h.
+// cB (kc, vc: the fp16 cache; ctx), qwen38_mk.cu's KV helpers (kv_src, kv_tile_src, kv_fmt, kv_ws, kv_wsm,
+// kv_ring_tile, kv_rows_expand, kv_tile_expand, kv_spread4, kv_hi, kv_hi4), cP (qh, y2, wsrow), cp_async16,
+// mma16816 and pf:: cpa_commit, cpa_wait, ldsm_x4, hmma16, hmma16z, u2h.
 
 // ------------------------------------------------------------------------------------------
 // pk_attn2: causal flash attention over the cache for the chunk's queries, S = Q K^T on fp16 tensor cores.
@@ -19,7 +20,7 @@
 // Work units: blockIdx.x < nfull: item blockIdx.x (q tile fastest, then kv head), all tiles, final output.
 // Units beyond nfull split each remaining item into S tile ranges whose partial (o, m, l) go to `part`
 // and are merged by pk_attn2_comb: the last wave of equal-sized items is otherwise mostly idle.
-// Microbenchmark: bench/attn_bench.cu.
+// (No bench runs pk_attn2 itself: bench/attn_bench.cu runs pk_attn9, whose split partials pk_attn2_comb merges too.)
 constexpr int A2_XCH = 6 * 32 * (2 * 8 + 2 * 16 + 8); // per head pair: maxima, P fragments, partial sums
 constexpr int A2_SMEM = (6 * A2_Q + 2 * A2_K) * A2_LD * 2 + A2_XCH;
 static_assert(A2_SMEM <= 99 * 1024, "pk_attn2 shared memory");
@@ -344,7 +345,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn2(int T, int n0, int slot, in
         }
     } else {
         float * pp = part + (size_t) (blockIdx.x - nfull) * A2_PART;
-        const int r0 = hq * A2_Q + g8;
+        const int r0 = hq * A2_Q + g8; // (the row in the partial slot; the parameter r0 is not used on this path)
 #pragma unroll
         for (int j = 0; j < 16; j++) {
             const int d = 128 * hf + 8 * j + 2 * t4;
@@ -400,7 +401,8 @@ __global__ void __launch_bounds__(256) pk_attn2_comb(int T, int nfull, int S, co
 // go through a register into an fp32 [block][position] table.  V(it + 1) is converted to fp16 during tile it into
 // the other half of a double-buffered fp16 V tile, so there is one block barrier per tile (pk_attn2: two).
 // Not exact (Q quantization; no measurable KLD change).  Same work units, split and partials as pk_attn2
-// (pk_attn2_comb merges; partials carry m in natural-log units).  Microbenchmark: bench/attn_bench.cu.
+// (pk_attn2_comb merges; partials carry m in natural-log units) in the non-EXA forms; the EXA forms (MK_EXACT) split
+// by absolute segments instead (EXA, below).  Microbenchmark: bench/attn_bench.cu.
 constexpr int A8_NS = 3;             // ring stages (tile it + 1 must have landed at tile it's barrier)
 constexpr int A8_KLD = HD + 16;      // int8 K row stride (bytes): the 8 rows of an ldmatrix hit distinct banks
 constexpr int A8_KB = A2_K * A8_KLD; // K tile
@@ -681,6 +683,8 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     // Per tile (kv_src): the slot's main buffer (K q8 or q4..q7, expanded to int8 in its stage by kv_tile_expand during the
     // previous tile; V q8 or q4..q7, converted to fp16 by a9_cv) or, with MK_KV_WIN, the q8 ring for tiles at positions
     // >= wsr. kbt(it) / vbt(it) = the K / V format of tile it.
+    // (without MK_EXACT every row takes the chunk end's window start: the chunk's first rows keep up to T fewer of their
+    // latest positions at 8 bits than their own window, CONFIGURATION.md's window section)
     const int wsr = kv_ws(cP.wsrow ? pmax + 1 : n0 + T), wsm = kv_wsm(wsr); // (MK_EXACT: per query tile, see PBufs)
     const KvFmt kf = kv_fmt(slot); // per-slot formats once; per tile one compare of the tile index (kv_ring_tile)
     const int itr_k = kv_ring_tile(kf.kr, wsr, 0, A2_K), itr_v = kv_ring_tile(kf.vr, wsr, 0, A2_K);
@@ -713,6 +717,9 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     const int itm = min(itr_k, itr_v), itf = min(itm, (pmax + 1) / A2_K);
     constexpr bool A9_HK = VB != 0 && (KB != 0 || !KLOW); // compile-time main formats
     constexpr int A9_NSL = (KB && VB) ? 2 : 3;
+    // (every chunk of a tile has a slot: the compile-time formats' chunks, at most q8 / q8's for the run-time ones)
+    static_assert(A2_K * (2 * (KB && VB ? (KLOW ? KB : 8) : 8) + 2 * (KB && VB ? VB : 8) + 2) <= A9_NSL * A2_NT,
+                  "pk_attn9: a tile has more 16-B copy chunks than the fast copy plan's A9_NSL per thread");
     const char * cps[A9_NSL];
     int cpi[A9_NSL];
     unsigned cpd[A9_NSL];
@@ -1204,7 +1211,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     } else {
         float * pp = !EXA ? part + (size_t) (blockIdx.x - nfull) * A2_PART
                           : ex_base + (size_t) (ex_role == 1 ? 0 : 1 + (it1 - 1) / segt - ex_h) * A2_PART;
-        const int r0 = hq * A2_Q + g8;
+        const int r0 = hq * A2_Q + g8; // (the row in the partial slot; the parameter r0 is not used on this path)
 #pragma unroll
         for (int j = 0; j < 16; j++) {
             const int d = 128 * hf + 8 * j + 2 * t4;

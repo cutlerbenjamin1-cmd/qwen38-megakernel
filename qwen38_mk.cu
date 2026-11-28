@@ -5,9 +5,10 @@
 // One kernel launch executes an entire speculative decoding cycle:
 //   main forward over T = 1 + n_draft tokens  ->  lm_head + greedy verify on device
 //   -> MTP catch-up rows  ->  n_draft MTP draft steps.
-// Phases inside the launch are separated by a software grid barrier.  Weights stay in their
-// GGUF k-quant encodings (Q6_K / Q8_0 are re-laid-out for aligned loads, values unchanged)
-// and are streamed once per cycle with int8 dp4a dot products against q8 activations.
+// Phases inside the launch are separated by a software grid barrier.  Weights keep their GGUF
+// quantised values and are streamed once per cycle against q8 activations: the main pass's matrices
+// on a load-time layout through int8 tensor-core GEMMs (wv.cuh), the hybrid Q3_K / IQ3_S matrices
+// (all but ffn_down), the MTP block and the output head through int8 dp4a dot products.
 //
 // Gated-DeltaNet rollback after rejected drafts is done by lazy replay: the committed state
 // only ever includes surely-accepted tokens; accepted drafts are replayed from a small ring
@@ -121,11 +122,6 @@ __device__ __forceinline__ void pf_block(const void * p, int bytes) {
 __device__ __forceinline__ float4 ldw4f(const float * p) {
     int4 r = ldw4(p);
     return make_float4(__int_as_float(r.x), __int_as_float(r.y), __int_as_float(r.z), __int_as_float(r.w));
-}
-__device__ __forceinline__ unsigned short ldwu16(const void * p) {
-    unsigned short r;
-    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(r) : "l"(p));
-    return r;
 }
 
 __device__ __forceinline__ float wsum(float v) {
@@ -639,6 +635,9 @@ __device__ __forceinline__ void rows_q4k(const uint8_t * const (&rp)[R], const S
     }
 }
 
+// (rows_q5k, rows_iq4nl: no engine instance, every main-layer Q5_K / IQ4_NL matrix is in the wv layout and the MTP
+// block's are re-quantised to Q4_K; bench/wvgemm_bench.cu's dp4a reference through wv_ref.cuh, and
+// tests/test_quant_layouts.py transcribes them)
 template <int T, int IT, int R, int XP = 0>
 __device__ __forceinline__ void rows_q5k(const uint8_t * const (&rp)[R], const SX & s, float (&acc)[R][T]) {
     const int lane = threadIdx.x & 31;
@@ -817,7 +816,7 @@ __device__ __forceinline__ void rows_iq4x(const uint8_t * const (&rp)[R], const 
 // IQ4_NL re-laid-out at load into 144-byte blocks of 256 weights (repack_iq4nl): the fp16 scales d of the eight
 // 32-weight blocks, then the 128 index bytes in Q4_K order (as IQ4_XS).  A weight is d * kvalues_iq4nl[index].
 // Same integer products and the same float arithmetic (accR with zero mins) as a Q8_0 re-encode of these tensors,
-// so the results are bit-identical to it at 0.53x the bytes.
+// so the results are bit-identical to it at 0.53x the bytes (no engine instance: see rows_q5k).
 template <int T, int IT, int R, int XP = 0>
 __device__ __forceinline__ void rows_iq4nl(const uint8_t * const (&rp)[R], const SX & s, float (&acc)[R][T]) {
     const int lane = threadIdx.x & 31;
@@ -1005,9 +1004,10 @@ __device__ __noinline__ void gemv_pairs(const Mat m, int lo, int hi, Out out) {
 }
 
 // Runtime dispatch on a matrix's type (uniform across the grid). Every main-layer matrix of Q4_K, Q5_K, Q8_0, IQ4_NL,
-// IQ4_XS and Q6_K is in the wv layout and the MTP block is re-quantised to Q4_K, so these read the
-// hybrid types and the MTP block only; the loader refuses any matrix they would not read. Plain switches: a capturing
-// lambda would take the address of the caller's locals and push them to local memory.
+// IQ4_XS and Q6_K is in the wv layout and the MTP block's wider types are re-quantised to Q4_K (its Q3_K / IQ3_S /
+// IQ4_XS stay as stored), so these read the hybrid types and the MTP block only; the loader refuses any matrix they
+// would not read. Plain switches: a capturing lambda would take the address of the caller's locals and push them to
+// local memory.
 // (mk_cycle's stack frame is the deepest call chain incl. the callees' spills: a spilling GEMV instantiation of any
 // type raises the local memory of the whole kernel, ~0.12 MiB per byte. A second out-of-line switch for part of the
 // types raises it, 816 -> 1232 B.)
@@ -1046,12 +1046,6 @@ __device__ __forceinline__ void q16_store(const QBuf & q, int t, int c, float v,
         reinterpret_cast<__half *>(q.meta + gi)[part] = __float2half_rn(d);
         reinterpret_cast<short *>(q.meta + gi)[2 + part] = (short) qs;
     }
-}
-
-template <int T>
-__device__ __forceinline__ void wsum_all(float (&a)[T]) {
-#pragma unroll
-    for (int t = 0; t < T; t++) a[t] = wsum(a[t]);
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1131,15 +1125,6 @@ __device__ __noinline__ void embed_row_other(int tok, float * se, uint8_t * stag
         stage_embd_bytes((size_t) tok * embd_rb<T_Q8_0>(), embd_rb<T_Q8_0>(), stage);
         for (int e = threadIdx.x; e < D; e += NT) se[e] = dequant_q80_e(stage, e);
     }
-}
-
-// token_embd row -> shared memory in one coalesced read: the table is in mapped host memory, where
-// every dependent access pays a PCIe round trip
-__device__ __forceinline__ const uint8_t * stage_embd_row(int tok, uint8_t * dst) {
-    if (threadIdx.x < EMBD_RB / 16)
-        reinterpret_cast<uint4 *>(dst)[threadIdx.x] = reinterpret_cast<const uint4 *>(cW.embd + (size_t) tok * EMBD_RB)[threadIdx.x];
-    __syncthreads();
-    return dst;
 }
 
 // token embedding rows -> x, plus quantised attn_norm input for layer 0.  Block s of row t handles the 16 units of
@@ -1444,16 +1429,6 @@ __device__ __forceinline__ void store_lane_t(float * base, int stride, int idx, 
 #pragma unroll
     for (int t = 0; t < T; t++)
         if (lane == t) base[t * stride + idx] = a[t];
-}
-
-// a[k][t] -> base[t * stride + idx + k]
-template <int T>
-__device__ __forceinline__ void store_pair_t(float * base, int stride, int idx, const float (&a)[2][T]) {
-    const int lane = threadIdx.x & 31;
-    const float * s_rs = misc(nullptr);
-#pragma unroll
-    for (int t = 0; t < T; t++)
-        if ((lane >> 1) == t) base[t * stride + idx + (lane & 1)] = ((lane & 1) ? a[1][t] : a[0][t]) * s_rs[t];
 }
 
 // One store functor type for every gemv_pairs call site. A lambda per site would make one gemv_pairs instance per
@@ -3267,18 +3242,15 @@ constexpr int AQX_CP = 2, AQX_VH = 2;
 // biased bytes (n = q + 2^(bits-1), the scale unchanged; which warps expand and convert which tile in which interval:
 // the MIX ring prologue below), so the MMA path is the q8 one for every tile and the partials equal attn_core_t's for
 // every MK_KV format.
-// T >= 6 (both forms): 6 T > 32 query rows do not fit shared memory, so the items run twice, over query
-// heads 0-2 and 3-5 of each kv head (HG = 3, partial rows ho T ..); the second pass re-reads K / V (MIX: and re-expands
-// the low-bit tiles) and skips the K / V store (the first pass of the same item, in the same block, wrote those rows, the
-// MK_KV_WIN ring's q8 copies included). Per-row arithmetic is unchanged.
+// T <= 5 (6 T <= 32 query rows: one 32-row softmax tile; attn_core runs T > 5 on attn_core_w48).
 // I8 (attn_core_q8i, all-q8 slots with MK_ATT_I8): int8 q rows (sQ's place) and S = aq_i8_s; the fp16 form's copy
 // schedule (copies issued early by the S warps are slower).
 template <int T, bool MIX = false, bool I8 = false>
 __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n, int b0 = 0) { // b0: att_rank
     static_assert(!(MIX && I8), "int8 Q.K^T: all-q8 slots only");
     uint8_t * const sm = smem;
-    constexpr int HG = T > 5 ? 3 : 6; // query heads per pass
-    constexpr int R = HG * T;
+    static_assert(T <= 5, "attn_core_q8_t: T <= 5 (attn_core_w48 above)");
+    constexpr int R = 6 * T;
     constexpr int MT = (R + 15) / 16; // 16-row MMA tiles of query rows
     constexpr int TP = ATP;
     constexpr int LDH = HD + 8;
@@ -3313,7 +3285,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
     const int wsr = MIX ? kv_ws(L_ctx) : 0, wsm = MIX ? kv_wsm(wsr) : 0;
     const KvFmt kf = MIX ? kv_fmt(slot) : KvFmt{8, 8, 0, 0}; // per-slot formats, once per launch (kv_ring_tile per item)
 
-    for (int ho = 0; ho < 6; ho += HG) // (T <= 5: one pass, ho = 0)
     for (int item = att_rank(b0); item < NKV * nch; item += gridDim.x) {
         const int g = item / nch, c = item % nch;
         int c0, c1;
@@ -3419,7 +3390,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
         for (int k2 = 0; k2 < 2; k2++) {
             if (k2 >= MT) continue;
             const int r = min(warp + 16 * k2, R - 1);
-            load8(qb + (r % T) * QG + (g * 6 + ho + r / T) * 512 + lane * 8, qv[k2]);
+            load8(qb + (r % T) * QG + (g * 6 + r / T) * 512 + lane * 8, qv[k2]);
         }
         load8_ro(W.qn + lane * 8, qw);
         constexpr bool RT1 = 16 % T == 0; // (attn_core_t's: one RoPE row per warp; k2 >= MT: rows no MMA tile reads)
@@ -3476,7 +3447,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 }
             }
         }
-        const int pn0 = max(c0, n), np = ho ? 0 : min(c1, n + T) - pn0; // (the first head-group pass stores)
+        const int pn0 = max(c0, n), np = min(c1, n + T) - pn0;
         for (int j = NW - 1 - warp; j < 2 * np; j += NW) { // attn_core_t's K / V row jobs
             const bool vr = j >= np;
             const int pp = pn0 + (vr ? j - np : j), t = pp - n;
@@ -3800,18 +3771,18 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             for (int i = 0; i < MT; i++) {
                 const int r0 = 16 * i + g8, d0 = 32 * wn + 8 * tig;
                 if (r0 < R) {
-                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + ho * T + r0) * 256 + d0);
+                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + r0) * 256 + d0);
                     o[0] = make_float4(acc[i][0][0], acc[i][1][0], acc[i][2][0], acc[i][3][0]);
                     o[1] = make_float4(acc[i][0][1], acc[i][1][1], acc[i][2][1], acc[i][3][1]);
                 }
                 if (r0 + 8 < R) {
-                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + ho * T + r0 + 8) * 256 + d0);
+                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + r0 + 8) * 256 + d0);
                     o[0] = make_float4(acc[i][0][2], acc[i][1][2], acc[i][2][2], acc[i][3][2]);
                     o[1] = make_float4(acc[i][0][3], acc[i][1][3], acc[i][2][3], acc[i][3][3]);
                 }
             }
         }
-        if (tid < R) cB.aml[item * AR + ho * T + tid] = make_float2(sM(tid), sL(tid));
+        if (tid < R) cB.aml[item * AR + tid] = make_float2(sM(tid), sL(tid));
         __syncthreads();
     }
 }
@@ -3839,7 +3810,7 @@ __device__ __noinline__ void attn_core_ti(const LayerW & W, int slot, int n, int
 #endif
 
 // T >= 6: decode attention over all R = 6 T <= 48 query rows of a kv head in ONE pass, so K / V are read
-// once (attn_core_q8_t's two head-group passes read them twice). Shared memory: 48-row sQ, sS,
+// once (32-row tiles would need two passes over query heads 0-2 / 3-5, each reading them). Shared memory: 48-row sQ, sS,
 // sP, 3 K and 3 V stages (99,072 B): V(t) is issued in interval t (not t - 1), lands by the end of t + 1, read in t + 2. MIX:
 // attn_core_q8_t's two warp groups in the same stages, the low-bit tiles expanded in place to the biased bytes the MIX
 // conversions take (xm / sub; the schedule: the MIX ring prologue below). The softmax warps take 12 rows each (two
@@ -4775,7 +4746,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             if (LSE && r < nq4) { // (rows come in pairs and nq4 is even)
                 rp[0] = cW.dq4 + (size_t) r * DQ4_RB;
                 rp[1] = rp[0] + DQ4_RB;
-                rows_t<TL, 5, 2, T_Q4K>(rp, dp, sx, a);
+                rows_t<TL, 5, 2, T_Q4K>(rp, dp, sx, a); // (dp unset: rows_q4k reads no scale stream)
             } else {
                 rp[0] = head.w + (size_t) p0 * head.rb;
                 rp[1] = head.w + (size_t) p1 * head.rb;
@@ -5099,11 +5070,13 @@ __device__ __forceinline__ float urand(unsigned long long seed, unsigned long lo
 // independent of everything that decided its prefix: exact as is.
 
 // sampling distribution over one row's candidates (descending), llama.cpp order: top_k, top_p, min_p,
-// temperature; returns the number kept, p[0..K) normalised
+// temperature; returns the number kept, p[0..K) normalised. 0 when the best logit is not finite (an unfilled list: no
+// finite logit; +inf: an overflow): the row has no distribution and p is not written
 __device__ int cand_probs(const float2 * c, const Launch & P, float (&p)[TOPK_MAX]) {
     int K = P.top_k > 0 ? min(P.top_k, TOPK_MAX) : TOPK_MAX;
     while (K > 1 && !(c[K - 1].x > -INFINITY)) K--;
     const float mx = c[0].x;
+    if (!(fabsf(mx) < INFINITY)) return 0;
     float s = 0.f;
     for (int j = 0; j < K; j++) s += (p[j] = expf(c[j].x - mx));
     if (P.top_p < 1.0f) {
@@ -5156,10 +5129,16 @@ __device__ __forceinline__ float dq_prob(const float2 * q, int id) {
 
 // Sampled draft (single thread): q' = the sampling distribution (top_k, top_p, min_p, temp) of the draft
 // head's top logits src; writes q' to dst as (prob, token id) terminated by (0, -1) (dst may alias src) and
-// draws the draft from it with its own random stream, keyed by the draft's absolute position.
+// draws the draft from it with its own random stream, keyed by the draft's absolute position. A draft head without a
+// finite best logit proposes token 0 with q'(0) = 1: a point mass, verified as any q' (accepted with probability p(0)).
 __device__ __forceinline__ int draft_sample(const Launch & P, const float2 * src, float2 * dst, unsigned long long pos) {
     float p[TOPK_MAX];
     const int K = cand_probs(src, P, p);
+    if (K == 0) {
+        dst[0] = make_float2(1.f, __int_as_float(0));
+        dst[1] = make_float2(0.f, __int_as_float(-1));
+        return 0;
+    }
     float x = urand(P.seed ^ 0xD1B54A32D192ED03ull, pos);
     int pick = -1, last = __float_as_int(src[0].y);
     for (int j = 0; j < K; j++) {
@@ -5175,9 +5154,9 @@ __device__ __forceinline__ int draft_sample(const Launch & P, const float2 * src
     return pick >= 0 ? pick : last;
 }
 
-// draft_sample out of line, the launch's sampling fields as values (as sample_targets_ol). Inlined into the five
-// mtp_pass<R>, cicc unrolls its candidate loops and keeps the 32 p[j] in registers, ptxas spills them, and the five
-// spill blocks take disjoint slots of the stack frame (5 x 128 B above the MTP chain)
+// draft_sample out of line, the launch's sampling fields as values (as sample_targets_ol): inlined into the five
+// mtp_pass<R>, cicc would unroll its candidate loops and keep the 32 p[j] in registers, and ptxas would spill them into
+// five disjoint 128-B blocks of the stack frame above the MTP chain; out of line they spill once (128 B)
 __device__ __noinline__ int draft_sample_ol(int top_k, float temp, float top_p, float min_p, unsigned long long seed,
                                             const float2 * src, float2 * dst, unsigned long long pos) {
     Launch S{}; // (the fields draft_sample and cand_probs read)
@@ -5204,6 +5183,11 @@ __device__ __forceinline__ void sample_targets(const Launch & P, int T, int tl, 
     for (int i = 0; i < tl; i++) {
         const float2 * cd = cand + i * TOPK_MAX;
         const int K = cand_probs(cd, P, p);
+        if (K == 0) { // no finite best logit: the launch fails (the sequence is reset) and its rows get a valid token
+            cB.err[0] = 1;
+            for (int j = i; j < tl; j++) tg[j] = 0;
+            return;
+        }
         if (P.mode == MODE_DECODE && i < T - 1 && c->dsmp) {
             const int d = c->tok[i + 1];
             const float2 * q = dq + i * TOPK_MAX;
@@ -5364,7 +5348,9 @@ __device__ __forceinline__ int ml_dl() { return s_mlw[threadIdx.x >> 5][1]; }
 __device__ __forceinline__ int ml_n() { return s_mlb[0]; }
 __device__ __forceinline__ int ml_dnc() { return s_mlb[1]; }
 __device__ __forceinline__ int ml_ncommit() { return s_mlb[2]; }
-__device__ __forceinline__ int ml_view() { return s_mlb[3]; }
+#if MK_MAXD > 8
+__device__ __forceinline__ int ml_view() { return s_mlb[3]; } // (main_forward_d)
+#endif
 __device__ __forceinline__ const LayerW & ml_W() { return cW.L[ml_L()]; }
 __device__ __forceinline__ const float * ml_wnext() {
     const int L = ml_L();
@@ -5397,8 +5383,8 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         if (ml_W().attn) {
             {
                 const LayerW & W = ml_W();
-                if constexpr (WIDE) attn_proj_wv<T>(WV_LAYER_ARG(W, ml_L()), ml_L() / 4, ml_n());
-                else if (W.q.fm || W.k.fm || W.v.fm) attn_proj_wv<T>(WV_LAYER_ARG(W, ml_L()), ml_L() / 4, ml_n());
+                if constexpr (WIDE) attn_proj_wv<T>(ml_L(), ml_L() / 4, ml_n());
+                else if (W.q.fm || W.k.fm || W.v.fm) attn_proj_wv<T>(ml_L(), ml_L() / 4, ml_n());
                 else attn_proj<T>(W, ml_L() / 4, ml_n(), sm);
             }
             gsync(epoch, PH_ATTN_PROJ);
@@ -5415,8 +5401,8 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         } else {
             {
                 const LayerW & W = ml_W();
-                if constexpr (WIDE) dn_proj_wv<T>(WV_LAYER_ARG(W, ml_L()), ml_dl(), ml_n(), ml_dnc());
-                else if (W.qkv.fm || W.gate.fm) dn_proj_wv<T>(WV_LAYER_ARG(W, ml_L()), ml_dl(), ml_n(), ml_dnc());
+                if constexpr (WIDE) dn_proj_wv<T>(ml_L(), ml_dl(), ml_n(), ml_dnc());
+                else if (W.qkv.fm || W.gate.fm) dn_proj_wv<T>(ml_L(), ml_dl(), ml_n(), ml_dnc());
                 else dn_proj<T>(W, ml_dl(), ml_n(), ml_dnc(), sm);
             }
             k5_arrive(epoch, PH_DN_PROJ); // split barrier: dn_core waits after its replay (k5_wait)
@@ -5652,7 +5638,7 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
     float hp[D / NT];
 #pragma unroll
     for (int k = 0; k < D / NT; k++) hp[k] = hsrc ? __ldcg(hsrc + tid + k * NT) : 0.f;
-    uint4 erw = make_uint4(0u, 0u, 0u, 0u); // (stage_embd_row's load)
+    uint4 erw = make_uint4(0u, 0u, 0u, 0u); // (the Q4_K row: one coalesced read, one trip to the table)
     if (eq4 && tid < EMBD_RB / 16) erw = reinterpret_cast<const uint4 *>(cW.embd + (size_t) tok * EMBD_RB)[tid];
     // unit j = s NW + warp + m M0_NB NW, m = 0, 1: m = 0 an embedding unit (j < U_D, s < M0_NB), m = 1 an h unit
     // (M0_NB NW == U_D). The norm weights load with the rows (issued after the element loop, their latency would sit
@@ -5678,7 +5664,7 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
         const float rsh = rsqrtf(ah / (float) D + EPS);
         q32_store(cB.qe, r, j, sh[e] * rsh * nwt[1], 0.f, false);
     }
-    if (eq4) { // stage_embd_row's store and barrier
+    if (eq4) { // the row to shared memory, then the barrier
         if (tid < EMBD_RB / 16) reinterpret_cast<uint4 *>(erow)[tid] = erw;
         __syncthreads();
     } else {
@@ -5772,7 +5758,8 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
             // sampled drafts need the draft head's top logits (TOPK path); argmax drafts only the reduction
 #if MK_SPEC_LOG
             float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
-            lastb = lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl);
+            const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]); // (the penalty as below)
+            lastb = lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pres != 0.f || freq != 0.f, pres, freq, k);
 #else
             float2 * const tl = cB.dq + k * TOPK_MAX;
             // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context (the
@@ -5802,6 +5789,9 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
                                                   reinterpret_cast<const float2 *>(sm + SM_CAND),
                                                   cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
                                 : s_tok[0];
+#if MK_SPEC_LOG
+                dt = max(dt, 0); // (the logged list's best is -1 without a finite logit: token 0, as the argmax's)
+#endif
 #if MK_PROFILE
                 sub_stamp(2);
 #endif
@@ -6022,12 +6012,13 @@ __device__ __forceinline__ void write_h_rows_n(int T, int n) {
 }
 
 // a greedy row's token from its sampling candidate list (descending, insertion order among equals): the smallest id of
-// the leading equal values, as the argmax's "larger value, then smaller id"
+// the leading equal values, as the argmax's "larger value, then smaller id"; an unfilled list (no finite logit: ids -1,
+// lm_head sets err[0]) gives token 0, as the argmax does
 __device__ __forceinline__ int cand_argmax(const float2 * c) {
     const float v0 = c[0].x;
     int id = __float_as_int(c[0].y);
     for (int k = 1; k < TOPK_MAX && c[k].x == v0; k++) id = min(id, __float_as_int(c[k].y));
-    return id;
+    return max(id, 0);
 }
 
 // the batched passes' lm_head in LT-row passes over the head (each pass's last block leaves its rows in cB.cand: sampling,
@@ -6062,7 +6053,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             if constexpr (CK) attn_proj_ck<RT>(W);
             else
 #endif
-                attn_proj_wv<RT>(WV_LAYER_ARG(W, L), L / 4, 0, false);
+                attn_proj_wv<RT>(L, L / 4, 0, false);
             gsync(epoch, PH_ATTN_PROJ);
             int ab0 = 0; // lane i's items start on the block after lane i - 1's last one (att_rank)
             for (int i = 0; i < P.nl; i++) {
@@ -6096,7 +6087,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             if constexpr (CK) dn_proj_ck<RT>(W, dl, row_tab(P));
             else
 #endif
-                dn_proj_wv<RT, true>(WV_LAYER_ARG(W, L), dl, 0, 0, row_tab(P));
+                dn_proj_wv<RT, true>(L, dl, 0, 0, row_tab(P));
             gsync(epoch, PH_DN_PROJ);
             for (int it = blockIdx.x; it < P.nl * NVH; it += gridDim.x) {
                 const int i = it / NVH;
@@ -6293,7 +6284,7 @@ __device__ void bench_phase(int which, int layer, uint8_t * /*sm*/, unsigned & e
             else resid_any<T, 17>(W.fd, cB.qa, cB.x, true, W.attn_norm, sm);
         } else if (which == 2) {
             if (!W.attn) {
-                if (W.qkv.fm || W.gate.fm) dn_proj_wv<T>(WV_LAYER_ARG(W, L), 0, 0, 0);
+                if (W.qkv.fm || W.gate.fm) dn_proj_wv<T>(L, 0, 0, 0);
                 else dn_proj<T>(W, 0, 0, 0, sm);
             }
         }
@@ -6443,7 +6434,7 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
             // sampled drafts need the draft head's top logits (TOPK path); argmax drafts only the reduction
     #if MK_SPEC_LOG
             float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
-            const bool lastb = lm_head<1, true, false, true>(0, true, sm, s_tok, tl);
+            const bool lastb = lm_head<1, true, false, true>(0, true, sm, s_tok, tl, Q.pres != 0.f || Q.freq != 0.f, Q.pres, Q.freq, k);
     #else
             float2 * const tl = cB.dq + k * TOPK_MAX;
             // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context
@@ -6459,10 +6450,13 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
                 cB.dlog[k * (TOPK_MAX + 1) + TOPK_MAX] = make_float2(mm[LM_LSE], mm[LM_BEST]);
     #endif
                 // (draft_sample reads lm_head's shared-memory copy of tl: the same values, without the L2 round trips)
-                const int dt = Q.spec_smp ? draft_sample_ol(Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed,
-                                                            reinterpret_cast<const float2 *>(sm + SM_CAND),
-                                                            cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
-                                          : s_tok[0];
+                int dt = Q.spec_smp ? draft_sample_ol(Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed,
+                                                      reinterpret_cast<const float2 *>(sm + SM_CAND),
+                                                      cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
+                                    : s_tok[0];
+    #if MK_SPEC_LOG
+                dt = max(dt, 0); // (as mtp_pass's)
+    #endif
                 c->tok[1 + k] = dt;
                 s_tok[1] = dt; // (for mtp_pf_embd)
                 // gate_chain 2 (policy chain=2) with sampled drafts: the chain runs over the drafted token's own probability
@@ -6703,7 +6697,7 @@ __global__ void __launch_bounds__(256) pk_glu(const float * __restrict__ g, cons
 #if MK_PF_INFCHK
             pf::chk_clamp(v, pf::CHK_IN_GLU);
 #endif
-            hv[e] = __float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f));
+            hv[e] = __float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f)); // (fmaxf drops a NaN: -65504; MK_PF_INFCHK counts it)
         }
         __half * og = o + 16 * (k >> 2) + 2 * (k & 3);
         *reinterpret_cast<__half2 *>(og) = __halves2half2(hv[0], hv[1]);
@@ -6913,7 +6907,7 @@ template <bool Q8> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, 
 template void pk_attn2<false>(dim3, int, int, int, int, int, float *, int);
 template void pk_attn2<true>(dim3, int, int, int, int, int, float *, int);
 void pk_attn2_comb(dim3 grid, int T, int nfull, int S, const float * part) { ::pk_attn2_comb<<<grid, 256>>>(T, nfull, S, part); }
-// pk_attn9 (VB = 8: its all-q8 form)
+// pk_attn8: the launcher of the kernel pk_attn9 (there is no pk_attn8 kernel; VB = 8: pk_attn9's all-q8 form)
 template <bool QROW, bool KLOW, bool EXA, int KB, int VB>
 void pk_attn8(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0, int segt, int exh, float * part2,
               int exa) {

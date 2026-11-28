@@ -1,7 +1,8 @@
 // wv: int8 tensor-core verify GEMM (mma.m16n8k32, tokens on N) for the main-pass GEMV phases.
 // Included by qwen38_mk.cu inside its anonymous namespace, after the dp4a phases. Counterpart of the bench kernel
-// bench/wvgemm_bench.cu (k_wv<TYPE, T, X16, PF = 0>, -DWV_TILEMAJ=2), which checks
-// T = 1..8 bit-identical per row and errors vs fp64 at fp32-rounding level.
+// bench/wvgemm_bench.cu (k_wv<TYPE, T, X16, PF = 0>; the engine's forms with -DWV_TILEMAJ=2 -DWV_PF=0 -DWV_Q6FM=4
+// -DWV_Q6HP=1, as the Makefile builds it), which checks T = 1..8 and 16 bit-identical per row and errors vs fp64 at
+// fp32-rounding level.
 //
 // A warp computes a 16-row tile (thread (g, tq): rows g, g + 8) x 8 tokens (one C column per token) per MMA over a K
 // range, sequentially in K: every output is the same sequence of integer 32-sums and float FMAs at any T, so the path
@@ -25,6 +26,7 @@
 
 constexpr int WV_MAGIC = 0x4B400000;
 constexpr float WV_FMAGIC = 12582912.0f;
+static_assert(MK_K2_TB >= 1, "MK_K2_TB: tokens per batch of resid_wv's split-K combine, at least 1");
 
 __device__ __forceinline__ void mma16832(int (&d)[4], const int (&a)[4], int b0, int b1, const int (&c)[4]) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
@@ -34,8 +36,6 @@ __device__ __forceinline__ void mma16832(int (&d)[4], const int (&a)[4], int b0,
 // float(byte k of w) + 2^23 (k compile-time after unrolling)
 __device__ __forceinline__ float mag23(unsigned w, int k) { return __int_as_float(__byte_perm(w, 0x4b000000u, 0x7540u | k)); }
 
-// the weight types the wv path serves (the others stay on dp4a at every T: per tensor T-invariant)
-__host__ __device__ constexpr bool wv_type(int t) { return t == T_Q4K || t == T_Q5K || t == T_IQ4X || t == T_IQ4NL || t == T_Q8_0; }
 // per-16 weight scales (the ffn_down offset types): split MMAs only
 __host__ __device__ constexpr bool wv_s16(int t) { return t == T_Q6K || t == T_Q3K; }
 
@@ -176,54 +176,26 @@ template <> struct WV<T_Q8_0> { // repacked: per unit 32 B (A 16 | B 16); fp16 d
     static __device__ __forceinline__ void frag(const Raw & r, int k, int & w0, int & w1) { w0 = r.q[k].x; w1 = r.q[k].y; }
 };
 
-// Offset types (every main-layer ffn_down is on wv, these too): tile-major whole value
-// blocks (16 x BS bytes per unit) and a tile-major meta stream (Q6_K / Q3_K: the loader's 36-B block pairs, IQ3_S: 16 B per
-// block). Values are fed with offset 32 (MIN 2: the accumulator input is MAGIC - 32 qsum, wv_fill's min2 mx), so the
-// weight is fA q'. Q6_K / Q3_K carry per-16 scales (S16): split MMAs only (X16), where h = tq >> 1 is the thread's chunk.
-// frag / wsc take the thread's tq / h (MIN 2 types only: wv_sb).
+// Offset types (every main-layer ffn_down is on wv, these too): Q3_K / IQ3_S tile-major whole value blocks (16 x BS bytes
+// per unit) and a tile-major meta stream (Q3_K: the loader's 36-B block pairs, IQ3_S: 16 B per block); every Q6_K matrix
+// is FM ("FM Q6_K" below). Values are fed with offset 32 (MIN 2: the accumulator input is MAGIC - 32 qsum, wv_fill's
+// min2 mx), so the weight is fA q'. Q6_K / Q3_K carry per-16 scales (S16): split MMAs only (X16), where h = tq >> 1 is
+// the thread's chunk. frag / wsc take the thread's tq / h (MIN 2 types only: wv_sb).
 __host__ __device__ constexpr bool wv_min2(int t) { return t == T_Q6K || t == T_Q3K || t == T_IQ3S; }
-// the meta pair (Q6_K / Q3_K) of super-block sb of row r of the tile
+// the meta pair (Q3_K) of super-block sb of row r of the tile
 __device__ __forceinline__ const uint8_t * wv_tpair(const Mat & m, int tile, int r, int sb) {
     return reinterpret_cast<const uint8_t *>(m.d) + (((size_t) tile * (m.K >> 9) + (sb >> 1)) * 16 + r) * (2 * Q6_META);
 }
-// Q6_K values 192 B per block: qlo[128] (Q4_K-order nibbles) | qhi[64] (8 B per unit u' = 2p + h: A's highs | B's, byte m bits
-// 2j = element 4j + m of the 16-chunk); meta pair: sc[16] even | sc[16] odd | d even | d odd
+// The per-16 scales of the Q6_K / Q3_K meta pair (sc[16] even | sc[16] odd | d even | d odd): Sc and wsc2, used by
+// WV<T_Q3K> (Q6_K has no tile-major reader: its FM units carry their scales inline, q6f_fa)
 template <> struct WV<T_Q6K> {
-    static constexpr int MIN = 2, BS = Q6_BLK;
-    static constexpr bool S16 = true;
-    struct Raw { int sc[4]; int dd; int2 q[4]; int2 hb[4]; };
     struct Sc { int sc[4]; float d, nd; };
-    static __device__ __forceinline__ void load(Raw & r, const Mat & m, int tile, int row, int sb, int tq) {
-        const uint8_t * blk = wv_tblk(m, tile, row, sb, Q6_BLK);
-        const uint8_t * mp = wv_tpair(m, tile, row, sb);
-#pragma unroll
-        for (int k = 0; k < 4; k++) r.sc[k] = ldw1(mp + 16 * (sb & 1) + 4 * k); // (meta is only 4-byte aligned)
-        r.dd = (int) ((unsigned) ldw1(mp + 32) >> (16 * (sb & 1)));
-#pragma unroll
-        for (int p = 0; p < 4; p++) {
-            r.q[p] = ldw2(blk + 32 * p + 8 * tq);
-            r.hb[p] = ldw2(blk + 128 + 8 * (2 * p + (tq >> 1)));
-        }
-    }
-    static __device__ __forceinline__ void scales(const Raw & r, Sc & s) {
-#pragma unroll
-        for (int k = 0; k < 4; k++) s.sc[k] = r.sc[k];
-        s.d = __half2float(__ushort_as_half((unsigned short) (r.dd & 0xffff)));
-        s.nd = -WV_FMAGIC * s.d;
-    }
     // chunk c = 4p + 2 part + h of the block: byte c of sc[16]
     static __device__ __forceinline__ void wsc2(const Sc & s, int k, int h, float & fA) {
         const int c0 = 4 * (k >> 1) + 2 * (k & 1); // even: bytes c0, c0 + 1 lie in word c0 >> 2
         const unsigned w = (unsigned) s.sc[c0 >> 2] >> (8 * h);
         const int v = (int) (signed char) (w >> (8 * (c0 & 3)));
         fA = fmaf(s.d, __int_as_float(WV_MAGIC + v), s.nd);
-    }
-    static __device__ __forceinline__ void frag2(const Raw & r, int k, int tq, int & w0, int & w1) {
-        const int sh = 4 * (k & 1);
-        const unsigned hs = (k & 1) ? (unsigned) r.hb[k >> 1].y : (unsigned) r.hb[k >> 1].x;
-        const int j0 = 2 * (tq & 1);
-        w0 = ((r.q[k >> 1].x >> sh) & M4) | (int) (((hs >> (2 * j0)) & 0x03030303u) << 4);
-        w1 = ((r.q[k >> 1].y >> sh) & M4) | (int) (((hs >> (2 * j0 + 2)) & 0x03030303u) << 4);
     }
 };
 // ---- FM Q6_K: every main-layer Q6_K matrix, fragment-ordered with the meta inline (wv_relayout) ----------------------
@@ -468,11 +440,11 @@ __constant__ WvDeal cDeal[MK_MAX_GRID];
 __device__ int g_deal_bad; // (k_deal_check: blocks whose entry differs)
 
 // Fill units [u0, u0 + US) of T activation rows. norm: s_rs[t] = the RMS-norm scale of row t (as fill_xs).
-// Also returns the dp4a view of the same units (token stride US + 2: rows_* with XP = 2).
+// (The dp4a view of the same units, token stride US + 2 for rows_* with XP = 2: wv_sx.)
 // min2: mx = the MIN 2 accumulator inputs (bits of MAGIC - 32 qsum) instead of dx qsum (the matrix is an offset type)
 // q6 (q32 fills): also the per-chunk qsum table mx4 of the FM Q6_K tiles' m16n8k16 form
 template <int T, bool X16, int US>
-__device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, SX * sxo = nullptr, bool min2 = false, bool q6 = false) {
+__device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool min2 = false, bool q6 = false) {
     using C = WvCfg<T, X16>;
     constexpr int LDU = US + 2;
     static_assert(wv_smem<US, T, X16>() <= SM_MISC, "wv activations");
@@ -570,12 +542,6 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, SX * 
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
     mark_fill();
-    if (sxo) {
-        sxo->xa = xa;
-        sxo->xb = xb;
-        sxo->xm = xm;
-        sxo->U = LDU;
-    }
     return WvXS{reinterpret_cast<const int8_t *>(xa), reinterpret_cast<const int8_t *>(xb), LDU * 16, md, mx, mx4};
 }
 
@@ -940,9 +906,8 @@ __device__ __forceinline__ bool dn_tile(int p, int nt_q, int & lt) {
 
 // dn_proj_wv and attn_proj_wv take the layer's index li (W = cW.L[li]) instead of W, keep only a packed loop word (and
 // n / dn_c) across their tile calls and rebuild W, the dealing range (cDeal) and the derived counts after each call, so
-// ptxas has no loop state to park in stack slots (exact: integer bookkeeping only). Callers pass WV_LAYER_ARG(W, L) = L
-// (W == cW.L[L] at every call site)
-#define WV_LAYER_ARG(W, L) (L)
+// ptxas has no loop state to park in stack slots (exact: integer bookkeeping only). Callers pass L (W == cW.L[L] at
+// every call site)
 
 // delta-net input projections: alpha / beta (fp32 path, as dn_proj), qkv -> conv ring and z (wv tiles, or dp4a pairs
 // for a hybrid-type matrix)
@@ -977,7 +942,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
         }
         // (published by wv_fill's barrier)
     }
-    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, nullptr, false, W.qkv.type == T_Q6K || W.gate.type == T_Q6K);
+    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.qkv.type == T_Q6K || W.gate.type == T_Q6K);
     const float * s_rs = misc(nullptr);
     float * conv = cB.conv + (size_t) dl * CONV_RING * QKV;
     const int n_ab = AB_SPLIT * 2 * NVH;
@@ -1154,7 +1119,7 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
         const int j = i0 - (w == 0 ? 0 : w == 1 ? nq : nq + nkk), ns = w == 0 ? 1 : w == 1 ? sk : sv;
         wv_pf_unit(w == 0 ? W.q : w == 1 ? W.k : W.v, j / ns, 0, j - j / ns * ns, ns);
     }
-    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, nullptr, false, W.q.type == T_Q6K || W.k.type == T_Q6K || W.v.type == T_Q6K);
+    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.q.type == T_Q6K || W.k.type == T_Q6K || W.v.type == T_Q6K);
     const float * s_rs = misc(nullptr);
     int lo = 0;
     if (!W.q.fm) {
@@ -1323,7 +1288,7 @@ __device__ __noinline__ void ffn_gu_wv(const LayerW & W, bool c1 = false) {
     unsigned st = (unsigned) (t0 + (NW - 1 - warp)) | (unsigned) t1 << 12 | (unsigned) gw << 24 | (unsigned) uw << 25 |
                   (unsigned) c1 << 26;
     asm volatile("" : "+r"(st));
-    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, nullptr, false, W.fg.type == T_Q6K || W.fu.type == T_Q6K);
+    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.fg.type == T_Q6K || W.fu.type == T_Q6K);
     const float * s_rs = misc(nullptr);
     for (; (int) (st & 0xfffu) < (int) (st >> 12 & 0xfffu); st += NW) {
         const int j = st & 0xfffu;
@@ -1428,7 +1393,7 @@ __device__ __noinline__ void resid_wv(const Mat & Wm, const QBuf & in, const flo
     const int t0 = dw & 0xffffu, t1 = dw >> 16;
     if (t0 + (NW - 1 - warp) < t1) wv_pf_unit(Wm, t0 + (NW - 1 - warp), CH * kc); // (its first tile; during the C1 wait)
     if (role & 2) c1_wait(kc); // (C1: ffn_down after ffn_gu_wv's c1 dealing, no grid barrier: this chunk's tiles of in)
-    const WvXS xs = wv_fill<T, X16, US>(in, US * kc, false, nullptr, X16 && wv_min2(Wm.type), !X16 && Wm.type == T_Q6K);
+    const WvXS xs = wv_fill<T, X16, US>(in, US * kc, false, X16 && wv_min2(Wm.type), !X16 && Wm.type == T_Q6K);
     unsigned * cnt = cB.wvcnt + (role & 1) * (D / 32); // (role bit 1: the C1 wait above)
     float * x = cB.x;
     for (int tile = t0 + (NW - 1 - warp); tile < t1; tile += NW) {
@@ -1839,21 +1804,6 @@ __device__ __forceinline__ void wv_store_n(float * dst, int ld, int tile, const 
         }
 }
 
-// non-split C fragment, all token groups -> lane r < 16 holds row r (wv_to_lane's layout)
-template <int T>
-__device__ __forceinline__ LaneT<T> wv_to_lane_n(const WvAcc<WvCfg<T, false>::NG> & a) {
-    const int r = threadIdx.x & 15;
-    LaneT<T> o;
-#pragma unroll
-    for (int t = 0; t < T; t++) {
-        const int n = t >> 3, tt = t & 7, src = 4 * (r & 7) + (tt >> 1);
-        const float x0 = __shfl_sync(0xffffffffu, a.v[n][tt & 1], src);
-        const float x1 = __shfl_sync(0xffffffffu, a.v[n][2 + (tt & 1)], src);
-        o.v[t] = (r >> 3) ? x1 : x0;
-    }
-    return o;
-}
-
 // a hybrid layer's (gate or up on dp4a) activations for that matrix: rows r0 .. r0 + 7 of all U_D units into rows16's
 // shared-memory layout (make_sx: token stride U_D), s_rs untouched (rs_rows' scales of all rows); a barrier first
 static_assert(8 * U_D <= SM_XU, "x8_fill_ck: 8 rows of U_D units");
@@ -2132,7 +2082,7 @@ __device__ __noinline__ WvGU<WvCfg<T, false>::NG> ffn_gu_ck_sums(const LayerW & 
     // twice per sub-chunk, ~49 MB of LDL per T16 launch)
     const bool gw = have && W.fg.fm, uw = have && W.fu.fm;
     // Q6 (4 layers): the inline fill and s_rs up front (a fill call inside its loop spills the 2 x 16 Q6 sums around it
-    // too: ptxas 260 / 268 -> 436 / 416 B); else s_rs inside the first fill (its loads in flight with the copies)
+    // too); else s_rs inside the first fill (its loads in flight with the copies)
     if constexpr (Q6) rs_rows<T>(cB.qn);
     WvSt<T, false> sg, su;
     wv_st_zero<T, false>(sg);
@@ -2185,7 +2135,7 @@ __device__ __noinline__ void ffn_gu_ck_hyb(const LayerW & W, int j, bool have) {
         x8_fill_ck(cB.qn, 8 * grp);
         if (!have) continue;
         // rows 8 grp .. 8 grp + 7 (lane r < 16 = row r, scaled): d0 the dp4a matrix (the gate if both are on dp4a), d1 the
-        // up matrix then, else the wv matrix's rows (wv_to_lane_n's, * s_rs)
+        // up matrix then, else the wv matrix's rows (its C fragment's token group grp through wv_to_lane, * s_rs)
         LaneT<8> d0 = rows16_dp_x8(gw ? W.fu : W.fg, j, grp), d1;
         if (!gw && !uw) {
             d1 = rows16_dp_x8(W.fu, j, grp);
@@ -2231,7 +2181,7 @@ __device__ __noinline__ void ffn_gu_ck(const LayerW & W) {
                     const float s = t < T ? s_rs[t] : 0.f;
                     a.v[0][c] = silu(gu.g.v[n][c] * s) * (gu.u.v[n][c] * s);
                 }
-                const LaneT<8> l = wv_to_lane<8>(a); // (wv_to_lane_n's rows 8 n ..)
+                const LaneT<8> l = wv_to_lane<8>(a); // (token group n: tokens 8 n .. 8 n + 7)
                 float act[8];
 #pragma unroll
                 for (int t = 0; t < 8; t++) act[t] = lane < 16 ? l.v[t] : 0.f;

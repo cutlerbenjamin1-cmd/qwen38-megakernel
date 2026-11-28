@@ -57,11 +57,6 @@ __device__ __forceinline__ float4 ldw4f(const float * p) {
     int4 r = ldw4(p);
     return make_float4(__int_as_float(r.x), __int_as_float(r.y), __int_as_float(r.z), __int_as_float(r.w));
 }
-__device__ __forceinline__ unsigned short ldwu16(const void * p) {
-    unsigned short r;
-    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(r) : "l"(p));
-    return r;
-}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -175,6 +170,9 @@ __device__ __forceinline__ void rows_q4k(const uint8_t * const (&rp)[R], const S
     }
 }
 
+// (rows_q5k, rows_iq4nl: no engine instance, every main-layer Q5_K / IQ4_NL matrix is in the wv layout and the MTP
+// block's are re-quantised to Q4_K; bench/wvgemm_bench.cu's dp4a reference through wv_ref.cuh, and
+// tests/test_quant_layouts.py transcribes them)
 template <int T, int IT, int R, int XP = 0>
 __device__ __forceinline__ void rows_q5k(const uint8_t * const (&rp)[R], const SX & s, float (&acc)[R][T]) {
     const int lane = threadIdx.x & 31;
@@ -353,7 +351,7 @@ __device__ __forceinline__ void rows_iq4x(const uint8_t * const (&rp)[R], const 
 // IQ4_NL re-laid-out at load into 144-byte blocks of 256 weights (repack_iq4nl): the fp16 scales d of the eight
 // 32-weight blocks, then the 128 index bytes in Q4_K order (as IQ4_XS).  A weight is d * kvalues_iq4nl[index].
 // Same integer products and the same float arithmetic (accR with zero mins) as a Q8_0 re-encode of these tensors,
-// so the results are bit-identical to it at 0.53x the bytes.
+// so the results are bit-identical to it at 0.53x the bytes (no engine instance: see rows_q5k).
 template <int T, int IT, int R, int XP = 0>
 __device__ __forceinline__ void rows_iq4nl(const uint8_t * const (&rp)[R], const SX & s, float (&acc)[R][T]) {
     const int lane = threadIdx.x & 31;

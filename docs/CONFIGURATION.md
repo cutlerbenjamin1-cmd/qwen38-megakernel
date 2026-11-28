@@ -199,7 +199,10 @@ noise floor of the 32k test set; at 1,024 they were still near-lossless, but mea
 - **The window is rounded up to steps of 640 positions**, the attention kernel's tile partition (which also keeps
   greedy output independent of the draft depth): `MK_KV_WIN=2048` keeps the last 2,561 to 3,200 positions at 8 bits,
   and any value from 1,921 to 2,560 gives the same ring. The startup line `[mk] KV recent window: ...` (the server's
-  `-v`; the CLI prints it by default) prints the range and the ring's size.
+  `-v`; the CLI prints it by default) prints the range and the ring's size. Without exact reuse (`MK_EXACT=0`) every
+  row of a prefill chunk reads the window of the chunk's last position, so the first rows of a chunk keep up to a chunk
+  (`MK_PF_CAP`) fewer of their latest positions at 8 bits (at 2,048 and the default chunk as few as 513); decode and
+  exact reuse give every row its own window.
 - **Rotation (`r`)** spreads each block's outliers over the block before rounding, so the one scale per 32 values fits
   the rest of the block better. Without a window it halved 6-bit K's extra KL, and it helped V on short prompts but not
   at 32k. Under the 2,048 window it made no measurable difference, so preset D stores K and V unrotated (no rotation of
@@ -558,6 +561,7 @@ of them stops the build with an error that names it.
 | `MK_K2_TB` | `8` | `8` | tokens per batch of the split-K residual combine | same | option |
 | `MK_CK_PFL` | `12` | `12` | 128-byte lines per warp and matrix that the 16-row phases prefetch to L2 of the next sub-chunk's weights, before each activation fill | same | option |
 | `MK_PF_NS_IQ4` | `4` | `4` | cp.async stages of the IQ4_XS prefill GEMMs (3 stages are 2-5% slower) | not checked | option |
+| `MK_PROFILE` | `0` | `0` | measurement build: the output heads' serial section (ticket, candidates merged, sampled, control done) as four sub-stamps per decode phase, summed with the environment variable `MK_PROFILE` and printed as `# sub` lines by `MK_PROF_DUMP` | same | debug |
 | `MK_PF_INFCHK` | `0` | `0` | debug build: counts fp16 overflows (inf / NaN, clamps) per prefill GEMM and layer, and the DeltaNet scan's fp16 MMA operands past 65504 (not clamped), printed after each prefill (the GEMMs count none on 38k and 101.6k prompts) | same | debug |
 | `MK_SPEC_LOG` | `0` | `0` | analysis build: with `MK_SPEC_LOG_FILE=path`, one JSON line per decode cycle (drafts, their MTP top logits, verify rows, outcome) | not checked | debug |
 | `MK_TEST_NAN` | `0` | `0` | test build: `MK_TEST_NAN_AT=N` writes NaN K scales into the first attention layer before decode launch N; the engine must stop with an error and the server answer HTTP 500 (or an error event in a started stream) and recover | - | debug |
