@@ -57,11 +57,6 @@ __device__ __forceinline__ float4 ldw4f(const float * p) {
     int4 r = ldw4(p);
     return make_float4(__int_as_float(r.x), __int_as_float(r.y), __int_as_float(r.z), __int_as_float(r.w));
 }
-__device__ __forceinline__ unsigned short ldwu16(const void * p) {
-    unsigned short r;
-    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(r) : "l"(p));
-    return r;
-}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll

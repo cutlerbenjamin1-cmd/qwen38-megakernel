@@ -122,11 +122,6 @@ __device__ __forceinline__ float4 ldw4f(const float * p) {
     int4 r = ldw4(p);
     return make_float4(__int_as_float(r.x), __int_as_float(r.y), __int_as_float(r.z), __int_as_float(r.w));
 }
-__device__ __forceinline__ unsigned short ldwu16(const void * p) {
-    unsigned short r;
-    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(r) : "l"(p));
-    return r;
-}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -1048,12 +1043,6 @@ __device__ __forceinline__ void q16_store(const QBuf & q, int t, int c, float v,
     }
 }
 
-template <int T>
-__device__ __forceinline__ void wsum_all(float (&a)[T]) {
-#pragma unroll
-    for (int t = 0; t < T; t++) a[t] = wsum(a[t]);
-}
-
 // ------------------------------------------------------------------------------------------
 // phases
 // ------------------------------------------------------------------------------------------
@@ -1131,15 +1120,6 @@ __device__ __noinline__ void embed_row_other(int tok, float * se, uint8_t * stag
         stage_embd_bytes((size_t) tok * embd_rb<T_Q8_0>(), embd_rb<T_Q8_0>(), stage);
         for (int e = threadIdx.x; e < D; e += NT) se[e] = dequant_q80_e(stage, e);
     }
-}
-
-// token_embd row -> shared memory in one coalesced read: the table is in mapped host memory, where
-// every dependent access pays a PCIe round trip
-__device__ __forceinline__ const uint8_t * stage_embd_row(int tok, uint8_t * dst) {
-    if (threadIdx.x < EMBD_RB / 16)
-        reinterpret_cast<uint4 *>(dst)[threadIdx.x] = reinterpret_cast<const uint4 *>(cW.embd + (size_t) tok * EMBD_RB)[threadIdx.x];
-    __syncthreads();
-    return dst;
 }
 
 // token embedding rows -> x, plus quantised attn_norm input for layer 0.  Block s of row t handles the 16 units of
@@ -1444,16 +1424,6 @@ __device__ __forceinline__ void store_lane_t(float * base, int stride, int idx, 
 #pragma unroll
     for (int t = 0; t < T; t++)
         if (lane == t) base[t * stride + idx] = a[t];
-}
-
-// a[k][t] -> base[t * stride + idx + k]
-template <int T>
-__device__ __forceinline__ void store_pair_t(float * base, int stride, int idx, const float (&a)[2][T]) {
-    const int lane = threadIdx.x & 31;
-    const float * s_rs = misc(nullptr);
-#pragma unroll
-    for (int t = 0; t < T; t++)
-        if ((lane >> 1) == t) base[t * stride + idx + (lane & 1)] = ((lane & 1) ? a[1][t] : a[0][t]) * s_rs[t];
 }
 
 // One store functor type for every gemv_pairs call site. A lambda per site would make one gemv_pairs instance per
@@ -5665,7 +5635,7 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
     float hp[D / NT];
 #pragma unroll
     for (int k = 0; k < D / NT; k++) hp[k] = hsrc ? __ldcg(hsrc + tid + k * NT) : 0.f;
-    uint4 erw = make_uint4(0u, 0u, 0u, 0u); // (stage_embd_row's load)
+    uint4 erw = make_uint4(0u, 0u, 0u, 0u); // (the Q4_K row: one coalesced read, one trip to the table)
     if (eq4 && tid < EMBD_RB / 16) erw = reinterpret_cast<const uint4 *>(cW.embd + (size_t) tok * EMBD_RB)[tid];
     // unit j = s NW + warp + m M0_NB NW, m = 0, 1: m = 0 an embedding unit (j < U_D, s < M0_NB), m = 1 an h unit
     // (M0_NB NW == U_D). The norm weights load with the rows (issued after the element loop, their latency would sit
@@ -5691,7 +5661,7 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
         const float rsh = rsqrtf(ah / (float) D + EPS);
         q32_store(cB.qe, r, j, sh[e] * rsh * nwt[1], 0.f, false);
     }
-    if (eq4) { // stage_embd_row's store and barrier
+    if (eq4) { // the row to shared memory, then the barrier
         if (tid < EMBD_RB / 16) reinterpret_cast<uint4 *>(erow)[tid] = erw;
         __syncthreads();
     } else {
