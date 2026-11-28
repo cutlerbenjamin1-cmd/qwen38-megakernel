@@ -40,6 +40,9 @@ UNSUPPORTED = {"/completion", "/completions", "/v1/completions", "/v1/responses/
                "/v1/chat/completions/control", "/models", "/v1/streams/lookup", "/tools", "/cors-proxy"}
 # a surrogate in a request body: its JSON escape, or its UTF-8 form (json.loads takes both)
 SURROGATE_RAW = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
+# client_gone looks for input with poll (POSIX): select() refuses a descriptor >= 1024 (FD_SETSIZE) on Linux, which a
+# process with ~1000 files open hands out. Windows has no poll; its select takes any socket
+POLL = hasattr(select, "poll")
 
 
 def api_shape(path):
@@ -68,9 +71,15 @@ def make_handler(srv):
     class H(GatedHandler):
         def client_gone(self):
             """True once the client has closed its connection (end of file or reset). The request was read in full, so
-            anything readable is the next request of a keep-alive client (still connected) or the close."""
+            anything readable is the next request of a keep-alive client (still connected) or the close. (A poll object
+            per call: CPython refuses two threads in one object's poll(), and --agents asks from two.)"""
             try:
-                if not select.select([self.connection], [], [], 0)[0]:
+                if POLL:
+                    p = select.poll()
+                    p.register(self.connection, select.POLLIN)
+                    if not p.poll(0):
+                        return False
+                elif not select.select([self.connection], [], [], 0)[0]:
                     return False
                 return self.connection.recv(1, socket.MSG_PEEK) == b""
             except (OSError, ValueError):

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import socketserver
@@ -1259,6 +1260,33 @@ class TransportTests(_GateCase):
                         b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body), timeout=20)
         self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
         self.assertTrue(srv.eng.calls)
+
+    def handler_on(self, sock):
+        """the routes' handler on one end of a socket pair, as after its request was read (no thread, no server)"""
+        h = object.__new__(self.mk.make_handler(base._chat_server(self.mk, base._ScriptEngine(["ok"]))))
+        h.connection, h.wfile, h.waited, h.request_version = sock, socketserver._SocketWriter(sock), 0.0, "HTTP/1.1"
+        return h
+
+    @unittest.skipUnless(hasattr(select, "poll"), "POSIX: select() and FD_SETSIZE")
+    def test_client_gone_on_a_descriptor_past_1024(self) -> None:
+        # (select() raised ValueError there, read as gone: every request on such a connection was cancelled)
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, min(hard, 4096)), hard))
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        pad = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+        self.addCleanup(lambda: [os.close(fd) for fd in pad])
+        (a, b), (c, d) = socket.socketpair(), socket.socketpair()
+        for s in (a, b, c, d):
+            self.addCleanup(s.close)
+        self.assertGreaterEqual(min(a.fileno(), c.fileno()), 1024)
+        live, closed = self.handler_on(a), self.handler_on(c)
+        self.assertFalse(live.client_gone())  # (connected, nothing sent)
+        b.sendall(b"GET /health HTTP/1.1\r\n\r\n")
+        time.sleep(0.05)
+        self.assertFalse(live.client_gone())  # (a keep-alive client's next request)
+        d.close()
+        self.assertTrue(closed.client_gone())
 
 
 # === special-token text in message content ===
