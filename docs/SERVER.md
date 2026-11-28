@@ -1089,6 +1089,9 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 - **What the connection limits are for:** they keep the process alive, they do not keep a port open to strangers usable.
   The API key is checked once the headers have arrived, so anyone who can reach the port can hold connections up to
   `MK_MAX_CONNECTIONS` until they time out, each with at most 64 KiB of headers.
+- **Refusals on the console:** a request refused before it runs (the gate's 400 / 401 / 403, the limits above, a
+  malformed request, an unknown route) is one log line, at most 20 a minute: past them one line says the rest are
+  counted, and the first refusal after the minute logs how many were not shown.
 - **Why the pixel limit:** without it, a 446 KB PNG declaring 12000 x 12000 pixels took 39 s and
   0.9 GB of server memory (decode, then 4,096 tokens encoded); a 20000 x 20000 one asks stb_image for ~2.4 GB. For
   video, ffmpeg does not decode frames past the limit plus 8 Mpx (its `-max_pixels`; the slack covers its decoders' row

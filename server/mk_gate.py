@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler
 
 import mk_limits
 from mk_anthropic import ANTHROPIC_ERRORS
-from mk_log import log, one_line
+from mk_log import log, one_line, plural
 
 
 # ---- the request gate: Host (DNS rebinding) and Origin (other sites' web pages) checks, CORS for listed origins ----
@@ -180,6 +180,33 @@ class BodyBudget:
             self.used -= n
 
 
+class RefusalLines:
+    """the console lines of refused requests (HTTPServer.refusals): the first mk_limits.REFUSAL_LINES of every
+    mk_limits.REFUSAL_WINDOW_S seconds are logged, then one line says the rest are counted; the first refusal after the
+    window logs their number. A client looping refused requests cannot flood the console, its log file or the view's
+    last 2,000 lines."""
+
+    def __init__(self):
+        self.lock, self.start, self.seen, self.hidden = threading.Lock(), None, 0, 0
+
+    def __call__(self, text):
+        most, window, now = mk_limits.REFUSAL_LINES, mk_limits.REFUSAL_WINDOW_S, time.monotonic()
+        with self.lock:
+            hidden = 0
+            if self.start is None or now - self.start >= window:
+                hidden, self.start, self.seen, self.hidden = self.hidden, now, 0, 0
+            self.seen += 1
+            if self.seen > most:
+                self.hidden += 1
+            seen = self.seen
+        if hidden:
+            log(f"{plural(hidden, 'more refused request')} not shown (over {most} in {window} s)")
+        if seen <= most:
+            log(text)
+        if seen == most:
+            log(f"{most} refused requests in {window} s: the next ones in this time are counted, not shown")
+
+
 class RequestReader(io.RawIOBase):
     """a connection's reads, under the handler's rfile. MK_TIMEOUT_S limits each read, which a client sending a byte at a
     time never hits; this limits the whole arrival too: from a request's first byte until done(), at most `limit` seconds
@@ -265,13 +292,17 @@ class GatedHandler(BaseHTTPRequestHandler):
     cors = None  # the request's admitted Origin: CORS headers on the response
     admitted = None  # the gate's verdict on the request (None: not asked yet)
     BODY_METHODS = ("POST",)  # the methods whose handlers read the request body
-    # the request's body may be read otherwise by a proxy in front (one its handler does not read; a Transfer-Encoding in
-    # an HTTP/1.0 request, RFC 9112 6.1: faulty framing to an HTTP/1.0 proxy): the response closes the connection
+    # the request's body may be read otherwise by a proxy in front (one its handler does not read; a Transfer-Encoding
+    # in an HTTP/1.0 request, RFC 9112 6.1: faulty framing to an HTTP/1.0 proxy): the response closes the connection
     unread = False
     path = ""  # the request's target ("" until its request line is parsed)
 
     def log_message(self, *a):
         pass
+
+    def refused(self, text):
+        """a refused request's console line: through the server's RefusalLines (HTTPServer.refusals) when it has them"""
+        (getattr(getattr(self, "server", None), "refusals", None) or log)(text)
 
     def version_string(self):
         return self.server_version
@@ -348,7 +379,7 @@ class GatedHandler(BaseHTTPRequestHandler):
         """answers the request with an error before its body is read and closes the connection: logged, the body in the
         shape of the API of its path (error_object: the path is known from the request line), none for a HEAD"""
         path = self.path.split("?")[0]
-        log(f"{one_line(self.command or '', 40)} {one_line(path, 200)} -> {code}: {one_line(message)}")
+        self.refused(f"{one_line(self.command or '', 40)} {one_line(path, 200)} -> {code}: {one_line(message)}")
         data = json.dumps(error_object(path, code, message, kind)).encode()
         self.send_response(code)
         for k, v in headers:

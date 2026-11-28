@@ -20,7 +20,7 @@ from mk_anthropic import (
 )
 from mk_chat import check_params, replace_surrogates
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS
-from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, error_object
+from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, RefusalLines, error_object
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
 from mk_log import CON, log, one_line, plural, rlog
 from mk_responses import (
@@ -132,9 +132,9 @@ def make_handler(srv):
         READ_PIECE = 1 << 20  # (a body is read and charged to the server's budget in pieces of this size)
 
         def _refuse(self, code, msg, kind="invalid_request_error", headers=()):
-            """answers a request whose body is not read (further) and closes the connection, in its route's error shape"""
+            """answers a request whose body is not read (further) and closes the connection, in its route's shape"""
             path = self.path.split("?")[0]
-            log(f"{self.command} {one_line(path, 200)} -> {code}: {one_line(msg)}")
+            self.refused(f"{self.command} {one_line(path, 200)} -> {code}: {one_line(msg)}")
             self._json(code, error_object(path, code, msg, kind), close=True, headers=headers)
 
         def _read_into(self, buf, n):
@@ -299,8 +299,8 @@ def make_handler(srv):
                     return
             self.reader.done()
             route, anth = POST_ROUTES[path], api_shape(path)
-            if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in raw[:4]:  # (a BOM or a NUL: what json.loads decodes as
-                # UTF-16 / UTF-32, where fix_surrogates does not look and lone surrogates would stay)
+            if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in raw[:4]:  # (a BOM or a NUL: json.loads would
+                # decode it as UTF-16 / UTF-32, where fix_surrogates does not look and lone surrogates would stay)
                 self._error(400, "the request body must be JSON in UTF-8 (RFC 8259), not UTF-16 or UTF-32", anth)
                 return
             try:
@@ -408,9 +408,12 @@ def make_handler(srv):
             """answers with an error (OpenAI / llama-server's shape with its code, Anthropic's, or with anthropic
             "responses" the OpenAI API's: code a string or null); a 4xx is also logged (a 5xx was logged with its
             exception). kind: the type instead of the code's; extra: more fields"""
-            if code < 500:  # (the message can hold a client's text: on one line, cut)
-                log(f"#{rid} {code}: {one_line(message)}" if rid else
-                    f"{self.command} {one_line(self.path.split('?')[0], 200)} -> {code}: {one_line(message)}")
+            if code < 500:  # (the message can hold a client's text: on one line, cut; without a request id, a refusal)
+                if rid:
+                    log(f"#{rid} {code}: {one_line(message)}")
+                else:
+                    path = one_line(self.path.split("?")[0], 200)
+                    self.refused(f"{self.command} {path} -> {code}: {one_line(message)}")
             if anthropic == "responses":
                 kind = kind or {400: "invalid_request_error", 404: "not_found_error", 501: "not_supported"}.get(code, "server_error")
                 self._json(code, {"error": {"message": message, "type": kind, "param": None, "code": None, **(extra or {})}})
@@ -985,6 +988,7 @@ class HTTPServer(ThreadingHTTPServer):
         self.bodies = BodyBudget(max(mk_limits.MAX_INFLIGHT_MB, mk_limits.MAX_BODY_MB) << 20)
         self.slots = threading.BoundedSemaphore(mk_limits.MAX_CONNECTIONS)
         self.full_logged = 0.0
+        self.refusals = RefusalLines()  # (GatedHandler.refused)
         super().__init__(*a, **kw)
 
     def process_request(self, request, client_address):

@@ -1170,6 +1170,33 @@ class ConsoleInputTests(_GateCase):
         self.assertEqual(self.mk.one_line("a\tb\n" + "c" * 3000, 10), "a\\x09b\\x0acccccc... (2,994 more characters)")
         self.assertEqual(self.mk.one_line("as it is \x1b[0m"), "as it is \x1b[0m")  # (Console.line escapes that)
 
+    def test_refusals_are_logged_up_to_a_rate_then_counted(self) -> None:
+        # (a client looping keyless requests wrote ~1,000 lines a second: the console, its log file, the view's log)
+        srv, http_ = self.gated(api_key="k")
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()), \
+                mock.patch.object(self.mk, "REFUSAL_LINES", 5), mock.patch.object(self.mk, "REFUSAL_WINDOW_S", 1.0):
+            t0 = time.monotonic()
+            for i in range(12):
+                st = self.ask(http_, "GET", "/props" if i % 2 else "/nope", [("Host", "127.0.0.1")])[0]
+                self.assertEqual(st, 401)
+            self.assertLess(time.monotonic() - t0, 0.9)  # (all in the first window)
+            lines = err.getvalue().splitlines()
+            self.assertEqual(sum("-> 401" in ln for ln in lines), 5, lines)
+            self.assertEqual(sum("counted, not shown" in ln for ln in lines), 1, lines)
+            time.sleep(1.1)
+            self.assertEqual(self.ask(http_, "GET", "/props", [("Host", "rebound.example")])[0], 403)
+            lines = err.getvalue().splitlines()
+            self.assertTrue(lines[-2].endswith("7 more refused requests not shown (over 5 in 1.0 s)"), lines[-2:])
+            self.assertIn("-> 403", lines[-1])
+            # a request's own 400 (it has a request number) is not a refusal: always logged
+            for _ in range(6):
+                st, _, _ = self.ask(http_, "POST", "/v1/chat/completions", [("Host", "127.0.0.1"), ("x-api-key", "k")],
+                                    json.dumps({"messages": "no"}).encode())
+                self.assertEqual(st, 400)
+        self.assertEqual(sum(" 400: messages" in ln for ln in err.getvalue().splitlines()), 6)
+        self.assertEqual(srv.eng.calls, [])
+
     def test_warnings_from_requests_stay_bounded(self) -> None:
         srv, _ = self.serve(base._ScriptEngine(["ok"]))
         err = io.StringIO()

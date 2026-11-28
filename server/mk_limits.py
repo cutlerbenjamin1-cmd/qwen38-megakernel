@@ -17,6 +17,9 @@ REQUEST_TIMEOUT_S = 300  # MK_REQUEST_TIMEOUT_S: a request's headers and body ar
 # Python's parser bounds only each line (64 KiB) and their number (100): 6.4 MB a connection. llama-server's
 # cpp-httplib takes 8 KiB a line; clients send a few hundred bytes (SDKs, curl) to a few KB (a browser's cookies)
 HEADER_MAX_BYTES = 64 << 10
+# console lines of refused requests (the gate's, the size and framing limits', unknown routes: anyone who reaches the
+# port can cause them, a looping client a thousand a second): this many in a window of this many seconds, then a count
+REFUSAL_LINES, REFUSAL_WINDOW_S = 20, 60
 FLT_MAX = 3.4028234663852886e38  # (the engine takes sampling values as fp32)
 WARN_KEYS, WARN_KEY_LEN, WARN_TEXT_LEN = 256, 128, 2000  # warn_once: its keys and texts can come from a request
 MAX_IMAGES = 32  # MK_MAX_IMAGES: images per request
