@@ -81,27 +81,42 @@ class CommitGateTests(unittest.TestCase):
         self.assertEqual(ft.readings, 21)
 
 
+def allocated(path):
+    """bytes the file takes on disk (Windows: GetCompressedFileSizeW, a sparse file's allocated clusters; else st_blocks)"""
+    if os.name != "nt":
+        return os.stat(path).st_blocks * 512
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCompressedFileSizeW.restype = ctypes.c_ulong
+    k32.GetCompressedFileSizeW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+    hi = ctypes.c_ulong()
+    ctypes.set_last_error(0)
+    lo = k32.GetCompressedFileSizeW(path, ctypes.byref(hi))
+    if lo == 0xFFFFFFFF and ctypes.get_last_error():
+        raise OSError(ctypes.get_last_error(), f"GetCompressedFileSizeW({path})")
+    return (hi.value << 32) | lo
+
+
 class SparseCopyTests(unittest.TestCase):
-    def test_make_sparse(self):
+    def test_make_sparse_and_extend(self):
+        # (Windows: Python's truncate, the CRT's _chsize_s, writes the zeros, so even a sparse file took 36 MB to all of its
+        # 1 GiB depending on timing; extend() moves the end with SetEndOfFile, which takes no clusters)
         m = load()
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "copy")
-            with open(path, "wb") as f:
-                ok = m.make_sparse(f)
-                f.write(b"GGUF" + bytes(60))
-                f.truncate(1 << 30)
-            self.assertEqual(os.path.getsize(path), 1 << 30)
-            if os.name != "nt":
-                self.assertTrue(ok)  # (POSIX: an extended file is a hole anyway)
-                return
-            if not ok:
-                self.skipTest(f"the temporary folder's file system has no sparse files ({d})")
-            hi = ctypes.c_ulong()
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.GetCompressedFileSizeW.restype = ctypes.c_ulong
-            k32.GetCompressedFileSizeW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
-            lo = k32.GetCompressedFileSizeW(path, ctypes.byref(hi))
-            self.assertLess((hi.value << 32) | lo, 64 << 20, "the 1 GiB copy took its clusters on disk")
+        for k in range(4):
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "copy")
+                with open(path, "wb") as f:
+                    ok = m.make_sparse(f)
+                    if not ok:
+                        self.skipTest(f"the temporary folder's file system has no sparse files ({d})")
+                    f.write(b"GGUF" + bytes(60))
+                    m.extend(f, 1 << 30)
+                    f.write(b"tail")  # (the file position is the new end)
+                self.assertEqual(os.path.getsize(path), (1 << 30) + 4)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(4), b"GGUF")
+                    f.seek(1 << 30)
+                    self.assertEqual(f.read(), b"tail")
+                self.assertLess(allocated(path), 16 << 20, f"run {k}: the 1 GiB copy took its clusters on disk")
 
 
 if __name__ == "__main__":

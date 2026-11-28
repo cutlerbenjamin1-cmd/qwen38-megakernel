@@ -342,20 +342,40 @@ def case_slot_ck(L):
     return ok
 
 
+def _k32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.DeviceIoControl.restype = k32.SetFilePointerEx.restype = k32.SetEndOfFile.restype = ctypes.c_int
+    k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                                    ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
+    k32.SetFilePointerEx.argtypes = [ctypes.c_void_p, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_ulong]
+    k32.SetEndOfFile.argtypes = [ctypes.c_void_p]
+    return k32
+
+
 def make_sparse(f):
-    """Windows: open file f marked sparse, so that extending it allocates no clusters (NTFS allocates an extended file's
+    """Windows: open file f marked sparse, so that extend() allocates no clusters (NTFS allocates an extended file's
     clusters otherwise); True where an extension leaves a hole anyway (POSIX file systems), False if it could not be"""
     if os.name != "nt":
         return True
     import msvcrt
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.DeviceIoControl.restype = ctypes.c_int
-    k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
-                                    ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
     got = ctypes.c_ulong()
     FSCTL_SET_SPARSE = 0x000900C4
-    return bool(k32.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), FSCTL_SET_SPARSE, None, 0, None, 0, ctypes.byref(got),
-                                    None))
+    return bool(_k32().DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), FSCTL_SET_SPARSE, None, 0, None, 0,
+                                       ctypes.byref(got), None))
+
+
+def extend(f, size):
+    """open file f extended to size bytes, its position at the new end: truncate on POSIX; on Windows SetEndOfFile, since
+    Python's truncate there (the CRT's _chsize_s) writes the zeros, which takes the space even in a sparse file"""
+    if os.name != "nt":
+        f.truncate(size)
+    else:
+        import msvcrt
+        f.flush()
+        k32, h = _k32(), msvcrt.get_osfhandle(f.fileno())
+        if not (k32.SetFilePointerEx(h, size, None, 0) and k32.SetEndOfFile(h)):
+            raise OSError(ctypes.get_last_error(), f"SetEndOfFile to {size} bytes failed")
+    f.seek(0, os.SEEK_END)
 
 
 def case_model_values(L):
@@ -381,7 +401,7 @@ def case_model_values(L):
         path = os.path.join(d, "changed.gguf")
         with open(path, "wb") as f:
             make_sparse(f)
-            f.truncate(os.path.getsize(MODEL))
+            extend(f, os.path.getsize(MODEL))
         for key, typ, off, fmt, val in cases:
             at = head.find(struct.pack("<Q", len(key)) + key)
             if not check(at >= 0, f"{key.decode()} is in the model's first 64 MiB"):
