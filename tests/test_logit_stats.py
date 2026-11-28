@@ -1,7 +1,8 @@
 """logit_stats.h (the CLI's --kld / --ref-out, tools/llama_ref): make_rec's top-token ordering and the report's percentiles
 are strict weak orderings with NaN in the data (a NaN logit below every number, a NaN statistic above), and give the
-results of the plain comparisons on rows without NaN. A small driver built with the C++ compiler on PATH (CI: c++), with
-the address and undefined-behaviour sanitizers where the compiler has them.
+results of the plain comparisons on rows without NaN. A small driver built with the first compiler on PATH that builds and
+runs a C++17 probe (CI: c++; none: a skip), with the address and undefined-behaviour sanitizers where the compiler has them
+(not on Windows).
 
 MK_LOGIT_STATS_DIR: the directory whose logit_stats.h is tested (default: this tree's)."""
 import os
@@ -112,31 +113,78 @@ int main() {
 """
 
 
-def _compilers():
+# a C++17 program with the standard headers logit_stats.h includes: what a usable compiler must build and run
+PROBE = r"""
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <numeric>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+int main() {
+    std::optional<int> x = 1;
+    if constexpr (sizeof(int) >= 2) return *x - 1;
+    return 1;
+}
+"""
+
+
+def _base_cmd(name, exe, src, prog, inc=None):
+    """the command that builds src into prog with compiler name (cl, or a g++-like one)"""
+    if name == "cl":
+        return [exe, "/nologo", "/O1", "/EHsc", "/std:c++17"] + ([f"/I{inc}"] if inc else []) + [src, f"/Fe{prog}"]
+    cmd = [exe, "-O1", "-std=c++17", "-pthread"] + ([f"-I{inc}"] if inc else []) + [src, "-o", prog]
+    if os.name == "nt":  # (MinGW: its runtime linked in, so that the program runs without it on PATH)
+        cmd.append("-static")
+    return cmd
+
+
+def _compiler(d):
+    """the first compiler on PATH (Windows: cl, g++, clang++; else c++, g++, clang++) that builds and runs PROBE in d:
+    (name, exe, None), or (None, None, why none did)"""
     names = ("cl", "g++", "clang++") if os.name == "nt" else ("c++", "g++", "clang++")
-    return [(n, shutil.which(n)) for n in names if shutil.which(n)]
+    Path(d, "probe.cpp").write_text(PROBE, encoding="utf-8")
+    prog = "probe.exe" if os.name == "nt" else "probe"
+    why = []
+    for name in names:
+        exe = shutil.which(name)
+        if not exe:
+            continue
+        try:
+            r = subprocess.run(_base_cmd(name, exe, "probe.cpp", prog), cwd=d, capture_output=True, text=True, timeout=300)
+            if r.returncode == 0:
+                r = subprocess.run([str(Path(d, prog))], cwd=d, capture_output=True, text=True, timeout=60)
+                if r.returncode == 0:
+                    return name, exe, None
+                why.append(f"{exe}: the C++17 probe built but did not run (exit {r.returncode})")
+                continue
+            err = (r.stderr or r.stdout).strip().splitlines()
+            why.append(f"{exe}: no C++17 ({err[0] if err else 'exit ' + str(r.returncode)})")
+        except (OSError, subprocess.SubprocessError) as e:
+            why.append(f"{exe}: {e}")
+    return None, None, "; ".join(why) or "none on PATH"
 
 
 class LogitStatsOrderTests(unittest.TestCase):
     def test_orderings_with_nan(self):
-        found = _compilers()
-        if not found:
-            self.skipTest("no C++ compiler on PATH (c++ / g++ / clang++; Windows: cl, g++, clang++)")
         inc = Path(os.environ.get("MK_LOGIT_STATS_DIR", str(ROOT)))
         self.assertTrue((inc / "logit_stats.h").is_file(), inc)
-        name, exe = found[0]
         with tempfile.TemporaryDirectory(prefix="mk-logit-stats-") as d:
+            name, exe, why = _compiler(d)
+            if not name:
+                self.skipTest(f"no C++17 compiler on PATH (Windows: cl, g++, clang++; else c++, g++, clang++): {why}")
             Path(d, "drv.cpp").write_text(DRIVER, encoding="utf-8")
             prog = Path(d, "drv.exe" if os.name == "nt" else "drv")
-            if name == "cl":
-                tries = [[exe, "/nologo", "/O1", "/EHsc", "/std:c++17", f"/I{inc}", "drv.cpp", f"/Fe{prog.name}"]]
-            else:
-                base = [exe, "-O1", "-std=c++17", "-pthread", f"-I{inc}", "drv.cpp", "-o", prog.name]
-                if os.name == "nt":  # (MinGW: its runtime linked in, so that the program runs without it on PATH)
-                    base.append("-static")
-                tries = [base + ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"], base]
+            base = _base_cmd(name, exe, "drv.cpp", prog.name, inc)
+            san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
+            tries = [base] if name == "cl" or os.name == "nt" else [base + san, base]
             r = None
-            for cmd in tries:  # (the sanitizers where the compiler and its runtime have them)
+            for cmd in tries:  # (POSIX: the sanitizers where the compiler and its runtime have them; the driver must build without)
                 r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=300)
                 if r.returncode == 0:
                     break
