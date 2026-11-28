@@ -1810,6 +1810,66 @@ class ChatTemplateOptionTests(_HttpCase):
             self.assertEqual(self._main("--chat-template", "chatml")[0], None)  # (it starts)
             self.assertIn("Hi", self.mk.make_template(TEMPLATE).render(messages=[{"role": "user", "content": "Hi"}]))
 
+    def test_a_context_of_0_without_agents_is_refused_before_the_port_opens(self) -> None:
+        clean = {k: v for k, v in os.environ.items() if k not in ("MK_AGENTS", "MK_CK_SLOTS", "MK_PF_CAP", "MK_EXACT")}
+        with mock.patch.dict(os.environ, clean, clear=True):  # (main() sets --agents' variables)
+            for argv in (("-c", "0"), ("-c", "-5"), ("--ctx", "0")):
+                code, err, _ = self._main(*argv)
+                self.assertEqual(code, 2, argv)
+                self.assertIn("--ctx: expected positions > 0", err)
+            self.assertEqual(self._main("-c", "4096")[0], None)
+            self.assertEqual(self._main("--agents", "2", "-c", "0")[0], None)  # (the slots' "most that fit")
+
+    def _started(self, *argv, env=None):
+        """stderr of mk.main() with these options (--plain) through its startup lines, its HTTPServer and Server fakes:
+        serving ends at once (a Ctrl+C)"""
+        class Httpd:
+            def __init__(self, *a):
+                self.RequestHandlerClass = None
+
+            def serve_forever(self):
+                raise KeyboardInterrupt
+
+            def shutdown(self):
+                pass
+
+            def server_close(self):
+                pass
+        keys = ("MK_TIMEOUT_S", "MK_REQUEST_TIMEOUT_S", "MK_CORS_ORIGINS", "MK_API_KEY", "MK_ALLOW_HOSTS", "MK_AGENTS")
+        clean = {k: v for k, v in os.environ.items() if k not in keys}
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", "--plain", *argv]), \
+                mock.patch.object(self.mk, "HTTPServer", Httpd), mock.patch.object(self.mk, "Server", mock.Mock()), \
+                mock.patch.object(self.mk, "SlotServer", mock.Mock()), \
+                mock.patch.object(self.mk.GatedHandler, "timeout", self.mk.GatedHandler.timeout), \
+                mock.patch.object(self.mk, "REQUEST_TIMEOUT_S", self.mk.REQUEST_TIMEOUT_S), contextlib.redirect_stderr(err):
+            self.mk.main()  # (main() sets the two limits: put back for the other tests)
+        return err.getvalue()
+
+    def test_stall_limits_off_and_a_null_cors_origin_are_startup_warnings(self) -> None:
+        quiet = self._started()
+        self.assertNotIn("warning:", quiet)
+        out = self._started("--cors-origin", "null", env={"MK_TIMEOUT_S": "0", "MK_REQUEST_TIMEOUT_S": "0"})
+        for line in ("warning: --cors-origin null: sandboxed iframes and data: / file: pages of any site may call the server",
+                     "warning: MK_TIMEOUT_S=0: a connection that sends and takes nothing is never closed",
+                     "warning: MK_REQUEST_TIMEOUT_S=0: a request may take any time to arrive"):
+            self.assertIn(line, out)
+        self.assertNotIn("warning: --cors-origin", self._started("--cors-origin", "http://localhost:3000"))
+
+    def test_a_malformed_gguf_header_is_unreadable_not_a_traceback(self) -> None:
+        import struct
+        d = Path(self._tmpdir())
+        head = b"GGUF" + struct.pack("<IQQ", 3, 0, 1)
+        files = {"key past memory": head + struct.pack("<Q", 2 ** 62),
+                 "arrays nested 5000 deep": head + struct.pack("<Q", 1) + b"a" + struct.pack("<I", 9)
+                 + struct.pack("<IQ", 9, 1) * 5000 + struct.pack("<IQ", 0, 1) + b"\0",
+                 "a string past any offset": head + struct.pack("<Q", 1) + b"a" + struct.pack("<IQ", 8, 2 ** 64 - 1)}
+        for name, data in files.items():
+            p = d / "bad.gguf"
+            p.write_bytes(data)
+            self.assertEqual(self.mk.gguf_text_limits(str(p)), (None, None), name)
+
     def test_agents_keep_one_checkpoint_slot_for_the_engines_own_sequence(self) -> None:
         # (its 1024 positions run the warm-up only; each slot has a pool of its own, MK_SLOT_CK)
         keys = ("MK_CK_SLOTS", "MK_PF_CAP", "MK_EXACT")

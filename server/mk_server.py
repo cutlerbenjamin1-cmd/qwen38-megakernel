@@ -30,9 +30,9 @@ first byte, default 300, 0 = no limit), MK_MAX_INFLIGHT_MB (request bodies in me
 503), MK_MAX_CONNECTIONS (open connections, default 256: past it a 503); --api-key / MK_API_KEY requires that key on
 every request but GET /health;
 the image library refuses images over MK_IMAGE_MAX_PIXELS (default 100,000,000) before decoding them. A request
-whose client disconnects stops at the next prefill chunk (2048 tokens) or engine cycle. A connection the server closes
-while the client is still sending (an early 4xx for a body it does not read) is half-closed and drained first (bounded),
-so the client reads the answer instead of a connection reset.
+whose client disconnects stops at the next prefill chunk (MK_PF_CAP tokens, 2048 by default) or engine cycle. A
+connection the server closes while the client is still sending (an early 4xx for a body it does not read) is half-closed
+and drained first (bounded), so the client reads the answer instead of a connection reset.
 """
 import argparse
 import json
@@ -107,8 +107,8 @@ def gguf_text_limits(path):
                     skip(vt)
                 if longest is not None and arch and f"{arch}.context_length" in ctxs:
                     break
-    except (OSError, EOFError, KeyError, struct.error):
-        pass
+    except (OSError, EOFError, KeyError, struct.error, ValueError, OverflowError, MemoryError, RecursionError):
+        pass  # (a malformed file: the engine's loader refuses it with its message)
     return (ctxs.get(f"{arch}.context_length") if arch else None), longest
 
 
@@ -269,6 +269,8 @@ def main():
         os.environ.setdefault("MK_CK_SLOTS", "1")
         for k in ("MK_PF_MIX", "MK_PF_CHUNK", "MK_PF_SOLO"):  # (the slot scheduler's: checked before the model loads)
             env_int(k, 0, 0)
+    elif args.ctx <= 0:  # (the engine refuses it too, after the model's load)
+        ap.error("--ctx: expected positions > 0 (0, the most that fit, is for --agents' slots)")
     if not 0 < args.video_fps <= 30:
         ap.error("--video-fps: expected a rate in (0, 30]")
     if args.video_max_tokens and args.video_max_tokens < max(8, args.image_min_tokens):
@@ -351,6 +353,12 @@ def main():
             log("host names: any (--allow-host *)" if gate.any_host else f"host names: {', '.join(sorted(gate.hosts))} and IP addresses")
         if gate.origins:
             log(f"CORS: pages of {', '.join(sorted(gate.origins))} may call the server")
+        if "null" in gate.origins:
+            log("warning: --cors-origin null: sandboxed iframes and data: / file: pages of any site may call the server")
+        if not GatedHandler.timeout:
+            log("warning: MK_TIMEOUT_S=0: a connection that sends and takes nothing is never closed")
+        if not mk_limits.REQUEST_TIMEOUT_S:
+            log("warning: MK_REQUEST_TIMEOUT_S=0: a request may take any time to arrive")
         if gate.api_key:
             log("API key: required on every request but GET /health")
         exposed = exposure_warning(args.host, gate.api_key)
