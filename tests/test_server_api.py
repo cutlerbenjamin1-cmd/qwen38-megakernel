@@ -6,6 +6,7 @@ import base64
 import http.client
 import io
 import json
+import os
 import socket
 import sys
 import time
@@ -1009,6 +1010,56 @@ class TemplateStartupCheckTests(_HttpCase):
             self.assertEqual(len(warned), 1 if want else 0, (kw, lines))
             if want:
                 self.assertIn(want, warned[0])
+
+
+class StartupBranchTests(_HttpCase):
+    """Server's startup branches that need no engine: SlotServer drops --mmproj (--agents serves text only), and
+    setup_video's answer for each missing piece"""
+
+    def test_agents_drop_mmproj(self) -> None:
+        args, lines = types.SimpleNamespace(mmproj="mm.gguf"), []
+        with mock.patch.object(self.mk.Server, "__init__", lambda self, a: None), \
+                mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+            self.mk.SlotServer(args)
+        self.assertIsNone(args.mmproj)
+        self.assertEqual([ln for ln in lines if "--mmproj ignored" in ln], [
+            "--mmproj ignored: --agents serves text only (images and video need the server without --agents)"])
+
+    def test_setup_video(self) -> None:
+        mk = self.mk
+
+        class Decoder:
+            version = "ffmpeg version 7.1 Copyright"
+            fail = None
+
+            def __init__(self, exe):
+                self.exe = exe
+
+            def check(self):
+                if Decoder.fail:
+                    raise RuntimeError(Decoder.fail)
+
+        def run(frames_ok=True, backend="vit_cpu", exe="/usr/bin/ffmpeg", fail=None, **kw):
+            srv = object.__new__(mk.Server)
+            srv.vision = types.SimpleNamespace(frames_ok=frames_ok, backend=backend)
+            args = types.SimpleNamespace(**{"video_max_tokens": 0, "vision_lib": "libqwen38vision.so", "ffmpeg": None,
+                                            "video_fps": 2.0, "image_max_tokens": 0, **kw})
+            lines, Decoder.fail = [], fail
+            with mock.patch.object(mk, "find_ffmpeg", lambda _: exe), mock.patch.object(mk, "VideoDecoder", Decoder), \
+                    mock.patch.object(mk, "log", lambda *a: lines.append(" ".join(map(str, a)))), \
+                    mock.patch.dict(os.environ, {"MK_FFMPEG": ""}):
+                srv.setup_video(args)
+            return srv.video_ok, srv.decoder, lines
+        ok, dec, lines = run()
+        self.assertEqual((ok, dec.exe, lines), (True, "/usr/bin/ffmpeg", []))
+        self.assertEqual(run(frames_ok=False)[::2], (False, ["video input off: libqwen38vision.so has no video frames "
+                                                             "(mkv_frames_load): rebuild it"]))
+        self.assertEqual(run(exe=None)[::2], (False, ["video input off: no ffmpeg (--ffmpeg / MK_FFMPEG, ffmpeg on PATH, or "
+                                                      "pip install imageio-ffmpeg)"]))
+        self.assertEqual(run(exe=None, ffmpeg="/opt/ff")[::2], (False, ["video input off: ffmpeg not found at /opt/ff"]))
+        self.assertEqual(run(fail="ffmpeg -version failed")[::2], (False, ["video input off: ffmpeg -version failed"]))
+        with self.assertRaisesRegex(RuntimeError, "needs the cpu vision backend"):
+            run(backend="libmtmd", video_max_tokens=256)
 
 
 class LiteralPutBackTests(unittest.TestCase):
