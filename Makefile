@@ -149,8 +149,8 @@ bench/mmq_bench: bench/mmq_bench.cu prefill_gemm.cuh mk_shared.cuh mk_launch.h w
 # window, against a host fp64 attention within a bound from its fp16 / int8 arithmetic, every element written, as the engine
 # runs it for q8 / D / F bit for bit against its run-time-format instances, MK_EXACT's form bit for bit split or not (the
 # split items' partials in one buffer or two) and whole or in pieces; pk_attn2 (MK_ATTN_S8=0 on q8 / F, the fp16 cache's
-# prefill attention: f16) against the same reference; its copies of the engine's helpers must be the engine's text
-# (bench/attn_copies.py)
+# prefill attention: f16) and the QROW form (MK_ATTN_S8=2) against the same reference; its copies of the engine's helpers
+# must be the engine's text (bench/attn_copies.py)
 bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh mk_shared.cuh qwen38_mk.cu prefill_gemm.cuh prefill_host.cu bench/attn_copies.py
 	@python3 bench/attn_copies.py
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $< -o $@
@@ -165,6 +165,7 @@ check: bench/wvgemm_bench bench/kvattn_tinv bench/mmq_bench bench/attn_bench
 	EXA=3 bench/attn_bench F 16384 0 1024:6000
 	EXA=3 bench/attn_bench F 65536 0 1024:40000
 	for f in f16 q8 F; do A2=1 bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done
+	for f in q8 F; do QROW=1 bench/attn_bench $$f 16384 0 1024:0 1024:6000 || exit 1; done
 
 # every GPU check of a build in one run (scripts/gate.sh; the GPU to itself, ~75 min on an RTX 3090):
 #   make gate MK_MODEL=<gguf> GATE_ARGS="--record DIR"   (a reference)   or   GATE_ARGS="--ref DIR"
