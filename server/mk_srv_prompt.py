@@ -11,6 +11,7 @@ from mk_chat import MEDIA_MARKER, TEMPLATE_KWARGS, check_params, normalize_messa
 from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 from mk_log import CON, secs
 from mk_media import VideoBytes
+from mk_slots import common_prefix
 from mk_template import Prompt
 
 PIN_MIN = 1024  # a shared prefix shorter than this is not pinned (Server.ck_pins: it is prefilled again in under ~0.5 s)
@@ -320,12 +321,7 @@ class PromptMixin:
         if self.parked is not None:  # (the host cache: --side-max / --park-mib)
             self.cache_switch(toks, [(p, im.n, im.key) for p, im in images], first_turn, max_tokens, tools)
         seq = eng.sequence()
-        lcp = 0
-        for a, b in zip(seq, toks):
-            if a != b:
-                break
-            lcp += 1
-        lcp = min(lcp, len(toks) - 1)  # at least one token is fed (it produces the next one)
+        lcp = min(common_prefix(seq, toks), len(toks) - 1)  # at least one token is fed (it produces the next one)
         match, img_cut = lcp, None
         # rewind checkpoint at the last <|im_start|> (the generation prompt): a follow-up turn re-renders this turn
         # from there (thinking mode: <think>\n\n</think> instead of <think>\n), so it must not sit at the prompt's end

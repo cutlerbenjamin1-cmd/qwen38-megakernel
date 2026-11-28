@@ -241,6 +241,15 @@ class MegakernelSamplingTests(unittest.TestCase):
             self.assertEqual(len(seeds), 4, body)  # (63 random bits each: a repeat is a fixed seed)
             self.assertTrue(all(0 <= s < 2 ** 63 for s in seeds), body)
 
+    def test_a_seed_past_64_bits_is_the_value_the_engine_gets_on_the_console_too(self) -> None:
+        # (ctypes passes a c_ulonglong modulo 2**64: the console line names that seed)
+        import ctypes
+        srv = object.__new__(self.mk.Server)
+        for s in (2 ** 70 + 5, 2 ** 64, 2 ** 64 - 1, 12):
+            *_, seed, _, desc = srv.sampling_params({"temperature": 0.7, "seed": s})
+            v = ctypes.c_ulonglong(s).value
+            self.assertEqual((seed, desc.split(" seed ")[1]), (v, str(v)), s)
+
 
 class _FakeVisionEngine(_FakeEngine):
     """_FakeEngine with mk_prefill_img's images argument and a character tokenizer"""
@@ -434,7 +443,7 @@ def _chat_server(mk, eng, ctx=4096):
     srv.template = mk.make_template(TEMPLATE)
     srv.args = types.SimpleNamespace(ctx=ctx, ck_every=0, ck_msgs=0, model="test.gguf", lib="libqwen38mk.so", kv="q8",
                                      draft=4, mtp=None, draft_vocab=None, mmproj=None)
-    srv.lock, srv.warned, srv.model_id = threading.Lock(), set(), "test"
+    srv.lock, srv.warned, srv.model_id = mk.FifoLock(), set(), "test"
     return srv
 
 
@@ -687,6 +696,47 @@ class StreamErrorTests(_HttpCase):
         srv, http_ = self.serve(_ScriptEngine(["a"] * 40, fail_at=1))
         status, data = http_.post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 30})
         self.assertEqual((status, json.loads(data)["error"]["type"]), (500, "server_error"))
+
+
+class RenderOnceTests(_HttpCase):
+    """a request's prompt is rendered once, streamed or not, on every generation route, and a template error in a
+    streamed request is still a 400 status before the stream starts"""
+
+    HI = [{"role": "user", "content": "hi"}]
+    ROUTES = (("/v1/chat/completions", {"messages": HI, "max_tokens": 4}),
+              ("/v1/messages", {"messages": HI, "max_tokens": 4}),
+              ("/v1/responses", {"input": "hi", "max_output_tokens": 4}))
+
+    def _post(self, http_, path, body):
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
+        c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        r = c.getresponse()
+        out = r.status, r.getheader("Content-Type"), r.read()
+        c.close()
+        return out
+
+    def test_one_render_per_request(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        renders, render = [], srv.render
+        srv.render = lambda body: renders.append(1) or render(body)
+        for path, body in self.ROUTES:
+            for stream in (False, True):
+                renders.clear()
+                status, ctype, data = self._post(http_, path, {**body, "stream": stream})
+                self.assertEqual(status, 200, (path, stream, data[:200]))
+                self.assertEqual(len(renders), 1, (path, stream))
+
+    def test_a_template_error_in_a_stream_is_a_400(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        srv.template = self.mk.make_template(
+            TEMPLATE + "{% if messages[-1].content == 'boom' %}{{ raise_exception('the template refuses boom') }}{% endif %}")
+        boom = {"/v1/chat/completions": {"messages": [{"role": "user", "content": "boom"}]},
+                "/v1/messages": {"messages": [{"role": "user", "content": "boom"}]}, "/v1/responses": {"input": "boom"}}
+        for path, body in self.ROUTES:
+            status, ctype, data = self._post(http_, path, {**body, **boom[path], "stream": True})
+            self.assertEqual((status, ctype), (400, "application/json"), (path, data[:200]))
+            self.assertIn("the template refuses boom", json.loads(data)["error"]["message"], path)
+            self.assertEqual(self._post(http_, path, {**body, "stream": True})[0], 200, path)  # (keeps serving)
 
 
 # === srv: client disconnects ===
@@ -1040,9 +1090,9 @@ class ReportingTests(_HttpCase):
         self.assertEqual(p["default_generation_settings"]["params"]["temperature"], self.mk.DEF_TEMP)
         self.assertEqual((p["build_info"], p["engine"]["busy"], p["engine"]["kv"]), ("unknown", False, "q8"))
         srv.video_ok = True  # (set by the video track when its decoder works)
-        srv.eng.build = {"commit": "abc1234", "flags": "-DMK_WV=1", "cuda": "12.8"}
+        srv.eng.build = {"commit": "abc1234", "flags": "-DMK_SPEC_LOG=1", "cuda": "12.8"}
         p = json.loads(self._get(http_, "/props")[1])
-        self.assertEqual((p["modalities"]["video"], p["build_info"]), (True, "abc1234 -DMK_WV=1"))
+        self.assertEqual((p["modalities"]["video"], p["build_info"]), (True, "abc1234 -DMK_SPEC_LOG=1"))
         self.assertEqual(p["engine"]["build"]["cuda"], "12.8")
         m = json.loads(self._get(http_, "/v1/models")[1])
         self.assertEqual((m["data"][0]["id"], m["data"][0]["meta"]["n_ctx"], m["models"][0]["name"]), ("test", 4096, "test"))
@@ -1081,6 +1131,13 @@ class ReportingTests(_HttpCase):
         self.assertGreater(len(names), 100)
         self.assertEqual(sorted(names - self.mk.ENV_SHOWN), [])
         self.assertLessEqual(self.mk.ENV_PATHS, self.mk.ENV_SHOWN)
+        # and the converse: every name the list shows is still named by a source or a launcher (one no file names any
+        # more is a dead entry; a former variable the engine warns about is named in its list)
+        named = set()
+        for p in [*ROOT.glob("*.cu"), *ROOT.glob("*.cpp"), *ROOT.glob("*.h"), *ROOT.glob("*.cuh"), *(ROOT / "vision").glob("*.*"),
+                  *(ROOT / "scripts").glob("serve.*"), *[q for q in (ROOT / "server").glob("*.py") if q.name != "mk_srv_info.py"]]:
+            named |= set(re.findall(r"\bMK_[A-Z0-9_]*[A-Z0-9]\b", p.read_text(encoding="utf-8", errors="replace")))
+        self.assertEqual(sorted(self.mk.ENV_SHOWN - named), [])
 
     def test_busy_slot_and_metrics(self) -> None:
         eng = _ScriptEngine(["a"] * 30, delay=0.05)
@@ -1447,6 +1504,13 @@ class ReplyReserveTests(_HttpCase):
         rr = self.mk.reply_reserve
         self.assertEqual([rr(None), rr({"raw": "x"}), rr({"flags": "unknown"}), rr({"flags": "-DMK_SPEC_LOG=1"}),
                           rr({"flags": "-DMK_MAXD=8"}), rr({"flags": "-DMK_MAXD=16 -DMK_ATT_I8=1"})], [16, 16, 16, 16, 16, 19])
+        # the compiler's spellings of the definition: -D NAME=VALUE, hex and octal values, the last definition counts;
+        # build info that is not JSON (MKFLAGS with a quote) is searched as text; a value that is not an integer is none
+        self.assertEqual([rr({"flags": "-D MK_MAXD=16"}), rr({"flags": "-DMK_MAXD=0x10"}), rr({"flags": "-DMK_MAXD=020"}),
+                          rr({"flags": "-DMK_MAXD=16 -DMK_MAXD=8"}), rr({"flags": "-DMK_MAXD=8 -DMK_MAXD=16"}),
+                          rr({"raw": '{"commit": "x", "flags": "-DMK_MAXD=16 -DMK_TAG="a""}'}),
+                          rr({"flags": "-DMK_MAXD=16x"}), rr({"flags": "-DMK_MAXD=1.5"}), rr({"flags": "-DMK_MAXD_X=16"})],
+                         [19, 19, 19, 16, 19, 19, 16, 16, 16])
         CO = self.mk.ContextOverflow
         self.addCleanup(setattr, CO, "RESERVE", CO.RESERVE)
         args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=4096, draft=4, draft_vocab=None, kv="q8",
@@ -1459,6 +1523,101 @@ class ReplyReserveTests(_HttpCase):
                 self.mk.Server(args)
             self.assertEqual(CO.RESERVE, want)
         self.assertEqual(CO(4078, 4096).anthropic, "prompt is too long: 4078 tokens > 4076 maximum")
+
+
+class EngineMarshalTests(unittest.TestCase):
+    """token arrays cross ctypes through array('i'): the C ints ctypes' own constructor makes, read back as the same list;
+    Engine's calls pass and return them so (a fake library in place of libqwen38mk)"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = _load_mk_server()
+
+    def test_c_ints_and_ints(self) -> None:
+        import ctypes
+        import gc
+        mk = self.mk
+        for vals in ([], [0], [5, -1, 2 ** 31 - 1, -2 ** 31], list(range(100_000)), [248_319] * 3):
+            a = mk.c_ints(vals)
+            self.assertEqual(bytes(a), bytes((ctypes.c_int * len(vals))(*vals)), vals[:4])
+            self.assertEqual((mk.ints(a, len(vals)), mk.ints(a, len(vals) // 2)), (vals, vals[:len(vals) // 2]))
+            self.assertTrue(all(type(v) is int for v in mk.ints(a, len(vals))))
+        for bad in ([2 ** 31], [-2 ** 31 - 1]):  # (ctypes' constructor would wrap them)
+            with self.assertRaises(OverflowError):
+                mk.c_ints(bad)
+        a = mk.c_ints(list(range(1000)))
+        gc.collect()
+        self.assertEqual(list(a), list(range(1000)))  # (the ctypes array keeps its buffer alive)
+
+    def test_a_piece_the_library_failed_to_give_is_asked_again(self) -> None:
+        calls = []
+
+        def mk_piece(h, tok, buf, cap):
+            calls.append(tok)
+            if len(calls) == 1:
+                return -2 ** 31  # (an error: INT_MIN)
+            buf.value = b"ok"
+            return 2
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng._pieces, eng.L = 1, {}, types.SimpleNamespace(mk_piece=mk_piece)
+        self.assertEqual([eng.piece(5), eng.piece(5), eng.piece(5)], [b"", b"ok", b"ok"])
+        self.assertEqual(calls, [5, 5])  # (the error was not kept; the piece is)
+
+    def test_a_text_past_2_gib_is_refused_before_the_tokenizer(self) -> None:
+        class HugeBytes(bytes):
+            def __len__(self):
+                return 2 ** 31
+
+        class Huge(str):  # (its UTF-8 is 2 GiB: an int length would wrap)
+            def encode(self, *a):
+                return HugeBytes()
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng.tok_flags = 1, False
+        eng.L = types.SimpleNamespace(mk_tokenize=mock.Mock(side_effect=AssertionError("the library was called")))
+        with self.assertRaises(self.mk.BadRequest) as cm:
+            eng.tokenize(Huge("x"))
+        self.assertIn("at most 2 GiB", str(cm.exception))
+
+    def test_the_engine_passes_and_reads_token_arrays(self) -> None:
+        seen, held = [], list(range(7, 70_007))
+
+        def mk_sequence(h, out, n):
+            if out is not None:
+                for i in range(min(n, len(held))):
+                    out[i] = held[i]
+            return len(held)
+
+        def mk_prefill_ck(h, arr, n, ck_at):
+            seen.append(("prefill", list(arr[:n]), ck_at))
+            return 42
+
+        def mk_slot_begin2(h, slot, arr, n, *sp):
+            seen.append(("slot_begin", slot, list(arr[:n])))
+            return 3
+
+        def mk_slot_sequence(h, slot, out, n):
+            return mk_sequence(h, out, n)
+
+        def mk_tokenize(h, b, nb, out, cap):
+            ids = list(b)
+            if cap < len(ids):
+                return -len(ids)
+            for i, v in enumerate(ids):
+                out[i] = v
+            return len(ids)
+
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng.pool, eng.tok_flags = 1, False, False
+        eng.L = types.SimpleNamespace(mk_sequence=mk_sequence, mk_prefill_ck=mk_prefill_ck, mk_slot_begin2=mk_slot_begin2,
+                                      mk_slot_sequence=mk_slot_sequence, mk_tokenize=mk_tokenize)
+        self.assertEqual((eng.sequence(), eng.slot_sequence(2)), (held, held))
+        held[:] = []
+        self.assertEqual(eng.sequence(), [])
+        toks = list(range(248_000, 248_320)) * 100
+        self.assertEqual((eng.prefill(toks, 5), eng.slot_begin(1, toks, 0.0, 1.0, 20, 0.0, 0)), (42, 3))
+        self.assertEqual(seen, [("prefill", toks, 5), ("slot_begin", 1, toks)])
+        text = "tokens " * 5000
+        self.assertEqual(eng.tokenize(text), list(text.encode()))
 
 
 class ChatTemplateOptionTests(_HttpCase):
@@ -1666,6 +1825,66 @@ class ChatTemplateOptionTests(_HttpCase):
             self.assertIn("pip install -U", self.mk.jinja2_too_old())
             self.assertEqual(self._main("--chat-template", "chatml")[0], None)  # (it starts)
             self.assertIn("Hi", self.mk.make_template(TEMPLATE).render(messages=[{"role": "user", "content": "Hi"}]))
+
+    def test_a_context_of_0_without_agents_is_refused_before_the_port_opens(self) -> None:
+        clean = {k: v for k, v in os.environ.items() if k not in ("MK_AGENTS", "MK_CK_SLOTS", "MK_PF_CAP", "MK_EXACT")}
+        with mock.patch.dict(os.environ, clean, clear=True):  # (main() sets --agents' variables)
+            for argv in (("-c", "0"), ("-c", "-5"), ("--ctx", "0")):
+                code, err, _ = self._main(*argv)
+                self.assertEqual(code, 2, argv)
+                self.assertIn("--ctx: expected positions > 0", err)
+            self.assertEqual(self._main("-c", "4096")[0], None)
+            self.assertEqual(self._main("--agents", "2", "-c", "0")[0], None)  # (the slots' "most that fit")
+
+    def _started(self, *argv, env=None):
+        """stderr of mk.main() with these options (--plain) through its startup lines, its HTTPServer and Server fakes:
+        serving ends at once (a Ctrl+C)"""
+        class Httpd:
+            def __init__(self, *a):
+                self.RequestHandlerClass = None
+
+            def serve_forever(self):
+                raise KeyboardInterrupt
+
+            def shutdown(self):
+                pass
+
+            def server_close(self):
+                pass
+        keys = ("MK_TIMEOUT_S", "MK_REQUEST_TIMEOUT_S", "MK_CORS_ORIGINS", "MK_API_KEY", "MK_ALLOW_HOSTS", "MK_AGENTS")
+        clean = {k: v for k, v in os.environ.items() if k not in keys}
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", "--plain", *argv]), \
+                mock.patch.object(self.mk, "HTTPServer", Httpd), mock.patch.object(self.mk, "Server", mock.Mock()), \
+                mock.patch.object(self.mk, "SlotServer", mock.Mock()), \
+                mock.patch.object(self.mk.GatedHandler, "timeout", self.mk.GatedHandler.timeout), \
+                mock.patch.object(self.mk, "REQUEST_TIMEOUT_S", self.mk.REQUEST_TIMEOUT_S), contextlib.redirect_stderr(err):
+            self.mk.main()  # (main() sets the two limits: put back for the other tests)
+        return err.getvalue()
+
+    def test_stall_limits_off_and_a_null_cors_origin_are_startup_warnings(self) -> None:
+        quiet = self._started()
+        self.assertNotIn("warning:", quiet)
+        out = self._started("--cors-origin", "null", env={"MK_TIMEOUT_S": "0", "MK_REQUEST_TIMEOUT_S": "0"})
+        for line in ("warning: --cors-origin null: sandboxed iframes and data: / file: pages of any site may call the server",
+                     "warning: MK_TIMEOUT_S=0: a connection that sends and takes nothing is never closed",
+                     "warning: MK_REQUEST_TIMEOUT_S=0: a request may take any time to arrive"):
+            self.assertIn(line, out)
+        self.assertNotIn("warning: --cors-origin", self._started("--cors-origin", "http://localhost:3000"))
+
+    def test_a_malformed_gguf_header_is_unreadable_not_a_traceback(self) -> None:
+        import struct
+        d = Path(self._tmpdir())
+        head = b"GGUF" + struct.pack("<IQQ", 3, 0, 1)
+        files = {"key past memory": head + struct.pack("<Q", 2 ** 62),
+                 "arrays nested 5000 deep": head + struct.pack("<Q", 1) + b"a" + struct.pack("<I", 9)
+                 + struct.pack("<IQ", 9, 1) * 5000 + struct.pack("<IQ", 0, 1) + b"\0",
+                 "a string past any offset": head + struct.pack("<Q", 1) + b"a" + struct.pack("<IQ", 8, 2 ** 64 - 1)}
+        for name, data in files.items():
+            p = d / "bad.gguf"
+            p.write_bytes(data)
+            self.assertEqual(self.mk.gguf_text_limits(str(p)), (None, None), name)
 
     def test_agents_keep_one_checkpoint_slot_for_the_engines_own_sequence(self) -> None:
         # (its 1024 positions run the warm-up only; each slot has a pool of its own, MK_SLOT_CK)
@@ -2194,6 +2413,93 @@ class HostCacheTests(_HttpCase):
             th.join(5)
         self.assertEqual(order, list(range(6)))
         self.assertFalse(lock.locked())
+
+    def test_a_waiter_whose_client_left_gives_its_turn_up(self) -> None:
+        """FifoLock.turn(gone): a waiter whose gone() turns True leaves the line at once (False), the others keep their
+        order; one that leaves when its turn has come, or with an error from gone(), stalls no one"""
+        lock, order, gone, got = self.mk.FifoLock(), [], {}, {}
+        self.addCleanup(setattr, self.mk.FifoLock, "POLL_S", self.mk.FifoLock.POLL_S)
+        self.mk.FifoLock.POLL_S = 0.01
+        lock.acquire()
+
+        def worker(i):
+            def left():
+                if gone.get(i) == "raise":
+                    raise OSError("test")
+                return gone.get(i, False)
+            try:
+                with lock.turn(left) as ok:
+                    got[i] = ok
+                    if ok:
+                        order.append(i)
+            except OSError:
+                got[i] = "raised"
+        ths = []
+        for i in range(6):
+            ths.append(threading.Thread(target=worker, args=(i,)))
+            ths[-1].start()
+            time.sleep(0.02)  # (each waits before the next arrives)
+        gone[1], gone[3], gone[4] = True, True, "raise"
+        for i in (1, 3, 4):
+            ths[i].join(5)
+        self.assertEqual((got, order, lock.locked()), ({1: False, 3: False, 4: "raised"}, [], True))
+        lock.release()
+        for th in ths:
+            th.join(5)
+        self.assertEqual((order, got[0], got[2], got[5]), ([0, 2, 5], True, True, True))
+        self.assertEqual(lock._left, set())
+        self.assertTrue(lock.acquire(lambda: True))  # (free: taken at once, gone() not asked)
+        lock.release()
+        self.assertFalse(lock.locked())
+
+
+class _GatedEngine(_ScriptEngine):
+    """_ScriptEngine whose decode cycles wait for `go` (a request that holds the engine as long as a test wants)"""
+
+    def __init__(self, pieces):
+        super().__init__(pieces)
+        self.go, self.stepping = threading.Event(), threading.Event()
+
+    def step(self):
+        self.stepping.set()
+        self.go.wait(10)
+        return super().step()
+
+
+class WaitingRequestTests(_HttpCase):
+    """a request waiting for the engine whose client leaves is dropped while it waits: its body's charge on
+    MK_MAX_INFLIGHT_MB goes, it is counted as cancelled, the requests behind it are served in their order"""
+
+    def test_a_waiting_request_whose_client_left_is_dropped(self) -> None:
+        self.addCleanup(setattr, self.mk.FifoLock, "POLL_S", self.mk.FifoLock.POLL_S)
+        self.mk.FifoLock.POLL_S = 0.02
+        eng = _GatedEngine(["a"] * 10)
+        srv, http_ = self.serve(eng)
+        renders, render = [], srv.render
+        srv.render = lambda body: renders.append(body["messages"][0]["content"][:1]) or render(body)
+        first = {"messages": [{"role": "user", "content": "A"}], "max_tokens": 4}
+        out = {}
+        ta = threading.Thread(target=lambda: out.setdefault("a", http_.post(first)))
+        ta.start()
+        self.assertTrue(eng.stepping.wait(5))  # (A holds the engine)
+        used = http_.httpd.bodies.used
+        big = _request({"messages": [{"role": "user", "content": "B" + "x" * 200_000}], "max_tokens": 4})
+        with socket.create_connection(("127.0.0.1", http_.port), timeout=5) as s:
+            s.sendall(big)
+            t0 = time.time()
+            while http_.httpd.bodies.used < used + 200_000:  # (B's body is in, B waits for the engine)
+                self.assertLess(time.time() - t0, 5)
+                time.sleep(0.005)
+        t0 = time.time()  # (B's client closed its connection)
+        while http_.httpd.bodies.used != used or srv.counters().get("requests_cancelled") != 1:
+            self.assertLess(time.time() - t0, 5, "the waiting request kept its body after its client left")
+            time.sleep(0.005)
+        self.assertTrue(srv.lock.locked())  # (while A still runs)
+        eng.go.set()
+        ta.join(10)
+        self.assertEqual(out["a"][0], 200)
+        self.assertEqual(http_.post({"messages": [{"role": "user", "content": "C"}], "max_tokens": 4})[0], 200)
+        self.assertEqual(renders, ["A", "C"])  # (B never ran)
 
 
 class QuietHostCacheTests(_HttpCase):

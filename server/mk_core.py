@@ -246,6 +246,10 @@ class NoLock(contextlib.nullcontext):
     def locked():
         return False
 
+    @staticmethod
+    def turn(gone=None):  # (FifoLock.turn's: a request waiting for a slot is dropped by the scheduler, SlotJob)
+        return contextlib.nullcontext(True)
+
 
 class SlotServer(Server):
     """--agents N: up to N requests are served at once, each in a parallel slot of the engine (SlotScheduler), with the

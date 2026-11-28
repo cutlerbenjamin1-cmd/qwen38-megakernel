@@ -1,18 +1,41 @@
 """The engine's C API through ctypes."""
+import array
 import contextlib
 import ctypes
 import json
 import re
 import threading
 
-from mk_errors import ContextOverflow, PrefillCancelled
+from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
+
+# a -DMK_MAXD definition in the build's flags (nvcc's -D NAME=VALUE or -DNAME=VALUE; a C integer: decimal, hex, octal)
+MAXD_FLAG = re.compile(r"-D\s*MK_MAXD=(0[xX][0-9a-fA-F]+|\d+)(?![\w.])")
 
 
 def reply_reserve(build):
     """the positions a reply leaves free at the context's end (ContextOverflow.RESERVE) for a library's build (mk_build_info):
-    the engine steps while n + MAXD + 2 < ctx, MAXD the verify pass's rows, 8, or 16 in a -DMK_MAXD=16 build"""
-    m = re.search(r"-DMK_MAXD=(\d+)", str(build.get("flags", "")) if isinstance(build, dict) else "")
-    return max(ContextOverflow.RESERVE, int(m.group(1)) + 3) if m else ContextOverflow.RESERVE
+    the engine steps while n + MAXD + 2 < ctx, MAXD the verify pass's rows, 8, or 16 in a -DMK_MAXD=16 build (the last
+    definition in the flags counts, as for the compiler; build info that is not JSON is searched as text)"""
+    text = (build.get("flags", build.get("raw", "")) if isinstance(build, dict) else "")
+    found = MAXD_FLAG.findall(str(text))
+    if not found:
+        return ContextOverflow.RESERVE
+    v = found[-1]
+    maxd = int(v, 16) if v[:2] in ("0x", "0X") else int(v, 8) if len(v) > 1 and v[0] == "0" else int(v)
+    return max(ContextOverflow.RESERVE, maxd + 3)
+
+
+def c_ints(values):
+    """a list of ints (token ids) as a C int array for the C API, through array('i') (C int too): several times faster
+    than ctypes' constructor for a long prompt, the same bytes; a value outside int's range is an OverflowError, where
+    ctypes' constructor would wrap it. The ctypes array keeps the array it is made from alive."""
+    a = array.array("i", values)
+    return (ctypes.c_int * len(a)).from_buffer(a) if a else (ctypes.c_int * 0)()
+
+
+def ints(out, n):
+    """the first n values of a C int array (ctypes) as a list, read through its buffer"""
+    return memoryview(out).cast("B").cast("i")[:n].tolist()
 
 
 class Engine:
@@ -71,7 +94,7 @@ class Engine:
         else:
             self.h = L.mk_new(model.encode(), ctx, n_draft, dv, kv_mode)
         if not self.h:
-            raise RuntimeError(L.mk_last_error().decode())
+            raise RuntimeError(L.mk_last_error().decode(errors="replace"))
         self.has_mtp = True  # False: no MTP layer, plain decoding at depth 0
         if hasattr(L, "mk_has_mtp"):
             L.mk_has_mtp.restype, L.mk_has_mtp.argtypes = ctypes.c_int, [vp]
@@ -168,7 +191,7 @@ class Engine:
         return c.value, d.value, a.value
 
     def _err(self, what):
-        return RuntimeError(f"{what}: {self.L.mk_last_error().decode()}")
+        return RuntimeError(f"{what}: {self.L.mk_last_error().decode(errors='replace')}")
 
     def chat_template(self):
         n = self.L.mk_chat_template(self.h, None, 0)
@@ -181,6 +204,8 @@ class Engine:
         add_special: the vocabulary's BOS / EOS where it adds them (llama_tokenize's parse_special / add_special;
         other than the defaults they need mk_tokenize2: ValueError without it)"""
         b = text.encode()
+        if len(b) > 2 ** 31 - 1:  # (the C API takes the length as an int)
+            raise BadRequest(f"a prompt text of {len(b):,} bytes: the tokenizer takes at most 2 GiB")
         if special and not add_special:
             def run(out, cap):
                 return self.L.mk_tokenize(self.h, b, len(b), out, cap)
@@ -198,7 +223,7 @@ class Engine:
             n = run(out, cap)
         if n < 0:
             raise self._err("tokenize")
-        return list(out[:n])
+        return ints(out, n)
 
     def controls(self):
         """{text: id} of the vocabulary's control (and unknown) tokens: the ones whose text tokenize(special=False) keeps
@@ -224,7 +249,9 @@ class Engine:
             if -2 ** 31 < n < 0:  # (-size: a longer piece, read again into its size, as tokenize does; INT_MIN: an error)
                 buf = ctypes.create_string_buffer(-n)
                 n = self.L.mk_piece(self.h, tok, buf, -n)
-            p = self._pieces[tok] = buf.raw[:max(n, 0)]
+            p = buf.raw[:max(n, 0)]
+            if n >= 0:  # (an error, INT_MIN, is not kept: the next call asks the library again)
+                self._pieces[tok] = p
         return p
 
     def is_eog(self, tok):
@@ -280,7 +307,7 @@ class Engine:
     def prefill(self, toks, ck_at=-1, cks=(), images=()):
         """cks: more checkpoint positions (absolute; the engine moves them onto its scan grid), ck_at stays exact.
         images: (pos, nx, ny, rows address) of each image the fed positions overlap (absolute positions)"""
-        arr = (ctypes.c_int * len(toks))(*toks)
+        arr = c_ints(toks)
         if images:
             k = len(images)
             ca = (ctypes.c_int * max(len(cks), 1))(*cks)
@@ -293,7 +320,7 @@ class Engine:
         else:
             r = self.L.mk_prefill_ck(self.h, arr, len(toks), ck_at)
         if r == -2:  # (mk_cancel)
-            raise PrefillCancelled(self.L.mk_last_error().decode())
+            raise PrefillCancelled(self.L.mk_last_error().decode(errors="replace"))
         if r < 0:
             raise self._err("prefill")
         return r
@@ -316,7 +343,7 @@ class Engine:
         n = self.L.mk_sequence(self.h, None, 0)
         out = (ctypes.c_int * max(n, 1))()
         self.L.mk_sequence(self.h, out, n)
-        return list(out[:n])
+        return ints(out, n)
 
     def committed(self):
         return self.L.mk_committed(self.h)
@@ -449,7 +476,7 @@ class Engine:
         """slot <- the prompt and its sampling, reusing what the slot's sequence has (truncated at the divergence, else
         back to its newest checkpoint before it, else from scratch); returns the reused tokens: slot_prefill feeds the
         rest"""
-        arr = (ctypes.c_int * len(toks))(*toks)
+        arr = c_ints(toks)
         r = self.L.mk_slot_begin2(self.h, slot, arr, len(toks), temp, top_p, top_k, min_p, seed, 0, 0)
         if r < 0:
             raise self._err("slot prompt")
@@ -462,7 +489,7 @@ class Engine:
         checkpoint before the call (slot_sequence)"""
         r = self.L.mk_slot_prefill(self.h, slot, budget)
         if r == -2:
-            raise PrefillCancelled(self.L.mk_last_error().decode())
+            raise PrefillCancelled(self.L.mk_last_error().decode(errors="replace"))
         if r < 0:
             raise self._err("slot prefill")
         return r
@@ -476,7 +503,7 @@ class Engine:
         n = self.L.mk_slot_sequence(self.h, slot, out, n)
         if n < 0:
             raise self._err("slot sequence")
-        return list(out[:n])
+        return ints(out, n)
 
     def _slot_tokens(self, n, out, cnt):
         return [list(out[i * self.SLOT_PER:i * self.SLOT_PER + cnt[i]]) for i in range(n)]

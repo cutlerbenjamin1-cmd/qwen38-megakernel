@@ -2,6 +2,7 @@
 import time
 
 from mk_log import log, mib, secs, vlog
+from mk_slots import common_prefix
 
 
 class Parked:
@@ -37,12 +38,7 @@ class CacheMixin:
     def resume_point(self, seq, committed, cks, cached_spans, toks, spans):
         """how load_prompt would continue `toks` (image spans `spans`) on the cached `seq`: (common prefix, the image
         position that cut it or None, the position it resumes at, 'append' | 'checkpoint' | 'reset')"""
-        lcp = 0
-        for a, b in zip(seq, toks):
-            if a != b:
-                break
-            lcp += 1
-        lcp = min(lcp, len(toks) - 1)
+        lcp = min(common_prefix(seq, toks), len(toks) - 1)
         match, img_cut = lcp, None
         for p, _, _ in set(spans) ^ set(cached_spans):
             if p < lcp:

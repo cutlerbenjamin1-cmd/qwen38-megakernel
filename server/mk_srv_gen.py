@@ -34,7 +34,8 @@ class GenerateMixin:
             top_k = int(body["top_k"]) if body.get("top_k") is not None else mk_limits.DEF_TOP_K
             min_p = float(body["min_p"] if body.get("min_p") is not None else mk_limits.DEF_MIN_P)
             seed = body.get("seed")
-            seed = random.getrandbits(63) if seed is None or int(seed) < 0 else int(seed)
+            # (a seed is the engine's 64 bits, as ctypes passes it: the console line shows that value)
+            seed = random.getrandbits(63) if seed is None or int(seed) < 0 else int(seed) % 2 ** 64
         except (TypeError, ValueError, OverflowError):
             raise BadRequest("temperature, top_p, top_k, min_p and seed must be numbers")
         if not all(abs(v) <= FLT_MAX for v in (temp, top_p, min_p)):  # (NaN would run as greedy, inf at its own meaning)

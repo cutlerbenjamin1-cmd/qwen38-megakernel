@@ -376,8 +376,14 @@ def make_handler(srv):
                 rlog(f"#{rid} {route}: waiting for #{srv.rid} (the engine runs one request at a time)")
             CON.event("arrive", rid, route=route, waiting=waits)
             srv.count(requests=1, deferred=1)  # (deferred: waiting for the engine)
-            with srv.lock:
+            with srv.lock.turn(self.client_gone) as got:
                 srv.count(deferred=-1)
+                if not got:  # (its client left while it waited: nothing of it ran, its body goes now)
+                    srv.count(requests_cancelled=1)
+                    log(f"#{rid} the client disconnected while it waited for the engine")
+                    CON.event("end", rid, how="gone")
+                    self.close_connection = True
+                    return
                 srv.rid, srv.req = rid, (route, body.get("model"), time.time())
                 how = "done"  # (for a full-screen console: how the request ended)
                 try:
@@ -652,8 +658,7 @@ def make_handler(srv):
                     return False
                 return True
 
-            check_params(chat)  # (parameter / render errors: a 400 before the stream starts)
-            srv.render(chat)
+            # (generate checks the parameters and renders the prompt before anything is sent: their errors are a 400)
             try:
                 finish, calls, usage, _ = srv.generate(chat, emit, self.client_gone)
             except Exception as e:
@@ -831,8 +836,7 @@ def make_handler(srv):
                     return False
                 return True
 
-            check_params(chat)  # (parameter / render errors: a 400 before the stream starts)
-            srv.render(chat)
+            # (generate checks the parameters and renders the prompt before anything is sent: their errors are a 400)
             srv.on_progress = progress
             try:
                 finish, calls, usage, _ = srv.generate(chat, emit, self.client_gone)
@@ -918,9 +922,7 @@ def make_handler(srv):
                 except DISCONNECTS:  # (generate notices the disconnect)
                     pass
 
-            # parameter / render errors are reported as a 400 before the stream starts
-            check_params(body)
-            srv.render(body)
+            # (generate checks the parameters and renders the prompt before anything is sent: their errors are a 400)
             srv.on_progress = progress if body.get("return_progress") else None
             try:
                 finish, calls, usage, timings = srv.generate(body, emit, self.client_gone)

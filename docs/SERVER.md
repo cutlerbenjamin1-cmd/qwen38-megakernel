@@ -447,8 +447,8 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   alone, and `--agents` turns on `MK_EXACT` (unless it is set), so a prompt never reuses the rows a slot decoded (their
   bits depend on how many drafts each cycle verified, which depends on the slots beside it): a follow-up that reaches
   into its last reply resumes at a checkpoint inside its last prompt, as with
-  [exact reuse](#exact-and-how-it-is-checked) (the scheduler takes the slot back there first: the engine's own
-  `slot_begin` would keep the reply's decoded rows, `qwen38_mk.h`). A prompt that arrives while other slots decode is
+  [exact reuse](#exact-and-how-it-is-checked) (the engine's `slot_begin` goes back there itself under `MK_EXACT`,
+  `qwen38_mk.h`). A prompt that arrives while other slots decode is
   fed in chunks beside their cycles; with `MK_EXACT` its rows are those of the same prompt fed in one go (the engine
   computes every chunk but the prompt's last with the batched prefill kernels and ends it on their 32-token scan grid,
   so its rows do not depend on where the prompt is cut; a last chunk of 32 tokens or fewer joins the one before, so
@@ -1000,7 +1000,9 @@ the rest:
   M = C - 17) with the same two fields; on `/v1/responses`, OpenAI's `invalid_request_error` with code
   `context_length_exceeded` and the two fields. Streams get it as the status, before the stream starts.
 - **Disconnects:** before the prefill and before each decode cycle the server checks whether the client closed its
-  connection, and stops. A client that stops reading its reply (streamed or not), or reads it only a little now and
+  connection, and stops. A request waiting for the engine checks every 0.5 s: one whose client left gives its place in
+  the line up and frees its body at once. A client that stops reading its reply (streamed or not), or reads it only a
+  little now and
   then, counts as a disconnect once the reply's writes have waited for it 60 s in all ([Limits](#limits)). During the
   prefill a watcher thread checks every 50 ms and asks the engine to stop at its next prefill chunk (a host flag read
   between chunks of `MK_PF_CAP` tokens, no device sync); the chunk running and the one queued behind it finish, so the

@@ -511,5 +511,73 @@ class DebrisTests(base._HttpCase):
         self.assertEqual(list(srv.parked), [1, 4])  # (side entry 3 went; side_only takes nothing else)
 
 
+class ResumePointTests(unittest.TestCase):
+    """resume_point (what cache_switch and ck_pins decide on: the live and each parked conversation's resume point) is
+    what load_prompt then does: the position it resumes at and how (appended to the sequence, a checkpoint restored, or
+    from scratch), with exact reuse off and on (the launchers' default), for follow-ups, edits, an identical retry, a
+    shorter prompt, checkpoints at, before and past the divergence, and images that are or are not the cached ones"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = base._load_mk_server()
+
+    def _server(self, exact, seq, committed, cks, spans):
+        srv = object.__new__(self.mk.Server)
+        srv.eng, srv.im_start, srv.vision = base._FakeVisionEngine(), None, None
+        srv.eng.exact, srv.eng.seq, srv.eng.dn_c, srv.eng.cks = exact, list(seq), committed, list(cks)
+        srv.args = mock.Mock(ck_every=0, ck_msgs=0, ctx=4096, ck_pin=0)
+        srv.img_spans, srv.rid = list(spans), 1
+        return srv
+
+    def _both(self, exact, seq, committed, cks, toks, cached=(), images=()):
+        """(resume_point's (resume position, how), load_prompt's) for the prompt toks with images [(pos, image)] on a
+        cached seq whose images are cached [(pos, image)]"""
+        spans = [(p, im.n, im.key) for p, im in images]
+        srv = self._server(exact, seq, committed, cks, [(p, im.n, im.key) for p, im in cached])
+        plan = srv.resume_point(list(seq), committed, list(cks), srv.img_spans, toks, spans)
+        _, reused = srv.load_prompt(toks, list(images))
+        calls = [c[0] for c in srv.eng.calls if c[0] in ("rewind", "reset")]
+        how = "checkpoint" if calls == ["rewind"] else "reset" if calls == ["reset"] else "append" if not calls else calls
+        return (plan[2], plan[3]), (reused, how)
+
+    def test_the_plan_is_what_load_prompt_does(self) -> None:
+        seq = list(range(100, 400))  # (300 cached tokens: a prompt and its reply)
+        cases = {  # name: (committed, checkpoints, prompt)
+            "follow-up": (299, [64, 128, 288], seq + [7, 8, 9]),
+            "follow-up into the reply": (250, [64, 128, 224], seq[:280] + [7, 8]),
+            "edit before the committed end": (299, [64, 128, 288], seq[:150] + [5] * 40),
+            "edit at a checkpoint": (299, [64, 128, 150], seq[:150] + [5] * 40),
+            "edit one past a checkpoint": (299, [64, 128, 151], seq[:150] + [5] * 40),
+            "edit right after a checkpoint": (299, [64, 128, 149], seq[:150] + [5] * 40),
+            "identical retry": (299, [64, 128, 288], list(seq)),
+            "identical retry, all committed": (300, [64, 128, 299], list(seq)),
+            "shorter prompt": (299, [64, 128, 288], seq[:200]),
+            "no checkpoint before the edit": (299, [64, 128], seq[:40] + [5] * 40),
+            "nothing in common": (299, [64], [1, 2, 3]),
+            "one token": (299, [64], [100]),
+        }
+        for exact in (False, True):
+            for name, (committed, cks, toks) in cases.items():
+                plan, done = self._both(exact, seq, committed, cks, toks)
+                self.assertEqual(plan, done, (name, exact))
+            self.assertEqual(self._both(exact, [], 0, [], seq), ((0, "reset"), (0, "reset")))  # (nothing cached)
+        # (the cases above reach every rule: exact reuse never appends, an identical retry feeds one token again)
+        self.assertEqual(self._both(False, seq, 299, [64, 128, 288], list(seq))[1], (299, "append"))
+        self.assertEqual(self._both(True, seq, 299, [64, 128, 288], list(seq))[1], (288, "checkpoint"))
+        self.assertEqual(self._both(True, seq, 299, [64, 128, 151], seq[:150] + [5] * 40)[1], (128, "checkpoint"))
+
+    def test_the_plan_cuts_at_an_image_that_is_not_the_cached_one(self) -> None:
+        a, b, c = base._FakeImage("a", 2, 2), base._FakeImage("b", 2, 2), base._FakeImage("a", 2, 2)
+        seq = list(range(100, 160))  # (an image's 4 placeholder rows at 20..23 in both)
+        toks = seq + [7, 8]
+        for exact in (False, True):
+            for cks in ([16, 24, 48], [16, 40], [8]):
+                for images, want_cut in (([(20, c)], False), ([(20, b)], True), ([(30, a)], True), ([], True)):
+                    plan, done = self._both(exact, seq, 59, cks, toks, cached=[(20, a)], images=images)
+                    self.assertEqual(plan, done, (exact, cks, images))
+                    self.assertEqual(done[0] <= 20, want_cut or exact and max(p for p in cks if p <= 59) <= 20,
+                                     (exact, cks, images, done))
+
+
 if __name__ == "__main__":
     unittest.main()

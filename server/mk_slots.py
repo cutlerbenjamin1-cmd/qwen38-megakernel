@@ -13,26 +13,62 @@ from mk_log import log
 
 
 class FifoLock:
-    """the engine's lock: requests get it in the order they arrive (threading.Lock wakes an arbitrary waiter)"""
+    """the engine's lock: requests get it in the order they arrive (threading.Lock wakes an arbitrary waiter). A waiter
+    whose client leaves gives its turn up (turn(gone)): it holds no body and no place in the line meanwhile"""
+
+    POLL_S = 0.5  # how often a waiting request asks whether its client is still there (besides each release)
 
     def __init__(self):
         self._cv = threading.Condition()
         self._tickets = itertools.count()
         self._turn = 0
         self._held = False
+        self._left = set()  # tickets whose waiters gave their turn up
 
-    def acquire(self):
+    def acquire(self, gone=None):
+        """True once the lock is the caller's. gone (the waiting request's client left: () -> bool) is asked while it
+        waits: False once it is True, the turn given up"""
         with self._cv:
             t = next(self._tickets)
-            self._cv.wait_for(lambda: self._turn == t and not self._held)
+            try:
+                while not (self._turn == t and not self._held):
+                    self._cv.wait(None if gone is None else self.POLL_S)
+                    if gone is not None and not (self._turn == t and not self._held) and gone():
+                        self._leave(t)
+                        return False
+            except BaseException:  # (a ticket nobody takes would stall every one after it)
+                self._leave(t)
+                raise
             self._held = True
         return True
+
+    def _leave(self, t):
+        """(under _cv) ticket t gives its turn up; the turn passes over such tickets as it reaches them"""
+        self._left.add(t)
+        self._advance()
+
+    def _advance(self):
+        while not self._held and self._turn in self._left:
+            self._left.discard(self._turn)
+            self._turn += 1
+        self._cv.notify_all()
 
     def release(self):
         with self._cv:
             self._held = False
             self._turn += 1
-            self._cv.notify_all()
+            self._advance()
+
+    @contextlib.contextmanager
+    def turn(self, gone=None):
+        """with lock.turn(gone) as got: the block holds the lock, or got is False (the client left while it waited: the
+        block runs without it)"""
+        got = self.acquire(gone)
+        try:
+            yield got
+        finally:
+            if got:
+                self.release()
 
     def locked(self):
         return self._held
@@ -47,13 +83,20 @@ class FifoLock:
 SLOT_OWN_CTX = 1024  # --agents: the positions of the engine's own sequence (the warm-up's; the slots have their own)
 
 
+PREFIX_CHUNK = 4096  # common_prefix compares slices of this many tokens at C speed before it looks at single tokens
+
+
 def common_prefix(a, b):
-    """the length of the common prefix of two token lists"""
-    n = 0
-    for x, y in zip(a, b):
-        if x != y:
-            break
-        n += 1
+    """the length of the common prefix of two token lists: slices compared a chunk at a time, then the tokens of the
+    first chunk that differs one by one (~10x faster than a loop over the tokens at 232k; the same count)"""
+    n, i = min(len(a), len(b)), 0
+    while i < n:
+        j = min(i + PREFIX_CHUNK, n)
+        if a[i:j] != b[i:j]:
+            for k in range(i, j):
+                if a[k] != b[k]:
+                    return k
+        i = j
     return n
 
 
@@ -159,12 +202,13 @@ class SlotScheduler:
 
     With MK_EXACT (exact reuse; --agents sets it), a prompt never reuses the rows a slot decoded: those depend on how many
     drafts each cycle verified, which depends on the slots decoding beside it. A prompt that reaches into the slot's last
-    reply first takes the slot back to a checkpoint inside its last prompt (slot_begin with that prompt's tokens), as
-    Server.load_prompt restores a checkpoint with --exact-reuse (the engine does the same itself under MK_EXACT, so a slot
-    whose bookkeeping a failure cleared stays exact too).
+    reply resumes at a checkpoint inside its last prompt, as Server.load_prompt restores a checkpoint with --exact-reuse:
+    the engine's slot_begin goes back there itself under MK_EXACT (also in a slot whose bookkeeping a failure cleared);
+    the scheduler's own first slot_begin with the last prompt's tokens changes nothing then, and keeps a library without
+    that rule exact.
 
     The engine's keep-warm load (MK_KEEP_WARM_S) is armed when the scheduler goes idle and stopped before its next GPU
-    work: the slot calls do not stop it themselves."""
+    work (each slot call that runs GPU work stops it too: capi.cpp's gpu_engine)."""
 
     def __init__(self, eng, n, ctx):
         self.eng, self.n, self.ctx = eng, n, ctx
@@ -295,19 +339,20 @@ class SlotScheduler:
                 # another conversation for the few template tokens it shares): reused - discarded tokens of the slot's
                 # last prompt (open-jet counts its reply too, which the conversation's own next turn re-renders: then a
                 # long reply could send that turn to another conversation's slot)
-                slot = max(self.free, key=lambda s: 2 * common_prefix(self.seq[s], job.toks) - self.held[s])
+                match = {s: common_prefix(self.seq[s], job.toks) for s in self.free}
+                slot = max(self.free, key=lambda s: 2 * match[s] - self.held[s])
                 self.free.remove(slot)
-                admit.append((slot, job))
+                admit.append((slot, job, match[slot]))
         if self.warm:
             self.warm = False
             eng.keep_warm(False)
-        for slot, job in admit:
-            job.match, job.held = common_prefix(self.seq[slot], job.toks), len(self.seq[slot])
+        for slot, job, match in admit:
+            job.match, job.held = match, len(self.seq[slot])
             try:
                 # (exact reuse: see the class; a slot holding nothing past its last prompt, one whose prompt was
                 # abandoned, is kept whole: from its end the first call could only go back to an earlier checkpoint)
                 p = self.held[slot]
-                if self.exact and 0 < p < len(self.seq[slot]) and common_prefix(self.seq[slot], job.toks) >= p:
+                if self.exact and 0 < p < len(self.seq[slot]) and job.match >= p:
                     eng.slot_begin(slot, job.toks[:p], *job.sp)
                 job.reused = eng.slot_begin(slot, job.toks, *job.sp)
             except Exception as e:  # (reported to the request; the others go on)
