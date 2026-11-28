@@ -25,24 +25,35 @@ import common as C  # noqa: E402
 UA = {"User-Agent": "qwen38-mk-bench-suite/1"}
 ROWS_API = "https://datasets-server.huggingface.co/rows"
 ROWS_MAX = 100  # rows per request the API allows
+GET_CAP = 64 << 20  # get()'s default limit in bytes (a rows response is well under 1 MiB)
 
 
-def get(url, path=None, tries=6, timeout=600):
-    """Bytes of a URL, or the URL streamed into path (via path.part). Retries with backoff (the rows API rate-limits)."""
+def get(url, path=None, tries=6, timeout=600, cap=GET_CAP):
+    """Bytes of a URL, or the URL streamed into path (via path.part), at most cap bytes (None: no limit; more: a SystemExit,
+    not retried, before the rest is read). Retries with backoff (the rows API rate-limits)."""
     last = None
     for i in range(tries):
         wait = min(120, 5 * 2 ** i)
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
                 if path is None:
-                    return r.read()
-                tmp = path + ".part"
+                    b = r.read() if cap is None else r.read(cap + 1)
+                    if cap is not None and len(b) > cap:
+                        raise SystemExit(f"{url}: more than {cap:,} bytes: not what the manifest expects")
+                    return b
+                tmp, n = path + ".part", 0
                 with open(tmp, "wb") as f:
                     while True:
                         b = r.read(1 << 20)
                         if not b:
                             break
+                        n += len(b)
+                        if cap is not None and n > cap:
+                            break
                         f.write(b)
+                if cap is not None and n > cap:
+                    os.remove(tmp)
+                    raise SystemExit(f"{url}: more than {cap:,} bytes: not what the manifest expects")
                 os.replace(tmp, path)
                 return path
         except urllib.error.HTTPError as e:
@@ -79,7 +90,8 @@ def fetch_file(data, src, rel=None, url=None, want=None):
     os.makedirs(os.path.dirname(p), exist_ok=True)
     if not (os.path.exists(p) and os.path.getsize(p) == want[0] and file_sha(p) == want[1]):
         print(f"downloading {url or src['url']} ...", flush=True)
-        get(url or src["url"], p)
+        # (a limit far above the manifest's size: a file that changed upstream still downloads, and its hash decides)
+        get(url or src["url"], p, cap=2 * want[0] + GET_CAP if want[0] else None)
     sha = file_sha(p)
     return p, sha == want[1], sha
 

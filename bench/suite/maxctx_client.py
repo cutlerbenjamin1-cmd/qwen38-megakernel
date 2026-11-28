@@ -1,4 +1,4 @@
-"""Maximum-context client of the published runs: one server at the largest context (262,144 tokens with preset D);
+"""Maximum-context client of the published runs: one server at the largest context (262,144 tokens with preset D or F);
 every long item is read from scratch (a short unrelated request first), greedy, no thinking.
 usage: python -I bench/suite/maxctx_client.py --label L --out max.jsonl --ctx N [--url URL] [--data DIR] [--gpu N|none]
                                               [--limit N]
