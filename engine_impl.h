@@ -283,19 +283,26 @@ struct MKEngine::Impl {
     void dv_truncate(size_t n);
     Ctl hctl{};
 
-    // Watchdog. Every wait for the device in the run-time paths goes through wait_device(), which records an
-    // event and polls it with a deadline (MK_WATCHDOG: seconds per decode launch, default 60; prefill chunks and
-    // checkpoint copies get at least 120 s; 0 = the runtime's plain blocking waits). The CUDA runtime's own waits
-    // never time out: after a GPU / driver fault the WSL2 guest is not told about (nvlddmkm event 153 on the Windows
-    // side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
+    // Watchdog. The run-time waits for the device's work go through wait_device(), wait_event() or wait_all(), which
+    // record an event and poll it with a deadline (MK_WATCHDOG: seconds per decode launch, default 60; prefill chunks,
+    // checkpoint, park and side request copies get at least 120 s, wd_long(); 0 = the runtime's plain blocking waits).
+    // The CUDA runtime's own waits never time out: after a GPU / driver fault the WSL2 guest is not told about (nvlddmkm
+    // event 153 on the Windows side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
     // The watchdog turns that into a message and exit code 3. The first wd_spin_s of a wait spin (a decode launch
-    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls.
+    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls. Teardown, the test and debug
+    // helpers, MK_KV_EMU builds, the state-file warm-up (MK_STATE_WARM_MS long) and the short synchronous copies of
+    // control words and ids use the runtime's blocking waits.
     cudaEvent_t wd_ev = nullptr;
     double wd_limit = 60.0, wd_spin_s = 0.25;
     int wd_T = 0, wd_mode = -1;
+    // the limit of the waits for work that may take longer than a decode launch: MK_WATCHDOG, at least 120 s (0: none)
+    double wd_long() const { return wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; }
     void wait_device(const char * what, double limit);
     // the same deadline for an event recorded elsewhere (the checkpoint copy stream)
     void wait_event(cudaEvent_t ev, const char * what, double limit);
+    // the work of every engine stream so far (stream 0, ck_sv, ck_st, pf_s2, pf_s3) with the deadline limit each, then
+    // cudaDeviceSynchronize, which also waits for other streams' work (the keep-warm load stops before engine calls)
+    void wait_all(const char * what, double limit);
 
     // MK_MEMLOG=1: device memory accounting. Each mark prints the bytes dalloc'd since the previous mark
     // and the drop of cudaMemGetInfo's free memory over the same span (the difference is allocation

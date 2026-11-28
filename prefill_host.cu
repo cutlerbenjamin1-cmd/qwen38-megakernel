@@ -681,7 +681,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         wd_T = T;
         wd_mode = MODE_PREFILL;
         gap_mark(ci, 1);
-        if (!ahead) wait_device("a prefill chunk", std::max(wd_limit, 120.0));
+        if (!ahead) wait_device("a prefill chunk", wd_long());
         gap_mark(ci, 2);
         if (pred || sink) {
 #if MK_PF_INFCHK
@@ -751,7 +751,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         gap_mark(ci, 3);
         if (ahead) { // (the watchdog still covers every chunk, one behind)
             CK(cudaEventRecord(pf_cev[ci & 1], 0));
-            if (ci > 0) wait_event(pf_cev[(ci - 1) & 1], "a prefill chunk", std::max(wd_limit, 120.0));
+            if (ci > 0) wait_event(pf_cev[(ci - 1) & 1], "a prefill chunk", wd_long());
         }
         pf_pos.store(n, std::memory_order_relaxed); // (the chunks before this one are done: waited for above)
     }
@@ -761,7 +761,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             ck[q.slot].pending = true;
         }
     CK(cudaGetLastError());
-    wait_device("the prefill tail", std::max(wd_limit, 120.0));
+    wait_device("the prefill tail", wd_long());
     if (!pf_cancelled) pf_pos.store(n0 + N, std::memory_order_relaxed);
     if (memlog && pf_runs_seen++ == 0) mem_mark("first prefill run");
     if (pf_gaps && !pred && !sink && !pf_cancelled) { // GPU idle at the host's points: before a chunk's first kernel, before its MTP part

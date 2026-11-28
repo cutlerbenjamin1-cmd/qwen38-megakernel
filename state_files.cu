@@ -126,7 +126,7 @@ std::vector<std::pair<char *, size_t>> MKEngine::Impl::st_regions(int hend) {
 void MKEngine::Impl::st_save(const std::string & path, const std::string & key, int hend) {
     static const char magic[9] = "MKSTATE1";
     const auto t0 = lclk::now();
-    CK(cudaDeviceSynchronize());
+    wait_all("the prefill before a state file's save", wd_long());
     mkdir(st_dir.c_str(), 0755);
     const auto R = st_regions(hend);
     const std::string tmp = path + ".tmp" + std::to_string(getpid());
@@ -204,7 +204,7 @@ bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, 
         fprintf(stderr, "[mk] state file %s does not match (rewriting it)\n", path.c_str());
         return false;
     }
-    CK(cudaDeviceSynchronize()); // (no copy of an earlier sequence still reading the state)
+    wait_all("the work before a state file's restore", wd_long()); // (no copy of an earlier sequence still reading the state)
     { // read the file in with several threads (cold: one thread is bound by its page faults)
         const size_t PC = (size_t) 4 << 20, np = (fsz + PC - 1) / PC;
         std::atomic<size_t> next{0};

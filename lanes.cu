@@ -229,7 +229,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
                                                                                : (std::to_string(MAXT) + " rows (" + why + ")").c_str());
     }
 #endif
-    CK(cudaDeviceSynchronize());
+    wait_all("the work before the slots open", wd_long());
     // the slots' device bytes at c positions each: the lanes, + the RoPE rows when the engine's table is too short
     auto slots_need = [&](int c) {
         const size_t rope = c + KV_PAD > hb.ctx ? (size_t) (c + KV_PAD) * 32 * sizeof(float2) + 16 : 0;

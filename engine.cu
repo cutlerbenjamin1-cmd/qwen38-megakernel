@@ -178,6 +178,18 @@ void MKEngine::Impl::wait_event(cudaEvent_t ev, const char * what, double limit)
     }
 }
 
+void MKEngine::Impl::wait_all(const char * what, double limit) {
+    if (limit > 0.0 && wd_ev) {
+        wait_device(what, limit);
+        for (cudaStream_t s : {ck_sv, ck_st, pf_s2, pf_s3}) // (null: not made, e.g. pf_s3 without pf_fork)
+            if (s) {
+                CK(cudaEventRecord(wd_ev, s));
+                wait_event(wd_ev, what, limit);
+            }
+    }
+    CK(cudaDeviceSynchronize());
+}
+
 void MKEngine::Impl::mem_mark(const char * tag) {
     if (!memlog) return;
     CK(cudaDeviceSynchronize());
@@ -316,7 +328,7 @@ int MKEngine::Impl::ctx_limit() const {
 void MKEngine::Impl::emb_reserve(size_t floats) {
     if (floats <= emb_cap) return;
     pf_init();
-    CK(cudaDeviceSynchronize()); // (no kernel still reads the old rows)
+    wait_all("the work queued before an image prompt", wd_long()); // (no kernel still reads the old rows)
     if (emb_host) CK(cudaFreeHost(emb_host));
     emb_host = nullptr;
     emb_cap = 0;
