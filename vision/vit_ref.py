@@ -20,6 +20,20 @@ mm = gguf.GGUFReader(sys.argv[1])
 T = {t.name: t for t in mm.tensors}
 
 
+def check_tower(shape, defaults=None):
+    """the mmproj's clip.vision.* keys against the tower this script's graph hard-codes (Qwen3.8-27B's; vit_cpu reads them
+    from the file): another tower would be compared with the wrong graph"""
+    for k, want in shape.items():
+        f = mm.fields.get("clip.vision." + k)
+        got = f.contents() if f is not None else (defaults or {}).get(k)
+        if got is None or abs(got - want) > 1e-6 * abs(want):
+            sys.exit(f"{sys.argv[1]}: clip.vision.{k} is {got}, this script's graph has {want} (Qwen3.8-27B's tower)")
+
+
+check_tower({"embedding_length": 1152, "attention.head_count": 16, "block_count": 27, "attention.layer_norm_epsilon": 1e-6},
+            {"attention.layer_norm_epsilon": 1e-6})  # (D, nH, nL and ln's eps below; vit_cpu's default eps)
+
+
 def W(name):
     t = T[name]
     a = dequantize(t.data, t.tensor_type).astype(np.float64)
