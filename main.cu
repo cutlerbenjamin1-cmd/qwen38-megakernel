@@ -1,6 +1,8 @@
 // CLI for the Qwen3.8-27B megakernel: tokenises with libllama (vocab only), runs greedy
 // speculative decoding and reports decode throughput.
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +39,9 @@ static void usage() {
             "                 [--kld ref [--ref-out f] [--score-path prefill|decode|mixed]]   (KL divergence, perplexity and\n"
             "                     top-token agreement against a reference file of tools/llama_ref or of --ref-out)\n"
             "                 [--kld-images f]   (with --kld: the reference's image rows, tools/vision_ref --images-out)\n"
+            "                 [--kld-specs 'spec;spec;..']   (-DMK_KV_EMU=1 builds: --kld once per MK_KV_EMU_SPEC value)\n"
+            "                 [--score ids.txt]   (teacher-forced top-1 agreement of the prompt plus these token ids)\n"
+            "                 [--bench-phases]   (per-phase timing of the decode megakernel; MK_GSB: the grid barrier)\n"
             "                 [--state-dir dir]   (post-prefill state files: the first prompt's prefill is restored from\n"
             "                     dir when a file of the same prompt, binary, model and settings is there, else saved there)\n"
             "                 [--digest]   (print a hash of the sequence state after the first prefill: test runs)\n"
@@ -72,6 +77,19 @@ static std::string read_file(const std::string & p) {
     return ss.str();
 }
 
+// option opt's value v as an integer in [lo, hi] (the whole of it, spaces aside); else a message and exit code 1
+static int int_arg(const std::string & opt, const std::string & v, long lo, long hi) {
+    errno = 0;
+    char * end = nullptr;
+    const long x = strtol(v.c_str(), &end, 10);
+    while (end && *end == ' ') end++;
+    if (end == v.c_str() || *end || errno == ERANGE || x < lo || x > hi) {
+        fprintf(stderr, "%s: expected an integer from %ld to %ld, got '%s'\n", opt.c_str(), lo, hi, v.c_str());
+        exit(1);
+    }
+    return (int) x;
+}
+
 // one job option at argv[i] (advancing i past its value); false: not a job option
 static bool job_arg(Job & j, const std::vector<std::string> & av, size_t & i) {
     const std::string & a = av[i];
@@ -81,8 +99,8 @@ static bool job_arg(Job & j, const std::vector<std::string> & av, size_t & i) {
     };
     if (a == "-p") j.prompt = next();
     else if (a == "-f") j.prompt = read_file(next());
-    else if (a == "-n") j.n_predict = atoi(next().c_str());
-    else if (a == "-d") j.n_draft = atoi(next().c_str());
+    else if (a == "-n") j.n_predict = int_arg(a, next(), 0, INT_MAX);
+    else if (a == "-d") j.n_draft = int_arg(a, next(), 0, INT_MAX); // (the engine takes 0 .. its MAXD - 1)
     else if (a == "--raw") j.raw = true;
     else if (a == "--ids") j.print_ids = true;
     else if (a == "--quiet") j.quiet = true;
@@ -90,7 +108,13 @@ static bool job_arg(Job & j, const std::vector<std::string> & av, size_t & i) {
     else if (a == "--turn2") j.turn2 = next();
     else if (a == "--turn2-file") j.turn2 = read_file(next());
     else if (a == "--prompt-ids") j.prompt_ids_file = next();
-    else if (a == "--think") j.think = (i + 1 < av.size() && av[i + 1][0] != '-') ? next() : "xhigh";
+    else if (a == "--think") {
+        j.think = (i + 1 < av.size() && av[i + 1][0] != '-') ? next() : "xhigh";
+        if (j.think != "xhigh" && j.think != "medium" && j.think != "low") { // (before the model loads)
+            fprintf(stderr, "--think: xhigh, medium or low\n");
+            exit(1);
+        }
+    }
     else if (a == "--temp") j.temp = atof(next().c_str());
     else if (a == "--top-p") j.top_p = atof(next().c_str());
     else if (a == "--top-k") j.top_k = atoi(next().c_str());
@@ -183,9 +207,9 @@ int main(int argc, char ** argv) {
     if (!verbose || !*verbose) mk_set_verbose(true); // (a measuring tool: the engine's load details by default)
     try {
         return run(argc, argv);
-    } catch (const std::exception & e) {
+    } catch (const std::exception & e) { // (the engine itself is not torn down: leave, below)
         fprintf(stderr, "[mk] error: %s\n", e.what());
-        return 1;
+        leave(1);
     }
 }
 
@@ -211,7 +235,7 @@ static int run(int argc, char ** argv) {
             return av[++i];
         };
         if (a == "-m") model = next();
-        else if (a == "-c") ctx = atoi(next().c_str());
+        else if (a == "-c") ctx = int_arg(a, next(), 1, INT_MAX);
         else if (a == "--draft-vocab") draft_vocab = next();
         else if (a == "--mtp") mtp = next();
         else if (a == "--no-mtp") mtp = "none";
@@ -223,7 +247,14 @@ static int run(int argc, char ** argv) {
         else if (a == "--kld-specs") kld_specs = next();
         else if (a == "--kld-images") kld_images = next();
         else if (a == "--batch") batch_file = next();
-        else if (a == "--kv") { const std::string k = next(); kv_mode = k == "f16" ? 0 : k == "q8" ? 1 : -1; }
+        else if (a == "--kv") {
+            const std::string k = next();
+            if (k != "f16" && k != "q8" && k != "auto") {
+                fprintf(stderr, "--kv: f16, q8 or auto, got '%s'\n", k.c_str());
+                return 1;
+            }
+            kv_mode = k == "f16" ? 0 : k == "q8" ? 1 : -1;
+        }
         else usage();
     }
     if (model.empty() || (kld_file.empty() && !ref_out.empty())) usage();
@@ -340,6 +371,12 @@ static int run(int argc, char ** argv) {
         std::vector<KldImage> kimg;
         if (!kld_images.empty()) {
             FILE * f = fopen(kld_images.c_str(), "rb");
+            struct Close { // (also on the error returns)
+                FILE * f;
+                ~Close() {
+                    if (f) fclose(f);
+                }
+            } close_f{f};
             char magic[8];
             int hdr[2];
             if (!f || fread(magic, 1, 8, f) != 8 || memcmp(magic, "MKIMG01", 8) || fread(hdr, sizeof(hdr), 1, f) != 1 ||
@@ -372,10 +409,10 @@ static int run(int argc, char ** argv) {
                     return 1;
                 }
             }
-            fclose(f);
             fprintf(stderr, "%zu images from %s\n", kimg.size(), kld_images.c_str());
         }
-        MKEngine eng(model, std::max(ctx, (int) longest + 64), 0, "", kv_mode, mtp);
+        // (never destroyed: leave() ends the process without the engine's teardown, also after an exception)
+        MKEngine & eng = *new MKEngine(model, std::max(ctx, (int) longest + 64), 0, "", kv_mode, mtp);
         for (const std::string & sp : specs) {
             if (!kld_specs.empty()) {
                 eng.set_kv_emu(sp);
@@ -405,7 +442,7 @@ static int run(int argc, char ** argv) {
         nd_engine = 0;
         for (const Job & j : jobs) nd_engine = std::max(nd_engine, j.n_draft);
     }
-    MKEngine eng(model, ctx, nd_engine, draft_vocab, kv_mode, mtp);
+    MKEngine & eng = *new MKEngine(model, ctx, nd_engine, draft_vocab, kv_mode, mtp); // (never destroyed: leave())
     eng.set_sampling(job0.temp, job0.top_p, job0.top_k, job0.min_p, job0.seed);
     eng.set_penalty(job0.pres, job0.freq);
     if (bench_phases) {
