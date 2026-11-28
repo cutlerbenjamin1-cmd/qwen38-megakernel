@@ -181,6 +181,7 @@ size_t MKEngine::Impl::lane_bytes(int lctx) const { // (slots_open's device buff
 
 int MKEngine::Impl::slots_open(int n, int lctx) {
     if (!lanes.empty()) throw std::runtime_error("slots are open already");
+    if (sw_on) throw std::runtime_error("slots: a side request is running"); // (side_begin refuses open slots likewise)
     if (n < 1 || n > NSEQ) throw std::runtime_error("slots: 1 .. " + std::to_string(NSEQ));
     // (2+ lanes run batched passes of MAXT rows, two lanes always: embed_prologue skips the rows past a smaller grid)
     if (n >= 2 && nsm < mk_min_grid(MAXT))
