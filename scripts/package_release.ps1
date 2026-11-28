@@ -11,6 +11,10 @@ param(
     [string] $Cuda = $env:CUDA_PATH
 )
 $ErrorActionPreference = "Stop"
+# (the caller's folder comes back at the end, also after an error; a trap holds for its whole script, the lines before
+# the Push-Location too)
+$pushed = $false
+trap { if ($pushed) { Pop-Location }; break }
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Llama = (Resolve-Path $Llama).Path
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -18,9 +22,8 @@ $Out = (Resolve-Path $Out).Path
 if (-not $Cuda -or -not (Test-Path (Join-Path $Cuda "bin\cuobjdump.exe")) -or -not (Test-Path (Join-Path $Cuda "bin\nvcc.exe"))) {
     throw "CUDA toolkit with nvcc and cuobjdump not found (pass -Cuda or set CUDA_PATH: the one build.ps1 used)"
 }
-# (the caller's folder comes back at the end, also after an error)
 Push-Location $Root
-trap { Pop-Location; break }
+$pushed = $true
 
 $binRoot = @("qwen38mk.dll", "qwen38_mk.exe", "qwen38vision.dll", "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "mtmd.dll")
 $binTools = @("llama_ref.exe", "vocab_freq.exe", "mkv_cli.exe", "vision_ref.exe")
