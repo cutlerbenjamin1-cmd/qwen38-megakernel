@@ -920,6 +920,8 @@ lines on a terminal too, with one status line under them that is rewritten in pl
 `L` switches to the whole log and back (the arrow keys, PgUp, PgDn, Home and End scroll it; the last 2,000 lines are
 kept); Ctrl+C ends the server, gives the terminal back and writes those log lines to it. While the view is up nothing
 else writes to the terminal: Python's stderr and the engine library's (file descriptor 2) are shown as messages.
+The view's text takes one cell a character: a control, zero-width or double-width character (in a request's model, the
+model file's name or a log line) shows as `?`.
 
 The engine ends the process itself, without any cleanup, when its watchdog fires or a CUDA error is sticky (the CUDA
 context is unusable; other CUDA errors are an HTTP error: [errors](#errors-cancels-and-disconnects)). For that case

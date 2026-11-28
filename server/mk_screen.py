@@ -51,9 +51,13 @@ COLUMNS = (("#", 5, ">", 0), ("time", 8, "<", 6), ("route", 9, "<", 5), ("prompt
 
 
 def clean(text):
-    """one cell per character: control, zero-width, combining and double-width characters become '?'"""
-    return "".join(ch if ch.isprintable() and not unicodedata.combining(ch) and unicodedata.east_asian_width(ch) not in "WF"
-                   else "?" for ch in text.replace("\t", " "))
+    """one cell per character: control, format, zero-width, combining and double-width characters become '?', so that
+    text from outside (a client's, a file name) reaches the terminal as plain cells, never as an escape sequence"""
+    if text.isascii() and text.isprintable():  # (most text: as it is)
+        return text
+    return "".join(ch if ch.isprintable() and not unicodedata.combining(ch) and unicodedata.category(ch) not in ("Mn", "Me")
+                   and not (0x1160 <= ord(ch) <= 0x11ff or 0xd7b0 <= ord(ch) <= 0xd7ff)  # (Hangul vowels and finals: no cell)
+                   and unicodedata.east_asian_width(ch) not in "WF" else "?" for ch in text.replace("\t", " "))
 
 
 def fit(text, width, align="<"):
@@ -113,7 +117,10 @@ class Canvas:
         self.st = [[st] * self.w for _ in range(self.h)]
 
     def put(self, x, y, text, st):
-        """text at (x, y), cut at the edges; returns the column after it"""
+        """text at (x, y), cut at the edges; returns the column after it. No cell holds a control character (rows()
+        writes the cells to the terminal as they are)"""
+        if not text.isprintable():
+            text = clean(text)
         if 0 <= y < self.h:
             ch, sty = self.ch[y], self.st[y]
             for i, c in enumerate(text, x):
@@ -218,9 +225,11 @@ class Board:
     LOAD_FPS = 4  # frames a second while the model loads (the wait's own motion; nothing is served yet)
 
     def __init__(self, info, clock=time.time):
-        self.info = dict(info)  # model, url, ctx, slots, then the ready event's: drafts, exact, images, video, gauges
+        # model, url, ctx, slots, then the ready event's: drafts, exact, images, video, gauges
+        self.info = {k: clean(v) if isinstance(v, str) else v for k, v in info.items()}
         self.clock = clock
-        self.lock = threading.Lock()
+        # (re-entrant: what a Board method writes to stderr while it holds the lock, a warning, comes back as a line)
+        self.lock = threading.RLock()
         self.t0, self.t_ready = clock(), None
         self.live = {}  # rid -> Req, in arrival order
         self.done = collections.deque(maxlen=KEPT_REQUESTS)  # the newest first
@@ -257,7 +266,9 @@ class Board:
         """ready: the server's settings (info). A request's: arrive (route, waiting), prepare, request (stream, model,
         what, tok, queued), encode (note), prefill (new, pf_done, pf_total, pf_el, slot), prompt (cached, new, pf_s,
         pf_rate, note, slot), decode (n_gen, phase, steps, stepped, el), reply (those and drafted, accepted, finish,
-        took), end (how: done, refused, gone, error)"""
+        took), end (how: done, refused, gone, error). Their texts are kept cleaned: a request's model is the client's"""
+        if kind not in ("decode", "prefill"):  # (the progress, 4 times a second while the engine works: numbers only)
+            kw = {k: clean(v) if isinstance(v, str) else v for k, v in kw.items()}
         with self.lock:
             now = self.clock()
             self.dirty = True
@@ -991,7 +1002,7 @@ class Screen:
                     step()
             except Exception:
                 pass
-        if self.thread is not None:
+        if self.thread is not None and self.thread.is_alive():  # (one start() could not start cannot be joined)
             self.thread.join(2)
         feed, capture, self.capture = sys.stderr, self.capture, None
         if capture is not None:  # (file descriptor 2 first: then sys.stderr has the terminal again)
@@ -1062,7 +1073,11 @@ def open_screen(info):
         except (OSError, ValueError):
             return 80, 24
     screen = Screen(Board(info), out, size, Keys(), capture, restore)
-    screen.start()
+    try:
+        screen.start()
+    except BaseException:  # (descriptor 2, sys.stderr and the terminal as they were; then the error, where it is seen)
+        screen.close()
+        raise
     if os.name != "nt":  # (a kill: the default ends the process with the terminal still in the screen)
         import signal
         try:

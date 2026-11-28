@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
 import mk_screen  # noqa: E402
+from mk_limits import TOPK_MAX  # noqa: E402
 from mk_log import CON, log, rlog, secs  # noqa: E402
 
 RIDS = itertools.count(1)
@@ -111,7 +112,8 @@ def main():
                                     "slots": args.agents})
     if screen is None:
         sys.exit("the full-screen console needs a terminal (stderr is not one, or it has no VT sequences)")
-    CON.view = screen
+    with CON.lock:  # (as the server does: a line being written goes to one or the other whole)
+        CON.view = screen
     t_end = time.time() + args.seconds if args.seconds else float("inf")
     if args.die:
         def die():
@@ -155,7 +157,7 @@ def main():
         store.update(parked=1, store_used=310 << 20)
         request(tok=5656, cached=5536, messages=6, reply=(15, 1, 36), rate=243)
         request(fail="refused")
-        log("warning: top_k 400 -> 256 (the megakernel samples from at most 256 candidates)")
+        log(f"warning: top_k 400 -> {TOPK_MAX} (the megakernel samples from at most {TOPK_MAX} candidates)")
         request(tok=22258, cached=5633, messages=8, reply=(420, 610, 0), rate=171, finish="stop")
         request(tok=23420, cached=22258, messages=10, fail="gone")
         tok = 23420
@@ -171,7 +173,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        CON.view = None
+        with CON.lock:
+            CON.view = None
         screen.close()
 
 

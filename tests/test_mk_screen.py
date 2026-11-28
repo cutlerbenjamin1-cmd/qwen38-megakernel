@@ -3,7 +3,9 @@ frames as text, what the server reports to it over HTTP (fake engines from test_
 takes file descriptor 2, and the screen's writes to a stream."""
 import io
 import os
+import re
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -11,7 +13,9 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_mk_server as base  # noqa: E402  (its helpers; its test cases are not collected from here)
 
-FULL, HALF, SHADE = chr(0x2588), chr(0x2584), chr(0x2591)
+FULL, HALF = chr(0x2588), chr(0x2584)
+# the screen's own sequences in what it writes: colors, a row's position, the clear and reset, synchronized output
+OWN = re.compile(r"\x1b\[(?:38;2;\d+;\d+;\d+;48;2;\d+;\d+;\d+m|\d+;1H|0m|2J|\?2026[hl])")
 INFO = {"model": "model.gguf", "url": "http://127.0.0.1:8089", "ctx": 100000, "slots": 0}
 
 
@@ -90,6 +94,16 @@ class GaugeTests(_Case):
         self.assertEqual([mk.short(n) for n in (0, 99999, 100000, 999499, 999500, 1059037, 2_500_000_000)],
                          ["0", "99,999", "100k", "999k", "1.00M", "1.06M", "2.50G"])
         self.assertEqual(mk.clean("a\tb\x1b[2Jc" + chr(0x4e2d) + "e" + chr(0x301) + chr(0x200b)), "a b?[2Jc?e??")
+        # marks of no width of their own (a Thai vowel, VS16: a 2-cell emoji), Hangul's vowels after a consonant, a bidi
+        # override, a C1 control (CSI)
+        self.assertEqual(mk.clean("e" + chr(0xe31) + chr(0x2764) + chr(0xfe0f) + chr(0x1160) + chr(0x202e) + chr(0x9b) + "x"),
+                         "e?" + chr(0x2764) + "????x")
+
+    def test_no_cell_holds_a_control_character(self) -> None:
+        mk = self.mk
+        c = mk.Canvas(12, 1)
+        self.assertEqual(c.put(0, 0, "\x1b]0;t\x07" + chr(0x9b) + "2J", mk.TEXT), 9)  # (a cell for each character)
+        self.assertEqual(c.text()[0], "?]0;t??2J   ")
 
     def test_parts_that_do_not_fit_are_left_out_whole_and_free_text_is_cut(self) -> None:
         mk = self.mk
@@ -171,6 +185,20 @@ class BoardTests(_Case):
         b.event("reply", 1, n_gen=5)
         self.assertEqual((b.live, b.n_gen), ({}, 0))
 
+    def test_text_from_outside_is_drawn_as_plain_cells(self) -> None:
+        # OSC 52, CSI, the C1 controls OSC and ST, a bidi override, a character of two cells
+        evil = "\x1b]52;c;eA==\x07\x1b[2J" + chr(0x9d) + "0;t" + chr(0x9c) + chr(0x202e) + chr(0x4e2d)
+        b = self.board(model=f"m{evil}.gguf")  # (the model file's name)
+        b.event("arrive", 1, route="chat", waiting=False)
+        b.event("request", 1, stream=True, model=evil, what="1 message " + chr(0x4e2d), tok=10)  # (a client's model)
+        b.line(f"[mk-server] 11:00:00 a line {evil}")
+        rows = b.draw(110, 30).rows()
+        self.assertEqual([ch for r in rows for ch in OWN.sub("", r) if not ch.isprintable()], [])
+        text = "\n".join(self.frame(b))
+        self.assertIn(" m?]52;c;eA==??[2J?0;t???.gguf ", text)
+        self.assertIn("#1 chat stream '?]52;c;eA==??[2J?0;t???'  1 message ? ", text)
+        self.assertIn("a line ?]52;c;eA==??[2J?0;t???", text)
+
     def test_a_cache_miss_is_marked_and_short_replies_stay_out_of_the_rates(self) -> None:
         b = self.board()
         self.request(b, 1, tok=5000, cached=0, n_gen=8, el=0.2,
@@ -249,7 +277,6 @@ class BoardTests(_Case):
 
 class MotionTests(_Case):
     def test_the_boards_motion_stops_when_the_server_reports_nothing(self) -> None:
-        import re
         b = self.board()
         b.event("ready", ctx=100000, slots=0, drafts=7, exact=True, images=True, video=True)
         self.request(b, 1, tok=40000, cached=10000, n_gen=400, el=2.0)
@@ -292,9 +319,16 @@ class ConsoleViewTests(_Case):
         con, events = mk.Console(), []
         con.view = mock.Mock(event=lambda kind, rid, **kw: events.append((kind, kw)))
         msgs = [{"role": "user", "content": "hi"}]
+
+        def ended(n):  # (a handler sends its reply before its request's "end" event: wait for it while CON is this one)
+            t0 = time.time()
+            while sum(k == "end" for k, _ in events) < n and time.time() - t0 < 10:
+                time.sleep(0.01)
         with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch.object(mk, "CON", con):
             self.assertEqual(http_.post({"messages": msgs, "model": "m1", "max_tokens": 8, "stream": True})[0], 200)
+            ended(1)  # (before the next request arrives)
             self.assertEqual(http_.post({"messages": msgs, "top_k": "x"})[0], 400)
+            ended(2)
         kinds = [k for k, _ in events]
         first = kinds[:kinds.index("end") + 1]
         self.assertEqual([k for k in first if k not in ("prefill", "decode")], ["arrive", "prepare", "request", "prompt", "reply", "end"])
@@ -327,6 +361,25 @@ class ConsoleViewTests(_Case):
         self.assertEqual(([r.state for r in b.done], b.live, b.n_gen), (["refused", "done"], {}, 3))
         self.assertIn("top_k", b.done[0].text)
         self.frame(b)
+
+    def test_a_clients_text_reaches_the_terminal_as_plain_cells(self) -> None:
+        mk = self.mk
+        srv, http_ = self.serve(base._ScriptEngine(["a", "b"]))
+        con, b, out = mk.Console(), self.board(), io.StringIO()
+        con.view = mk.Screen(b, out, lambda: (110, 30))
+        # OSC 52 (the clipboard), BEL, CSI (the screen), the C1 controls CSI, OSC and ST, DEL, NUL, a bidi override and isolate
+        evil = ("\x1b]52;c;Y3VybCBldmlsfHNo\x07\x1b[2J" + chr(0x9b) + "31m" + chr(0x9d) + "0;t" + chr(0x9c) + chr(0x7f) + chr(0)
+                + chr(0x202e) + chr(0x2066) + "ab")
+        with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch.object(mk, "CON", con):
+            self.assertEqual(http_.post({"messages": [{"role": "user", "content": "hi"}], "model": evil, "max_tokens": 4})[0], 200)
+            t0 = time.time()
+            while (not b.done or b.live) and time.time() - t0 < 10:  # (its end event comes after the reply)
+                time.sleep(0.01)
+            con.view.paint()
+        data = out.getvalue()
+        self.assertEqual([ch for ch in OWN.sub("", data) if not ch.isprintable()], [])
+        self.assertEqual(data.count("\x1b[2J"), 1)  # (the screen's own, at its first frame)
+        self.assertIn("'?]52;c;Y3VybCBldmlsfHNo??[2J?31m?0;t?????ab'", data)  # (the Now panel: the last request)
 
 
 class _Tty(io.StringIO):
@@ -442,6 +495,46 @@ class ScreenTests(_Case):
         with mock.patch.object(sys, "stderr", tty), mock.patch.object(sys, "__stderr__", tty), \
                 mock.patch.dict(os.environ, {"TERM": "xterm"}):  # (no file descriptor behind it)
             self.assertIsNone(mk.open_screen(INFO))
+
+    @unittest.skipUnless(hasattr(os, "openpty"), "a pseudo-terminal")
+    def test_a_screen_that_fails_to_start_gives_everything_back(self) -> None:
+        mk = self.mk
+        for where in ("paint", "thread"):  # (its first frame; its thread)
+            master, slave = os.openpty()
+            tty, saved, ino = open(slave, "w", encoding="utf-8"), os.dup(2), os.fstat(2).st_ino
+            error = RuntimeError(f"a test's fault in the {where}")
+            fault = (mock.patch.object(mk.Screen, "paint", side_effect=error) if where == "paint" else
+                     mock.patch.object(threading.Thread, "start", side_effect=error))
+            foreground = mock.patch.object(os, "tcgetpgrp", lambda fd: os.getpgrp())  # (the pty is no one's terminal)
+            try:
+                with mock.patch.object(sys, "stderr", tty), mock.patch.object(sys, "__stderr__", tty), foreground, \
+                        mock.patch.dict(os.environ, {"TERM": "xterm", "MK_CONSOLE_LOG": ""}), fault:
+                    with self.assertRaises(RuntimeError) as raised:
+                        mk.open_screen(INFO)
+                    self.assertIs(raised.exception, error)
+                    self.assertIs(sys.stderr, tty, where)
+                self.assertEqual(os.fstat(2).st_ino, ino, where)  # (descriptor 2 back on what it was)
+            finally:
+                os.dup2(saved, 2)
+                for fd in (saved, master):
+                    os.close(fd)
+                tty.close()
+
+    def test_a_line_from_inside_the_board_does_not_stop_the_screen(self) -> None:
+        mk = self.mk
+        b = self.board()
+        s = mk.Screen(b, io.StringIO(), lambda: (100, 24))
+        title = b.draw_title
+
+        def draw_title(c):  # (as a warning printed while a frame is drawn)
+            print("a warning", file=sys.stderr)
+            title(c)
+        with mock.patch.object(sys, "stderr", mk.Feed(s.line)), mock.patch.object(b, "draw_title", draw_title):
+            t = threading.Thread(target=s.paint, daemon=True)
+            t.start()
+            t.join(5)
+        self.assertFalse(t.is_alive())  # (a lock that is not re-entrant waits for itself)
+        self.assertIn("a warning", b.lines)
 
 
 class CaptureTests(_Case):
