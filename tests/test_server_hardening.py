@@ -2016,7 +2016,7 @@ class StartedServerTests(unittest.TestCase):
         text = (base.ROOT / "docs" / "SERVER.md").read_text(encoding="utf-8").split("\n## Limits\n", 1)[1]
         table = text.split("\n## ", 1)[0]
         out = {m.group(1): int(m.group(2).replace(",", ""))
-               for m in re.finditer(r"^\| [^|`]*`(MK_[A-Z_]+)` \| ([0-9][0-9,]*)", table, re.M)}
+               for m in re.finditer(r"^\| [^|]*?`(MK_[A-Z_]+)` \| ([0-9][0-9,]*)", table, re.M)}
         for name, row in (("reply writes (s)", r"a reply's writes [^|]*\| ([0-9]+) s"),
                           ("header section (KiB)", r"a request's header section[^|]*\| ([0-9]+) KiB")):
             out[name] = int(re.search(r"^\| " + row, table, re.M).group(1))
