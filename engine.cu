@@ -3,6 +3,11 @@
 
 #include "engine_impl.h"
 
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
+
 static std::atomic<int> g_verbose{-1}; // -1: MK_VERBOSE decides, at the first call
 
 bool mk_verbose() {
@@ -821,17 +826,46 @@ MKEngine::MKEngine(const std::string & path, int ctx, int n_draft, const std::st
 #endif
 }
 
+// set_policy's values: the whole value (spaces after it aside) a base-10 integer / a finite number in [lo, hi], else an
+// error naming the item and what it takes
+static bool pol_end_ok(const char * s, const char * end) {
+    if (end == s) return false;
+    for (; *end; end++)
+        if (!isspace((unsigned char) *end)) return false;
+    return true;
+}
+static int pol_int(const std::string & k, const std::string & v, long lo, long hi, const char * takes) {
+    errno = 0;
+    char * end = nullptr;
+    const long x = strtol(v.c_str(), &end, 10);
+    if (!pol_end_ok(v.c_str(), end) || errno == ERANGE || x < lo || x > hi)
+        throw std::runtime_error("policy: " + k + "=" + v + ": expected " + takes);
+    return (int) x;
+}
+static float pol_num(const std::string & k, const std::string & v, float lo, float hi, const char * takes) {
+    errno = 0;
+    char * end = nullptr;
+    const float x = strtof(v.c_str(), &end); // (as std::stof)
+    if (!pol_end_ok(v.c_str(), end) || errno == ERANGE || !(x >= lo && x <= hi))
+        throw std::runtime_error("policy: " + k + "=" + v + ": expected " + takes);
+    return x;
+}
+
 // "key=value,...": depth=0|1|2 (see Impl::Policy), dmin=N; on-device early stop (Launch::gate_*): drop=F,
 // stop=F (every draft), dropK=F / stopK=F (draft K = 1 .. MAXD - 1), chain=0|1; h1=0|1 (sampled drafts when
 // sampling); dq4=0|1 (MK_DRAFT_Q4=1 only: the draft head reads lm_head / its Q4_K copy; kept until changed);
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
 // g7=0|1 (the depth > 5 gates, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
-// "" = defaults
+// "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
     Impl::Policy pol;
     float dk[MAXD - 1], sk[MAXD - 1]; // per-draft overrides
     for (int j = 0; j < MAXD - 1; j++) dk[j] = sk[j] = -1.f;
+    const auto gate = [](const std::string & k, const std::string & v) {
+        return pol_num(k, v, 0.f, std::numeric_limits<float>::max(), "a number >= 0");
+    };
+    int dq4 = -1; // (applied once every item is read)
     auto draft_key = [](const std::string & k) { // dropK / stopK: K (1 .. MAXD - 1), else 0
         if (k.size() < 5 || k.size() > 6 || (k.compare(0, 4, "drop") != 0 && k.compare(0, 4, "stop") != 0)) return 0;
         int K = 0;
@@ -854,30 +888,32 @@ void MKEngine::set_policy(const std::string & spec) {
         const int dkey = draft_key(k);
         if (k == "drop" || k == "stop" || dkey)
             pol.g7 = 0; // explicit gates replace the depth > 5 defaults
-        if (k == "depth") pol.depth = std::stoi(v);
-        else if (k == "dmin") pol.dmin = std::stoi(v);
-        else if (k == "drop") for (float & x : pol.gate_drop) x = std::stof(v);
-        else if (k == "stop") for (float & x : pol.gate_stop) x = std::stof(v);
+        if (k == "depth") pol.depth = pol_int(k, v, 0, 2, "0, 1 or 2");
+        else if (k == "dmin") pol.dmin = pol_int(k, v, 0, INT_MAX, "an integer >= 0");
+        else if (k == "drop") for (float & x : pol.gate_drop) x = gate(k, v);
+        else if (k == "stop") for (float & x : pol.gate_stop) x = gate(k, v);
         else if (dkey) // dropK / stopK: draft K alone (e.g. drop4: the T = 5 verify row)
-            (k[0] == 'd' ? dk : sk)[dkey - 1] = std::stof(v);
-        else if (k == "droplast") pol.drop_last = std::stof(v), pol.g7 = 0; // the deepest draft (k = n_draft - 1)
-        else if (k == "g7") pol.g7 = std::stoi(v);
-        else if (k == "dstop") pol.dstop = std::stof(v); // (deep chain: g7's stop past draft 7)
-        else if (k == "tier") pol.tier = std::stof(v);   // (deep chain: Policy::tier, 0 = always verify every draft)
-        else if (k == "dctx") pol.dctx = std::stoi(v); // from position dctx on: at most 4 drafts
-        else if (k == "chain") pol.gate_chain = std::stoi(v);
-        else if (k == "h1") pol.h1 = std::stoi(v);
+            (k[0] == 'd' ? dk : sk)[dkey - 1] = gate(k, v);
+        else if (k == "droplast") pol.drop_last = gate(k, v), pol.g7 = 0; // the deepest draft (k = n_draft - 1)
+        else if (k == "g7") pol.g7 = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "dstop") pol.dstop = gate(k, v); // (deep chain: g7's stop past draft 7)
+        else if (k == "tier") pol.tier = gate(k, v);   // (deep chain: Policy::tier, 0 = always verify every draft)
+        else if (k == "dctx") pol.dctx = pol_int(k, v, 0, INT_MAX, "a position >= 0"); // from position dctx on: at most 4 drafts
+        else if (k == "chain") pol.gate_chain = pol_int(k, v, 0, 2, "0, 1 or 2");
+        else if (k == "h1") pol.h1 = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "blk") {
-            if (std::stoi(v)) throw std::runtime_error("policy blk=" + v + " was removed (block verification of sampled drafts; blk=0 is the only value)");
+            if (pol_int(k, v, INT_MIN, INT_MAX, "an integer"))
+                throw std::runtime_error("policy blk=" + v + " was removed (block verification of sampled drafts; blk=0 is the only value)");
         }
         else if (k == "mtpq") throw std::runtime_error("policy mtpq was removed: the MTP block is always re-quantised to Q4_K");
-        else if (k == "dq4") p_->set_draft_q4(std::stoi(v)); // MK_DRAFT_Q4=1 only; from the next launch
+        else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // MK_DRAFT_Q4=1 only; from the next launch
         else throw std::runtime_error("policy: unknown key " + k);
     }
     for (int j = 0; j < MAXD - 1; j++) {
         if (dk[j] >= 0.f) pol.gate_drop[j] = dk[j];
         if (sk[j] >= 0.f) pol.gate_stop[j] = sk[j];
     }
+    if (dq4 >= 0) p_->set_draft_q4(dq4);
     p_->pol = pol;
 }
 
