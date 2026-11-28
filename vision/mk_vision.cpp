@@ -199,8 +199,7 @@ struct mkv_ctx {
 struct mkv_image {
     int nx = 0, ny = 0, n = 0;
     mtmd_input_chunk * chunk = nullptr; // mtmd: the image chunk of mtmd_tokenize (owned copy)
-    std::vector<float> pix;             // cpu: the preprocessed image (HWC)
-    std::vector<uint8_t> f0, f1;        // cpu, video: the resized frame(s), u8 HWC (normalized at encode: 1/4 the memory)
+    std::vector<uint8_t> f0, f1;        // cpu: the resized image or frame(s), u8 HWC (normalized at encode: 1/4 the memory)
     int tw = 0, th = 0;
     std::vector<float> rows;
     double encode_ms = 0;
@@ -328,7 +327,7 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
         }
         auto * im = new mkv_image;
         try {
-            c->vit->preprocess(rgb, nx, ny, im->pix, im->tw, im->th);
+            c->vit->resize(rgb, nx, ny, im->f0, im->tw, im->th); // (Vit::preprocess's resize; its normalize at encode)
         } catch (const std::exception & e) {
             g_err = e.what();
             stbi_image_free(rgb);
@@ -489,25 +488,21 @@ int mkv_image_encode(mkv_ctx * c, mkv_image * im) {
     if (c->backend == MKV_BACKEND_CPU) {
         try {
             im->rows.resize((size_t) im->n * c->n_embd);
-            if (!im->f0.empty()) { // video: the frame(s) normalized now (as preprocess does)
-                std::vector<float> p0(im->f0.size()), p1(im->f1.size());
-                c->vit->normalize(im->f0.data(), im->f0.size(), p0.data());
-                if (!im->f1.empty()) {
-                    c->vit->normalize(im->f1.data(), im->f1.size(), p1.data());
-                    c->vit->encode_pair(p0.data(), p1.data(), im->tw, im->th, im->rows.data());
-                } else {
-                    c->vit->encode(p0.data(), im->tw, im->th, im->rows.data());
-                }
+            // the image or frame(s) normalized now (as preprocess does)
+            std::vector<float> p0(im->f0.size()), p1(im->f1.size());
+            c->vit->normalize(im->f0.data(), im->f0.size(), p0.data());
+            if (!im->f1.empty()) {
+                c->vit->normalize(im->f1.data(), im->f1.size(), p1.data());
+                c->vit->encode_pair(p0.data(), p1.data(), im->tw, im->th, im->rows.data());
             } else {
-                c->vit->encode(im->pix.data(), im->tw, im->th, im->rows.data());
+                c->vit->encode(p0.data(), im->tw, im->th, im->rows.data());
             }
         } catch (const std::exception & e) {
             im->rows.clear();
             g_err = e.what();
             return -1;
         }
-        std::vector<float>().swap(im->pix); // (not needed again)
-        std::vector<uint8_t>().swap(im->f0);
+        std::vector<uint8_t>().swap(im->f0); // (not needed again)
         std::vector<uint8_t>().swap(im->f1);
         im->encode_ms = now_ms() - t0;
         return 0;
