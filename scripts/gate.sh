@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The GPU checks of a build in one command (Linux / WSL2; the GPU to itself, ~75 min on an RTX 3090, most of it exactness):
+# The GPU checks of a build in one command (Linux / WSL2; the GPU to itself, ~85 min on an RTX 3090, most of it exactness):
 #   scripts/gate.sh -m <gguf> --record DIR   run every check, keep the outputs in DIR as a reference
 #   scripts/gate.sh -m <gguf> --ref DIR      run every check, and every output must equal DIR's
 #   scripts/gate.sh -m <gguf>                run every check against the build itself only
@@ -155,9 +155,15 @@ leg_exactness() {
         else skip "exactness reference: NOTE: leg exactness not recorded (results not compared)"; fi
     fi
     "$PY" "$REPO/scripts/exactness.py" "${a[@]}" > "$O/exactness/exactness.log" 2>&1 < /dev/null
-    local rc=$?
+    local rc=$? l
     grep -E '^(PASS|FAIL)' "$O/exactness/exactness.log" | sed 's/^/   /'
     [ $rc = 0 ] && ok "exactness: $(grep -c '^PASS' "$O/exactness/exactness.log") checks" || fail "exactness: exit $rc (exactness/exactness.log)"
+    # a check the script could not run here (its SKIP lines: e.g. image without a vision projector), and results of this
+    # run the reference has none of (checks added since it was recorded): notes, not failures
+    while read -r l; do skip "exactness ${l#SKIP }: NOTE"; done < <(grep '^SKIP ' "$O/exactness/exactness.log")
+    if [ -n "$REF" ] && grep -q '^     (not compared: ' "$O/exactness/exactness.log"; then
+        skip "exactness reference: NOTE: results of one run only are not compared (exactness/exactness.log: not compared)"
+    fi
 }
 
 # MK_EXACT=1 with a prefill cap below two staging slots (256) against the default cap: the same state digest and ids, on
@@ -253,11 +259,15 @@ leg_tinv() {
 # parallel slots over the C API (bench/slots_bench.py): batched == solo and prefix reuse (the repeat must reuse) at 4 and
 # 2 slots; at 4 slots as `--agents` runs them (MK_EXACT=1, MK_PF_CAP=1024) on the 3.8k-5.7k-token prompts with an MTP
 # window of 1024 positions, which they pass; a slot's 5.7k-token prompt prefilled in 256-token chunks between the others'
-# steps (MK_EXACT=1; the served MK_PF_MIX chunk); sampled 4 / 2-slot outputs (reference checks)
+# steps (MK_EXACT=1; the served MK_PF_MIX chunk); 2 slots on preset F with its 2048-position window, as `--agents 2`
+# serves it, on the long prompts (past the window: low-bit rows; the engine must report the window); sampled 4 / 2-slot
+# outputs (reference checks)
 leg_slots() {
     local d=$O/slots m
     sb() { # name, "VAR=value ..." or "", then slots_bench.py's arguments
         local k=$1 e=$2
+        local -
+        set -f # (no pathname expansion of $e: MK_KV values hold *)
         shift 2
         # shellcheck disable=SC2086
         env $e timeout -s KILL "$TO" "$PY" "$REPO/bench/slots_bench.py" "$@" --lib "$LIB" > "$d/$k.out" 2>&1 < /dev/null
@@ -274,6 +284,8 @@ leg_slots() {
     same_as_solo exact2 "" "$MODEL" 2
     same_as_solo exact4_win "MK_EXACT=1 MK_PF_CAP=1024 MK_MTP_WIN=1024" "$MODEL" 4 --long
     same_as_solo stagger MK_EXACT=1 "$MODEL" stagger --long --budget 256
+    same_as_solo exact2_F "MK_VERBOSE=1 MK_EXACT=1 MK_PF_CAP=1024 MK_KV=K*=5r,V*=5 MK_KV_WIN=2048" "$MODEL" 2 --long # (MK_VERBOSE: the window's load line)
+    grep -q 'KV recent window' "$d/exact2_F.out" || fail "slots exact2_F: the engine reports no KV window (slots/exact2_F.out): the preset did not take effect"
     for m in 4 2; do
         if sb "speed$m" "" "$MODEL" speed --n $m --nmin $m --draft 7 --temp 0.6; then
             grep -ho '\[outputs [0-9a-f]*\]' "$d/speed$m.out" > "$d/speed$m.hash"

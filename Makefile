@@ -163,8 +163,10 @@ bench/mmq_bench: bench/mmq_bench.cu prefill_gemm.cuh mk_shared.cuh mk_launch.h w
 
 # attn_bench: pk_attn9 (prefill_attn.cuh, the engine's own kernel) on random data in the engine's KV layouts, past the q8
 # window, against a host fp64 attention within a bound from its fp16 / int8 arithmetic, every element written, as the engine
-# runs it for q8 / D / F bit for bit against its run-time-format instances, MK_EXACT's form bit for bit split or not and
-# whole or in pieces; its copies of the engine's helpers must be the engine's text (bench/attn_copies.py)
+# runs it for q8 / D / F bit for bit against its run-time-format instances, MK_EXACT's form bit for bit split or not (the
+# split items' partials in one buffer or two) and whole or in pieces; pk_attn2 (MK_ATTN_S8=0 on q8 / F, the fp16 cache's
+# prefill attention: f16) and the QROW form (MK_ATTN_S8=2) against the same reference; its copies of the engine's helpers
+# must be the engine's text (bench/attn_copies.py)
 bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh mk_shared.cuh qwen38_mk.cu prefill_gemm.cuh prefill_host.cu bench/attn_copies.py
 	@python3 bench/attn_copies.py
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $< -o $@
@@ -176,15 +178,20 @@ check: bench/wvgemm_bench bench/kvattn_tinv bench/mmq_bench bench/attn_bench
 	for f in F D q8 Vl any45; do bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done
 	EXA=1 bench/attn_bench F 16384 0 1024:6000
 	EXA=2 bench/attn_bench D 16384 0 1024:6000
+	EXA=3 bench/attn_bench F 16384 0 1024:6000
+	EXA=3 bench/attn_bench F 65536 0 1024:40000
+	for f in f16 q8 F; do A2=1 bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done
+	for f in q8 F; do QROW=1 bench/attn_bench $$f 16384 0 1024:0 1024:6000 || exit 1; done
 
-# every GPU check of a build in one run (scripts/gate.sh; the GPU to itself, ~75 min on an RTX 3090):
+# every GPU check of a build in one run (scripts/gate.sh; the GPU to itself, ~85 min on an RTX 3090):
 #   make gate MK_MODEL=<gguf> GATE_ARGS="--record DIR"   (a reference)   or   GATE_ARGS="--ref DIR"
 gate: qwen38_mk libqwen38mk.so
 	scripts/gate.sh $(if $(MK_MODEL),-m $(MK_MODEL)) $(GATE_ARGS)
 
 clean:
 	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o $(HOST_OBJ) qwen38_mk.o.d $(HOST_OBJ:=.d) ptxas.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check vision/vit_cpu.o tests/gguf_fuzz \
-		bench/wvgemm_bench bench/dattn_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv
+		bench/wvgemm_bench bench/dattn_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/wv_ref.cuh.tmp
+	rm -rf build/kvattn
 
 .PHONY: all vision clean exactness check gate FORCE
 # a recipe that fails after writing to its target leaves no half-made file that the next make would take as built

@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
 """Checks the README's "Exact output" claims on this build, and with --compare that another build's results are identical."""
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN = os.name == "nt"
-LEGS = ("depth", "mtp", "long", "policy", "chunks", "server", "park", "resume", "deep", "full", "agents")
-# the KV caches the launchers offer (scripts/serve.bat uses F above 240k); a prompt inside the 8-bit window never reads a low-bit row
-PRESETS = {"q8": {}, "D": {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"}, "F": {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}}
+LEGS = ("depth", "mtp", "long", "policy", "chunks", "server", "park", "resume", "deep", "full", "agents", "thinking", "image")
+# the KV caches the launchers offer (scripts/serve.bat uses F above 240k); a prompt inside the 8-bit window never reads a low-bit row.
+# E (V at 4 bits, both sides rotated: docs/CONFIGURATION.md's presets) is no launcher's: --presets E runs it
+PRESETS = {"q8": {}, "D": {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"}, "F": {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"},
+           "E": {"MK_KV": "K*=6r,V*=4r", "MK_KV_WIN": "2048"}}
+PRESETS_RUN = ("q8", "D", "F")  # (--presets' default)
 # every MK_POLICY key only chooses drafts (docs/CONFIGURATION.md): the first is the defaults, so it comes first in a --batch;
 # dq4 last (it sets the draft head for the launches after it, not only its own job)
 POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"), ("adaptive depth", "depth=2"),
@@ -50,6 +56,10 @@ U3 = "Which lighthouse is the oldest still in use?"
 U4 = "How did a keeper trim a lamp?"
 U5 = "Write two lines of verse about fog."
 TITLE = "Give a three-word title for a talk on lighthouses."
+THINK_FIRST = 2048  # the thinking check's first turn: max tokens, enough for the thinking to end and the reply to start
+IMG_ASK = "Describe this picture in one line."
+IMG_EDIT = "Name the colours in this picture, one per line."
+IMG_U2 = "Which colour covers more of it?"
 
 DESCRIPTION = """\
 Checks the exactness claims of README.md ("Exact output") on this build:
@@ -70,7 +80,15 @@ Checks the exactness claims of README.md ("Exact output") on this build:
           the prompt (each cache)
   full    a follow-up at ~--full-tokens on preset F at 262,144, serve.bat's default up there
   agents  with --agents 1 (MK_EXACT), the chunks prompt fed in slot prefill chunks of 100 tokens (MK_PF_SOLO) gets the
-          greedy reply it gets fed whole
+          greedy reply it gets fed whole (q8_0, and preset F past its window)
+  thinking with thinking on, a follow-up over /v1/messages (as Claude Code sends one: the reply's thinking and text
+          blocks back) and over /v1/responses (as Codex does: its reasoning and message items back) on a warm server
+          equals the same request on a fresh server (q8_0; the first turn must have thought)
+  image   with --mmproj, an image turn's follow-up, an edit of the text after the image (a resume inside the image
+          feeds it again) and the turn with another image (the image-identity cut) on a warm server equal a fresh
+          server's (q8_0; without a vision projector or library: SKIP)
+mtp and policy also run on the presets past their window (mtp: each, the depth check's prompt; policy: F, the long
+check's).
 Every result goes to <out>/exactness.json. --compare DIR then checks that another build's results (Windows against Linux,
 or the previous release) are identical. Needs the GPU to itself. --presets narrows the caches, --legs the checks; deep and
 full take most of the time, each fresh server reading the whole prompt again."""
@@ -153,6 +171,34 @@ def user(text):
 
 def assistant(reply):
     return {"role": "assistant", "content": reply["content"] or ""}
+
+
+def assistant_r(reply):
+    """the reply as an assistant turn with its reasoning (what Server.messages / Server.responses send back)"""
+    return {"role": "assistant", "content": reply["content"] or "", "reasoning": reply["reasoning"]}
+
+
+def picture(which):
+    """a 384 x 256 RGB PNG as a data: URL (about 96 image tokens: more than a 64-token checkpoint step): A red, its right
+    third blue; B black with a yellow square in the middle"""
+    w, h = 384, 256
+
+    def px(x, y):
+        if which == "A":
+            return (40, 60, 220) if x >= 256 else (200, 30, 30)
+        return (230, 200, 20) if 128 <= x < 256 and 64 <= y < 192 else (0, 0, 0)
+
+    raw = b"".join(b"\0" + bytes(c for x in range(w) for c in px(x, y)) for y in range(h))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+def with_image(url, text):
+    return user([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": text}])
 
 
 SYS = {"role": "system", "content": SYSTEM}
@@ -267,6 +313,69 @@ class Server:
         # (the reused prompt tokens are returned apart from the reply: a fresh server's are 0, so they are not compared)
         return reply, (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
 
+    def post(self, path, body):
+        req = urllib.request.Request(self.url + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.chk.a.timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            raise LegFailed(f"{self.name}: HTTP {e.code}", e.read()[:500].decode(errors="replace"))
+        except (OSError, ValueError) as e:
+            raise LegFailed(f"{self.name}: the request failed ({e})", tail(self.log))
+
+    def messages(self, messages, opts):
+        """chat() over /v1/messages with thinking on, the conversation as Claude Code sends it (the system message as
+        system, an assistant turn as its thinking and text blocks); the reply in chat()'s form, and the reused prompt
+        tokens (usage.cache_read_input_tokens)"""
+        conv, system = [], None
+        for m in messages:
+            if m["role"] == "system":
+                system = m["content"]
+            elif m["role"] == "assistant":
+                blocks = [{"type": "thinking", "thinking": m["reasoning"], "signature": ""}] if m.get("reasoning") else []
+                blocks += [{"type": "text", "text": m["content"]}] if m["content"] else []
+                conv.append({"role": "assistant", "content": blocks or ""})
+            else:
+                conv.append({"role": m["role"], "content": m["content"]})
+        body = dict(model="mk", messages=conv, max_tokens=opts.get("max_tokens", 128), stream=False,
+                    thinking={"type": "enabled", "budget_tokens": THINK_FIRST}, **{k: v for k, v in opts.items() if k != "max_tokens"})
+        if system is not None:
+            body["system"] = system
+        d = self.post("/v1/messages", body)
+        blocks, usage = d.get("content") or [], d.get("usage") or {}
+        reply = {"content": "".join(b.get("text") or "" for b in blocks if b.get("type") == "text"),
+                 "reasoning": "".join(b.get("thinking") or "" for b in blocks if b.get("type") == "thinking") or None,
+                 "finish": d.get("stop_reason"), "tokens": usage.get("output_tokens")}
+        return reply, usage.get("cache_read_input_tokens")
+
+    def responses(self, messages, opts):
+        """chat() over /v1/responses with the chat template's default thinking (on), the conversation as Codex sends it
+        (store false; the system message as instructions, an assistant turn as its reasoning and message items); the
+        reply in chat()'s form, and the reused prompt tokens (usage.input_tokens_details.cached_tokens)"""
+        items, system = [], None
+        for m in messages:
+            if m["role"] == "system":
+                system = m["content"]
+            elif m["role"] == "assistant":
+                if m.get("reasoning"):
+                    items.append({"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": m["reasoning"]}]})
+                if m["content"]:
+                    items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": m["content"]}]})
+            else:
+                items.append({"type": "message", "role": m["role"], "content": [{"type": "input_text", "text": m["content"]}]})
+        body = dict(model="mk", input=items, store=False, stream=False, max_output_tokens=opts.get("max_tokens", 128),
+                    **{k: v for k, v in opts.items() if k != "max_tokens"})
+        if system is not None:
+            body["instructions"] = system
+        d = self.post("/v1/responses", body)
+        out, usage = d.get("output") or [], d.get("usage") or {}
+
+        def text(kind):  # (the text of the output items of a kind)
+            return "".join(p.get("text") or "" for it in out if it.get("type") == kind for p in it.get("content") or [])
+        reply = {"content": text("message"), "reasoning": text("reasoning") or None, "finish": d.get("status"),
+                 "tokens": usage.get("output_tokens")}
+        return reply, (usage.get("input_tokens_details") or {}).get("cached_tokens")
+
 
 WINDOW_ON = r"KV recent window"  # the engine's load line for a window ring (loader.cu)
 
@@ -307,13 +416,13 @@ class Check:
         if env and "MK_KV_WIN" in env and not self.err_has(name, WINDOW_ON):
             raise LegFailed(f"{name}: the engine reports no KV window: the preset did not take effect", tail(self.path(name, "err")))
 
-    def batch(self, name, jobs, extra=(), n=256, ctx=8192):
+    def batch(self, name, jobs, extra=(), n=256, ctx=8192, env=None):
         """jobs [(output name, job arguments)] in one process (one model load)"""
         lines = [" ".join(quoted(x) for x in args + ["-n", str(n), "--ids", "--quiet", "-o", os.path.join(self.out, job)])
                  for job, args in jobs]
         with open(self.path(name, "jobs"), "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
-        self.cli(name, ["-c", str(ctx), "--batch", self.path(name, "jobs")] + list(extra))
+        self.cli(name, ["-c", str(ctx), "--batch", self.path(name, "jobs")] + list(extra), env)
 
     def tag(self, preset, key):
         """a result's key; q8_0's stay unprefixed, so a reference without preset results still compares"""
@@ -408,6 +517,20 @@ class Check:
                                           "ran plain decoding")
             else:
                 self.same(what, got)
+        for preset in self.a.presets:  # (the depth check's prompt past the preset's window, its run without drafts)
+            if preset == "q8":
+                continue
+            name = f"nomtp_{preset}"
+            self.cli(name, ["-c", "16384", "-f", self.long_file(), "-n", "256", "--ids", "--quiet", "-d", "0", "--no-mtp"], PRESETS[preset])
+            got = {"no MTP layer": self.ids(name), top: self.rec.get(f"cli/{preset}/{top}")}
+            self.rec[f"cli/{preset}/nomtp"] = got["no MTP layer"]
+            what = f"mtp, preset {preset} past its window: greedy ids without the MTP layer equal those at {top[1:]} drafts"
+            if not self.err_has(name, r"MTP layer off"):
+                self.verdict(False, what, "the --no-mtp run did not report 'MTP layer off', so it ran with the layer: nothing is compared")
+            elif not self.drafted(f"depth_{preset}_{top}"):
+                self.verdict(False, what, f"{top} made no drafts, so both sides ran plain decoding")
+            else:
+                self.same(what, got)
 
     def long(self):
         # ("code": past a preset's window, and with an essay to write: asked about the functions, the model stops near 600 tokens)
@@ -442,6 +565,20 @@ class Check:
             self.verdict(False, what, "the default policy made no drafts, so nothing is compared")
         else:
             self.same(what, got)
+        if "F" not in self.a.presets:
+            return
+        # preset F (the served one) on the long check's prompt past its window, against that check's run without drafts
+        src = ["-f", self.long_file(ESSAY), "-d", str(top)]
+        jobs = [(f"policy_F_{i}", src + (["--policy", spec] if spec else [])) for i, (_, spec) in enumerate(POLICIES)]
+        self.batch("policy_F", jobs, n=self.a.long_tokens, ctx=16384, env=PRESETS["F"])
+        got = {"no drafts": self.rec.get("long/F/code/d0")}
+        for i, (label, _) in enumerate(POLICIES):
+            got[label] = self.rec[f"F/policy/{label}"] = self.ids(f"policy_F_{i}")
+        what = "policy F past its window: greedy ids under every draft policy equal no drafts"
+        if not self.drafted("policy_F_0"):
+            self.verdict(False, what, "the default policy made no drafts, so nothing is compared")
+        else:
+            self.same(what, got)
 
     def chunks(self):
         args = ["-c", "16384", "-f", self.long_file(), "-n", "64", "-d", str(max(self.a.depths)), "--digest", "--ids", "--quiet"]
@@ -459,12 +596,13 @@ class Check:
             self.same(f"chunks{label}: greedy ids identical at prefill chunks of {caps}",
                       {f"chunk {c}": self.rec[self.tag(preset, f"chunks/{c}/ids")] for c in CHUNKS})
 
-    def against_fresh(self, leg, preset, cases, warm, cached, env=None, ctx=32768, min_cached=1):
-        """each case's warm reply against the same request on a server of its own"""
+    def against_fresh(self, leg, preset, cases, warm, cached, env=None, ctx=32768, min_cached=1, args=(), ask=None):
+        """each case's warm reply against the same request on a server of its own (args: more server options; ask: the
+        request, Server.chat by default)"""
         label = "" if preset == "q8" else f" {preset}"
         for k, (m, o) in cases.items():
-            with Server(self, f"{leg}_{preset}_fresh_" + k.replace(" ", "_"), env={**PRESETS[preset], **(env or {})}, ctx=ctx) as s:
-                fresh, _ = s.chat(m, o)
+            with Server(self, f"{leg}_{preset}_fresh_" + k.replace(" ", "_"), args, env={**PRESETS[preset], **(env or {})}, ctx=ctx) as s:
+                fresh, _ = (ask or Server.chat)(s, m, o)
             self.rec[self.tag(preset, f"{leg}/{k}")] = fresh
             what = f"{leg}{label}, {k}: the warm server's reply (exact reuse) equals a fresh server's"
             if not cached[k] or cached[k] < min_cached:  # (nothing reused: the same reply would prove nothing)
@@ -567,14 +705,63 @@ class Check:
         self.against_fresh("full", "F", cases, warm, cached, {"MK_PF_CAP": "1024"}, 262144, tokens // 2)
 
     def agents(self):
-        msgs, got = [user(long_prompt())], {}
-        for n in SOLO:
-            with Server(self, f"agents_solo{n}", ["--agents", "1"], {"MK_PF_SOLO": str(n)}) as s:
-                got[n], _ = s.chat(msgs, {"temperature": 0})
-            self.rec[f"agents/solo {n}"] = got[n]
-        a, b = SOLO
-        self.verdict(got[a] == got[b], f"agents: the chunks prompt fed in slot prefill chunks of {a} (MK_PF_SOLO) gets the "
-                                       "greedy reply it gets fed whole", f"chunks of {a}: {got[a]!r}\nwhole: {got[b]!r}")
+        msgs = [user(long_prompt())]
+        for preset in ["q8", "F"] if "F" in self.a.presets else ["q8"]:  # (F: the agents configuration's cache, past its window)
+            got, label, pre = {}, "" if preset == "q8" else f" {preset}", "" if preset == "q8" else f"{preset}_"
+            for n in SOLO:
+                with Server(self, f"agents_{pre}solo{n}", ["--agents", "1"], {"MK_PF_SOLO": str(n), **PRESETS[preset]}) as s:
+                    got[n], _ = s.chat(msgs, {"temperature": 0})
+                self.rec[self.tag(preset, f"agents/solo {n}")] = got[n]
+            a, b = SOLO
+            self.verdict(got[a] == got[b], f"agents{label}: the chunks prompt fed in slot prefill chunks of {a} (MK_PF_SOLO) "
+                                           "gets the greedy reply it gets fed whole", f"chunks of {a}: {got[a]!r}\nwhole: {got[b]!r}")
+
+    def thinking(self):
+        if "q8" not in self.a.presets:
+            return
+        first = [SYS, user(U1)]
+        routes = {"messages": Server.messages, "responses": Server.responses}
+        cases, warm, cached = {}, {}, {}
+        with Server(self, "thinking_q8_warm") as s:
+            for r, ask in routes.items():
+                r1, _ = ask(s, first, {**GREEDY, "max_tokens": THINK_FIRST})
+                self.rec[f"thinking/{r} first turn"] = r1
+                if not r1["reasoning"]:  # (thinking off: the follow-up would test the chat check's path again)
+                    self.verdict(False, f"thinking, {r}: the first turn thought", f"no thinking in its reply: {r1!r}")
+                    continue
+                k = f"{r} follow-up"
+                cases[k] = (first + [assistant_r(r1), user(U2)], GREEDY)
+                warm[k], cached[k] = ask(s, *cases[k])
+        for r, ask in routes.items():
+            k = f"{r} follow-up"
+            if k in cases:
+                self.against_fresh("thinking", "q8", {k: cases[k]}, warm, cached, ask=ask)
+
+    def image(self):
+        a = self.a
+        if "q8" not in a.presets:
+            return
+        if not a.mmproj or not os.path.isfile(a.mmproj):
+            print(f"SKIP image: no vision projector (--mmproj {a.mmproj!r})", flush=True)
+            return
+        if not os.path.isfile(a.vision_lib):
+            print(f"SKIP image: no vision library {a.vision_lib} (make vision; --vision-lib)", flush=True)
+            return
+        args, ia, ib = ["--mmproj", a.mmproj, "--vision-lib", a.vision_lib], picture("A"), picture("B")
+        first = [SYS, with_image(ia, IMG_ASK)]
+        with Server(self, "image_q8_warm", args) as s:
+            r1, _ = s.chat(first, GREEDY)
+            # (in this order on the warm server: the follow-up reuses the image; the edit diverges right after it, so the
+            # last checkpoint before the divergence lies inside it, which is then fed again (unless a checkpoint falls in
+            # the few tokens between); another image cuts the reuse at its start)
+            cases = {"follow-up": (first + [assistant(r1), user(IMG_U2)], GREEDY),
+                     "edit after the image": ([SYS, with_image(ia, IMG_EDIT)], GREEDY),
+                     "another image": ([SYS, with_image(ib, IMG_ASK)], GREEDY)}
+            warm, cached = {}, {}
+            for k, (m, o) in cases.items():
+                warm[k], cached[k] = s.chat(m, o)
+        self.rec["image/first turn"] = r1
+        self.against_fresh("image", "q8", cases, warm, cached, args=args)
 
     def save(self):
         a = self.a
@@ -584,7 +771,8 @@ class Check:
         meta = {"options": opts, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "build": build_info(), "bin_sha256": sha256(a.bin),
                 "model": os.path.basename(a.model), "model_bytes": os.path.getsize(a.model), "depths": a.depths,
                 "legs": a.legs, "presets": a.presets, "platform": sys.platform,
-                "env": recorded_env()}
+                "env": recorded_env(),
+                "mmproj": [os.path.basename(a.mmproj), os.path.getsize(a.mmproj)] if "image" in a.legs and a.mmproj and os.path.isfile(a.mmproj) else None}
         with open(self.path("exactness", "json"), "w", encoding="utf-8", newline="\n") as f:
             json.dump({"meta": meta, "results": self.rec}, f, indent=1)
         return meta
@@ -604,9 +792,11 @@ class Check:
         if model != (meta["model"], meta["model_bytes"]):
             self.verdict(False, f"compare: {path} ran another model file ({om['model']}, {om['model_bytes']} bytes)")
             return
-        # the same legs, presets and depths ran: every result of the other run must be here, and none missing (None) on
-        # either side; else only the results of both are compared
-        full = all(sorted(om.get(k) or []) == sorted(meta[k]) for k in ("legs", "presets", "depths"))
+        # the same presets and depths ran, and the other run's legs here too (a reference recorded before a leg was added
+        # compares in full): every result of the other run must be here, and none missing (None) on either side; else only
+        # the results of both are compared
+        full = bool(om.get("legs")) and set(om["legs"]) <= set(meta["legs"]) and all(
+            sorted(om.get(k) or []) == sorted(meta[k]) for k in ("presets", "depths"))
         both = set(self.rec) & set(theirs)
         none = sorted(k for k in both if self.rec[k] is None or theirs[k] is None)
         common = sorted(k for k in both if self.rec[k] is not None and theirs[k] is not None)
@@ -624,8 +814,12 @@ class Check:
         only = sorted((set(self.rec) - set(theirs)) | (set() if full else set(theirs) - set(self.rec))) + ([] if full else none)
         if only:
             print(f"     (not compared: {', '.join(only)})")
+        if full and set(meta["legs"]) - set(om["legs"]):
+            print(f"     (legs the other run did not run: {', '.join(x for x in meta['legs'] if x not in om['legs'])})")
         if om.get("env") != meta["env"]:
             print(f"     (the runs' MK_* settings differ: {om.get('env')} there, {meta['env']} here)")
+        if om.get("mmproj") and meta["mmproj"] and om["mmproj"] != meta["mmproj"]:
+            print(f"     (the runs' vision projectors differ: {om['mmproj']} there, {meta['mmproj']} here)")
 
 
 def main():
@@ -636,7 +830,8 @@ def main():
     ap.add_argument("--draft-vocab", default=dv if os.path.isfile(dv) else "", help="(default: draft_vocab_32k.bin)")
     ap.add_argument("--depths", default="0,4,7", help="draft depths, two or more for the depth check (default 0,4,7)")
     ap.add_argument("--legs", default=",".join(LEGS), help=f"the checks to run (default {','.join(LEGS)})")
-    ap.add_argument("--presets", default=",".join(PRESETS), help=f"the KV caches of the per-cache checks (default {','.join(PRESETS)})")
+    ap.add_argument("--presets", default=",".join(PRESETS_RUN),
+                    help=f"the KV caches of the per-cache checks: some of {', '.join(PRESETS)} (default {','.join(PRESETS_RUN)})")
     ap.add_argument("--long-tokens", type=int, default=2048, help="output tokens of the long and policy checks (default 2048)")
     ap.add_argument("--long-min", type=int, default=1000, help="fewest output tokens that count in the long check (default 1000)")
     ap.add_argument("--deep-tokens", type=int, default=100000, help="prompt size of the deep check (default 100000)")
@@ -645,6 +840,10 @@ def main():
     ap.add_argument("--compare", metavar="DIR", help="another run's output directory (or its exactness.json)")
     ap.add_argument("--port", type=int, default=18190, help="the server checks' port (default 18190)")
     ap.add_argument("--python", default=sys.executable, help="Python for the server, with jinja2 (default: this one)")
+    ap.add_argument("--mmproj", default=None, help="the image check's vision projector ('': none; default as scripts/serve.sh: "
+                    "MK_MMPROJ, else mmproj-BF16.gguf next to the model or in ~/models, else ~/models/mmproj-Qwen3.8-27B-BF16.gguf)")
+    ap.add_argument("--vision-lib", default=os.path.join(HERE, "qwen38vision.dll" if WIN else "libqwen38vision.so"),
+                    help="the image check's vision library (default: the build's)")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per CLI run, server start or request")
     a = ap.parse_args()
     if not a.model or not os.path.isfile(a.model):
@@ -655,6 +854,14 @@ def main():
         ap.error("--out: a path without quotes (the CLI's --batch lines cannot hold one)")
     a.model, a.bin = os.path.abspath(a.model), os.path.abspath(a.bin)
     a.draft_vocab = os.path.abspath(a.draft_vocab) if a.draft_vocab else ""
+    if a.mmproj is None:
+        a.mmproj = os.environ.get("MK_MMPROJ")
+    if a.mmproj is None:
+        home = os.path.join(os.path.expanduser("~"), "models")
+        a.mmproj = next((f for f in (os.path.join(os.path.dirname(a.model), "mmproj-BF16.gguf"), os.path.join(home, "mmproj-BF16.gguf"),
+                                     os.path.join(home, "mmproj-Qwen3.8-27B-BF16.gguf")) if os.path.isfile(f)), "")
+    a.mmproj = os.path.abspath(a.mmproj) if a.mmproj else ""
+    a.vision_lib = os.path.abspath(a.vision_lib)
     try:
         a.depths = sorted({int(x) for x in a.depths.split(",")})
     except ValueError:

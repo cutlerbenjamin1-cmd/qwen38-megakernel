@@ -1,5 +1,6 @@
 // Count token frequencies over a list of text files (one path per line on stdin) and write the
-// most frequent ids (plus all special/control tokens) as the MTP draft vocabulary.
+// MTP draft vocabulary: every control / user-defined token, then the most frequent others up to N
+// ids in all (more than N if those tokens alone outnumber N).
 //   vocab_freq model.gguf N out.bin < files.txt
 #include <algorithm>
 #include <cstdio>
@@ -34,11 +35,15 @@ int main(int argc, char ** argv) {
     const int nv = llama_vocab_n_tokens(v);
     std::vector<long> cnt(nv, 0);
     std::string path;
-    long total = 0, files = 0;
+    long total = 0, files = 0, unread = 0, dropped = 0;
     std::vector<llama_token> toks;
     while (std::getline(std::cin, path)) {
         std::ifstream f(path, std::ios::binary);
-        if (!f) continue;
+        if (!f) {
+            fprintf(stderr, "cannot read %s: skipped\n", path.c_str());
+            unread++;
+            continue;
+        }
         std::stringstream ss;
         ss << f.rdbuf();
         std::string text = ss.str();
@@ -48,6 +53,8 @@ int main(int argc, char ** argv) {
             if (end < text.size()) {
                 size_t nl = text.rfind('\n', end);
                 if (nl != std::string::npos && nl > off) end = nl + 1;
+                else // (no line break in the piece: end it on a character boundary, not inside a UTF-8 sequence)
+                    while (end > off + 1 && ((unsigned char) text[end] & 0xC0) == 0x80) end--;
             }
             std::string chunk = text.substr(off, end - off);
             off = end;
@@ -56,9 +63,13 @@ int main(int argc, char ** argv) {
             try {
                 n = llama_tokenize(v, chunk.c_str(), (int) chunk.size(), toks.data(), (int) toks.size(), false, false);
             } catch (...) {
-                continue; // not valid UTF-8
+                dropped++; // not valid UTF-8
+                continue;
             }
-            if (n < 0) continue;
+            if (n < 0) {
+                dropped++;
+                continue;
+            }
             for (int i = 0; i < n; i++) cnt[toks[i]]++;
             total += n;
         }
@@ -92,6 +103,8 @@ int main(int argc, char ** argv) {
     }
     fprintf(stderr, "%ld files, %ld tokens, %zu ids written, coverage %.3f%%\n", files, total, out.size(),
             100.0 * covered / std::max(1L, total));
+    if (unread || dropped)
+        fprintf(stderr, "not counted: %ld unreadable files, %ld pieces (up to 64 KiB each) the tokenizer refused\n", unread, dropped);
     llama_model_free(m);
     return 0;
 }

@@ -137,11 +137,13 @@ def main():
     ap.add_argument("--out")
     a = ap.parse_args()
 
-    recs = {}
+    recs, failed = {}, set()
     for path in a.files:
         with open(path, encoding="utf-8") as f:
             for line in f:
                 r = json.loads(line)
+                if r.get("set") in SETS and "id" in r and not r.get("ok") and (not a.labels or r.get("label") in a.labels):
+                    failed.add((r.get("label"), r["set"], r["id"]))  # (a request that failed: no answer to score)
                 if not r.get("ok") or r.get("set") not in SETS or "id" not in r:
                     continue
                 if a.labels and r["label"] not in a.labels:
@@ -196,6 +198,11 @@ def main():
             print(f"| {s} | " + " | ".join(cell(out["sets"][s][lb]) if lb in out["sets"][s] else "-" for lb in labels) + " |")
     if not a.exec_humaneval and "humaneval" in out["sets"]:
         print(f"humaneval: {NOT_SCORED}")
+    lost = {}  # (failed requests without a scored record of the same item: the n above leaves them out)
+    for k in failed - set(recs):
+        lost[k[:2]] = lost.get(k[:2], 0) + 1
+    for (lb, s), n in sorted(lost.items(), key=str):
+        print(f"{lb} {s}: {n} failed requests (ok false) not scored")
     print(f"scores -> {dest}")
 
 

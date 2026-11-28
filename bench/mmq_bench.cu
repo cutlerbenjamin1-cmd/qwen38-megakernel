@@ -1,8 +1,9 @@
 // mmq_bench: correctness + throughput of the prefill fp16 tensor-core GEMM (prefill_gemm.cuh) on random data in the engine's
 // on-device layouts (loader.cu's repacks are not run: the bytes are random in the layouts they produce; wv_relayout is the engine's).
 //   make bench/mmq_bench          every kernel listed below (~20 s); MMQFLAGS=-DMMQ_SET=1: plain Q5_K only
-//   bench/mmq_bench check [ntok]  each kernel against a scalar fp64 reference on the pre-wv rows, and each candidate (MMQ_CAND)
-//                                 bit for bit against its old kernel on normal and on wide-range data (exit status 1 on a failure)
+//   bench/mmq_bench check [ntok]  each kernel against a scalar fp64 reference on the pre-wv rows, and each candidate (the NB 64 / 32
+//                                 forms of every kernel, MMQ_CAND's) bit for bit against its old kernel on normal and on wide-range
+//                                 data (exit status 1 on a failure)
 //   bench/mmq_bench time <kernel-regex> <K> <N> [ntok] [reps] [nlay]
 //                                 launch times (nlay weight copies, cycled: L2 cannot hold them, as in the engine), old and candidate
 //                                 interleaved launch by launch; warmed up >= 4 s first (the memory clock drops at idle). Cycles, not seconds:
@@ -80,6 +81,13 @@ void k_run(const WMat & W, const WMat & Wu, const __half * X, int ntok, const Ou
 #define MMQ_PLAIN(nm, TYPE, NB, LAY) MMQ_K(nm, TYPE, false, NB, LAY, -1, LAY, nullptr)
 #define MMQ_FUSED(nm, TYPE, LAY) MMQ_K(nm, TYPE, true, BN, LAY, -1, LAY, nullptr)
 #define MMQ_MIX(TG, LG, TU, LU) MMQ_K(#TG "_" #LG "__" #TU "_" #LU, TG, true, BN, LG, TU, LU, nullptr)
+// the NB 64 and 32 forms of the kernel named nm (NB = BN), each a candidate that must match it bit for bit: MK_EXACT's chunk
+// invariance (a prompt's last chunk, MK_PF_MIX / MK_PF_CHUNK slices and short turns run NB 32 / 64, the same rows inside a
+// long chunk NB 128: Impl::pf_nb), for every form the engine launches (pf_mmh / pf_mmh_mix instantiate all three NB)
+#define MMQ_NBS(nm, TYPE, GLU, LAY, TY2, LY2) MMQ_K(nm "_nb64", TYPE, GLU, 64, LAY, TY2, LY2, nm) MMQ_K(nm "_nb32", TYPE, GLU, 32, LAY, TY2, LY2, nm)
+#define MMQ_PLAIN_NBS(nm, TYPE, LAY) MMQ_NBS(nm, TYPE, false, LAY, -1, LAY)
+#define MMQ_FUSED_NBS(nm, TYPE, LAY) MMQ_NBS(nm, TYPE, true, LAY, -1, LAY)
+#define MMQ_MIX_NBS(TG, LG, TU, LU) MMQ_NBS(#TG "_" #LG "__" #TU "_" #LU, TG, true, LG, TU, LU)
 static const KR g_k[] = {
     MMQ_PLAIN("q5k", TQ5K, BN, 1)
 #if MMQ_SET == 0
@@ -90,6 +98,14 @@ static const KR g_k[] = {
     MMQ_K("q5k_nb64", TQ5K, false, 64, 1, -1, 1, "q5k") MMQ_K("q5k_nb32", TQ5K, false, 32, 1, -1, 1, "q5k") // (any NB: the same bits)
     MMQ_FUSED("glu_q5k", TQ5K, 1) MMQ_FUSED("glu_q4k", TQ4K, 1) MMQ_FUSED("glu_iq4x", TIQ4, 1) MMQ_FUSED("glu_q5k_l0", TQ5K, 0)
     MK_GLU_MIX_PAIRS(MMQ_MIX)
+    MMQ_FUSED("glu_q4k_l0", TQ4K, 0) MMQ_FUSED("glu_iq4x_l0", TIQ4, 0)
+    MMQ_PLAIN_NBS("q4k", TQ4K, 1) MMQ_PLAIN_NBS("iq4x", TIQ4, 1) MMQ_PLAIN_NBS("iq4nl", TIQ4NL, 1) MMQ_PLAIN_NBS("q6k", TQ6K, 1)
+    MMQ_PLAIN_NBS("q80", TQ80, 1) MMQ_PLAIN_NBS("q3k", TQ3K, 1) MMQ_PLAIN_NBS("iq3s", TIQ3S, 1)
+    MMQ_PLAIN_NBS("q5k_l0", TQ5K, 0) MMQ_PLAIN_NBS("q4k_l0", TQ4K, 0) MMQ_PLAIN_NBS("iq4x_l0", TIQ4, 0) MMQ_PLAIN_NBS("iq4nl_l0", TIQ4NL, 0)
+    MMQ_PLAIN_NBS("q6k_l0", TQ6K, 0) MMQ_PLAIN_NBS("q80_l0", TQ80, 0) MMQ_PLAIN_NBS("q3k_l0", TQ3K, 0) MMQ_PLAIN_NBS("iq3s_l0", TIQ3S, 0)
+    MMQ_FUSED_NBS("glu_q5k", TQ5K, 1) MMQ_FUSED_NBS("glu_q4k", TQ4K, 1) MMQ_FUSED_NBS("glu_iq4x", TIQ4, 1)
+    MMQ_FUSED_NBS("glu_q5k_l0", TQ5K, 0) MMQ_FUSED_NBS("glu_q4k_l0", TQ4K, 0) MMQ_FUSED_NBS("glu_iq4x_l0", TIQ4, 0)
+    MK_GLU_MIX_PAIRS(MMQ_MIX_NBS)
 #endif
 #ifdef MMQ_CAND // candidates: -DMMQ_CAND='"file"', lines like MMQ_K("q5k_nb64", TQ5K, false, 64, 1, -1, 1, "q5k") (the last name: the kernel it must match)
 #include MMQ_CAND
@@ -289,6 +305,17 @@ static std::vector<__half> gen_x(int ntok, int K, XS & r, bool wide) {
     return x;
 }
 
+// X on the device: mmh reads the rows of its last token tile up to the tile's end (roundup(ntok, NB) < ntok + BN rows), so
+// BN zero rows follow the ntok of xh (their columns are computed and dropped)
+static __half * upload_x(const std::vector<__half> & xh, int ntok, int K) {
+    const size_t bytes = ((size_t) ntok + BN) * K * 2;
+    __half * dx;
+    CK(cudaMalloc(&dx, bytes));
+    CK(cudaMemset(dx, 0, bytes));
+    CK(cudaMemcpy(dx, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+    return dx;
+}
+
 static const KR * find_k(const char * n) {
     for (const KR & k : g_k)
         if (!strcmp(k.name, n)) return &k;
@@ -307,9 +334,7 @@ static int check_one(const KR & k, int ntok) {
         Mx u;
         if (k.glu) u = gen(k.type2 >= 0 ? k.type2 : k.type, k.type2 >= 0 ? k.lay2 : k.lay, K, N, r, wide);
         auto xh = gen_x(ntok, K, r, wide);
-        __half * dx;
-        CK(cudaMalloc(&dx, xh.size() * 2));
-        CK(cudaMemcpy(dx, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+        __half * dx = upload_x(xh, ntok, K);
         const int ldy = N + 64;
         const size_t esz = k.glu ? 2 : 4, ysz = (size_t) ntok * ldy * esz;
         float * dy, * dy2;
@@ -404,9 +429,7 @@ static void time_k(const KR & k, int K, int N, int ntok, int reps, int nlay) {
         if (k.glu) us.push_back(gen(k.type2 >= 0 ? k.type2 : k.type, k.type2 >= 0 ? k.lay2 : k.lay, K, N, r, false));
     }
     auto xh = gen_x(ntok, K, r, false);
-    __half * dx;
-    CK(cudaMalloc(&dx, xh.size() * 2));
-    CK(cudaMemcpy(dx, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+    __half * dx = upload_x(xh, ntok, K);
     float * dy;
     const size_t ysz = (size_t) ntok * N * 4;
     CK(cudaMalloc(&dy, ysz));
@@ -475,9 +498,7 @@ static void sustain_k(const KR & k, int K, int N, int ntok, double secs, int nla
         if (k.glu) us.push_back(gen(k.type2 >= 0 ? k.type2 : k.type, k.type2 >= 0 ? k.lay2 : k.lay, K, N, r, false));
     }
     auto xh = gen_x(ntok, K, r, false);
-    __half * dx;
-    CK(cudaMalloc(&dx, xh.size() * 2));
-    CK(cudaMemcpy(dx, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+    __half * dx = upload_x(xh, ntok, K);
     float * dy;
     CK(cudaMalloc(&dy, (size_t) ntok * N * 4));
     const Out O = k.glu ? Out{nullptr, N, OUT_STORE, reinterpret_cast<__half *>(dy)} : Out{dy, N, OUT_STORE, nullptr};
