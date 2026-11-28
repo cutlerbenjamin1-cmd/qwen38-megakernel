@@ -570,7 +570,10 @@ class Check:
 
     def save(self):
         a = self.a
-        meta = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "build": build_info(), "bin_sha256": sha256(a.bin),
+        # (the options besides legs, presets and depths that change results: compare() names them when they differ)
+        opts = {"long_tokens": a.long_tokens, "deep_tokens": a.deep_tokens, "full_tokens": a.full_tokens,
+                "draft_vocab": os.path.basename(a.draft_vocab)}
+        meta = {"options": opts, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "build": build_info(), "bin_sha256": sha256(a.bin),
                 "model": os.path.basename(a.model), "model_bytes": os.path.getsize(a.model), "depths": a.depths,
                 "legs": a.legs, "presets": a.presets, "platform": sys.platform,
                 "env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("MK_") and k != "MK_API_KEY"}}
@@ -580,10 +583,17 @@ class Check:
 
     def compare(self, meta, other):
         path = os.path.join(other, "exactness.json") if os.path.isdir(other) else other
-        with open(path, encoding="utf-8") as f:
-            o = json.load(f)
-        om, theirs = o["meta"], o["results"]
-        if (om["model"], om["model_bytes"]) != (meta["model"], meta["model_bytes"]):
+        try:  # (a run that ended before it saved has no file; a hand-made or older one may lack a field)
+            with open(path, encoding="utf-8") as f:
+                o = json.load(f)
+            om, theirs = o["meta"], o["results"]
+            model = (om["model"], om["model_bytes"])
+            if not isinstance(theirs, dict):
+                raise TypeError("its results are not an object")
+        except (OSError, ValueError, LookupError, TypeError) as e:
+            self.verdict(False, f"compare: no results to compare with in {path}", f"{type(e).__name__}: {e}")
+            return
+        if model != (meta["model"], meta["model_bytes"]):
             self.verdict(False, f"compare: {path} ran another model file ({om['model']}, {om['model_bytes']} bytes)")
             return
         # the same legs, presets and depths ran: every result of the other run must be here, and none missing (None) on
@@ -597,10 +607,12 @@ class Check:
         bad = differ + ([f"{k} (no result here or there)" for k in none] if full else []) + [f"{k} (not in this run)" for k in missing]
         self.verdict(bool(common) and not bad,
                      f"compare: {len(common) - len(differ)} of {len(common) + len(missing) + (len(none) if full else 0)} results "
-                     f"identical to {path} ({om['build']}, {om['platform']}, {om['time']})", "differ: " + ", ".join(bad))
+                     f"identical to {path} ({om.get('build')}, {om.get('platform')}, {om.get('time')})", "differ: " + ", ".join(bad))
         if not full:
             print(f"     (the runs' legs / presets / depths differ: {om.get('legs')} {om.get('presets')} {om.get('depths')} there; "
                   "only the results of both are compared)")
+        if "options" in om and om["options"] != meta["options"]:
+            print(f"     (the runs' options differ: {om['options']} there, {meta['options']} here)")
         only = sorted((set(self.rec) - set(theirs)) | (set() if full else set(theirs) - set(self.rec))) + ([] if full else none)
         if only:
             print(f"     (not compared: {', '.join(only)})")
@@ -614,7 +626,7 @@ def main():
     ap.add_argument("-m", "--model", default=os.environ.get("MK_MODEL"), help="the GGUF (default: MK_MODEL)")
     ap.add_argument("--bin", default=os.path.join(HERE, "qwen38_mk.exe" if WIN else "qwen38_mk"), help="the CLI")
     ap.add_argument("--draft-vocab", default=dv if os.path.isfile(dv) else "", help="(default: draft_vocab_32k.bin)")
-    ap.add_argument("--depths", default="0,4,7", help="draft depths (default 0,4,7)")
+    ap.add_argument("--depths", default="0,4,7", help="draft depths, two or more for the depth check (default 0,4,7)")
     ap.add_argument("--legs", default=",".join(LEGS), help=f"the checks to run (default {','.join(LEGS)})")
     ap.add_argument("--presets", default=",".join(PRESETS), help=f"the KV caches of the per-cache checks (default {','.join(PRESETS)})")
     ap.add_argument("--long-tokens", type=int, default=2048, help="output tokens of the long and policy checks (default 2048)")
@@ -642,6 +654,8 @@ def main():
     a.legs = [x for x in a.legs.split(",") if x]
     if set(a.legs) - set(LEGS):
         ap.error(f"--legs: some of {', '.join(LEGS)}")
+    if "depth" in a.legs and len(a.depths) < 2:
+        ap.error("--depths: the depth check compares two depths or more")
     if "mtp" in a.legs and "depth" not in a.legs:
         ap.error("--legs: mtp compares against the depth check's ids, so it needs depth too")
     if "policy" in a.legs and "long" not in a.legs:
