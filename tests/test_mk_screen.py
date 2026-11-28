@@ -60,6 +60,27 @@ class GaugeTests(_Case):
         self.assertEqual(self.mk.columns([1, 2, 3], 2, 1), [HALF + FULL])  # (the last two values: 2 and 3 of 3)
         self.assertEqual(self.mk.columns([], 3, 2), ["   ", "   "])
 
+    def test_a_bar_ends_in_a_shade_of_its_color_and_is_full_only_at_all_of_it(self) -> None:
+        mk = self.mk
+
+        def drawn(f, width=10, glyph=FULL):
+            c = mk.Canvas(width + 2, 1)
+            mk.bar(c, 1, 0, width, [(f, glyph, mk.GOOD)])
+            self.assertEqual((c.ch[0][0], c.ch[0][-1]), (" ", " "))  # (nothing beside its width)
+            return "".join(ch for ch, st in zip(c.ch[0], c.st[0]) if st == mk.GOOD)
+        self.assertEqual((drawn(1.0), drawn(0.0)), (FULL * 10, ""))
+        for f in (0.95, 0.999):
+            self.assertEqual((drawn(f)[:9], len(drawn(f)), drawn(f)[9] != FULL), (FULL * 9, 10, True), f)
+        self.assertEqual((len(drawn(0.001)), FULL in drawn(0.001)), (1, False))  # (above zero: a shade, not a cell)
+        self.assertNotEqual(drawn(0.42, 24), drawn(0.44, 24))
+        self.assertEqual(set(drawn(0.55, glyph=chr(0x2593))), {chr(0x2593)})  # (a shaded part: whole cells)
+
+    def test_the_charts_scale_is_round_and_stays_while_the_peak_grows_within_it(self) -> None:
+        step = self.mk.chart_step
+        self.assertEqual([step(p) for p in (251.0, 260.0, 299.0, 300.0, 301.0)], [50, 50, 50, 50, 60])
+        self.assertEqual((step(111.6), step(0.0)), (20, 1))
+        self.assertEqual((step(60.0), step(60.0, 60.0)), (10, 15))  # (a mean at the top: wider, for its line)
+
     def test_text_is_fitted_and_cleaned_to_one_cell_a_character(self) -> None:
         mk = self.mk
         self.assertEqual(mk.fit("abc", 5), "abc  ")
@@ -226,6 +247,26 @@ class BoardTests(_Case):
                 self.frame(b, w, h)
 
 
+class MotionTests(_Case):
+    def test_the_boards_motion_stops_when_the_server_reports_nothing(self) -> None:
+        import re
+        b = self.board()
+        b.event("ready", ctx=100000, slots=0, drafts=7, exact=True, images=True, video=True)
+        self.request(b, 1, tok=40000, cached=10000, n_gen=400, el=2.0)
+        b.event("arrive", 2, route="chat", waiting=False)
+        b.event("request", 2, stream=True, model="m1", what="2 messages, thinking", tok=52000)
+        b.event("prompt", 2, cached=40000, new=12000, pf_s=8.0, pf_rate=1500.0, note="resumed at the checkpoint at 40,000")
+        frames = []
+        for k in range(42):  # (4 s without a report, then two frames: alike but for the digits of the time)
+            if k < 2:
+                b.event("decode", 2, n_gen=300 + 40 * k, phase={"thinking": 200, "answer": 100 + 40 * k}, steps=60, stepped=300,
+                        el=2.0 + 0.25 * k)
+            self.now[0] += 0.1
+            frames.append(re.sub(r"\d", "0", "\n".join(self.frame(b))))
+        self.assertEqual(frames[-2], frames[-1])
+        self.assertFalse(b.moving)
+
+
 class ConsoleViewTests(_Case):
     def test_with_a_view_the_lines_and_events_go_to_it_and_nothing_to_stderr(self) -> None:
         mk = self.mk
@@ -311,6 +352,50 @@ class ScreenTests(_Case):
         n = len(out.getvalue())
         s.paint()
         self.assertEqual(out.getvalue()[n:].count("H\x1b[38;2"), 24)  # (another size: all of it again)
+
+    def test_the_screen_draws_more_often_while_something_moves(self) -> None:
+        mk = self.mk
+        b = self.board()
+        s = mk.Screen(b, io.StringIO(), lambda: (100, 24))
+
+        def pace(cost=0.0):
+            s.cost = cost
+            return s.pace()
+        s.paint()
+        self.assertEqual(pace(), 1 / b.LOAD_FPS)  # (the model loads)
+        b.event("ready", ctx=100000, slots=0, drafts=7, exact=True, images=True, video=True)
+        s.paint()
+        self.assertEqual(pace(), 1.0)  # (nothing runs: the clock)
+        b.line("[mk-server] 11:00:00 a message")
+        self.assertEqual(pace(), 0.1)  # (what changed)
+        b.event("arrive", 1, route="chat", waiting=False)
+        s.paint()
+        self.assertEqual(pace(), 1 / b.FPS)
+        self.assertEqual((pace(0.02), pace(3.0)), (0.4, 1.0))  # (a frame that costs: fewer of them, never under one a second)
+        b.event("end", 1, how="done")
+        s.paint()
+        self.assertEqual(pace(), 1.0)
+        b.moving = True  # (a glide on its way after the request's end)
+        self.assertEqual(pace(), 1 / b.FPS)
+
+    def test_a_glide_approaches_its_value_from_frame_to_frame(self) -> None:
+        b = self.board()
+        b.draw(80, 20)
+        self.assertEqual((b.glide("x", 10.0), b.moving), (10.0, False))  # (the first frame: the value)
+        self.now[0] += 0.1
+        b.draw(80, 20)
+        v = b.glide("x", 20.0)
+        self.assertTrue(13.0 < v < 15.0 and b.moving, v)  # (1 - exp(-0.1 / 0.2) of the way)
+        b.draw(80, 20)
+        self.assertEqual((b.glide("x", 20.0), b.moving), (20.0, False))  # (the clock stands still: the value)
+        self.now[0] += 5
+        b.draw(80, 20)
+        self.assertEqual(b.glide("x", 30.0), 30.0)  # (the last frame is long ago)
+        self.now[0] += 0.1
+        b.draw(80, 20)
+        self.now[0] += 0.1
+        b.draw(80, 20)
+        self.assertEqual(b.glide("x", 40.0), 40.0)  # (not drawn in the last frame: forgotten)
 
     def test_close_gives_the_terminal_back_and_writes_the_log(self) -> None:
         mk = self.mk

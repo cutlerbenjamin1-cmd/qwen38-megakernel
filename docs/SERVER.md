@@ -895,8 +895,9 @@ lines on a terminal too, with one status line under them that is rewritten in pl
   slots busy and waiting instead), the share of all prompt tokens that was reused from the cache, the share of MTP
   drafts accepted, the parked conversations and their host memory, and the requests done, running, waiting, failed,
   refused and left by their client;
-- **Speed:** decode tok/s (last, mean, peak) with a column for each reply, the newest at the right, and the prefill
-  tok/s. Replies under 32 tokens and prefills under 128 are left out: that is latency, not throughput;
+- **Speed:** decode tok/s (last, mean, peak) with a column for each reply, the newest at the right, on a round scale
+  that starts at zero, with a line at the mean and the running reply's rate so far as a column of its own; and the
+  prefill tok/s. Replies under 32 tokens and prefills under 128 are left out: that is latency, not throughput;
 - **Now:** the running request (when idle, the last one): what it is, its state and its time since it arrived; its
   prompt as a bar of cached and prefilled tokens, with the prefill's progress, rate and time left while it runs and
   how the cache was used after it; its reply as a bar of thinking, answer and tool-call tokens with tok/s and
@@ -919,6 +920,12 @@ line of the log; `MK_CONSOLE_LOG` sets it; it is removed when the view closes). 
 terminal back and prints the file. Started another way, the terminal stays in the view after such an exit: `cls` on
 Windows or `reset` elsewhere brings it back, and the file has the log. On Linux and macOS the view is used only when
 the server runs in the foreground of its terminal.
+
+The view is drawn 10 times a second while a request runs, 4 times while the model loads and once a second
+otherwise. The server reports a request's progress 4 times a second; between two reports the bars and levels glide
+to their new value, and the numbers are always the reported ones. A frame takes about 2 ms of one host thread (3 to
+4 in a very large window) and writes only the rows that changed; the view never draws more often than a 20th of
+what its last frame took, so a slow terminal or a huge window slows the view down and not the server.
 
 ### `/props`, `/slots`, `/v1/models`
 

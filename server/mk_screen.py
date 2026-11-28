@@ -2,6 +2,7 @@
 requests instead of the scrolling log. Text mode as on a PC of the early 1990s: the VGA palette, and code page 437's
 box, shade and half-block characters only."""
 import collections
+import math
 import os
 import re
 import sys
@@ -30,7 +31,7 @@ def style(fg, bg="black"):
 
 TEXT, VALUE, DIM, FRAME, HEAD = style("gray"), style("white"), style("dgray"), style("cyan"), style("white")
 GOOD, WARN, BAD, CYAN = style("lgreen"), style("lmagenta"), style("lred"), style("lcyan")
-TITLE, TITLE_HI, KEY = style("black", "cyan"), style("white", "cyan"), style("white", "black")
+TITLE, KEY = style("black", "cyan"), style("white", "black")
 
 # a request's state: what the screen calls it
 BADGE = {"waiting": ("WAITING", WARN), "preparing": ("PREPARING", TEXT), "queued": ("QUEUED", WARN),
@@ -151,12 +152,37 @@ class Canvas:
         return out
 
 
+def chart_step(peak, mean=0.0):
+    """the tok/s of half a row of the three-row chart: a round value that puts `peak` at 6 steps, the top, or below,
+    and `mean` at 5.4 or below (its line has no place at the top edge; only replies that are nearly all alike make
+    the scale wider for it). The rows' middles, which the axis names, are 1, 3 and 5 steps, whole numbers (50 150
+    250, 25 75 125, 20 60 100)"""
+    need = max(peak / 6, mean / 5.4)
+    if need <= 1:
+        return 1
+    mag = 10 ** math.floor(math.log10(need))
+    return next(m * mag for m in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10) if m * mag >= need * (1 - 1e-9) and m * mag % 1 == 0)
+
+
 def bar(c, x, y, width, parts, whole=False):
-    """a gauge: parts [(fraction, character, style)] left to right, the rest shaded"""
+    """a gauge: parts [(fraction, character, style)] left to right, the rest shaded. A solid last part that ends inside
+    a cell ends with a shade of its color for a quarter, a half or three quarters of the cell (a shade on black as
+    the rest is: no seam), and one too small for a cell is such a shade: full only at 100%, any part above zero
+    shows. A shaded part ends on a whole cell"""
     ns = cells(width, [p[0] for p in parts], whole)
+    last = max((k for k, n in enumerate(ns) if n), default=None)
+    end = ""
+    if last is not None and not whole and parts[last][1] == "█":
+        quarters = min(int(sum(min(max(p[0], 0.0), 1.0) for p in parts) * 4 * width + 1e-9), 4 * width) - 4 * sum(ns)
+        if quarters < 0:  # (it has a cell for being above zero)
+            ns[last] -= 1
+            quarters = max(quarters + 4, 1 if sum(ns) else 2)  # (alone, the lightest shade is the empty gauge's)
+        end = " ░▒▓"[quarters].strip()
     for n, (_, glyph, st) in zip(ns, parts):
         x = c.put(x, y, glyph * n, st)
-    c.put(x, y, "░" * (width - sum(ns)), DIM)
+    if end:
+        x = c.put(x, y, end, parts[last][2])
+    c.put(x, y, "░" * (width - sum(ns) - len(end)), DIM)
 
 
 def rule(c, y, ends, titles=(), joints=()):
@@ -187,6 +213,9 @@ class Req:
 class Board:
     """what the screen shows, and how it is drawn (draw: a Canvas). The server reports through Console: line (every log
     line) and event (the requests' progress)."""
+    FPS = 10  # frames a second while a request runs or a glide is on its way
+    IDLE_FPS = 0  # frames a second otherwise; 0: once a second, for the clock
+    LOAD_FPS = 4  # frames a second while the model loads (the wait's own motion; nothing is served yet)
 
     def __init__(self, info, clock=time.time):
         self.info = dict(info)  # model, url, ctx, slots, then the ready event's: drafts, exact, images, video, gauges
@@ -204,6 +233,8 @@ class Board:
         self.mode, self.scroll, self.keys = "board", 0, False
         self.g = {}  # the server's gauges as of this frame (info["gauges"])
         self.dirty = True
+        self.t_frame, self.dt = None, 0.0  # the last frame's time, the seconds from it to this one
+        self.eased, self.was, self.moving = {}, {}, False  # glide's values of this frame and the last
 
     # ---- what the server reports ----
     def line(self, text, routine=False):
@@ -286,6 +317,9 @@ class Board:
             self.g = {}
         with self.lock:
             self.dirty = False
+            now = self.clock()
+            self.dt = now - self.t_frame if self.t_frame is not None else 0.0
+            self.t_frame, self.was, self.eased, self.moving = now, self.eased, {}, False
             c = Canvas(w, h)
             small = c.w < MIN_W or c.h < MIN_H
             self.draw_title(c)
@@ -296,10 +330,22 @@ class Board:
             self.draw_keys(c, small)
             return c
 
+    def glide(self, key, value, tau=0.2):
+        """`value` for a gauge or a chart, approached from what `key` had in the last frame (63% of the way in `tau`
+        seconds) instead of jumped to: the server reports a request's progress 4 times a second, the screen draws more
+        often. The value itself in the first frame with `key`, a second or more after the last frame, and when the
+        clock stands still. Not for a number shown as text: that one is exact"""
+        old = self.was.get(key)
+        if old is not None and 0 < self.dt < 1 and abs(value - old) > 1e-3 * max(abs(value), abs(old), 1e-9):
+            value = old + (value - old) * (1 - math.exp(-self.dt / tau))
+            self.moving = True
+        self.eased[key] = value
+        return value
+
     def draw_title(self, c):
         now = self.clock()
         c.put(0, 0, " " * c.w, TITLE)
-        x = c.put(1, 0, "MEGAKERNEL", TITLE_HI) + 2
+        x = c.put(0, 0, " MEGAKERNEL ", KEY) + 1
         right = f"{self.info.get('url', '')}   up {hms(now - self.t0)}   {time.strftime('%H:%M:%S', time.localtime(now))} "
         if len(right) > c.w - x:
             right = right[-10:]
@@ -331,6 +377,8 @@ class Board:
                     feats.append("exact reuse")
                 if i.get("images"):
                     feats.append("images + video" if i.get("video") else "images")
+        while len(feats) > 1 and len(" · ".join(feats)) > c.w - x - 2:  # (a narrow window: the first ones)
+            feats.pop()
         text = " · ".join(feats) + " "
         if len(text) <= c.w - x - 1:
             c.put(c.w - len(text), y, text, TITLE)
@@ -361,10 +409,10 @@ class Board:
         slots = self.info.get("slots") or 0
         live = list(self.live.values())
         n_now = 3 if not slots else min(max(slots, 2) + 1, 6)
-        while h - 13 - n_now < 4 and n_now > 3:  # (the rows left for the table and the messages)
+        while h - 13 - n_now < 3 and n_now > 3:  # (the rows left for the table and the messages)
             n_now -= 1
         free = h - 13 - n_now
-        n_msg = min(max(free * 3 // 10, 2), 6)
+        n_msg = min(max(free * 3 // 10, 2 if free > 3 else 1), 6)
         n_tab = free - n_msg
         y_req = 8 + n_now
         y_msg = y_req + 2 + n_tab
@@ -379,8 +427,15 @@ class Board:
             now_title = "Now" + (f" · {waiting} waiting" if waiting else "")
         else:
             now_title = "Last request" if self.done else "Now"
-        speed = "Speed, tok/s (a column per reply)" if w - split >= 40 else "Speed, tok/s"
-        rule(c, 1, "╔═╗", [(2, "Engine, since start"), (split + 2, speed)], [(split, "╦")])
+        sw = w - split - 4
+        if sw < self.STATS_W:  # (the numbers' names: over their columns)
+            speed = [(split + 2, "tok/s"), (split + 11, "last"), (split + 18, "mean"), (split + 25, "peak")]
+        else:
+            shown = max(sw - 6, 0) - len(self.decoding())
+            what = f"the last {shown} replies" if len(self.rates) > shown > 0 else "a column per reply"
+            titles = (f"Speed, tok/s ({what}, white: running)", f"Speed, tok/s ({what})")
+            speed = [(split + 2, next((t for t in titles if len(t) + 4 <= sw), "Speed, tok/s"))]
+        rule(c, 1, "╔═╗", [(2, "Engine, since start")] + speed, [(split, "╦")])
         rule(c, 7, "╠═╣", [(2, now_title)], [(split, "╩")])
         rule(c, y_req, "╠═╣", [(2, "Requests")])
         rule(c, y_msg, "╠═╣", [(2, "Messages")])
@@ -404,43 +459,57 @@ class Board:
         g, ctx = self.g, self.info.get("ctx") or 0
         if slots:
             busy = sum(1 for r in live if r.state in ("prefill", "decode"))
-            self.gauge(c, x, 2, width, "Slots", [(busy / slots, "█", GOOD)], f"{busy} of {slots} busy, {waiting} waiting")
+            self.gauge(c, x, 2, width, "Slots", [(self.glide("slots", busy / slots), "█", GOOD)],
+                       f"{busy} of {slots} busy, {waiting} waiting")
         else:
             f = self.ctx_used / ctx if ctx else 0.0
-            self.gauge(c, x, 2, width, "Context", [(f, "█", GOOD if f < 0.7 else WARN if f < 0.9 else BAD)],
+            self.gauge(c, x, 2, width, "Context", [(self.glide("ctx", f), "█", GOOD if f < 0.7 else WARN if f < 0.9 else BAD)],
                        f"{self.ctx_used:,} / {ctx:,}  {100 * f:.0f}%")
         total = self.n_cached + self.n_new
         if total:
-            self.gauge(c, x, 3, width, "Cache", [(self.n_cached / total, "▓", CYAN)],
+            self.gauge(c, x, 3, width, "Cache", [(self.glide("cache", self.n_cached / total), "▓", CYAN)],
                        f"{100 * self.n_cached / total:.0f}% of {short(total)} tok reused")
         else:
             self.gauge(c, x, 3, width, "Cache", [], "no prompts yet", TEXT)
         if self.n_drafted:
-            self.gauge(c, x, 4, width, "Drafts", [(self.n_accepted / self.n_drafted, "█", GOOD)],
+            self.gauge(c, x, 4, width, "Drafts", [(self.glide("drafts", self.n_accepted / self.n_drafted), "█", GOOD)],
                        f"{100 * self.n_accepted / self.n_drafted:.0f}% of {short(self.n_drafted)} accepted")
         else:
             self.gauge(c, x, 4, width, "Drafts", [], "none yet" if self.info.get("drafts") or self.t_ready is None else "off", TEXT)
         if g.get("store_mib"):
             used = g.get("store_used", 0) / 2**20
-            self.gauge(c, x, 5, width, "Parked", [(used / g["store_mib"], "█", CYAN)],
+            self.gauge(c, x, 5, width, "Parked", [(self.glide("parked", used / g["store_mib"]), "█", CYAN)],
                        f"{g.get('parked', 0)} parked, {used / 1024:.1f} / {g['store_mib'] / 1024:.3g} GiB")
         else:
             c.put(x, 5, "Output", TEXT)
             c.put(x + 9, 5, fit(f"{short(self.n_gen)} tok generated", max(width - 9, 0)), VALUE)
         c.put(x, 6, "Requests", TEXT)
-        parts = [(f"{self.n['done']} done", VALUE)]
-        if len(live) - waiting:
-            parts.append((f"  {len(live) - waiting} running", GOOD))
+        here = [(f"{len(live) - waiting} running", GOOD)] if len(live) - waiting else []
         if waiting:
-            parts.append((f"  {waiting} waiting", WARN))
-        for key, label, st in (("error", "failed", BAD), ("refused", "refused", WARN), ("gone", "left", WARN)):
-            if self.n[key]:
-                parts.append((f"  {self.n[key]} {label}", st))
+            here.append((f"{waiting} waiting", WARN))
+        ended = [(f"{self.n[key]} {label}", st) for key, label, st in
+                 (("error", "failed", BAD), ("refused", "refused", WARN), ("gone", "left", WARN)) if self.n[key]]
+        # (a narrow panel: closer together, then the ones the Now panel does not show first)
+        for rest, gap in ((here + ended, "  "), (here + ended, " "), (ended + here, " ")):
+            parts = [(f"{self.n['done']} done", VALUE)] + [(gap + text, st) for text, st in rest]
+            if sum(len(p[0]) for p in parts) <= width - 9:
+                break
         c.puts(x + 9, 6, parts, x + width)
 
-    @staticmethod
-    def stats(c, x, y, width, label, vals, fmt):
+    STATS_W = 44  # the Speed panel's width from which its numbers have their names beside them
+
+    def decoding(self):
+        """the requests whose reply is long enough for a rate so far: the chart's white columns"""
+        return [r for r in self.live.values() if r.state == "decode" and r.n_gen >= RATE_MIN and r.el > 0]
+
+    def stats(self, c, x, y, width, label, vals, fmt):
+        """last, mean and peak on a row; in a narrow panel three columns under those names in its title"""
         parts = [(label, TEXT)]
+        if vals and width < self.STATS_W:
+            c.put(x, y, label, TEXT)
+            for k, v in enumerate((vals[-1], sum(vals) / len(vals), max(vals))):
+                c.put(x + 7 + 7 * k, y, f"{format(v, fmt):>7}"[-7:], VALUE)
+            return
         if vals:
             for name, v in (("last", vals[-1]), ("mean", sum(vals) / len(vals)), ("peak", max(vals))):
                 parts.append([(f"  {name} ", TEXT), (format(v, fmt), VALUE)])
@@ -451,18 +520,38 @@ class Board:
     def draw_speed(self, c, x, width):
         rates = list(self.rates)
         self.stats(c, x, 2, width, "Decode ", rates, ".1f")
-        peak = max(rates[-max(width - 6, 1):], default=0)
-        for k, row in enumerate(columns(rates, max(width - 6, 0), 3, peak)):  # (a column for each reply)
-            c.put(x, 3 + k, f"{peak if k == 0 else 0:>5.0f}" if k != 1 and rates else " " * 5, TEXT)
-            c.put(x + 5, 3 + k, "│", DIM)
-            c.put(x + 6, 3 + k, row, GOOD)
+        self.chart(c, x, 3, width, rates)
         self.stats(c, x, 6, width, "Prefill", list(self.pf_rates), ",.0f")
+
+    def chart(self, c, x, y, width, rates):
+        """the decode rates on three rows: a column for each reply, the newest at the right, then a white one for each
+        reply being written, at its rate so far. Half blocks: a row is two steps of the scale, the axis names the
+        rate at each row's middle, where its tick and a half block's top are, and the floor is zero. The line is the
+        replies' mean, at the nearest step as the columns are. The scale covers all the rates the numbers above are
+        of, so it seldom changes"""
+        live = [self.glide(("rate", r.rid), r.n_gen / r.el) for r in self.decoding()]
+        pw = max(width - 6, 0)
+        step = chart_step(max(rates + live, default=0), sum(rates) / len(rates) if rates else 0.0)
+        pitch = next((p for p in (3, 2) if (len(rates) + len(live)) * p - 1 <= pw), 1)  # (wide, with a gap, while all fit)
+        vals = [v if k < max(pitch - 1, 1) else 0 for v in rates + live for k in range(pitch)][:-1 if pitch > 1 else None]
+        x_live = x + 6 + pw - (len(live) * pitch - (pitch > 1) if live else 0)
+        mean = round(sum(rates) / len(rates) / step) if rates else -1
+        for k, row in enumerate(columns(vals, pw, 3, 6 * step)):
+            c.put(x, y + k, f"{step * (5 - 2 * k):>5.0f}" if vals else " " * 5, TEXT)
+            c.put(x + 5, y + k, "┤" if vals else "│", DIM)
+            if mean in (4 - 2 * k, 5 - 2 * k):  # (the row's foot or its middle: where a column of that level ends)
+                c.put(x + 6, y + k, ("─" if mean % 2 else "_") * pw, DIM)
+                if pw - len(vals) >= 8:
+                    c.put(x + 7, y + k, " mean ", TEXT)
+            for i, ch in enumerate(row, x + 6):
+                if ch != " ":
+                    c.put(i, y + k, ch, VALUE if i >= x_live else GOOD)
 
     def draw_now(self, c, y, n, slots, live, now):
         x, end = 2, c.w - 2
         if not live and not self.done:
             if self.t_ready is None:
-                k = int(now * 4) % 12
+                k = int((now - self.t0) * self.LOAD_FPS) % 12
                 k = k if k < 7 else 12 - k
                 c.puts(x, y, [("Loading the model  ", VALUE), ("░" * k + "▒▓█▓▒" + "░" * (6 - k), CYAN),
                               (f"  {secs(now - self.t0)}", TEXT)], end)
@@ -499,7 +588,7 @@ class Board:
         if r.state == "prefill" and r.new:
             cached = r.tok - r.new
             f = r.pf_done / r.pf_total if r.pf_total else 0.0
-            bar(c, x, y, bw, [(cached / tok, "▓", CYAN), (f * r.new / tok, "█", GOOD)])
+            bar(c, x, y, bw, [(cached / tok, "▓", CYAN), (self.glide(("pf", r.rid), f) * r.new / tok, "█", GOOD)])
             t = [[("▓", CYAN), (f" {cached:,} cached  ", VALUE)]] if cached else []
             if not r.pf_total:
                 return t + [[("█", GOOD), (f" {r.new:,} new", VALUE)]]
@@ -511,18 +600,25 @@ class Board:
         bar(c, x, y, bw, [])
         return [(f"{r.tok:,} tok" if r.tok else "", TEXT)] + ([(f"  {r.note}", TEXT, True)] if r.note and r.state == "encode" else [])
 
+    @staticmethod
+    def spinner(r):
+        """a request the engine works on: a dot that swells and shrinks a step with each report of its progress (4 a
+        second), so it stands still when the engine does"""
+        el = r.el if r.state == "decode" else r.pf_el if r.state == "prefill" else None
+        return " " if el is None else "·∙■∙"[int(el * 4 + 0.5) % 4]
+
     def now_big(self, c, y, r, now):
         x, end = 2, c.w - 2
         badge, st = BADGE.get(r.state, (r.state.upper(), TEXT))
         timer = secs(now - r.t) if r.rid in self.live else secs(r.took or 0.0)
         c.put(end - len(timer), y, timer, VALUE)
-        c.put(end - len(timer) - 2 - len(badge), y, badge, st)
+        c.put(end - len(timer) - 4 - len(badge), y, f"{self.spinner(r)} {badge}", st)
         head = [(f"#{r.rid} {r.route}{' stream' if r.stream else ''}", HEAD)]
         if r.model:
             head.append((f" '{r.model}'", VALUE, True))
         if r.what:
             head.append((f"  {r.what}", TEXT, True))
-        c.puts(x, y, head, end - len(timer) - len(badge) - 4)
+        c.puts(x, y, head, end - len(timer) - len(badge) - 6)
         bw = min(max((end - x) // 5, 10), 32)
         tx = x + 9 + bw  # (the legends: two cells after the bars, whose characters they repeat)
         c.put(x, y + 1, "Prompt", TEXT)
@@ -534,12 +630,13 @@ class Board:
             return
         ph = [(r.phase.get(k, 0), glyph, pst, k) for k, glyph, pst in PHASES]
         total = sum(p[0] for p in ph)
-        bar(c, x + 7, y + 2, bw, [(v / total, glyph, pst) for v, glyph, pst, _ in ph] if total else [], whole=True)
+        bar(c, x + 7, y + 2, bw, [(self.glide(("part", r.rid, k), v / total), glyph, pst) for v, glyph, pst, k in ph] if total else [],
+            whole=True)
         if not r.n_gen:
             return
-        t = [(f"{r.n_gen:,} tok", VALUE)]
+        t = [(f"{f'{r.n_gen:,} tok':>9}", VALUE)]  # (fixed widths: what follows stays in place as the numbers grow)
         if r.n_gen > 1 and r.el > 0:
-            t.append((f"  {r.n_gen / r.el:.1f} tok/s", GOOD))
+            t.append((f"  {r.n_gen / r.el:5.1f} tok/s", GOOD))
         if r.finish:
             t.append((f"  finish {r.finish}", VALUE))
         for v, glyph, pst, k in sorted(ph, key=lambda p: -p[0]):  # (the bar's legend: its largest part first)
@@ -560,29 +657,39 @@ class Board:
         end -= len(timer) + 2
         x = c.put(x, y, fit(f"#{r.rid}", 5), HEAD)
         x = c.put(x, y, fit(f"slot {r.slot}" if r.slot is not None else "", 7), TEXT)
-        x = c.put(x, y, fit(badge, 10), st)
-        t = self.prompt_bar(c, x, y, 12, r)
-        if r.prompted:  # (one row: the counts without the legend's words)
-            t = [(f"{r.cached:,} cached + {r.new:,} new", VALUE)]
-            if r.pf_rate:
+        x = c.put(x, y, fit(f"{self.spinner(r)} {badge}", 12), st)
+        bw = 12 if c.w >= 100 else 8
+        t = self.prompt_bar(c, x, y, bw, r)
+        x += bw + 2
+        reply = []
+        if r.n_gen:
+            reply = [(" │ ", DIM), (f"{r.n_gen:,} tok", VALUE)]
+            if r.n_gen > 1 and r.el > 0:
+                reply.append((f"  {r.n_gen / r.el:.1f} tok/s", GOOD))
+        if r.prompted:  # (one row: the counts without the legend's words, or their sum where the reply needs the room)
+            room = end - x - sum(len(p[0]) for p in reply)
+            counts = f"{r.cached:,} cached + {r.new:,} new"
+            t = [(counts if len(counts) <= room else f"{r.tok:,} tok", VALUE)]
+            if r.pf_rate and len(counts) + len(f" at {r.pf_rate:,.0f} tok/s") <= room:
                 t.append((f" at {r.pf_rate:,.0f} tok/s", TEXT))
         if r.state in ("refused", "gone", "error"):
             t = [(r.text, st, True)]
         elif r.n_gen:
-            t.append((f"  │  {r.n_gen:,} tok", VALUE))
-            if r.n_gen > 1 and r.el > 0:
-                t.append((f"  {r.n_gen / r.el:.1f} tok/s", GOOD))
+            t += reply
             if r.steps:
                 t.append((f"  {r.stepped / r.steps:.2f} tok/cycle", TEXT))
             if r.finish:
                 t.append((f"  finish {r.finish}", VALUE))
-        c.puts(x + 14, y, t, end)
+        c.puts(x, y, t, end)
 
     def draw_table(self, c, y, n):
         x0, width = 2, c.w - 4
         cols = list(COLUMNS)
         while sum(col[1] + 1 for col in cols) - 1 > width and len(cols) > 1:
             cols.remove(max(cols, key=lambda col: col[3]))
+        spare = width - sum(col[1] + 1 for col in cols)
+        if spare >= 24:  # (a wide window: what each request was)
+            cols += [("", 1, "<", 0), ("request", spare - 2, "<", 0)]
         x = x0
         for title, cw, align, _ in cols:
             c.put(x, y, fit(title, cw, align), TEXT)
@@ -617,7 +724,8 @@ class Board:
                 "prompt": lambda: f"{r.tok:,}" if r.tok else "",
                 "prefill": lambda: f"{r.pf_rate:,.0f} tok/s" if r.pf_rate else secs(r.pf_s) if r.pf_s is not None else "",
                 "reply": lambda: f"{r.n_gen:,}", "tok/s": lambda: f"{r.n_gen / r.el:.1f}" if r.n_gen > 1 and r.el > 0 else "",
-                "finish": lambda: r.finish, "took": lambda: secs(r.took) if r.took is not None else ""}.get(title, lambda: "-")()
+                "finish": lambda: r.finish, "took": lambda: secs(r.took) if r.took is not None else "",
+                "request": lambda: r.what, "": lambda: ""}.get(title, lambda: "-")()
         c.put(x, y, fit(text, cw, align), WARN if title == "finish" and r.finish == "length" else st)
 
 
@@ -774,7 +882,7 @@ class Screen:
 
     def __init__(self, board, out, size, keys=None, capture=None, restore=None):
         self.board, self.out, self.size, self.keys, self.capture, self.restore = board, out, size, keys, capture, restore
-        self.prev, self.dims, self.painted = [], None, 0.0
+        self.prev, self.dims, self.painted, self.cost = [], None, 0.0, 0.0
         self.stop, self.thread, self.stderr = threading.Event(), None, None
         self.out_lock, self.closed, self.failed = threading.Lock(), False, False
         board.keys = bool(keys and keys.ok)
@@ -820,6 +928,7 @@ class Screen:
 
     def paint(self):
         """draws the board: the rows that differ from the last frame's (all of them after the window changed its size)"""
+        t = time.monotonic()
         w, h = self.size()
         rows = self.board.draw(w, h).rows()
         buf = []
@@ -834,6 +943,7 @@ class Screen:
             if buf and not self.closed:  # (in one write, as one update where the terminal knows synchronized output)
                 self.out.write("\x1b[?2026h" + "".join(buf) + "\x1b[0m\x1b[?2026l")
                 self.out.flush()
+        self.cost = time.monotonic() - t
 
     def poll(self):
         """the keys pressed and the lines the engine wrote since the last call"""
@@ -841,15 +951,24 @@ class Screen:
         for key in self.keys.read() if self.keys is not None else ():
             self.board.key(key, max(self.size()[1] - 3, 1))
 
+    def pace(self):
+        """the seconds from a frame to the next: the board's rate while a request runs or a glide is on its way, its
+        loading rate before the model is ready, its idle rate otherwise, what changed within 0.1 s, the clock every
+        second. Never under 20 times what the last frame took (a slow terminal or a huge window slows the screen
+        down, not the server)"""
+        b = self.board
+        fps = b.FPS if b.live or b.moving else b.LOAD_FPS if b.t_ready is None else b.IDLE_FPS
+        due = min(1.0 / fps if fps > 0 else 1.0, 0.1 if b.dirty else 1.0)
+        return min(max(due, 20 * self.cost), 1.0)
+
     def run(self):
-        while not self.stop.wait(0.05):
+        nap = 0.05
+        while not self.stop.wait(nap):
             try:
                 self.poll()
-                age = time.monotonic() - self.painted
-                # a running request's timers and bars 4 times a second; else the clock, or at once what changed
-                if age >= 1.0 or (self.board.dirty and age >= 0.1) or (self.board.live and age >= 0.25) \
-                        or self.size() != self.dims:
+                if time.monotonic() - self.painted >= self.pace() or self.size() != self.dims:
                     self.paint()
+                nap = min(max(self.painted + self.pace() - time.monotonic(), 0.01), 0.05)  # (the keys: 20 times a second)
             except Exception as e:  # (a frame that failed: the next one is tried)
                 self.fail(e)
 

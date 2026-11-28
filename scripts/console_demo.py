@@ -163,6 +163,8 @@ def main():
             nap(rnd.uniform(1, 4))
             grow = rnd.randrange(200, 6000)
             reply = (rnd.randrange(0, 600), rnd.randrange(1, 400), rnd.choice((0, 0, 35)))
+            if tok + grow + sum(reply) > 0.9 * ctx:  # (the context is nearly full: a new conversation, nothing of it cached)
+                tok, grow = 0, rnd.randrange(4000, 9000)
             request(tok=tok + grow, cached=tok, messages=rnd.randrange(10, 40), reply=reply, rate=rnd.uniform(120, 260),
                     finish="tool_calls" if reply[2] else rnd.choice(("stop", "stop", "length")))
             tok += grow + sum(reply)
