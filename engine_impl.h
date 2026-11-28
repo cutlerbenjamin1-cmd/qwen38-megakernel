@@ -751,7 +751,8 @@ struct MKEngine::Impl {
     // n0 < P <= hend, `exact` as it is (saved by a side scan), every other one moved down onto the DeltaNet scan's
     // 32-token grid from its chunk's start; ascending, without duplicates or existing checkpoints, at most stg_n per
     // chunk (one less with `exact`, whose side scan may need a staging slot; dropping the earliest).
-    // pins: pin requests (pin_req) to save too, never dropped; *vpin marks their positions in the result.
+    // pins: pin requests (pin_req) to save too, dropped only from a chunk that has nothing else left to drop; *vpin marks
+    // their positions in the result.
     std::vector<int> ck_positions(const std::vector<int> & cks, int exact, int n0, int hend, const std::vector<int> & pins = {},
                                   std::vector<char> * vpin = nullptr);
 
