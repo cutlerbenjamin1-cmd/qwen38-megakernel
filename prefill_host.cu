@@ -28,7 +28,8 @@ inline void a2_plan(int T, int n0, int slots, size_t part_floats, int & nfull, i
 
 } // namespace
 
-// MK_PF_CAP: tokens per prefill chunk (multiple of 128); scratch ~0.25 MB per token (MK_EXACT, every gate / up fused)
+// MK_PF_CAP: tokens per prefill chunk (multiple of 128); scratch 0.25 MB per token (MK_EXACT, every gate / up pair fused)
+// to 0.32 MB (a pair not fused): pf_scratch_bytes
 int MKEngine::Impl::pf_cap_req() const {
     const char * e = getenv("MK_PF_CAP");
     return e ? std::max(128, std::min(2048, atoi(e) / 128 * 128)) : 2048;

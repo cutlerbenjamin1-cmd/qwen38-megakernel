@@ -128,9 +128,10 @@ struct MKEngine::Impl {
     //   prefill has uploaded its tokens (ck_issue_restore: nothing on stream 0 then queues behind it on the copy
     //   engine); stream 0 waits for a group's event only before the first kernel that reads that group's state
     //   (pf_run: dn_prep of the group's first layer). Same bytes, same order of use: bit-identical.
-    // If the scratch is too small for the end snapshot (MK_PF_CAP below ~640), the end save copies straight from the
-    // state and stream 0 waits for it before the state is next modified; below 384 there are too few staging slots
-    // too: only ck_exact is saved inside a prompt, by two pf_runs around it (MK_EXACT: no checkpoint inside it).
+    // If the scratch is too small for the end snapshot (MK_PF_CAP below 640, below 768 with every gate / up pair fused),
+    // the end save copies straight from the state and stream 0 waits for it before the state is next modified; below
+    // 384 there are too few staging slots too: only ck_exact is saved inside a prompt, by two pf_runs around it
+    // (MK_EXACT: no checkpoint inside it).
     static constexpr size_t CK_SL = (size_t) NVH * 128 * 128, CK_CL = (size_t) CONV_RING * QKV; // floats per DeltaNet layer
     static constexpr size_t CK_NS = 48 * CK_SL, CK_NC = 48 * CK_CL, CK_NH = (size_t) H_RING * D;
     static constexpr int CK_NG = 5;
@@ -374,7 +375,12 @@ struct MKEngine::Impl {
         } else {
             CK(cudaMalloc(&p, n * sizeof(T) + 16));
         }
-        allocs.push_back(p); // (before the fill: a buffer whose fill fails is freed with the others)
+        try { // (before the fill: a buffer whose fill fails is freed with the others)
+            allocs.push_back(p);
+        } catch (...) {
+            use_pool ? cudaFreeAsync(p, 0) : cudaFree(p);
+            throw;
+        }
         alloc_bytes += n * sizeof(T) + 16;
         if (poison) {
             const bool skip = zero == DA_INIT0 || std::find(poison_skip.begin(), poison_skip.end(), n_dalloc) != poison_skip.end();
@@ -1010,7 +1016,7 @@ struct MKEngine::Impl {
 
 // n as the server's console writes numbers (120,000); printf has no portable grouping flag
 inline std::string grouped(long long n) {
-    std::string s = std::to_string(n < 0 ? -n : n);
+    std::string s = std::to_string(n < 0 ? 0ull - (unsigned long long) n : (unsigned long long) n); // (LLONG_MIN too)
     for (int i = (int) s.size() - 3; i > 0; i -= 3) s.insert((size_t) i, 1, ',');
     return n < 0 ? "-" + s : s;
 }

@@ -101,7 +101,9 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
     if (dv_pin) {
         // asynchronous on the launch stream (ordered before the next launch). The staged ids [n0, n0 + k) are not
         // rewritten before a later synchronisation: appends go past them, and dv_truncate's synchronous row-count copy
-        // waits for every copy queued before it (the next dv_add after it may restage the same ids)
+        // waits for every copy queued before it (the next dv_add after it may restage the same ids). The staged row
+        // count (dv_pin[dv_base + DV_EXTRA]) is rewritten by every dv_add: a host wait separates any two (the launch's
+        // wait_device after a step's or a prefill's dv_add, dv_truncate's copy in dv_rebuild)
         m.N = (int) dv_ids.size();
         memcpy(dv_pin + n0, dv_ids.data() + n0, k * 4);
         dv_pin[dv_base + DV_EXTRA] = m.N;
@@ -171,6 +173,7 @@ void MKEngine::Impl::wait_event(cudaEvent_t ev, const char * what, double limit)
                     "[mk] watchdog: the GPU did not finish %s within %g s (mode %d, T %d, position %d, committed %d, "
                     "launches %ld, last CUDA error: %s). The device or its driver is stuck: exiting with code 3.\n",
                     what, limit, wd_mode, wd_T, hctl.n, hctl.dn_c, launches_seen, cudaGetErrorString(le));
+            fflush(stdout); // (as mk_cuda_fail's exit: the CLI's output so far)
             fflush(stderr);
             _exit(3);
         }
@@ -483,6 +486,10 @@ void MKEngine::Impl::prof_collect(int T) {
     for (int k = 1; k < 4096 && pr[k]; k++) {
         const unsigned long long t = pr[k] >> 8;
         const int tag = (int) (pr[k] & 0xff);
+        if (tag >= PH_COUNT) { // (a stamp no phase wrote: prof_dump prints it as ?)
+            prev = t;
+            continue;
+        }
         const double dt = (double) (t - prev);
         ph_ns[tag] += dt;
         ph_n[tag]++;
@@ -647,20 +654,22 @@ void MKEngine::Impl::bench() {
         for (int T : {1, 4}) {
             float best = 1e30f;
             cudaEvent_t a, b;
-            cudaEventCreate(&a);
-            cudaEventCreate(&b);
+            CK(cudaEventCreate(&a));
+            CK(cudaEventCreate(&b));
             for (int rep = 0; rep < 400; rep++) {
-                cudaEventRecord(a);
+                CK(cudaEventRecord(a));
                 Launch L{MODE_BENCH, T, which, which == 2 ? 0 : (rep % 16), 0};
                 void * args[] = {&L};
                 CK(cudaMemsetAsync(hb.bar, 0, 2 * GS_GO * 4));
                 CK(cudaLaunchCooperativeKernel(mkl::k_mk_cycle, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
-                cudaEventRecord(b);
+                CK(cudaEventRecord(b));
                 CK(cudaEventSynchronize(b));
                 float ms;
-                cudaEventElapsedTime(&ms, a, b);
+                CK(cudaEventElapsedTime(&ms, a, b));
                 best = std::min(best, ms);
             }
+            CK(cudaEventDestroy(a));
+            CK(cudaEventDestroy(b));
             fprintf(stderr, "[mk-bench] %-8s T=%d: %.1f us/launch (1 layer + barrier + launch overhead)\n", names[which], T, best * 1000);
         }
     err_host[0] = err_host[1] = 0; // (bench launches run on synthetic state)
@@ -760,7 +769,9 @@ void MKEngine::Impl::kv_demote_to(int upto) { // demote everything older than `u
 }
 
 void MKEngine::Impl::set_penalty(float pres, float freq) {
-    if (!std::isfinite(pres) || !std::isfinite(freq)) throw std::runtime_error("penalties must be finite");
+    // (|value| <= 1e30: freq times a token's count, up to 65535, stays a finite fp32 shift of its logit)
+    if (!(std::fabs(pres) <= 1e30f) || !(std::fabs(freq) <= 1e30f))
+        throw std::runtime_error("penalties must be finite numbers of at most 1e30");
     if ((pres != 0.f || freq != 0.f) && !hb.pcnt) {
         // (hb.pcnt only after the kernels' copy: a failed copy leaves both unset, and the next call retries)
         decltype(hb.pcnt) pc = dalloc<unsigned short>(VOCAB, DA_INIT0); // (the first response's counts: these zeros)
@@ -948,9 +959,8 @@ int MKEngine::position() const { return p_->hctl.n; }
 
 void MKEngine::set_n_draft(int n) {
     if (!p_->has_mtp && n > 0) { // (no MTP block: depth 0, a notice once)
-        static bool told = false;
-        if (!told && mk_verbose()) fprintf(stderr, "[mk] n_draft %d -> 0 (no MTP layer)\n", n);
-        told = true;
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true) && mk_verbose()) fprintf(stderr, "[mk] n_draft %d -> 0 (no MTP layer)\n", n);
         n = 0;
     }
     if (n < 0 || n > p_->n_draft_cap)
@@ -1045,7 +1055,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
             throw std::runtime_error("the sequence was rewound to " + std::to_string(n0) + ", inside the image at " +
                                      std::to_string(cut->pos) + ": pass that image again");
         p_->emb_reserve(rows * D);
-        erow.assign((size_t) (end - 1 - n0), -1);
+        erow.assign((size_t) (end - (rows_only ? 0 : 1) - n0), -1); // (a row per position of the batched part)
         size_t r = 0;
         for (const MKImage & m : images) {
             const int a = std::max(m.pos, n0), n = m.pos + m.nx * m.ny - a;
@@ -1246,6 +1256,8 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
 }
 
 void MKEngine::set_sampling(float temp, float top_p, int top_k, float min_p, unsigned long long seed) {
+    if (!std::isfinite(temp) || !std::isfinite(top_p) || !std::isfinite(min_p))
+        throw std::runtime_error("sampling: temperature, top_p and min_p must be finite");
     if (temp > 0.f && (top_k <= 0 || top_k > TOPK_MAX))
         throw std::runtime_error("sampling needs 1 <= top_k <= " + std::to_string(TOPK_MAX));
     p_->smp_temp = temp;
@@ -1346,7 +1358,8 @@ std::vector<int> MKEngine::score(const std::vector<int> & tokens) {
 int MKEngine::n_vocab() { return VOCAB; }
 int MKEngine::n_embd() { return D; }
 int MKEngine::warm_launch(void * stream, const unsigned * stop, double ms, int blocks, int threads, int spin) {
-    if (blocks < 1 || threads < 1 || threads > 1024 || !(ms > 0.0)) return (int) cudaErrorInvalidValue;
+    // (ms <= 1e12: its nanoseconds fit the kernel's 64-bit count)
+    if (blocks < 1 || threads < 1 || threads > 1024 || !(ms > 0.0 && ms <= 1e12)) return (int) cudaErrorInvalidValue;
     mkl::kw_warm(blocks, threads, stop, (unsigned long long) (ms * 1e6), spin, (cudaStream_t) stream);
     return (int) cudaGetLastError();
 }
@@ -1369,13 +1382,13 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
         int prev = 0;
         std::vector<MKImage> im = images;
         std::sort(im.begin(), im.end(), [](const MKImage & a, const MKImage & b) { return a.pos < b.pos; });
-        for (const MKImage & m : im) {
-            if (m.nx <= 0 || m.ny <= 0 || !m.embd || m.pos < prev || m.pos + m.nx * m.ny > mk_from)
+        for (const MKImage & m : im) { // (every image checked before any span is taken)
+            if (m.nx <= 0 || m.ny <= 0 || !m.embd || m.pos < prev || m.pos + (long long) m.nx * m.ny > mk_from)
                 throw std::runtime_error("score_logits: images must be disjoint, inside the batched part (mk_from)");
             prev = m.pos + m.nx * m.ny;
             rows += (size_t) m.nx * m.ny;
-            p_->spans.push_back({m.pos, m.nx, m.ny});
         }
+        for (const MKImage & m : im) p_->spans.push_back({m.pos, m.nx, m.ny});
         p_->rope_sync();
         p_->emb_reserve(rows * D);
         erow.assign((size_t) mk_from, -1);
