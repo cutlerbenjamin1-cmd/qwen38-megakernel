@@ -1109,9 +1109,12 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hw.draft_ids = did;
         dv_ids = ids;
         dv_base = (int) ids.size();
-        if (cudaHostAlloc(reinterpret_cast<void **>(&dv_pin), ((size_t) cap + 1) * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (const cudaError_t e = cudaHostAlloc(reinterpret_cast<void **>(&dv_pin), ((size_t) cap + 1) * 4, cudaHostAllocDefault);
+            e != cudaSuccess) {
             (void) cudaGetLastError();
             dv_pin = nullptr; // (synchronous copies)
+            fprintf(stderr, "[mk] warning: no pinned host memory for the draft ids (%s): their updates are synchronous copies\n",
+                    cudaGetErrorString(e));
         }
         dv_in.assign(VOCAB, 0);
         for (int t : ids) dv_in[t] = 1;
@@ -1166,6 +1169,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             hw.embd = (const uint8_t *) d;
             if (mk_verbose()) fprintf(stderr, "[mk] token_embd in mapped host memory (%.2f GB, pinned in %.2f s)\n", t.nbytes / 1e9, embd_pin_s);
         } else {
+            if (!embd_dev) // (a failed pin: the KV cache's fit check below then has this much less)
+                fprintf(stderr, "[mk] warning: no pinned host memory for token_embd's table (%s): it takes %.2f GB of device memory instead\n",
+                        cudaGetErrorString(embd_err), t.nbytes / 1e9);
             cudaGetLastError();
             embd_host = nullptr;
             hw.embd = dput<uint8_t>(t.data, t.nbytes);
