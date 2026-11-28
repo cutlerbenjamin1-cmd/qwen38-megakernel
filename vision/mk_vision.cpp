@@ -103,6 +103,19 @@ long long mtmd_resize_tokens(int width, int height, long long min_pixels, long l
     return (long long) (h_bar / f) * (w_bar / f);
 }
 
+// both backends' check of an image or frame size, from the size alone (an empty string: fine): Hugging Face's Qwen-VL
+// smart_resize refuses an absolute aspect ratio over 200 (image_processing_qwen2_vl.py, the video processor too); it
+// runs before any pixel is decoded or resized, as the resize's memory grows with the long side, not with the pixel
+// count (a 1 x 100,000,000 PNG of ~400 KB: ~14 GB in the cpu backend's bicubic passes)
+std::string aspect_error(const char * what, int w, int h) {
+    const int lo = std::min(w, h), hi = std::max(w, h);
+    if ((long long) hi <= 200LL * lo) return "";
+    char ratio[32];
+    snprintf(ratio, sizeof ratio, "%.10g", (double) hi / lo);
+    return std::string(what) + " of " + std::to_string(w) + " x " + std::to_string(h) + " pixels: aspect ratio " + ratio +
+           ", over the limit of 200 (as Hugging Face's Qwen-VL processor)";
+}
+
 // the mtmd backend's check of an image or frame size (an empty string: fine)
 std::string mtmd_size_error(const char * what, int w, int h, long long min_pixels, long long max_pixels) {
     const long long n = mtmd_resize_tokens(w, h, min_pixels, max_pixels), max_tokens = max_pixels / (32 * 32);
@@ -290,7 +303,8 @@ int mkv_backend(const mkv_ctx * c) { return c->backend; }
 
 mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) {
     g_err.clear();
-    // the header first (both backends decode with stb_image): an image over MK_IMAGE_MAX_PIXELS is refused undecoded
+    // the header first (both backends decode with stb_image): an image over MK_IMAGE_MAX_PIXELS or with an aspect ratio
+    // over 200 is refused undecoded
     int w = 0, h = 0, comp = 0;
     if (!data || len == 0 || len > (size_t) INT_MAX || !stbi_info_from_memory(data, (int) len, &w, &h, &comp)) {
         g_err = len > (size_t) INT_MAX ? "cannot decode the image (over 2 GB)" : "cannot decode the image (PNG, JPEG, GIF or BMP)";
@@ -301,6 +315,8 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
                 std::to_string(c->max_pixels) + " pixels (MK_IMAGE_MAX_PIXELS)";
         return nullptr;
     }
+    g_err = aspect_error("image", w, h);
+    if (!g_err.empty()) return nullptr;
 #ifndef MKV_NO_VIT
     if (c->backend == MKV_BACKEND_CPU) {
         int nx = 0, ny = 0, nc = 0;
@@ -421,6 +437,8 @@ mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsig
                                                  std::to_string(c->max_pixels) + " pixels (MK_IMAGE_MAX_PIXELS)";
         return nullptr;
     }
+    g_err = aspect_error("frame", nx, ny);
+    if (!g_err.empty()) return nullptr;
 #ifndef MKV_NO_VIT
     if (c->backend == MKV_BACKEND_CPU) {
         auto * im = new mkv_image;
