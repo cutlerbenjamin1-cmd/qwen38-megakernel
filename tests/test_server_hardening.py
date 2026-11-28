@@ -1468,6 +1468,68 @@ class TransportTests(_GateCase):
             usage = [json.loads(e)["usage"] for e in events[:-1] if "usage" in json.loads(e)]
             self.assertEqual(len(usage), 1 if ok else 0, ok)
 
+    def test_streams_ask_a_proxy_not_to_buffer_them(self) -> None:
+        # (llama-server's X-Accel-Buffering: no: behind nginx, the docs' TLS proxy, an event stream was buffered)
+        _, http_ = self.serve(base._ScriptEngine(["o", "k"] * 8))
+        hi = [{"role": "user", "content": "hi"}]
+        for path, body in (("/v1/chat/completions", {"messages": hi, "max_tokens": 2, "stream": True}),
+                           ("/v1/messages", {"model": "m", "messages": hi, "max_tokens": 2, "stream": True}),
+                           ("/v1/responses", {"model": "m", "input": "hi", "max_output_tokens": 2, "stream": True})):
+            data = json.dumps(body).encode()
+            out = http_.raw(b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (path.encode(), len(data), data),
+                            until=b"0\r\n\r\n")
+            self.assertIn(b"\r\nX-Accel-Buffering: no\r\n", out.partition(b"\r\n\r\n")[0] + b"\r\n", path)
+        out = http_.raw(base._request({"messages": hi, "max_tokens": 2}, {"Connection": "close"}))
+        self.assertNotIn(b"X-Accel-Buffering", out)  # (a reply that is not a stream)
+
+    def test_the_body_bytes_are_not_held_through_the_generation(self) -> None:
+        # (the parsed body holds the request; its bytes, up to MK_MAX_BODY_MB, were held as well until it ended)
+        seen = []
+
+        class Measured(base._ScriptEngine):
+            def prefill(self, toks, ck_at=-1, cks=(), images=()):
+                seen.append(tracemalloc.get_traced_memory()[0])
+                return super().prefill(toks, ck_at, cks, images)
+        _, http_ = self.serve(Measured(["ok"]))
+        pad = 16 << 20
+        req = base._request({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+                             "metadata": {"pad": "x" * pad}}, {"Connection": "close"})
+        tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            out = http_.raw(req, timeout=20)
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:200])
+        self.assertEqual(len(seen), 1)
+        self.assertLess(seen[0] - before, pad * 3 // 2)  # (the parsed pad string, not its bytes too)
+
+    def test_the_listen_backlog_holds_a_burst_of_connects(self) -> None:
+        # (socketserver's 5: past 6 a connect waited for the accept loop, e.g. while a large body's json.loads held the GIL)
+        httpd = self.mk.HTTPServer(("127.0.0.1", 0), self.mk.make_loading_handler())  # (not serving: nothing accepts)
+        self.addCleanup(httpd.server_close)
+        socks = []
+        try:
+            for _ in range(40):
+                socks.append(socket.create_connection(httpd.server_address, timeout=2))
+        finally:
+            for s in socks:
+                s.close()
+        self.assertEqual(len(socks), 40)
+
+    def test_listen_says_why_a_port_cannot_be_had(self) -> None:
+        with self.assertRaises(SystemExit) as cm:
+            self.mk.listen("127.0.0.1", 70000, self.mk.make_loading_handler())  # (bind: OverflowError, no traceback)
+        self.assertEqual(cm.exception.code, "cannot listen on 127.0.0.1:70000: a port is 0-65535")
+
+        class Reserved(OSError):  # (WSAEACCES: held exclusively by another server, or in a range Windows reserves)
+            winerror = 10013
+        with mock.patch.object(self.mk, "HTTPServer", side_effect=Reserved(13, "forbidden by its access permissions")):
+            with self.assertRaises(SystemExit) as cm:
+                self.mk.listen("127.0.0.1", 8080, self.mk.make_loading_handler())
+        self.assertIn("another server is using the port, or Windows reserves it", cm.exception.code)
+        self.assertIn("excludedportrange", cm.exception.code)
+
     def test_chunk_extensions_and_trailers_hold_no_control_characters(self) -> None:
         # (the header section's rule: a bare CR, a NUL or a line that is no field is a 400, where a proxy in front may
         # read the bytes otherwise; extensions and trailers took any byte)

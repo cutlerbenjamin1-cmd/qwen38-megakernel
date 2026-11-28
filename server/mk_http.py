@@ -311,6 +311,7 @@ def make_handler(srv):
                 self._error(400, "the request body must be a JSON object", anth)
                 return
             body, n = fix_surrogates(raw, body)
+            del raw  # (its bytes, up to MK_MAX_BODY_MB, are not held through the generation; the budget still counts them)
             if n:
                 srv.warn_once("lone-surrogate", f"{path}: {plural(n, 'lone UTF-16 surrogate')} in a request body (a "
                                                 f"\\ud800-\\udfff escape without its pair) replaced with U+FFFD")
@@ -479,8 +480,7 @@ def make_handler(srv):
             check_params(body)
             return {"prompt": srv.render(body)[0]}
 
-        def _input_tokens(self, body):
-            check_params(body)
+        def _input_tokens(self, body):  # (prompt_tokens refuses what the generation would: check_params)
             return {"input_tokens": srv.prompt_tokens(body), "object": "response.input_tokens"}
 
         def _count_tokens(self, body):
@@ -521,6 +521,7 @@ def make_handler(srv):
                 self.close_connection = True
             else:
                 self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-Accel-Buffering", "no")  # (nginx in front passes each event on, as llama-server asks)
             self.end_headers()
 
         WRITE_PIECE = 1 << 16  # (a reply goes out this much at a time)
@@ -568,8 +569,7 @@ def make_handler(srv):
             """one piece of an event stream's body (_stream_head's framing); last: then the end of the body"""
             if self.request_version != "HTTP/1.0":
                 data = b"%x\r\n" % len(data) + data + (b"\r\n0\r\n\r\n" if last else b"\r\n")
-            self._timed_write(data)
-            self.wfile.flush()
+            self._timed_write(data)  # (unbuffered: the wfile is the socket's, wbufsize 0)
 
         def _anthropic_stream(self, chat, model):
             """Anthropic's SSE: message_start, ping, content blocks (thinking / text deltas as they come, tool_use blocks
@@ -986,6 +986,7 @@ class HTTPServer(ThreadingHTTPServer):
     client is not reset in the middle of its upload and gets the answer (the reason) instead of a connection error."""
     daemon_threads = True
     gate = None  # the request Gate (main sets it; None: every request is answered)
+    request_queue_size = 128  # (the listen backlog, llama-server's cpp-httplib's: socketserver's 5 stalled the 7th connect)
     def __init__(self, *a, **kw):
         self.bodies = BodyBudget(max(mk_limits.MAX_INFLIGHT_MB, mk_limits.MAX_BODY_MB) << 20)
         self.slots = threading.BoundedSemaphore(mk_limits.MAX_CONNECTIONS)
@@ -1053,9 +1054,13 @@ def listen(host, port, handler):
     """the HTTPServer on host:port; a port that is taken (another server on it) ends the process with a message"""
     try:
         return HTTPServer((host, port), handler)
+    except OverflowError:  # (bind's for a port past 65535, not an OSError)
+        sys.exit(f"cannot listen on {host}:{port}: a port is 0-65535")
     except OSError as e:
-        taken = (e.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None))
-                 or getattr(e, "winerror", 0) in (10048, 10013))  # (Windows: in use / held exclusively)
+        winerror = getattr(e, "winerror", 0)
+        taken = e.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)) or winerror in (10048, 10013)
         sys.exit(f"cannot listen on {host}:{port}: {e.strerror or e}" + (
-            " (another server is using the port: choose another with --port, or the scripts' first argument)"
-            if taken else ""))
+            " (another server is using the port"  # (Windows: in use / held exclusively, or a port Windows reserves)
+            + (", or Windows reserves it: `netsh int ipv4 show excludedportrange protocol=tcp` lists those ranges"
+               if winerror == 10013 else "")
+            + ": choose another with --port, or the scripts' first argument)" if taken else ""))
