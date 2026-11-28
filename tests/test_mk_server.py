@@ -1090,9 +1090,9 @@ class ReportingTests(_HttpCase):
         self.assertEqual(p["default_generation_settings"]["params"]["temperature"], self.mk.DEF_TEMP)
         self.assertEqual((p["build_info"], p["engine"]["busy"], p["engine"]["kv"]), ("unknown", False, "q8"))
         srv.video_ok = True  # (set by the video track when its decoder works)
-        srv.eng.build = {"commit": "abc1234", "flags": "-DMK_WV=1", "cuda": "12.8"}
+        srv.eng.build = {"commit": "abc1234", "flags": "-DMK_SPEC_LOG=1", "cuda": "12.8"}
         p = json.loads(self._get(http_, "/props")[1])
-        self.assertEqual((p["modalities"]["video"], p["build_info"]), (True, "abc1234 -DMK_WV=1"))
+        self.assertEqual((p["modalities"]["video"], p["build_info"]), (True, "abc1234 -DMK_SPEC_LOG=1"))
         self.assertEqual(p["engine"]["build"]["cuda"], "12.8")
         m = json.loads(self._get(http_, "/v1/models")[1])
         self.assertEqual((m["data"][0]["id"], m["data"][0]["meta"]["n_ctx"], m["models"][0]["name"]), ("test", 4096, "test"))
@@ -1131,6 +1131,13 @@ class ReportingTests(_HttpCase):
         self.assertGreater(len(names), 100)
         self.assertEqual(sorted(names - self.mk.ENV_SHOWN), [])
         self.assertLessEqual(self.mk.ENV_PATHS, self.mk.ENV_SHOWN)
+        # and the converse: every name the list shows is still named by a source or a launcher (one no file names any
+        # more is a dead entry; a former variable the engine warns about is named in its list)
+        named = set()
+        for p in [*ROOT.glob("*.cu"), *ROOT.glob("*.cpp"), *ROOT.glob("*.h"), *ROOT.glob("*.cuh"), *(ROOT / "vision").glob("*.*"),
+                  *(ROOT / "scripts").glob("serve.*"), *[q for q in (ROOT / "server").glob("*.py") if q.name != "mk_srv_info.py"]]:
+            named |= set(re.findall(r"\bMK_[A-Z0-9_]*[A-Z0-9]\b", p.read_text(encoding="utf-8", errors="replace")))
+        self.assertEqual(sorted(self.mk.ENV_SHOWN - named), [])
 
     def test_busy_slot_and_metrics(self) -> None:
         eng = _ScriptEngine(["a"] * 30, delay=0.05)
