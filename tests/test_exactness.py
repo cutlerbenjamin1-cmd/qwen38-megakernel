@@ -1,11 +1,17 @@
 """Tests of scripts/exactness.py without a GPU: stub programs stand in for qwen38_mk and for the Python that runs
 server/mk_server.py, and STUB_* variables make them break one claim at a time."""
+import collections
+import contextlib
+import importlib.util
+import io
+import json
 import os
 import re
 import socket
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -128,18 +134,27 @@ class ExactnessScriptTests(unittest.TestCase):
         cls.tmp.cleanup()
 
     def run_script(self, out, *args, **env):
-        cmd = [sys.executable, SCRIPT, "-m", self.model, "--bin", self.cli, "--python", self.py, "--port", str(free_port()),
-               "--out", os.path.join(self.tmp.name, out), "--timeout", "60", "--long-min", "5", "--deep-tokens", "400", "--full-tokens", "600", *args]
         env = {k: v for k, v in os.environ.items() if not k.startswith("STUB_")} | env
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
-        return r.returncode, r.stdout + r.stderr
+        for _ in range(3):  # (free_port's port can be taken before the stub server binds it: then again on another)
+            cmd = [sys.executable, SCRIPT, "-m", self.model, "--bin", self.cli, "--python", self.py, "--port", str(free_port()),
+                   "--out", os.path.join(self.tmp.name, out), "--timeout", "60", "--long-min", "5", "--deep-tokens", "400",
+                   "--full-tokens", "600", *args]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
+            text = r.stdout + r.stderr
+            if "is in use (--port)" not in text and "Address already in use" not in text:
+                break
+        return r.returncode, text
 
     def test_every_check_passes_on_an_exact_build(self) -> None:
         rc, out = self.run_script("pass")
         self.assertEqual(rc, 0, out)
+        passes = [ln for ln in out.splitlines() if ln.startswith("PASS ")]
+        self.assertEqual(len(passes), len(set(passes)), out)  # (no check twice)
         # depth 2 + D, F; mtp 2; long q8 2 + D, F; policy 1; chunks 2 per cache; server 3 per cache; per cache: park 3 + side 2,
         # resume 3, deep 4; full 1; agents 1
-        self.assertEqual(out.count("PASS "), 4 + 2 + 4 + 1 + 6 + 9 + 15 + 9 + 12 + 1 + 1, out)
+        self.assertEqual(collections.Counter(re.match(r"PASS (\w+)", ln)[1] for ln in passes),
+                         {"depth": 4, "mtp": 2, "long": 4, "policy": 1, "chunks": 6, "server": 9, "park": 15, "resume": 9,
+                          "deep": 12, "full": 1, "agents": 1}, out)
         self.assertIn("64 passed, 0 failed", out)
 
     def test_a_depth_that_changes_the_ids_fails(self) -> None:
@@ -267,6 +282,150 @@ class ExactnessScriptTests(unittest.TestCase):
         rc, out = self.run_script("bad", "--legs", "mtp")
         self.assertEqual(rc, 2, out)
         self.assertIn("mtp compares against the depth check's ids", out)
+
+    def test_the_depth_check_needs_two_depths(self) -> None:
+        rc, out = self.run_script("onedepth", "--legs", "depth", "--depths", "7")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("the depth check compares two depths or more", out)
+        rc, out = self.run_script("onedepth2", "--legs", "chunks", "--presets", "q8", "--depths", "7")
+        self.assertEqual(rc, 0, out)
+
+    def test_compare_with_a_run_that_saved_nothing_is_a_fail(self) -> None:
+        # (a reference run that ended before it saved: the checks of this run still run and are counted)
+        empty = os.path.join(self.tmp.name, "killed")
+        os.makedirs(empty, exist_ok=True)
+        rc, out = self.run_script("vs_killed", "--legs", "depth", "--presets", "q8", "--compare", empty)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"FAIL compare: no results to compare with in {os.path.join(empty, 'exactness.json')}", out)
+        self.assertIn("exactness: 2 passed, 1 failed", out)
+        self.assertNotIn("Traceback", out)
+
+
+def exactness():
+    spec = importlib.util.spec_from_file_location("exactness", SCRIPT)
+    ex = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex)
+    return ex
+
+
+class CompareRuleTests(unittest.TestCase):
+    """Check.compare on result files written here (no stubs: every OS): which differences between two runs fail"""
+
+    META = {"time": "2026-11-28 12:00:00", "build": "v1-0-gabc1234", "platform": "linux", "model": "m.gguf", "model_bytes": 9,
+            "legs": ["depth", "server"], "presets": ["q8"], "depths": [0, 4, 7], "env": {},
+            "options": {"long_tokens": 2048, "deep_tokens": 100000, "full_tokens": 258000, "draft_vocab": ""}}
+    RESULTS = {"cli/code/d0": "IDS: 1 2 3", "cli/code/d7": "IDS: 1 2 3",
+               "server/follow-up": {"content": "a", "reasoning": None, "finish": "stop", "tokens": 7}}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ex = exactness()
+
+    def compare(self, mine, theirs=None, meta=None, their_meta=None, text=None):
+        """(passed, failed, output) of this run's results mine against a reference file of theirs, or of the text"""
+        with tempfile.TemporaryDirectory() as d:
+            ref = os.path.join(d, "ref")
+            os.makedirs(ref)
+            with open(os.path.join(ref, "exactness.json"), "w", encoding="utf-8") as f:
+                f.write(text if text is not None else json.dumps({"meta": their_meta or self.META, "results": theirs}))
+            chk = self.ex.Check(types.SimpleNamespace(out=os.path.join(d, "here")))
+            chk.rec = dict(mine)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                chk.compare(meta or self.META, ref)
+            return chk.passed, chk.failed, buf.getvalue()
+
+    def test_the_same_results_pass(self) -> None:
+        ok, bad, out = self.compare(self.RESULTS, self.RESULTS)
+        self.assertEqual((ok, bad), (1, 0), out)
+        self.assertIn("PASS compare: 3 of 3 results identical", out)
+        self.assertIn("(v1-0-gabc1234, linux, 2026-11-28 12:00:00)", out)
+        self.assertNotIn("differ", out)
+
+    def test_a_result_that_differs_fails(self) -> None:
+        ok, bad, out = self.compare({**self.RESULTS, "cli/code/d7": "IDS: 1 2 4"}, self.RESULTS)
+        self.assertEqual((ok, bad), (0, 1), out)
+        self.assertIn("FAIL compare: 2 of 3 results identical", out)
+        self.assertIn("differ: cli/code/d7\n", out)
+
+    def test_a_result_the_other_run_has_and_this_one_lacks_fails(self) -> None:
+        # (this run's leg ended early: a LegFailed before its results were recorded)
+        mine = {k: v for k, v in self.RESULTS.items() if k != "server/follow-up"}
+        ok, bad, out = self.compare(mine, self.RESULTS)
+        self.assertEqual((ok, bad), (0, 1), out)
+        self.assertIn("FAIL compare: 2 of 3 results identical", out)
+        self.assertIn("server/follow-up (not in this run)", out)
+
+    def test_a_result_missing_on_either_side_fails(self) -> None:
+        for mine, theirs in (({**self.RESULTS, "cli/code/d0": None}, self.RESULTS), (self.RESULTS, {**self.RESULTS, "cli/code/d0": None})):
+            ok, bad, out = self.compare(mine, theirs)
+            self.assertEqual((ok, bad), (0, 1), out)
+            self.assertIn("FAIL compare: 2 of 3 results identical", out)
+            self.assertIn("cli/code/d0 (no result here or there)", out)
+
+    def test_a_result_only_this_run_has_is_not_compared(self) -> None:
+        # (a newer script's result, under the same legs: the reference has nothing to say about it)
+        ok, bad, out = self.compare({**self.RESULTS, "cli/code/d4": "IDS: 1 2 3"}, self.RESULTS)
+        self.assertEqual((ok, bad), (1, 0), out)
+        self.assertIn("PASS compare: 3 of 3 results identical", out)
+        self.assertIn("(not compared: cli/code/d4)", out)
+
+    def test_other_legs_compare_the_results_of_both(self) -> None:
+        their_meta = {**self.META, "legs": ["depth"]}
+        theirs = {"cli/code/d0": "IDS: 1 2 3", "cli/code/d7": "IDS: 1 2 3", "cli/story/d0": "IDS: 5", "cli/story/d7": None}
+        mine = {**self.RESULTS, "cli/story/d7": "IDS: 5"}
+        ok, bad, out = self.compare(mine, theirs, their_meta=their_meta)
+        self.assertEqual((ok, bad), (1, 0), out)
+        self.assertIn("PASS compare: 2 of 2 results identical", out)
+        self.assertIn("(the runs' legs / presets / depths differ: ['depth'] ['q8'] [0, 4, 7] there; only the results of both are "
+                      "compared)", out)
+        self.assertIn("(not compared: cli/story/d0, server/follow-up, cli/story/d7)", out)
+        ok, bad, out = self.compare({**mine, "cli/code/d7": "IDS: 9"}, theirs, their_meta=their_meta)
+        self.assertEqual((ok, bad), (0, 1), out)  # (a common result that differs still fails)
+        ok, bad, out = self.compare({"server/follow-up": "x"}, theirs, their_meta=their_meta)
+        self.assertEqual((ok, bad), (0, 1), out)  # (nothing in common: nothing compared is not a pass)
+        self.assertIn("FAIL compare: 0 of 0 results identical", out)
+
+    def test_other_depths_or_presets_compare_the_results_of_both(self) -> None:
+        for k, v in (("depths", [0, 7]), ("presets", ["q8", "F"])):
+            ok, bad, out = self.compare(self.RESULTS, {**self.RESULTS, "F/server/follow-up": "y"}, their_meta={**self.META, k: v})
+            self.assertEqual((ok, bad), (1, 0), out)
+            self.assertIn("(the runs' legs / presets / depths differ", out)
+            self.assertIn("(not compared: F/server/follow-up)", out)
+
+    def test_another_model_fails(self) -> None:
+        ok, bad, out = self.compare(self.RESULTS, self.RESULTS, their_meta={**self.META, "model_bytes": 10})
+        self.assertEqual((ok, bad), (0, 1), out)
+        self.assertIn("ran another model file (m.gguf, 10 bytes)", out)
+
+    def test_settings_and_options_that_differ_are_named(self) -> None:
+        their_meta = {**self.META, "env": {"MK_KV": "K*=6,V*=5"}, "options": {**self.META["options"], "long_tokens": 4096}}
+        ok, bad, out = self.compare(self.RESULTS, self.RESULTS, their_meta=their_meta)
+        self.assertEqual((ok, bad), (1, 0), out)
+        self.assertIn("(the runs' MK_* settings differ: {'MK_KV': 'K*=6,V*=5'} there, {} here)", out)
+        self.assertIn("(the runs' options differ: {'long_tokens': 4096,", out)
+        old = {k: v for k, v in self.META.items() if k != "options"}  # (a reference from before the options were recorded)
+        ok, bad, out = self.compare(self.RESULTS, self.RESULTS, their_meta=old)
+        self.assertEqual((ok, bad), (1, 0), out)
+        self.assertNotIn("options differ", out)
+
+    def test_a_reference_that_cannot_be_read_is_a_fail_not_a_traceback(self) -> None:
+        no_model = {k: v for k, v in self.META.items() if k not in ("model", "model_bytes")}
+        for text, why in ((json.dumps({"meta": no_model, "results": self.RESULTS}), "KeyError: 'model'"),
+                          (json.dumps({"meta": self.META})[:40], "JSONDecodeError"),  # (cut short: the run was killed writing it)
+                          (json.dumps({"meta": self.META, "results": [1]}), "its results are not an object"),
+                          (json.dumps([1, 2]), "TypeError")):
+            ok, bad, out = self.compare(self.RESULTS, text=text)
+            self.assertEqual((ok, bad), (0, 1), out)
+            self.assertIn("FAIL compare: no results to compare with in ", out)
+            self.assertIn(why, out)
+        with tempfile.TemporaryDirectory() as d:  # (no exactness.json at all)
+            chk = self.ex.Check(types.SimpleNamespace(out=os.path.join(d, "here")))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                chk.compare(self.META, d)
+            self.assertEqual((chk.passed, chk.failed), (0, 1), buf.getvalue())
+            self.assertIn("FileNotFoundError", buf.getvalue())
 
 
 if __name__ == "__main__":

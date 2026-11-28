@@ -28,10 +28,12 @@ GRID_FULL = ["MK_L2_DN=0", "MK_L2_DN=8192", "MK_L2_DN=65536", "MK_L2_TOP=0", "MK
 DESCRIPTION = """\
 Times L2 prefetch settings against the build's defaults, one setting per process, and prints a table to paste into a
 report. Needs a -DMK_L2_TUNE=1 build and the GPU to itself. Each process loads the model, warms the GPU up, decodes the
-four short prompts greedily and, unless --no-long, a long prompt. Runs alternate with runs of the defaults, and each
-setting is compared with the defaults on both sides of it, over --rounds rounds (the second in reverse order). Prefetches
-are hints, so every setting must give the same tokens: a difference is reported as OUTPUT CHANGED. A change smaller than
-the defaults' own run-to-run change is marked as noise with ~. Raw logs and results.json stay in --out."""
+four short prompts greedily and, unless --no-long, a long prompt (this package's docs repeated: the same text for every
+run of a sweep, other text at another commit, so compare its numbers within a sweep, not across commits). Runs alternate
+with runs of the defaults, and each setting is compared with the defaults on both sides of it, over --rounds rounds (the
+second in reverse order). Prefetches are hints, so every setting must give the same tokens: a difference is reported as
+OUTPUT CHANGED. A change smaller than the defaults' own run-to-run change is marked as noise with ~. Raw logs and
+results.json stay in --out."""
 
 
 def parse_setting(text):

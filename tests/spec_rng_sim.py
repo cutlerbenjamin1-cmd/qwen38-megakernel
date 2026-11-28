@@ -21,9 +21,21 @@ blk=1 with position keys is biased (blk_pos_ng, no gates: p = 4e-10; with the de
 1M seeds resolve) and fits with the salted keys; chain=2 with a drop gate is biased (tok_chain2: p = 2e-7;
 tok_chain2_d1: total variation up to 0.07) and fits without drop gates.
 The blk configurations are the record of this analysis.
+
+Not modelled (the engine has them; each of its gate inputs and row caps is fixed before the draft number of the
+position it acts on is drawn, the property the position keys rely on):
+  - the gates' confidence: here the top-1 probability of the proposal q' the draft is drawn from (filtered, tempered);
+    in the engine the top-1 probability of the MTP head's own softmax over the draft vocabulary, at temperature 1 and
+    with the request's penalties (qwen38_mk.cu, the MTP chain: conf = exp(best - lse));
+  - verifying fewer drafts than the chain made: here every launch verifies all of them; the engine caps the rows at
+    an attention-partition edge (att_cap_T), at 5 when 6-8 rows would cross one, by the policy's draft count
+    (nd_avail) and in deep builds by the tier rule, so a position can be drafted, left unverified and drafted again;
+  - penalties, parallel slots (lanes), the tier gate, h1 = 0 (point-mass drafts) and a token twice in the draft
+    vocabulary (dq_prob sums its entries);
+  - the first token's key: here 2 * 0 + 1 (one prefill launch at n = 0); in the engine 2 n0 + 1, n0 the start of the
+    last prefill launch.
 usage: spec_rng_sim.py [--seeds N] [--configs a,b,..] [--L 12] [--V 8]   (needs scipy; ~20 s per 100k seeds and configuration)"""
 import argparse
-import math
 import random
 import sys
 
@@ -161,14 +173,11 @@ def run_one(seed, cfg, P, Q, L, x0, nd_max=7):
                 tg[tau] = draw(p, u)
             else:
                 tg[tau] = draw(res, u, positive=True)
-            last = tau
             i = tau + 1
             while i < T and tg[i - 1] == tok[i]:
                 tg[i] = draw(rows_p[i], urand(seed, 2 * (n + i) + 1))
-                last = i
                 i += 1
         else:
-            last = T - 1
             for i in range(T):
                 p = rows_p[i]
                 if i < T - 1:
@@ -179,7 +188,6 @@ def run_one(seed, cfg, P, Q, L, x0, nd_max=7):
                     res = [max(0.0, p[j] - q[j]) for j in range(len(p))]
                     u = urand(seed, 2 * (n + i) + 1)
                     tg[i] = draw(p, u, d) if not sum(res) > 0 else draw(res, u, positive=True)
-                    last = i
                     break
                 tg[i] = draw(p, urand(seed, 2 * (n + i) + 1))
         # main_control
@@ -268,7 +276,6 @@ def main():
         cfg = CONFIGS[name]
         cnt = [[[0] * V for _ in range(V)] for _ in range(L + 1)]  # [t][prev][tok]
         cls_cnt = {}  # (verified, redraft) -> [prev][tok]
-        nred = 0
         STATS.clear()
         srng = random.Random(12345)
         for s in range(a.seeds):
@@ -280,7 +287,6 @@ def main():
                     k = cl[t]
                     c = cls_cnt.setdefault(k, [[0] * V for _ in range(V)])
                     c[seq[t - 1]][seq[t]] += 1
-                    nred += k == (1, 1)
         # law test per position
         worst = (1.0, 0)
         tot_c, tot_d = 0.0, 0

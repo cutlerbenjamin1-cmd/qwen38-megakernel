@@ -6,9 +6,13 @@ model file. ggml's dequantization (ggml-quants.c, ported below as integer, scale
   wv.cuh's wv_load2 / WV<>::load / scales / frag / wsc and q6f_load / q6f_frag / q6f_fa (the tensor-core path, on the
   wv layout), and the unit sizes of wv_ubytes / dn_commit / unit_bytes.
 Every element's integer, scale and min must be ggml's bit for bit and read exactly once, and one flipped bit anywhere in a
-layout must change an element. The transcriptions follow the device code as of FINGERPRINTS (a changed function there
-fails test_the_transcribed_device_code_is_unchanged until its model here is checked). QuantLayoutTests skips without
-numpy or a compiler; the fingerprint check needs neither."""
+layout must change an element. The activation side (ActivationLayoutTests, numpy only, and the GEMV check): q32_store /
+q16_store's units hold each element where rows_* reads its weight, with the half2 scales and short2 sums of the meta
+(and one d per unit pair, which fill_xs16 relies on); accR over rows_*' units and those units is the dense product; the
+token_embd dequantisers give ggml's values bit for bit; dn_core's state addressing and dn_sidx (prefill's) are one
+permutation. The transcriptions follow the device code as of FINGERPRINTS (a changed function there fails
+test_the_transcribed_device_code_is_unchanged until its model here is checked). QuantLayoutTests skips without numpy or a
+compiler, ActivationLayoutTests without numpy; the fingerprint checks need neither."""
 import ctypes
 import hashlib
 import os
@@ -117,6 +121,10 @@ FINGERPRINTS = {
     "WV<T_IQ4X>": "3cd48b3d45c0554e", "WV<T_IQ4NL>": "48af74305d67c8cd", "WV<T_Q8_0>": "2fd1b982ae92171a",
     "WV<T_Q3K>": "1b0a9d57543428fa", "WV<T_IQ3S>": "6896a2d749a68a3c", "wv_dev_launch": "11201e418ba2d512",
     "wv_fm_dev": "5d0c30d3824e8531", "wv_tm_dev": "d74a54a1c752fb3c", "wv_q6f_dev": "13abfa3a69c7c51c",
+    "q32_store": "96b64cc96331199f", "q32_store_n": "2c8358e1b00364bb", "dn_q32_store": "6ac32fe556cc1561",
+    "q16_store": "3801e1fc985564b7", "accR": "496915114e32bde8", "accR<SXH>": "589e722257d6b0a7", "accR0": "3af71c2a678eab43",
+    "fill_xs16": "ac0926c0dc30f0ce", "dequant_q4k": "204db46346d858ec", "dequant_q6k_e": "97098e2feb71258e",
+    "dequant_q80_e": "26a0541e4cbccaa2", "dn_sidx": "1b885f451734f146",
 }
 
 
@@ -326,6 +334,11 @@ MIRRORED.update({name: ("wv.cuh", r"^(?:[\w:<>]+[ *&]+)+" + name + r"\(") for na
     "wv_q6f_acc", "wv_ubytes")})
 MIRRORED.update({f"WV<{t}>": ("wv.cuh", r"^template <> struct WV<" + t + r"> \{")
                  for t in ("T_Q4K", "T_Q5K", "T_IQ4X", "T_IQ4NL", "T_Q8_0", "T_Q3K", "T_IQ3S")})
+# the activation side (act_units, accr, dequant_embd, dn_sidx; fill_xs16 and accR on SXH: the d its unit pairs share)
+MIRRORED.update({name: ("qwen38_mk.cu", r"^(?:[\w:<>]+[ *&]+)+" + name + r"\(") for name in (
+    "q32_store", "q32_store_n", "dn_q32_store", "q16_store", "accR", "accR0", "fill_xs16", "dequant_q4k", "dequant_q6k_e",
+    "dequant_q80_e", "dn_sidx")})
+MIRRORED["accR<SXH>"] = ("qwen38_mk.cu", r"^(?:[\w:<>]+[ *&]+)+accR\((?=const SXH)")
 
 
 def fingerprints():
@@ -534,6 +547,7 @@ if np is not None:
 
 def dp_put(A, B, fA, gA, fB, gB, offset=False):
     out = Out()
+    out.units = (A, B, fA, gA, fB, gB)  # (what accR / accR0 get per lane unit: ACT_GEMV)
     if offset:  # (Q6_K / Q3_K / IQ3_S: fed q + 32 with gA = 32 fA: the value fA q)
         gA = gB = 0.0
     for j in range(4):
@@ -643,6 +657,135 @@ def rows_iq3s(t, w, md):
 
 ROWS_T = {"Q4_K": rows_q45k, "Q5_K": rows_q45k, "Q6_K": rows_q6k, "Q8_0": rows_q80, "Q3_K": rows_q3k, "IQ3_S": rows_iq3s,
           "IQ4_XS": rows_iq4x, "IQ4_NL": rows_iq4nl}
+
+
+# ---- the activation side -------------------------------------------------------------------------------------------
+# q32_store / q16_store (q32_store_n and dn_q32_store store as q32_store does): unit u = 8 b + 2 p + hh of a row holds
+# elements 256 b + 64 p + 16 hh + [0, 16) in xa and the same + 32 in xb, the elements rows_* pairs with its A / B words;
+# its uint2 meta the half2 (dA, dB) and the short2 int sums (sum A, sum B) of those 16 values
+def roundf(x):  # half away from zero (x: float32 values, exact in float64)
+    x = np.asarray(x, np.float64)
+    return np.trunc(x + np.copysign(0.5, x)).astype(np.int64)
+
+
+def quantise(v):
+    """one warp's amax / 127 scale (float32) and roundf(v / d) of its values (last axis), 0 for an all-zero group"""
+    v = np.asarray(v, F32)
+    amax = np.abs(v).max(axis=-1, keepdims=True)
+    d = (amax / F32(127.0)).astype(F32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q = np.where(amax == 0, 0, roundf((v / d).astype(F32)))
+    return d[..., 0], q
+
+
+def act_units(x, per16=False):
+    """q32_store of every 32-block j of the rows x (T, K) (per16: q16_store of every 16-chunk c) -> xa, xb (T, U, 16)
+    int8, meta (T, U, 4) as dA, dB (fp16 bits), sum A, sum B, and the element each unit byte holds (T, U, 2, 16)"""
+    T, KK = x.shape
+    U = KK // 32
+    xa, xb = np.zeros((T, U, 16), np.int8), np.zeros((T, U, 16), np.int8)
+    meta, elem = np.zeros((T, U, 4), np.int64), np.full((T, U, 2, 16), -1, np.int64)
+    hit = np.zeros((T, U, 2, 16), np.int64)
+    G = 16 if per16 else 32
+    e = np.arange(KK).reshape(KK // G, G)  # (group, lane): element 32 j + lane (q16_store: 16 c + byte)
+    d, q = quantise(x[:, e])  # (T, group), (T, group, lane)
+    lane = np.arange(G)
+    if per16:  # q16_store: b = c >> 4, p = (c >> 2) & 3, part = (c >> 1) & 1, hh = c & 1
+        c = np.arange(KK // 16)[:, None]
+        b, p, part, hh, byte = c >> 4, (c >> 2) & 3, (c >> 1) & 1, c & 1, lane[None, :] & 15
+    else:  # q32_store: b = j >> 3, p = (j >> 1) & 3, part = j & 1, hh = lane >> 4
+        j = np.arange(KK // 32)[:, None]
+        b, p, part, hh, byte = j >> 3, (j >> 1) & 3, j & 1, lane[None, :] >> 4, lane[None, :] & 15
+    gi = np.broadcast_to(8 * b + 2 * p + hh, e.shape)
+    part, byte = np.broadcast_to(part, e.shape), np.broadcast_to(byte, e.shape)
+    for t in range(T):
+        for P_, buf in ((0, xa), (1, xb)):
+            m = part == P_
+            buf[t, gi[m], byte[m]] = q[t][m]
+        elem[t, gi, part, byte] = e
+        np.add.at(hit[t], (gi, part, byte), 1)
+        # the meta, written by byte 0: the scale, and the 16-lane sum (q32_store: per half hh of the block)
+        s16 = q[t].reshape(KK // 16, 16).sum(axis=-1).reshape(e.shape[0], G // 16)
+        first = byte == 0
+        meta[t, gi[first], part[first]] = np.broadcast_to(d[t][:, None], e.shape)[first].astype(np.float16).view(np.uint16)
+        meta[t, gi[first], 2 + part[first]] = s16[np.nonzero(first)[0], lane[np.nonzero(first)[1]] // 16]
+    assert (hit == 1).all(), "a unit byte written twice or never"
+    return xa, xb, meta, elem
+
+
+def act_values(xa, xb, meta):
+    """the activation the units stand for: dA q (xa) and dB q (xb), float64 (T, U, 2, 16)"""
+    d = f16(meta[..., :2]).astype(np.float64)
+    return np.stack([xa, xb], axis=2).astype(np.float64) * d[..., None]
+
+
+def accr(units, xa, xb, meta):
+    """accR (accR0: gA = gB = 0) over all units of the rows: acc[row, token] = sum over u of fA (dA sa) + fB (dB sb) -
+    gA dA sumA - gB dB sumB, with sa / sb the __dp4a sums of the unit's A / B words and the activation bytes (float64:
+    the identity, not the device's float order)"""
+    A, B, fA, gA, fB, gB = units
+    wa, wb = (np.concatenate([sbytes(w) for w in W], axis=-1) for W in (A, B))  # (rows, U, 16): byte 4 j + m
+    sa = np.einsum("ruk,tuk->rtu", wa, xa.astype(np.int64))
+    sb = np.einsum("ruk,tuk->rtu", wb, xb.astype(np.int64))
+    dA, dB = (f16(meta[..., i]).astype(np.float64)[None] for i in (0, 1))
+    qa, qb = (((meta[..., i] + 0x8000) % 0x10000 - 0x8000).astype(np.float64)[None] for i in (2, 3))  # (short)
+    f = [np.broadcast_to(np.asarray(v, np.float64), wa.shape[:2])[:, None, :] for v in (fA, gA, fB, gB)]
+    return (f[0] * (dA * sa) + f[2] * (dB * sb) - f[1] * (dA * qa) - f[3] * (dB * qb)).sum(axis=-1)
+
+
+def dequant_embd(t, raw):
+    """dequant_q4k / dequant_q6k_e / dequant_q80_e (token_embd of type t) of every element of the rows, float32 in the
+    device code's order of operations"""
+    e = np.arange(K)
+    if t == "Q4_K":
+        w = e & 255
+        sb, l, blk = w >> 5, w & 31, (e >> 8) * 144
+        d, dmin = f16(le16(raw[:, blk[:, None] + np.arange(2)])), f16(le16(raw[:, blk[:, None] + 2 + np.arange(2)]))
+        sc = lambda i: raw[:, blk + 4 + i].astype(np.int64)  # noqa: E731  (scales byte i of the element's block)
+        lo = sb < 4
+        s = np.where(lo, sc(sb) & 63, (sc(sb + 4) & 0xF) | ((sc(np.maximum(sb - 4, 0)) >> 6) << 4))
+        m = np.where(lo, sc(sb + 4) & 63, (sc(sb + 4) >> 4) | ((sc(sb) >> 6) << 4))
+        qb = raw[:, blk + 16 + 32 * (sb >> 1) + l].astype(np.int64)
+        qv = np.where(sb & 1, qb >> 4, qb & 0xF)
+        return d * s.astype(F32) * qv.astype(F32) - dmin * m.astype(F32)
+    if t == "Q6_K":
+        w = e & 255
+        n, r, blk = w >> 7, w & 127, (e >> 8) * 210
+        qq, l = r >> 5, r & 31
+        ql = raw[:, blk + 64 * n + l + (qq & 1) * 32].astype(np.int64)
+        qh = raw[:, blk + 128 + 32 * n + l].astype(np.int64)
+        q = (np.where(qq & 2, ql >> 4, ql & 0xF) | (((qh >> (2 * qq)) & 3) << 4)) - 32
+        sc = i8(raw[:, blk + 192 + 8 * n + (l >> 4) + 2 * qq])
+        d = f16(le16(raw[:, blk[:, None] + 208 + np.arange(2)]))
+        return d * sc.astype(F32) * q.astype(F32)
+    blk = (e >> 5) * 34  # Q8_0
+    return i8(raw[:, blk + 2 + (e & 31)]).astype(F32) * f16(le16(raw[:, blk[:, None] + np.arange(2)]))
+
+
+def dn_sidx(col, row):  # qwen38_mk.cu: float index of DeltaNet state element (col, row) in its head's block
+    return ((((col >> 3) * 256 + ((row >> 2) & 7) * 32 + (col & 7) * 4 + (row >> 5)) << 2) + (row & 3))
+
+
+def dn_core_floats(nw):
+    """dn_core's state of one head: lane (warp, lane) of nw warps loads / commits S[i] (i < 8, float4) at Sg + 32 (i & 3) +
+    4 (i >> 2), Sg = warp 256 + 128 hf + 8 (lane >> 3) + r; S[4 c + i'] = column c0 + c, rows 32 r + 16 hf + 4 i' .. + 3
+    (hf = lane & 1, r = (lane >> 1) & 3, c0 = 8 warp + 2 (lane >> 3)) -> (col, row, float index) of every float"""
+    warp, lane, i, k = np.meshgrid(np.arange(nw), np.arange(32), np.arange(8), np.arange(4), indexing="ij")
+    hf, r, c0 = lane & 1, (lane >> 1) & 3, 8 * warp + 2 * (lane >> 3)
+    f4 = warp * 256 + 128 * hf + 8 * (lane >> 3) + r + 32 * (i & 3) + 4 * (i >> 2)
+    return c0 + (i >> 2), 32 * r + 16 * hf + 4 * (i & 3) + k, 4 * f4 + k
+
+
+# dn_core's lines the model above transcribes (dn_core itself changes often: these lines, not a fingerprint of it)
+DN_CORE_LINES = ("const int hf = lane & 1, r = (lane >> 1) & 3, c0 = 8 * warp + 2 * (lane >> 3);",
+                 "float4 * const Sg = reinterpret_cast<float4 *>(cB.dstate + ((size_t) dl * NVH + h) * 128 * 128) + "
+                 "warp * 256 + 128 * hf + 8 * (lane >> 3) + r;",
+                 "for (int i = 0; i < 8; i++) S[i] = __ldcg(Sg + 32 * (i & 3) + 4 * (i >> 2));")
+# the unit index, rounding and meta stores the three q32 writers share (q32_store, q32_store_n, dn_q32_store)
+Q32_SHARED = ("const int b = j >> 3, p = (j >> 1) & 3, part = j & 1, hh = lane >> 4, byte = lane & 15;",
+              "* q.U + 8 * b + 2 * p + hh", "/ 127.0f;", "== 0.0f ? 0 : (int) roundf(v",
+              "reinterpret_cast<__half *>(q.meta + gi)[part] = __float2half_rn(",
+              "reinterpret_cast<short *>(q.meta + gi)[2 + part] = (short) qs")
 
 
 # wv (tensor-core MMAs, the wv layout): thread (g, tq) of the warp's 16-row tile holds rows g (r0) and g + 8 (r1); frag(k)
@@ -1044,6 +1187,30 @@ class QuantLayoutTests(unittest.TestCase):
                     self.assertSame(ROWS_T[t](t, pre, meta), want, f"{t}: rows_* on the repacked rows")
                     self.assertSame(wv_tile(t, wv, wmeta), want, f"{t}: wv on the wv layout")
 
+    def test_the_dp4a_gemvs_give_the_dense_product(self) -> None:
+        # rows_*' lane units (A / B words, fA gA fB gB) with q32_store's and q16_store's activation units in accR's
+        # expression: the product of ggml's weights with the values the activation units stand for, for every type
+        rng = np.random.default_rng(29)
+        x = rng.standard_normal((3, K)).astype(F32) * (F32(4.0) ** rng.integers(-3, 4, (3, K // 32))).repeat(32, axis=1)
+        x[1, 64:96] = 0  # (an all-zero 32-block: d = 0, every q 0)
+        for t in TYPES:
+            with self.subTest(type=t):
+                raw = gguf_rows(t, rng)
+                q, s, m = ggml(t, raw)
+                w = s.astype(np.float64) * q - m.astype(np.float64)  # (the values exactly, not rounded to float32)
+                pre, meta, _, _ = self.layouts(t, raw)
+                units = ROWS_T[t](t, pre, meta).units
+                for per16 in (False, True):
+                    xa, xb, xm, elem = act_units(x, per16)
+                    xv = np.zeros((3, K))
+                    for i in range(3):
+                        xv[i, elem[i].ravel()] = act_values(xa, xb, xm)[i].ravel()
+                    got, want = accr(units, xa, xb, xm), w @ xv.T
+                    bound = 1e-12 * (np.abs(w) @ np.abs(xv).T)
+                    bad = np.abs(got - want) > bound
+                    self.assertFalse(bad.any(), f"{t}, {'q16' if per16 else 'q32'}_store activations: accR's sums differ "
+                                     f"from the dense product at {np.argwhere(bad)[:3].tolist()} (row, token)")
+
     def test_one_flipped_bit_in_any_layout_shows(self) -> None:
         rng = np.random.default_rng(5)
         for t in TYPES:
@@ -1124,9 +1291,79 @@ class QuantLayoutTests(unittest.TestCase):
             self.assertTrue(np.array_equal(values(ggml(dst, out)), y), f"{src} -> {dst}: values changed")
 
 
+@unittest.skipIf(np is None, "numpy is not installed")
+class ActivationLayoutTests(unittest.TestCase):
+    """the activation side of the dp4a GEMVs (q32_store / q16_store's units, their meta), the token_embd dequantisers and
+    the DeltaNet state layout; numpy only"""
+
+    def test_the_units_hold_the_elements_rows_reads(self) -> None:
+        # (rows_* / dp_put: A word j byte m of unit u = (b, p, hh) is element 256 b + 64 p + 16 hh + 4 j + m, B's + 32)
+        x = np.random.default_rng(1).standard_normal((2, K)).astype(F32)
+        u = np.arange(K // 32)[:, None, None]
+        part, byte = np.arange(2)[None, :, None], np.arange(16)[None, None, :]
+        want = 256 * (u >> 3) + 64 * ((u >> 1) & 3) + 32 * part + 16 * (u & 1) + byte
+        for per16 in (False, True):
+            elem = act_units(x, per16)[3]  # (every unit byte written once: act_units checks it)
+            self.assertTrue((elem == want[None]).all(), "q16_store" if per16 else "q32_store")
+
+    def test_the_meta_holds_the_scales_and_sums(self) -> None:
+        rng = np.random.default_rng(2)
+        x = rng.standard_normal((2, K)).astype(F32) * (F32(2.0) ** rng.integers(-8, 8, (2, K // 16))).repeat(16, axis=1)
+        for per16 in (False, True):
+            xa, xb, meta, elem = act_units(x, per16)
+            G = 16 if per16 else 32
+            for i in range(2):
+                for P_, buf in ((0, xa), (1, xb)):
+                    e0 = elem[i, :, P_, 0]  # (the first element of each unit's half)
+                    d, q = quantise(x[i, (e0 // G * G)[:, None] + np.arange(G)])
+                    self.assertTrue(np.array_equal(meta[i, :, P_], d.astype(np.float16).view(np.uint16)), "the scales")
+                    self.assertTrue(np.array_equal(meta[i, :, 2 + P_], buf[i].astype(np.int64).sum(axis=-1)), "the sums")
+            if not per16:  # (fill_xs16 keeps the half2 of unit 2m for 2m + 1: q32_store gives the pair one block's d)
+                self.assertTrue(np.array_equal(meta[:, 0::2, :2], meta[:, 1::2, :2]), "q32_store: units 2m, 2m + 1 share d")
+
+    def test_rounding_and_the_scale(self) -> None:
+        x = np.zeros((1, K), F32)
+        x[0, :8] = [127.0, 2.5, -2.5, 0.5, -0.5, 126.5, -127.0, 1.49999988]  # (d = 127 / 127 = 1: v / d = v)
+        xa, xb, meta, _ = act_units(x)
+        self.assertEqual(xa[0, 0, :8].tolist(), [127, 3, -3, 1, -1, 127, -127, 1])  # (roundf: half away from zero)
+        self.assertEqual((f16(meta[0, 0, 0]), int(meta[0, 0, 2])), (1.0, 128))
+        # (block 1, unit 0's B half: all zero, so d = 0 and every q 0)
+        self.assertEqual((f16(meta[0, 0, 1]), int(meta[0, 0, 3]), xb[0, 0].any()), (0.0, 0, False))
+
+    def test_the_token_embd_dequantisers_are_ggmls(self) -> None:
+        # (ENGINE.md: token_embd dequantised the way ggml does; Q6_K / Q8_0 run only on files outside the served pair)
+        rng = np.random.default_rng(4)
+        for t in ("Q4_K", "Q6_K", "Q8_0"):
+            raw = gguf_rows(t, rng)
+            got, want = dequant_embd(t, raw), values(ggml(t, raw))
+            self.assertTrue(np.array_equal(got, want), f"{t}: {(got != want).sum()} elements differ from ggml's")
+
+    def test_the_deltanet_state_layout(self) -> None:
+        col, row = np.meshgrid(np.arange(128), np.arange(128), indexing="ij")
+        idx = dn_sidx(col, row)
+        self.assertTrue(np.array_equal(np.sort(idx.ravel()), np.arange(128 * 128)), "dn_sidx: not a permutation")
+        nw = _consts(_lines(_read("mk_shared.cuh"), ("constexpr int NT ",), "mk_shared.cuh"))["NT"] // 32
+        c, r, f = dn_core_floats(nw)
+        self.assertTrue(np.array_equal(np.sort(f.ravel()), np.arange(128 * 128)), "dn_core: a state float twice or never")
+        self.assertTrue(np.array_equal(f, dn_sidx(c, r)), "dn_core's lanes and dn_sidx (prefill's pk_dn_scan) disagree")
+
+
 class DeviceCodeFingerprintTests(unittest.TestCase):
     """the device functions the models transcribe (MIRRORED) are the code they were written from; sources only (no numpy,
     no compiler: it runs where QuantLayoutTests skips)"""
+
+    def test_the_lines_the_activation_models_follow(self) -> None:
+        src = _read("qwen38_mk.cu")
+        core = _norm(_fn(src, "dn_core"))
+        for ln in DN_CORE_LINES:
+            self.assertIn(ln, core, "dn_core's state addressing changed: check dn_core_floats against it")
+        self.assertIn("Sg + 32 * (i & 3) + 4 * (i >> 2)", _norm(_fn(src, "dn_commit")), "dn_commit's stores")
+        for name in ("q32_store", "q32_store_n", "dn_q32_store"):
+            body = _norm(_fn(src, name))
+            for piece in Q32_SHARED:
+                self.assertIn(piece, body, f"{name} no longer stores as q32_store does (act_units models the three)")
+        prefill = _read("prefill.cuh")  # (pk_dn_scan reads and writes the state through dn_sidx itself)
+        self.assertGreaterEqual(prefill.count("dn_sidx("), 16)
 
     def test_the_transcribed_device_code_is_unchanged(self) -> None:
         self.maxDiff = None
