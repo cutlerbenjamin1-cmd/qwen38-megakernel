@@ -5099,11 +5099,13 @@ __device__ __forceinline__ float urand(unsigned long long seed, unsigned long lo
 // independent of everything that decided its prefix: exact as is.
 
 // sampling distribution over one row's candidates (descending), llama.cpp order: top_k, top_p, min_p,
-// temperature; returns the number kept, p[0..K) normalised
+// temperature; returns the number kept, p[0..K) normalised. 0 when the best logit is not finite (an unfilled list: no
+// finite logit; +inf: an overflow): the row has no distribution and p is not written
 __device__ int cand_probs(const float2 * c, const Launch & P, float (&p)[TOPK_MAX]) {
     int K = P.top_k > 0 ? min(P.top_k, TOPK_MAX) : TOPK_MAX;
     while (K > 1 && !(c[K - 1].x > -INFINITY)) K--;
     const float mx = c[0].x;
+    if (!(fabsf(mx) < INFINITY)) return 0;
     float s = 0.f;
     for (int j = 0; j < K; j++) s += (p[j] = expf(c[j].x - mx));
     if (P.top_p < 1.0f) {
@@ -5156,10 +5158,16 @@ __device__ __forceinline__ float dq_prob(const float2 * q, int id) {
 
 // Sampled draft (single thread): q' = the sampling distribution (top_k, top_p, min_p, temp) of the draft
 // head's top logits src; writes q' to dst as (prob, token id) terminated by (0, -1) (dst may alias src) and
-// draws the draft from it with its own random stream, keyed by the draft's absolute position.
+// draws the draft from it with its own random stream, keyed by the draft's absolute position. A draft head without a
+// finite best logit proposes token 0 with q'(0) = 1: a point mass, verified as any q' (accepted with probability p(0)).
 __device__ __forceinline__ int draft_sample(const Launch & P, const float2 * src, float2 * dst, unsigned long long pos) {
     float p[TOPK_MAX];
     const int K = cand_probs(src, P, p);
+    if (K == 0) {
+        dst[0] = make_float2(1.f, __int_as_float(0));
+        dst[1] = make_float2(0.f, __int_as_float(-1));
+        return 0;
+    }
     float x = urand(P.seed ^ 0xD1B54A32D192ED03ull, pos);
     int pick = -1, last = __float_as_int(src[0].y);
     for (int j = 0; j < K; j++) {
@@ -5204,6 +5212,11 @@ __device__ __forceinline__ void sample_targets(const Launch & P, int T, int tl, 
     for (int i = 0; i < tl; i++) {
         const float2 * cd = cand + i * TOPK_MAX;
         const int K = cand_probs(cd, P, p);
+        if (K == 0) { // no finite best logit: the launch fails (the sequence is reset) and its rows get a valid token
+            cB.err[0] = 1;
+            for (int j = i; j < tl; j++) tg[j] = 0;
+            return;
+        }
         if (P.mode == MODE_DECODE && i < T - 1 && c->dsmp) {
             const int d = c->tok[i + 1];
             const float2 * q = dq + i * TOPK_MAX;
@@ -5802,6 +5815,9 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
                                                   reinterpret_cast<const float2 *>(sm + SM_CAND),
                                                   cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
                                 : s_tok[0];
+#if MK_SPEC_LOG
+                dt = max(dt, 0); // (the logged list's best is -1 without a finite logit: token 0, as the argmax's)
+#endif
 #if MK_PROFILE
                 sub_stamp(2);
 #endif
@@ -6022,12 +6038,13 @@ __device__ __forceinline__ void write_h_rows_n(int T, int n) {
 }
 
 // a greedy row's token from its sampling candidate list (descending, insertion order among equals): the smallest id of
-// the leading equal values, as the argmax's "larger value, then smaller id"
+// the leading equal values, as the argmax's "larger value, then smaller id"; an unfilled list (no finite logit: ids -1,
+// lm_head sets err[0]) gives token 0, as the argmax does
 __device__ __forceinline__ int cand_argmax(const float2 * c) {
     const float v0 = c[0].x;
     int id = __float_as_int(c[0].y);
     for (int k = 1; k < TOPK_MAX && c[k].x == v0; k++) id = min(id, __float_as_int(c[k].y));
-    return id;
+    return max(id, 0);
 }
 
 // the batched passes' lm_head in LT-row passes over the head (each pass's last block leaves its rows in cB.cand: sampling,
@@ -6459,10 +6476,13 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
                 cB.dlog[k * (TOPK_MAX + 1) + TOPK_MAX] = make_float2(mm[LM_LSE], mm[LM_BEST]);
     #endif
                 // (draft_sample reads lm_head's shared-memory copy of tl: the same values, without the L2 round trips)
-                const int dt = Q.spec_smp ? draft_sample_ol(Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed,
-                                                            reinterpret_cast<const float2 *>(sm + SM_CAND),
-                                                            cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
-                                          : s_tok[0];
+                int dt = Q.spec_smp ? draft_sample_ol(Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed,
+                                                      reinterpret_cast<const float2 *>(sm + SM_CAND),
+                                                      cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
+                                    : s_tok[0];
+    #if MK_SPEC_LOG
+                dt = max(dt, 0); // (as mtp_pass's)
+    #endif
                 c->tok[1 + k] = dt;
                 s_tok[1] = dt; // (for mtp_pf_embd)
                 // gate_chain 2 (policy chain=2) with sampled drafts: the chain runs over the drafted token's own probability
