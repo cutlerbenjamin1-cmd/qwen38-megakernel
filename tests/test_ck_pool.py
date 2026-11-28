@@ -8,22 +8,21 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cxx_probe import EXPORT, NO_CXX, compiler, unload  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 
-TU = r'''
+TU = EXPORT + r'''
 #include <algorithm>
 #include <cstdint>
 #include <numeric>
 #include <vector>
-#ifdef _WIN32
-#define EXPORT extern "C" __declspec(dllexport)
-#else
-#define EXPORT extern "C"
-#endif
 struct Ctl {};
 struct MKEngine { struct Impl {
     struct CkSlot { int pos = -1; bool pin = false; };
@@ -108,25 +107,19 @@ def _tu():
 
 
 def _build(d):
-    """the cut-out code as a shared library (None: no compiler on PATH)"""
+    """the cut-out code as a shared library (None: no usable compiler on PATH)"""
+    cmd = compiler(d)
+    if cmd is None:
+        return None
     src = Path(d, "ckpool.cpp")
     src.write_text(_tu(), encoding="utf-8")
     lib = Path(d, "ckpool.dll" if os.name == "nt" else "ckpool.so")
-    for cxx in ("cl", "g++", "clang++") if os.name == "nt" else ("c++", "g++", "clang++"):
-        exe = shutil.which(cxx)
-        if not exe:
-            continue
-        if cxx == "cl":
-            cmd = [exe, "/nologo", "/O1", "/EHsc", "/std:c++17", "/LD", src.name, "/Fe" + lib.name]
-        else:
-            cmd = [exe, "-O1", "-std=c++17", "-shared", src.name, "-o", lib.name] + (["-static"] if os.name == "nt" else ["-fPIC"])
-        r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=300)
-        if r.returncode:
-            raise RuntimeError(f"{' '.join(cmd)} failed:\n{r.stdout}{r.stderr}")
-        L = ctypes.CDLL(str(lib))
-        L.mkt_pos.restype = L.mkt_pin.restype = L.mkt_taken.restype = L.mkt_positions.restype = ctypes.c_int
-        return L
-    return None
+    r = subprocess.run(cmd(src.name, lib.name), cwd=d, capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        raise RuntimeError(f"{' '.join(cmd(src.name, lib.name))} failed:\n{r.stdout}{r.stderr}")
+    L = ctypes.CDLL(str(lib))
+    L.mkt_pos.restype = L.mkt_pin.restype = L.mkt_taken.restype = L.mkt_positions.restype = ctypes.c_int
+    return L
 
 
 def _ints(v):
@@ -144,12 +137,11 @@ class CkPool(unittest.TestCase):
             raise
         if cls.L is None:
             shutil.rmtree(cls.dir, ignore_errors=True)
-            raise unittest.SkipTest("no C++ compiler on PATH (c++ / g++ / clang++; Windows: cl, g++, clang++)")
+            raise unittest.SkipTest(NO_CXX)
 
     @classmethod
     def tearDownClass(cls) -> None:
-        import _ctypes
-        (_ctypes.FreeLibrary if os.name == "nt" else _ctypes.dlclose)(cls.L._handle)
+        unload(cls.L)
         shutil.rmtree(cls.dir, ignore_errors=True)
 
     # ---- the library's calls ----
