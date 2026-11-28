@@ -732,6 +732,8 @@ them) or `--chat-template TEMPLATE` (the Jinja source itself, or `chatml`) repla
 requests, `/apply-template`, token counts and `/props` `chat_template`; the last of the two options given wins
 (`MK_CHAT_TEMPLATE_FILE` in the launchers). The server does not start (it exits before it opens the port) when the file
 cannot be read, the template does not compile, or it fails on a short conversation (system, user, assistant, user).
+The template in use (the GGUF's too) is also rendered on that conversation with `--chat-template-kwargs` at load:
+when it fails, the console warns that requests like it get a 400 (the server starts).
 Use: a fine-tune of the same model whose GGUF ships Qwen's original template, which answers a second system message, a
 turn without a user query or `reasoning_effort` "high" with a 400; Unsloth's template (the one in its Qwen3.8-27B
 GGUFs) takes all three. (A `developer` message is a system message under any template without `<|channel|>`.)

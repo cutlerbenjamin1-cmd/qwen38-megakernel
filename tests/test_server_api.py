@@ -9,6 +9,7 @@ import json
 import socket
 import sys
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -915,6 +916,33 @@ class SdkStreamTests(_HttpCase):
         self.assertEqual([b.type for b in final.content], [b.type for b in whole.content])
         self.assertEqual([b.input for b in final.content if b.type == "tool_use"],
                          [b.input for b in whole.content if b.type == "tool_use"])
+
+
+class TemplateStartupCheckTests(_HttpCase):
+    """the chat template is rendered once at startup with the configured kwargs (llama-server renders it at startup
+    too): one that fails on a short conversation is a console warning before the first request's 400"""
+
+    def test_a_template_that_fails_is_a_warning_at_startup(self) -> None:
+        from test_mk_server import _GgufEngine
+        original, unsloth = ((ROOT / "tests" / "templates" / f"qwen38_{n}.jinja").read_text(encoding="utf-8")
+                             for n in ("original", "unsloth"))
+        dated = "{{ strftime_now('%Y') }}{% for m in messages %}{{ m.content }}{% endfor %}"  # (llama.cpp's function)
+        cases = ((unsloth, None, None), (original, None, None), (unsloth, {"reasoning_effort": "high"}, None),
+                 (original, {"reasoning_effort": "high"}, "with --chat-template-kwargs: TemplateError: Unexpected "
+                                                          "reasoning effort high"),
+                 (original, {"reasoning_effort": "xhigh", "other": 1}, None), (dated, None, "UndefinedError"))
+        for tmpl, kw, want in cases:
+            args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=4096, draft=4, draft_vocab=None,
+                                         kv="q8", no_mtp=False, mtp=None, mmproj=None, ck_every=0, ck_msgs=0,
+                                         chat_template_src=None, chat_template_kwargs=kw)
+            lines = []
+            with mock.patch.object(self.mk, "Engine", lambda *a: _GgufEngine(tmpl)), \
+                    mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+                self.mk.Server(args)
+            warned = [ln for ln in lines if "chat template fails" in ln]
+            self.assertEqual(len(warned), 1 if want else 0, (kw, lines))
+            if want:
+                self.assertIn(want, warned[0])
 
 
 class LiteralPutBackTests(unittest.TestCase):

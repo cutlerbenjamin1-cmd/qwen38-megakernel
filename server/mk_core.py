@@ -8,16 +8,17 @@ import threading
 import time
 
 import mk_limits
+from mk_chat import TEMPLATE_KWARGS
 from mk_engine import Engine
 from mk_errors import BadRequest, ContextOverflow
-from mk_log import CON, log, mib, plural, secs, vlog
+from mk_log import CON, log, mib, one_line, plural, secs, vlog
 from mk_media import VIDEO_PARTS, VideoDecoder, Vision, find_ffmpeg
 from mk_slots import FifoLock, SLOT_OWN_CTX, SlotScheduler
 from mk_srv_cache import CacheMixin, SIDE_STORE_MIB
 from mk_srv_gen import GenerateMixin
 from mk_srv_info import InfoMixin
 from mk_srv_prompt import MISS_MIN, PromptMixin
-from mk_template import CHATML_TEMPLATE, LiteralTemplate, make_template
+from mk_template import CHATML_TEMPLATE, TEMPLATE_EXAMPLE, LiteralTemplate, make_template
 
 
 class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
@@ -80,6 +81,15 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             log("the GGUF has no chat template: using ChatML (as llama-server; --chat-template-file to give one)")
             self.template_src = CHATML_TEMPLATE
         self.template = make_template(self.template_src)
+        # (rendered once now, as llama-server does at startup: a template that fails on a short conversation with the
+        # configured kwargs fails every request like it, which the console tells before the first request's 400)
+        kw = {k: v for k, v in (getattr(args, "chat_template_kwargs", None) or {}).items() if k in TEMPLATE_KWARGS}
+        try:
+            self.template.render(messages=TEMPLATE_EXAMPLE, add_generation_prompt=True, **kw)
+        except Exception as e:
+            log(f"warning: the chat template fails on a short conversation (system, user, assistant, user)"
+                f"{' with --chat-template-kwargs' if kw else ''}: {type(e).__name__}: {one_line(e)}: requests like it get "
+                "a 400 (--chat-template-file gives another template)")
         self.setup_specials(args)
         im = self.eng.tokenize("<|im_start|>")
         self.im_start = im[0] if len(im) == 1 else None  # checkpoint at the start of the generation prompt
