@@ -391,6 +391,41 @@ class VideoRequestTests(_HttpCase):
         self.assertIn(b"more than 4 frames", data)
         self.assertEqual((lib.live, lib.misuse), ({}, []))  # (the frames loaded before the limit are freed)
 
+    def _counted(self, srv):  # (the frames the decoder gives)
+        read, frames = [], srv.decoder.frames
+
+        def counted(*a):
+            for fr in frames(*a):
+                read.append(fr[2][:1])
+                yield fr
+        srv.decoder.frames = counted
+        return read
+
+    def test_a_video_that_cannot_fit_stops_decoding_at_the_pair_that_overflows(self) -> None:
+        srv, eng, v, lib, http_ = self.serve_video(n_frames=200)
+        srv.args.ctx = 64  # (a pair here: 2 image tokens, start / end and a 13-token time text)
+        read = self._counted(srv)
+        status, data = http_.post(self._req())
+        self.assertEqual(status, 400, data[:300])
+        self.assertRegex(json.loads(data)["error"]["message"],
+                         r"^request \(at least \d+ tokens\) exceeds the available context size \(64 tokens\)")
+        # the decode stopped at the first pair whose image tokens alone leave no room: with the tokens before the clip
+        # (n0) and 2 per pair, pair k = ceil((64 - 16 - n0) / 2); nothing of it is kept or cached, nothing prefilled
+        n0 = len("<|im_start|>user\nQ")  # (the fake tokenizer: a token a character)
+        pairs = -(-(64 - 16 - n0) // 2)
+        self.assertEqual((len(read), len(lib.loaded)), (2 * pairs, pairs))
+        self.assertEqual((v.videos, lib.live, lib.misuse, eng.calls), ({}, {}, [], []))
+
+    def test_a_video_that_just_fits_is_decoded_in_full(self) -> None:
+        srv, eng, v, lib, http_ = self.serve_video(n_frames=40)
+        self.assertEqual(http_.post(self._req())[0], 200)
+        n = len(eng.last_toks)  # (the whole prompt: the generation prompt after the clip too)
+        for ctx, status in ((n + 17, 200), (n + 16, 400)):  # (the reply's RESERVE of 16, and one token)
+            srv, eng, v, lib, http_ = self.serve_video(n_frames=40)
+            srv.args.ctx = ctx
+            read = self._counted(srv)
+            self.assertEqual((http_.post(self._req())[0], len(read)), (status, 40), ctx)
+
     def test_no_decoder_is_a_400_that_names_ffmpeg(self) -> None:
         srv, eng, v, lib, http_ = self.serve_video(decoder=False)
         status, data = http_.post(self._req())

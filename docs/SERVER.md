@@ -826,6 +826,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   decode and the encodes between pairs.
 - **Limits:** at most `MK_MAX_VIDEO_FRAMES` [256] frames per request (all of its videos; 128 s at 2 fps), and frames of
   more than `MK_IMAGE_MAX_PIXELS` pixels or an aspect ratio over 200 are refused from their header ([Limits](#limits)).
+  A clip whose frames' tokens alone pass the context stops decoding at the first pair that does (the context's 400).
 
 Cost (Ryzen 9 5900XT, BF16 mmproj, 30 threads, steady state; tokens per second of video include each frame
 or pair's `<|vision_start|>` / `<|vision_end|>` and the timestamps):

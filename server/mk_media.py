@@ -113,11 +113,13 @@ class Vision:
         im.pins += 1
         return im
 
-    def video(self, data, decoder, fps, max_tokens, max_frames, gone=None):
+    def video(self, data, decoder, fps, max_tokens, max_frames, gone=None, room=None):
         """the Video of these file bytes (decoded by decoder (VideoDecoder) at fps, frames resized to at most max_tokens
         tokens (0: the image limit); its images are preprocessed, encoded lazily by rows()), pinned like image(). A
         video of more than max_frames frames is refused (BadRequest) while it decodes; gone (() -> bool: the client
-        left) is asked after every frame pair, and stops the decode with ClientGone."""
+        left) is asked after every frame pair, and stops the decode with ClientGone; room (n -> None) is called after
+        every frame pair with the image tokens of the pairs so far, and an exception from it (ContextOverflow: the
+        prompt cannot fit) stops the decode too. A decode that stops is not cached."""
         key = f"{hashlib.sha256(data).hexdigest()}/{fps!r}/{max_tokens}"
         v = self.videos.pop(key, None)
         if v is not None and v.n_frames > max_frames:
@@ -125,7 +127,7 @@ class Vision:
             raise BadRequest(f"video of {v.n_frames} frames at {fps:g} fps: over the {max_frames} frames left for this "
                              f"request (MK_MAX_VIDEO_FRAMES {mk_limits.MAX_VIDEO_FRAMES})")
         if v is None:
-            parts, n = [], 0
+            parts, n, tokens = [], 0, 0
             frames = decoder.frames(data, fps, max_frames)
             try:
                 for kind, x in video_parts(frames, fps):
@@ -138,8 +140,11 @@ class Vision:
                     if not hd:
                         raise BadRequest(f"video frame: {self.L.mkv_last_error().decode()}")
                     parts.append(Vision.Image(self, hd, f"{key}/{len(parts)}"))
+                    tokens += parts[-1].n
                     if gone is not None and gone():
                         raise ClientGone()
+                    if room is not None:
+                        room(tokens)
             except BaseException:
                 for im in parts:
                     if not isinstance(im, str):
