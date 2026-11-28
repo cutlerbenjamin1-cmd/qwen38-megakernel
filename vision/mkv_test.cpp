@@ -1,8 +1,8 @@
 // Checks of the vision library's C API (mk_vision.h) on the CPU, with a tiny qwen3vl_merger tower that the test writes
 // itself (no model files, no GPU; the cpu backend, so x86-64 with AVX2 + FMA): images and frames refused from their
 // size before any decode (MK_IMAGE_MAX_PIXELS, an aspect ratio over 200), sizes at the limits accepted, a lone video
-// frame encoded as the still image of its pixels, frame pairs, rows independent of the thread count. Prints one line
-// per check and a hash of each encode's rows.
+// frame encoded as the still image of its pixels, frame pairs, rows independent of the thread count, the default thread
+// count from the CPUs the process may run on (Linux). Prints one line per check and a hash of each encode's rows.
 // Build (after `make vision`, with the same llama.cpp), from the repo root, as one line:
 //   g++ -O2 -std=c++17 -Ivision -I$LLAMA/ggml/include vision/mkv_test.cpp -L. -lqwen38vision -Wl,-rpath,'$ORIGIN/..'
 //       -L$LLAMA/build/bin -lggml-base -Wl,-rpath,$LLAMA/build/bin -o tools/mkv_test
@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #ifdef __linux__
+#include <sched.h>
 #include <unistd.h>
 #endif
 
@@ -234,6 +235,23 @@ int main(int argc, char ** argv) {
     }
     mkv_free(c1);
     mkv_free(c7);
+
+#ifdef __linux__
+    // the default thread count: every CPU the process may run on but two (8 or more; else all but one); e.g. under
+    // taskset -c 0-5: 5
+    {
+        cpu_set_t cs;
+        if (sched_getaffinity(0, sizeof cs, &cs) == 0) {
+            const int k = CPU_COUNT(&cs), want = k >= 8 ? k - 2 : std::max(1, k - 1);
+            p.n_threads = 0;
+            p.max_tokens = 0;
+            mkv_ctx * c0 = mkv_new(tower.c_str(), "", p);
+            check(c0 && mkv_n_threads(c0) == want, "default threads " + std::to_string(c0 ? mkv_n_threads(c0) : -1) + " for " +
+                                                         std::to_string(k) + " allowed CPUs (want " + std::to_string(want) + ")");
+            mkv_free(c0);
+        }
+    }
+#endif
     mkv_free(c);
     remove(tower.c_str());
     printf("%s: %d failed\n", g_fails ? "FAIL" : "PASS", g_fails);

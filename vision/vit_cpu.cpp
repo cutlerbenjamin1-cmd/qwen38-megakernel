@@ -98,8 +98,15 @@ int physical_cores() {
     return n > 0 ? n : (int) std::max(1u, std::thread::hardware_concurrency());
 }
 #else
+// CPU c is one the process may run on (its affinity mask: taskset, a container's cpuset; a pin to another fails)
+bool cpu_allowed(int c) {
+    cpu_set_t cs;
+    if (sched_getaffinity(0, sizeof cs, &cs) != 0) return true; // (unknown, e.g. more CPUs than a cpu_set_t: any)
+    return c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, &cs);
+}
+
 std::vector<int> cpu_order() {
-    // the first SMT sibling of each core, then the second siblings (Linux sysfs topology)
+    // the first SMT sibling of each core, then the second siblings (Linux sysfs topology), of the allowed CPUs
     std::vector<int> first, second;
     std::set<std::string> seen;
     for (int c = 0; c < 4096; c++) {
@@ -108,6 +115,7 @@ std::vector<int> cpu_order() {
             if (c >= (int) std::thread::hardware_concurrency()) break;
             continue;
         }
+        if (!cpu_allowed(c)) continue;
         std::string s;
         std::getline(f, s);
         (seen.insert(s).second ? first : second).push_back(c);
@@ -117,13 +125,14 @@ std::vector<int> cpu_order() {
 }
 
 int physical_cores() {
-    std::set<std::string> cores;
+    std::set<std::string> cores; // (of the allowed CPUs)
     for (int c = 0; c < 4096; c++) {
         std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
         if (!f) {
             if (c >= (int) std::thread::hardware_concurrency()) break;
             continue;
         }
+        if (!cpu_allowed(c)) continue;
         std::string s;
         std::getline(f, s);
         cores.insert(s);
