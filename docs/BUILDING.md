@@ -209,7 +209,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   drafts (the drafted runs must draft; with `--model2` on it too), parallel slots against solo runs
   (`bench/slots_bench.py`: 4 and 2 slots with a prefix reuse that must reuse, 4 slots as `--agents` runs them on
   3.8k-5.7k-token prompts with the MTP window engaged, a 5.7k-token prompt prefilled in 256-token chunks between the
-  others' steps) and their sampled outputs, the C API checks (`scripts/capi_checks.py`: errors, roll-backs,
+  others' steps, 2 slots on preset F with its window as `--agents 2` serves it) and their sampled outputs, the C API
+  checks (`scripts/capi_checks.py`: errors, roll-backs, a prefill stopped by `mk_cancel` (the engine's own and a slot's)
+  that, fed on, leaves the state of a fresh prefill,
   out-of-memory kept inside the free VRAM, the state after a resume, a branch, a park and a side request, bitwise
   against a fresh prefill on q8_0, D, F and with `MK_KV_WIN=1024`, a step right after a restore from a park or a side
   request refused until a prefill, and an `MK_EXACT` slot's prompt fed in short chunks keeping its checkpoint), and
@@ -220,9 +222,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   reference. A reference is kept only if all its own checks passed, and holds for the GPU, driver, model files and
   `MK_*` environment it was recorded with (the manifest names them, `MK_MODEL` and `MK_API_KEY` aside): another model
   is refused, another environment is a FAIL, and a check the reference did not run is a skip with a NOTE. Linux or
-  WSL2, the GPU to itself, about 75 minutes on an RTX 3090, most of it the exactness checks. Not in it: the sampled
-  distribution tests ([BENCHMARKS.md](BENCHMARKS.md#speculation): one-off runs), a prefill stopped because its client
-  left, and Windows against Linux (below).
+  WSL2, the GPU to itself, about 85 minutes on an RTX 3090, most of it the exactness checks. Not in it: the sampled
+  distribution tests ([BENCHMARKS.md](BENCHMARKS.md#speculation): one-off runs), a client leaving the server during a
+  prefill (the engine's side of it is the C API check above), and Windows against Linux (below).
 - **Kernels without a model:** `make check` builds and runs the benches' self-checks. `bench/wvgemm_bench check`, built
   with the engine's weight layout, tests its own tensor-core verify kernel (a counterpart of `wv.cuh`, not the engine's
   code) on bytes that must equal the engine's load-time re-layout (`wv_host.cuh` itself) for bit-identical output at
@@ -230,15 +232,20 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   `bench/wv_extract.py` first) likewise at 1 to 8 tokens, and both against fp64 within error bounds (rms 1e-5 and max
   1e-4 of the rows' rms; |wv - dp4a| at most 1e-4; a NaN fails). `bench/kvattn_tinv tinv` tests the engine's decode
   attention kernels (cut out of `qwen38_mk.cu` by `bench/kvattn_gen.py` first) for token-count invariance: every row of
-  a 2- to 8-row launch bit for bit a 1-row launch's, on q8_0, D, F and K8 / V5 with the window, at 700 to 40k positions.
-  `bench/mmq_bench check` tests the engine's own prefill GEMM kernels (`prefill_gemm.cuh`, on random data in the engine's
-  layouts) against a scalar fp64 reference (relative error at most 3e-3), and tile sizes bit for bit.
+  a 2- to 8-row launch bit for bit a 1-row launch's, on q8_0, D, E, F, K8 / V5 with the window and the fp16 cache, at 0
+  to 40k positions, dispatched as the engine does (the one-tile kernel below 640 positions, 6 and 7 rows in the 8-row
+  kernel). `bench/mmq_bench check` tests the engine's own prefill GEMM kernels (`prefill_gemm.cuh`, on random data in
+  the engine's layouts) against a scalar fp64 reference (relative error at most 3e-3), and every form the engine
+  launches (each type and layout, the fused and the mixed gate / up pairs) at token tiles of 64 and 32 bit for bit
+  against its 128-token tile.
   `bench/attn_bench` tests the engine's prefill attention kernel (`prefill_attn.cuh`, on random data in the engine's KV
   layouts, past the q8 window) against a host fp64 attention over the stored bytes, within a bound built from the
   kernel's fp16 / int8 arithmetic (3 rows of every 16-row query tile, every head), every output element written and none
   NaN, the instances it runs for q8_0, D and F bit for bit against its instances that read the formats at run time, and
-  `MK_EXACT`'s form bit for bit whether split or not and whether the chunk runs whole or in pieces; its `HASH` lines let
-  `scripts/gate.sh --ref` compare its outputs with the reference build's. Each exits 1 on a failure.
+  `MK_EXACT`'s form bit for bit whether split or not (the split items' partials in one buffer or two) and whether the
+  chunk runs whole or in pieces; `pk_attn2`, the prefill attention of `MK_ATTN_S8=0` and of the fp16 cache, against the
+  same reference; its `HASH` lines let `scripts/gate.sh --ref` compare its outputs with the reference build's. Each
+  exits 1 on a failure.
 - **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
   3.11 and 3.12). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
 - **Weight layouts:** `tests/test_quant_layouts.py` (in the same run; it needs numpy and a C++ compiler on PATH, else it
@@ -255,9 +262,13 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   independent of the prefill chunk size; a warm server's follow-up, edited and sampled replies equal to a fresh server's,
   at 32k and at ~100k with the launchers' settings; parked conversations, a side request and resumed sessions equal to a
   fresh server's; a follow-up at ~255k on preset F; and with `--agents 1` a prompt fed in slot prefill chunks of 100
-  tokens getting the greedy reply it gets fed whole. Each per-cache check runs on q8_0 and on presets D and F
-  (`--presets`), past their 8-bit window. A check whose runs drafted nothing, reused nothing, stopped short of 1,000
-  tokens or never parked fails: it would prove nothing. It needs the GPU to itself (about 55 minutes on an RTX 3090;
+  tokens getting the greedy reply it gets fed whole. With thinking on, a warm server's follow-up over `/v1/messages` and
+  over `/v1/responses` equal to a fresh server's; with a vision projector (`--mmproj`, found as `scripts/serve.sh` finds
+  it; without one the check is a SKIP), an image turn's follow-up, an edit right after the image and the turn with
+  another image equal to a fresh server's. Each per-cache check runs on q8_0 and on presets D and F (`--presets`; E by
+  hand), past their 8-bit window, and so do the MTP-layer check, the draft policies and the slot prefill chunks (the last
+  two on F). A check whose runs drafted nothing, reused nothing, stopped short of 1,000 tokens, never parked or never
+  thought fails: it would prove nothing. It needs the GPU to itself (about 65 minutes on an RTX 3090;
   `--legs` narrows it), prints PASS / FAIL per check, exits 1 on a failure and writes every result to
   `exactness-out/exactness.json`.
 - **Accuracy against llama.cpp:** `tools/llama_ref` writes a reference file, and
