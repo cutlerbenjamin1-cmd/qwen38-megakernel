@@ -73,9 +73,7 @@ file when they share it); upload it with the packages.
 - **RAM at run time:** parked conversations and side requests use page-locked host memory, up to `--park-mib` /
   `MK_PARK_MIB` (default 8192 MiB; 1024 MiB for side requests alone when parking is off), allocated as it is needed and
   kept until the server exits. The token embedding table also stays in page-locked host memory instead of VRAM. With
-  images on, the cpu image encoder (`vit_cpu`) holds the tower's weights widened to fp32 (~1.8 GB for
-  `mmproj-BF16.gguf`) and the scratch of the largest image or frame pair it has encoded (~1.1 GB at 4,096 tokens),
-  which it keeps for the next one.
+  images on, the cpu image encoder takes host memory too ([SERVER.md](SERVER.md#images)).
 - **llama.cpp v1.0.0** (b12359), built next to this repository (`../llama.cpp`). The engine uses its tokenizer (libllama, loaded
   for the vocabulary only); the image library uses libmtmd as its fallback encoder, and the reference tools use both.
 - **Python 3.10+** with jinja2 3.1.6 or later (`requirements.txt`) for the server; pytest for the tests (and for all of
