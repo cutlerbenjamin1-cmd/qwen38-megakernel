@@ -1021,13 +1021,14 @@ is that a web page you happen to open cannot use it. One server is one trust dom
 cache, so a client can tell from its reply's cached-token count (and prompt time) how much of its prompt another
 client's cached conversation begins with.
 
-- **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET` / `HEAD` of `/health` and
-  CORS preflights must carry the key, as `Authorization: Bearer KEY` (the OpenAI clients' `api_key`) or `x-api-key: KEY`
-  (the Anthropic clients'); others get a 401 with `WWW-Authenticate: Bearer` (llama-server's error shape; Anthropic's on
-  `/v1/messages`, the Responses API's on `/v1/responses`) before the body is read. Prefer the environment variable: an
-  option shows in the process list. Over plain HTTP the key crosses the network in clear text: beyond a trusted LAN, put
-  a TLS reverse proxy in front. A server listening on anything but a loopback address without a key says so in a
-  warning at startup: anyone who can reach the port can use the model and read its replies.
+- **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET` or `HEAD` of `/health`
+  (`/v1/health`) and an `OPTIONS` (CORS preflight) must carry the key, as `Authorization: Bearer KEY` (the OpenAI
+  clients' `api_key`) or `x-api-key: KEY` (the Anthropic clients'); others get a 401 with `WWW-Authenticate: Bearer`
+  (llama-server's error shape; Anthropic's on `/v1/messages`, the Responses API's on `/v1/responses`) before the body is
+  read. Prefer the environment variable: an option shows in the process list. Over plain HTTP the key crosses the
+  network in clear text: beyond a trusted LAN, put a TLS reverse proxy in front. A server listening on anything but a
+  loopback address without a key says so in a warning at startup: anyone who can reach the port can use the model and
+  read its replies.
 
 - **Host names (DNS rebinding):** a request whose `Host` is not `localhost`, an IP address, the `--host` name or an
   `--allow-host` name (any port; repeatable or comma-separated, env `MK_ALLOW_HOSTS`) gets a 403 naming the option. A
