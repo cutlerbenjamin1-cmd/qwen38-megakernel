@@ -444,8 +444,8 @@ MK_AGENTS=4 scripts/serve.sh 8080 0                                        # the
   alone, and `--agents` turns on `MK_EXACT` (unless it is set), so a prompt never reuses the rows a slot decoded (their
   bits depend on how many drafts each cycle verified, which depends on the slots beside it): a follow-up that reaches
   into its last reply resumes at a checkpoint inside its last prompt, as with
-  [exact reuse](#exact-and-how-it-is-checked) (the scheduler takes the slot back there first: the engine's own
-  `slot_begin` would keep the reply's decoded rows, `qwen38_mk.h`). A prompt that arrives while other slots decode is
+  [exact reuse](#exact-and-how-it-is-checked) (the engine's `slot_begin` goes back there itself under `MK_EXACT`,
+  `qwen38_mk.h`). A prompt that arrives while other slots decode is
   fed in chunks beside their cycles; with `MK_EXACT` its rows are those of the same prompt fed in one go (the engine
   computes every chunk but the prompt's last with the batched prefill kernels and ends it on their 32-token scan grid,
   so its rows do not depend on where the prompt is cut; a last chunk of 32 tokens or fewer joins the one before, so

@@ -202,12 +202,13 @@ class SlotScheduler:
 
     With MK_EXACT (exact reuse; --agents sets it), a prompt never reuses the rows a slot decoded: those depend on how many
     drafts each cycle verified, which depends on the slots decoding beside it. A prompt that reaches into the slot's last
-    reply first takes the slot back to a checkpoint inside its last prompt (slot_begin with that prompt's tokens), as
-    Server.load_prompt restores a checkpoint with --exact-reuse (the engine does the same itself under MK_EXACT, so a slot
-    whose bookkeeping a failure cleared stays exact too).
+    reply resumes at a checkpoint inside its last prompt, as Server.load_prompt restores a checkpoint with --exact-reuse:
+    the engine's slot_begin goes back there itself under MK_EXACT (also in a slot whose bookkeeping a failure cleared);
+    the scheduler's own first slot_begin with the last prompt's tokens changes nothing then, and keeps a library without
+    that rule exact.
 
     The engine's keep-warm load (MK_KEEP_WARM_S) is armed when the scheduler goes idle and stopped before its next GPU
-    work: the slot calls do not stop it themselves."""
+    work (each slot call that runs GPU work stops it too: capi.cpp's gpu_engine)."""
 
     def __init__(self, eng, n, ctx):
         self.eng, self.n, self.ctx = eng, n, ctx
