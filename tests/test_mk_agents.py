@@ -302,6 +302,30 @@ def _chat(text, **kw):
             "max_tokens": 400, "temperature": 0, **kw}
 
 
+class CommonPrefixTests(unittest.TestCase):
+    """common_prefix (the --agents admission, Server.resume_point) counts what a loop over the tokens counts"""
+
+    def test_the_count_of_a_loop(self) -> None:
+        mk = _load_mk_server()
+
+        def loop(a, b):
+            n = 0
+            for x, y in zip(a, b):
+                if x != y:
+                    break
+                n += 1
+            return n
+        k = mk.PREFIX_CHUNK
+        base = [(i * 7919) % 248_320 for i in range(3 * k + 17)]
+        for at in (0, 1, k - 1, k, k + 1, 2 * k, 3 * k + 16, None):
+            b = list(base)
+            if at is not None:
+                b[at] += 1
+            for a2, b2 in ((base, b), (b, base), (base, b[:k + 3]), (base[:2 * k], b), (base, []), ([], b), (base, b + [5])):
+                self.assertEqual(mk.common_prefix(a2, b2), loop(a2, b2), (at, len(a2), len(b2)))
+        self.assertEqual(mk.common_prefix((1, 2, 3), [1, 2, 4]), 2)  # (any two sequences, as the loop takes them)
+
+
 class AgentsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

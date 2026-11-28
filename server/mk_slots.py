@@ -47,13 +47,20 @@ class FifoLock:
 SLOT_OWN_CTX = 1024  # --agents: the positions of the engine's own sequence (the warm-up's; the slots have their own)
 
 
+PREFIX_CHUNK = 4096  # common_prefix compares slices of this many tokens at C speed before it looks at single tokens
+
+
 def common_prefix(a, b):
-    """the length of the common prefix of two token lists"""
-    n = 0
-    for x, y in zip(a, b):
-        if x != y:
-            break
-        n += 1
+    """the length of the common prefix of two token lists: slices compared a chunk at a time, then the tokens of the
+    first chunk that differs one by one (~10x faster than a loop over the tokens at 232k; the same count)"""
+    n, i = min(len(a), len(b)), 0
+    while i < n:
+        j = min(i + PREFIX_CHUNK, n)
+        if a[i:j] != b[i:j]:
+            for k in range(i, j):
+                if a[k] != b[k]:
+                    return k
+        i = j
     return n
 
 
@@ -295,19 +302,20 @@ class SlotScheduler:
                 # another conversation for the few template tokens it shares): reused - discarded tokens of the slot's
                 # last prompt (open-jet counts its reply too, which the conversation's own next turn re-renders: then a
                 # long reply could send that turn to another conversation's slot)
-                slot = max(self.free, key=lambda s: 2 * common_prefix(self.seq[s], job.toks) - self.held[s])
+                match = {s: common_prefix(self.seq[s], job.toks) for s in self.free}
+                slot = max(self.free, key=lambda s: 2 * match[s] - self.held[s])
                 self.free.remove(slot)
-                admit.append((slot, job))
+                admit.append((slot, job, match[slot]))
         if self.warm:
             self.warm = False
             eng.keep_warm(False)
-        for slot, job in admit:
-            job.match, job.held = common_prefix(self.seq[slot], job.toks), len(self.seq[slot])
+        for slot, job, match in admit:
+            job.match, job.held = match, len(self.seq[slot])
             try:
                 # (exact reuse: see the class; a slot holding nothing past its last prompt, one whose prompt was
                 # abandoned, is kept whole: from its end the first call could only go back to an earlier checkpoint)
                 p = self.held[slot]
-                if self.exact and 0 < p < len(self.seq[slot]) and common_prefix(self.seq[slot], job.toks) >= p:
+                if self.exact and 0 < p < len(self.seq[slot]) and job.match >= p:
                     eng.slot_begin(slot, job.toks[:p], *job.sp)
                 job.reused = eng.slot_begin(slot, job.toks, *job.sp)
             except Exception as e:  # (reported to the request; the others go on)

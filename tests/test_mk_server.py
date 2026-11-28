@@ -1502,6 +1502,72 @@ class ReplyReserveTests(_HttpCase):
         self.assertEqual(CO(4078, 4096).anthropic, "prompt is too long: 4078 tokens > 4076 maximum")
 
 
+class EngineMarshalTests(unittest.TestCase):
+    """token arrays cross ctypes through array('i'): the C ints ctypes' own constructor makes, read back as the same list;
+    Engine's calls pass and return them so (a fake library in place of libqwen38mk)"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = _load_mk_server()
+
+    def test_c_ints_and_ints(self) -> None:
+        import ctypes
+        import gc
+        mk = self.mk
+        for vals in ([], [0], [5, -1, 2 ** 31 - 1, -2 ** 31], list(range(100_000)), [248_319] * 3):
+            a = mk.c_ints(vals)
+            self.assertEqual(bytes(a), bytes((ctypes.c_int * len(vals))(*vals)), vals[:4])
+            self.assertEqual((mk.ints(a, len(vals)), mk.ints(a, len(vals) // 2)), (vals, vals[:len(vals) // 2]))
+            self.assertTrue(all(type(v) is int for v in mk.ints(a, len(vals))))
+        for bad in ([2 ** 31], [-2 ** 31 - 1]):  # (ctypes' constructor would wrap them)
+            with self.assertRaises(OverflowError):
+                mk.c_ints(bad)
+        a = mk.c_ints(list(range(1000)))
+        gc.collect()
+        self.assertEqual(list(a), list(range(1000)))  # (the ctypes array keeps its buffer alive)
+
+    def test_the_engine_passes_and_reads_token_arrays(self) -> None:
+        seen, held = [], list(range(7, 70_007))
+
+        def mk_sequence(h, out, n):
+            if out is not None:
+                for i in range(min(n, len(held))):
+                    out[i] = held[i]
+            return len(held)
+
+        def mk_prefill_ck(h, arr, n, ck_at):
+            seen.append(("prefill", list(arr[:n]), ck_at))
+            return 42
+
+        def mk_slot_begin2(h, slot, arr, n, *sp):
+            seen.append(("slot_begin", slot, list(arr[:n])))
+            return 3
+
+        def mk_slot_sequence(h, slot, out, n):
+            return mk_sequence(h, out, n)
+
+        def mk_tokenize(h, b, nb, out, cap):
+            ids = list(b)
+            if cap < len(ids):
+                return -len(ids)
+            for i, v in enumerate(ids):
+                out[i] = v
+            return len(ids)
+
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng.pool, eng.tok_flags = 1, False, False
+        eng.L = types.SimpleNamespace(mk_sequence=mk_sequence, mk_prefill_ck=mk_prefill_ck, mk_slot_begin2=mk_slot_begin2,
+                                      mk_slot_sequence=mk_slot_sequence, mk_tokenize=mk_tokenize)
+        self.assertEqual((eng.sequence(), eng.slot_sequence(2)), (held, held))
+        held[:] = []
+        self.assertEqual(eng.sequence(), [])
+        toks = list(range(248_000, 248_320)) * 100
+        self.assertEqual((eng.prefill(toks, 5), eng.slot_begin(1, toks, 0.0, 1.0, 20, 0.0, 0)), (42, 3))
+        self.assertEqual(seen, [("prefill", toks, 5), ("slot_begin", 1, toks)])
+        text = "tokens " * 5000
+        self.assertEqual(eng.tokenize(text), list(text.encode()))
+
+
 class ChatTemplateOptionTests(_HttpCase):
     UNSLOTH = (TEMPLATES / "qwen38_unsloth.jinja").read_bytes().decode()
     ORIGINAL = (TEMPLATES / "qwen38_original.jinja").read_bytes().decode()

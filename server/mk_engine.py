@@ -1,4 +1,5 @@
 """The engine's C API through ctypes."""
+import array
 import contextlib
 import ctypes
 import json
@@ -13,6 +14,19 @@ def reply_reserve(build):
     the engine steps while n + MAXD + 2 < ctx, MAXD the verify pass's rows, 8, or 16 in a -DMK_MAXD=16 build"""
     m = re.search(r"-DMK_MAXD=(\d+)", str(build.get("flags", "")) if isinstance(build, dict) else "")
     return max(ContextOverflow.RESERVE, int(m.group(1)) + 3) if m else ContextOverflow.RESERVE
+
+
+def c_ints(values):
+    """a list of ints (token ids) as a C int array for the C API, through array('i') (C int too): several times faster
+    than ctypes' constructor for a long prompt, the same bytes; a value outside int's range is an OverflowError, where
+    ctypes' constructor would wrap it. The ctypes array keeps the array it is made from alive."""
+    a = array.array("i", values)
+    return (ctypes.c_int * len(a)).from_buffer(a) if a else (ctypes.c_int * 0)()
+
+
+def ints(out, n):
+    """the first n values of a C int array (ctypes) as a list, read through its buffer"""
+    return memoryview(out).cast("B").cast("i")[:n].tolist()
 
 
 class Engine:
@@ -198,7 +212,7 @@ class Engine:
             n = run(out, cap)
         if n < 0:
             raise self._err("tokenize")
-        return list(out[:n])
+        return ints(out, n)
 
     def controls(self):
         """{text: id} of the vocabulary's control (and unknown) tokens: the ones whose text tokenize(special=False) keeps
@@ -280,7 +294,7 @@ class Engine:
     def prefill(self, toks, ck_at=-1, cks=(), images=()):
         """cks: more checkpoint positions (absolute; the engine moves them onto its scan grid), ck_at stays exact.
         images: (pos, nx, ny, rows address) of each image the fed positions overlap (absolute positions)"""
-        arr = (ctypes.c_int * len(toks))(*toks)
+        arr = c_ints(toks)
         if images:
             k = len(images)
             ca = (ctypes.c_int * max(len(cks), 1))(*cks)
@@ -316,7 +330,7 @@ class Engine:
         n = self.L.mk_sequence(self.h, None, 0)
         out = (ctypes.c_int * max(n, 1))()
         self.L.mk_sequence(self.h, out, n)
-        return list(out[:n])
+        return ints(out, n)
 
     def committed(self):
         return self.L.mk_committed(self.h)
@@ -449,7 +463,7 @@ class Engine:
         """slot <- the prompt and its sampling, reusing what the slot's sequence has (truncated at the divergence, else
         back to its newest checkpoint before it, else from scratch); returns the reused tokens: slot_prefill feeds the
         rest"""
-        arr = (ctypes.c_int * len(toks))(*toks)
+        arr = c_ints(toks)
         r = self.L.mk_slot_begin2(self.h, slot, arr, len(toks), temp, top_p, top_k, min_p, seed, 0, 0)
         if r < 0:
             raise self._err("slot prompt")
@@ -476,7 +490,7 @@ class Engine:
         n = self.L.mk_slot_sequence(self.h, slot, out, n)
         if n < 0:
             raise self._err("slot sequence")
-        return list(out[:n])
+        return ints(out, n)
 
     def _slot_tokens(self, n, out, cnt):
         return [list(out[i * self.SLOT_PER:i * self.SLOT_PER + cnt[i]]) for i in range(n)]
