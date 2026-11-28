@@ -13,7 +13,7 @@ import types
 import unittest
 from unittest import mock
 
-from test_mk_server import (CALL, ROOT, TEMPLATE, TOOLS, _FakeVisionLib, _HttpCase, _ScriptEngine, _load_mk_server, _request,
+from test_mk_server import (ROOT, TEMPLATE, TOOLS, _FakeVisionLib, _HttpCase, _ScriptEngine, _load_mk_server, _request,
                             _sse, _sse_events)
 
 WRITE = [{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {
@@ -152,7 +152,11 @@ class ToolCallStreamTests(_HttpCase):
 
     def test_parallel_tool_calls_false_and_stop_strings(self) -> None:
         text = _call("write", path="a") + "\n" + _call("write", path="b")
-        whole, _, tcs, _, finish = self._openai(_pieces(text), {"parallel_tool_calls": False})
+        lines = []
+        with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+            whole, _, tcs, _, finish = self._openai(_pieces(text), {"parallel_tool_calls": False})
+        # (the dropped call is on the console, streamed and not)
+        self.assertEqual(sum("dropped 1 complete tool call after the first" in ln for ln in lines), 2, lines)
         calls, _ = _accumulate(tcs)
         self.assertEqual(([c["function"] for c in calls], finish), ([whole["message"]["tool_calls"][0]["function"]], "tool_calls"))
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"path": "a"})
@@ -268,6 +272,19 @@ class AnthropicBlockTests(_HttpCase):
         self.assertEqual(sorted({k for k, _ in notes}), [
             "anthropic-block-container_upload", "anthropic-block-search_result", "anthropic-block-server_tool_use",
             "anthropic-block-web_search_tool_result", "anthropic-doc-base64"])
+
+    def test_thinking_blocks_join_and_a_tool_error_is_a_note(self) -> None:
+        notes = []
+        msgs = [{"role": "user", "content": "Q"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "a "}, {"type": "thinking", "thinking": "b"},
+                                                  {"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "no such file",
+                                              "is_error": True}]},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": ""}]}]
+        m = self.mk.anthropic_to_chat({"messages": msgs}, notes)["messages"]
+        self.assertEqual(m[1]["reasoning_content"], "a b")
+        self.assertEqual(m[2:], [{"role": "tool", "tool_call_id": "t1", "content": "no such file"}])  # (empty thinking: none)
+        self.assertIn("anthropic-tool-error", {k for k, _ in notes})
 
     def test_a_prefill_and_fields_the_server_ignores_are_warnings(self) -> None:
         # (accepted: Claude Code sends some of these fields; never silent)
@@ -917,6 +934,55 @@ class SdkStreamTests(_HttpCase):
         self.assertEqual([b.input for b in final.content if b.type == "tool_use"],
                          [b.input for b in whole.content if b.type == "tool_use"])
 
+    def test_thinking_streams_accumulate_to_the_whole_reply(self) -> None:
+        # (Qwen3.8's template opens the thinking block: the SDKs rebuild reasoning, text and call from each route's stream
+        # as the non-streamed reply has them)
+        try:
+            import anthropic
+            import openai
+        except ImportError:
+            self.skipTest("openai / anthropic is not installed")
+        text = "Let me think.\n\nOK.\n</think>\n\nWriting now.\n\n" + _call("write", path="/tmp/a", content="x\n", mode=7)
+        srv, http_ = self.serve(_ScriptEngine(_pieces(text)))
+        srv.template = self.mk.make_template((ROOT / "tests" / "templates" / "qwen38_unsloth.jinja").read_text(
+            encoding="utf-8"))
+        base = f"http://127.0.0.1:{http_.port}"
+        a = anthropic.Anthropic(base_url=base, api_key="x", max_retries=0)
+        o = openai.OpenAI(base_url=base + "/v1", api_key="x", max_retries=0)
+        self.addCleanup(a.close)
+        self.addCleanup(o.close)
+        kw = dict(model="m", max_tokens=500, messages=[{"role": "user", "content": "go"}], thinking={
+            "type": "enabled", "budget_tokens": 1024}, tools=[{"name": "write", "input_schema": WRITE[0]["function"]["parameters"]}])
+        whole = a.messages.create(**kw)
+        with a.messages.stream(**kw) as s:
+            final = s.get_final_message()
+        blocks = lambda m: [(b.type, getattr(b, "thinking", None), getattr(b, "text", None), getattr(b, "input", None))  # noqa: E731
+                            for b in m.content]
+        self.assertEqual((blocks(final), final.stop_reason), (blocks(whole), whole.stop_reason))
+        self.assertEqual([b[0] for b in blocks(whole)], ["thinking", "text", "tool_use"])
+        rk = dict(model="m", input="go", tools=[{"type": "function", "name": "write", "parameters": WRITE[0]["function"][
+            "parameters"]}], include=["reasoning.encrypted_content"])
+        rw = o.responses.create(**rk)
+        with o.responses.stream(**rk) as s:
+            rf = s.get_final_response()
+        items = lambda r: [(i.type, getattr(i, "content", None) and [getattr(c, "text", None) for c in i.content],  # noqa: E731
+                            getattr(i, "arguments", None), getattr(i, "status", None)) for i in r.output]
+        self.assertEqual((items(rf), rf.status, rf.usage.output_tokens_details.reasoning_tokens),
+                         (items(rw), rw.status, rw.usage.output_tokens_details.reasoning_tokens))
+        self.assertEqual([i[0] for i in items(rw)], ["reasoning", "message", "function_call"])
+        ck = dict(model="m", messages=[{"role": "user", "content": "go"}], tools=WRITE)
+        cw = o.chat.completions.create(**ck)
+        stream = getattr(o.chat.completions, "stream", None) or o.beta.chat.completions.stream
+        with stream(**ck) as s:
+            cf = s.get_final_completion()
+        def msg(c):
+            m = c.choices[0].message
+            return ((m.model_extra or {}).get("reasoning_content"), m.content,
+                    [(t.function.name, t.function.arguments) for t in m.tool_calls])
+        self.assertEqual(msg(cf)[1:], msg(cw)[1:])
+        self.assertEqual(msg(cw)[0].strip(), "Let me think.\n\nOK.")
+        self.assertEqual(msg(cf)[0].strip(), msg(cw)[0].strip())  # (a chat stream's reasoning keeps its trailing newline)
+
 
 class TemplateStartupCheckTests(_HttpCase):
     """the chat template is rendered once at startup with the configured kwargs (llama-server renders it at startup
@@ -962,6 +1028,16 @@ class LiteralPutBackTests(unittest.TestCase):
             lit, back, _ = p.lit
             self.assertEqual(lit.translate(back), p)
             self.assertFalse(set(map(chr, back)) & set(content))  # (placeholders the content does not hold)
+
+
+class TemplateFilterTests(unittest.TestCase):
+    """the sandbox's filters take what HF's and llama.cpp's chat-template environments take"""
+
+    def test_tojson_takes_the_keywords_of_hf_and_llama_cpp(self) -> None:
+        mk = _load_mk_server()
+        t = mk.make_template("{{ x | tojson(separators=(',', ':')) }}|{{ x | tojson(indent=1, sort_keys=true) }}|{{ x | tojson }}")
+        self.assertEqual(t.render(x={"b": [1, "é"], "a": None}),
+                         '{"b":[1,"é"],"a":null}|{\n "a": null,\n "b": [\n  1,\n  "é"\n ]\n}|{"b": [1, "é"], "a": null}')
 
 
 if __name__ == "__main__":

@@ -677,9 +677,10 @@ class OpenAISdkTests(_HttpCase):
             {"type": "function_call_output", "call_id": final.output[3].call_id, "output": "ok"}]})
         self.assertEqual(nxt.status, "completed")
         self.assertGreater(nxt.usage.input_tokens_details.cached_tokens, 0)
-        tc = client.responses.input_tokens.count(model="m", input="hi") if hasattr(client.responses, "input_tokens") else None
-        if tc is not None:
-            self.assertEqual(tc.input_tokens, len(srv.render({"messages": [{"role": "user", "content": "hi"}]})[0]))
+        if not hasattr(client.responses, "input_tokens"):  # (a visible skip: MK_TESTS_NO_SKIP fails it)
+            self.skipTest(f"openai {openai.__version__} has no responses.input_tokens")
+        tc = client.responses.input_tokens.count(model="m", input="hi")
+        self.assertEqual(tc.input_tokens, len(srv.render({"messages": [{"role": "user", "content": "hi"}]})[0]))
 
 
 if __name__ == "__main__":
