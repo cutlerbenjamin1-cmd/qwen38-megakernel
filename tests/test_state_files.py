@@ -184,6 +184,8 @@ struct MKEngine { struct Impl {
         return r;
     }
     void sw_need(int) {}
+    double wd_long() const { return 0.0; } // (the watchdog's waits: nothing runs on a device here)
+    void wait_all(const char *, double) {}
     void st_save(const std::string & path, const std::string & key, int hend);
     bool st_load(const std::string & path, const std::string & key, int hend);
 }; };
