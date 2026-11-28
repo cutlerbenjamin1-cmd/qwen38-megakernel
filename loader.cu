@@ -809,6 +809,41 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             ndraft = nd_avail = n_draft_max = n_draft_cap = 0;
         }
     }
+    auto tname = [](int t) -> std::string {
+        switch (t) {
+            case gguf::F32: return "F32";
+            case gguf::F16: return "F16";
+            case gguf::Q4_0: return "Q4_0";
+            case gguf::Q8_0: return "Q8_0";
+            case gguf::Q3_K: return "Q3_K";
+            case gguf::Q4_K: return "Q4_K";
+            case gguf::Q5_K: return "Q5_K";
+            case gguf::Q6_K: return "Q6_K";
+            case gguf::IQ4_NL: return "IQ4_NL";
+            case gguf::IQ3_S: return "IQ3_S";
+            case gguf::IQ4_XS: return "IQ4_XS";
+            default: return "type " + std::to_string(t);
+        }
+    };
+    // refused before the read-ahead, the CUDA context and the weights (the metadata and the draft vocabulary file only): the
+    // draft vocabulary, token_embd's type, and an lm_head type no re-encode of want()'s makes Q6_K or Q8_0 (the head check
+    // after its upload decides the others)
+    std::vector<int> dv_file; // (the draft vocabulary's ids: 2 .. VOCAB)
+    if (!draft_vocab.empty() && has_mtp) { // (no MTP block: no draft head)
+        std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(draft_vocab.c_str(), "rb"), fclose); // (a UTF-8 path on Windows too)
+        if (!f) throw std::runtime_error("cannot open draft vocab " + draft_vocab);
+        dv_file = mkload::read_draft_vocab(f.get(), VOCAB, draft_vocab);
+    }
+    {
+        // the embedding lookups dequantise each type (embed_prologue, the MTP M0 phases, pk_embed*, pk_mtp_in)
+        const uint32_t et = file.get("token_embd.weight").type;
+        if (et != gguf::Q4_K && et != gguf::Q6_K && et != gguf::Q8_0)
+            throw std::runtime_error("token_embd.weight is " + tname((int) et) + ", the engine reads Q4_K, Q6_K or Q8_0 (see README: the GGUF)");
+        // (types want() never re-encodes; Q4_0, IQ4_NL, Q3_K and IQ3_S can become Q8_0 / Q6_K there)
+        const uint32_t ht = file.get("output.weight").type;
+        if (ht == gguf::F32 || ht == gguf::F16 || ht == gguf::Q4_K || ht == gguf::Q5_K || ht == gguf::IQ4_XS)
+            throw std::runtime_error("output.weight is " + tname((int) ht) + ", the kernel needs Q6_K or Q8_0 (see README: the GGUF)");
+    }
     // read-ahead of the tensor data from here on (loader.cuh Prefetch; MK_LOAD_IO threads, 0: off), 3 GiB ahead at most
     // (the model file without an MTP block it does not supply; a --mtp file: its MTP block only, a few threads)
     if (const int nio = getenv("MK_LOAD_IO") ? atoi(getenv("MK_LOAD_IO")) : 8; nio > 0) {
@@ -898,22 +933,6 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // The kernels take the weight type as a template argument and dispatch on each matrix's
     // type at run time (gemv_pairs_any, resid_any, ffn_gu), for Q4_K, Q5_K, Q6_K, Q8_0 and IQ4_XS (plus what want()
     // re-encodes into those). Check every role so that an unsupported type is refused at load.
-    auto tname = [](int t) -> std::string {
-        switch (t) {
-            case gguf::F32: return "F32";
-            case gguf::F16: return "F16";
-            case gguf::Q4_0: return "Q4_0";
-            case gguf::Q8_0: return "Q8_0";
-            case gguf::Q3_K: return "Q3_K";
-            case gguf::Q4_K: return "Q4_K";
-            case gguf::Q5_K: return "Q5_K";
-            case gguf::Q6_K: return "Q6_K";
-            case gguf::IQ4_NL: return "IQ4_NL";
-            case gguf::IQ3_S: return "IQ3_S";
-            case gguf::IQ4_XS: return "IQ4_XS";
-            default: return "type " + std::to_string(t);
-        }
-    };
     auto need = [&](const std::string & name, int got, std::initializer_list<int> ok) {
         for (int t : ok)
             if (got == t) return;
@@ -1076,10 +1095,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     hw.draft_ids = nullptr;
     wrec_on = false;
     if (!draft_vocab.empty() && has_mtp) { // (no MTP block: no draft head)
-        std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(draft_vocab.c_str(), "rb"), fclose); // (a UTF-8 path on Windows too)
-        if (!f) throw std::runtime_error("cannot open draft vocab " + draft_vocab);
-        std::vector<int> ids = mkload::read_draft_vocab(f.get(), VOCAB, draft_vocab); // (2 .. VOCAB ids)
-        f.reset();
+        std::vector<int> ids = std::move(dv_file); // (read before the weights: 2 .. VOCAB ids)
         if (ids.size() & 1) ids.push_back(ids.back());
         // room for DV_EXTRA more rows: tokens of the current sequence that are not in the list
         // are added on the fly (identifiers of pasted code, see dv_add)
@@ -1130,11 +1146,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     wrec_on = true;
     {
         const auto & t = tget("token_embd.weight");
-        // the embedding lookups dequantise each type (embed_prologue, the MTP M0 phases, pk_embed*, pk_mtp_in)
-        if (t.type != gguf::Q4_K && t.type != gguf::Q6_K && t.type != gguf::Q8_0)
-            throw std::runtime_error("token_embd.weight is " + tname((int) t.type) + ", the engine reads Q4_K, Q6_K or Q8_0 (see README: the GGUF)");
         if (!shape2(t.ne, D, VOCAB)) throw std::runtime_error("token_embd.weight bad shape");
-        hw.embd_t = (int) t.type; // (gguf::Q4_K / Q6_K / Q8_0 == T_Q4K / T_Q6K / T_Q8_0)
+        hw.embd_t = (int) t.type; // (gguf::Q4_K / Q6_K / Q8_0 == T_Q4K / T_Q6K / T_Q8_0: its type is checked before the weights)
         // mapped pinned host memory: a cycle reads only a few 2.8 KB rows over PCIe, saves 0.7 GB of VRAM
         auto _ = lc.scope("token_embd (pinned table)");
         if (!embd_dev) {
