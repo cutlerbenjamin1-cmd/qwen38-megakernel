@@ -434,7 +434,7 @@ def _chat_server(mk, eng, ctx=4096):
     srv.template = mk.make_template(TEMPLATE)
     srv.args = types.SimpleNamespace(ctx=ctx, ck_every=0, ck_msgs=0, model="test.gguf", lib="libqwen38mk.so", kv="q8",
                                      draft=4, mtp=None, draft_vocab=None, mmproj=None)
-    srv.lock, srv.warned, srv.model_id = threading.Lock(), set(), "test"
+    srv.lock, srv.warned, srv.model_id = mk.FifoLock(), set(), "test"
     return srv
 
 
@@ -2308,6 +2308,93 @@ class HostCacheTests(_HttpCase):
             th.join(5)
         self.assertEqual(order, list(range(6)))
         self.assertFalse(lock.locked())
+
+    def test_a_waiter_whose_client_left_gives_its_turn_up(self) -> None:
+        """FifoLock.turn(gone): a waiter whose gone() turns True leaves the line at once (False), the others keep their
+        order; one that leaves when its turn has come, or with an error from gone(), stalls no one"""
+        lock, order, gone, got = self.mk.FifoLock(), [], {}, {}
+        self.addCleanup(setattr, self.mk.FifoLock, "POLL_S", self.mk.FifoLock.POLL_S)
+        self.mk.FifoLock.POLL_S = 0.01
+        lock.acquire()
+
+        def worker(i):
+            def left():
+                if gone.get(i) == "raise":
+                    raise OSError("test")
+                return gone.get(i, False)
+            try:
+                with lock.turn(left) as ok:
+                    got[i] = ok
+                    if ok:
+                        order.append(i)
+            except OSError:
+                got[i] = "raised"
+        ths = []
+        for i in range(6):
+            ths.append(threading.Thread(target=worker, args=(i,)))
+            ths[-1].start()
+            time.sleep(0.02)  # (each waits before the next arrives)
+        gone[1], gone[3], gone[4] = True, True, "raise"
+        for i in (1, 3, 4):
+            ths[i].join(5)
+        self.assertEqual((got, order, lock.locked()), ({1: False, 3: False, 4: "raised"}, [], True))
+        lock.release()
+        for th in ths:
+            th.join(5)
+        self.assertEqual((order, got[0], got[2], got[5]), ([0, 2, 5], True, True, True))
+        self.assertEqual(lock._left, set())
+        self.assertTrue(lock.acquire(lambda: True))  # (free: taken at once, gone() not asked)
+        lock.release()
+        self.assertFalse(lock.locked())
+
+
+class _GatedEngine(_ScriptEngine):
+    """_ScriptEngine whose decode cycles wait for `go` (a request that holds the engine as long as a test wants)"""
+
+    def __init__(self, pieces):
+        super().__init__(pieces)
+        self.go, self.stepping = threading.Event(), threading.Event()
+
+    def step(self):
+        self.stepping.set()
+        self.go.wait(10)
+        return super().step()
+
+
+class WaitingRequestTests(_HttpCase):
+    """a request waiting for the engine whose client leaves is dropped while it waits: its body's charge on
+    MK_MAX_INFLIGHT_MB goes, it is counted as cancelled, the requests behind it are served in their order"""
+
+    def test_a_waiting_request_whose_client_left_is_dropped(self) -> None:
+        self.addCleanup(setattr, self.mk.FifoLock, "POLL_S", self.mk.FifoLock.POLL_S)
+        self.mk.FifoLock.POLL_S = 0.02
+        eng = _GatedEngine(["a"] * 10)
+        srv, http_ = self.serve(eng)
+        renders, render = [], srv.render
+        srv.render = lambda body: renders.append(body["messages"][0]["content"][:1]) or render(body)
+        first = {"messages": [{"role": "user", "content": "A"}], "max_tokens": 4}
+        out = {}
+        ta = threading.Thread(target=lambda: out.setdefault("a", http_.post(first)))
+        ta.start()
+        self.assertTrue(eng.stepping.wait(5))  # (A holds the engine)
+        used = http_.httpd.bodies.used
+        big = _request({"messages": [{"role": "user", "content": "B" + "x" * 200_000}], "max_tokens": 4})
+        with socket.create_connection(("127.0.0.1", http_.port), timeout=5) as s:
+            s.sendall(big)
+            t0 = time.time()
+            while http_.httpd.bodies.used < used + 200_000:  # (B's body is in, B waits for the engine)
+                self.assertLess(time.time() - t0, 5)
+                time.sleep(0.005)
+        t0 = time.time()  # (B's client closed its connection)
+        while http_.httpd.bodies.used != used or srv.counters().get("requests_cancelled") != 1:
+            self.assertLess(time.time() - t0, 5, "the waiting request kept its body after its client left")
+            time.sleep(0.005)
+        self.assertTrue(srv.lock.locked())  # (while A still runs)
+        eng.go.set()
+        ta.join(10)
+        self.assertEqual(out["a"][0], 200)
+        self.assertEqual(http_.post({"messages": [{"role": "user", "content": "C"}], "max_tokens": 4})[0], 200)
+        self.assertEqual(renders, ["A", "C"])  # (B never ran)
 
 
 class QuietHostCacheTests(_HttpCase):

@@ -328,8 +328,14 @@ def make_handler(srv):
                 rlog(f"#{rid} {route}: waiting for #{srv.rid} (the engine runs one request at a time)")
             CON.event("arrive", rid, route=route, waiting=waits)
             srv.count(requests=1, deferred=1)  # (deferred: waiting for the engine)
-            with srv.lock:
+            with srv.lock.turn(self.client_gone) as got:
                 srv.count(deferred=-1)
+                if not got:  # (its client left while it waited: nothing of it ran, its body goes now)
+                    srv.count(requests_cancelled=1)
+                    log(f"#{rid} the client disconnected while it waited for the engine")
+                    CON.event("end", rid, how="gone")
+                    self.close_connection = True
+                    return
                 srv.rid, srv.req = rid, (route, body.get("model"), time.time())
                 how = "done"  # (for a full-screen console: how the request ended)
                 try:

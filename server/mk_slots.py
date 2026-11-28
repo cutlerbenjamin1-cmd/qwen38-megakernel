@@ -13,26 +13,62 @@ from mk_log import log
 
 
 class FifoLock:
-    """the engine's lock: requests get it in the order they arrive (threading.Lock wakes an arbitrary waiter)"""
+    """the engine's lock: requests get it in the order they arrive (threading.Lock wakes an arbitrary waiter). A waiter
+    whose client leaves gives its turn up (turn(gone)): it holds no body and no place in the line meanwhile"""
+
+    POLL_S = 0.5  # how often a waiting request asks whether its client is still there (besides each release)
 
     def __init__(self):
         self._cv = threading.Condition()
         self._tickets = itertools.count()
         self._turn = 0
         self._held = False
+        self._left = set()  # tickets whose waiters gave their turn up
 
-    def acquire(self):
+    def acquire(self, gone=None):
+        """True once the lock is the caller's. gone (the waiting request's client left: () -> bool) is asked while it
+        waits: False once it is True, the turn given up"""
         with self._cv:
             t = next(self._tickets)
-            self._cv.wait_for(lambda: self._turn == t and not self._held)
+            try:
+                while not (self._turn == t and not self._held):
+                    self._cv.wait(None if gone is None else self.POLL_S)
+                    if gone is not None and not (self._turn == t and not self._held) and gone():
+                        self._leave(t)
+                        return False
+            except BaseException:  # (a ticket nobody takes would stall every one after it)
+                self._leave(t)
+                raise
             self._held = True
         return True
+
+    def _leave(self, t):
+        """(under _cv) ticket t gives its turn up; the turn passes over such tickets as it reaches them"""
+        self._left.add(t)
+        self._advance()
+
+    def _advance(self):
+        while not self._held and self._turn in self._left:
+            self._left.discard(self._turn)
+            self._turn += 1
+        self._cv.notify_all()
 
     def release(self):
         with self._cv:
             self._held = False
             self._turn += 1
-            self._cv.notify_all()
+            self._advance()
+
+    @contextlib.contextmanager
+    def turn(self, gone=None):
+        """with lock.turn(gone) as got: the block holds the lock, or got is False (the client left while it waited: the
+        block runs without it)"""
+        got = self.acquire(gone)
+        try:
+            yield got
+        finally:
+            if got:
+                self.release()
 
     def locked(self):
         return self._held
