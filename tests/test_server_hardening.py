@@ -1169,6 +1169,53 @@ class ConsoleInputTests(_GateCase):
         self.assertLessEqual(max(map(len, err.getvalue().splitlines())), self.mk.WARN_TEXT_LEN + 100)
 
 
+class TransportTests(_GateCase):
+    """the transport's answers around the routes' handlers: refusals before the body in each API's shape, the header
+    section's limit, the stdlib's errors, HEAD, the write guard once it fired, client_gone, chunk extensions"""
+
+    HOST = ("Host", "127.0.0.1")
+
+    @staticmethod
+    def shape(path, body):
+        """(the API whose shape an error body has, its type): Anthropic's, the Responses API's or llama-server's, each
+        checked against the shape path's API answers in"""
+        o = json.loads(body)
+        if path == "/v1/messages":
+            assert set(o) == {"type", "error"} and o["type"] == "error", o
+            return "anthropic", o["error"]["type"]
+        if path == "/v1/responses":
+            assert set(o["error"]) == {"message", "type", "param", "code"} and o["error"]["code"] is None, o
+            return "responses", o["error"]["type"]
+        assert isinstance(o["error"]["code"], int), o
+        return "llama", o["error"]["type"]
+
+    def test_refusals_before_the_body_take_the_routes_error_shape(self) -> None:
+        srv, http_ = self.gated(api_key="k")
+        key = ("x-api-key", "k")
+        want = {"/v1/chat/completions": {411: "invalid_request_error", 413: "invalid_request_error",
+                                         401: "authentication_error", 503: "unavailable_error"},
+                "/v1/messages": {411: "invalid_request_error", 413: "request_too_large", 401: "authentication_error",
+                                 503: "overloaded_error"},
+                "/v1/responses": {411: "invalid_request_error", 413: "invalid_request_error",
+                                  401: "authentication_error", 503: "unavailable_error"}}
+        kinds = {"/v1/chat/completions": "llama", "/v1/messages": "anthropic", "/v1/responses": "responses"}
+        for path, codes in want.items():
+            got = {}
+            st, _, body = self.ask(http_, "POST", path, [self.HOST, key])  # (no Content-Length)
+            got[st] = self.shape(path, body)
+            st, _, body = self.ask(http_, "POST", path, [self.HOST, key, ("Content-Length", str(1 << 40))])
+            got[st] = self.shape(path, body)
+            st, _, body = self.ask(http_, "POST", path, [self.HOST], b"{}")
+            got[st] = self.shape(path, body)
+            budget, http_.httpd.bodies = http_.httpd.bodies, self.mk.BodyBudget(0)
+            st, h, body = self.ask(http_, "POST", path, [self.HOST, key], b"{}")
+            http_.httpd.bodies = budget
+            got[st] = self.shape(path, body)
+            self.assertEqual(h["Retry-After"], "5")
+            self.assertEqual(got, {c: (kinds[path], k) for c, k in codes.items()}, path)
+        self.assertEqual(srv.eng.calls, [])
+
+
 # === special-token text in message content ===
 class _VocabEngine(base._ScriptEngine):
     """a character tokenizer with llama.cpp's special tokens: control ones (parse_special decides) and user-defined ones

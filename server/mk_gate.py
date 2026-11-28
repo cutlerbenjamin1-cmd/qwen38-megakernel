@@ -10,6 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 
 import mk_limits
+from mk_anthropic import ANTHROPIC_ERRORS
 from mk_log import log, one_line
 
 
@@ -130,6 +131,18 @@ class Gate:
         """the origin p is the server's own: Host's name and port (80 when Host has none). The scheme does not matter:
         nothing else can serve pages on the server's port."""
         return auth is not None and p[2] is not None and p[1] == auth[0] and p[2] == (auth[1] or 80)
+
+
+def error_object(path, code, message, kind):
+    """the body of an error answered before a request's body is read (the gate's, the size and framing limits'), in the
+    shape of the API of its path: Anthropic's on /v1/messages (its type for the status where it has one: 413
+    request_too_large, 503 overloaded_error), the OpenAI Responses API's on /v1/responses (code a string or null), else
+    llama-server's"""
+    if path.startswith("/v1/messages"):
+        return {"type": "error", "error": {"type": ANTHROPIC_ERRORS.get(code, kind), "message": message}}
+    if path.startswith(("/v1/responses", "/responses")):
+        return {"error": {"message": message, "type": kind, "param": None, "code": None}}
+    return {"error": {"code": code, "message": message, "type": kind}}
 
 
 def exposure_warning(host, api_key):
@@ -300,21 +313,25 @@ class GatedHandler(BaseHTTPRequestHandler):
                 code, kind = 401, "authentication_error"
             self.admitted = why is None
             if why:
-                path = self.path.split("?")[0]
-                log(f"{one_line(self.command, 40)} {one_line(path, 200)} -> {code}: {why}")
-                err = ({"type": "error", "error": {"type": kind, "message": why}} if path.startswith("/v1/messages")
-                       else {"error": {"code": code, "message": why, "type": kind}})
-                data = json.dumps(err).encode()
-                self.send_response(code)
-                if code == 401:
-                    self.send_header("WWW-Authenticate", "Bearer")
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Connection", "close")
-                self.close_connection = True
-                self.end_headers()
-                self.wfile.write(data)
+                self.refuse(code, why, kind, [("WWW-Authenticate", "Bearer")] if code == 401 else ())
         return self.admitted
+
+    def refuse(self, code, message, kind="invalid_request_error", headers=()):
+        """answers the request with an error before its body is read and closes the connection: logged, the body in the
+        shape of the API of its path (error_object: the path is known from the request line), none for a HEAD"""
+        path = getattr(self, "path", "").split("?")[0]
+        log(f"{one_line(self.command or '', 40)} {one_line(path, 200)} -> {code}: {one_line(message)}")
+        data = json.dumps(error_object(path, code, message, kind)).encode()
+        self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def end_headers(self):
         if self.cors:

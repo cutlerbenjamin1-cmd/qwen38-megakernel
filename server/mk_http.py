@@ -20,7 +20,7 @@ from mk_anthropic import (
 )
 from mk_chat import check_params, replace_surrogates
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS
-from mk_gate import BodyBudget, GatedHandler
+from mk_gate import BodyBudget, GatedHandler, error_object
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
 from mk_log import CON, log, one_line, plural, rlog
 from mk_responses import (
@@ -117,9 +117,10 @@ def make_handler(srv):
         READ_PIECE = 1 << 20  # (a body is read and charged to the server's budget in pieces of this size)
 
         def _refuse(self, code, msg, kind="invalid_request_error", headers=()):
-            """answers a request whose body is not read (further) and closes the connection"""
-            log(f"{self.command} {one_line(self.path.split('?')[0], 200)} -> {code}: {one_line(msg)}")
-            self._json(code, {"error": {"code": code, "message": msg, "type": kind}}, close=True, headers=headers)
+            """answers a request whose body is not read (further) and closes the connection, in its route's error shape"""
+            path = self.path.split("?")[0]
+            log(f"{self.command} {one_line(path, 200)} -> {code}: {one_line(msg)}")
+            self._json(code, error_object(path, code, msg, kind), close=True, headers=headers)
 
         def _read_into(self, buf, n):
             """n more bytes of the request's body into buf, charged to the server's budget as they arrive (do_POST
