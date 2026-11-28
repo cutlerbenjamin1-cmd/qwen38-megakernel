@@ -714,7 +714,8 @@ void MKEngine::Impl::kv_emu_parse(const std::string & s) {
     if (!hb.kvq8) throw std::runtime_error("MK_KV_EMU_SPEC needs the q8 KV cache (--kv q8)");
     for (int w = 0; w < 2; w++)
         for (int q = 0; q < N_ATT_SLOTS; q++)
-            if (hb.kvb[w][q] != 8 || hb.kvr[q] || hb.kvrv[q]) throw std::runtime_error("MK_KV_EMU_SPEC needs an all-q8 cache (no MK_KV)");
+            if (hb.kvb[w][q] != 8 || hb.kvr[q] || hb.kvrv[q] || hb.kvrp[w][q]) // (kv_store_emu writes no MK_KV_WIN ring rows)
+                throw std::runtime_error("MK_KV_EMU_SPEC needs an all-q8 cache (no MK_KV, no MK_KV_WIN rings)");
 #else
     (void) s;
     throw std::runtime_error("MK_KV_EMU_SPEC needs a build with -DMK_KV_EMU=1");
