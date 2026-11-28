@@ -1100,12 +1100,14 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         dv_in.assign(VOCAB, 0);
         for (int t : ids) dv_in[t] = 1;
         if (mk_verbose()) fprintf(stderr, "[mk] MTP draft head restricted to %d tokens (%s)\n", m.N, draft_vocab.c_str());
-        if (draft_q4) { // MK_DRAFT_Q4: the rows' Q4_K copy (row r = lm_head row ids[r], from the file's Q6_K or Q8_0)
+        // MK_DRAFT_Q4: the rows' Q4_K copy (row r = lm_head row ids[r], dequantised from the file's tensor: the head's values in
+        // every type the head check above accepts, as want()'s re-encodes to Q8_0 / Q6_K are exact)
+        if (draft_q4) {
             auto _ = lc.scope("draft head Q4_K copy (MK_DRAFT_Q4)");
             const auto t0 = lclk::now();
             const auto & t = tget("output.weight");
             const size_t rs_from = ggml_row_size((ggml_type) t.type, D), rs_to = ggml_row_size(GGML_TYPE_Q4_K, D);
-            if ((t.type != gguf::Q6_K && t.type != gguf::Q8_0) || rs_to != (size_t) DQ4_RB) throw std::runtime_error("MK_DRAFT_Q4: unexpected lm_head");
+            if (rs_to != (size_t) DQ4_RB) throw std::runtime_error("MK_DRAFT_Q4: unexpected lm_head");
             std::vector<uint8_t> q(rs_to * ids.size());
             const auto * tr = ggml_get_type_traits((ggml_type) t.type);
             parallel_rows((int64_t) ids.size(), [&](int64_t r) {
