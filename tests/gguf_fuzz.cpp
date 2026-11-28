@@ -15,6 +15,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -41,11 +42,13 @@ struct Spec { // a small, valid file; the tests change one field at a time
     uint64_t a_ne0 = 8, a_off = 0;
     uint64_t b_ne0 = 256, b_ne1 = 2, b_off = 32;
     std::vector<uint64_t> b_more; // further dimensions of b
+    int b_data_rows = 2;          // rows of one Q4_K block written for b (the end of the file)
     uint32_t b_type = gguf::Q4_K;
     std::string b_name = "b";
     std::string str_arr_key = "test.strings"; // (tokenizer.ggml.tokens: a vocabulary of str_arr_n tokens)
     bool dup_key = false;
     bool i32_kv = false; // a sixth kv, test.i32 = -1 (with n_kv_hdr 6)
+    int small_kv = -1;   // a sixth kv, test.small of type 1 (i8), 2 (u16) or 3 (i16) with every bit set (with n_kv_hdr 6)
 };
 
 Bytes build(const Spec & s) {
@@ -80,6 +83,12 @@ Bytes build(const Spec & s) {
         put<uint32_t>(b, 5);
         put<int32_t>(b, -1);
     }
+    if (s.small_kv >= 0) {
+        put_str(b, "test.small");
+        put<uint32_t>(b, (uint32_t) s.small_kv);
+        if (s.small_kv == 1) put<int8_t>(b, -1);
+        else put<uint16_t>(b, 0xffff);
+    }
     // tensor infos
     put_str(b, "a");
     put<uint32_t>(b, s.a_dims);
@@ -96,7 +105,7 @@ Bytes build(const Spec & s) {
     put<uint64_t>(b, s.b_off);
     while (b.size() % 32) b.push_back(0);
     for (int i = 0; i < 8; i++) put<float>(b, 1.5f * i); // a: 8 f32 = 32 bytes at offset 0
-    for (int i = 0; i < 288; i++) b.push_back((uint8_t) i); // b: 2 rows of one Q4_K block at offset 32
+    for (int i = 0; i < 144 * s.b_data_rows; i++) b.push_back((uint8_t) i); // b: rows of one Q4_K block at offset 32
     return b;
 }
 
@@ -168,8 +177,9 @@ void expect_get(const char * what, const Bytes & b, const std::string & name, co
     }
 }
 
-// a check of the loader's (load_checks.h) on a file that parses: f returns (1) or throws (0)
-void expect_load(const char * what, const Bytes & b, const std::function<void(const gguf::File &)> & f, int want) {
+// a check of the loader's (load_checks.h) on a file that parses: f returns (1) or throws (0; why: a part of the message)
+void expect_load(const char * what, const Bytes & b, const std::function<void(const gguf::File &)> & f, int want,
+                 const char * why = nullptr) {
     if (!selected(what)) return;
     g_n++;
     if (parse(b) != 1) {
@@ -186,9 +196,9 @@ void expect_load(const char * what, const Bytes & b, const std::function<void(co
     } catch (const std::exception & e) {
         err = e.what();
     }
-    if (got != want) {
+    if (got != want || (!got && why && err.find(why) == std::string::npos)) {
         g_fail++;
-        printf("FAIL %s: %s\n", what, got ? "passed" : ("threw: " + err).c_str());
+        printf("FAIL %s: %s%s%s\n", what, got ? "passed" : ("threw: " + err).c_str(), !got && why ? ", expected " : "", !got && why ? why : "");
     } else {
         printf("ok   %s%s%s\n", what, got ? "" : ": ", err.c_str());
     }
@@ -206,7 +216,7 @@ void expect_draft(const char * what, const Bytes & b, int vocab, int want, const
     if (!selected(what)) return;
     g_n++;
     const std::string path = g_path + ".dv";
-    FILE * f = fopen(path.c_str(), "wb");
+    FILE * f = fopen(path.c_str(), "wbx"); // (a new file each time: removed below)
     if (!f || (b.size() && fwrite(b.data(), 1, b.size(), f) != b.size())) {
         fprintf(stderr, "cannot write %s\n", path.c_str());
         exit(2);
@@ -273,6 +283,12 @@ int dump(const char * path) {
 int main(int argc, char ** argv) {
     if (argc == 3 && std::string(argv[1]) == "--dump") return dump(argv[2]);
     g_path = (std::filesystem::temp_directory_path() / ("gguf_fuzz_" + std::to_string((long long) std::random_device()()) + ".gguf")).string();
+    if (FILE * f = fopen(g_path.c_str(), "wbx")) { // (created here: not a file or a link that was there before)
+        fclose(f);
+    } else {
+        fprintf(stderr, "cannot create %s\n", g_path.c_str());
+        return 2;
+    }
 
     const Spec ok;
     const Bytes good = build(ok);
@@ -327,19 +343,19 @@ int main(int argc, char ** argv) {
         printf("%s integer arrays (%d of %zu cases wrong)\n", bad ? "FAIL" : "ok  ", bad, sizeof cases / sizeof cases[0]);
     }
     expect("alignment 0", with([](Spec & s) { s.align = 0; }), 0);
-    expect("alignment 3", with([](Spec & s) { s.align = 3; }), 0);
+    expect("alignment 3", with([](Spec & s) { s.align = 3; }), 0, "is not a power of two");
     expect("alignment 2^31", with([](Spec & s) { s.align = 1u << 31; }), 0, "is not a power of two up to");
     expect("alignment 16 (offsets still aligned)", with([](Spec & s) { s.align = 16; }), 1);
     expect("version 1", with([](Spec & s) { s.version = 1; }), 0);
     expect("big-endian version", with([](Spec & s) { s.version = 3u << 24; }), 0);
-    expect("2^62 kvs", with([](Spec & s) { s.n_kv_hdr = 1ull << 62; }), 0);
-    expect("2^62 tensors", with([](Spec & s) { s.n_tensors_hdr = 1ull << 62; }), 0);
+    expect("2^62 kvs", with([](Spec & s) { s.n_kv_hdr = 1ull << 62; }), 0, "kvs do not fit the file");
+    expect("2^62 tensors", with([](Spec & s) { s.n_tensors_hdr = 1ull << 62; }), 0, "tensors do not fit the file");
     expect("more kvs than written", with([](Spec & s) { s.n_kv_hdr = 6; }), 0);
     expect("array of 2^62 u32", with([](Spec & s) { s.arr_n = 1ull << 62; }), 0);
     expect("array of 2^61 + 1 u64 (byte count wraps)", with([](Spec & s) { s.arr_type = 10; s.arr_n = (1ull << 61) + 1; }), 0);
     expect("nested array", with([](Spec & s) { s.arr_type = 9; }), 0);
     expect("array of type 13", with([](Spec & s) { s.arr_type = 13; }), 0);
-    expect("2^62 strings", with([](Spec & s) { s.str_arr_n = 1ull << 62; }), 0);
+    expect("2^62 strings", with([](Spec & s) { s.str_arr_n = 1ull << 62; }), 0, "strings runs past the end");
     expect("string of 2^64 - 1 bytes", with([](Spec & s) { s.str_len = ~0ull; }), 0);
     expect("string past the end", with([](Spec & s) { s.str_len = 1ull << 40; }), 0);
     expect("duplicate key", with([](Spec & s) { s.dup_key = true; }), 0);
@@ -363,6 +379,7 @@ int main(int argc, char ** argv) {
     expect("unaligned offset", with([](Spec & s) { s.a_off = 4; }), 0);
     expect("not a gguf file", Bytes(64, 'x'), 0);
     expect("empty file", Bytes(), 0);
+    expect("the first 16 bytes", Bytes(good.begin(), good.begin() + 16), 0, "not a gguf file (16 bytes)");
     // dimensions: none may be 0 (an empty tensor, nbytes 0, would pass as any shape that starts with its other dims)
     expect("dimension 0", with([](Spec & s) { s.b_ne1 = 0; }), 0);
     expect("dimension 0 in a third dimension", with([](Spec & s) { s.b_more = {0}; }), 0);
@@ -390,6 +407,8 @@ int main(int argc, char ** argv) {
     expect_get("get: a as [4, 2]", good, "a", {4, 2}, 0);
     expect_get("get: [256, 2, 1] as [256, 2]", with([](Spec & s) { s.b_more = {1}; }), "b", {256, 2}, 1);
     expect_get("get: [256, 1, 2] as [256, 2]", with([](Spec & s) { s.b_ne1 = 1; s.b_more = {2}; }), "b", {256, 2}, 0);
+    expect_get("get: [256, 2, 2] as [256, 2] (4 rows in the file)", with([](Spec & s) { s.b_more = {2}; s.b_data_rows = 4; }), "b",
+               {256, 2}, 0);
     expect_get("get: a missing tensor", good, "c", {8}, 0);
     expect_get("get: a as 80 values over b, read as [8]", with([](Spec & s) { s.a_ne0 = 80; }), "a", {8}, 0);
     expect_get("get: [256, 2] as [2, 256] (transposed)", good, "b", {2, 256}, 0);
@@ -407,6 +426,16 @@ int main(int argc, char ** argv) {
                 [](const gguf::File & g) {
                     if (g.ints.at("test.i32") != ~0ull) throw std::runtime_error("another value");
                 }, 1);
+    // the narrower integer scalars as the wider ones: signed types sign-extended, u16 zero-extended
+    for (const auto & [type, want, what] : std::vector<std::tuple<int, uint64_t, const char *>>{
+             {1, ~0ull, "count: an i8 kv of -1"}, {2, 0xffffull, "count: a u16 kv of 65535"}, {3, ~0ull, "count: an i16 kv of -1"}}) {
+        const uint64_t w = want;
+        expect_load(what, with([t = type](Spec & s) { s.small_kv = t; s.n_kv_hdr = 6; }),
+                    [w](const gguf::File & g) {
+                        const auto it = g.ints.find("test.small");
+                        if (it == g.ints.end() || it->second != w) throw std::runtime_error("not kept, or another value");
+                    }, 1);
+    }
     // the vocabulary: tokenizer.ggml.tokens must hold the kernel's VOCAB tokens (here 2 or 3); none is 0 tokens
     const auto vocab_of = [&](uint64_t n) { return with([n](Spec & s) { s.str_arr_key = "tokenizer.ggml.tokens"; s.str_arr_n = n; }); };
     expect_load("vocab: 2 tokens, built for 2", vocab_of(2), [](const gguf::File & g) { mkload::check_vocab(g, 2); }, 1);
@@ -419,6 +448,9 @@ int main(int argc, char ** argv) {
     expect_load("f32: a as 9 values", good, [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 9); }, 0);
     expect_load("f32: no expected count", good, [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 0); }, 0);
     expect_load("f32: b is Q4_K", good, [](const gguf::File & g) { mkload::f32_count(g.get("b"), "b", 144); }, 0);
+    // (its bytes / 4 are the expected count: only the type check refuses it)
+    expect_load("f32: a is 16 f16 values, read as 8", with([](Spec & s) { s.a_type = gguf::F16; s.a_ne0 = 16; }),
+                [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 8); }, 0, "a not f32");
     expect_load("f32: a [8, 1] as 8 values", with([](Spec & s) { s.a_dims = 2; }),
                 [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 8); }, 1); // (the count only, as up_f32 reads it)
     // the draft vocabulary file (--draft-vocab): 2 .. vocab int32 ids in [0, vocab), nothing after the last whole id
@@ -434,6 +466,25 @@ int main(int argc, char ** argv) {
     expect_draft("draft vocab: id 2^31 - 1", ids_bytes({4, INT32_MAX}), 10, 0);
     expect_draft("draft vocab: all of the vocabulary", ids_bytes({0, 1, 2, 3}), 4, 1, {0, 1, 2, 3});
     expect_draft("draft vocab: more ids than the vocabulary", ids_bytes({0, 1, 2, 3, 0}), 4, 0);
+    // a stream whose reads fail (a directory, where fopen opens one: Linux)
+    if (selected("draft vocab: a read error")) {
+        g_n++;
+        const std::string dir = std::filesystem::temp_directory_path().string();
+        if (FILE * f = fopen(dir.c_str(), "rb")) {
+            std::string err;
+            try {
+                mkload::read_draft_vocab(f, 10, dir);
+            } catch (const std::exception & e) {
+                err = e.what();
+            }
+            fclose(f);
+            const bool ok = err.find(": read error") != std::string::npos;
+            if (!ok) g_fail++;
+            printf("%s draft vocab: a read error%s%s\n", ok ? "ok  " : "FAIL", ok ? "" : ": ", ok ? "" : (err.empty() ? "read" : err.c_str()));
+        } else {
+            printf("ok   draft vocab: a read error (not run: this C library does not open a directory)\n");
+        }
+    }
 
     // random corruption of the valid file: anything may happen except a crash (sanitizers catch out-of-bounds reads)
     std::mt19937_64 rng(1234);
