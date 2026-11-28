@@ -22,7 +22,9 @@ toolchain) and `QUICKSTART.txt`. They need:
 - **Driver:** one that supports CUDA 13.2 (`nvidia-smi` shows "CUDA Version: 13.2" or higher). The CUDA runtime is
   linked into the engine; nothing else from CUDA is needed.
 - **CPU:** x86-64 with AVX2 (llama.cpp's libraries in the packages use it).
-- **Python** 3.10+ with `pip install -r requirements.txt`, for the server.
+- **Python** 3.10+ with the packages of `requirements.txt`, for the server, and `huggingface_hub` for the `hf` command
+  that downloads the model: in a virtual environment, as in the [quick start](../README.md#quick-start) (Ubuntu 24.04
+  and Debian 12 refuse a `pip install` into the system Python).
 - **Linux:** x86-64 with glibc 2.38 or newer and GCC 13's libstdc++ (built on Ubuntu 24.04: Ubuntu 24.04, Debian 13,
   Fedora 39 and newer qualify). Under WSL2 the Windows driver provides CUDA.
 - **Windows:** 10 / 11 x64. The Visual C++ runtime is included.
@@ -45,7 +47,7 @@ Anything but OK means the file is not the one released: download it again. The p
 The packages are made with `scripts/package_release.sh` (after `make`, against a llama.cpp built CPU-only and without
 `-march=native`, its source paths mapped so that its libraries do not name your folders: in the llama.cpp folder,
 `cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
--DGGML_OPENMP=OFF -DLLAMA_CURL=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
+-DGGML_OPENMP=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
 "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"`; it needs `patchelf`, which re-points the binaries at their own
 folder, and refuses a package in which a file names your home folder, this tree or the llama.cpp tree) and
 `scripts\package_release.ps1` (after `build.ps1`; it bundles the Visual C++ runtime from Visual Studio 2022's
@@ -73,9 +75,11 @@ file when they share it); upload it with the packages.
   kept until the server exits. The token embedding table also stays in page-locked host memory instead of VRAM.
 - **llama.cpp v1.0.0** (b12359), built next to this repository (`../llama.cpp`). The engine uses its tokenizer (libllama, loaded
   for the vocabulary only); the image library uses libmtmd as its fallback encoder, and the reference tools use both.
-- **Python 3.10+** with jinja2 3.1.6 or later (`requirements.txt`) for the server; pytest for the tests. With an older
+- **Python 3.10+** with jinja2 3.1.6 or later (`requirements.txt`) for the server; pytest for the tests (and for all of
+  them [below](#checking-a-build): ffmpeg, numpy, a C++ compiler and the `openai` / `anthropic` SDKs). With an older
   jinja2 the server starts but warns: its sandbox, which runs the GGUF's chat template, has known escapes. `pip install
-  -r requirements.txt` does not upgrade one already installed: `pip install -U "jinja2>=3.1.6"`.
+  -r requirements.txt` does not upgrade one already installed: `pip install -U "jinja2>=3.1.6"` (in the virtual
+  environment; a system Python under PEP 668, as Ubuntu's, refuses both).
 - **CPU for the fast image encoder:** x86-64 with AVX2 + FMA (x86-64-v3: Zen 2+, Haswell+). The encoder is compiled for
   it in its own object, so the library still loads on older CPUs, which then use libmtmd.
 - **ffmpeg** for video input only (optional): on `PATH`, named by `MK_FFMPEG` / `--ffmpeg`, or the one bundled with
@@ -85,11 +89,18 @@ file when they share it); upload it with the packages.
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout v1.0.0
-cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=ON
-cmake --build ../llama.cpp/build -j
+cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF
+cmake --build ../llama.cpp/build --target llama mtmd -j4
 make -j2        # qwen38_mk (CLI), libqwen38mk.so (server), tools/, libqwen38vision.so
-pip install -r requirements.txt
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_hub
 ```
+
+- **llama.cpp:** a CPU-only build of libllama and libmtmd is enough: the engine uses only its tokenizer and, for
+  images, libmtmd's CPU encoder. `-DGGML_CUDA=ON` (and all its targets) only makes `tools/llama_ref`'s and
+  `tools/vision_ref`'s reference runs use the GPU.
+- **Python:** the virtual environment holds the server's packages (Ubuntu 24.04 and Debian 12 refuse a `pip install`
+  into the system Python; there `python3 -m venv` needs `sudo apt install python3-venv`); the launchers take it as
+  `MK_PYTHON=$PWD/.venv/bin/python scripts/serve.sh`.
 
 What `make` builds:
 - `qwen38_mk`: the command-line engine (benchmarks, accuracy checks, `--ids`).
@@ -131,12 +142,15 @@ this repository:
 
 ```powershell
 git clone https://github.com/ggml-org/llama.cpp ..\llama.cpp; git -C ..\llama.cpp checkout v1.0.0
-cmake -S ..\llama.cpp -B ..\llama.cpp\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
+cmake -S ..\llama.cpp -B ..\llama.cpp\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF
 cmake --build ..\llama.cpp\build --target llama mtmd
-.\build.ps1 -Cuda "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"   # the default is $env:CUDA_PATH
-python -m venv .venv; .venv\Scripts\pip install -r requirements.txt
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Cuda "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"   # the default is $env:CUDA_PATH
+python -m venv .venv; .venv\Scripts\pip install -r requirements.txt huggingface_hub
 ```
 
+- **`build.ps1`** runs through `powershell -ExecutionPolicy Bypass -File` because Windows' default execution policy
+  (Restricted) refuses scripts; under a policy that allows local scripts (`Set-ExecutionPolicy -Scope CurrentUser
+  RemoteSigned`, for a git clone) `.\build.ps1` runs as it is.
 - **llama.cpp:** a CPU-only build is enough here: the engine uses only its tokenizer and, for images, libmtmd.
 - **What `build.ps1` builds:** `qwen38mk.dll` (the server's engine), `qwen38_mk.exe` (CLI), `qwen38vision.dll` and
   `tools\*.exe`, with the Makefile's nvcc flags and `MKFLAGS`. It writes `ptxas.log` and copies llama.cpp's DLLs next
@@ -174,6 +188,8 @@ tensor's type and shape at load.
 ```sh
 hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
 ```
+
+`hf` is `huggingface_hub`'s command: `.venv/bin/hf` (Windows `.venv\Scripts\hf`) in the virtual environment above.
 
 | file | status |
 |---|---|
@@ -240,18 +256,22 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   `MK_EXACT`'s form bit for bit whether split or not and whether the chunk runs whole or in pieces; its `HASH` lines let
   `scripts/gate.sh --ref` compare its outputs with the reference build's. Each exits 1 on a failure.
 - **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
-  3.11 and 3.12). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
+  3.11 and 3.12). A test whose tool is missing skips (ffmpeg, numpy, a C++ compiler, the `openai` / `anthropic` SDKs,
+  a POSIX shell for the scripts' stubs); the CI installs them all and sets `MK_TESTS_NO_SKIP=1`, under which a skip
+  fails (`tests/conftest.py`). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
 - **Weight layouts:** `tests/test_quant_layouts.py` (in the same run; it needs numpy and a C++ compiler on PATH, else it
-  skips) checks the eight weight types without a GPU: the loader's repacks and the wv re-layout, compiled from
-  `loader.cu` / `wv_host.cuh` themselves, and numpy transcriptions of the kernels' readers (`rows_*`, `wv.cuh`'s loads,
-  the device re-layout) give ggml's integer, scale and min for every element of random blocks. When a transcribed
-  kernel function changes, its check fails until its model in the test is updated.
+  skips, all but the check that the transcribed kernel functions are unchanged) checks the eight weight types without a
+  GPU: the loader's repacks and the wv re-layout, compiled from `loader.cu` / `wv_host.cuh` themselves, and numpy
+  transcriptions of the kernels' readers (`rows_*`, `wv.cuh`'s loads, the device re-layout) give ggml's integer, scale
+  and min for every element of random blocks. When a transcribed kernel function changes, its check fails until its
+  model in the test is updated.
 - **GGUF parser:** `make tests/gguf_fuzz && tests/gguf_fuzz` feeds `gguf.h` malformed and randomly corrupted files under
   AddressSanitizer and UBSan (CPU only, Linux; the CI runs it as the `gguf-fuzz` job).
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
   `python scripts\exactness.py -m <gguf>`) checks the README's [exact output](../README.md#exact-output) claims on the
   GPU: greedy ids identical at 0, 4 and 7 drafts and without the MTP
-  layer, over up to 2,048 tokens at no drafts and 7, and under five draft policies; the exact-reuse state digest and ids
+  layer, over up to 2,048 tokens at no drafts and 7, and under eleven draft policies (the default and ten `MK_POLICY`
+  settings); the exact-reuse state digest and ids
   independent of the prefill chunk size; a warm server's follow-up, edited and sampled replies equal to a fresh server's,
   at 32k and at ~100k with the launchers' settings; parked conversations, a side request and resumed sessions equal to a
   fresh server's; a follow-up at ~255k on preset F; and with `--agents 1` a prompt fed in slot prefill chunks of 100
