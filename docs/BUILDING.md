@@ -47,7 +47,7 @@ Anything but OK means the file is not the one released: download it again. The p
 The packages are made with `scripts/package_release.sh` (after `make`, against a llama.cpp built CPU-only and without
 `-march=native`, its source paths mapped so that its libraries do not name your folders: in the llama.cpp folder,
 `cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
--DGGML_OPENMP=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
+-DGGML_OPENMP=OFF -DLLAMA_CURL=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
 "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"`; it needs `patchelf`, which re-points the binaries at their own
 folder, and refuses a package in which a file names your home folder, this tree or the llama.cpp tree) and
 `scripts\package_release.ps1` (after `build.ps1`; it bundles the Visual C++ runtime from Visual Studio 2022's
