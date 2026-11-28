@@ -9,6 +9,8 @@ the full license texts.
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) v1.0.0 (b12359): libllama (tokenizer), libmtmd (image library), ggml | `llama` / `ggml*` / `mtmd` libraries | MIT (`licenses/llama.cpp-LICENSE`, plus the files of its `licenses/` folder) |
 | stb_image (Sean Barrett), compiled into libmtmd and the vision library | `mtmd` and `qwen38vision` libraries | MIT or public domain (`licenses/stb_image-LICENSE`) |
 | miniaudio (David Reid), compiled into libmtmd | `mtmd` library | public domain or MIT No Attribution (`licenses/miniaudio-LICENSE`) |
+| subprocess.h (sheredom), compiled into libmtmd (its video helper) | `mtmd` library | public domain (the Unlicense) |
+| llamafile's tinyBLAS (`sgemm.cpp`, Mozilla Foundation), compiled into ggml's CPU library | `ggml-cpu` library | MIT (`licenses/llamafile-sgemm-LICENSE`) |
 | NVIDIA CUDA runtime (`cudart_static`), linked into the engine | `qwen38mk.dll` / `libqwen38mk.so`, `qwen38_mk(.exe)` | NVIDIA CUDA Toolkit End User License Agreement, https://docs.nvidia.com/cuda/eula/ |
 | Microsoft Visual C++ runtime (`msvcp140`, `vcruntime140`, `vcruntime140_1`, `vcomp140`), Windows package only | next to the executables | Microsoft Visual Studio license terms (redistributable code) |
 

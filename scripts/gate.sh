@@ -4,9 +4,10 @@
 #   scripts/gate.sh -m <gguf> --ref DIR      run every check, and every output must equal DIR's
 #   scripts/gate.sh -m <gguf>                run every check against the build itself only
 # Each check prints ok / FAIL / skip; the exit status is 1 if any failed (2: bad arguments, a stale build, or an --out
-# holding a recorded reference). A reference is kept only if all its checks passed (its MANIFEST says PASS), and it
-# holds for the GPU, driver and model files it was recorded with: the token ids of a sampled run or a KL report are not
-# portable to another GPU. The MANIFEST keeps the MK_* environment the gate inherited; --ref fails on another one.
+# holding a recorded reference, or files but no earlier gate run's). A reference is kept only if all its checks passed
+# (its MANIFEST says PASS), and it holds for the GPU, driver and model files it was recorded with: the token ids of a
+# sampled run or a KL report are not portable to another GPU. The MANIFEST keeps the MK_* environment the gate
+# inherited; --ref fails on another one.
 # Options: --out DIR (default gate-out; --record writes to its DIR), --legs LIST (default: all, see LEGS), --model2 <gguf>
 # (a second model: one more greedy run and the 4-slot checks), --kld-ref FILE (tools/llama_ref's reference: the kld leg),
 # --capi FILE (default scripts/capi_checks.py) and --capi-cases "CASE ..." (default: the script's own), --python PY (with
@@ -54,7 +55,7 @@ for l in $LEGS; do [[ " $LEGS_ALL " == *" $l "* ]] || die "unknown leg $l (legs:
 BIN=$REPO/qwen38_mk; LIB=$REPO/libqwen38mk.so; DV=$REPO/draft_vocab_32k.bin
 [ -x "$BIN" ] && [ -f "$LIB" ] || die "build qwen38_mk and libqwen38mk.so first (make)"
 stale=$(find "$REPO" -maxdepth 1 \( -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' \) \( -newer "$BIN" -o -newer "$LIB" \) | head -3)
-[ -z "$stale" ] || die "the binaries are older than $(echo $stale | xargs -n1 basename | tr '\n' ' ')- run make"
+[ -z "$stale" ] || die "the binaries are older than $(printf '%s\n' "$stale" | sed 's|.*/||' | tr '\n' ' ')- run make"
 if [ -n "$REC" ]; then
     O=$REC
     [ ! -e "$O" ] || [ -z "$(ls -A "$O")" ] || die "$O is not empty: a reference is recorded into a new directory"
@@ -66,9 +67,15 @@ fi
 mkdir -p "$O" && O=$(cd "$O" && pwd)
 [ "$O" != "$REF" ] || die "--out is the reference directory"
 [ ! -e "$O/MANIFEST" ] || die "$O holds a recorded reference (MANIFEST): give --out another directory"
+# (the legs' folders of --out are deleted below: only in an earlier gate run's directory, or a new one)
+[ -z "$(ls -A "$O")" ] || [ -e "$O/gate.log" ] || [ -e "$O/MANIFEST.run" ] ||
+    die "$O is not empty and holds no gate run (gate.log): give --out a new directory"
 for l in $LEGS_ALL; do rm -rf "${O:?}/$l"; done
 rm -f "$O/gate.log" "$O/MANIFEST.run"
 exec > >(tee "$O/gate.log") 2>&1
+# (at the end the gate waits for tee, at most 5 s: the log is complete and its last lines come before the prompt)
+TEE=$!
+trap 'exec >&- 2>&-; for _ in $(seq 50); do kill -0 "$TEE" 2>/dev/null || break; sleep 0.1; done' EXIT
 
 # a model file's identity without reading 17 GB: size and the SHA-256 of its first and last 16 MiB
 fid() { echo "$(basename "$1") $(stat -c %s "$1") $({ head -c 16M "$1"; tail -c 16M "$1"; } | sha256sum | cut -c1-16)"; }
@@ -106,6 +113,8 @@ if [ -n "$REF" ]; then
     if [ -z "$b" ]; then echo "   NOTE: the reference has no env: line (its MK_* environment is unknown)"
     elif [ "$b" != "env:$mkenv" ]; then b=${b#env:}; ENV_DIFF="here {${mkenv# }}, the reference {${b# }}"; fi
 fi
+mknames=$(compgen -e | LC_ALL=C sort | grep -E '^(MK_|CAPI_)' | grep -vx -e MK_MODEL -e MK_API_KEY | tr '\n' ' ')
+[ -n "$REF" ] || [ -z "$mknames" ] || echo "   NOTE: the legs run with the inherited ${mknames}(compared with a reference only with --ref)"
 
 NOK=0; NFAIL=0; NSKIP=0; FAILED=
 ok() { echo "ok   $*"; NOK=$((NOK + 1)); }
@@ -154,7 +163,7 @@ leg_exactness() {
 # MK_EXACT=1 with a prefill cap below two staging slots (256) against the default cap: the same state digest and ids, on
 # each cache (--kv q8: left to auto, this small a context picks fp16 and never reaches the q8 exact branch)
 leg_pfcap() {
-    local d=$O/pfcap c k kv
+    local d=$O/pfcap c k kv pe
     head -c 9000 "$REPO/bench/suite/prompts/pf38k.txt" | head -n -1 > "$d/prompt.txt" # (whole lines)
     for k in q8 D F; do
         case $k in
@@ -163,8 +172,8 @@ leg_pfcap() {
             F) kv=("MK_KV=K*=5r,V*=5" MK_KV_WIN=2048) ;;
         esac
         for c in default 256; do
-            if [ $c = default ]; then e=(); else e=(MK_PF_CAP=$c); fi
-            env "${e[@]}" ${kv[@]+"${kv[@]}"} MK_EXACT=1 timeout -s KILL "$TO" "$BIN" -m "$MODEL" -c 8192 --kv q8 -f "$d/prompt.txt" --raw -n 32 --ids --digest \
+            if [ $c = default ]; then pe=(); else pe=("MK_PF_CAP=$c"); fi
+            env "${pe[@]}" ${kv[@]+"${kv[@]}"} MK_EXACT=1 timeout -s KILL "$TO" "$BIN" -m "$MODEL" -c 8192 --kv q8 -f "$d/prompt.txt" --raw -n 32 --ids --digest \
                 > "$d/${k}_cap_$c.out" 2> "$d/${k}_cap_$c.err" < /dev/null || { fail "pfcap $k: cap $c exit $? (pfcap/${k}_cap_$c.err)"; return; }
             grep -h 'state digest' "$d/${k}_cap_$c.err" > "$d/${k}_cap_$c.digest"
         done
@@ -224,7 +233,7 @@ leg_tinv() {
             for k in 0 4 7; do echo "-f '$d/prompt_p$i.txt' -d $k -o '$d/${mi}p${i}_d$k'" >> "$d/${mi}jobs.txt"; done
         done
         run "$BIN" -m "$mf" -n 512 --kv q8 -c 8192 --draft-vocab "$DV" --ids --quiet --batch "$d/${mi}jobs.txt" > "$d/${mi}batch.out" \
-            2> "$d/${mi}batch.err" || { fail "tinv ${mi%_}: exit $? (tinv/${mi}batch.err)"; continue; }
+            2> "$d/${mi}batch.err" || { fail "tinv${mi:+ ${mi%_}}: exit $? (tinv/${mi}batch.err)"; continue; }
         for i in 0 1 2 3; do
             local p=$d/${mi}p$i nd=
             for k in 0 4 7; do grep '^IDS:' "${p}_d$k.out" > "${p}_d$k.ids" 2>/dev/null; done
@@ -257,9 +266,9 @@ leg_slots() {
         local k=$1 e=$2 m=$3 mode=exact n=$4
         [ "$4" = stagger ] && mode=stagger && n=4
         shift 4
-        if sb "$k" "$e" "$m" $mode --n $n --draft 7 "$@"; then
-            ok "slots $k: $(grep -c IDENTICAL "$d/$k.out") IDENTICAL$(grep -ho ', prefilled in .*' "$d/$k.out" | head -1)"
-        else fail "slots $k: $(grep -h RESULT "$d/$k.out") (slots/$k.out)"; fi
+        if ! sb "$k" "$e" "$m" $mode --n $n --draft 7 "$@"; then fail "slots $k: $(grep -h RESULT "$d/$k.out") (slots/$k.out)"
+        elif ! grep -q IDENTICAL "$d/$k.out"; then fail "slots $k: no IDENTICAL line: nothing compared (slots/$k.out)"
+        else ok "slots $k: $(grep -c IDENTICAL "$d/$k.out") IDENTICAL$(grep -ho ', prefilled in .*' "$d/$k.out" | head -1)"; fi
     }
     same_as_solo exact4 "" "$MODEL" 4
     same_as_solo exact2 "" "$MODEL" 2
@@ -295,7 +304,7 @@ leg_capi() {
     else fail "capi: no PASS line (capi/capi.log)"; fi
     [ -n "$REF" ] || return 0
     if ! grep -q '^legs:.*\bcapi\b' "$REF/MANIFEST" || [ ! -f "$REF/capi/capi.log" ]; then skip "capi reference: NOTE: no capi.log recorded"; return; fi
-    local c v here lost= gone=
+    local c v here lost='' gone=''
     while read -r c v; do
         [ "$v" = PASS ] || continue
         here=$(sed -n "s/^-- $c: \([A-Z]*\).*/\1/p" "$l" | head -1)
@@ -319,7 +328,7 @@ leg_kld() {
         env "$@" timeout -s KILL "$TO" "$BIN" -m "$MODEL" --kld "$KLD_REF" --score-path mixed --kv q8 > "$d/$k.out" 2> "$d/$k.err" < /dev/null \
             || { fail "${k/_/ }: exit $? (kld/$k.err)"; return 1; }
         local top kl
-        top=$(sed -n 's/^top token agrees .*(\([0-9.]*\)%).*/\1/p' "$d/$k.out"); kl=$(sed -n 's/^KL(ref.* mean \([0-9.]*\) .*/\1/p' "$d/$k.out")
+        top=$(sed -n 's/^top token agrees .*(\([0-9.]*\)%).*/\1/p' "$d/$k.out"); kl=$(sed -n 's/^KL(ref || this) *mean \([0-9.eE+-]*\) .*/\1/p' "$d/$k.out")
         if [ -n "$top" ] && [ -n "$kl" ] && awk -v t="$top" -v l="$kl" -v mt="$KLD_MIN_TOP" -v ml="$KLD_MAX_KL" 'BEGIN { exit !(t >= mt && l <= ml) }'; then
             ok "${k/_/ }: top token agrees $top% / mean KL $kl (bounds >= $KLD_MIN_TOP% / <= $KLD_MAX_KL)"
         else

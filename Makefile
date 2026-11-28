@@ -1,16 +1,28 @@
 LLAMA ?= ../llama.cpp
 NVCC ?= /usr/local/cuda/bin/nvcc
-# the first GPU's architecture (sm_86 RTX 30, sm_89 RTX 40, sm_120 RTX 50); sm_86 if nvidia-smi is missing
-ARCH ?= $(or $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '. '),86)
-ARCH := sm_$(patsubst sm_%,%,$(ARCH))
+# the first GPU's architecture (sm_86 RTX 30, sm_89 RTX 40, sm_120 RTX 50); sm_86 if nvidia-smi is missing or reports no
+# number. ARCH=89 and ARCH=sm_89 both work, on the command line as in the environment.
+ARCH ?= $(or $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '. ' | grep -xE '[0-9]+'),86)
+override ARCH := sm_$(patsubst sm_%,%,$(ARCH))
 # the engine's extra -D flags: none for the served build; debug / experiment builds, e.g. MKFLAGS=-DMK_SPEC_LOG=1; the
 # opt-in builds in development: MKFLAGS=-DMK_MAXD=16 (the deep pass), -DMK_ATT_I8=1 (int8 decode attention),
 # -DMK_L2_TUNE=1 (the L2 prefetch budgets from the environment).
 # ptxas peaks at ~21 GiB of RAM (~26 GiB with -DMK_ATT_I8=1).
 MKFLAGS ?=
+# RELEASE=1: the packages' build (scripts/package_release.sh refuses any other), machine code for ARCH only. The default
+# build also holds the device code as PTX, which the driver would compile for a GPU without machine code (the loader
+# refuses such a GPU first), and -lineinfo's line tables for profiling (ncu's source view); both name the build tree's
+# files. A release build's machine code must equal the default build's (cuobjdump -sass of both).
+ifeq ($(RELEASE),1)
+NVARCH = -gencode arch=compute_$(patsubst sm_%,%,$(ARCH)),code=$(ARCH)
+LINKARCH = $(NVARCH)
+else
+NVARCH = -arch=$(ARCH) -lineinfo
+LINKARCH = -arch=$(ARCH)
+endif
 # ptxas / host options as single tokens (-Xptxas=a,b): ccache does not know that nvcc's -Xptxas takes the next word, so
 # with "-Xptxas -v" it moves -v out of its pair and its `nvcc -E` fails ("Unknown option '-fPIC'"): no caching at all.
-NVFLAGS = -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg,-v -Xcompiler=-fPIC $(MKFLAGS)
+NVFLAGS = -O3 -std=c++17 $(NVARCH) -Xptxas=-dlcm=cg,-v -Xcompiler=-fPIC $(MKFLAGS)
 # With NVCC="ccache nvcc": depend mode (keys = the whole command line + the -MD header list). ccache's default fallback
 # hashes `nvcc -E`, which is only the device-side preprocessing, without the -D flags: a -D that changes only host-side
 # code (#ifndef __CUDA_ARCH__, e.g. in the CUDA headers) would get the other build's object back. No effect without ccache.
@@ -27,9 +39,10 @@ all: qwen38_mk libqwen38mk.so tools/vocab_freq tools/llama_ref $(if $(wildcard $
 
 # CPU vision encoder (no CUDA, no GPU memory) for server/mk_server.py --mmproj: vision/mk_vision.cpp (C API, image
 # decoding, libmtmd backend) + on x86-64 vision/vit_cpu.cpp (the AVX2 / FMA backend, compiled for x86-64-v3 in its
-# own object so that the library still loads on older CPUs, which then use libmtmd; -ffp-contract=off keeps the
-# preprocessing's arithmetic exactly llama.cpp's). Built when llama.cpp's build has libmtmd (LLAMA_BUILD_TOOLS, its
-# default); `make vision` builds it explicitly.
+# own object so that the library still loads on older CPUs, which then use libmtmd; -mtune=znver3 only schedules its
+# instructions for Zen 3, any x86-64-v3 CPU runs them; -ffp-contract=off keeps the preprocessing's arithmetic exactly
+# llama.cpp's). Built when llama.cpp's build has libmtmd (LLAMA_BUILD_TOOLS, its default); `make vision` builds it
+# explicitly.
 vision: libqwen38vision.so tools/mkv_cli tools/vision_ref
 VISION_INC = -I$(LLAMA)/include -I$(LLAMA)/ggml/include -I$(LLAMA)/tools/mtmd -I$(LLAMA)/vendor $(LLAMA_MAP)
 VISION_LIBS = -L$(LLAMA)/build/bin -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,$(abspath $(LLAMA)/build/bin)
@@ -62,6 +75,9 @@ tools/vision_ref: tools/vision_ref.cpp logit_stats.h
 # the engine's compile flags, rewritten only when they change: another MKFLAGS or ARCH rebuilds the engine's objects
 build/nvflags: FORCE
 	@mkdir -p build
+	@v=$$($(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\),.*/\1 \2/p'); set -- $$v; \
+		[ $$# != 2 ] || [ $$1 -gt 13 ] || { [ $$1 = 13 ] && [ $$2 -ge 2 ]; } || \
+		echo "warning: $(NVCC) is CUDA $$1.$$2; the engine is built and tested with CUDA 13.2 (docs/BUILDING.md)" >&2
 	@echo '$(NVCC) $(NVFLAGS)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
@@ -78,20 +94,20 @@ $(HOST_OBJ): %.o: %.cu $(HOST_HDR) build/nvflags
 	$(NVCC) $(NVFLAGS) -I$(LLAMA)/ggml/include -MD -MF $@.d -c $< -o $@
 
 qwen38_mk: qwen38_mk.o $(HOST_OBJ) main.cu logit_stats.h
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -I$(LLAMA)/include -I$(LLAMA)/ggml/include main.cu qwen38_mk.o $(HOST_OBJ) \
+	$(NVCC) -O3 -std=c++17 $(LINKARCH) -I$(LLAMA)/include -I$(LLAMA)/ggml/include main.cu qwen38_mk.o $(HOST_OBJ) \
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
 
 # the build's commit and engine flags (capi.cpp mk_build_info, the server's /props); rewritten only when they change
 build/mk_build_info.h: FORCE
 	@mkdir -p build
 	@printf '#define MK_BUILD_COMMIT "%s"\n#define MK_BUILD_FLAGS "%s"\n' \
-		"$$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)$$(git diff --quiet HEAD -- 2>/dev/null || echo -dirty)" \
+		"$$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)$$(git rev-parse -q --verify HEAD > /dev/null 2>&1 && ! git diff --quiet HEAD -- 2>/dev/null && echo -dirty)" \
 		"$(strip $(MKFLAGS))" > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # engine + tokenizer as a shared library with a C API (capi.cpp), used by server/mk_server.py
 libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp qwen38_mk.h build/mk_build_info.h
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp qwen38_mk.o $(HOST_OBJ) \
+	$(NVCC) -O3 -std=c++17 $(LINKARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp qwen38_mk.o $(HOST_OBJ) \
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
 
 tools/vocab_freq: tools/vocab_freq.cpp
@@ -171,3 +187,5 @@ clean:
 		bench/wvgemm_bench bench/dattn_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv
 
 .PHONY: all vision clean exactness check gate FORCE
+# a recipe that fails after writing to its target leaves no half-made file that the next make would take as built
+.DELETE_ON_ERROR:
