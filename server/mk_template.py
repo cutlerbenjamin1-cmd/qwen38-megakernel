@@ -106,10 +106,13 @@ class Prompt(str):
     media = None
 
 
+PLANE16 = re.compile("[\U00100000-\U0010FFFF]")
+
+
 def free_private_use(text):
     """the plane 16 private-use characters text does not contain, highest first; nothing is scanned before the first one
     is asked for, and then text once (a text holding them all must not cost one scan per candidate)"""
-    used = set(text)
+    used = set(PLANE16.findall(text))  # (the only characters asked about: a regex scan, not a set of every character)
     for c in range(0x10FFFD, 0xFFFFF, -1):
         if chr(c) not in used:
             yield chr(c)
@@ -186,7 +189,10 @@ class LiteralTemplate:
             return text
         back = {ord(p): t for t, p in found.items()}
         lit = self.template.render(**marked)
-        if lit.translate(back) != text:
+        # (the texts put back by a regex over the placeholders: lit holds plane 16 characters, and str.translate of such a
+        # string takes a per-character path ~100 times slower)
+        put = re.compile("[" + "".join(map(re.escape, found.values())) + "]")
+        if put.sub(lambda m: back[ord(m.group())], lit) != text:
             if not self.warned:
                 self.warned = True
                 log("special-token text in a request's content: the chat template renders it differently once marked, so "
