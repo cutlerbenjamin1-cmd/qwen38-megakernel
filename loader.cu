@@ -390,9 +390,11 @@ const float * MKEngine::Impl::up_f32(const std::string & name, size_t expect) {
 }
 
 Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
-    Src t = want(name, to < 0 ? (int) src_of(name).get(name).type : to);
-    if (!shape2(t.ne, (uint64_t) K, (uint64_t) N))
-        throw std::runtime_error(name + " has shape " + gguf::shape_str(t.ne) + ", expected " + gguf::shape_str({(uint64_t) K, (uint64_t) N}));
+    // the shape first: want() converts the whole tensor by the dims the file declares (want() keeps them)
+    const gguf::Tensor & ft = src_of(name).get(name);
+    if (!shape2(ft.ne, (uint64_t) K, (uint64_t) N))
+        throw std::runtime_error(name + " has shape " + gguf::shape_str(ft.ne) + ", expected " + gguf::shape_str({(uint64_t) K, (uint64_t) N}));
+    Src t = want(name, to < 0 ? (int) ft.type : to);
     Mat m{};
     m.K = K;
     m.N = N;
@@ -985,15 +987,15 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 L.abd = reinterpret_cast<const __half *>(dput<uint16_t>(ds, nd, &S));
                 L.ab = nullptr;
             } else {
-            // alpha/beta projections in fp32 with the attn_norm weight folded in
+            // alpha/beta projections in fp32 with the attn_norm weight folded in (the shape before want()'s conversion)
+            if (!shape2(raw_a.ne, D, NVH) || !shape2(raw_b.ne, D, NVH))
+                throw std::runtime_error(blk(i, "ssm_alpha/beta.weight") + " bad shape");
             const Src ta = want(blk(i, "ssm_alpha.weight"), T_F32);
             const Src tb = want(blk(i, "ssm_beta.weight"), T_F32);
             const auto & tn = tget(blk(i, "attn_norm.weight"));
             // read below as raw floats, so anything but F32 would be reinterpreted silently
             need(blk(i, "ssm_alpha.weight"), (int) ta.type, {T_F32});
             need(blk(i, "ssm_beta.weight"), (int) tb.type, {T_F32});
-            if (!shape2(ta.ne, D, NVH) || !shape2(tb.ne, D, NVH))
-                throw std::runtime_error(blk(i, "ssm_alpha/beta.weight") + " bad shape");
             HSet & S = hset();
             const size_t nab = (size_t) 2 * NVH * D;
             float * ab = reinterpret_cast<float *>(S.q.get(nab * 4));
