@@ -55,7 +55,7 @@ Tested: 2.1.306. Route: `POST /v1/messages` (streamed, `?beta=true`) and
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8080          # no /v1
 export ANTHROPIC_API_KEY=sk-local                        # any value (or the server's --api-key)
 export ANTHROPIC_MODEL=Qwen3.8-27B-UD-Q4_K_XL.gguf
-export ANTHROPIC_SMALL_FAST_MODEL=$ANTHROPIC_MODEL
+export ANTHROPIC_SMALL_FAST_MODEL=$ANTHROPIC_MODEL       # older versions (deprecated: the HAIKU one replaces it)
 export ANTHROPIC_DEFAULT_HAIKU_MODEL=$ANTHROPIC_MODEL
 export ANTHROPIC_DEFAULT_SONNET_MODEL=$ANTHROPIC_MODEL
 export ANTHROPIC_DEFAULT_OPUS_MODEL=$ANTHROPIC_MODEL
@@ -378,6 +378,10 @@ Open WebUI's backend, not to the server, so no CORS setting is needed.
 - **Needed:** the connection under Admin > Settings > Connections > OpenAI: `http://127.0.0.1:8080/v1`, any key.
   `OPENAI_API_BASE_URL` in the environment only counts on Open WebUI's first start; afterwards every setting lives in
   its database.
+- **In Docker** (Open WebUI's image): `127.0.0.1` inside the container is the container itself. With Docker Desktop the
+  host is `http://host.docker.internal:8080/v1`, and the server needs `MK_ALLOW_HOSTS=host.docker.internal` (a host
+  name that is not localhost or an IP address gets a 403). With Docker on Linux use the bridge's address, e.g.
+  `http://172.17.0.1:8080/v1`, with the server listening there (`MK_HOST=172.17.0.1`, or `0.0.0.0` and an `MK_API_KEY`).
 - **Recommended, task settings** (Admin > Settings > Interface): task model parameters `{"reasoning_effort": "none"}`
   (follow-up suggestions think 1-2k tokens otherwise), and title / tags templates that quote only the end of the chat:
   the default templates with `{{MESSAGES:END:2|middletruncate:1500}}` (title) and
