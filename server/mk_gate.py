@@ -65,7 +65,7 @@ class Gate:
     on this machine, file: pages) get a 403, including the simple requests (a text/plain POST) a page may send without a
     preflight. Requests without an Origin are not from a web page (curl, the SDKs, agents) and are answered. An
     admitted origin gets CORS headers (GatedHandler).
-    API key (--api-key): every request but a GET of /health and CORS preflights must carry it (authorized)."""
+    API key (--api-key): every request but a GET / HEAD of /health and CORS preflights must carry it (authorized)."""
 
     def __init__(self, host="127.0.0.1", allow_hosts=(), cors_origins=(), api_key=None):
         self.api_key = api_key.encode() if api_key else None

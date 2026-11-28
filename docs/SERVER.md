@@ -507,7 +507,7 @@ prompt got its first token after 13.1 s while the other request decoded at 13.4 
 | `POST /v1/responses` (also `/responses`) | OpenAI Responses API, stateless, streamed or not |
 | `POST /v1/messages/count_tokens`, `/v1/responses/input_tokens`, `/v1/chat/completions/input_tokens` | the prompt's token count (`input_tokens`), without generating; a request its generation route refuses before rendering (unsupported fields, wrong types) is a 400 here too (sampling values and `max_tokens` are checked when generating) |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | llama-server's: token ids, text, the rendered prompt |
-| `GET /health` (also `/v1/health`) | 503 `Loading model` until the model is loaded, then 200 `{"status": "ok"}` |
+| `GET /health` (also `/v1/health`) | 503 `Loading model` until the model is loaded, then 200 `{"status": "ok"}`; a `HEAD` of it (or of any GET route) the same without the body |
 | `GET /v1/models` (also `/models`) | the one model, with llama-server's `meta` (`n_ctx`, file size, `n_embd`) |
 | `GET /props` | llama-server's fields plus an `engine` block ([Monitoring](#monitoring)) |
 | `GET /slots` | one slot, `is_processing` (`?fail_on_no_slot=1`: 503 while busy); with `--agents`, every slot and its state |
@@ -999,13 +999,13 @@ the rest:
 The server is meant for one machine or a trusted LAN. It checks an API key only when given one; what it always checks
 is that a web page you happen to open cannot use it.
 
-- **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET /health` and CORS preflights
-  must carry the key, as `Authorization: Bearer KEY` (the OpenAI clients' `api_key`) or `x-api-key: KEY` (the Anthropic
-  clients'); others get a 401 with `WWW-Authenticate: Bearer` (llama-server's error shape; Anthropic's on
-  `/v1/messages`) before the body is read. Prefer the environment variable: an option shows in the process list. Over
-  plain HTTP the key crosses the network in clear text: beyond a trusted LAN, put a TLS reverse proxy in front. A server
-  listening on anything but a loopback address without a key says so in a warning at startup: anyone who can reach the
-  port can use the model and read its replies.
+- **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET` / `HEAD` of `/health` and
+  CORS preflights must carry the key, as `Authorization: Bearer KEY` (the OpenAI clients' `api_key`) or `x-api-key: KEY`
+  (the Anthropic clients'); others get a 401 with `WWW-Authenticate: Bearer` (llama-server's error shape; Anthropic's on
+  `/v1/messages`, the Responses API's on `/v1/responses`) before the body is read. Prefer the environment variable: an
+  option shows in the process list. Over plain HTTP the key crosses the network in clear text: beyond a trusted LAN, put
+  a TLS reverse proxy in front. A server listening on anything but a loopback address without a key says so in a
+  warning at startup: anyone who can reach the port can use the model and read its replies.
 
 - **Host names (DNS rebinding):** a request whose `Host` is not `localhost`, an IP address, the `--host` name or an
   `--allow-host` name (any port; repeatable or comma-separated, env `MK_ALLOW_HOSTS`) gets a 403 naming the option. A

@@ -100,7 +100,8 @@ def make_handler(srv):
                 self.send_header("Connection", "close")
                 self.close_connection = True
             self.end_headers()
-            self._timed_write(data)
+            if self.command != "HEAD":
+                self._timed_write(data)
 
         def _body_length(self):
             """(the request body's length, or "chunked", None), or (None, (status, message)) when it is not acceptable:
@@ -222,7 +223,12 @@ def make_handler(srv):
             for k, v in headers:
                 self.send_header(k, v)
             self.end_headers()
-            self._timed_write(data)
+            if self.command != "HEAD":
+                self._timed_write(data)
+
+        def do_HEAD(self):
+            """a GET's answer without its body, as llama-server's (a monitor's HEAD /health: free of the key too)"""
+            self.do_GET()
 
         def do_GET(self):
             path, _, query = self.path.partition("?")
@@ -920,7 +926,8 @@ def make_loading_handler():
             self.send_header("Connection", "close")
             self.close_connection = True
             self.end_headers()
-            self.wfile.write(data)
+            if self.command != "HEAD":
+                self.wfile.write(data)
 
         def handle_expect_100(self):
             if self.admit():

@@ -1367,6 +1367,35 @@ class TransportTests(_GateCase):
         self.assertNotIn(b"Python", out)
         self.assertEqual(srv.eng.calls, [])
 
+    def test_head_is_a_get_without_its_body(self) -> None:
+        # (HEAD /health was free of the key but a 501 once the model was loaded: a monitor saw it unhealthy)
+        _, http_ = self.gated(api_key="k")
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
+        self.addCleanup(c.close)
+        for path, key in (("/health", None), ("/v1/health", None), ("/v1/models", "k"), ("/props", "k"), ("/nope", "k")):
+            h = {"x-api-key": key} if key else {}
+            c.request("GET", path, headers=h)
+            r = c.getresponse()
+            body = r.read()
+            c.request("HEAD", path, headers=h)  # (the same connection: no stray body bytes after a HEAD's head)
+            hr = c.getresponse()
+            self.assertEqual((hr.status, hr.read()), (r.status, b""), path)
+            self.assertEqual(hr.getheader("Content-Type"), r.getheader("Content-Type"), path)
+            if path != "/props":  # (its uptime and counters move)
+                self.assertEqual(int(hr.getheader("Content-Length")), len(body), path)
+        # refused or while loading: the head alone, too
+        out = http_.raw(b"HEAD /props HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.1 401 "), out[:100])
+        self.assertTrue(out.endswith(b"\r\n\r\n"), out[-100:])
+        httpd = self.mk.HTTPServer(("127.0.0.1", 0), self.mk.make_loading_handler())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        loading = types.SimpleNamespace(port=httpd.server_address[1])
+        out = base._Http.raw(loading, b"HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.1 503 "), out[:100])
+        self.assertTrue(out.endswith(b"\r\n\r\n"), out[-100:])
+
 
 # === special-token text in message content ===
 class _VocabEngine(base._ScriptEngine):
