@@ -615,8 +615,8 @@ void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8
         if (!p.dtab) {
             void * d = nullptr;
             CK(cudaMalloc(&d, p.tab.size() * 4));
+            wv_tabs.push_back(d); // (before the copy: a table whose copy fails is freed with the others)
             CK(cudaMemcpy(d, p.tab.data(), p.tab.size() * 4, cudaMemcpyHostToDevice));
-            wv_tabs.push_back(d);
             p.dtab = static_cast<const uint32_t *>(d);
         }
     }
@@ -916,6 +916,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     CK(cudaEventCreateWithFlags(&wd_ev, cudaEventDisableTiming));
     if (const char * w = getenv("MK_WATCHDOG")) wd_limit = atof(w);
     if (const char * w = getenv("MK_WATCHDOG_SPIN")) wd_spin_s = atof(w);
+    // (NaN: a wait would never time out, or never sleep)
+    if (std::isnan(wd_limit)) throw std::runtime_error(std::string("MK_WATCHDOG=") + getenv("MK_WATCHDOG") + ": seconds (0: plain waits)");
+    if (std::isnan(wd_spin_s))
+        throw std::runtime_error(std::string("MK_WATCHDOG_SPIN=") + getenv("MK_WATCHDOG_SPIN") + ": seconds (0: the waits sleep from the start)");
     upl.wd_s = wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; // (the weight upload: as the prefill chunks)
     if (const char * f = getenv("MK_FAULT")) {
         const std::string s = f;
@@ -981,6 +985,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             needq(blk(i, "attn_qkv.weight"), L.qkv.type);
             needq(blk(i, "attn_gate.weight"), L.gate.type);
             needq(blk(i, "ssm_out.weight"), L.sout.type);
+            file.get(blk(i, "ssm_conv1d.weight"), {4, (uint64_t) QKV}); // (the shape: 4 taps per channel, not only their count)
             L.conv = up_f32(blk(i, "ssm_conv1d.weight"), 4 * QKV);
             L.dt = up_f32(blk(i, "ssm_dt.bias"), NVH);
             L.A = up_f32(blk(i, "ssm_a"), NVH);
@@ -1210,7 +1215,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // MK_K8 bit 1 (prefill, exact): pk_ab2 on a second stream; its other bits are ignored
     if (const char * e = getenv("MK_K8")) {
         k8_ab = (atoi(e) & 1) != 0;
-        if ((atoi(e) & 6) != 6) fprintf(stderr, "[mk] warning: MK_K8=%s: bits 2 and 4 are built in, only bit 1 is read\n", e);
+        if (atoi(e) & ~1) fprintf(stderr, "[mk] warning: MK_K8=%s: bits 2 and 4 are built in, only bit 1 is read\n", e);
     }
     if (mk_verbose()) fprintf(stderr, "[mk] stock2: K8 bit 1 %d\n", (int) k8_ab);
     // former environment variables (docs/CONFIGURATION.md): only their served forms are in the build
@@ -1371,9 +1376,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                     throw std::runtime_error("MK_KV: expected 4..8 or 4r..8r in " + tok);
                 const bool rot = md.size() == 2;
                 const bool all = sl.empty() || sl == "*";
-                char * end = nullptr;
+                char * end = nullptr; // (digits only: strtol alone also takes blanks and a sign)
                 const long slot = all ? -1 : strtol(sl.c_str(), &end, 10);
-                if (!all && (*end || slot < 0 || slot >= N_ATT_SLOTS))
+                if (!all && (*end || sl.find_first_not_of("0123456789") != std::string::npos || slot < 0 || slot >= N_ATT_SLOTS))
                     throw std::runtime_error("MK_KV: bad slot in " + tok + " (0.." + std::to_string(N_ATT_SLOTS - 1) + " or *)");
                 for (int w = 0; w < 2; w++)
                     if (tok[0] == '*' || tok[0] == "KV"[w])
@@ -1659,14 +1664,15 @@ std::string MKEngine::Impl::kv_label() const {
     const auto add = [](std::string & s, const std::string & b) {
         if (("/" + s + "/").find("/" + b + "/") == std::string::npos) s += (s.empty() ? "" : "/") + b;
     };
-    bool low = false;
+    bool low = false, ring = false; // (ring: a window ring exists; MK_KV_WIN makes them for the low-bit sides only)
     for (int sl = 0; sl < kv_slots; sl++) {
         add(k, std::to_string(hb.kvb[0][sl]) + (hb.kvr[sl] ? "r" : ""));
         add(v, std::to_string(hb.kvb[1][sl]) + (hb.kvrv[sl] ? "r" : ""));
         low |= hb.kvb[0][sl] != 8 || hb.kvb[1][sl] != 8 || hb.kvr[sl] || hb.kvrv[sl];
+        ring |= hb.kvrp[0][sl] != nullptr || hb.kvrp[1][sl] != nullptr;
     }
     if (!low) return "q8_0";
-    return "MK_KV K " + k + " V " + v + (hb.kvwin > 0 ? " + q8_0 window" : "");
+    return "MK_KV K " + k + " V " + v + (hb.kvwin > 0 && ring ? " + q8_0 window" : "");
 }
 
 void MKEngine::Impl::load_report(double pf_wait, size_t pf_bytes) {

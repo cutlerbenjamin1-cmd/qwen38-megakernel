@@ -5,8 +5,9 @@
 // (<condition_variable>, <memory>, <mutex>: included by mk_shared.cuh at file scope; this header sits inside namespace mk)
 
 // A persistent thread pool for parallel_rows: the loader calls it ~1000 times, too often to spawn
-// hardware_concurrency() threads per call. One job at a time; a call while the pool is busy (another thread's job, or a
-// call from inside a job) spawns threads of its own. Rows go out in chunks from a shared counter (every
+// hardware_concurrency() threads per call. One job at a time; a call while another thread's job runs spawns threads of
+// its own. No job calls parallel_rows: the calling thread runs rows too, and a try_lock of the job mutex it holds is
+// undefined (std::mutex). Rows go out in chunks from a shared counter (every
 // row's work is independent; nothing depends on which thread runs it). MK_LOAD_POOL=0: spawn per call.
 class RowPool {
   public:
