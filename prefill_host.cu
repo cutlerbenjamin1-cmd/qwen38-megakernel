@@ -132,11 +132,18 @@ void MKEngine::Impl::pf_init() {
     mkl::pk_attn2_occupancy(&occ);
     a2_slots = nsm * occ;
     // MK_ATTN_S8 (q8 cache): 1 = int8 Q K^T, Q scales per 32-dim block (pk_attn9); 2 = per row; 0 = off (pk_attn2)
-    if (const char * e = getenv("MK_ATTN_S8")) attn_s8 = atoi(e);
+    if (const char * e = getenv("MK_ATTN_S8")) {
+        if (strcmp(e, "0") && strcmp(e, "1") && strcmp(e, "2")) throw std::runtime_error("MK_ATTN_S8: 0, 1 or 2");
+        attn_s8 = atoi(e);
+    }
     if (attn_s8) {
         int occ8 = 0;
         mkl::pk_attn8_occupancy(&occ8);
-        if (occ8 != occ) attn_s8 = 0; // the split plan assumes pk_attn2's residency
+        if (occ8 != occ) { // the split plan assumes pk_attn2's residency
+            fprintf(stderr, "[mk] prefill attention: pk_attn9 runs %d blocks per SM here, pk_attn2 %d, which the split plan "
+                            "assumes: MK_ATTN_S8 %d -> 0 (fp16 Q K^T, slower)\n", occ8, occ, attn_s8);
+            attn_s8 = 0;
+        }
     }
     // MK_EXACT: pk_attn9's EXA form (absolute key segments of MK_EXACT_SEG positions, default 4096); other prefill
     // attention kernels run unsplit (one online softmax per row over absolute tiles)
