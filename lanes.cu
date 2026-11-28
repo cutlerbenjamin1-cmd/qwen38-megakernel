@@ -289,7 +289,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         rope = dalloc<float2>(rt.size(), false);
         CK(cudaMemcpy(rope, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
     }
-    const int nck = getenv("MK_SLOT_CK") ? std::max(1, atoi(getenv("MK_SLOT_CK"))) : 2;
+    const int nck = getenv("MK_SLOT_CK") ? std::max(1, std::min(64, atoi(getenv("MK_SLOT_CK")))) : 2; // (1-64, as MK_CK_SLOTS)
     lanes.resize(n);
     for (int k = 0; k < n; k++) {
         Lane & l = lanes[k];

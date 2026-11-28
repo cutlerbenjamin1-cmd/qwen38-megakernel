@@ -161,7 +161,7 @@ void MKEngine::Impl::book_set(const Book & k) {
 }
 
 void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
-    if (dv_in.empty()) return;
+    if (dv_in.empty() || dv_frozen) return; // (parallel slots: the base list for every sequence, as in dv_add)
     dv_truncate(dv_base);
     for (size_t i = dv_base; i < ids.size(); i++) {
         dv_in[ids[i]] = 1;
