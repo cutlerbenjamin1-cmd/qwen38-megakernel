@@ -741,7 +741,9 @@ With `--mmproj <mmproj GGUF>` (projector `qwen3vl_merger`, e.g. Unsloth's `mmpro
 they find it) the server accepts OpenAI `image_url` parts, Anthropic `image` blocks and Responses `input_image` parts,
 base64 only (`data:` URLs; Anthropic's base64 source; no remote URLs), and `/props` reports `modalities.vision`. The
 vision tower runs on the CPU, so the encoder takes no GPU memory (an image's tokens take KV cache positions, as text
-does).
+does). Host memory of the cpu backend with Qwen3.8-27B's tower: ~1.85 GB for its weights (widened to fp32 from the
+mmproj's BF16), up to ~1.1 GB of encoder scratch for a 4,096-token image (kept for the next encode), and ~20 KB per
+token of every cached image's rows.
 
 ```sh
 IMG=$(base64 -w0 photo.jpg)
