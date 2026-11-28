@@ -681,6 +681,8 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     // Per tile (kv_src): the slot's main buffer (K q8 or q4..q7, expanded to int8 in its stage by kv_tile_expand during the
     // previous tile; V q8 or q4..q7, converted to fp16 by a9_cv) or, with MK_KV_WIN, the q8 ring for tiles at positions
     // >= wsr. kbt(it) / vbt(it) = the K / V format of tile it.
+    // (without MK_EXACT every row takes the chunk end's window start: the chunk's first rows keep up to T fewer of their
+    // latest positions at 8 bits than their own window, CONFIGURATION.md's window section)
     const int wsr = kv_ws(cP.wsrow ? pmax + 1 : n0 + T), wsm = kv_wsm(wsr); // (MK_EXACT: per query tile, see PBufs)
     const KvFmt kf = kv_fmt(slot); // per-slot formats once; per tile one compare of the tile index (kv_ring_tile)
     const int itr_k = kv_ring_tile(kf.kr, wsr, 0, A2_K), itr_v = kv_ring_tile(kf.vr, wsr, 0, A2_K);
@@ -713,6 +715,9 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     const int itm = min(itr_k, itr_v), itf = min(itm, (pmax + 1) / A2_K);
     constexpr bool A9_HK = VB != 0 && (KB != 0 || !KLOW); // compile-time main formats
     constexpr int A9_NSL = (KB && VB) ? 2 : 3;
+    // (every chunk of a tile has a slot: the compile-time formats' chunks, at most q8 / q8's for the run-time ones)
+    static_assert(A2_K * (2 * (KB && VB ? (KLOW ? KB : 8) : 8) + 2 * (KB && VB ? VB : 8) + 2) <= A9_NSL * A2_NT,
+                  "pk_attn9: a tile has more 16-B copy chunks than the fast copy plan's A9_NSL per thread");
     const char * cps[A9_NSL];
     int cpi[A9_NSL];
     unsigned cpd[A9_NSL];

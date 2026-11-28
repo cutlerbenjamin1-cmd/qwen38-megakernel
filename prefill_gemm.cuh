@@ -678,6 +678,8 @@ __global__ void __launch_bounds__(256, 1)
     HU hu;
     ha.init(tid, W, W2, row0, sbbs);
     if constexpr (MIX) hu.init(tid, Wu, nullptr, row0, sbbs + SBBA);
+    // (X rows tok0 .. tok0 + NB - 1 are read for every token tile, also past ntok in the last one: their columns are
+    // computed and dropped, so X must have the rows up to ntok rounded up to NB)
     const __half * xsrc[XIT];
     unsigned xdst[XIT];
 #pragma unroll
