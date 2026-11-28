@@ -16,8 +16,8 @@
 #                       requests for other names get a 403 (DNS rebinding)
 #   MK_CORS_ORIGINS     web origins whose pages may call the server (comma-separated, e.g. http://localhost:5173):
 #                       requests from pages of other origins get a 403
-#   MK_API_KEY          require this key on every request but GET / HEAD /health (clients send it as their API key);
-#                       default none
+#   MK_API_KEY          require this key on every request but a GET or HEAD of /health (/v1/health) and an OPTIONS (CORS
+#                       preflight); clients send it as their API key; default none
 #   MK_DRAFT            MTP drafts per cycle (default 7)
 #   MK_EXACT_REUSE=0    turn exact reuse off: a reused prompt then appends the previous reply instead of re-prefilling it
 #                       (faster follow-up turns, but not bit-identical to the same request sent fresh)
@@ -31,7 +31,7 @@
 #                       for another conversation parks the cached one, and it comes back bit for bit with its next request
 #   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off): denser ones re-read less
 #                       after an edit of a long prompt (the pool holds MK_CK_SLOTS of them, default 8)
-#   MK_PF_CAP           prefill chunk tokens (default 2048; 1024 above 96k context: 0.34 GB less VRAM, prefill ~0.2-0.45% slower)
+#   MK_PF_CAP           prefill chunk tokens (default 2048; 1024 above 96k context: ~0.26 GB less VRAM, prefill ~0.2-0.45% slower)
 #   MK_KV, MK_KV_WIN    low-bit KV cache (opt-in), preset D: MK_KV='K*=6,V*=5' MK_KV_WIN=2048 (6-bit K, 5-bit V, the
 #                       recent window at 8 bits: ~1.1 GB less VRAM at 120k, up to 262,144 tokens on 24 GB; near-lossless,
 #                       see README; the other presets: docs/CONFIGURATION.md)

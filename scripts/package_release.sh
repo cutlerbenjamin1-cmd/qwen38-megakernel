@@ -110,10 +110,11 @@ EOF
 cat > "$STAGE/QUICKSTART.txt" << 'EOF'
 qwen38-megakernel: Qwen3.8-27B on one 24 GB NVIDIA GPU, with an OpenAI / Anthropic / OpenAI Responses compatible server.
 
-1. Python 3.10+:   pip install -r requirements.txt
-2. The model:      pip install huggingface_hub
-                   hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
-3. Run:            scripts/serve.sh                     # http://127.0.0.1:8080, 120k context
+1. Python 3.10+:   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_hub
+                   (Debian / Ubuntu: sudo apt install python3-venv first)
+2. The model:      .venv/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
+3. Run:            export MK_PYTHON=$PWD/.venv/bin/python   # the venv's Python, for the lines below
+                   scripts/serve.sh                     # http://127.0.0.1:8080, 120k context
                    scripts/serve.sh 8080 64000          # port, context
                    MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 262144   # the full 262k context (preset D)
                    MK_MODEL=/path/to/model.gguf scripts/serve.sh
