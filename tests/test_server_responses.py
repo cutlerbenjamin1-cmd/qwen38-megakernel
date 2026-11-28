@@ -353,6 +353,45 @@ class ResponsesHttpTests(_HttpCase):
         self.assertIn("two tools are named 't7'", o["error"]["message"])
         self.assertEqual((srv.counters()["requests_bad"], srv.counters()["requests_failed"]), (1, 0))
 
+    def test_inflated_reasoning_counts_toward_the_in_flight_budget(self) -> None:
+        # (encrypted_content is inflated before the engine's lock, and on the count route without it: what it inflates to
+        # is charged to MK_MAX_INFLIGHT_MB with the body, so requests waiting for the engine cannot each hold a whole
+        # context's worth of reasoning; the plain template leaves the reasoning out of the prompt)
+        _, http_ = self.serve(_ScriptEngine(_pieces("ok")))
+        mib = 1 << 20
+        budget = http_.httpd.bodies = self.mk.BodyBudget(4 * mib)
+        user = {"type": "message", "role": "user", "content": "hi"}
+        item = {"type": "reasoning", "summary": [], "encrypted_content": self.mk.reasoning_seal("z" * (5 * mib))}
+        body = json.dumps({"input": [user, item, user], "stream": False}).encode()
+
+        def post(path):
+            c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=20)
+            c.request("POST", path, body, {"Content-Type": "application/json"})
+            r = c.getresponse()
+            out = (r.status, r.getheader("Retry-After"), json.loads(r.read()))
+            c.close()
+            return out
+
+        def settled(n):  # (released in do_POST's finally, after the reply is written)
+            end = time.monotonic() + 5
+            while budget.used != n and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertEqual(budget.used, n)
+        self.assertTrue(budget.charge(2 * mib))  # (another request's body)
+        for path in ("/v1/responses", "/v1/responses/input_tokens"):
+            status, retry, o = post(path)
+            self.assertEqual((status, retry, o["error"]["type"]), (503, "5", "unavailable_error"), o)
+            self.assertIn("MK_MAX_INFLIGHT_MB", o["error"]["message"])
+            settled(2 * mib)
+        budget.release(2 * mib)
+        # alone, a request gets its reasoning past the budget (it is bounded by REASONING_MAX_BYTES itself)
+        status, _, o = post("/v1/responses")
+        self.assertEqual((status, o["status"]), (200, "completed"), o)
+        settled(0)
+        status, _, o = post("/v1/responses/input_tokens")
+        self.assertEqual((status, o["object"]), (200, "response.input_tokens"), o)
+        settled(0)
+
     def test_non_streamed_response(self) -> None:
         srv, http_ = self.serve_unsloth(_pieces(self.REPLY))
         body = _codex(CODEX_INPUT, stream=False)

@@ -21,6 +21,11 @@ class ClientGone(Exception):
     """the client closed its connection: the request stops, nothing is sent"""
 
 
+class Overloaded(Exception):
+    """what a request holds does not fit the server's memory budget (MK_MAX_INFLIGHT_MB) now: a 503 with Retry-After,
+    as a body that does not fit"""
+
+
 # a client that is gone: closed, reset, or stalled past MK_TIMEOUT_S (a socket timeout is not a ConnectionError)
 DISCONNECTS = (ConnectionError, TimeoutError)
 
