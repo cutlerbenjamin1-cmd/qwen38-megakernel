@@ -2,6 +2,7 @@
 //   mkv_cli -m model.gguf --mmproj mmproj.gguf [-t threads] [--min-tokens N] [--max-tokens N] [--fa -1|0|1] [-r reps]
 //           [--backend auto|cpu|mtmd] [-o out_prefix] image...
 // -o: rows of image i -> <out_prefix>.<i>.f32 ([nx * ny][n_embd] little-endian fp32, raster order)
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +17,12 @@ static std::vector<unsigned char> read_file(const char * path) {
     FILE * f = fopen(path, "rb");
     if (!f) return b;
     fseek(f, 0, SEEK_END);
-    b.resize((size_t) ftell(f));
+    const long n = ftell(f); // (-1 on an error; where long is 32-bit, past 2 GB: the library takes at most 2 GB)
+    if (n <= 0) {
+        fclose(f);
+        return b;
+    }
+    b.resize((size_t) n);
     fseek(f, 0, SEEK_SET);
     if (fread(b.data(), 1, b.size(), f) != b.size()) b.clear();
     fclose(f);
@@ -43,11 +49,21 @@ int main(int argc, char ** argv) {
         else if (a == "--min-tokens") p.min_tokens = atoi(next());
         else if (a == "--max-tokens") p.max_tokens = atoi(next());
         else if (a == "--fa") p.flash_attn = atoi(next());
-        else if (a == "-r") reps = atoi(next());
+        else if (a == "-r") {
+            reps = atoi(next());
+            if (reps < 1) {
+                fprintf(stderr, "-r must be at least 1\n");
+                return 1;
+            }
+        }
         else if (a == "-o") out = next();
         else if (a == "-v") p.verbose = 1;
         else if (a == "--backend") {
             const std::string b = next();
+            if (b != "auto" && b != "cpu" && b != "mtmd") {
+                fprintf(stderr, "--backend: auto, cpu or mtmd, not %s\n", b.c_str());
+                return 1;
+            }
             p.backend = b == "cpu" ? MKV_BACKEND_CPU : b == "mtmd" ? MKV_BACKEND_MTMD : MKV_BACKEND_AUTO;
         }
         else imgs.push_back(argv[i]);
