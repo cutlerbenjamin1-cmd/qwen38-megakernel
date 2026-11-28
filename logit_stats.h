@@ -53,6 +53,10 @@ template <class F> void par_rows(int n, F f) {
     for (auto & t : th) t.join();
 }
 
+// a < b with a NaN above every number (NaNs equal to each other): a strict weak ordering for std::sort / nth_element
+// whatever the values, `<` itself for numbers
+inline bool nan_last(float a, float b) { return a < b || (std::isnan(b) && !std::isnan(a)); }
+
 // argmax (lowest id on ties) and log sum exp of a logits row
 inline int row_lse(const float * l, int nv, double & lse) {
     int top = 0;
@@ -70,7 +74,12 @@ inline void make_rec(const float * l, int nv, int next, Rec & r) {
     static thread_local std::vector<int> idx;
     idx.resize(nv);
     std::iota(idx.begin(), idx.end(), 0);
-    const auto above = [l](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); };
+    // descending logit, the lower id first on ties; a NaN logit below every number (a strict weak ordering)
+    const auto above = [l](int a, int b) {
+        if (l[a] > l[b]) return true;
+        if (l[a] < l[b]) return false;
+        return std::isnan(l[a]) != std::isnan(l[b]) ? std::isnan(l[b]) : a < b;
+    };
     std::nth_element(idx.begin(), idx.begin() + REF_K, idx.end(), above);
     std::sort(idx.begin(), idx.begin() + REF_K, above);
     double mass = 0;
@@ -112,7 +121,7 @@ inline Cmp compare(const float * l, int nv, int next, const Rec & ref) {
 inline float pct(std::vector<float> & v, double p) {
     if (v.empty()) return 0;
     const size_t k = std::min(v.size() - 1, (size_t) (p * v.size()));
-    std::nth_element(v.begin(), v.begin() + k, v.end());
+    std::nth_element(v.begin(), v.begin() + k, v.end(), nan_last);
     return v[k];
 }
 
@@ -214,7 +223,7 @@ class Session {
         printf("positions          %.0f in %zu sequences\n", n, seqs_.size());
         printf("top token agrees   %.0f / %.0f (%.3f%%)\n", n - miss_.size(), n, 100.0 * (n - miss_.size()) / n);
         printf("KL(ref || this)    mean %.3g  median %.3g  p99 %.3g  max %.3g nats (reference mass outside its top %d: mean %.2g)\n",
-               mean, pct(kld_, 0.5), pct(kld_, 0.99), *std::max_element(kld_.begin(), kld_.end()), REF_K, tail_ / n);
+               mean, pct(kld_, 0.5), pct(kld_, 0.99), *std::max_element(kld_.begin(), kld_.end(), nan_last), REF_K, tail_ / n);
         const double dm = d_ / n, se = std::sqrt(std::max(0.0, d2_ / n - dm * dm) / n);
         printf("perplexity         ref %.4f  this %.4f  (mean log-loss difference %+.2g +- %.1g)\n", std::exp(ref_nll_ / n),
                std::exp(nll_ / n), dm, se);
@@ -230,8 +239,8 @@ class Session {
         }
         printf("mismatches         %zu; reference's lead of its own top token over this engine's: median %.3g  p90 %.3g  max %.3g nats"
                " (> 0.1: %d, > 0.5: %d, > 1: %d)\n",
-               miss_.size(), pct(g, 0.5), pct(g, 0.9), *std::max_element(g.begin(), g.end()), wide[0], wide[1], wide[2]);
-        std::sort(miss_.begin(), miss_.end(), [](const Miss & a, const Miss & b) { return a.c.ref_gap > b.c.ref_gap; });
+               miss_.size(), pct(g, 0.5), pct(g, 0.9), *std::max_element(g.begin(), g.end(), nan_last), wide[0], wide[1], wide[2]);
+        std::sort(miss_.begin(), miss_.end(), [](const Miss & a, const Miss & b) { return nan_last(b.c.ref_gap, a.c.ref_gap); });
         for (size_t k = 0; k < std::min<size_t>(10, miss_.size()); k++) {
             const Miss & m = miss_[k];
             printf("  seq %d pos %d: ref %d %s (lead %.3g)  this %d %s (lead %.3g)\n", m.s, m.pos, m.c.ref_top,
