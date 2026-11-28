@@ -12,15 +12,16 @@ REM   MK_FFMPEG           the ffmpeg executable (or its directory) for video inp
 REM   MK_HOST             listen address (default 127.0.0.1; 0.0.0.0 for other machines on the LAN)
 REM   MK_ALLOW_HOSTS      host names clients use besides localhost, IP addresses and MK_HOST (comma-separated; * = any)
 REM   MK_CORS_ORIGINS     web origins whose pages may call the server (comma-separated; see scripts/serve.sh)
-REM   MK_API_KEY          require this key on every request but /health (clients send it as their API key); default none
+REM   MK_API_KEY          require this key on every request but GET / HEAD /health (clients send it as their API key);
+REM                       default none
 REM   MK_DRAFT            MTP drafts per cycle (default 7)
 REM   MK_EXACT_REUSE=0    turn exact reuse off (see scripts/serve.sh)
 REM   MK_SIDE_MAX         side requests up to this many prompt tokens (default 8192; 0 = off; see scripts/serve.sh)
 REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB; 0 = off; see scripts/serve.sh)
 REM   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off; see scripts/serve.sh)
 REM   MK_PF_CAP           prefill chunk tokens (default 2048; 1024 above 96k context; 512 above 240k with your own MK_KV)
-REM   MK_KV, MK_KV_WIN    low-bit KV cache, preset D': set MK_KV=K*=6,V*=5,*16=8 and MK_KV_WIN=2048; above 240k
-REM                       context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
+REM   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: set MK_KV=K*=6,V*=5 and MK_KV_WIN=2048 (docs/CONFIGURATION.md: the
+REM                       others); above 240k context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
 REM   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
 REM   MK_WATCHDOG_SPIN=0  the engine's waits for the GPU sleep instead of spinning: frees the CPU core they hold at
 REM                       100% while it generates, for ~1% fewer tok/s on Windows (docs/CONFIGURATION.md)
@@ -33,7 +34,8 @@ REM   MK_CHAT_TEMPLATE_KWARGS  defaults under every request's chat_template_kwar
 REM   MK_TEMP, MK_TOP_P, MK_TOP_K, MK_MIN_P  sampling of a request that sends none (--temp / --top-p / --top-k / --min-p;
 REM                       defaults 1.0 / 0.95 / 20 / 0); values a request sends win
 REM   MK_CONTENT_SPECIALS special-token text inside messages: text (default) or parse (as llama-server; see scripts/serve.sh)
-REM   MK_REASONING_FORMAT auto (default: the thinking as reasoning_content), none (left in the content), deepseek-legacy
+REM   MK_REASONING_FORMAT auto (default) or deepseek (the thinking as reasoning_content), none (left in the content),
+REM                       deepseek-legacy
 REM   MK_MAX_BODY_MB, MK_MAX_IMAGES, MK_IMAGE_MAX_PIXELS, MK_MAX_VIDEO_FRAMES
 REM                       request limits: body size (default 128 MB), images per request (32), pixels per image
 REM                       (100,000,000; checked before decoding), video frames per request (256)
@@ -55,19 +57,33 @@ if not defined MK_MODEL set "MK_MODEL=%USERPROFILE%\models\Qwen3.8-27B-UD-Q4_K_X
 if not defined MK_PYTHON set "MK_PYTHON=python"
 if not defined MK_HOST set "MK_HOST=127.0.0.1"
 if not defined MK_DRAFT set "MK_DRAFT=7"
-REM (the leading 1: for /f skips a line that starts with its eol character)
-for /f "delims=0123456789" %%A in ("1%PORT%%CTX%%MK_DRAFT%") do (
-    echo the port, the context and MK_DRAFT must be whole numbers: "%PORT%" "%CTX%" "%MK_DRAFT%"
+REM (the leading 1: for /f skips a line that starts with its eol character; delayed expansion: a value's own quotes and
+REM operators are only text)
+setlocal EnableDelayedExpansion
+set "NUM=1!PORT!!CTX!!MK_DRAFT!"
+set "NUM=!NUM:"=x!"
+for /f "delims=0123456789" %%A in ("!NUM!") do (
+    echo the port, the context and MK_DRAFT must be whole numbers: "!PORT!" "!CTX!" "!MK_DRAFT!"
     exit /b 2
 )
+endlocal
+REM (a leading 0 would make the comparisons below read the context as octal)
+for /f "tokens=* delims=0" %%A in ("%CTX%") do set "CTX=%%A"
+if not defined CTX set "CTX=0"
 REM cmd runs a bare "python" from the current folder before PATH: a name without a folder is looked up on PATH here
+REM (:findpy), with .exe unless it ends in one of PATHEXT's extensions
 set "PYB=1"
 if not "%MK_PYTHON:\=%"=="%MK_PYTHON%" set "PYB="
 if not "%MK_PYTHON:/=%"=="%MK_PYTHON%" set "PYB="
 if not "%MK_PYTHON::=%"=="%MK_PYTHON%" set "PYB="
 set "PYN=%MK_PYTHON%"
-if defined PYB for %%P in ("%MK_PYTHON%") do if "%%~xP"=="" set "PYN=%%~P.exe"
-if defined PYB for %%P in ("%PYN%") do set "MK_PYTHON=%%~$PATH:P"
+set "PXT=%PATHEXT%"
+if not defined PXT set "PXT=.COM;.EXE;.BAT;.CMD"
+if defined PYB for %%P in ("%MK_PYTHON%") do (
+    set "PYN=%%~P.exe"
+    for %%X in (%PXT:;= %) do if /i "%%~xP"=="%%X" set "PYN=%%~P"
+)
+if defined PYB call :findpy
 if not defined MK_PYTHON (
     echo no "%PYN%" on PATH: install Python 3.10+ or set MK_PYTHON to its full path
     exit /b 1
@@ -144,3 +160,28 @@ type "%MK_CONSOLE_LOG%"
 del "%MK_CONSOLE_LOG%"
 echo [mk-server] the server ended without closing its console (exit code %MK_RC%): its log is above
 exit /b %MK_RC%
+
+REM MK_PYTHON: PYN in the first absolute PATH folder that holds it. cmd's own search (for's ~$PATH: modifier) takes an
+REM empty or relative PATH entry as the current folder; a PATH of over 6,000 characters (too long for the walk's line;
+REM over 8,191 cmd expands it as empty) gets that search all the same
+:findpy
+set "MK_PYTHON="
+if not defined PATH exit /b 0
+set "PL=%PATH:~6000,1%"
+if defined PL goto :findpy_cmd
+set "PW=%PATH:"=%"
+if not defined PW goto :findpy_cmd
+for %%D in ("%PW:;=" "%") do if not defined MK_PYTHON call :onpath "%%~D"
+exit /b 0
+:findpy_cmd
+for %%P in ("%PYN%") do set "MK_PYTHON=%%~$PATH:P"
+exit /b 0
+
+REM the argument: a PATH folder; MK_PYTHON becomes its PYN if it is absolute (X:\..., X:/... or \\...) and holds one
+:onpath
+set "PD=%~1"
+if not defined PD exit /b 0
+if not "%PD:~1,2%"==":\" if not "%PD:~1,2%"==":/" if not "%PD:~0,2%"=="\\" exit /b 0
+if not "%PD:~-1%"=="\" if not "%PD:~-1%"=="/" set "PD=%PD%\"
+if exist "%PD%%PYN%" if not exist "%PD%%PYN%\" set "MK_PYTHON=%PD%%PYN%"
+exit /b 0
