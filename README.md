@@ -31,7 +31,7 @@ drafts, with the q8_0 KV cache and with [preset F](#the-full-262k-context-on-24-
 | decode at 38k context | 66.1 tok/s | **129.3 tok/s** (2.0x) | **112.8 tok/s** (1.7x) |
 | decode at 101.6k context | 55.2 tok/s | **117.5 tok/s** (2.1x) | **124.8 tok/s** (2.3x) |
 | read a 101.6k-token prompt | 95.6 s | **67.4 s** (1.4x) | **69.8 s** (1.4x) |
-| first token, short prompt | 140 ms | **61 ms** (2.3x) | **61 ms** (2.3x) |
+| first token, short prompt (the server's `prompt_ms`) | 140 ms | **61 ms** (2.3x) | **61 ms** (2.3x) |
 | edit an earlier message in an 11.7k-token chat | 303 ms | **69 ms** (4.4x) | **72 ms** (4.2x) |
 | 282 benchmark questions (GSM8K, MMLU-Pro, ARC-C, MATH-500, HumanEval, NIAH, LongBench v2) | 229 right, 2,537 s | **230 right, 1,544 s** (1.6x) | **229 right, 1,580 s** (1.6x) |
 | VRAM, idle at 120k context | 23.1 GiB | **21.4 GiB** | **20.1 GiB** |

@@ -46,7 +46,7 @@ fastest.
 | sampled decode, thinking on (8 runs) | 73.2 tok/s | 148.8 tok/s | 149.1 tok/s |
 | decode at 38k / 101.6k context | 66.1 / 55.2 tok/s | 129.3 / 117.5 tok/s | 112.8 / 124.8 tok/s |
 | read a 101.6k-token prompt from scratch | 95.6 s | 67.4 s | 69.8 s |
-| first token, short prompt | 140 ms | 61 ms | 61 ms |
+| first token, short prompt (the server's `prompt_ms`) | 140 ms | 61 ms | 61 ms |
 | follow-up turn in an 11.8k-token chat, prompt time | 258 ms | 170 ms | 177 ms |
 | 282 benchmark questions: right, total time | 229, 2,537 s | 230, 1,544 s | 229, 1,580 s |
 | VRAM, idle server at 120k context | 23.1 GiB | 21.4 GiB | 20.1 GiB |
@@ -94,7 +94,7 @@ Preset D was not run in this session; its last full run is [2026-11-06](#2026-11
 | read an 11.6k-token prompt | 7.66 s | 5.74 s | 5.84 s |
 | read a 38k-token prompt | 27.6 s | 21.9 s | 22.6 s |
 | read a 101.6k-token prompt from scratch | 95.6 s | 67.4 s | 69.8 s |
-| first token, short prompt | 140 ms | 61 ms | 61 ms |
+| first token, short prompt (the server's `prompt_ms`) | 140 ms | 61 ms | 61 ms |
 | follow-up turn in an 11.8k-token chat, prompt time | 258 ms | 170 ms | 177 ms |
 | edit an earlier message in an 11.7k-token chat, prompt time | 303 ms | 69 ms | 72 ms |
 | edit the end of a 9.1k-token system prompt, prompt time | 879 ms | 82 ms | 92 ms |
@@ -176,7 +176,7 @@ chunk 1,024), driven by [bench/suite](../bench/suite/README.md) in one session. 
 | read an 11.6k-token prompt | 5.74 s | 5.84 s |
 | read a 38k-token prompt | 21.9 s | 22.6 s |
 | read a 101.6k-token prompt from scratch | 67.4 s | 69.8 s |
-| first token, short prompt | 61 ms | 61 ms |
+| first token, short prompt (the server's `prompt_ms`) | 61 ms | 61 ms |
 | follow-up turn in an 11.8k-token chat, prompt time | 170 ms | 177 ms |
 | edit an earlier message in an 11.7k-token chat, prompt time | 69 ms | 72 ms |
 | edit the end of a 9.1k-token system prompt, prompt time | 82 ms | 92 ms |
@@ -230,7 +230,8 @@ Notes:
 - **Short prompts:** four chat prompts (a Python prime check with doctests, how a hash map works, a 300-word story, a
   Flask-to-FastAPI migration plan): greedy without thinking, 512 tokens each; then sampled with thinking (temperature
   1.0, top_p 0.95, top_k 20) with seeds 11 and 22, up to 768 tokens each. First token: three one-word questions,
-  `max_tokens` 1.
+  `max_tokens` 1; the row is each server's own `timings.prompt_ms` (the client waits longer on both sides: HTTP, the chat
+  template and tokenization come on top).
 - **Long context:** an 11.6k-token excerpt of a 38k-token document with a summary request (greedy, thinking on, 200
   tokens) and a follow-up question; the whole 38k-token document, then a 101.6k-token one, each with a 256-token answer
   (greedy, no thinking). In the main pass the 101.6k prompt reuses the 38k one's prefix; the from-scratch row is the
@@ -254,7 +255,7 @@ ids or the accuracy report.
 | the megakernel's stack frame 2,016 -> 816 bytes (df0d418) | 144 MiB less local memory reserved; speed unchanged at 38k | 2026-10-30 |
 | local memory and spills, frame 816 -> 752 bytes (6f3b257) | ms per cycle -1.55% at 0 drafts, -0.91% at 38k, -1.19% at 101.6k; 4 slots +7.4% tok/s | 2026-10-30 |
 | decode and prefill speedups from Nsight runs, frame 752 -> 704 bytes (03daaa9) | against v2026.11.01: +5.5% tok/s on short prompts, +5.7% at 40.5k, the same tokens | 2026-11-03 |
-| attention kernels for prefill (`pk_attn9`) and for decode on low-bit K / V (3ed5ce5) | sustained, against fbb8efb: preset F's ms per cycle -11.2% at 258k with the default draft gates, -7.5% at 258k with 7 drafts, -4.1% at 101k; prefill against `MK_PFX=64`: F -2.3 / -6.5 / -9.9% and D -2.8 / -6.5 / -10.3% at 40k / 101k / 258k, q8_0 -2.4 / -5.0% at 40k / 101k; the same tokens and saved states | 2026-11-05 |
+| attention kernels for prefill (`pk_attn9`) and for decode on low-bit K / V (3ed5ce5) | sustained, against fbb8efb: preset F's ms per cycle -11.2% at 258k with the default draft gates, -7.5% at 258k with 7 drafts, -4.1% at 101k; prefill against `MK_PFX=64` (pk_attn8, a former option: [CONFIGURATION.md](CONFIGURATION.md#former-environment-variables)): F -2.3 / -6.5 / -9.9% and D -2.8 / -6.5 / -10.3% at 40k / 101k / 258k, q8_0 -2.4 / -5.0% at 40k / 101k; the same tokens and saved states | 2026-11-05 |
 | resid's K2 combine interleaved, the wv phase tops' dealing table, the projection wrappers' loop state rebuilt after each tile call, the D / F T = 8 attention schedule, lm_head<8>'s staged drafts, prefill attention (row sums, copies, exponentials) and two small prefill kernels, PTX-model fences (6f6a3de) | against 1ecb507, interleaved per-barrier minima: ms per cycle -1.43% at 7 drafts on short prompts, -1.14% at 101k (q8_0), -1.95% at 101k (D), -2.19% at 258k (F); sustained at 101k +1.0% tok/s; prefill attention -4.4%, 101k prompt time -1.2%; the same tokens, KL report and saved states | 2026-11-09 |
 
 ### At a 250 W limit
@@ -277,7 +278,7 @@ ran in the same session at 480 W only.
 | read an 11.6k-token prompt | 9.04 s | 5.77 s | +57% | 7.99 s |
 | read a 38k-token prompt | 33.8 s | 22.1 s | +52% | 27.9 s |
 | read a 101.6k-token prompt from scratch | 105.8 s | 68.6 s | +54% | 96.6 s |
-| first token, short prompt | 77 ms | 61 ms | +25% | 142 ms |
+| first token, short prompt (the server's `prompt_ms`) | 77 ms | 61 ms | +25% | 142 ms |
 | follow-up turn in an 11.8k-token chat, prompt time | 233 ms | 170 ms | +37% | 279 ms |
 | edit an earlier message in an 11.7k-token chat, prompt time | 85 ms | 70 ms | +21% | 340 ms |
 | edit the end of a 9.1k-token system prompt, prompt time | 105 ms | 85 ms | +24% | 882 ms |
@@ -402,8 +403,8 @@ session (v2026.11.11, the table above) has no llama-server run, so the last two 
 
 ## KV cache presets
 
-`MK_KV` stores K and V below 8 bits, and `MK_KV_WIN=2048` keeps the most recent 2,048 positions in an 8-bit ring next
-to the low-bit cache (the presets C, D, D', E and F and their syntax:
+`MK_KV` stores K and V below 8 bits, and `MK_KV_WIN=2048` keeps the most recent 2,561 to 3,200 positions in an 8-bit
+ring next to the low-bit cache (the presets C, D, D', E and F and their syntax:
 [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets)). While a whole sequence fits in the window, every attention read
 comes from the 8-bit ring, so preset D's output is q8_0's: its short-prompt accuracy report is byte-identical to
 q8_0's. Preset F stores K rotated, which changes the ring's rows too.
@@ -617,7 +618,8 @@ either.
   - about 2,000 tokens of greedy output (1,874 to 2,048) at no drafts against 7, on q8_0 and on presets D and F past their
     window: identical
     (`scripts/exactness.py`, the long check);
-  - the same essay under five draft policies, from no gates to tight gates: identical to no drafts (the policy check).
+  - the same essay under five draft policies, from no gates to tight gates: identical to no drafts (the policy check of
+    that release; the script's has eleven: [BUILDING.md](BUILDING.md#checking-a-build)).
 - **llama.cpp's greedy output depends on drafting.** Its greedy answers to the 282 questions (b12024, 2026-11-06) differ
   from its own at no drafts on 113 at 4 drafts and 113 at 7; 72 of the 113 at 4 drafts are under 1,000 tokens. It repeats
   itself: a fresh no-draft server gave the first 120 questions' answers back byte for byte, the 73 of them that differ from
@@ -635,8 +637,9 @@ either.
   Tsai, 2026-08-29, [repository](https://github.com/thc1006/qwen3.8-speculative-decoding-rtx3090),
   [archive](https://doi.org/10.5281/zenodo.22149941)) found its output the same from pass to pass but different from
   decoding without drafts in 23 to 25 of 25 prompts by 1,600 tokens.
-- **Sampling keeps the distribution of sampling without drafts.** A draft is accepted with probability p(draft) and a
-  rejected one is resampled from the rest of the distribution. Checked with chi-square and PIT tests; the counter-based
+- **Sampling keeps the distribution of sampling without drafts.** A draft is drawn from the MTP's own sampling
+  distribution q' and accepted with probability min(1, p / q'), and a rejected position is resampled from
+  max(0, p - q') ([ENGINE.md](ENGINE.md#correctness)). Checked with chi-square and PIT tests; the counter-based
   random numbers, keyed by seed and position, were checked with a CPU replica of the loop (396k re-drafted positions)
   and a PIT test on 13,401 re-drafted rows of the engine at 7 drafts (KS p = 0.70; 2026-10-17). Policy settings that
   would bias sampled output are restricted ([ENGINE.md](ENGINE.md#correctness)). These are one-off runs,
@@ -862,7 +865,7 @@ The release v2026.11.05, with the same client and settings as the 2026-11-12 run
 | sampled decode, thinking on (mean / token-weighted) | 73.2 / 68.2 tok/s | 146.9 / 140.2 | 146.4 / 139.8 | 147.4 / 139.1 |
 | decode at 11.6k / 38k / 101.6k context | 73.3 / 66.2 / 55.2 tok/s | 148.6 / 127.8 / 116.4 | 147.5 / 111.6 / 110.6 | 133.9 / 111.3 / 123.2 |
 | read an 11.6k / 38k / 101.6k-token prompt | 7.61 / 27.6 / 95.6 s | 5.77 / 22.0 / 68.5 s | 5.86 / 22.8 / 71.1 s | 5.85 / 22.7 / 70.7 s |
-| first token, short prompt | 117 ms | 61 ms | 62 ms | 61 ms |
+| first token, short prompt (the server's `prompt_ms`) | 117 ms | 61 ms | 62 ms | 61 ms |
 | follow-up turn (11.8k chat) / edit a message / edit the system prompt, prompt time | 248 / 302 / 882 ms | 169 / 69 / 82 ms | 177 / 70 / 93 ms | 178 / 71 / 93 ms |
 | VRAM, whole card, server idle | 22.9 GiB | 21.2 GiB | 20.1 GiB | 19.8 GiB |
 | 282 questions | 229 right, 2,534 s | 230 right, 1,563 s | 230 right, 1,600 s | 229 right, 1,596 s |
@@ -877,8 +880,8 @@ Preset F at 262,144 tokens: the 260,896-token prompt in 279 s, decode at that de
   282 questions, the from-scratch prefill, the 262,144-token run), the scorer and the summary script. The datasets are
   not in this repository: `python -I bench/suite/fetch.py` downloads them and checks every item against the hashes of
   the items these runs used (`bench/suite/items.json`). HumanEval answers are executed only with `score.py
-  --exec-humaneval`. The 2026-11-06 run is the suite as published, and its summary script made the table above;
-  re-scoring the saved 2026-10-20 answers with the suite's scorer gives the same 230 right answers for q8_0 and
+  --exec-humaneval`. The 2026-11-06 and 2026-11-12 runs are the suite as published, and its summary script made their
+  tables; re-scoring the saved 2026-10-20 answers with the suite's scorer gives the same 230 right answers for q8_0 and
   preset D, item for item.
 - **Parallel agents:** the parallel step of [bench/suite](../bench/suite/README.md) (`parallel_client.py`, its context
   fetched by `fetch.py`); without a server, `python3 bench/slots_bench.py <gguf> all` checks the engine's slots against
@@ -887,6 +890,10 @@ Preset F at 262,144 tokens: the 260,896-token prompt in 279 s, decode at that de
   four chat prompts through the CLI; it runs the CLI's default KV cache, so at most 4 drafts); `bench/code_bench.py` and
   `bench/think_bench.py` are upstream's scripts; `bench/*.cu` are kernel microbenchmarks.
 - **Accuracy against llama.cpp:**
+
+  The published numbers' reference is llama.cpp b10246's: `make tools/llama_ref LLAMA=<a b10246 llama.cpp build>`
+  rebuilds it. With the v1.0.0 build next to this repository the reference is v1.0.0's, against which these numbers are
+  not measured. `code.txt` and `prose.txt` stand for the 13 sequences, which are not named here.
 
   ```sh
   make tools/llama_ref
