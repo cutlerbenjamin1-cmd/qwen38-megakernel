@@ -977,7 +977,9 @@ the rest:
   M = C - 17) with the same two fields; on `/v1/responses`, OpenAI's `invalid_request_error` with code
   `context_length_exceeded` and the two fields. Streams get it as the status, before the stream starts.
 - **Disconnects:** before the prefill and before each decode cycle the server checks whether the client closed its
-  connection, and stops. A client that stops reading its reply (streamed or not), or reads it only a little now and
+  connection, and stops. A request waiting for the engine checks every 0.5 s: one whose client left gives its place in
+  the line up and frees its body at once. A client that stops reading its reply (streamed or not), or reads it only a
+  little now and
   then, counts as a disconnect once the reply's writes have waited for it 60 s in all ([Limits](#limits)). During the
   prefill a watcher thread checks every 50 ms and asks the engine to stop at its next prefill chunk (a host flag read
   between chunks of 2,048 tokens, no device sync); the chunk running and the one queued behind it finish, so the engine
