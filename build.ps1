@@ -6,7 +6,7 @@
 # -Llama: llama.cpp built with CMake (BUILD_SHARED_LIBS=ON; default ..\llama.cpp). -Cuda: the CUDA toolkit (default
 # $env:CUDA_PATH). -Arch: e.g. sm_86 (default: the first GPU's compute capability). -Release: the engine's machine code
 # only, as the Makefile's RELEASE=1 (no PTX copy of the device code, no -lineinfo line tables: both name this folder's
-# files), and its source file names without this folder (/d1trimfile).
+# files), and source file names (__FILE__, asserts) without this folder or llama.cpp's (/d1trimfile).
 param(
     [string] $Llama = (Join-Path $PSScriptRoot "..\llama.cpp"),
     [string] $Cuda = $env:CUDA_PATH,
@@ -50,13 +50,14 @@ if ($nvccVer -match "release (\d+)\.(\d+)," -and ([int]$Matches[1] -lt 13 -or ([
 # __FILE__ strings
 $nvArch = if ($Release) { @("-gencode", "arch=compute_$($Arch -replace '^sm_', ''),code=$Arch") } else { @("-arch=$Arch", "-lineinfo") }
 $linkArch = if ($Release) { $nvArch } else { @("-arch=$Arch") }
-$trim = if ($Release) { @("-Xcompiler", "/d1trimfile:$PSScriptRoot") } else { @() }
+$trim = if ($Release) { @("-Xcompiler", "/d1trimfile:$PSScriptRoot", "-Xcompiler", "/d1trimfile:$Llama") } else { @() }
 
 $llInc = @("-I$Llama\include", "-I$Llama\ggml\include")
 $llLib = @("$Llama\build\src\llama.lib", "$Llama\build\ggml\src\ggml-base.lib")
 foreach ($f in $llLib) { if (-not (Test-Path $f)) { throw "missing ${f}: build llama.cpp first (README, Windows)" } }
 $hostFlags = "/EHsc,/MD,/O2,/std:c++17,/D_CRT_SECURE_NO_WARNINGS,/D_CRT_NONSTDC_NO_WARNINGS,/wd4996"
 $cl = @("/nologo", "/O2", "/EHsc", "/MD", "/std:c++17", "/D_CRT_SECURE_NO_WARNINGS", "/D_CRT_NONSTDC_NO_WARNINGS", "/wd4068")
+if ($Release) { $cl += @("/d1trimfile:$PSScriptRoot", "/d1trimfile:$Llama") }
 
 function Run([string] $exe, [string[]] $a, [string] $errFile = "") {
     Write-Host "> $exe $($a -join ' ')" -ForegroundColor DarkGray
