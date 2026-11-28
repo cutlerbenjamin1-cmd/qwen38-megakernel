@@ -290,6 +290,10 @@ def make_handler(srv):
                     return
             self.reader.done()
             route, anth = POST_ROUTES[path], api_shape(path)
+            if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in raw[:4]:  # (a BOM or a NUL: what json.loads decodes as
+                # UTF-16 / UTF-32, where fix_surrogates does not look and lone surrogates would stay)
+                self._error(400, "the request body must be JSON in UTF-8 (RFC 8259), not UTF-16 or UTF-32", anth)
+                return
             try:
                 body = json.loads(raw or b"{}")
             except (ValueError, RecursionError):  # (not JSON or UTF-8, an integer past the digit limit, nested too deep)

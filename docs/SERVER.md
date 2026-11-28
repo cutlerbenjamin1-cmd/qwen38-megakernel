@@ -704,15 +704,15 @@ slot) and `n_indent`, and llama.cpp's other samplers (`mirostat`, `typical_p` / 
 `dry_multiplier`, `top_n_sigma`, `dynatemp_range`, `min_tokens`) unless they have their "off" value (llama.cpp's web UI
 sends them all). `samplers` (names, or a string of their letters) is accepted only when it asks for what the engine
 does: top_k, top_p, min_p and temperature in llama.cpp's default order (others in their default places, penalties first
-when one is set), e.g. the web UI's "edkypmxt". A body that is not a JSON object, non-numeric sampling values and a
-missing `messages` array are 400s too, and so is a tool that is not an object whose function (wrapped or flat) is an
-object with a non-empty string `name` and `parameters` absent, null or an object (Anthropic: `input_schema`), checked
-before the prompt is rendered. A lone UTF-16 surrogate in a request body (a `\ud800`-`\udfff` escape without its pair,
-or its raw UTF-8 bytes: JS clients send them when they cut a string inside a pair) is replaced with U+FFFD, as a JS
-client's UTF-8 encoder would, and the request runs (a one-time console warning). The same goes for one written as an
-escape inside JSON text in a string (a tool call's `arguments` in the history, as a client got them back) and for one
-the model writes as an escape in a tool-call parameter that is JSON (an array, an object): the history renders, the
-stream's events encode.
+when one is set), e.g. the web UI's "edkypmxt". A body that is not a JSON object (or not in UTF-8: UTF-16 and UTF-32 are
+refused, as RFC 8259 asks), non-numeric sampling values and a missing `messages` array are 400s too, and so is a tool
+that is not an object whose function (wrapped or flat) is an object with a non-empty string `name` and `parameters`
+absent, null or an object (Anthropic: `input_schema`), checked before the prompt is rendered. A lone UTF-16 surrogate in
+a request body (a `\ud800`-`\udfff` escape without its pair, or its raw UTF-8 bytes: JS clients send them when they cut
+a string inside a pair) is replaced with U+FFFD, as a JS client's UTF-8 encoder would, and the request runs (a one-time
+console warning). The same goes for one written as an escape inside JSON text in a string (a tool call's `arguments` in
+the history, as a client got them back) and for one the model writes as an escape in a tool-call parameter that is JSON
+(an array, an object): the history renders, the stream's events encode.
 
 Handled by the server: llama-server's `return_progress` (a stream gets `prompt_progress` chunks while the prompt is
 processed: `{"total", "cache", "processed", "time_ms"}` with a `{"role": "assistant", "content": null}` delta, at the

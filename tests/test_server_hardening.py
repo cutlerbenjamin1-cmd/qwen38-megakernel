@@ -686,6 +686,20 @@ class SurrogateTests(_GateCase):
             node = node[0] if isinstance(node, list) else node["\ufffd"]
         self.assertEqual(node, "\ufffd")
 
+    def test_a_body_in_utf_16_or_utf_32_is_a_400(self) -> None:
+        # (json.loads decodes those, and fix_surrogates looks for the UTF-8 forms only: a lone surrogate stayed, and the
+        # tokenizer's UTF-8 encode failed in a 500)
+        srv, http_ = self.serve(base._ScriptEngine(["ok"]))
+        text = '{"messages": [{"role": "user", "content": "a\\ud800b"}], "max_tokens": 2}'
+        for enc in ("utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be", "utf-32"):
+            for path in ("/v1/chat/completions", "/tokenize"):
+                st, out = self.post(http_, path, text.encode(enc))
+                self.assertEqual(st, 400, (enc, path, out[:200]))
+                self.assertIn("UTF-8", json.loads(out)["error"]["message"])
+        self.assertEqual(srv.eng.calls, [])
+        st, out = self.post(http_, "/v1/chat/completions", text.encode("utf-8-sig"))  # (a UTF-8 BOM: taken, RFC 8259)
+        self.assertEqual(st, 200, out[:300])
+
     def test_fix_surrogates_holds_no_second_copy(self) -> None:
         # (serializing and parsing the body again costs about as much memory as the parse, which MK_MAX_INFLIGHT_MB does
         # not count; 24 bytes per body byte for [[],[],...])
