@@ -1628,6 +1628,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     const size_t pf_bytes = pfx ? pfx->bytes() : 0;
     pfx.reset();
     load_report(pf_wait, pf_bytes);
+    // the --mtp file: nothing reads it after the load (mtp_desc is its identity; load_report joined rq_start's thread)
+    pfx_mtp.reset();
+    mtpf.reset();
     if (getenv("MK_WDIGEST")) weights_digest();
     if (reserve_early) vram_check("load end");
     if (mk_verbose()) {
