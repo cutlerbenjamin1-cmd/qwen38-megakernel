@@ -499,23 +499,37 @@ class AgentsTests(unittest.TestCase):
         eng = _SlotEngine()
         srv, http_ = self.serve(eng, n=3)
         convs = [_chat(f"conversation {k}: tell me something") for k in range(3)]
-        first = self.run_all(http_, [("/v1/chat/completions", c) for c in convs])
+        bodies = convs
+        replies = self.run_all(http_, [("/v1/chat/completions", c) for c in convs])
+        self.idle(srv)
         turn1 = len(srv.render(convs[0])[0])  # (the fake tokenizer: one token per character)
-        follow = [dict(c, messages=c["messages"] + [{"role": "assistant", "content": f[0]},
-                                                    {"role": "user", "content": "and then?"}])
-                  for c, f in zip(convs, first)]
-        eng.calls.clear()
-        out = self.run_all(http_, [("/v1/chat/completions", f) for f in follow])
-        # each follow-up went back to its conversation's slot: it reaches past the first prompt into the reply (the
-        # reply's tokens are the fake engine's own ids, never the prompt's), so the slot is first taken back inside the
-        # first prompt (exact reuse: never the decoded rows), then the follow-up reuses that: another slot would give
-        # only the system message and "conversation "
-        begins = [c for c in eng.calls if c[0] == "begin"]
-        self.assertEqual(len(begins), 6)
-        for a, b in zip(begins[::2], begins[1::2]):
-            self.assertEqual((a[1], a[2], b[2]), (b[1], turn1 - 1, turn1 - 1))
-        ref = self.alone(http_, [("/v1/chat/completions", f) for f in follow])
-        self.assertEqual(out, ref)
+        held = [[ord(ch) for ch in srv.render(c)[0]] for c in convs]
+        slot_of = [next(s for s in range(3) if srv.sched.seq[s][:turn1] == h) for h in held]
+        self.assertEqual(sorted(slot_of), [0, 1, 2])
+        # two rounds of follow-ups, one at a time: the conversation in the highest slot first, then the one in the
+        # lowest. Every slot is free at each request, so a scheduler that takes a slot without looking at the prompt
+        # (the lowest, the highest, the one freed first or last) sends a follow-up of one round to another one's slot
+        for order in (sorted(range(3), key=lambda k: -slot_of[k]), sorted(range(3), key=lambda k: slot_of[k])):
+            follow = [dict(b, messages=b["messages"] + [{"role": "assistant", "content": r[0]},
+                                                        {"role": "user", "content": "and then?"}])
+                      for b, r in zip(bodies, replies)]
+            last = [len(srv.render(b)[0]) for b in bodies]
+            eng.calls.clear()
+            out = [None] * 3
+            for k in order:
+                out[k] = self.run_all(http_, [("/v1/chat/completions", follow[k])])[0]
+            # each follow-up went back to its conversation's slot: it reaches past the last prompt into the reply (the
+            # reply's tokens are the fake engine's own ids, never the prompt's), so the slot is first taken back inside
+            # the last prompt (exact reuse: never the decoded rows), then the follow-up reuses that: another slot would
+            # give only the system message and "conversation "
+            begins = [c for c in eng.calls if c[0] == "begin"]
+            self.assertEqual(len(begins), 6)
+            for k, a, b in zip(order, begins[::2], begins[1::2]):
+                self.assertEqual((a[1], b[1], a[2], b[2]), (slot_of[k], slot_of[k], last[k] - 1, last[k] - 1), order)
+            # (another server, where nothing is cached: the replies after the reuse are the replies)
+            fresh = self.serve(_SlotEngine(), n=3)[1]
+            self.assertEqual(out, self.alone(fresh, [("/v1/chat/completions", f) for f in follow]))
+            bodies, replies = follow, out
         self.idle(srv)
 
     def test_no_reuse_of_decoded_rows_without_exact(self) -> None:
