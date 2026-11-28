@@ -1388,6 +1388,19 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             hb.kvb[0][s] = hb.kvb[1][s] = 8;
             hb.kvr[s] = hb.kvrv[s] = 0;
         }
+        // MK_KV_WIN (with MK_KV): the window's positions, read as atoi does (0, negative or not a number: no window), at
+        // most 2^30 (the ring and window-start arithmetic is int)
+        int kv_win = 0;
+        if (const char * w = getenv("MK_KV_WIN"); w && w[0]) {
+            const long v = strtol(w, nullptr, 10);
+            if (!want_kv) {
+                if (v > 0) fprintf(stderr, "[mk] MK_KV_WIN ignored: the window is for MK_KV's low-bit sides (MK_KV is empty)\n");
+            } else if (v > (1L << 30)) {
+                throw std::runtime_error(std::string("MK_KV_WIN=") + w + ": at most " + std::to_string(1L << 30) + " positions");
+            } else if (v > 0) {
+                kv_win = (int) v;
+            }
+        }
         size_t vbytes[2] = {0, 0};
         int n4 = 0;
         for (int w = 0; w < 2; w++)
@@ -1401,8 +1414,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             // checkpoint) plus MK_VRAM_MARGIN MiB for what loads later (kernels at the first prefill / launch, the driver)
             // against the device memory left now: under it, refuse with the -c that fits (MK_VRAM_OVERCOMMIT=1: warn, load)
             size_t ring_b = 0, rc = 0;
-            if (want_kv && getenv("MK_KV_WIN") && atoi(getenv("MK_KV_WIN")) > 0) {
-                const int win = atoi(getenv("MK_KV_WIN"));
+            if (kv_win > 0) {
+                const int win = kv_win;
                 rc = (size_t) ((win + ATT_BUCKET - 1) / ATT_BUCKET + 1) * ATT_BUCKET + ATP; // (hb.kvrc below)
                 const bool all = getenv("MK_KV_WIN_ALL") && atoi(getenv("MK_KV_WIN_ALL")) != 0;
                 for (int w = 0; w < 2; w++)
@@ -1496,8 +1509,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 hb.kvrs[w][s] = nullptr;
             }
         size_t ring_bytes = 0;
-        if (want_kv && getenv("MK_KV_WIN") && atoi(getenv("MK_KV_WIN")) > 0) {
-            hb.kvwin = atoi(getenv("MK_KV_WIN"));
+        if (kv_win > 0) {
+            hb.kvwin = kv_win;
             // + ATP slack rows: rows written past the attention partition of the launch that reads the window (the MTP
             // block's draft rows and catch-up row, up to n_draft past it, the wide pass at -d 7 included) then land in the
             // ring slots of positions before the window, not of its oldest rows (multiple of ATP: a tile never wraps)
