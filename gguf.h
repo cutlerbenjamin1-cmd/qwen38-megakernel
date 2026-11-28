@@ -28,7 +28,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-inline int mk_open(const char * path, int flags) { return open(path, flags); }
+inline int mk_open(const char * path, int flags) { return open(path, flags | O_CLOEXEC); }
 #endif
 
 namespace gguf {
@@ -98,6 +98,8 @@ struct File {
 
     static constexpr uint64_t MAX_ALIGNMENT = 1u << 20; // general.alignment: a power of two up to this
 
+    File(const File &) = delete; // (it owns the mapping)
+    File & operator=(const File &) = delete;
     explicit File(const std::string & path) {
         int fd = mk_open(path.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("cannot open " + path);
@@ -113,7 +115,7 @@ struct File {
         size = (size_t) st.st_size;
         void * p = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
         close(fd);
-        if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
+        if (p == MAP_FAILED) throw std::runtime_error("cannot map " + path);
         base = (const uint8_t *) p;
         try {
             parse();
@@ -181,9 +183,11 @@ struct File {
     }
 
     void skip_val(uint32_t t, const std::string & key) {
-        switch (t) {
-            case 0: case 1: case 7: ints[key] = rd<uint8_t>(); break;
-            case 2: case 3: skip(2); break;
+        switch (t) { // (integers in ints: the signed types sign-extended, as in iarrs)
+            case 0: case 7: ints[key] = rd<uint8_t>(); break;
+            case 1: ints[key] = (uint64_t) rd<int8_t>(); break;
+            case 2: ints[key] = rd<uint16_t>(); break;
+            case 3: ints[key] = (uint64_t) rd<int16_t>(); break;
             case 4: ints[key] = rd<uint32_t>(); break;
             case 5: ints[key] = (uint64_t) rd<int32_t>(); break;
             case 6: floats[key] = rd<float>(); break;

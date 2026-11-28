@@ -349,7 +349,7 @@ on (even `0`). The measurement and test switches are in [their own section](#mea
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_KV` | empty: q8_0 everywhere | per-layer K / V formats on top of the q8_0 cache ([presets, syntax](#kv-cache-presets)) | changes (lossy, KL-gated) | opt-in |
-| `MK_KV_WIN` | `0`: no window | with `MK_KV`: the most recent W positions of every low-bit side also kept as q8_0 in a ring | changes (closer to q8_0) | opt-in |
+| `MK_KV_WIN` | `0`: no window | with `MK_KV`: the most recent W positions of every low-bit side also kept as q8_0 in a ring (W up to 2^30, a bound of the ring arithmetic; without `MK_KV` the load says it is ignored) | changes (closer to q8_0) | opt-in |
 | `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 31: the window starts on a 32-position tile). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s | drafts only | slower |
 
 ### Exact reuse and checkpoints

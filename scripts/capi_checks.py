@@ -342,31 +342,48 @@ def case_slot_ck(L):
 
 
 def case_model_values(L):
-    # a model whose RoPE base or RMS epsilon is not the one compiled in is refused. A sparse copy of the model with one key
-    # changed: the same size and header, no tensor data, as neither the vocabulary nor the refusal reads any
+    # a model whose RoPE base, RMS epsilon, rotated dimensions, IMROPE sections or attention interval is not the one
+    # compiled in is refused, and so is a draft vocabulary with bytes after its last whole id. A sparse copy of the model
+    # with one value changed at a time: the same size and header, no tensor data, as neither the vocabulary nor the
+    # refusals read any (one copy, its first 64 MiB rewritten for each value)
     with open(MODEL, "rb") as f:
         head = f.read(64 * MiB)
     ok = True
-    for key, val in ((b"qwen35.rope.freq_base", 10000.0), (b"qwen35.attention.layer_norm_rms_epsilon", 1e-5)):
-        at = head.find(struct.pack("<Q", len(key)) + key)
-        if not check(at >= 0, f"{key.decode()} is in the model's first 64 MiB"):
-            ok = False
-            continue
-        at += 8 + len(key)
-        if not check(struct.unpack_from("<I", head, at)[0] == 6, f"{key.decode()} is a float32"):
-            ok = False
-            continue
-        changed = bytearray(head)
-        struct.pack_into("<f", changed, at + 4, val)
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "changed.gguf")
-            with open(path, "wb") as f:
+    # (key, its GGUF type, the value's offset after the type: a scalar 4, an array's first element 16 (after its element
+    # type and count), its struct format, the value)
+    cases = ((b"qwen35.rope.freq_base", 6, 4, "<f", 10000.0), (b"qwen35.attention.layer_norm_rms_epsilon", 6, 4, "<f", 1e-5),
+             (b"qwen35.rope.dimension_count", 4, 4, "<I", 128), (b"qwen35.rope.dimension_sections", 9, 16, "<i", 12),
+             (b"qwen35.full_attention_interval", 4, 4, "<I", 8))
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "changed.gguf")
+        with open(path, "wb") as f:
+            f.truncate(os.path.getsize(MODEL))
+        for key, typ, off, fmt, val in cases:
+            at = head.find(struct.pack("<Q", len(key)) + key)
+            if not check(at >= 0, f"{key.decode()} is in the model's first 64 MiB"):
+                ok = False
+                continue
+            at += 8 + len(key)
+            elem = struct.unpack_from("<I", head, at + 4)[0] if typ == 9 else None
+            if not check(struct.unpack_from("<I", head, at)[0] == typ and elem in (None, 4, 5),
+                         f"{key.decode()} is of type {typ}" + (" (i32 / u32 elements)" if typ == 9 else "")):
+                ok = False
+                continue
+            changed = bytearray(head)
+            struct.pack_into(fmt, changed, at + off, val)
+            with open(path, "r+b") as f:
                 f.write(changed)
-                f.truncate(os.path.getsize(MODEL))
             h = L.mk_new2(path.encode(), 8192, 7, DV.encode(), 1, 0)
             ok &= check(not h and key.decode() in err(L), f"{key.decode()} = {val:g}: refused ({err(L)})")
             if h:
                 L.mk_free(h)
+        dv = os.path.join(d, "dv3.bin")
+        with open(dv, "wb") as f:
+            f.write(b"\0\0\0")
+        h = L.mk_new2(MODEL.encode(), 8192, 7, dv.encode(), 1, 0)
+        ok &= check(not h and "after its last whole id" in err(L), f"a draft vocabulary of 3 bytes: refused ({err(L)})")
+        if h:
+            L.mk_free(h)
     h = new(L)
     ok &= check(bool(h), "the model itself loads", L)
     if h:

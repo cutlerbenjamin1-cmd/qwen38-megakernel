@@ -436,7 +436,7 @@ struct MKEngine::Impl {
     // The GGUF tensor `name`, its bytes read in (Prefetch, MK_LOAD_IO)
     std::unique_ptr<Prefetch> pfx, pfx_mtp;
     const gguf::Tensor & tget(const std::string & name);
-    // MK_MTP_Q4 re-quantisation of one tensor's rows to Q4_K (rs_to bytes per row into out)
+    // the MTP block's re-quantisation of one tensor's rows to Q4_K (rs_to bytes per row into out)
     static void requant_q4k(const gguf::Tensor & t, uint8_t * out);
     static bool requant_type(uint32_t t) {
         return t == gguf::Q5_K || t == gguf::Q6_K || t == gguf::Q8_0 || t == gguf::Q4_0 || t == gguf::IQ4_NL;

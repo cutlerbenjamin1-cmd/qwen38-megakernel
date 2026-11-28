@@ -390,9 +390,11 @@ const float * MKEngine::Impl::up_f32(const std::string & name, size_t expect) {
 }
 
 Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
-    Src t = want(name, to < 0 ? (int) src_of(name).get(name).type : to);
-    if (!shape2(t.ne, (uint64_t) K, (uint64_t) N))
-        throw std::runtime_error(name + " has shape " + gguf::shape_str(t.ne) + ", expected " + gguf::shape_str({(uint64_t) K, (uint64_t) N}));
+    // the shape first: want() converts the whole tensor by the dims the file declares (want() keeps them)
+    const gguf::Tensor & ft = src_of(name).get(name);
+    if (!shape2(ft.ne, (uint64_t) K, (uint64_t) N))
+        throw std::runtime_error(name + " has shape " + gguf::shape_str(ft.ne) + ", expected " + gguf::shape_str({(uint64_t) K, (uint64_t) N}));
+    Src t = want(name, to < 0 ? (int) ft.type : to);
     Mat m{};
     m.K = K;
     m.N = N;
@@ -613,8 +615,8 @@ void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8
         if (!p.dtab) {
             void * d = nullptr;
             CK(cudaMalloc(&d, p.tab.size() * 4));
+            wv_tabs.push_back(d); // (before the copy: a table whose copy fails is freed with the others)
             CK(cudaMemcpy(d, p.tab.data(), p.tab.size() * 4, cudaMemcpyHostToDevice));
-            wv_tabs.push_back(d);
             p.dtab = static_cast<const uint32_t *>(d);
         }
     }
@@ -807,6 +809,41 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             ndraft = nd_avail = n_draft_max = n_draft_cap = 0;
         }
     }
+    auto tname = [](int t) -> std::string {
+        switch (t) {
+            case gguf::F32: return "F32";
+            case gguf::F16: return "F16";
+            case gguf::Q4_0: return "Q4_0";
+            case gguf::Q8_0: return "Q8_0";
+            case gguf::Q3_K: return "Q3_K";
+            case gguf::Q4_K: return "Q4_K";
+            case gguf::Q5_K: return "Q5_K";
+            case gguf::Q6_K: return "Q6_K";
+            case gguf::IQ4_NL: return "IQ4_NL";
+            case gguf::IQ3_S: return "IQ3_S";
+            case gguf::IQ4_XS: return "IQ4_XS";
+            default: return "type " + std::to_string(t);
+        }
+    };
+    // refused before the read-ahead, the CUDA context and the weights (the metadata and the draft vocabulary file only): the
+    // draft vocabulary, token_embd's type, and an lm_head type no re-encode of want()'s makes Q6_K or Q8_0 (the head check
+    // after its upload decides the others)
+    std::vector<int> dv_file; // (the draft vocabulary's ids: 2 .. VOCAB)
+    if (!draft_vocab.empty() && has_mtp) { // (no MTP block: no draft head)
+        std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(draft_vocab.c_str(), "rb"), fclose); // (a UTF-8 path on Windows too)
+        if (!f) throw std::runtime_error("cannot open draft vocab " + draft_vocab);
+        dv_file = mkload::read_draft_vocab(f.get(), VOCAB, draft_vocab);
+    }
+    {
+        // the embedding lookups dequantise each type (embed_prologue, the MTP M0 phases, pk_embed*, pk_mtp_in)
+        const uint32_t et = file.get("token_embd.weight").type;
+        if (et != gguf::Q4_K && et != gguf::Q6_K && et != gguf::Q8_0)
+            throw std::runtime_error("token_embd.weight is " + tname((int) et) + ", the engine reads Q4_K, Q6_K or Q8_0 (see README: the GGUF)");
+        // (types want() never re-encodes; Q4_0, IQ4_NL, Q3_K and IQ3_S can become Q8_0 / Q6_K there)
+        const uint32_t ht = file.get("output.weight").type;
+        if (ht == gguf::F32 || ht == gguf::F16 || ht == gguf::Q4_K || ht == gguf::Q5_K || ht == gguf::IQ4_XS)
+            throw std::runtime_error("output.weight is " + tname((int) ht) + ", the kernel needs Q6_K or Q8_0 (see README: the GGUF)");
+    }
     // read-ahead of the tensor data from here on (loader.cuh Prefetch; MK_LOAD_IO threads, 0: off), 3 GiB ahead at most
     // (the model file without an MTP block it does not supply; a --mtp file: its MTP block only, a few threads)
     if (const int nio = getenv("MK_LOAD_IO") ? atoi(getenv("MK_LOAD_IO")) : 8; nio > 0) {
@@ -858,9 +895,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             fprintf(stderr, "[mk] MK_RESERVE_EARLY: stack limit %zu B per thread (mk_cycle's frame %zu B), kernel loads before the KV cache\n",
                     stack_res, (size_t) fa.localSizeBytes);
     }
-    upl.start(!(getenv("MK_LOAD_ASYNC") && atoi(getenv("MK_LOAD_ASYNC")) == 0));
+    upl.start(!(getenv("MK_LOAD_ASYNC") && atoi(getenv("MK_LOAD_ASYNC")) == 0), cuda_dev);
     // token_embd's mapped pinned table (0.7 GB: ~0.8 s under WSL2) allocated by a helper thread while the weights load
-    // (MK_LOAD_PINBG=0: at its turn)
+    // (MK_LOAD_PINBG=0: at its turn). The thread selects the engine's device first: a new thread's current device is 0.
     const bool embd_dev = getenv("MK_EMBD_DEVICE") && getenv("MK_EMBD_DEVICE")[0] == '1';
     Joiner embd_th;
     cudaError_t embd_err = cudaSuccess;
@@ -868,7 +905,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     const size_t embd_nb = file.get("token_embd.weight", {(uint64_t) D, (uint64_t) VOCAB}).nbytes; // (rows are read by token id)
     auto embd_alloc = [&] {
         const auto t0 = lclk::now();
-        embd_err = cudaHostAlloc(&embd_host, embd_nb, cudaHostAllocMapped | cudaHostAllocWriteCombined);
+        embd_err = cudaSetDevice(cuda_dev);
+        if (embd_err == cudaSuccess) embd_err = cudaHostAlloc(&embd_host, embd_nb, cudaHostAllocMapped | cudaHostAllocWriteCombined);
         embd_pin_s = lsec(t0);
     };
     if (!embd_dev && !(getenv("MK_LOAD_PINBG") && atoi(getenv("MK_LOAD_PINBG")) == 0)) embd_th.t = std::thread(embd_alloc);
@@ -878,6 +916,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     CK(cudaEventCreateWithFlags(&wd_ev, cudaEventDisableTiming));
     if (const char * w = getenv("MK_WATCHDOG")) wd_limit = atof(w);
     if (const char * w = getenv("MK_WATCHDOG_SPIN")) wd_spin_s = atof(w);
+    // (NaN: a wait would never time out, or never sleep)
+    if (std::isnan(wd_limit)) throw std::runtime_error(std::string("MK_WATCHDOG=") + getenv("MK_WATCHDOG") + ": seconds (0: plain waits)");
+    if (std::isnan(wd_spin_s))
+        throw std::runtime_error(std::string("MK_WATCHDOG_SPIN=") + getenv("MK_WATCHDOG_SPIN") + ": seconds (0: the waits sleep from the start)");
     upl.wd_s = wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; // (the weight upload: as the prefill chunks)
     if (const char * f = getenv("MK_FAULT")) {
         const std::string s = f;
@@ -895,22 +937,6 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // The kernels take the weight type as a template argument and dispatch on each matrix's
     // type at run time (gemv_pairs_any, resid_any, ffn_gu), for Q4_K, Q5_K, Q6_K, Q8_0 and IQ4_XS (plus what want()
     // re-encodes into those). Check every role so that an unsupported type is refused at load.
-    auto tname = [](int t) -> std::string {
-        switch (t) {
-            case gguf::F32: return "F32";
-            case gguf::F16: return "F16";
-            case gguf::Q4_0: return "Q4_0";
-            case gguf::Q8_0: return "Q8_0";
-            case gguf::Q3_K: return "Q3_K";
-            case gguf::Q4_K: return "Q4_K";
-            case gguf::Q5_K: return "Q5_K";
-            case gguf::Q6_K: return "Q6_K";
-            case gguf::IQ4_NL: return "IQ4_NL";
-            case gguf::IQ3_S: return "IQ3_S";
-            case gguf::IQ4_XS: return "IQ4_XS";
-            default: return "type " + std::to_string(t);
-        }
-    };
     auto need = [&](const std::string & name, int got, std::initializer_list<int> ok) {
         for (int t : ok)
             if (got == t) return;
@@ -959,6 +985,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             needq(blk(i, "attn_qkv.weight"), L.qkv.type);
             needq(blk(i, "attn_gate.weight"), L.gate.type);
             needq(blk(i, "ssm_out.weight"), L.sout.type);
+            file.get(blk(i, "ssm_conv1d.weight"), {4, (uint64_t) QKV}); // (the shape: 4 taps per channel, not only their count)
             L.conv = up_f32(blk(i, "ssm_conv1d.weight"), 4 * QKV);
             L.dt = up_f32(blk(i, "ssm_dt.bias"), NVH);
             L.A = up_f32(blk(i, "ssm_a"), NVH);
@@ -984,15 +1011,15 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 L.abd = reinterpret_cast<const __half *>(dput<uint16_t>(ds, nd, &S));
                 L.ab = nullptr;
             } else {
-            // alpha/beta projections in fp32 with the attn_norm weight folded in
+            // alpha/beta projections in fp32 with the attn_norm weight folded in (the shape before want()'s conversion)
+            if (!shape2(raw_a.ne, D, NVH) || !shape2(raw_b.ne, D, NVH))
+                throw std::runtime_error(blk(i, "ssm_alpha/beta.weight") + " bad shape");
             const Src ta = want(blk(i, "ssm_alpha.weight"), T_F32);
             const Src tb = want(blk(i, "ssm_beta.weight"), T_F32);
             const auto & tn = tget(blk(i, "attn_norm.weight"));
             // read below as raw floats, so anything but F32 would be reinterpreted silently
             need(blk(i, "ssm_alpha.weight"), (int) ta.type, {T_F32});
             need(blk(i, "ssm_beta.weight"), (int) tb.type, {T_F32});
-            if (!shape2(ta.ne, D, NVH) || !shape2(tb.ne, D, NVH))
-                throw std::runtime_error(blk(i, "ssm_alpha/beta.weight") + " bad shape");
             HSet & S = hset();
             const size_t nab = (size_t) 2 * NVH * D;
             float * ab = reinterpret_cast<float *>(S.q.get(nab * 4));
@@ -1073,10 +1100,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     hw.draft_ids = nullptr;
     wrec_on = false;
     if (!draft_vocab.empty() && has_mtp) { // (no MTP block: no draft head)
-        std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(draft_vocab.c_str(), "rb"), fclose); // (a UTF-8 path on Windows too)
-        if (!f) throw std::runtime_error("cannot open draft vocab " + draft_vocab);
-        std::vector<int> ids = mkload::read_draft_vocab(f.get(), VOCAB, draft_vocab); // (2 .. VOCAB ids)
-        f.reset();
+        std::vector<int> ids = std::move(dv_file); // (read before the weights: 2 .. VOCAB ids)
         if (ids.size() & 1) ids.push_back(ids.back());
         // room for DV_EXTRA more rows: tokens of the current sequence that are not in the list
         // are added on the fly (identifiers of pasted code, see dv_add)
@@ -1090,19 +1114,24 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hw.draft_ids = did;
         dv_ids = ids;
         dv_base = (int) ids.size();
-        if (cudaHostAlloc(reinterpret_cast<void **>(&dv_pin), ((size_t) cap + 1) * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (const cudaError_t e = cudaHostAlloc(reinterpret_cast<void **>(&dv_pin), ((size_t) cap + 1) * 4, cudaHostAllocDefault);
+            e != cudaSuccess) {
             (void) cudaGetLastError();
             dv_pin = nullptr; // (synchronous copies)
+            fprintf(stderr, "[mk] warning: no pinned host memory for the draft ids (%s): their updates are synchronous copies\n",
+                    cudaGetErrorString(e));
         }
         dv_in.assign(VOCAB, 0);
         for (int t : ids) dv_in[t] = 1;
         if (mk_verbose()) fprintf(stderr, "[mk] MTP draft head restricted to %d tokens (%s)\n", m.N, draft_vocab.c_str());
-        if (draft_q4) { // MK_DRAFT_Q4: the rows' Q4_K copy (row r = lm_head row ids[r], from the file's Q6_K or Q8_0)
+        // MK_DRAFT_Q4: the rows' Q4_K copy (row r = lm_head row ids[r], dequantised from the file's tensor: the head's values in
+        // every type the head check above accepts, as want()'s re-encodes to Q8_0 / Q6_K are exact)
+        if (draft_q4) {
             auto _ = lc.scope("draft head Q4_K copy (MK_DRAFT_Q4)");
             const auto t0 = lclk::now();
             const auto & t = tget("output.weight");
             const size_t rs_from = ggml_row_size((ggml_type) t.type, D), rs_to = ggml_row_size(GGML_TYPE_Q4_K, D);
-            if ((t.type != gguf::Q6_K && t.type != gguf::Q8_0) || rs_to != (size_t) DQ4_RB) throw std::runtime_error("MK_DRAFT_Q4: unexpected lm_head");
+            if (rs_to != (size_t) DQ4_RB) throw std::runtime_error("MK_DRAFT_Q4: unexpected lm_head");
             std::vector<uint8_t> q(rs_to * ids.size());
             const auto * tr = ggml_get_type_traits((ggml_type) t.type);
             parallel_rows((int64_t) ids.size(), [&](int64_t r) {
@@ -1125,11 +1154,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     wrec_on = true;
     {
         const auto & t = tget("token_embd.weight");
-        // the embedding lookups dequantise each type (embed_prologue, the MTP M0 phases, pk_embed*, pk_mtp_in)
-        if (t.type != gguf::Q4_K && t.type != gguf::Q6_K && t.type != gguf::Q8_0)
-            throw std::runtime_error("token_embd.weight is " + tname((int) t.type) + ", the engine reads Q4_K, Q6_K or Q8_0 (see README: the GGUF)");
         if (!shape2(t.ne, D, VOCAB)) throw std::runtime_error("token_embd.weight bad shape");
-        hw.embd_t = (int) t.type; // (gguf::Q4_K / Q6_K / Q8_0 == T_Q4K / T_Q6K / T_Q8_0)
+        hw.embd_t = (int) t.type; // (gguf::Q4_K / Q6_K / Q8_0 == T_Q4K / T_Q6K / T_Q8_0: its type is checked before the weights)
         // mapped pinned host memory: a cycle reads only a few 2.8 KB rows over PCIe, saves 0.7 GB of VRAM
         auto _ = lc.scope("token_embd (pinned table)");
         if (!embd_dev) {
@@ -1148,6 +1174,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             hw.embd = (const uint8_t *) d;
             if (mk_verbose()) fprintf(stderr, "[mk] token_embd in mapped host memory (%.2f GB, pinned in %.2f s)\n", t.nbytes / 1e9, embd_pin_s);
         } else {
+            if (!embd_dev) // (a failed pin: the KV cache's fit check below then has this much less)
+                fprintf(stderr, "[mk] warning: no pinned host memory for token_embd's table (%s): it takes %.2f GB of device memory instead\n",
+                        cudaGetErrorString(embd_err), t.nbytes / 1e9);
             cudaGetLastError();
             embd_host = nullptr;
             hw.embd = dput<uint8_t>(t.data, t.nbytes);
@@ -1186,7 +1215,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // MK_K8 bit 1 (prefill, exact): pk_ab2 on a second stream; its other bits are ignored
     if (const char * e = getenv("MK_K8")) {
         k8_ab = (atoi(e) & 1) != 0;
-        if ((atoi(e) & 6) != 6) fprintf(stderr, "[mk] warning: MK_K8=%s: bits 2 and 4 are built in, only bit 1 is read\n", e);
+        if (atoi(e) & ~1) fprintf(stderr, "[mk] warning: MK_K8=%s: bits 2 and 4 are built in, only bit 1 is read\n", e);
     }
     if (mk_verbose()) fprintf(stderr, "[mk] stock2: K8 bit 1 %d\n", (int) k8_ab);
     // former environment variables (docs/CONFIGURATION.md): only their served forms are in the build
@@ -1347,9 +1376,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                     throw std::runtime_error("MK_KV: expected 4..8 or 4r..8r in " + tok);
                 const bool rot = md.size() == 2;
                 const bool all = sl.empty() || sl == "*";
-                char * end = nullptr;
+                char * end = nullptr; // (digits only: strtol alone also takes blanks and a sign)
                 const long slot = all ? -1 : strtol(sl.c_str(), &end, 10);
-                if (!all && (*end || slot < 0 || slot >= N_ATT_SLOTS))
+                if (!all && (*end || sl.find_first_not_of("0123456789") != std::string::npos || slot < 0 || slot >= N_ATT_SLOTS))
                     throw std::runtime_error("MK_KV: bad slot in " + tok + " (0.." + std::to_string(N_ATT_SLOTS - 1) + " or *)");
                 for (int w = 0; w < 2; w++)
                     if (tok[0] == '*' || tok[0] == "KV"[w])
@@ -1364,6 +1393,19 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             hb.kvb[0][s] = hb.kvb[1][s] = 8;
             hb.kvr[s] = hb.kvrv[s] = 0;
         }
+        // MK_KV_WIN (with MK_KV): the window's positions, read as atoi does (0, negative or not a number: no window), at
+        // most 2^30 (the ring and window-start arithmetic is int)
+        int kv_win = 0;
+        if (const char * w = getenv("MK_KV_WIN"); w && w[0]) {
+            const long v = strtol(w, nullptr, 10);
+            if (!want_kv) {
+                if (v > 0) fprintf(stderr, "[mk] MK_KV_WIN ignored: the window is for MK_KV's low-bit sides (MK_KV is empty)\n");
+            } else if (v > (1L << 30)) {
+                throw std::runtime_error(std::string("MK_KV_WIN=") + w + ": at most " + std::to_string(1L << 30) + " positions");
+            } else if (v > 0) {
+                kv_win = (int) v;
+            }
+        }
         size_t vbytes[2] = {0, 0};
         int n4 = 0;
         for (int w = 0; w < 2; w++)
@@ -1377,8 +1419,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             // checkpoint) plus MK_VRAM_MARGIN MiB for what loads later (kernels at the first prefill / launch, the driver)
             // against the device memory left now: under it, refuse with the -c that fits (MK_VRAM_OVERCOMMIT=1: warn, load)
             size_t ring_b = 0, rc = 0;
-            if (want_kv && getenv("MK_KV_WIN") && atoi(getenv("MK_KV_WIN")) > 0) {
-                const int win = atoi(getenv("MK_KV_WIN"));
+            if (kv_win > 0) {
+                const int win = kv_win;
                 rc = (size_t) ((win + ATT_BUCKET - 1) / ATT_BUCKET + 1) * ATT_BUCKET + ATP; // (hb.kvrc below)
                 const bool all = getenv("MK_KV_WIN_ALL") && atoi(getenv("MK_KV_WIN_ALL")) != 0;
                 for (int w = 0; w < 2; w++)
@@ -1472,8 +1514,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 hb.kvrs[w][s] = nullptr;
             }
         size_t ring_bytes = 0;
-        if (want_kv && getenv("MK_KV_WIN") && atoi(getenv("MK_KV_WIN")) > 0) {
-            hb.kvwin = atoi(getenv("MK_KV_WIN"));
+        if (kv_win > 0) {
+            hb.kvwin = kv_win;
             // + ATP slack rows: rows written past the attention partition of the launch that reads the window (the MTP
             // block's draft rows and catch-up row, up to n_draft past it, the wide pass at -d 7 included) then land in the
             // ring slots of positions before the window, not of its oldest rows (multiple of ATP: a tile never wraps)
@@ -1604,6 +1646,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     const size_t pf_bytes = pfx ? pfx->bytes() : 0;
     pfx.reset();
     load_report(pf_wait, pf_bytes);
+    // the --mtp file: nothing reads it after the load (mtp_desc is its identity; load_report joined rq_start's thread)
+    pfx_mtp.reset();
+    mtpf.reset();
     if (getenv("MK_WDIGEST")) weights_digest();
     if (reserve_early) vram_check("load end");
     if (mk_verbose()) {
@@ -1619,14 +1664,15 @@ std::string MKEngine::Impl::kv_label() const {
     const auto add = [](std::string & s, const std::string & b) {
         if (("/" + s + "/").find("/" + b + "/") == std::string::npos) s += (s.empty() ? "" : "/") + b;
     };
-    bool low = false;
+    bool low = false, ring = false; // (ring: a window ring exists; MK_KV_WIN makes them for the low-bit sides only)
     for (int sl = 0; sl < kv_slots; sl++) {
         add(k, std::to_string(hb.kvb[0][sl]) + (hb.kvr[sl] ? "r" : ""));
         add(v, std::to_string(hb.kvb[1][sl]) + (hb.kvrv[sl] ? "r" : ""));
         low |= hb.kvb[0][sl] != 8 || hb.kvb[1][sl] != 8 || hb.kvr[sl] || hb.kvrv[sl];
+        ring |= hb.kvrp[0][sl] != nullptr || hb.kvrp[1][sl] != nullptr;
     }
     if (!low) return "q8_0";
-    return "MK_KV K " + k + " V " + v + (hb.kvwin > 0 ? " + q8_0 window" : "");
+    return "MK_KV K " + k + " V " + v + (hb.kvwin > 0 && ring ? " + q8_0 window" : "");
 }
 
 void MKEngine::Impl::load_report(double pf_wait, size_t pf_bytes) {
