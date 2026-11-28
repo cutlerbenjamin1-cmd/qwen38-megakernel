@@ -241,6 +241,15 @@ class MegakernelSamplingTests(unittest.TestCase):
             self.assertEqual(len(seeds), 4, body)  # (63 random bits each: a repeat is a fixed seed)
             self.assertTrue(all(0 <= s < 2 ** 63 for s in seeds), body)
 
+    def test_a_seed_past_64_bits_is_the_value_the_engine_gets_on_the_console_too(self) -> None:
+        # (ctypes passes a c_ulonglong modulo 2**64: the console line names that seed)
+        import ctypes
+        srv = object.__new__(self.mk.Server)
+        for s in (2 ** 70 + 5, 2 ** 64, 2 ** 64 - 1, 12):
+            *_, seed, _, desc = srv.sampling_params({"temperature": 0.7, "seed": s})
+            v = ctypes.c_ulonglong(s).value
+            self.assertEqual((seed, desc.split(" seed ")[1]), (v, str(v)), s)
+
 
 class _FakeVisionEngine(_FakeEngine):
     """_FakeEngine with mk_prefill_img's images argument and a character tokenizer"""
