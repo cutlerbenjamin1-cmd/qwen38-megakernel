@@ -318,9 +318,16 @@ class ConsoleViewTests(_Case):
         con, events = mk.Console(), []
         con.view = mock.Mock(event=lambda kind, rid, **kw: events.append((kind, kw)))
         msgs = [{"role": "user", "content": "hi"}]
+
+        def ended(n):  # (a handler sends its reply before its request's "end" event: wait for it while CON is this one)
+            t0 = time.time()
+            while sum(k == "end" for k, _ in events) < n and time.time() - t0 < 10:
+                time.sleep(0.01)
         with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch.object(mk, "CON", con):
             self.assertEqual(http_.post({"messages": msgs, "model": "m1", "max_tokens": 8, "stream": True})[0], 200)
+            ended(1)  # (before the next request arrives)
             self.assertEqual(http_.post({"messages": msgs, "top_k": "x"})[0], 400)
+            ended(2)
         kinds = [k for k, _ in events]
         first = kinds[:kinds.index("end") + 1]
         self.assertEqual([k for k in first if k not in ("prefill", "decode")], ["arrive", "prepare", "request", "prompt", "reply", "end"])
