@@ -10,8 +10,10 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BASH = shutil.which("bash")
-MAKE = shutil.which("make")
+# (not on native Windows: its bash.exe is WSL's, which gets the Windows paths as mangled Linux ones)
+POSIX = os.name != "nt"
+BASH = shutil.which("bash") if POSIX else None
+MAKE = shutil.which("make") if POSIX else None
 
 
 def clean_env(**kw):
@@ -26,7 +28,7 @@ def stub(path, text):
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-@unittest.skipUnless(MAKE and BASH, "needs make and a POSIX shell")
+@unittest.skipUnless(MAKE and BASH, "needs make and a POSIX shell (not native Windows)")
 class MakefileFlags(unittest.TestCase):
     """make -n -B prints the commands without running one; the engine's object and link lines carry the flags."""
 
@@ -64,7 +66,7 @@ class MakefileFlags(unittest.TestCase):
                 self.assertIn(" -arch=sm_86 ", l)
 
 
-@unittest.skipUnless(BASH and shutil.which("sed"), "needs a POSIX shell and sed")
+@unittest.skipUnless(BASH and shutil.which("sed"), "needs a POSIX shell and sed (not native Windows)")
 class GateScript(unittest.TestCase):
     GATE = os.path.join(ROOT, "scripts", "gate.sh")
 
@@ -124,7 +126,7 @@ class GateScript(unittest.TestCase):
                 self.assertIn("GATE PASS", f.read())
 
 
-@unittest.skipUnless(BASH, "needs a POSIX shell")
+@unittest.skipUnless(BASH, "needs a POSIX shell (not native Windows)")
 class ServeScript(unittest.TestCase):
     def test_non_numbers_are_refused_before_anything_starts(self):
         with tempfile.TemporaryDirectory() as d:
