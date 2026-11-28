@@ -228,7 +228,9 @@ struct mkv_params mkv_params_default(void) {
 
 const char * mkv_last_error(void) { return g_err.c_str(); }
 
-mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_params params) {
+// (the C API's functions that do work end in a function-try-block: an exception that none of their own handlers takes,
+// e.g. a bad_alloc outside them or one not from std::exception, is their error instead of crossing into C / ctypes)
+mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_params params) try {
     g_err.clear();
     auto * c = new mkv_ctx;
     try {
@@ -295,6 +297,12 @@ mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_param
         mkv_free(c);
         return nullptr;
     }
+} catch (const std::exception & e) {
+    g_err = e.what();
+    return nullptr;
+} catch (...) {
+    g_err = "unknown error";
+    return nullptr;
 }
 
 void mkv_free(mkv_ctx * c) {
@@ -308,7 +316,7 @@ int mkv_n_embd(const mkv_ctx * c) { return c->n_embd; }
 int mkv_n_threads(const mkv_ctx * c) { return c->n_threads; }
 int mkv_backend(const mkv_ctx * c) { return c->backend; }
 
-mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) {
+mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) try {
     g_err.clear();
     // the header first (both backends decode with stb_image): an image over MK_IMAGE_MAX_PIXELS or with an aspect ratio
     // over 200 is refused undecoded
@@ -393,6 +401,12 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
     }
     mtmd_input_chunks_free(chunks);
     return im;
+} catch (const std::exception & e) {
+    g_err = e.what();
+    return nullptr;
+} catch (...) {
+    g_err = "unknown error";
+    return nullptr;
 }
 
 // mtmd backend: libmtmd's own merge of consecutive same-size mergeable bitmaps (mtmd_tokenize, [QWEN_VIDEO]) into one
@@ -436,7 +450,7 @@ static mkv_image * frames_mtmd(mkv_ctx * c, const unsigned char * rgb0, const un
     return im;
 }
 
-mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsigned char * rgb1, int nx, int ny, int max_tokens) {
+mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsigned char * rgb1, int nx, int ny, int max_tokens) try {
     g_err.clear();
     if (!rgb0 || nx <= 0 || ny <= 0 || (long long) nx * ny > c->max_pixels) {
         g_err = !rgb0 || nx <= 0 || ny <= 0 ? "no frame"
@@ -476,6 +490,12 @@ mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsig
         g_err = e.what();
         return nullptr;
     }
+} catch (const std::exception & e) {
+    g_err = e.what();
+    return nullptr;
+} catch (...) {
+    g_err = "unknown error";
+    return nullptr;
 }
 
 int mkv_image_grid(const mkv_image * im, int * nx, int * ny) {
@@ -484,7 +504,7 @@ int mkv_image_grid(const mkv_image * im, int * nx, int * ny) {
     return im ? im->n : 0;
 }
 
-int mkv_image_encode(mkv_ctx * c, mkv_image * im) {
+int mkv_image_encode(mkv_ctx * c, mkv_image * im) try {
     g_err.clear();
     if (!im) {
         g_err = "no image";
@@ -524,6 +544,12 @@ int mkv_image_encode(mkv_ctx * c, mkv_image * im) {
     im->rows.assign(e, e + (size_t) im->n * c->n_embd);
     im->encode_ms = now_ms() - t0;
     return 0;
+} catch (const std::exception & e) {
+    g_err = e.what();
+    return -1;
+} catch (...) {
+    g_err = "unknown error";
+    return -1;
 }
 
 const float * mkv_image_rows(const mkv_image * im) { return !im || im->rows.empty() ? nullptr : im->rows.data(); }

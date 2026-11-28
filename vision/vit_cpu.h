@@ -6,7 +6,8 @@
 // Why not libmtmd's encoder: on Zen 3 its ggml kernels run at ~25% of the cores' fp32 peak (latency-bound: 32 threads
 // beat 16, and its static work split stalls on the slowest thread). Here every matrix product runs through a packed
 // 6x16 FMA micro-kernel and attention through a tiled online-softmax kernel, both at the FMA peak of one core per
-// thread, on a pool of threads pinned one per physical core that take work dynamically.
+// thread, on a pool of pinned threads that take work dynamically (Params::n_threads <= 0: one per physical core; the
+// vision library's default, mk_vision.cpp: every logical CPU but two).
 //
 // Arithmetic: weights as stored, widened to fp32 (BF16 / F16 exactly, Q8_0 dequantised); activations, attention and
 // GELU (tanh form, as llama.cpp's graph uses) in fp32 throughout: closer to the checkpoint than libmtmd's path, which

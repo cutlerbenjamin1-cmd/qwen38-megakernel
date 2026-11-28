@@ -39,8 +39,9 @@ float urand() { // (-1, 1)
     return (float) ((g_rng >> 8) & 0xffffff) / (float) (1 << 23) - 1.0f;
 }
 
-// the tiny tower: 2 heads of 72 (D 144), 2 blocks, FF 96, a 4 x 4 position grid, rows of 32; F32 tensors, random
-bool write_tower(const std::string & path) {
+// the tiny tower: 2 heads of 72 (D 144), 2 blocks, FF 96, a 4 x 4 position grid, rows of 32; F32 tensors, random.
+// odd: "deepstack" adds a deepstack layer's tensor (without the key that names it), "audio" an audio encoder's key
+bool write_tower(const std::string & path, const std::string & odd = "") {
     const int D = 144, FF = 96, nL = 2, out = 32, S = 4;
     ggml_init_params ip = {64u << 20, nullptr, false};
     ggml_context * ctx = ggml_init(ip);
@@ -48,6 +49,7 @@ bool write_tower(const std::string & path) {
     gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "clip");
     gguf_set_val_bool(g, "clip.has_vision_encoder", true);
+    if (odd == "audio") gguf_set_val_bool(g, "clip.has_audio_encoder", true);
     gguf_set_val_str(g, "clip.projector_type", "qwen3vl_merger");
     gguf_set_val_u32(g, "clip.vision.embedding_length", D);
     gguf_set_val_u32(g, "clip.vision.attention.head_count", 2);
@@ -83,6 +85,7 @@ bool write_tower(const std::string & path) {
     add("v.post_ln.weight", D, 0.1f, 1.0f), add("v.post_ln.bias", D, 0.1f);
     add("mm.0.weight", (int64_t) 4 * D * 4 * D, 0.04f), add("mm.0.bias", 4 * D, 0.1f);
     add("mm.2.weight", (int64_t) out * 4 * D, 0.05f), add("mm.2.bias", out, 0.1f);
+    if (odd == "deepstack") add("v.deepstack.0.fc1.weight", (int64_t) 4 * D * 4 * D, 0.04f);
     const bool ok = gguf_write_to_file(g, path.c_str(), false);
     gguf_free(g);
     ggml_free(ctx);
@@ -174,6 +177,13 @@ int main(int argc, char ** argv) {
         return 2;
     }
     check(mkv_n_embd(c) == 32 && mkv_n_threads(c) == 3, "the tower loads on the cpu backend (rows of 32, 3 threads)");
+    for (const char * odd : {"deepstack", "audio"}) { // (towers the cpu backend does not implement are refused)
+        const std::string t2 = tower + "." + odd;
+        mkv_ctx * c2 = write_tower(t2, odd) ? mkv_new(t2.c_str(), "", p) : nullptr;
+        check(!c2 && strstr(mkv_last_error(), odd), std::string("a tower with ") + odd + " is refused (" + mkv_last_error() + ")");
+        mkv_free(c2);
+        remove(t2.c_str());
+    }
 
     // refused from the header alone (no pixel data in these files): over 200:1, either side
     for (auto wh : {std::pair<int, int>{1, 201}, {201, 1}, {3, 601}, {1, 100000}, {100000, 7}}) {
