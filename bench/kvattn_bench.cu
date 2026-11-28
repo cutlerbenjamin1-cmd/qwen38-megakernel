@@ -8,6 +8,9 @@
 //   ./kvattn_bench stress <F|D|q8> <n> <T> <runs>              new many times against one run of old: races one-shot check cannot see
 //   ./kvattn_bench tinv                                         the working tree's kernels T-invariant (formats x n x T 2..8), exit 1
 //                                                               on a difference (`make check`: both cuts of the working tree)
+// The kernels are dispatched as the engine's attn_core: attn_core_t at T <= 5 for one-tile chunks (n + T <= ATT_BUCKET) and on
+// the fp16 cache (T <= 5 there), the pipelined q8 / MIX kernels above, and T 6 .. 8 in the 8-row wide kernel (main_forward<MAXT>,
+// lane_slot: T 6 / 7 with padding rows).
 // Good for exactness and coarse checks; ptxas schedules the same functions differently in the engine: decide role splits on engine stamps.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -60,6 +63,7 @@ __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
 #undef MK_FORMAL_SYNC
 #define MK_FORMAL_SYNC 1
 #include "kvattn_old.inc"
+template <int T, bool Q8> __device__ __noinline__ void kvb_core_t(const LayerW & W, int slot, int n, int b0) { attn_core_t<T, Q8>(W, slot, n, b0); }
 #undef MK_W48X
 #undef MK_W48Z
 #undef MK_K6X
@@ -69,7 +73,11 @@ __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
 namespace knew {
 __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
 #include "kvattn_new.inc"
+template <int T, bool Q8> __device__ __noinline__ void kvb_core_t(const LayerW & W, int slot, int n, int b0) { attn_core_t<T, Q8>(W, slot, n, b0); }
 } // namespace knew
+
+// (kvb_core_t: one out-of-line copy of the force-inlined attn_core_t per instance, as attn_core_q8 wraps attn_core_q8_t)
+#define KVB_CORE_T(NS, TT) (cB.kvq8 ? NS::kvb_core_t<TT, true>(W, slot, n, b0) : NS::kvb_core_t<TT, false>(W, slot, n, b0))
 
 #define KVB_KERNEL(NAME, NS)                                                                                        \
     __global__ void __launch_bounds__(NT, 1) NAME(int q8, int T, int slot_, int n_, int b0_, int reps) {            \
@@ -79,15 +87,21 @@ __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
         __syncthreads();                                                                                            \
         for (int rep = 0; rep < reps; rep++) {                                                                      \
             const int slot = s_args[0], n = s_args[1], b0 = s_args[2];                                              \
-            if (q8) {                                                                                               \
+            if (T <= 5 && (!cB.kvq8 || n + T <= ATT_BUCKET)) {                                                      \
+                switch (T) {                                                                                        \
+                case 1: KVB_CORE_T(NS, 1); break;                                                                   \
+                case 2: KVB_CORE_T(NS, 2); break;                                                                   \
+                case 3: KVB_CORE_T(NS, 3); break;                                                                   \
+                case 4: KVB_CORE_T(NS, 4); break;                                                                   \
+                default: KVB_CORE_T(NS, 5); break;                                                                  \
+                }                                                                                                   \
+            } else if (q8) {                                                                                        \
                 switch (T) {                                                                                        \
                 case 1: NS::attn_core_q8<1>(W, slot, n, b0); break;                                                 \
                 case 2: NS::attn_core_q8<2>(W, slot, n, b0); break;                                                 \
                 case 3: NS::attn_core_q8<3>(W, slot, n, b0); break;                                                 \
                 case 4: NS::attn_core_q8<4>(W, slot, n, b0); break;                                                 \
                 case 5: NS::attn_core_q8<5>(W, slot, n, b0); break;                                                 \
-                case 6: NS::attn_core_w48q<6>(W, slot, n, -1, b0); break;                                          \
-                case 7: NS::attn_core_w48q<7>(W, slot, n, -1, b0); break;                                          \
                 default: NS::attn_core_w48q<8>(W, slot, n, -1, b0); break;                                          \
                 }                                                                                                   \
             } else {                                                                                                \
@@ -97,8 +111,6 @@ __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
                 case 3: NS::attn_core_q8m<3>(W, slot, n, b0); break;                                                \
                 case 4: NS::attn_core_q8m<4>(W, slot, n, b0); break;                                                \
                 case 5: NS::attn_core_q8m<5>(W, slot, n, b0); break;                                                \
-                case 6: NS::attn_core_w48m<6>(W, slot, n, b0); break;                                               \
-                case 7: NS::attn_core_w48m<7>(W, slot, n, b0); break;                                               \
                 default: NS::attn_core_w48m<8>(W, slot, n, b0); break;                                              \
                 }                                                                                                   \
             }                                                                                                       \
@@ -167,14 +179,30 @@ void fill_floats(float * d, size_t n, uint64_t seed) {
     CK(cudaMemcpy(d, t.data(), n * 4, cudaMemcpyHostToDevice));
 }
 
-struct Fmt {
+// the fp16 cache's K / V rows: about N(0, 1)
+void fill_halves(__half * d, size_t n, uint64_t seed) {
+    Rng r{seed * 0xA0761D6478BD642Full + 777ull};
+    std::vector<__half> t(n);
+    for (size_t i = 0; i < n; i++) {
+        const uint64_t x = r.next();
+        const double u = ((x & 0xffffff) + 0.5) / (double) (1 << 24), v = (((x >> 24) & 0xffffff) + 0.5) / (double) (1 << 24);
+        t[i] = __float2half((float) (sqrt(-2 * log(u)) * cos(6.283185307 * v)));
+    }
+    CK(cudaMemcpy(d, t.data(), n * 2, cudaMemcpyHostToDevice));
+}
+
+struct Fmt { // kb = vb = 16: the fp16 cache
     int kb, vb, kr, win;
     const char * name;
+    int vr = 0; // V stored rotated (MK_KV "r" on V)
 };
 
 // the KV buffers are big enough for q8 at this context and hold the same random bytes for every format
 int8_t * g_kq, * g_vq, * g_krq, * g_vrq;
 __half * g_ks, * g_vs, * g_krs, * g_vrs;
+__half * g_kh, * g_vh; // the fp16 cache (slot 0), allocated by the first set_fmt that needs it
+// tinv's T 6 / 7 launches: q / k / v rows 0 .. T - 1 as hb's, the padding rows T .. 7 from the other random rows g_a*
+float * g_pq, * g_pk, * g_pv, * g_aq, * g_ak, * g_av;
 
 void set_fmt(const Fmt & f) {
     for (int s = 0; s < N_ATT_SLOTS; s++) {
@@ -185,7 +213,7 @@ void set_fmt(const Fmt & f) {
         hb.kvb[0][s] = f.kb;
         hb.kvb[1][s] = f.vb;
         hb.kvr[s] = f.kr;
-        hb.kvrv[s] = 0;
+        hb.kvrv[s] = f.vr;
         hb.kvrp[0][s] = f.win && f.kb != 8 ? g_krq : nullptr;
         hb.kvrp[1][s] = f.win && f.vb != 8 ? g_vrq : nullptr;
         hb.kvrs[0][s] = f.win && f.kb != 8 ? g_krs : nullptr;
@@ -194,6 +222,16 @@ void set_fmt(const Fmt & f) {
     hb.kvwin = f.win;
     const int wb = (f.win + ATT_BUCKET - 1) / ATT_BUCKET;
     hb.kvrc = f.win ? (wb + 1) * ATT_BUCKET + ATP : 0;
+    hb.kvq8 = f.kb != 16;
+    if (f.kb == 16 && !g_kh) {
+        const size_t n = (size_t) NKV * g_ctx * HD;
+        g_kh = dalloc<__half>(n);
+        g_vh = dalloc<__half>(n);
+        fill_halves(g_kh, n, 21);
+        fill_halves(g_vh, n, 22);
+    }
+    hb.kc = f.kb == 16 ? g_kh : nullptr;
+    hb.vc = f.kb == 16 ? g_vh : nullptr;
     CK(cudaMemcpyToSymbol(cBs, &hb, sizeof hb));
 }
 
@@ -223,6 +261,11 @@ void fetch_rows(std::vector<int8_t> & o, const Fmt & f, int T, int n) {
     };
     for (int g = 0; g < NKV; g++) {
         const size_t r = (size_t) g * g_ctx + n;
+        if (f.kb == 16) {
+            add(g_kh + r * HD, (size_t) T * HD * 2);
+            add(g_vh + r * HD, (size_t) T * HD * 2);
+            continue;
+        }
         add(g_kq + r * (HD * f.kb / 8), (size_t) T * (HD * f.kb / 8));
         add(g_vq + r * (HD * f.vb / 8), (size_t) T * (HD * f.vb / 8));
         add(g_ks + r * (HD / 32), (size_t) T * (HD / 32) * 2);
@@ -274,13 +317,30 @@ void dims(int L, int & nch, int & cs) {
 
 // T-invariance of the working tree's kernels: row (hq, t) of a T-row launch at n has the partials and (m, l) of row hq of a
 // 1-row launch at n + t on the same q / k / v rows, in every chunk of the 1-row launch; the T-row launch's chunks past it
-// hold no position <= n + t (m -inf, l 0, zero partials); both launches store the same K / V rows
+// hold no position <= n + t (m -inf, l 0, zero partials); both launches store the same K / V rows. T 6 / 7 run as the
+// engine runs them, in the 8-row kernel at L_ctx n + 8 (rows hq * 8 + t), its padding rows T .. 7 other random q / k / v
 int tinv_case(const Fmt & f, int T, int n) {
     const bool q8 = f.kb == 8 && f.vb == 8;
+    const int TK = T > 5 ? MAXT : T; // the kernel's rows
     Out a, b;
-    run_one(true, f, q8, T, 0, n, 0, a);
+    if (TK != T) {
+        auto pad = [&](float * dst, const float * real, const float * alt, size_t row) {
+            CK(cudaMemcpy(dst, real, (size_t) T * row * 4, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(dst + (size_t) T * row, alt + (size_t) T * row, (size_t) (TK - T) * row * 4, cudaMemcpyDeviceToDevice));
+        };
+        pad(g_pq, hb.qbuf, g_aq, QG);
+        pad(g_pk, hb.kbuf, g_ak, KVD);
+        pad(g_pv, hb.vbuf, g_av, KVD);
+        Bufs hp = hb;
+        hp.qbuf = g_pq, hp.kbuf = g_pk, hp.vbuf = g_pv;
+        CK(cudaMemcpyToSymbol(cBs, &hp, sizeof hp));
+        run_one(true, f, q8, T, 0, n, 0, a);
+        CK(cudaMemcpyToSymbol(cBs, &hb, sizeof hb));
+    } else {
+        run_one(true, f, q8, T, 0, n, 0, a);
+    }
     int nch, cs;
-    dims(n + T, nch, cs);
+    dims(n + TK, nch, cs);
     long bad = 0, chk = 0, rows_bad = 0;
     for (int t = 0; t < T; t++) {
         Bufs h1 = hb;
@@ -296,7 +356,7 @@ int tinv_case(const Fmt & f, int T, int n) {
         for (int g = 0; g < NKV; g++)
             for (int c = 0; c < nch; c++)
                 for (int hq = 0; hq < 6; hq++) {
-                    const size_t oT = (size_t) (g * nch + c) * AR + hq * T + t;
+                    const size_t oT = (size_t) (g * nch + c) * AR + hq * TK + t;
                     chk++;
                     if (c < nch1) {
                         const size_t o1 = (size_t) (g * nch1 + c) * AR + hq;
@@ -311,8 +371,9 @@ int tinv_case(const Fmt & f, int T, int n) {
     std::vector<int8_t> rows1; // rows n .. n + T - 1 as the 1-row launches stored them, over the T-row launch's
     fetch_rows(rows1, f, T, n);
     rows_bad = rows1 != a.rows;
-    printf("tinv K%d V%d r%d w%d T%d n %6d (%d chunks of %d): %s (%ld of %ld (row, chunk) partials differ from the 1-row launches, "
-           "stored rows %s)\n", f.kb, f.vb, f.kr, f.win, T, n, nch, cs, bad || rows_bad ? "DIFF" : "OK", bad, chk, rows_bad ? "DIFF" : "same");
+    printf("tinv K%d V%d r%d rv%d w%d T%d%s n %6d (%d chunks of %d): %s (%ld of %ld (row, chunk) partials differ from the 1-row launches, "
+           "stored rows %s)\n", f.kb, f.vb, f.kr, f.vr, f.win, T, TK != T ? " (8-row kernel)" : "", n, nch, cs, bad || rows_bad ? "DIFF" : "OK", bad,
+           chk, rows_bad ? "DIFF" : "same");
     fflush(stdout);
     return bad || rows_bad;
 }
@@ -347,6 +408,15 @@ void setup(int ctx_positions) {
     fill_floats(hb.qbuf, (size_t) MAXD * QG, 9);
     fill_floats(hb.kbuf, (size_t) MAXD * KVD, 10);
     fill_floats(hb.vbuf, (size_t) MAXD * KVD, 11);
+    g_pq = dalloc<float>((size_t) MAXD * QG + 64), g_aq = dalloc<float>((size_t) MAXD * QG + 64);
+    g_pk = dalloc<float>((size_t) MAXD * KVD + 64), g_ak = dalloc<float>((size_t) MAXD * KVD + 64);
+    g_pv = dalloc<float>((size_t) MAXD * KVD + 64), g_av = dalloc<float>((size_t) MAXD * KVD + 64);
+    fill_floats(g_aq, (size_t) MAXD * QG + 64, 12);
+    fill_floats(g_ak, (size_t) MAXD * KVD + 64, 13);
+    fill_floats(g_av, (size_t) MAXD * KVD + 64, 14);
+    fill_floats(g_pq, (size_t) MAXD * QG + 64, 12); // (rows past MAXT: the kernels' unconditional loads read them)
+    fill_floats(g_pk, (size_t) MAXD * KVD + 64, 13);
+    fill_floats(g_pv, (size_t) MAXD * KVD + 64, 14);
     hb.apart = dalloc<float>(APART_ITEMS * AR * 256);
     hb.aml = dalloc<float2>(APART_ITEMS * AR);
     // RoPE [ctx][32] (cos, sin): any unit pairs do
@@ -458,14 +528,16 @@ int main(int argc, char ** argv) {
     if (!strcmp(argv[1], "tinv")) {
         setup(42000);
         long bad = 0;
-        const Fmt V85{8, 5, 0, 2048, "85"};
-        for (const Fmt & f : {Q, D, F, V85}) {
+        // E: preset E (K 6 / V 4, both rotated); f16: the fp16 cache (attn_core_t at T <= 5 only). n < ATT_BUCKET: attn_core_t
+        // at T <= 5 against the 8-row kernel's rows and the 1-row launches
+        const Fmt V85{8, 5, 0, 2048, "85"}, E{6, 4, 1, 2048, "E", 1}, H{16, 16, 0, 0, "f16"};
+        for (const Fmt & f : {Q, D, F, V85, E, H}) {
             set_fmt(f);
-            for (int n : {700, 1300, 2600, 5000, 10007, 40013})
-                for (int T = 2; T <= 8; T++) {
+            for (int n : {0, 1, 100, 600, 636, 700, 1300, 2600, 5000, 10007, 40013})
+                for (int T = 2; T <= (f.kb == 16 ? 5 : 8); T++) {
                     int a0, c0, a1, c1;
                     dims(n + 1, a0, c0);
-                    dims(n + T, a1, c1);
+                    dims(n + (T > 5 ? MAXT : T), a1, c1);
                     if (c0 != c1) continue; // (the host never lets one launch's rows straddle a bucket: att_cap_T)
                     bad += tinv_case(f, T, n);
                 }
@@ -483,15 +555,14 @@ int main(int argc, char ** argv) {
         set_fmt(f);
         for (int n : ns)
             for (int T : Ts) {
-                if (T <= 5 && n + T <= ATT_BUCKET) continue; // short chunks: attn_core_t, not these kernels
-                const int b0 = n % 7 == 0 ? 3 : 0;
+                const int b0 = n % 7 == 0 ? 3 : 0; // (T <= 5 and n + T <= ATT_BUCKET: attn_core_t)
                 bad += check_case(f, false, T, T == 1 ? 16 : 0, n, b0, false);
             }
     }
     set_fmt(Q);
     for (int n : ns)
         for (int T : Ts) {
-            if (T <= 5 && n + T <= ATT_BUCKET) continue;
+            if (T <= 5 && n + T <= ATT_BUCKET) continue; // (attn_core_t: the same kernel for both)
             bad += check_case(Q, true, T, T == 1 ? 16 : 0, n, 0, true);
             bad += check_case(Q, true, T, T == 1 ? 16 : 0, n, 0, false); // the MIX kernel on all-q8 slots
         }
