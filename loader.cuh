@@ -195,16 +195,14 @@ class Prefetch {
         }
         done_.reset(new std::atomic<uint8_t>[pc_.size() + 1]);
         for (size_t i = 0; i <= pc_.size(); i++) done_[i] = 0;
-        for (int i = 0; i < nth; i++) th_.emplace_back([this] { run(); });
-    }
-    ~Prefetch() {
-        {
-            std::lock_guard<std::mutex> l(mu_);
-            stop_ = true;
+        try {
+            for (int i = 0; i < nth; i++) th_.emplace_back([this] { run(); });
+        } catch (const std::exception & e) { // (no destructor runs for a half-built object: the started threads stop here)
+            stop_threads();
+            throw std::runtime_error("cannot start " + std::to_string(nth) + " read-ahead threads (MK_LOAD_IO; 0: none): " + e.what());
         }
-        cv_.notify_all();
-        for (auto & t : th_) t.join();
     }
+    ~Prefetch() { stop_threads(); }
     // returns once every byte of t has been read (touched) at least once
     void need(const gguf::Tensor & t) {
         const auto it = ix_.find(t.data);
@@ -247,6 +245,14 @@ class Prefetch {
     std::mutex mu_;
     std::condition_variable cv_, cvd_;
     std::vector<std::thread> th_;
+    void stop_threads() {
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto & t : th_) t.join();
+    }
     void run() {
         for (;;) {
             size_t i;
@@ -320,8 +326,14 @@ struct Uploader {
     void start(bool want_async, int dev) {
         if (!want_async) return;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        try {
+            th = std::thread([this, dev] { run(dev); });
+        } catch (const std::exception & e) { // (async stays false: halt() has no thread to join)
+            cudaStreamDestroy(st);
+            st = nullptr;
+            throw std::runtime_error(std::string("cannot start the weight upload thread (MK_LOAD_ASYNC=0: none): ") + e.what());
+        }
         async = true;
-        th = std::thread([this, dev] { run(dev); });
     }
     void raise() {
         if (err != cudaSuccess) mk_cuda_fail(err, "weight upload (cudaMemcpyAsync)", __FILE__, __LINE__);
