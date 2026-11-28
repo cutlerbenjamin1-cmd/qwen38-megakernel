@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Package a Linux release (tarball + sha256, its line in the output folder's SHA256SUMS.txt) from a finished `make` of
-# this tree.
+# Package a Linux release (tarball + sha256, its line in the output folder's SHA256SUMS.txt) from a finished
+# `make RELEASE=1` of this tree.
 #   scripts/package_release.sh --version v2026.10.22 [--llama ../llama.cpp] [--out dist]
 # The llama.cpp build should be CPU-only and portable (docs/BUILDING.md, "Prebuilt packages"). Needs patchelf
 # (`pip install patchelf`): the binaries are re-pointed at their own directory ($ORIGIN) instead of the build tree.
@@ -28,10 +28,23 @@ for f in "${ELF_ROOT[@]}" "${ELF_TOOLS[@]}"; do [ -f "$f" ] || { echo "missing $
 COMMIT="$(sed -n 's/^#define MK_BUILD_COMMIT "\(.*\)"/\1/p' build/mk_build_info.h)"
 FLAGS="$(sed -n 's/^#define MK_BUILD_FLAGS "\(.*\)"/\1/p' build/mk_build_info.h)"
 [ "$COMMIT" = "$(git rev-parse --short=12 HEAD)" ] || { echo "the build is of '$COMMIT', HEAD is $(git rev-parse --short=12 HEAD): run make again" >&2; exit 1; }
+# the text files below are copied from the working tree: each must be the commit's (not edited since, and no untracked
+# or ignored file among them)
+SRC=('server/*.py' scripts/serve.sh scripts/exactness.py scripts/l2_sweep.py docs README.md LICENSE THIRD_PARTY_NOTICES.md
+     requirements.txt draft_vocab_32k.bin)
+DIFF="$(git status --porcelain --untracked-files=all --ignored -- "${SRC[@]}")"
+[ -z "$DIFF" ] || { echo "files to package are not the commit's (git status):" >&2; echo "$DIFF" >&2; exit 1; }
 
 # the GPU code the build holds (Makefile ARCH: the first GPU's, unless given)
-ARCHS="$("$(dirname "$NVCC")/cuobjdump" --list-elf libqwen38mk.so | grep -oE 'sm_[0-9]+[a-z]?' | sort -u | paste -sd- - || true)"
+CUOBJDUMP="$(dirname "$NVCC")/cuobjdump"
+ARCHS="$("$CUOBJDUMP" --list-elf libqwen38mk.so | grep -oE 'sm_[0-9]+[a-z]?' | sort -u | paste -sd- - || true)"
 [ -n "$ARCHS" ] || { echo "no GPU code found in libqwen38mk.so (cuobjdump --list-elf)" >&2; exit 1; }
+# machine code only (make RELEASE=1): the default build's PTX copy of the device code, never compiled for a GPU the
+# engine accepts, adds 63 MB and names this tree's files inside the compressed fatbinary
+for f in qwen38_mk libqwen38mk.so; do
+    n="$("$CUOBJDUMP" --list-ptx "$f" 2>/dev/null | grep -c '^PTX file' || true)"
+    [ "$n" = 0 ] || { echo "$f holds PTX (a default build): package a make RELEASE=1 build" >&2; exit 1; }
+done
 GPU_NOTE=""
 [ "$ARCHS" = sm_86 ] && GPU_NOTE=" (compute capability 8.6; 8.9 runs it, untested)"
 
@@ -43,7 +56,7 @@ cp "${ELF_TOOLS[@]}" "$STAGE/tools/"
 # llama.cpp's libraries under the names the binaries ask for (their SONAMEs)
 LIBS=()
 for l in libllama libggml libggml-base libggml-cpu libmtmd; do
-    f=$(ls "$LLAMA/build/bin/$l.so."[0-9] 2>/dev/null | head -n1)
+    f=$(ls "$LLAMA/build/bin/$l.so."[0-9] 2>/dev/null | head -n1 || true)
     [ -n "$f" ] || { echo "missing $LLAMA/build/bin/$l.so.N" >&2; exit 1; }
     cp -L "$f" "$STAGE/"; LIBS+=("$(basename "$f")")
 done
@@ -58,6 +71,9 @@ cp "$LLAMA/LICENSE" "$STAGE/licenses/llama.cpp-LICENSE"
 for f in "$LLAMA"/licenses/*; do [ -f "$f" ] && cp "$f" "$STAGE/licenses/llama.cpp-$(basename "$f")"; done
 sed -n '/^This software is available under 2 licenses/,$p' "$LLAMA/vendor/stb/stb_image.h" > "$STAGE/licenses/stb_image-LICENSE"
 sed -n '/^This software is available as a choice of the following licenses/,$p' "$LLAMA/vendor/miniaudio/miniaudio.h" > "$STAGE/licenses/miniaudio-LICENSE"
+# llamafile's tinyBLAS, compiled into libggml-cpu: its MIT notice is the comment at the top of sgemm.cpp
+sed -n '1,/^\/\/ SOFTWARE\.$/{s|^// \{0,1\}||;p}' "$LLAMA/ggml/src/ggml-cpu/llamafile/sgemm.cpp" > "$STAGE/licenses/llamafile-sgemm-LICENSE"
+grep -q '^Copyright .*Mozilla Foundation' "$STAGE/licenses/llamafile-sgemm-LICENSE" || { echo "no copyright notice at the top of sgemm.cpp" >&2; exit 1; }
 for f in "$STAGE"/licenses/*; do [ -s "$f" ] || { echo "empty license file $f" >&2; exit 1; }; done
 
 # every library a binary needs is in the package or a system library; nothing points back into a build tree
@@ -77,6 +93,9 @@ GLIBC=$(find "$STAGE" -type f \( -name '*.so*' -o -name qwen38_mk -o -path '*/to
 GLIBCXX=$(find "$STAGE" -type f \( -name '*.so*' -o -name qwen38_mk -o -path '*/tools/*' \) -exec objdump -T {} \; |
           grep -oE 'GLIBCXX_[0-9.]+' | sort -Vu | tail -n1)
 
+# the driver needs to support the toolkit's CUDA version (the runtime is linked statically)
+CUDA_VER="$("$NVCC" --version | sed -n 's/.*release \([0-9]*\.[0-9]*\),.*/\1/p')"
+[ -n "$CUDA_VER" ] || { echo "no CUDA version in $NVCC --version" >&2; exit 1; }
 cat > "$STAGE/BUILD_INFO.txt" << EOF
 qwen38-megakernel $VERSION, Linux x86-64
 commit     $COMMIT (https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/tree/$COMMIT)
@@ -85,7 +104,7 @@ GPU code   ${ARCHS//-/, }$GPU_NOTE
 CUDA       $("$NVCC" --version | tail -n1)
 compiler   $(g++ --version | head -n1)
 llama.cpp  $(git -C "$LLAMA" describe --tags 2>/dev/null) (https://github.com/ggml-org/llama.cpp/tree/$(git -C "$LLAMA" describe --tags 2>/dev/null)), $(grep -E '^(GGML_(CUDA|NATIVE|AVX2|AVX512|OPENMP)):' "$LLAMA/build/CMakeCache.txt" | sed 's/:BOOL//' | tr '\n' ' ')
-needs      $GLIBC, $GLIBCXX (libstdc++), an NVIDIA driver with CUDA 13.2 support, an x86-64 CPU with AVX2
+needs      $GLIBC, $GLIBCXX (libstdc++), an NVIDIA driver with CUDA $CUDA_VER support, an x86-64 CPU with AVX2
 built      $(date -u +%Y-%m-%dT%H:%MZ)
 EOF
 cat > "$STAGE/QUICKSTART.txt" << 'EOF'
@@ -104,11 +123,20 @@ docs/CONFIGURATION.md. What is in this package and what it needs: BUILD_INFO.txt
 EOF
 
 # no file names the build machine's folders (llama.cpp's own __FILE__ strings need its cmake run with
-# -ffile-prefix-map, docs/BUILDING.md "Prebuilt packages")
+# -ffile-prefix-map, docs/BUILDING.md "Prebuilt packages"), the engine binaries' device code included: it sits
+# compressed in their fatbinary, so it is extracted (cuobjdump -xelf) and searched too
+DEV="$(mktemp -d)"
+trap 'rm -rf "$DEV"' EXIT
+for f in qwen38_mk libqwen38mk.so; do
+    mkdir "$DEV/$f"
+    (cd "$DEV/$f" && "$CUOBJDUMP" -xelf all "$STAGE/$f" > /dev/null) || { echo "cuobjdump -xelf all $f failed" >&2; exit 1; }
+    [ -n "$(ls -A "$DEV/$f")" ] || { echo "no device code extracted from $f" >&2; exit 1; }
+done
 leak=0
 for p in "${HOME:-}" "$ROOT" "$LLAMA"; do
     [ "${#p}" -gt 1 ] || continue
     while IFS= read -r f; do echo "${f#"$STAGE/"} names $p" >&2; leak=1; done < <(grep -rlF -- "$p/" "$STAGE" || true)
+    while IFS= read -r f; do echo "the device code of ${f#"$DEV/"} names $p" >&2; leak=1; done < <(grep -rlF -- "$p" "$DEV" || true)
 done
 [ $leak = 0 ] || { echo "build paths in the package" >&2; exit 1; }
 
