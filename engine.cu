@@ -3,6 +3,11 @@
 
 #include "engine_impl.h"
 
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
+
 static std::atomic<int> g_verbose{-1}; // -1: MK_VERBOSE decides, at the first call
 
 bool mk_verbose() {
@@ -96,7 +101,9 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
     if (dv_pin) {
         // asynchronous on the launch stream (ordered before the next launch). The staged ids [n0, n0 + k) are not
         // rewritten before a later synchronisation: appends go past them, and dv_truncate's synchronous row-count copy
-        // waits for every copy queued before it (the next dv_add after it may restage the same ids)
+        // waits for every copy queued before it (the next dv_add after it may restage the same ids). The staged row
+        // count (dv_pin[dv_base + DV_EXTRA]) is rewritten by every dv_add: a host wait separates any two (the launch's
+        // wait_device after a step's or a prefill's dv_add, dv_truncate's copy in dv_rebuild)
         m.N = (int) dv_ids.size();
         memcpy(dv_pin + n0, dv_ids.data() + n0, k * 4);
         dv_pin[dv_base + DV_EXTRA] = m.N;
@@ -166,6 +173,7 @@ void MKEngine::Impl::wait_event(cudaEvent_t ev, const char * what, double limit)
                     "[mk] watchdog: the GPU did not finish %s within %g s (mode %d, T %d, position %d, committed %d, "
                     "launches %ld, last CUDA error: %s). The device or its driver is stuck: exiting with code 3.\n",
                     what, limit, wd_mode, wd_T, hctl.n, hctl.dn_c, launches_seen, cudaGetErrorString(le));
+            fflush(stdout); // (as mk_cuda_fail's exit: the CLI's output so far)
             fflush(stderr);
             _exit(3);
         }
@@ -176,6 +184,18 @@ void MKEngine::Impl::wait_event(cudaEvent_t ev, const char * what, double limit)
         if (el > wd_spin_s) std::this_thread::sleep_for(std::chrono::microseconds(el > 2.0 ? 2000 : 100));
 #endif
     }
+}
+
+void MKEngine::Impl::wait_all(const char * what, double limit) {
+    if (limit > 0.0 && wd_ev) {
+        wait_device(what, limit);
+        for (cudaStream_t s : {ck_sv, ck_st, pf_s2, pf_s3}) // (null: not made, e.g. pf_s3 without pf_fork)
+            if (s) {
+                CK(cudaEventRecord(wd_ev, s));
+                wait_event(wd_ev, what, limit);
+            }
+    }
+    CK(cudaDeviceSynchronize());
 }
 
 void MKEngine::Impl::mem_mark(const char * tag) {
@@ -316,7 +336,7 @@ int MKEngine::Impl::ctx_limit() const {
 void MKEngine::Impl::emb_reserve(size_t floats) {
     if (floats <= emb_cap) return;
     pf_init();
-    CK(cudaDeviceSynchronize()); // (no kernel still reads the old rows)
+    wait_all("the work queued before an image prompt", wd_long()); // (no kernel still reads the old rows)
     if (emb_host) CK(cudaFreeHost(emb_host));
     emb_host = nullptr;
     emb_cap = 0;
@@ -466,6 +486,10 @@ void MKEngine::Impl::prof_collect(int T) {
     for (int k = 1; k < 4096 && pr[k]; k++) {
         const unsigned long long t = pr[k] >> 8;
         const int tag = (int) (pr[k] & 0xff);
+        if (tag >= PH_COUNT) { // (a stamp no phase wrote: prof_dump prints it as ?)
+            prev = t;
+            continue;
+        }
         const double dt = (double) (t - prev);
         ph_ns[tag] += dt;
         ph_n[tag]++;
@@ -630,20 +654,22 @@ void MKEngine::Impl::bench() {
         for (int T : {1, 4}) {
             float best = 1e30f;
             cudaEvent_t a, b;
-            cudaEventCreate(&a);
-            cudaEventCreate(&b);
+            CK(cudaEventCreate(&a));
+            CK(cudaEventCreate(&b));
             for (int rep = 0; rep < 400; rep++) {
-                cudaEventRecord(a);
+                CK(cudaEventRecord(a));
                 Launch L{MODE_BENCH, T, which, which == 2 ? 0 : (rep % 16), 0};
                 void * args[] = {&L};
                 CK(cudaMemsetAsync(hb.bar, 0, 2 * GS_GO * 4));
                 CK(cudaLaunchCooperativeKernel(mkl::k_mk_cycle, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
-                cudaEventRecord(b);
+                CK(cudaEventRecord(b));
                 CK(cudaEventSynchronize(b));
                 float ms;
-                cudaEventElapsedTime(&ms, a, b);
+                CK(cudaEventElapsedTime(&ms, a, b));
                 best = std::min(best, ms);
             }
+            CK(cudaEventDestroy(a));
+            CK(cudaEventDestroy(b));
             fprintf(stderr, "[mk-bench] %-8s T=%d: %.1f us/launch (1 layer + barrier + launch overhead)\n", names[which], T, best * 1000);
         }
     err_host[0] = err_host[1] = 0; // (bench launches run on synthetic state)
@@ -744,7 +770,9 @@ void MKEngine::Impl::kv_demote_to(int upto) { // demote everything older than `u
 }
 
 void MKEngine::Impl::set_penalty(float pres, float freq) {
-    if (!std::isfinite(pres) || !std::isfinite(freq)) throw std::runtime_error("penalties must be finite");
+    // (|value| <= 1e30: freq times a token's count, up to 65535, stays a finite fp32 shift of its logit)
+    if (!(std::fabs(pres) <= 1e30f) || !(std::fabs(freq) <= 1e30f))
+        throw std::runtime_error("penalties must be finite numbers of at most 1e30");
     if ((pres != 0.f || freq != 0.f) && !hb.pcnt) {
         // (hb.pcnt only after the kernels' copy: a failed copy leaves both unset, and the next call retries)
         decltype(hb.pcnt) pc = dalloc<unsigned short>(VOCAB, DA_INIT0); // (the first response's counts: these zeros)
@@ -810,17 +838,46 @@ MKEngine::MKEngine(const std::string & path, int ctx, int n_draft, const std::st
 #endif
 }
 
+// set_policy's values: the whole value (spaces after it aside) a base-10 integer / a finite number in [lo, hi], else an
+// error naming the item and what it takes
+static bool pol_end_ok(const char * s, const char * end) {
+    if (end == s) return false;
+    for (; *end; end++)
+        if (!isspace((unsigned char) *end)) return false;
+    return true;
+}
+static int pol_int(const std::string & k, const std::string & v, long lo, long hi, const char * takes) {
+    errno = 0;
+    char * end = nullptr;
+    const long x = strtol(v.c_str(), &end, 10);
+    if (!pol_end_ok(v.c_str(), end) || errno == ERANGE || x < lo || x > hi)
+        throw std::runtime_error("policy: " + k + "=" + v + ": expected " + takes);
+    return (int) x;
+}
+static float pol_num(const std::string & k, const std::string & v, float lo, float hi, const char * takes) {
+    errno = 0;
+    char * end = nullptr;
+    const float x = strtof(v.c_str(), &end); // (as std::stof)
+    if (!pol_end_ok(v.c_str(), end) || errno == ERANGE || !(x >= lo && x <= hi))
+        throw std::runtime_error("policy: " + k + "=" + v + ": expected " + takes);
+    return x;
+}
+
 // "key=value,...": depth=0|1|2 (see Impl::Policy), dmin=N; on-device early stop (Launch::gate_*): drop=F,
 // stop=F (every draft), dropK=F / stopK=F (draft K = 1 .. MAXD - 1), chain=0|1; h1=0|1 (sampled drafts when
 // sampling); dq4=0|1 (MK_DRAFT_Q4=1 only: the draft head reads lm_head / its Q4_K copy; kept until changed);
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
 // g7=0|1 (the depth > 5 gates, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
-// "" = defaults
+// "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
     Impl::Policy pol;
     float dk[MAXD - 1], sk[MAXD - 1]; // per-draft overrides
     for (int j = 0; j < MAXD - 1; j++) dk[j] = sk[j] = -1.f;
+    const auto gate = [](const std::string & k, const std::string & v) {
+        return pol_num(k, v, 0.f, std::numeric_limits<float>::max(), "a number >= 0");
+    };
+    int dq4 = -1; // (applied once every item is read)
     auto draft_key = [](const std::string & k) { // dropK / stopK: K (1 .. MAXD - 1), else 0
         if (k.size() < 5 || k.size() > 6 || (k.compare(0, 4, "drop") != 0 && k.compare(0, 4, "stop") != 0)) return 0;
         int K = 0;
@@ -843,30 +900,32 @@ void MKEngine::set_policy(const std::string & spec) {
         const int dkey = draft_key(k);
         if (k == "drop" || k == "stop" || dkey)
             pol.g7 = 0; // explicit gates replace the depth > 5 defaults
-        if (k == "depth") pol.depth = std::stoi(v);
-        else if (k == "dmin") pol.dmin = std::stoi(v);
-        else if (k == "drop") for (float & x : pol.gate_drop) x = std::stof(v);
-        else if (k == "stop") for (float & x : pol.gate_stop) x = std::stof(v);
+        if (k == "depth") pol.depth = pol_int(k, v, 0, 2, "0, 1 or 2");
+        else if (k == "dmin") pol.dmin = pol_int(k, v, 0, INT_MAX, "an integer >= 0");
+        else if (k == "drop") for (float & x : pol.gate_drop) x = gate(k, v);
+        else if (k == "stop") for (float & x : pol.gate_stop) x = gate(k, v);
         else if (dkey) // dropK / stopK: draft K alone (e.g. drop4: the T = 5 verify row)
-            (k[0] == 'd' ? dk : sk)[dkey - 1] = std::stof(v);
-        else if (k == "droplast") pol.drop_last = std::stof(v), pol.g7 = 0; // the deepest draft (k = n_draft - 1)
-        else if (k == "g7") pol.g7 = std::stoi(v);
-        else if (k == "dstop") pol.dstop = std::stof(v); // (deep chain: g7's stop past draft 7)
-        else if (k == "tier") pol.tier = std::stof(v);   // (deep chain: Policy::tier, 0 = always verify every draft)
-        else if (k == "dctx") pol.dctx = std::stoi(v); // from position dctx on: at most 4 drafts
-        else if (k == "chain") pol.gate_chain = std::stoi(v);
-        else if (k == "h1") pol.h1 = std::stoi(v);
+            (k[0] == 'd' ? dk : sk)[dkey - 1] = gate(k, v);
+        else if (k == "droplast") pol.drop_last = gate(k, v), pol.g7 = 0; // the deepest draft (k = n_draft - 1)
+        else if (k == "g7") pol.g7 = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "dstop") pol.dstop = gate(k, v); // (deep chain: g7's stop past draft 7)
+        else if (k == "tier") pol.tier = gate(k, v);   // (deep chain: Policy::tier, 0 = always verify every draft)
+        else if (k == "dctx") pol.dctx = pol_int(k, v, 0, INT_MAX, "a position >= 0"); // from position dctx on: at most 4 drafts
+        else if (k == "chain") pol.gate_chain = pol_int(k, v, 0, 2, "0, 1 or 2");
+        else if (k == "h1") pol.h1 = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "blk") {
-            if (std::stoi(v)) throw std::runtime_error("policy blk=" + v + " was removed (block verification of sampled drafts; blk=0 is the only value)");
+            if (pol_int(k, v, INT_MIN, INT_MAX, "an integer"))
+                throw std::runtime_error("policy blk=" + v + " was removed (block verification of sampled drafts; blk=0 is the only value)");
         }
         else if (k == "mtpq") throw std::runtime_error("policy mtpq was removed: the MTP block is always re-quantised to Q4_K");
-        else if (k == "dq4") p_->set_draft_q4(std::stoi(v)); // MK_DRAFT_Q4=1 only; from the next launch
+        else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // MK_DRAFT_Q4=1 only; from the next launch
         else throw std::runtime_error("policy: unknown key " + k);
     }
     for (int j = 0; j < MAXD - 1; j++) {
         if (dk[j] >= 0.f) pol.gate_drop[j] = dk[j];
         if (sk[j] >= 0.f) pol.gate_stop[j] = sk[j];
     }
+    if (dq4 >= 0) p_->set_draft_q4(dq4);
     p_->pol = pol;
 }
 
@@ -901,9 +960,8 @@ int MKEngine::position() const { return p_->hctl.n; }
 
 void MKEngine::set_n_draft(int n) {
     if (!p_->has_mtp && n > 0) { // (no MTP block: depth 0, a notice once)
-        static bool told = false;
-        if (!told && mk_verbose()) fprintf(stderr, "[mk] n_draft %d -> 0 (no MTP layer)\n", n);
-        told = true;
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true) && mk_verbose()) fprintf(stderr, "[mk] n_draft %d -> 0 (no MTP layer)\n", n);
         n = 0;
     }
     if (n < 0 || n > p_->n_draft_cap)
@@ -935,7 +993,8 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
 }
 
 int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact,
-                      const std::vector<MKImage> & images_in) {
+                      const std::vector<MKImage> & images_in) try {
+    p_->pf_dirty = false;
     struct PinClear { // (ck_pin's requests are for this call only, whatever happens to it)
         Impl * p;
         ~PinClear() { p->pin_req.clear(); }
@@ -997,7 +1056,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
             throw std::runtime_error("the sequence was rewound to " + std::to_string(n0) + ", inside the image at " +
                                      std::to_string(cut->pos) + ": pass that image again");
         p_->emb_reserve(rows * D);
-        erow.assign((size_t) (end - 1 - n0), -1);
+        erow.assign((size_t) (end - (rows_only ? 0 : 1) - n0), -1); // (a row per position of the batched part)
         size_t r = 0;
         for (const MKImage & m : images) {
             const int a = std::max(m.pos, n0), n = m.pos + m.nx * m.ny - a;
@@ -1047,6 +1106,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     };
     p_->pcnt_clear(); // a new response: the penalties count its generated tokens only
     if (p_->fault_at && ++p_->fault_seen == p_->fault_at) p_->fault_now = true;
+    p_->pf_dirty = true;
     seq.insert(seq.end(), tokens.begin(), tokens.end());
     const bool dv_fresh = p_->dv_n == s0; // (after a reset, rewind or truncate: as a fresh prefill of seq[0, end) builds it)
     if (dv_fresh) {
@@ -1184,9 +1244,21 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     p_->slog_prompt(n0);
 #endif
     return c.out[0];
+} catch (const MKCancelled &) { // (the state is back where it was: stop_if_cancelled)
+    throw;
+} catch (const MKCudaError &) {
+    throw;
+} catch (const std::exception & e) {
+    // another failure (std::bad_alloc, a check in pf_run) once the sequence, the draft vocabulary, the image spans, the
+    // checkpoints or the device state began to change: the sequence is undefined as after a CUDA error, so it is reported
+    // as one (the C API then resets it, a slot call fails its slot); before that the call changed nothing
+    if (!p_->pf_dirty) throw;
+    throw MKCudaError(std::string("prefill stopped part way: ") + e.what() + " (the sequence needs a reset)");
 }
 
 void MKEngine::set_sampling(float temp, float top_p, int top_k, float min_p, unsigned long long seed) {
+    if (!std::isfinite(temp) || !std::isfinite(top_p) || !std::isfinite(min_p))
+        throw std::runtime_error("sampling: temperature, top_p and min_p must be finite");
     if (temp > 0.f && (top_k <= 0 || top_k > TOPK_MAX))
         throw std::runtime_error("sampling needs 1 <= top_k <= " + std::to_string(TOPK_MAX));
     p_->smp_temp = temp;
@@ -1256,6 +1328,7 @@ void MKEngine::truncate(int len) {
 }
 
 std::vector<int> MKEngine::score(const std::vector<int> & tokens) {
+    if (tokens.empty()) throw std::runtime_error("score: no tokens");
     if (tokens.size() + 8 > (size_t) p_->ctx) throw std::runtime_error("sequence exceeds context");
     check_ids(tokens, 0);
     reset();
@@ -1279,13 +1352,15 @@ std::vector<int> MKEngine::score(const std::vector<int> & tokens) {
         for (int k = 0; k < T; k++) pred.push_back(c.tgt[k]);
         i += T;
     }
+    reset(); // (as the batched branch: the launches moved the device's position, the sequence holds none of it)
     return pred;
 }
 
 int MKEngine::n_vocab() { return VOCAB; }
 int MKEngine::n_embd() { return D; }
 int MKEngine::warm_launch(void * stream, const unsigned * stop, double ms, int blocks, int threads, int spin) {
-    if (blocks < 1 || threads < 1 || threads > 1024 || !(ms > 0.0)) return (int) cudaErrorInvalidValue;
+    // (ms <= 1e12: its nanoseconds fit the kernel's 64-bit count)
+    if (blocks < 1 || threads < 1 || threads > 1024 || !(ms > 0.0 && ms <= 1e12)) return (int) cudaErrorInvalidValue;
     mkl::kw_warm(blocks, threads, stop, (unsigned long long) (ms * 1e6), spin, (cudaStream_t) stream);
     return (int) cudaGetLastError();
 }
@@ -1308,13 +1383,13 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
         int prev = 0;
         std::vector<MKImage> im = images;
         std::sort(im.begin(), im.end(), [](const MKImage & a, const MKImage & b) { return a.pos < b.pos; });
-        for (const MKImage & m : im) {
-            if (m.nx <= 0 || m.ny <= 0 || !m.embd || m.pos < prev || m.pos + m.nx * m.ny > mk_from)
+        for (const MKImage & m : im) { // (every image checked before any span is taken)
+            if (m.nx <= 0 || m.ny <= 0 || !m.embd || m.pos < prev || m.pos + (long long) m.nx * m.ny > mk_from)
                 throw std::runtime_error("score_logits: images must be disjoint, inside the batched part (mk_from)");
             prev = m.pos + m.nx * m.ny;
             rows += (size_t) m.nx * m.ny;
-            p_->spans.push_back({m.pos, m.nx, m.ny});
         }
+        for (const MKImage & m : im) p_->spans.push_back({m.pos, m.nx, m.ny});
         p_->rope_sync();
         p_->emb_reserve(rows * D);
         erow.assign((size_t) mk_from, -1);
@@ -1374,6 +1449,11 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
         (stale_pcnt && (pen_pres != 0.f || pen_freq != 0.f)))
         throw std::runtime_error("step: the sequence was brought back (unpark / side_end) without the state this "
                                  "step reads (DeltaNet replay rows, the drafts' q', penalty counts): prefill first");
+    // a step continues where a prefill or step left the device: the sequence's last token at position c.n, not yet
+    // processed (truncate, rewind_to, reset and a cancelled prefill leave other positions until the next prefill)
+    if (seq.size() != (size_t) c.n + 1 || c.dn_c > c.n)
+        throw std::runtime_error("step: the sequence does not end where the device decodes next (a truncate, rewind, reset "
+                                 "or cancelled prefill since the last prefill or step): prefill first");
     // verify the previous launch's drafts, minus any that would put this launch's rows across an
     // attention-partition boundary (once per ATT_BUCKET positions; keeps greedy output depth-independent)
     // T >= 6 runs as one MAXT-row pass (padding rows): the whole n + 1 .. n + MAXT must lie in one partition, else at most 5
@@ -1429,8 +1509,9 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
 }
 
 std::vector<float> MKEngine::last_hidden() {
-    std::vector<float> h(D);
     const int pos = p_->hctl.dn_c - 1;
+    if (pos < 0) throw std::runtime_error("last_hidden: no position processed yet");
+    std::vector<float> h(D);
     p_->ck_wait_restore();
     CK(cudaMemcpy(h.data(), p_->hb.h_hist + (size_t) (pos % H_RING) * D, D * 4, cudaMemcpyDeviceToHost));
     return h;

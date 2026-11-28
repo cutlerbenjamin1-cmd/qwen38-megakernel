@@ -128,9 +128,10 @@ struct MKEngine::Impl {
     //   prefill has uploaded its tokens (ck_issue_restore: nothing on stream 0 then queues behind it on the copy
     //   engine); stream 0 waits for a group's event only before the first kernel that reads that group's state
     //   (pf_run: dn_prep of the group's first layer). Same bytes, same order of use: bit-identical.
-    // If the scratch is too small for the end snapshot (MK_PF_CAP below ~640), the end save copies straight from the
-    // state and stream 0 waits for it before the state is next modified; below 384 there are too few staging slots
-    // too: only ck_exact is saved inside a prompt, by two pf_runs around it (MK_EXACT: no checkpoint inside it).
+    // If the scratch is too small for the end snapshot (MK_PF_CAP below 640, below 768 with every gate / up pair fused),
+    // the end save copies straight from the state and stream 0 waits for it before the state is next modified; below
+    // 384 there are too few staging slots too: only ck_exact is saved inside a prompt, by two pf_runs around it
+    // (MK_EXACT: no checkpoint inside it).
     static constexpr size_t CK_SL = (size_t) NVH * 128 * 128, CK_CL = (size_t) CONV_RING * QKV; // floats per DeltaNet layer
     static constexpr size_t CK_NS = 48 * CK_SL, CK_NC = 48 * CK_CL, CK_NH = (size_t) H_RING * D;
     static constexpr int CK_NG = 5;
@@ -283,19 +284,26 @@ struct MKEngine::Impl {
     void dv_truncate(size_t n);
     Ctl hctl{};
 
-    // Watchdog. Every wait for the device in the run-time paths goes through wait_device(), which records an
-    // event and polls it with a deadline (MK_WATCHDOG: seconds per decode launch, default 60; prefill chunks and
-    // checkpoint copies get at least 120 s; 0 = the runtime's plain blocking waits). The CUDA runtime's own waits
-    // never time out: after a GPU / driver fault the WSL2 guest is not told about (nvlddmkm event 153 on the Windows
-    // side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
+    // Watchdog. The run-time waits for the device's work go through wait_device(), wait_event() or wait_all(), which
+    // record an event and poll it with a deadline (MK_WATCHDOG: seconds per decode launch, default 60; prefill chunks,
+    // checkpoint, park and side request copies get at least 120 s, wd_long(); 0 = the runtime's plain blocking waits).
+    // The CUDA runtime's own waits never time out: after a GPU / driver fault the WSL2 guest is not told about (nvlddmkm
+    // event 153 on the Windows side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
     // The watchdog turns that into a message and exit code 3. The first wd_spin_s of a wait spin (a decode launch
-    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls.
+    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls. Teardown, the test and debug
+    // helpers, MK_KV_EMU builds, the state-file warm-up (MK_STATE_WARM_MS long) and the short synchronous copies of
+    // control words and ids use the runtime's blocking waits.
     cudaEvent_t wd_ev = nullptr;
     double wd_limit = 60.0, wd_spin_s = 0.25;
     int wd_T = 0, wd_mode = -1;
+    // the limit of the waits for work that may take longer than a decode launch: MK_WATCHDOG, at least 120 s (0: none)
+    double wd_long() const { return wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; }
     void wait_device(const char * what, double limit);
     // the same deadline for an event recorded elsewhere (the checkpoint copy stream)
     void wait_event(cudaEvent_t ev, const char * what, double limit);
+    // the work of every engine stream so far (stream 0, ck_sv, ck_st, pf_s2, pf_s3) with the deadline limit each, then
+    // cudaDeviceSynchronize, which also waits for other streams' work (the keep-warm load stops before engine calls)
+    void wait_all(const char * what, double limit);
 
     // MK_MEMLOG=1: device memory accounting. Each mark prints the bytes dalloc'd since the previous mark
     // and the drop of cudaMemGetInfo's free memory over the same span (the difference is allocation
@@ -367,7 +375,12 @@ struct MKEngine::Impl {
         } else {
             CK(cudaMalloc(&p, n * sizeof(T) + 16));
         }
-        allocs.push_back(p); // (before the fill: a buffer whose fill fails is freed with the others)
+        try { // (before the fill: a buffer whose fill fails is freed with the others)
+            allocs.push_back(p);
+        } catch (...) {
+            use_pool ? cudaFreeAsync(p, 0) : cudaFree(p);
+            throw;
+        }
         alloc_bytes += n * sizeof(T) + 16;
         if (poison) {
             const bool skip = zero == DA_INIT0 || std::find(poison_skip.begin(), poison_skip.end(), n_dalloc) != poison_skip.end();
@@ -580,6 +593,7 @@ struct MKEngine::Impl {
     std::atomic<int> pf_cancel{0};
     bool pf_cancelled = false;
     int pf_stop = 0; // (the position it stopped at)
+    bool pf_dirty = false; // MKEngine::prefill has begun to change the sequence's state (its error handler reads it)
     // MKEngine::prefill_progress (read from any thread): the batched part of the running prefill() covers positions
     // pf_from .. pf_to - 1; pf_run moves pf_pos past each chunk once the GPU finished it. Host counters only.
     std::atomic<int> pf_from{0}, pf_to{0}, pf_pos{0};
@@ -1004,7 +1018,7 @@ struct MKEngine::Impl {
 
 // n as the server's console writes numbers (120,000); printf has no portable grouping flag
 inline std::string grouped(long long n) {
-    std::string s = std::to_string(n < 0 ? -n : n);
+    std::string s = std::to_string(n < 0 ? 0ull - (unsigned long long) n : (unsigned long long) n); // (LLONG_MIN too)
     for (int i = (int) s.size() - 3; i > 0; i -= 3) s.insert((size_t) i, 1, ',');
     return n < 0 ? "-" + s : s;
 }

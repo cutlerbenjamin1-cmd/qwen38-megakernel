@@ -35,8 +35,8 @@
 #define MK_STR(...) MK_STR2(__VA_ARGS__)
 
 namespace {
-// what() of the exception being handled, for the catch (...) of every C API call (nothing may cross into the caller,
-// ctypes: a throw there ends the process)
+// what() of the exception being handled, for the catch (...) of every C API call that runs engine or libllama code (nothing
+// may cross into the caller, ctypes: a throw there ends the process; guarded, vocab_call, caught or a try of its own)
 std::string exc_what() {
     try {
         throw;
@@ -103,7 +103,8 @@ class Warmer {
     using Clock = std::chrono::steady_clock;
 
   public:
-    Warmer(double seconds, const WarmLoad & load) : seconds_(seconds), load_(load) {}
+    // (a window over 1e9 s, inf included, is 1e9 s: about 31 years, which steady_clock's nanoseconds hold)
+    Warmer(double seconds, const WarmLoad & load) : seconds_(std::min(seconds, 1e9)), load_(load) {}
     ~Warmer() {
         {
             std::lock_guard<std::mutex> lk(m_);
@@ -119,6 +120,11 @@ class Warmer {
     }
     double seconds() const { return seconds_; }
     const WarmLoad & load() const { return load_; }
+    // false once the load could not start or a launch of it failed (it stays off then)
+    bool on() {
+        std::lock_guard<std::mutex> lk(m_);
+        return !failed_;
+    }
 
     // (re)starts the window: the load runs until seconds() from now, or until pause()
     void arm() {
@@ -274,8 +280,21 @@ template <class F> int guarded(void * hp, F f) {
     }
 }
 
-// a caller's array of n ints (n <= 0: none)
-std::vector<int> vec(const int * p, int n) { return n > 0 ? std::vector<int>(p, p + n) : std::vector<int>(); }
+// a caller's array of n ints (n <= 0: none; a null array of n > 0 is refused)
+std::vector<int> vec(const int * p, int n) {
+    if (n > 0 && !p) throw std::runtime_error("a null array of " + std::to_string(n) + " items");
+    return n > 0 ? std::vector<int>(p, p + n) : std::vector<int>();
+}
+
+// f()'s result; an exception (bad_alloc of a result, a mutex's system_error, ...) becomes `fail` with mk_last_error
+template <class R, class F> R caught(R fail, F f) {
+    try {
+        return f();
+    } catch (...) {
+        g_err = exc_what();
+        return fail;
+    }
+}
 
 // libllama's tokenizer calls throw (std::out_of_range for an id outside the vocabulary, bad_alloc): INT_MIN, which is
 // also llama_tokenize's own error value, with mk_last_error
@@ -323,7 +342,7 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
             h->warm = new Warmer(sec, load);
             if (mk_verbose())
                 fprintf(stderr, "[mk] keep-warm: %g s after each request (MK_KEEP_WARM_S; 0 = off), %d x %d threads, %g ms on / %g ms off%s\n",
-                        sec, load.blocks, load.threads, load.on_ms, load.off_ms, load.spin ? ", spinning" : "");
+                        h->warm->seconds(), load.blocks, load.threads, load.on_ms, load.off_ms, load.spin ? ", spinning" : "");
         } else if (mk_verbose()) {
             fprintf(stderr, "[mk] keep-warm: off (MK_KEEP_WARM_S=%s)\n", ks);
         }
@@ -430,7 +449,9 @@ int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int
     }
 }
 
-int mk_slot_segment(void * hp, int slot) { return static_cast<Handle *>(hp)->eng->slot_segment(slot); }
+int mk_slot_segment(void * hp, int slot) {
+    return caught(-1, [&] { return static_cast<Handle *>(hp)->eng->slot_segment(slot); });
+}
 
 // the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (0, or -1 for no such slot)
 int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * accepted) {
@@ -471,14 +492,21 @@ int mk_slot_h(void * hp, int slot, float * out, int n) {
 }
 
 // 1: the engine has an MTP layer (drafting), 0: plain decoding (depth 0)
-int mk_has_mtp(void * hp) { return static_cast<Handle *>(hp)->eng->has_mtp() ? 1 : 0; }
+int mk_has_mtp(void * hp) {
+    return caught(-1, [&] { return static_cast<Handle *>(hp)->eng->has_mtp() ? 1 : 0; });
+}
 
+// (NULL: nothing, as free(NULL))
 void mk_free(void * hp) {
-    auto * h = static_cast<Handle *>(hp);
-    delete h->warm; // (stops its thread before the engine goes)
-    delete h->eng;  // (the destructor does not throw)
-    llama_model_free(h->lm);
-    delete h;
+    if (!hp) return;
+    caught(0, [&] {
+        auto * h = static_cast<Handle *>(hp);
+        delete h->warm; // (stops its thread before the engine goes)
+        delete h->eng;  // (the destructor does not throw)
+        llama_model_free(h->lm);
+        delete h;
+        return 0;
+    });
 }
 
 // chat template stored in the GGUF (tokenizer.chat_template); returns its length, copies up to cap (-1: none, or an
@@ -514,9 +542,11 @@ int mk_tokenize2(void * hp, const char * text, int len, int * out, int cap, int 
 // a token's llama_token_attr bits (LLAMA_TOKEN_ATTR_CONTROL 8, _USER_DEFINED 16, _UNKNOWN 1, ...; the control and unknown
 // ones are what parse_special decides on); -1 for an id outside the vocabulary
 int mk_token_attr(void * hp, int tok) {
-    const llama_vocab * vocab = static_cast<Handle *>(hp)->vocab;
-    if (tok < 0 || tok >= llama_vocab_n_tokens(vocab)) return -1;
-    return (int) llama_vocab_get_attr(vocab, tok);
+    return caught(-1, [&] {
+        const llama_vocab * vocab = static_cast<Handle *>(hp)->vocab;
+        if (tok < 0 || tok >= llama_vocab_n_tokens(vocab)) return -1;
+        return (int) llama_vocab_get_attr(vocab, tok);
+    });
 }
 
 // token -> its bytes (special tokens rendered as text); returns the byte count (INT_MIN: an id outside the vocabulary)
@@ -525,10 +555,14 @@ int mk_piece(void * hp, int tok, char * buf, int cap) {
     return vocab_call([&] { return llama_token_to_piece(h->vocab, tok, buf, cap, 0, true); });
 }
 
-int mk_is_eog(void * hp, int tok) { return llama_vocab_is_eog(static_cast<Handle *>(hp)->vocab, tok) ? 1 : 0; }
+int mk_is_eog(void * hp, int tok) {
+    return caught(-1, [&] { return llama_vocab_is_eog(static_cast<Handle *>(hp)->vocab, tok) ? 1 : 0; });
+}
 
 // the vocabulary's size: valid token ids are 0 .. n - 1
-int mk_n_vocab(void * hp) { return llama_vocab_n_tokens(static_cast<Handle *>(hp)->vocab); }
+int mk_n_vocab(void * hp) {
+    return caught(-1, [&] { return (int) llama_vocab_n_tokens(static_cast<Handle *>(hp)->vocab); });
+}
 
 int mk_set_sampling(void * hp, float temp, float top_p, int top_k, float min_p, unsigned long long seed) {
     try {
@@ -585,6 +619,7 @@ int mk_prefill_cks(void * hp, const int * toks, int n, const int * cks, int ncks
 int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact, const int * pos,
                    const int * nx, const int * ny, const float * const * embd, int nimg) {
     return guarded(hp, [&](MKEngine * e) {
+        if (nimg > 0 && (!pos || !nx || !ny || !embd)) throw std::runtime_error("mk_prefill_img: a null image array");
         std::vector<MKImage> im;
         for (int i = 0; i < nimg; i++) im.push_back({pos[i], nx[i], ny[i], embd[i]});
         return e->prefill(vec(toks, n), vec(cks, ncks), ck_exact, im);
@@ -598,14 +633,19 @@ int mk_n_embd() { return MKEngine::n_embd(); }
 // sequence back at the last checkpoint before it (MKEngine::cancel; a host flag, no GPU work, never waits); 0 clears it
 // (every prefill clears it when it returns). The server calls it when the client disconnects during a long prompt.
 int mk_cancel(void * hp, int on) {
-    static_cast<Handle *>(hp)->eng->cancel(on != 0);
-    return 0;
+    return caught(-1, [&] {
+        static_cast<Handle *>(hp)->eng->cancel(on != 0);
+        return 0;
+    });
 }
 
 // progress of a prefill running on another thread: *done of the *total prompt positions of its batched part
 // (MKEngine::prefill_progress; host counters, never waits). The server shows it while a long prompt is processed.
 void mk_prefill_progress(void * hp, int * done, int * total) {
-    static_cast<Handle *>(hp)->eng->prefill_progress(done, total);
+    caught(0, [&] {
+        static_cast<Handle *>(hp)->eng->prefill_progress(done, total);
+        return 0;
+    });
 }
 
 // one decode cycle; writes 1..n_draft+1 tokens; returns the count (negative on error)
@@ -634,26 +674,34 @@ int mk_truncate(void * hp, int len) {
     });
 }
 
-// copies the sequence so far (up to cap tokens); returns its length
+// copies the sequence so far (up to cap tokens); returns its length (-1: error)
 int mk_sequence(void * hp, int * out, int cap) {
-    const auto & s = static_cast<Handle *>(hp)->eng->sequence();
-    const int n = (int) s.size();
-    if (out)
-        for (int i = 0; i < std::min(n, cap); i++) out[i] = s[i];
-    return n;
+    return caught(-1, [&] {
+        const auto & s = static_cast<Handle *>(hp)->eng->sequence();
+        const int n = (int) s.size();
+        if (out)
+            for (int i = 0; i < std::min(n, cap); i++) out[i] = s[i];
+        return n;
+    });
 }
 
-int mk_committed(void * hp) { return static_cast<Handle *>(hp)->eng->committed(); }
-int mk_checkpoint_pos(void * hp) { return static_cast<Handle *>(hp)->eng->checkpoint_pos(); }
+int mk_committed(void * hp) {
+    return caught(-1, [&] { return static_cast<Handle *>(hp)->eng->committed(); });
+}
+int mk_checkpoint_pos(void * hp) {
+    return caught(-1, [&] { return static_cast<Handle *>(hp)->eng->checkpoint_pos(); });
+}
 int mk_rewind_to_checkpoint(void * hp) {
     return guarded(hp, [](MKEngine * e) { return e->rewind_to_checkpoint() ? 0 : -1; });
 }
-// positions of the checkpoints (ascending, up to cap); returns their count
+// positions of the checkpoints (ascending, up to cap); returns their count (-1: error)
 int mk_checkpoints(void * hp, int * out, int cap) {
-    const auto v = static_cast<Handle *>(hp)->eng->checkpoints();
-    if (out)
-        for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
-    return (int) v.size();
+    return caught(-1, [&] {
+        const auto v = static_cast<Handle *>(hp)->eng->checkpoints();
+        if (out)
+            for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
+        return (int) v.size();
+    });
 }
 // restores the checkpoint at pos: 0, or -1 (none there)
 int mk_rewind_to(void * hp, int pos) {
@@ -670,15 +718,19 @@ int mk_ck_pin(void * hp, const int * pos, int n) {
         return -1;
     }
 }
-// positions of the pinned checkpoints (ascending, up to cap); returns their count
+// positions of the pinned checkpoints (ascending, up to cap); returns their count (-1: error)
 int mk_ck_pinned(void * hp, int * out, int cap) {
-    const auto v = static_cast<Handle *>(hp)->eng->ck_pinned();
-    if (out)
-        for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
-    return (int) v.size();
+    return caught(-1, [&] {
+        const auto v = static_cast<Handle *>(hp)->eng->ck_pinned();
+        if (out)
+            for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
+        return (int) v.size();
+    });
 }
 // 1 if the engine runs MK_EXACT (exact reuse: restore a checkpoint instead of appending to decoded rows)
-int mk_exact(void * hp) { return static_cast<Handle *>(hp)->eng->exact() ? 1 : 0; }
+int mk_exact(void * hp) {
+    return caught(-1, [&] { return static_cast<Handle *>(hp)->eng->exact() ? 1 : 0; });
+}
 // test helper: MKEngine::draft_vocab (the device's draft-vocabulary rows, checked against the host's list) into out (up
 // to cap ids); returns the count (0: no draft vocabulary), -1 on error
 int mk_draft_vocab(void * hp, int * out, int cap) {
@@ -718,25 +770,30 @@ int mk_store_reserve(void * hp, long long bytes) {
 // the side request's copy-out microseconds, bytes per KV token, the last side_end_park's park of the side request's
 // conversation: bytes and microseconds; returns the count written (up to cap)
 int mk_store_info(void * hp, long long * out, int cap) {
-    const MKEngine * e = static_cast<Handle *>(hp)->eng;
-    const MKEngine::StoreInfo s = e->store_info();
-    size_t pt, rings, state, ck;
-    e->kv_sizes(&pt, &rings, &state, &ck);
-    const long long v[] = {(long long) s.budget, (long long) s.allocated, (long long) s.used, s.parked, (long long) s.last_bytes,
-                           (long long) (s.last_ms * 1000.0), (long long) (s.side_ms * 1000.0), (long long) pt,
-                           (long long) s.side_park_bytes, (long long) (s.side_park_ms * 1000.0)};
-    const int n = std::min(cap, (int) (sizeof v / sizeof v[0]));
-    for (int i = 0; i < n; i++) out[i] = v[i];
-    return n;
+    return caught(-1, [&] {
+        const MKEngine * e = static_cast<Handle *>(hp)->eng;
+        const MKEngine::StoreInfo s = e->store_info();
+        size_t pt, rings, state, ck;
+        e->kv_sizes(&pt, &rings, &state, &ck);
+        const long long v[] = {(long long) s.budget, (long long) s.allocated, (long long) s.used, s.parked, (long long) s.last_bytes,
+                               (long long) (s.last_ms * 1000.0), (long long) (s.side_ms * 1000.0), (long long) pt,
+                               (long long) s.side_park_bytes, (long long) (s.side_park_ms * 1000.0)};
+        const int n = std::min(cap, (int) (sizeof v / sizeof v[0]));
+        for (int i = 0; i < n; i++) out[i] = v[i];
+        return n;
+    });
 }
 // bytes: per KV token, the window rings, the recurrent state, one checkpoint (MKEngine::kv_sizes)
 void mk_kv_sizes(void * hp, long long * per_token, long long * rings, long long * state, long long * checkpoint) {
-    size_t a, b, c, d;
-    static_cast<Handle *>(hp)->eng->kv_sizes(&a, &b, &c, &d);
-    *per_token = (long long) a;
-    *rings = (long long) b;
-    *state = (long long) c;
-    *checkpoint = (long long) d;
+    caught(0, [&] {
+        size_t a, b, c, d;
+        static_cast<Handle *>(hp)->eng->kv_sizes(&a, &b, &c, &d);
+        *per_token = (long long) a;
+        *rings = (long long) b;
+        *state = (long long) c;
+        *checkpoint = (long long) d;
+        return 0;
+    });
 }
 // side request: 0 started, 1 no room in the host store (nothing changed), -1 error
 int mk_side_begin(void * hp) {
@@ -770,7 +827,9 @@ int mk_side_drop(void * hp) {
         return 0;
     });
 }
-int mk_side_active(void * hp) { return static_cast<Handle *>(hp)->eng->side_active() ? 1 : 0; }
+int mk_side_active(void * hp) {
+    return caught(-1, [&] { return static_cast<Handle *>(hp)->eng->side_active() ? 1 : 0; });
+}
 // parks a snapshot of the sequence (its newest max_checkpoints checkpoints and, if max_checkpoints > 0, the pinned ones):
 // its id (> 0), 0 (empty sequence), -3 (no room in the store), -1 error
 int mk_park(void * hp, int max_checkpoints) {
@@ -791,70 +850,93 @@ int mk_unpark(void * hp, int id) {
 int mk_park_drop(void * hp, int id) {
     return guarded(hp, [&](MKEngine * e) { return e->park_drop(id) ? 0 : -1; });
 }
+// (-1: error)
 long long mk_park_need(void * hp, int max_checkpoints) {
-    return (long long) static_cast<Handle *>(hp)->eng->park_need(max_checkpoints);
+    return caught(-1LL, [&] { return (long long) static_cast<Handle *>(hp)->eng->park_need(max_checkpoints); });
 }
-long long mk_park_bytes(void * hp, int id) { return (long long) static_cast<Handle *>(hp)->eng->park_bytes(id); }
+long long mk_park_bytes(void * hp, int id) {
+    return caught(-1LL, [&] { return (long long) static_cast<Handle *>(hp)->eng->park_bytes(id); });
+}
 
 // keep-warm (MK_KEEP_WARM_S): on 1 (re)starts the window now (the server: once ready and after every request), 0 stops
-// the load now. Returns the window in seconds (0: off).
+// the load now. Returns the window in seconds (0: off, also when the load could not start or failed).
 double mk_keep_warm(void * hp, int on) {
-    auto * h = static_cast<Handle *>(hp);
-    if (!h->warm) return 0.0;
-    if (on) h->warm->arm();
-    else h->warm->pause();
-    return h->warm->seconds();
+    return caught(0.0, [&] {
+        auto * h = static_cast<Handle *>(hp);
+        if (!h->warm) return 0.0;
+        if (on) h->warm->arm();
+        else h->warm->pause();
+        return h->warm->on() ? h->warm->seconds() : 0.0;
+    });
 }
 
 // measurement helpers: a keep-warm load without an engine (window in seconds, load as MK_KEEP_WARM_LOAD; null: the
 // default); mk_warm_set(w, 1) starts the window, mk_warm_set(w, 0) stops the load and returns the microseconds it
 // waited for the running kernel to end (what a request waits)
 void * mk_warm_new(double seconds, const char * load) {
-    WarmLoad w;
-    if (!(seconds > 0.0) || !parse_load(load, w)) {
-        g_err = "mk_warm_new: seconds must be > 0 and load 'blocks,threads,on_ms,off_ms,spin'";
-        return nullptr;
-    }
-    return new Warmer(seconds, w);
+    return caught(static_cast<void *>(nullptr), [&]() -> void * {
+        WarmLoad w;
+        if (!(seconds > 0.0) || !parse_load(load, w)) {
+            g_err = "mk_warm_new: seconds must be > 0 and load 'blocks,threads,on_ms,off_ms,spin'";
+            return nullptr;
+        }
+        return new Warmer(seconds, w);
+    });
 }
+// (-1: error)
 double mk_warm_set(void * w, int on) {
-    auto * x = static_cast<Warmer *>(w);
-    if (on) {
-        x->arm();
-        return 0.0;
-    }
-    return x->pause();
+    return caught(-1.0, [&] {
+        auto * x = static_cast<Warmer *>(w);
+        if (on) {
+            x->arm();
+            return 0.0;
+        }
+        return x->pause();
+    });
 }
-void mk_warm_free(void * w) { delete static_cast<Warmer *>(w); }
+void mk_warm_free(void * w) {
+    caught(0, [&] {
+        delete static_cast<Warmer *>(w);
+        return 0;
+    });
+}
 
 void mk_stats(void * hp, long * cycles, long * drafted, long * accepted) {
-    const auto & s = static_cast<Handle *>(hp)->eng->stats;
-    *cycles = s.cycles;
-    *drafted = s.drafted;
-    *accepted = s.accepted;
+    caught(0, [&] {
+        const auto & s = static_cast<Handle *>(hp)->eng->stats;
+        *cycles = s.cycles;
+        *drafted = s.drafted;
+        *accepted = s.accepted;
+        return 0;
+    });
 }
 
 // the last step: tokens verified (T), drafts produced for the next step, drafts accepted
 void mk_last(void * hp, int * T, int * nd, int * acc) {
-    const auto & s = static_cast<Handle *>(hp)->eng->stats;
-    *T = s.last_T;
-    *nd = s.last_nd;
-    *acc = s.last_acc;
+    caught(0, [&] {
+        const auto & s = static_cast<Handle *>(hp)->eng->stats;
+        *T = s.last_T;
+        *nd = s.last_nd;
+        *acc = s.last_acc;
+        return 0;
+    });
 }
 
 // the library's build as JSON: {"commit", "flags" (the engine's MKFLAGS), "cuda" (the runtime it was built against),
 // "arch" (nvcc's GPU architectures, when nvcc says)} for the server's /props; commit and flags are "unknown" when the
 // build did not write mk_build_info.h
 const char * mk_build_info() {
-    static const std::string s = [] {
-        std::string j = "{\"commit\": \"" MK_BUILD_COMMIT "\", \"flags\": \"" MK_BUILD_FLAGS "\", \"cuda\": \"" +
-                        std::to_string(CUDART_VERSION / 1000) + "." + std::to_string(CUDART_VERSION % 1000 / 10) + "\"";
+    return caught(static_cast<const char *>("{}"), [] { // ("{}": the string could not be made)
+        static const std::string s = [] {
+            std::string j = "{\"commit\": \"" MK_BUILD_COMMIT "\", \"flags\": \"" MK_BUILD_FLAGS "\", \"cuda\": \"" +
+                            std::to_string(CUDART_VERSION / 1000) + "." + std::to_string(CUDART_VERSION % 1000 / 10) + "\"";
 #ifdef __CUDA_ARCH_LIST__
-        j += ", \"arch\": \"" MK_STR(__CUDA_ARCH_LIST__) "\"";
+            j += ", \"arch\": \"" MK_STR(__CUDA_ARCH_LIST__) "\"";
 #endif
-        return j + "}";
-    }();
-    return s.c_str();
+            return j + "}";
+        }();
+        return s.c_str();
+    });
 }
 
 } // extern "C"

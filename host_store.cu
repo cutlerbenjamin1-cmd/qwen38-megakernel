@@ -177,7 +177,7 @@ void MKEngine::Impl::hs_quiesce() {
     ck_wait_restore();
     ring_snap_guard();
     ck_guard_state();
-    CK(cudaDeviceSynchronize());
+    wait_all("the copies before a park or side request", wd_long());
     for (auto & k : ck) k.pending = false;
     ck_scr_busy = false;
     ck_rs_src = -1;
@@ -190,10 +190,11 @@ void MKEngine::Impl::sw_need(int X, bool rings_all) {
               rwant = hb.kvwin > 0 ? std::max(sw_rhi, rings_all ? hb.kvrc : std::min(hb.kvrc, up)) : 0;
     if (want <= sw_hi && rwant <= sw_rhi) return;
     const auto t0 = std::chrono::steady_clock::now();
-    CK(cudaDeviceSynchronize()); // (nothing still writing those rows; the copies then run before the next kernel)
+    // (nothing still writing those rows; the copies then run before the next kernel)
+    wait_all("the work before side request copies", wd_long());
     const size_t u0 = sw_blob.used;
     const bool ok = kv_put(sw_blob, sw_hi, want) && ring_put(sw_blob, sw_rhi, rwant);
-    wait_device("side request copies", std::max(wd_limit, 120.0));
+    wait_device("side request copies", wd_long());
     sw_hi = want;
     sw_rhi = rwant;
     sw_ms_out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -211,7 +212,7 @@ bool MKEngine::Impl::sw_ck_take(int i) {
     const size_t items = sw_blob.items.size(), used = sw_blob.used;
     const bool ok = blob_put(sw_blob, ck[i].mem, ck_block_bytes(), !ck_dev) &&
                     (!sw_ck[i].ring_ok || blob_put(sw_blob, ck[i].ring, ring_bytes_ck, true));
-    if (ck_dev) wait_device("side request copies", std::max(wd_limit, 120.0)); // (device block: copies on stream 0)
+    if (ck_dev) wait_device("side request copies", wd_long()); // (device block: copies on stream 0)
     sw_ms_out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!ok) { // (the partial item goes; its chunks stay with the blob)
         sw_blob.items.resize(items);
@@ -262,7 +263,7 @@ int MKEngine::Impl::park_entry(int max_cks) {
         ok = blob_put(e.blob, s.mem, ck_block_bytes(), !ck_dev) && (!s.ring_ok || blob_put(e.blob, s.ring, ring_bytes_ck, true));
         e.cks.push_back({si, s.pos, s.ctl, s.ring_ok, s.pin, s.pin_t});
     }
-    wait_device("park copies", std::max(wd_limit, 120.0));
+    wait_device("park copies", wd_long());
     if (!ok) return -1;
     const int id = park_next++;
     hs_bytes = e.blob.used;
@@ -274,7 +275,7 @@ int MKEngine::Impl::park_entry(int max_cks) {
 
 void MKEngine::Impl::side_restore() {
     blob_get(sw_blob);
-    wait_device("side request copies", std::max(wd_limit, 120.0));
+    wait_device("side request copies", wd_long());
     book_set(sw_book);
     for (size_t k = 0; k < ck.size(); k++) {
         ck[k].pos = sw_ck[k].pos;
@@ -344,7 +345,7 @@ bool MKEngine::side_begin() {
     I.sw_broken = false;
     I.sw_on = true; // (from here a CUDA error drops the kept sequence: the C API calls side_drop)
     const bool ok = I.live_put(I.sw_blob);
-    I.wait_device("side request copies", std::max(I.wd_limit, 120.0));
+    I.wait_device("side request copies", I.wd_long());
     if (!ok) { // (the store is full: nothing changed)
         I.sw_on = false;
         I.hs_release(I.sw_blob);
@@ -419,7 +420,7 @@ int MKEngine::side_unpark(int id) {
     for (const auto & c : e.cks)
         if (!I.sw_ck_take(c.slot)) I.sw_ck[c.slot].pos = -1; // (no room after all: the kept sequence loses that checkpoint)
     I.blob_get(e.blob);
-    I.wait_device("unpark copies", std::max(I.wd_limit, 120.0));
+    I.wait_device("unpark copies", I.wd_long());
     I.book_set(e.book);
     for (const auto & c : e.cks) {
         Impl::CkSlot & s = I.ck[c.slot];
@@ -466,7 +467,7 @@ bool MKEngine::unpark(int id) {
     I.hs_quiesce();
     Impl::Parked & e = it->second;
     I.blob_get(e.blob);
-    I.wait_device("unpark copies", std::max(I.wd_limit, 120.0));
+    I.wait_device("unpark copies", I.wd_long());
     I.book_set(e.book);
     for (const auto & c : e.cks) {
         Impl::CkSlot & s = I.ck[c.slot];

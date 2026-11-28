@@ -365,7 +365,7 @@ on (even `0`). The measurement and test switches are in [their own section](#mea
 
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
-| `MK_EXACT` | `0`; the server sets `1` with `--exact-reuse`, and with `--agents` unless set | exact reuse: every prefill row comes out the same however the sequence was cut into prefill calls and chunks, as long as a prefill starts on the absolute 32-token grid (the engine warns when one doesn't; the server's checkpoints are all on it) (prefill attention over absolute key segments, checkpoints on that grid, window rings saved with each checkpoint). The server then restores the last checkpoint at or before the point where a prompt diverges and prefills from there instead of appending to the reply's decoded rows. Cost: a 98k prefill from scratch +1.3%; a follow-up turn re-reads the previous reply (11.6k chat: 167 instead of 78 ms); edits cost the same | reuse = fresh, bit for bit; the prefill arithmetic differs from `0` (KL within noise: 98.662% / 0.00118 vs 98.654% / 0.00116) | served |
+| `MK_EXACT` | `0`; the server sets `1` with `--exact-reuse`, and with `--agents` unless set | exact reuse: every prefill row comes out the same however the sequence was cut into prefill calls and chunks, as long as a prefill starts on the absolute 32-token grid (the engine warns, once, when one doesn't; the server's checkpoints are all on it) (prefill attention over absolute key segments, checkpoints on that grid, window rings saved with each checkpoint). The server then restores the last checkpoint at or before the point where a prompt diverges and prefills from there instead of appending to the reply's decoded rows. Cost: a 98k prefill from scratch +1.3%; a follow-up turn re-reads the previous reply (11.6k chat: 167 instead of 78 ms); edits cost the same | reuse = fresh, bit for bit; the prefill arithmetic differs from `0` (KL within noise: 98.662% / 0.00118 vs 98.654% / 0.00116) | served |
 | `MK_EXACT_SEG` | `4096` | exact mode: positions per absolute key segment of the prefill attention (rounded down to a multiple of 32). Against 8192 on a 98k prompt: the same time from scratch, faster for a restore plus 32 tokens | changes (another fold order); reuse stays exact at any value | option |
 | `MK_EXACT_SPLIT` | `1` | exact mode: the last wave of attention work is split into segment units to balance the GPU; `0`: whole items only | same (every split gives the same rows) | option |
 | `MK_CK_SLOTS` | `8`; the CLI and `--agents` keep 1 unless set | DeltaNet checkpoint slots in pinned host memory (1-64; ~0.17 GB each). Pinned checkpoints (`--ck-pin`) take slots from this pool. With `--agents` the engine's own sequence only warms up: each slot has its own checkpoints (`MK_SLOT_CK`). When pinned host memory runs out, the pool keeps the slots it got (with none: one slot in device memory), with a warning | same with exact reuse | served |
@@ -404,7 +404,8 @@ keeps its distribution). The defaults were tuned on replayed logs and live A/B r
 | `h1` | `1` | when sampling, draft by sampling the MTP head (`0`: its top-1 token) |
 | `dq4` | - | with the draft head's Q4_K copy (`MK_DRAFT_Q4`, on by default): `1` the copy, `0` lm_head (from the next launch) |
 
-No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts), the A/B baseline for the defaults.
+No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; the deepest draft is still dropped below
+`droplast`, 0.4), the A/B baseline for the defaults.
 
 ### Prefill
 
@@ -596,6 +597,10 @@ speed; it also scores the engine against reference files. It reads the same engi
 server, keeps 1 checkpoint slot unless `MK_CK_SLOTS` is set, and never runs the keep-warm load. Sampling is greedy
 unless `--temp` is given. "upstream" marks options that come from open-jet's original engine.
 
+The CLI's defaults (no exact reuse, `--kv auto`, `-d 2`, one checkpoint slot) run another engine path than the server.
+A measurement of what the launchers serve gives it their settings: `MK_EXACT=1` with `--kv q8 -d 7`, and `MK_PF_CAP=1024`
+above 96k context and the preset's `MK_KV` / `MK_KV_WIN` where the launcher sets them.
+
 Model and engine (one per process; in `--batch` mode these stay the command line's):
 
 | Option | Default | What it does |
@@ -706,7 +711,7 @@ a value acts when it is set to anything.
 
 | Variable | What it does |
 |---|---|
-| `MK_PROFILE` | per-phase timing of the decode launches, printed at the end, including a "min-composed" estimate that filters out time-slicing by other GPU users |
+| `MK_PROFILE` | per-phase timing of the decode launches, printed when the engine is freed (at the CLI's end; the server never frees its engine, so it prints none), including a "min-composed" estimate that filters out time-slicing by other GPU users |
 | `MK_PROFILE_SEQ` | with `MK_PROFILE`: every barrier position's phase and minimum time (per-layer costs) |
 | `MK_PROF_DUMP=N` | with `MK_PROFILE`: the raw barrier stamps (every barrier's phase, end, duration and each block's arrival, in ns) of launch N, counting every megakernel launch and dumped when it is a decode launch, to `MK_PROF_DUMP_FILE` (default stderr); `MK_PROF_DUMP_N=k`: launches N to N + k - 1 (with a file, one per launch: `<file>.<n>`), so a phase's minimum over them filters out an occasional whole-GPU pause; `%p` in the file name becomes the process id, so each pass of Nsight Compute's application replay (one run of the program per pass) keeps its own stamps |
 | `MK_PF_PROFILE` | per-category GPU time of the batched prefill; `MK_PF_PROFILE=2`: idempotent kernels are also timed alone (5 repeats, minimum) |

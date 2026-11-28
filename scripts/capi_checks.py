@@ -19,6 +19,7 @@ On WSL2 every device allocation is charged to Windows commit (also inside the VR
 CAPI_COMMIT_MIN_GB (default 45) of Windows commit free. CAPI_DEVOOM=0 skips them."""
 import ctypes
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -27,7 +28,7 @@ import time
 
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom", "policy",
-         "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step")
+         "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step", "api_guards")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -341,11 +342,33 @@ def case_slot_ck(L):
     return ok
 
 
+def make_sparse(f):
+    """Windows: open file f marked sparse, so that extending it allocates no clusters (NTFS allocates an extended file's
+    clusters otherwise); True where an extension leaves a hole anyway (POSIX file systems), False if it could not be"""
+    if os.name != "nt":
+        return True
+    import msvcrt
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.DeviceIoControl.restype = ctypes.c_int
+    k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                                    ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
+    got = ctypes.c_ulong()
+    FSCTL_SET_SPARSE = 0x000900C4
+    return bool(k32.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), FSCTL_SET_SPARSE, None, 0, None, 0, ctypes.byref(got),
+                                    None))
+
+
 def case_model_values(L):
     # a model whose RoPE base, RMS epsilon, rotated dimensions, IMROPE sections or attention interval is not the one
     # compiled in is refused, and so is a draft vocabulary with bytes after its last whole id. A sparse copy of the model
     # with one value changed at a time: the same size and header, no tensor data, as neither the vocabulary nor the
     # refusals read any (one copy, its first 64 MiB rewritten for each value)
+    with tempfile.TemporaryDirectory() as d:  # (a volume where the copy cannot be sparse needs the model's size free)
+        with open(os.path.join(d, "probe"), "wb") as f:
+            sparse = make_sparse(f)
+        if not sparse and shutil.disk_usage(d).free < os.path.getsize(MODEL) + GiB:
+            skip(f"the temporary folder's volume ({d}) cannot hold a sparse copy of the model and has less free space than it")
+            return None
     with open(MODEL, "rb") as f:
         head = f.read(64 * MiB)
     ok = True
@@ -357,6 +380,7 @@ def case_model_values(L):
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "changed.gguf")
         with open(path, "wb") as f:
+            make_sparse(f)
             f.truncate(os.path.getsize(MODEL))
         for key, typ, off, fmt, val in cases:
             at = head.find(struct.pack("<Q", len(key)) + key)
@@ -708,6 +732,64 @@ def case_park_step(L):
     return ok
 
 
+def case_api_guards(L):
+    # refusals that change nothing: mk_step after a truncate of an emitted token, a rewind or a reset (the sequence no
+    # longer ends where the device decodes next: prefill first), a malformed or out-of-range policy value, mk_free(NULL);
+    # after each, the next prefill decodes again
+    L.mk_truncate.argtypes = [vp, ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+    L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+    h = new(L)
+    if not check(bool(h), "engine", L):
+        return False
+    toks, n = ids(L, h)
+    out = (ctypes.c_int * 16)()
+
+    def seq():
+        k = L.mk_sequence(h, None, 0)
+        a = (ctypes.c_int * max(k, 1))()
+        L.mk_sequence(h, a, k)
+        return list(a[:k])
+
+    def refused(what):
+        return check(L.mk_step(h, out, 16) < 0 and "prefill first" in err(L), f"mk_step after {what}: refused", L)
+
+    def feed(t):
+        return L.mk_prefill(h, (ctypes.c_int * len(t))(*t), len(t)) >= 0
+
+    ok = check(L.mk_step(h, out, 16) < 0 and "prefill first" in err(L), "mk_step before any prefill: refused", L)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "prefill + 3 steps", L)
+    s = seq()
+    ok &= check(L.mk_truncate(h, len(s) - 1) == 0, "truncate the last emitted token", L)
+    ok &= refused("the truncate")
+    ok &= check(feed(s[-1:]) and main_steps(L, h, 3), "the token again as a prefill, then 3 steps", L)
+    ok &= check(L.mk_truncate(h, len(seq())) == 0 and main_steps(L, h, 1), "a truncate that drops nothing: steps go on", L)
+    a = (ctypes.c_int * 64)()
+    cks = list(a[:max(0, min(64, L.mk_checkpoints(h, a, 64)))])
+    if check(bool(cks), f"a checkpoint to rewind to ({cks})", L):
+        s = seq()
+        ok &= check(L.mk_rewind_to(h, cks[-1]) == 0, f"rewind to {cks[-1]}", L)
+        ok &= refused("the rewind")
+        ok &= check(feed(s[cks[-1]:cks[-1] + 8]) and main_steps(L, h, 2), "8 tokens prefilled from there, then 2 steps", L)
+    else:
+        ok = False
+    L.mk_reset(h)
+    ok &= refused("a reset")
+    for spec in (b"depth=3", b"depth=1x", b"stop=nan", b"drop4=-1", b"dmin=-1", b"chain=0.5", b"stop=0.4abc", b"dctx=1e3"):
+        ok &= check(L.mk_set_policy(h, spec) < 0 and err(L).startswith("policy: " + spec.decode().split("=")[0] + "="),
+                    f"policy {spec.decode()}: refused ({err(L)})")
+    for spec in (b"depth=2,dmin=3", b"stop=0.9,drop=0.9", b"g7=0,droplast=0.9", b"stop2=0.6,drop4=0.5", b"dctx=600", b""):
+        ok &= check(L.mk_set_policy(h, spec) == 0, f"policy {spec.decode() or '(defaults)'}: taken", L)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "prefill + 3 steps after the refusals", L)
+    L.mk_free(None)
+    ok &= check(True, "mk_free(NULL) returned")
+    L.mk_free(h)
+    return ok
+
+
 def reuse_text(functions):
     lines = ["Explain what each of these functions computes.", "", "```python"]
     for i in range(1, functions + 1):
@@ -923,18 +1005,22 @@ def win_commit_free_gb():
         return None
 
 
-def commit_gate(c):
+def commit_gate(c, wait_s=120.0):
     """the devoom cases may go up to OVER past the VRAM: on Windows / WSL2 they start only with CAPI_COMMIT_MIN_GB (default
-    45) of Windows commit free, waiting up to 120 s for it (an earlier case's teardown). A reason to SKIP, or None."""
+    45) of Windows commit free, asking every 5 s for up to wait_s (an earlier case's teardown; one reading may take up to
+    its 60 s timeout). A reason to SKIP, or None."""
     need = float(os.environ.get("CAPI_COMMIT_MIN_GB", "45"))
     if not c.endswith("devoom") or need <= 0 or os.environ.get("CAPI_DEVOOM", "1") == "0":
         return None
-    for _ in range(25):
+    t0 = time.monotonic()
+    while True:
         g = win_commit_free_gb()
         if g is None or g >= need:
             return None
+        if time.monotonic() - t0 >= wait_s:
+            break
         time.sleep(5)
-    return f"commit guard: Windows commit free {g} GB < {need} GB (CAPI_COMMIT_MIN_GB) after 120 s"
+    return f"commit guard: Windows commit free {g} GB < {need} GB (CAPI_COMMIT_MIN_GB) after {time.monotonic() - t0:.0f} s"
 
 
 if __name__ == "__main__":

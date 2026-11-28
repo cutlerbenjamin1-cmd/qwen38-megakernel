@@ -81,6 +81,7 @@ inline void * mmap(void *, size_t len, int, int, int fd, long long off) { return
 inline int munmap(void * p, size_t) { return mk_win_munmap(p); }
 inline char * realpath(const char * path, char * resolved) { return _fullpath(resolved, path, PATH_MAX); }
 inline int mkdir(const char * path, int) { return _mkdir(path); }
+// (an empty value removes the variable, where POSIX keeps it set and empty: the CRT has no empty variables)
 inline int setenv(const char * name, const char * value, int overwrite) {
     return !overwrite && getenv(name) ? 0 : _putenv_s(name, value);
 }

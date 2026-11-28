@@ -28,7 +28,8 @@ inline void a2_plan(int T, int n0, int slots, size_t part_floats, int & nfull, i
 
 } // namespace
 
-// MK_PF_CAP: tokens per prefill chunk (multiple of 128); scratch ~0.25 MB per token (MK_EXACT, every gate / up fused)
+// MK_PF_CAP: tokens per prefill chunk (multiple of 128); scratch 0.25 MB per token (MK_EXACT, every gate / up pair fused)
+// to 0.32 MB (a pair not fused): pf_scratch_bytes
 int MKEngine::Impl::pf_cap_req() const {
     const char * e = getenv("MK_PF_CAP");
     return e ? std::max(128, std::min(2048, atoi(e) / 128 * 128)) : 2048;
@@ -132,11 +133,18 @@ void MKEngine::Impl::pf_init() {
     mkl::pk_attn2_occupancy(&occ);
     a2_slots = nsm * occ;
     // MK_ATTN_S8 (q8 cache): 1 = int8 Q K^T, Q scales per 32-dim block (pk_attn9); 2 = per row; 0 = off (pk_attn2)
-    if (const char * e = getenv("MK_ATTN_S8")) attn_s8 = atoi(e);
+    if (const char * e = getenv("MK_ATTN_S8")) {
+        if (strcmp(e, "0") && strcmp(e, "1") && strcmp(e, "2")) throw std::runtime_error("MK_ATTN_S8: 0, 1 or 2");
+        attn_s8 = atoi(e);
+    }
     if (attn_s8) {
         int occ8 = 0;
         mkl::pk_attn8_occupancy(&occ8);
-        if (occ8 != occ) attn_s8 = 0; // the split plan assumes pk_attn2's residency
+        if (occ8 != occ) { // the split plan assumes pk_attn2's residency
+            fprintf(stderr, "[mk] prefill attention: pk_attn9 runs %d blocks per SM here, pk_attn2 %d, which the split plan "
+                            "assumes: MK_ATTN_S8 %d -> 0 (fp16 Q K^T, slower)\n", occ8, occ, attn_s8);
+            attn_s8 = 0;
+        }
     }
     // MK_EXACT: pk_attn9's EXA form (absolute key segments of MK_EXACT_SEG positions, default 4096); other prefill
     // attention kernels run unsplit (one online softmax per row over absolute tiles)
@@ -681,7 +689,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         wd_T = T;
         wd_mode = MODE_PREFILL;
         gap_mark(ci, 1);
-        if (!ahead) wait_device("a prefill chunk", std::max(wd_limit, 120.0));
+        if (!ahead) wait_device("a prefill chunk", wd_long());
         gap_mark(ci, 2);
         if (pred || sink) {
 #if MK_PF_INFCHK
@@ -751,7 +759,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         gap_mark(ci, 3);
         if (ahead) { // (the watchdog still covers every chunk, one behind)
             CK(cudaEventRecord(pf_cev[ci & 1], 0));
-            if (ci > 0) wait_event(pf_cev[(ci - 1) & 1], "a prefill chunk", std::max(wd_limit, 120.0));
+            if (ci > 0) wait_event(pf_cev[(ci - 1) & 1], "a prefill chunk", wd_long());
         }
         pf_pos.store(n, std::memory_order_relaxed); // (the chunks before this one are done: waited for above)
     }
@@ -761,7 +769,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             ck[q.slot].pending = true;
         }
     CK(cudaGetLastError());
-    wait_device("the prefill tail", std::max(wd_limit, 120.0));
+    wait_device("the prefill tail", wd_long());
     if (!pf_cancelled) pf_pos.store(n0 + N, std::memory_order_relaxed);
     if (memlog && pf_runs_seen++ == 0) mem_mark("first prefill run");
     if (pf_gaps && !pred && !sink && !pf_cancelled) { // GPU idle at the host's points: before a chunk's first kernel, before its MTP part
