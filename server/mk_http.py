@@ -709,7 +709,7 @@ def make_handler(srv):
 
             def open_item(item):
                 close()
-                st["open"] = {"index": len(st["items"]), "item": item, "text": ""}
+                st["open"] = {"index": len(st["items"]), "item": item, "text": []}  # (its pieces: joined in close())
                 st["items"].append(item)
                 event({"type": "response.output_item.added", "output_index": st["open"]["index"], "item": item})
 
@@ -717,7 +717,7 @@ def make_handler(srv):
                 o = st["open"]
                 if o is None:
                     return
-                item, text, at = o["item"], o["text"], where()
+                item, text, at = o["item"], "".join(o["text"]), where()
                 if item["type"] == "reasoning":
                     event({"type": "response.reasoning_text.done", **at, "content_index": 0, "text": text})
                     event({"type": "response.content_part.done", **at, "content_index": 0,
@@ -762,7 +762,7 @@ def make_handler(srv):
                         piece = t.rstrip()
                         st["ws"] = t[len(piece):]
                         if piece:
-                            st["open"]["text"] += piece
+                            st["open"]["text"].append(piece)
                             event({"type": "response.reasoning_text.delta", **where(), "content_index": 0, "delta": piece})
                     elif kind == "tool_call":  # (ToolCallParser's events: a call's start, then its arguments' JSON text)
                         if "id" in x:
@@ -772,7 +772,7 @@ def make_handler(srv):
                             open_item(item)
                         frag = x["function"].get("arguments")
                         if frag:
-                            st["open"]["text"] += frag
+                            st["open"]["text"].append(frag)
                             if st["open"]["item"]["type"] == "function_call":  # (a custom tool's input: at its end)
                                 event({"type": "response.function_call_arguments.delta", **where(), "delta": frag})
                     else:
@@ -780,7 +780,7 @@ def make_handler(srv):
                             open_item(responses_message("", "msg_" + uuid.uuid4().hex, "in_progress") | {"content": []})
                             event({"type": "response.content_part.added", **where(), "content_index": 0,
                                    "part": {"type": "output_text", "text": "", "annotations": [], "logprobs": []}})
-                        st["open"]["text"] += x
+                        st["open"]["text"].append(x)
                         event({"type": "response.output_text.delta", **where(), "content_index": 0, "delta": x,
                                "logprobs": []})
                 except DISCONNECTS:
