@@ -2,17 +2,23 @@
 # qwen38vision.dll (CPU image encoder), tools\*.exe. The engine is compiled with the same nvcc flags as the Makefile.
 #   .\build.ps1                         everything, the served configuration
 #   .\build.ps1 -Targets vision         only the vision library + its tools (no CUDA compile)
+#   .\build.ps1 -Release                the packages' build (scripts\package_release.ps1 refuses any other)
 # -Llama: llama.cpp built with CMake (BUILD_SHARED_LIBS=ON; default ..\llama.cpp). -Cuda: the CUDA toolkit (default
-# $env:CUDA_PATH). -Arch: e.g. sm_86 (default: the first GPU's compute capability).
+# $env:CUDA_PATH). -Arch: e.g. sm_86 (default: the first GPU's compute capability). -Release: the engine's machine code
+# only, as the Makefile's RELEASE=1 (no PTX copy of the device code, no -lineinfo line tables: both name this folder's
+# files), and its source file names without this folder (/d1trimfile).
 param(
     [string] $Llama = (Join-Path $PSScriptRoot "..\llama.cpp"),
     [string] $Cuda = $env:CUDA_PATH,
     [string] $Arch = "",
     [string] $MkFlags = "",
-    [ValidateSet("all", "engine", "vision", "tools")] [string[]] $Targets = @("all")
+    [ValidateSet("all", "engine", "vision", "tools")] [string[]] $Targets = @("all"),
+    [switch] $Release
 )
 $ErrorActionPreference = "Stop"
-Set-Location $PSScriptRoot
+# (the caller's folder comes back at the end, also after an error)
+Push-Location $PSScriptRoot
+trap { Pop-Location; break }
 $Llama = (Resolve-Path $Llama).Path
 if (-not $Cuda -or -not (Test-Path (Join-Path $Cuda "bin\nvcc.exe"))) { throw "CUDA toolkit not found (pass -Cuda or set CUDA_PATH)" }
 $nvcc = Join-Path $Cuda "bin\nvcc.exe"
@@ -23,13 +29,28 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer
 $vs = & $vswhere -version "[17.0,18.0)" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
 if (-not $vs) { throw "Visual Studio 2022 (Build Tools) with the C++ x64 tools not found" }
 $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+# (vcvars64.bat runs vswhere.exe from PATH)
+$env:PATH = (Split-Path $vswhere) + ";" + $env:PATH
 cmd /c "`"$vcvars`" >NUL && set" | ForEach-Object { if ($_ -match "^([^=]+)=(.*)$") { Set-Item "env:$($Matches[1])" $Matches[2] } }
 
 if (-not $Arch) {
-    $cc = (& nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
-    $Arch = if ($cc) { "sm_" + ($cc -replace "[^0-9]", "") } else { "sm_86" }
+    # sm_86 without nvidia-smi, or when it prints no compute capability (no driver)
+    $cc = $null
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        try { $cc = & nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null | Select-Object -First 1 } catch { }
+    }
+    $Arch = if ("$cc" -match "^\s*(\d+)\.(\d+)\s*$") { "sm_" + $Matches[1] + $Matches[2] } else { "sm_86" }
 }
 $Arch = "sm_" + ($Arch -replace "^sm_", "")
+$nvccVer = (& $nvcc --version) -join " "
+if ($nvccVer -match "release (\d+)\.(\d+)," -and ([int]$Matches[1] -lt 13 -or ([int]$Matches[1] -eq 13 -and [int]$Matches[2] -lt 2))) {
+    Write-Warning "$nvcc is CUDA $($Matches[1]).$($Matches[2]); the engine is built and tested with CUDA 13.2 (docs/BUILDING.md)"
+}
+# the device code's architectures (the default: also the PTX and the line tables, for profiling) and the host compiler's
+# __FILE__ strings
+$nvArch = if ($Release) { @("-gencode", "arch=compute_$($Arch -replace '^sm_', ''),code=$Arch") } else { @("-arch=$Arch", "-lineinfo") }
+$linkArch = if ($Release) { $nvArch } else { @("-arch=$Arch") }
+$trim = if ($Release) { @("-Xcompiler", "/d1trimfile:$PSScriptRoot") } else { @() }
 
 $llInc = @("-I$Llama\include", "-I$Llama\ggml\include")
 $llLib = @("$Llama\build\src\llama.lib", "$Llama\build\ggml\src\ggml-base.lib")
@@ -69,7 +90,7 @@ function Copy-LlamaDlls([string] $dir) {
 New-Item -ItemType Directory -Force build_win | Out-Null
 if (& $want "engine") {
     Run "cl.exe" ($cl + @("/c", "compat_win32.cpp", "/Fobuild_win\compat_win32.obj"))
-    $nvBase = @("-O3", "-std=c++17", "-arch=$Arch", "-lineinfo", "-Xptxas", "-dlcm=cg", "-Xptxas", "-v", "-Xcompiler", $hostFlags) +
+    $nvBase = @("-O3", "-std=c++17") + $nvArch + @("-Xptxas", "-dlcm=cg", "-Xptxas", "-v", "-Xcompiler", $hostFlags) + $trim +
               ($MkFlags -split "\s+" | Where-Object { $_ }) + $llInc
     # an object is rebuilt unless it is newer than its sources (the Makefile's lists) and was built with these flags: a
     # change on the host side does not redo the device TU's 20-minute compile
@@ -111,7 +132,7 @@ if (& $want "engine") {
     } catch { }
     Set-Content -Encoding ascii "build_win\mk_build_info.h" @("#define MK_BUILD_COMMIT `"$commit`"",
         "#define MK_BUILD_FLAGS `"$(($MkFlags -split '\s+' | Where-Object { $_ }) -join ' ')`"")
-    $link = @("-O3", "-std=c++17", "-arch=$Arch", "-Xcompiler", $hostFlags) + $llInc
+    $link = @("-O3", "-std=c++17") + $linkArch + @("-Xcompiler", $hostFlags) + $trim + $llInc
     # /EHc-: libllama's extern "C" API throws C++ exceptions, and under nvcc's -EHsc MSVC drops capi.cpp's catches around
     # its calls (/EHs does not undo the c; cl warns D9025)
     Run $nvcc ($link + @("-Xcompiler", "/EHc-", "-shared", "-Ibuild_win", "capi.cpp") + $engineObj + @("build_win\compat_win32.obj") +
@@ -143,4 +164,5 @@ if (& $want "vision") {
     Copy-Item qwen38vision.dll tools -Force
     Copy-LlamaDlls (Join-Path $PSScriptRoot "tools")
 }
-Write-Host "build done ($Arch, MKFLAGS '$MkFlags')" -ForegroundColor Green
+Write-Host "build done ($Arch$(if ($Release) { ', release' }), MKFLAGS '$MkFlags')" -ForegroundColor Green
+Pop-Location
