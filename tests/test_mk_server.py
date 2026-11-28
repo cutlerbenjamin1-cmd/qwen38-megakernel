@@ -689,6 +689,47 @@ class StreamErrorTests(_HttpCase):
         self.assertEqual((status, json.loads(data)["error"]["type"]), (500, "server_error"))
 
 
+class RenderOnceTests(_HttpCase):
+    """a request's prompt is rendered once, streamed or not, on every generation route, and a template error in a
+    streamed request is still a 400 status before the stream starts"""
+
+    HI = [{"role": "user", "content": "hi"}]
+    ROUTES = (("/v1/chat/completions", {"messages": HI, "max_tokens": 4}),
+              ("/v1/messages", {"messages": HI, "max_tokens": 4}),
+              ("/v1/responses", {"input": "hi", "max_output_tokens": 4}))
+
+    def _post(self, http_, path, body):
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
+        c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        r = c.getresponse()
+        out = r.status, r.getheader("Content-Type"), r.read()
+        c.close()
+        return out
+
+    def test_one_render_per_request(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        renders, render = [], srv.render
+        srv.render = lambda body: renders.append(1) or render(body)
+        for path, body in self.ROUTES:
+            for stream in (False, True):
+                renders.clear()
+                status, ctype, data = self._post(http_, path, {**body, "stream": stream})
+                self.assertEqual(status, 200, (path, stream, data[:200]))
+                self.assertEqual(len(renders), 1, (path, stream))
+
+    def test_a_template_error_in_a_stream_is_a_400(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        srv.template = self.mk.make_template(
+            TEMPLATE + "{% if messages[-1].content == 'boom' %}{{ raise_exception('the template refuses boom') }}{% endif %}")
+        boom = {"/v1/chat/completions": {"messages": [{"role": "user", "content": "boom"}]},
+                "/v1/messages": {"messages": [{"role": "user", "content": "boom"}]}, "/v1/responses": {"input": "boom"}}
+        for path, body in self.ROUTES:
+            status, ctype, data = self._post(http_, path, {**body, **boom[path], "stream": True})
+            self.assertEqual((status, ctype), (400, "application/json"), (path, data[:200]))
+            self.assertIn("the template refuses boom", json.loads(data)["error"]["message"], path)
+            self.assertEqual(self._post(http_, path, {**body, "stream": True})[0], 200, path)  # (keeps serving)
+
+
 # === srv: client disconnects ===
 class DisconnectTests(_HttpCase):
     """a client that closes its connection stops the generation at the next engine cycle"""

@@ -594,8 +594,7 @@ def make_handler(srv):
                     return False
                 return True
 
-            check_params(chat)  # (parameter / render errors: a 400 before the stream starts)
-            srv.render(chat)
+            # (generate checks the parameters and renders the prompt before anything is sent: their errors are a 400)
             try:
                 finish, calls, usage, _ = srv.generate(chat, emit, self.client_gone)
             except Exception as e:
@@ -773,8 +772,7 @@ def make_handler(srv):
                     return False
                 return True
 
-            check_params(chat)  # (parameter / render errors: a 400 before the stream starts)
-            srv.render(chat)
+            # (generate checks the parameters and renders the prompt before anything is sent: their errors are a 400)
             srv.on_progress = progress
             try:
                 finish, calls, usage, _ = srv.generate(chat, emit, self.client_gone)
@@ -858,9 +856,7 @@ def make_handler(srv):
                 except DISCONNECTS:  # (generate notices the disconnect)
                     pass
 
-            # parameter / render errors are reported as a 400 before the stream starts
-            check_params(body)
-            srv.render(body)
+            # (generate checks the parameters and renders the prompt before anything is sent: their errors are a 400)
             srv.on_progress = progress if body.get("return_progress") else None
             try:
                 finish, calls, usage, timings = srv.generate(body, emit, self.client_gone)
