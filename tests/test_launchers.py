@@ -32,6 +32,8 @@ BAT_CONFIG = [
     r'if not defined MK_MODEL set "MK_MODEL=%USERPROFILE%\models\Qwen3.8-27B-UD-Q4_K_XL.gguf"',
     'if not defined MK_HOST set "MK_HOST=127.0.0.1"',
     'if not defined MK_DRAFT set "MK_DRAFT=7"',
+    'for /f "tokens=* delims=0" %%A in ("%CTX%") do set "CTX=%%A"',
+    'if not defined CTX set "CTX=0"',
     'set "KVF="',
     'if %CTX% GTR 240000 if not defined MK_KV (',
     'set "MK_KV=K*=5r,V*=5"',
@@ -232,6 +234,8 @@ class ServeBatTests(Launcher, unittest.TestCase):
             self.assertEqual(env, self.own(MK_KV="K*=5r,V*=5", MK_KV_WIN="2048", MK_PF_CAP="1024"), ctx)
         env = self.start("8080", "262144", MK_KV_WIN="4096", MK_PF_CAP="2048")[1]
         self.assertEqual((env["MK_KV"], env["MK_KV_WIN"], env["MK_PF_CAP"]), ("K*=5r,V*=5", "4096", "2048"))
+        argv, env = self.start("8080", "0240001")  # (a leading zero: still decimal, not octal 82945)
+        self.assertEqual((self.flags(argv, "-c"), env.get("MK_KV")), ("240001", "K*=5r,V*=5"))
 
     def test_your_own_preset_above_240k(self) -> None:
         # (a 512-token chunk and the draft head on lm_head, unless set; the window only as set)

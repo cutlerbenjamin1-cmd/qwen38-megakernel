@@ -3,7 +3,9 @@ variable its tables list is read, and no doc names an MK_* the code does not hav
 
 What counts as read: the engine's and vision library's getenv("MK_...") calls and the name tables it loops getenv over
 (loader.cu's former variables and L2 budgets; the state-file key's skip list holds prefixes, not reads), every quoted
-MK_* literal of the Python (server, scripts, bench, tools) and every MK_* word of the launchers' commands."""
+MK_* literal of the Python (server, scripts, bench, tools) and every MK_* word of the launchers' commands. The test
+suite's own switches (quoted MK_* literals of tests/conftest.py: not settings of the build, launchers, server or engine,
+so not CONFIGURATION.md's) exist too, and the CI workflows may name only variables something reads."""
 import re
 import unittest
 from pathlib import Path
@@ -41,6 +43,8 @@ PY_FILES = _files("server/*.py", "scripts/*.py", "bench/*.py", "bench/suite/*.py
 LAUNCHERS = _files("scripts/serve.sh", "scripts/serve.bat")
 BUILD_FILES = _files("Makefile", "build.ps1", "scripts/*.sh", "scripts/*.ps1", "scripts/*.bat")
 DOCS = _files("README.md", "docs/*.md")
+SUITE_FILES = _files("tests/conftest.py")  # (the other test files' MK_* literals are fixtures: fake names included)
+CI_FILES = _files(".github/workflows/*.yml")
 
 
 def read_names():
@@ -63,6 +67,11 @@ def read_names():
         for n in re.findall(r"\b(" + NAME + r")\b", code):
             got.setdefault(n, p.relative_to(ROOT).as_posix())
     return got
+
+
+def suite_names():
+    """{name: file} of the test suite's own switches"""
+    return {n: p.relative_to(ROOT).as_posix() for p in SUITE_FILES for n in re.findall(r"[\"'](" + NAME + r")[\"']", _text(p))}
 
 
 def code_words():
@@ -94,7 +103,7 @@ def conf_names():
 class ConfigurationDocTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.read, cls.code = read_names(), code_words()
+        cls.read, cls.code, cls.suite = read_names(), code_words(), suite_names()
         cls.every, cls.env = conf_names()
 
     def test_the_sources_are_found(self) -> None:
@@ -108,6 +117,8 @@ class ConfigurationDocTests(unittest.TestCase):
         # (an engine variable, the server options' Env column, a launcher's, a former one, a test switch)
         for n in ("MK_KV", "MK_AGENTS", "MK_PYTHON", "MK_K1", "MK_PROFILE"):
             self.assertIn(n, self.env)
+        self.assertIn("MK_TESTS_NO_SKIP", self.suite)
+        self.assertTrue(CI_FILES)
 
     def test_every_name_the_code_reads_is_documented(self) -> None:
         missing = {n: w for n, w in self.read.items() if n not in self.every and n not in READ_UNDOCUMENTED}
@@ -124,9 +135,14 @@ class ConfigurationDocTests(unittest.TestCase):
         for p in DOCS:
             for i, ln in enumerate(_text(p).splitlines(), 1):
                 for n in re.findall(r"\b(" + NAME + r")\b", ln):
-                    if n not in self.code and n not in DOCUMENTED_NOT_IN_CODE:
+                    if n not in self.code and n not in self.suite and n not in DOCUMENTED_NOT_IN_CODE:
                         stale.setdefault(n, f"{p.relative_to(ROOT).as_posix()}:{i}")
-        self.assertEqual(stale, {}, "named in the docs, but in no source, script or build file")
+        self.assertEqual(stale, {}, "named in the docs, but in no source, script, build file or tests/conftest.py")
+
+    def test_the_ci_sets_only_names_something_reads(self) -> None:
+        unread = {n: p.relative_to(ROOT).as_posix() for p in CI_FILES for n in re.findall(r"\b(" + NAME + r")\b", _text(p))
+                  if n not in self.read and n not in self.suite}
+        self.assertEqual(unread, {}, "named in a CI workflow, but read by neither the code nor tests/conftest.py")
 
 
 if __name__ == "__main__":
