@@ -44,8 +44,8 @@ build, and its support for the low-bit KV presets is on the list.
 - **Output:** the default build's. Greedy output at 0, 7 and 15 drafts, and a seeded sampled run, matched the default
   build's at 7 drafts on short prompts and on a 40.5k-token prompt (512 tokens), also with every cycle forced through
   the 16-row pass (2026-11-03). `MK_POLICY=stop=0,drop=0,droplast=0,tier=0 scripts/exactness.py -m <gguf> --depths
-  0,7,15` runs the [exactness checks](BUILDING.md#checking-a-build) that way: every cycle at 15 drafts then takes the
-  16-row pass.
+  0,7,15 --presets q8` runs the [exactness checks](BUILDING.md#checking-a-build) that way: every cycle at 15 drafts
+  then takes the 16-row pass (q8_0 only: the presets' legs would run at 15 drafts too, which a preset refuses).
 - **Speed:** [below](#speed).
 - **On the list:** the low-bit KV presets with drafts 8-15, and int8 attention in the 16-row pass ([both
   together](#both-together)).
