@@ -999,7 +999,12 @@ the rest:
   shape, `{"error": {"code": 400, "type": "exceed_context_size_error", "message": "request (N tokens) exceeds the
   available context size (C tokens), try increasing it", "n_prompt_tokens": N, "n_ctx": C}}`: clients that compact or
   trim key on the type and the two numbers. With images the counting stops at the first image past the context ("at
-  least N tokens"), and no more images are decoded once the prompt cannot fit. On `/v1/messages` it is Anthropic's
+  least N tokens"), and no more images are decoded once the prompt cannot fit. A text that cannot fit is not tokenized
+  whole either: one of more UTF-8 bytes than the context times the vocabulary's longest token piece (read from the
+  tokenizer at load) is refused before the tokenizer runs ("at least N tokens", N its bytes divided by that length),
+  and one whose first tokenizer pass (room for 1,048,576 ids) already counts more tokens than the context holds is
+  refused with that count, without the second pass that would build its ids. The count routes count every prompt
+  whole. On `/v1/messages` it is Anthropic's
   `invalid_request_error` "prompt is too long: N tokens > M maximum" (the text Claude Code reads before it compacts;
   M = C - 17) with the same two fields; on `/v1/responses`, OpenAI's `invalid_request_error` with code
   `context_length_exceeded` and the two fields. Streams get it as the status, before the stream starts.
@@ -1106,6 +1111,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | aspect ratio of an image or video frame, long side / short side (fixed: Hugging Face's Qwen-VL processor's) | 200 | 400, checked from the size before decoding or resizing |
 | video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (128 s at 2 fps) | 400 as soon as the frame past it is decoded |
 | stop strings | 64, of at most 1,024 characters | 400 |
+| a generation request's prompt text (fixed) | the context times the vocabulary's longest token piece, in UTF-8 bytes (it cannot fit) | 400 "exceeds the available context size", before the text is tokenized ([Errors](#errors-cancels-and-disconnects)) |
 
 - **Bodies:** a request body needs a `Content-Length` (411 without one; 400 when malformed) or `Transfer-Encoding:
   chunked` (Node's `fetch` with a stream body, Go clients, proxies that do not buffer; as llama-server). Chunks are

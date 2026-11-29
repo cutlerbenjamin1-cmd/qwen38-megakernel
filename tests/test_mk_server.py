@@ -254,7 +254,7 @@ class MegakernelSamplingTests(unittest.TestCase):
 class _FakeVisionEngine(_FakeEngine):
     """_FakeEngine with mk_prefill_img's images argument and a character tokenizer"""
 
-    def tokenize(self, text):
+    def tokenize(self, text, special=True, add_special=False, most=None):
         return [ord(c) for c in text]
 
     def prefill(self, toks, ck_at=-1, cks=(), images=()):
@@ -400,7 +400,7 @@ class _ScriptEngine(_FakeEngine):
         self.pieces, self.eog, self.delay, self.fail_at = [p.encode() for p in pieces], eog, delay, fail_at
         self.i = self.cycles = 0
 
-    def tokenize(self, text):
+    def tokenize(self, text, special=True, add_special=False, most=None):  # (one pass: most has nothing to stop)
         return [ord(c) for c in text]
 
     def set_penalty(self, *a):
@@ -1536,6 +1536,138 @@ class ReplyReserveTests(_HttpCase):
                 self.mk.Server(args)
             self.assertEqual(CO.RESERVE, want)
         self.assertEqual(CO(4078, 4096).anthropic, "prompt is too long: 4078 tokens > 4076 maximum")
+
+
+class _PassEngine(_ScriptEngine):
+    """_ScriptEngine whose tokenize is mk.Engine.tokenize over a library that gives one id per UTF-8 byte (its first
+    pass the count when the buffer is short, as llama_tokenize), its calls in passes (the byte length of each)"""
+
+    def __init__(self, mk, pieces):
+        super().__init__(pieces)
+        self.mk, self.passes, self.h, self.tok_flags = mk, [], 1, False
+
+        def mk_tokenize(h, b, nb, out, cap):
+            self.passes.append(nb)
+            if cap < nb:
+                return -nb
+            out[:nb] = b
+            return nb
+        self.L = types.SimpleNamespace(mk_tokenize=mk_tokenize)
+
+    def tokenize(self, text, special=True, add_special=False, most=None):
+        return self.mk.Engine.tokenize(self, text, special, add_special, **({} if most is None else {"most": most}))
+
+
+class PromptPastContextTests(_HttpCase):
+    """a generation request whose prompt cannot fit the context is refused before its text is tokenized when its UTF-8
+    bytes say so (more than ctx times the vocabulary's longest token piece), and after the tokenizer's first pass when
+    that already counts more than ctx tokens (no second pass, no token list), as the same 400; the count routes count
+    it whole, and a prompt that fits is tokenized as before. (The first pass holds 1 Mi ids: the contexts here are
+    larger, so a prompt that fits can take two passes.)"""
+
+    BIG = (1 << 20) + 4096
+
+    def post(self, http_, path, content, **extra):
+        """(status, JSON reply) of a request with one user message"""
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=60)
+        c.request("POST", path, json.dumps({"messages": [{"role": "user", "content": content}], **extra}),
+                  {"Content-Type": "application/json"})
+        r = c.getresponse()
+        out = r.status, json.loads(r.read())
+        c.close()
+        return out
+
+    def test_the_first_pass_count_ends_a_prompt_past_the_context(self) -> None:
+        eng, big = _PassEngine(self.mk, ["ok"]), self.BIG
+        srv, http_ = self.serve(eng, ctx=big)
+        over = len(srv.render({"messages": [{"role": "user", "content": ""}]})[0])
+        past = "x" * (big + 1 - over)  # (a prompt of ctx + 1 tokens: one id a byte)
+        for stream in (False, True):
+            eng.passes.clear()
+            status, o = self.post(http_, "/v1/chat/completions", past, stream=stream)
+            self.assertEqual((status, o), (400, {"error": {
+                "code": 400, "type": "exceed_context_size_error", "n_prompt_tokens": big + 1, "n_ctx": big,
+                "message": f"request ({big + 1} tokens) exceeds the available context size ({big} tokens), try "
+                           "increasing it"}}))
+            self.assertEqual(eng.passes, [big + 1])  # (the first pass, which counts: not a second for the ids)
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/messages", past, max_tokens=5)
+        n_a = len(srv.render(self.mk.anthropic_to_chat({"messages": [{"role": "user", "content": past}]}))[0])
+        self.assertEqual((status, o["error"]["message"], eng.passes),
+                         (400, f"prompt is too long: {n_a} tokens > {big - 17} maximum", [n_a]))
+        # the count routes count it whole (two passes); a prompt that fits is prefilled as before, and one in the reply's
+        # room at the context's end is refused after its two passes as before
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions/input_tokens", past)
+        self.assertEqual((status, o["input_tokens"], eng.passes), (200, big + 1, [big + 1] * 2))
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions", "x" * (big - 17 - over), max_tokens=2)
+        self.assertEqual((status, eng.passes), (200, [big - 17] * 2), o)
+        self.assertEqual([c[2] for c in eng.calls if c[0] == "prefill"], [big - 17])
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions", "x" * (big - over))
+        self.assertEqual((status, o["error"]["n_prompt_tokens"], eng.passes), (400, big, [big] * 2))
+
+    def test_a_text_of_more_bytes_than_the_context_can_hold_is_not_tokenized(self) -> None:
+        eng = _PassEngine(self.mk, ["ok"])
+        srv, http_ = self.serve(eng, ctx=100)
+        srv.token_bytes = 4  # (the vocabulary's longest token piece: 4 bytes; 400 bytes cannot fit 100 tokens)
+        over = len(srv.render({"messages": [{"role": "user", "content": ""}]})[0])
+        for content in ("x" * (401 - over), "é" * 200):  # (401 bytes of text; 200 characters, over 400 bytes)
+            n_bytes = len(srv.render({"messages": [{"role": "user", "content": content}]})[0].encode())
+            eng.passes.clear()
+            status, o = self.post(http_, "/v1/chat/completions", content)
+            self.assertEqual((status, o["error"]["type"], o["error"]["n_prompt_tokens"], eng.passes),
+                             (400, "exceed_context_size_error", -(-n_bytes // 4), []))
+            self.assertIn("(at least ", o["error"]["message"])
+            status, o = self.post(http_, "/v1/chat/completions/input_tokens", content)  # (counted)
+            self.assertEqual((status, o["input_tokens"]), (200, n_bytes))
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions", "x" * (400 - over))  # (400 bytes: tokenized, then refused)
+        self.assertEqual((status, o["error"]["n_prompt_tokens"], len(eng.passes)), (400, 400, 1))
+
+    def test_a_piece_past_the_context_after_an_image(self) -> None:
+        srv = object.__new__(self.mk.Server)
+        srv.eng, srv.args = _PassEngine(self.mk, []), types.SimpleNamespace(ctx=100)
+        srv.vis_start, srv.vis_end, srv.img_pad = 1001, 1002, 1003
+        srv.vision = mock.Mock()
+        srv.vision.image.side_effect = lambda data: _FakeImage("k", 2, 2)
+        m, n = self.mk.MEDIA_MARKER, self.BIG
+        with self.assertRaises(self.mk.ContextOverflow) as cm:  # (counted to the piece: the text, the image, the piece)
+            srv.tokenize_prompt(f"ab{m}" + "x" * n, [b"png"])
+        want = f"request (at least {2 + 6 + n} tokens) exceeds the available context size (100 tokens), try increasing it"
+        self.assertEqual((cm.exception.n_prompt, str(cm.exception)), (2 + 6 + n, want))
+        srv.vision.release.assert_called_once()
+        self.assertEqual(srv.eng.passes, [2, n])
+        self.assertEqual(len(srv.tokenize_prompt(f"ab{m}" + "x" * n, [b"png"], count=True)[0]), 2 + 6 + n)
+        # the text bound leaves the media markers out (each image is tokens of its own) and decodes no image
+        srv.token_bytes = 1
+        srv.vision.image.reset_mock()
+        self.assertEqual(len(srv.tokenize_prompt("x" * 40 + m + "y" * 30, [b"png"])[0]), 40 + 6 + 30)
+        with self.assertRaises(self.mk.ContextOverflow) as cm:
+            srv.tokenize_prompt("x" * 71 + m + "y" * 30, [b"png"])
+        self.assertEqual(cm.exception.n_prompt, 101)
+        srv.vision.image.assert_called_once()
+
+    def test_the_longest_piece_is_read_at_load(self) -> None:
+        lengths = {0: 3, 1: 128, 2: 300, 3: None, 4: 12}  # (300: longer than the first buffer; None: the library's error)
+
+        def mk_piece(h, tok, buf, cap):
+            n = lengths[tok]
+            return -2 ** 31 if n is None else -n if n > cap else n
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng.n_vocab, eng._pieces = 1, len(lengths), {}
+        eng.L = types.SimpleNamespace(mk_piece=mk_piece)
+        self.assertEqual((eng.longest_piece(), eng._pieces), (300, {}))  # (no piece kept)
+
+        class Gguf(_GgufEngine):
+            def longest_piece(self):
+                return 256
+        args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=100, draft=4, draft_vocab=None, kv="q8",
+                                     no_mtp=False, mtp=None, mmproj=None, ck_every=0, ck_msgs=0, chat_template_src=None)
+        for eng, want in ((Gguf(TEMPLATE), 256), (_GgufEngine(TEMPLATE), 0)):
+            with mock.patch.object(self.mk, "Engine", lambda *a: eng):
+                self.assertEqual(self.mk.Server(args).token_bytes, want)
 
 
 class EngineMarshalTests(unittest.TestCase):

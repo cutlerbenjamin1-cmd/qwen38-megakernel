@@ -91,6 +91,8 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
                 f"{' with --chat-template-kwargs' if kw else ''}: {type(e).__name__}: {one_line(e)}: requests like it get "
                 "a 400 (--chat-template-file gives another template)")
         self.effort_high = effort_high(self.template)  # (a request's reasoning_effort high: render)
+        # (fits_text: a token stands for at most this many bytes of a prompt's text; the tests' fake engines: no check)
+        self.token_bytes = self.eng.longest_piece() if hasattr(self.eng, "longest_piece") else 0
         self.setup_specials(args)
         im = self.eng.tokenize("<|im_start|>")
         self.im_start = im[0] if len(im) == 1 else None  # checkpoint at the start of the generation prompt

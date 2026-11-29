@@ -8,6 +8,7 @@ import jinja2
 
 import mk_limits
 from mk_chat import MEDIA_MARKER, TEMPLATE_KWARGS, check_params, normalize_messages, request_marker, soft_switch
+from mk_engine import TOKENIZE_IDS
 from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 from mk_log import CON, secs
 from mk_media import VideoBytes
@@ -18,6 +19,15 @@ PIN_MIN = 1024  # a shared prefix shorter than this is not pinned (Server.ck_pin
 # a prompt whose shared prefix with the cached sequence is at least this long but reuses none of it: "CACHE MISS" on its
 # prompt line (shorter ones share a chat template's opening, not work: "nothing reused")
 MISS_MIN = 256
+UTF8_SLICE = 1 << 20  # characters text_bytes encodes at a time
+
+
+def text_bytes(text):
+    """the UTF-8 length of text (a lone surrogate as the 3 bytes surrogatepass writes), encoded a slice at a time: no
+    second copy of a long prompt"""
+    if text.isascii():
+        return len(text)
+    return sum(len(text[i:i + UTF8_SLICE].encode("utf-8", "surrogatepass")) for i in range(0, len(text), UTF8_SLICE))
 
 
 def thinking_flag_error(kw):
@@ -35,6 +45,7 @@ def thinking_flag_error(kw):
 
 class PromptMixin:
     effort_high = "high"  # what a request's reasoning_effort high is rendered with (mk_template.effort_high, at load)
+    token_bytes = 0  # the byte length of the vocabulary's longest token piece (Engine.longest_piece, at load; 0: unknown)
 
     def prompt_tokens(self, body):
         """the token count of the request's prompt (rendered with the chat template, images as their tokens), without
@@ -43,9 +54,9 @@ class PromptMixin:
         check_params(body)
         text, _, media = self.render(body)
         if not media:
-            return len(self.tokenize_prompt(text, media)[0])
+            return len(self.tokenize_prompt(text, media, count=True)[0])
         with self.lock:  # (the image cache belongs to the running request too)
-            toks, images = self.tokenize_prompt(text, media)
+            toks, images = self.tokenize_prompt(text, media, count=True)
             self.vision.release([im for _, im in images])
         return len(toks)
 
@@ -125,16 +136,22 @@ class PromptMixin:
             text = shown
         return text, thinking, media or []
 
-    def tokenize_prompt(self, text, media, gone=None):
+    def tokenize_prompt(self, text, media, gone=None, count=False):
         """the prompt's token ids and its images [(pos, Vision.Image)]: each MEDIA_MARKER becomes <|vision_start|>, the
         image's rows (<|image_pad|> placeholders, nx * ny of them), <|vision_end|>; the text between is tokenized piece
         by piece, as mtmd_tokenize does. A video's marker becomes its parts (Vision.video: texts, and frames / frame
         pairs each like an image; gone (the client left) stops its decode with ClientGone). The images are pinned
         (Vision.image / video): the caller releases them. Special-token text from the request's content (a Prompt of
-        LiteralTemplate) is tokenized as text (tokenize_text)."""
+        LiteralTemplate) is tokenized as text (tokenize_text). count (the count routes): the text is counted whole.
+        Otherwise (a generation route) a text that cannot fit the context is refused (ContextOverflow) before it is
+        tokenized when its UTF-8 bytes say so (fits_text), else after the tokenizer's first pass of a piece that counts
+        more than ctx tokens (tokenize_text's most)."""
+        most = None if count else self.args.ctx
+        if most is not None:
+            self.fits_text(text, len(media))
         lit = getattr(text, "lit", None)
         if not media:
-            return self.tokenize_text(lit[0] if lit else text, lit), []
+            return self.tokenize_text(lit[0] if lit else text, lit, most), []
         toks, images = [], []
         src, marker = getattr(text, "media", None) or (text, MEDIA_MARKER)
         segs = (lit[0] if lit else src).split(marker)  # (the same media markers: LiteralTemplate checked it)
@@ -151,7 +168,10 @@ class PromptMixin:
         try:
             for i, seg in enumerate(segs):
                 if seg:
-                    toks += self.tokenize_text(seg, lit)
+                    try:
+                        toks += self.tokenize_text(seg, lit, most)
+                    except ContextOverflow as e:  # (that piece's count: the ones before it and the images add to it)
+                        raise ContextOverflow(len(toks) + e.n_prompt, e.n_ctx, at_least=True) from None
                 if i < len(media):
                     if isinstance(media[i], VideoBytes):
                         # Qwen3-VL's layout: frame pairs as images, each after its time text (tokenized on its own, as
@@ -180,26 +200,52 @@ class PromptMixin:
             raise
         return toks, images
 
-    def tokenize_text(self, text, lit=None):
+    def fits_text(self, text, n_media=0):
+        """refuses (ContextOverflow: at least the tokens its bytes need) a prompt whose text alone cannot fit the
+        context: a token stands for at most as many bytes of it as the vocabulary's longest token piece has
+        (token_bytes; none known: no check), so a text of more than ctx times that many UTF-8 bytes (its media markers
+        left out: each image is tokens of its own) has more than ctx tokens. A text of at most a quarter of that in
+        characters (4 bytes each at most) is not counted."""
+        per = self.token_bytes
+        if not per or len(text) * 4 <= self.args.ctx * per:
+            return
+        n = text_bytes(text) - n_media * len(MEDIA_MARKER)
+        if n > self.args.ctx * per:
+            raise ContextOverflow(-(-n // per), self.args.ctx, at_least=True)
+
+    def tokenize_text(self, text, lit=None, most=None):
         """the token ids of rendered prompt text (a piece between media). With lit (Prompt.lit) the text comes from the
         prompt rendered with the request content's special-token texts as placeholders: it is split at the template's
         own control tokens (kept), and each piece between them is tokenized with its texts put back, as plain text where
         it has any (parse_special false: the piece is one run of text, as llama.cpp tokenizes the text between special
         tokens, so those texts never become control tokens). Pieces without any, and every prompt without such text
-        in its content, are tokenized with control-token text parsed as special tokens (Engine.tokenize's default)."""
+        in its content, are tokenized with control-token text parsed as special tokens (Engine.tokenize's default).
+        most (a generation route: the context): a piece the tokenizer's first pass counts more tokens of is refused
+        there (ContextOverflow: the count so far and that piece's, at least that many with lit), not tokenized again."""
         if not lit:
-            return self.eng.tokenize(text)
+            return self.tokenize_piece(text, True, most)
         _, back, lt = lit
         toks, pos = [], 0
         for m in itertools.chain(lt.ctl_re.finditer(text), [None]):
             piece = text[pos:m.start() if m else len(text)]
             if piece:
                 orig = piece.translate(back)
-                toks += self.eng.tokenize(orig, special=False) if orig != piece else self.eng.tokenize(piece)
+                try:
+                    toks += self.tokenize_piece(orig, orig == piece, most)
+                except ContextOverflow as e:
+                    raise ContextOverflow(len(toks) + e.n_prompt, e.n_ctx, at_least=True) from None
             if m:
                 toks.append(lt.controls[m.group()])
                 pos = m.end()
         return toks
+
+    def tokenize_piece(self, text, special, most):
+        """Engine.tokenize(text), or (text, special=False); with most (Engine.tokenize's) for a text long enough for the
+        tokenizer's second pass only (a shorter one's ids fit the first pass's buffer: TOKENIZE_IDS, at most 4 UTF-8
+        bytes a character, 16 ids spare)"""
+        if most is not None and len(text) * 4 + 16 > TOKENIZE_IDS:
+            return self.eng.tokenize(text, special, most=most)
+        return self.eng.tokenize(text) if special else self.eng.tokenize(text, special=False)
 
     def ck_positions(self, toks, start):
         """checkpoints for a prefill of toks[start:] besides the generation prompt: each message start and every
