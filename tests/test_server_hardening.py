@@ -2201,7 +2201,7 @@ class VideoFrameSizeTests(unittest.TestCase):
                                 "2", "-c:v", "png", p], check=True, timeout=60)
                 with open(p, "rb") as f:
                     return f.read()
-        dec = self.mk.VideoDecoder(shutil.which("ffmpeg"))
+        dec = self.mk.VideoDecoder(shutil.which("ffmpeg"), self.mk.VideoDecoder.CODECS + ",png")  # (--video-codecs + png)
         small, big = clip("1100x1000"), clip("3200x3000")
         with mock.patch.object(self.mk, "IMAGE_MAX_PIXELS", 1_100_000):  # (exactly the frame: decoded, 1152 x 1000 aligned)
             self.assertEqual({(w, h) for w, h, _ in dec.frames(small, 4.0, 100)}, {(1100, 1000)})

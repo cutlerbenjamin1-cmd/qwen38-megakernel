@@ -248,9 +248,10 @@ Everything else is read from the environment by the server or the engine, so it 
 launcher: `MK_KV`, `MK_KV_WIN`, `MK_KEEP_WARM_S`, `MK_DRAFT_Q4`, `MK_MTP`, `MK_NO_MTP`, `MK_SIDE_MAX`, `MK_PARK_MIB`,
 `MK_ALLOW_HOSTS`, `MK_CORS_ORIGINS`, `MK_API_KEY`, `MK_CHAT_TEMPLATE_KWARGS`, `MK_CONTENT_SPECIALS`,
 `MK_REASONING_FORMAT`, `MK_TIMEOUT_S`, `MK_REQUEST_TIMEOUT_S`, `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`,
-`MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_AGENTS`,
-`MK_PF_MIX`, `MK_PF_CHUNK`, `MK_PF_SOLO`, `MK_CK_EVERY`, `MK_VERBOSE`, `MK_PLAIN`, `MK_CONSOLE_LOG` (most of them also
-described at the top of `scripts/serve.sh`) and every engine variable below.
+`MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_VIDEO_CODECS`,
+`MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`, `MK_PF_MIX`, `MK_PF_CHUNK`, `MK_PF_SOLO`, `MK_CK_EVERY`,
+`MK_VERBOSE`, `MK_PLAIN`, `MK_CONSOLE_LOG` (most of them also described at the top of `scripts/serve.sh`) and every
+engine variable below.
 
 The launchers do not pass `--park-min`, `--park-cks`, `--ck-every`, `--ck-msgs`, `--ck-pin`, `--image-min-tokens`,
 `--image-cache`, `--video-cache`, `--vision-threads`, `--vision-backend`, `--chat-template`, `--lib`, `--vision-lib`
@@ -305,9 +306,12 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--image-min-tokens` | - | `0`: the projector's | fewest tokens per image | changes (image rows) |
 | `--image-max-tokens` | `MK_IMAGE_MAX_TOKENS` (launchers) | `0`: the projector's (4096 for Qwen3.x) | most tokens per image; fewer encode faster | changes (image rows) |
 | `--image-cache` | - | `8` | images kept decoded / encoded for reuse by later requests | - |
+| `--image-cache-mb MB` | `MK_IMAGE_CACHE_MB` | `2048` | most host memory in MB the cached images hold between requests: past it, as past `--image-cache`, the least recently used are freed; the images of running requests count but stay. An image holds its rows once encoded (20 KB a token for the 27B: 80 MB at 4,096 tokens), before that its resized pixels (3 KB a token; the mtmd backend keeps them as fp32, 12 KB a token, beside the rows). At the defaults the count binds first (8 images of 80 MB); `0`: no limit but `--image-cache` | - |
 | `--video-fps` | `MK_VIDEO_FPS` (launchers) | `2.0` (Qwen3-VL's, as Hugging Face's processor and llama.cpp) | video frames sampled per second, in (0, 30]; two frames make one grid of tokens, after its time as text | changes (video rows) |
 | `--video-max-tokens` | `MK_VIDEO_MAX_TOKENS` (launchers) | `0`: `--image-max-tokens` | most tokens per frame pair (0 or at least 8; the cpu backend only); fewer fit longer clips | changes (video rows) |
 | `--video-cache` | - | `2` | videos kept decoded / encoded for the next requests of a conversation | - |
+| `--video-cache-mb MB` | `MK_VIDEO_CACHE_MB` | `5120`: one clip as long as the model's whole context (262,144 tokens of 20 KB) | most host memory in MB the cached videos hold between requests, counted as for images (a frame pair before its encode: 6 KB a token): past it, as past `--video-cache`, the least recently used clips are freed; the clips of running requests count but stay. `0`: no limit but `--video-cache` (two clips of up to a context each) | - |
+| `--video-codecs LIST` | `MK_VIDEO_CODECS` | `h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora` | the ffmpeg decoders a client's video may use (ffmpeg's `-codec_whitelist`; decoder names as `ffmpeg -decoders` lists them, comma-separated): a clip that needs another gets a 400 naming its decoder. The list replaces the default one, so to add a decoder copy the default list and append it. Each decoder is code that parses untrusted files in the ffmpeg process: add only what your clients send ([SERVER.md](SERVER.md#video-decoders)) | - |
 | `--ffmpeg` | `MK_FFMPEG` | `ffmpeg` (Windows: `ffmpeg.exe`, not `.bat` / `.cmd`) in a PATH folder, absolute entries only (never the current folder), else the imageio-ffmpeg package's | the ffmpeg executable (or its folder) for video input; without one, video requests get a 400 | - |
 | `-v`, `--verbose` | `MK_VERBOSE` | off | the console's details too: the engine's load steps and libllama's vocabulary log, the host cache's parks, restores, evictions and side-request ends; without it the console has a startup summary, each request's three lines, warnings and errors ([SERVER.md](SERVER.md#the-console)) | - |
 | `--plain` | `MK_PLAIN` | off | on a terminal too, the console as log lines with a status line, not the [full-screen view](SERVER.md#the-full-screen-view); a file or a pipe always gets the log lines. Set it where a terminal is attached but nobody watches it (`docker run -t`, a compose service with `tty: true`: `docker logs` would hold screen frames) | - |
@@ -340,8 +344,9 @@ Read by the server only (there is no option for them):
 
 `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`, `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_MAX_VIDEO_FRAMES` and
 `MK_IMAGE_MAX_PIXELS` must be positive integers, the three `MK_PF_*` integers >= 0: anything else ends the server at
-startup with a message. `MK_SIDE_MAX`, `MK_PARK_MIB`, `MK_AGENTS`, `MK_CK_EVERY`, `MK_TIMEOUT_S` and
-`MK_REQUEST_TIMEOUT_S` accept `0` (off). The server sets `MK_EXACT=1` for the engine when `--exact-reuse` is given, and
+startup with a message. `MK_SIDE_MAX`, `MK_PARK_MIB`, `MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`,
+`MK_CK_EVERY`, `MK_TIMEOUT_S` and `MK_REQUEST_TIMEOUT_S` accept `0` (off).
+The server sets `MK_EXACT=1` for the engine when `--exact-reuse` is given, and
 with `--agents` sets `MK_EXACT=1`, `MK_PF_CAP=1024` and `MK_CK_SLOTS=1` unless they are set, and `MK_AGENTS` to the
 slot count (the engine's load lines then leave out its own warm-up sequence's KV cache); `-v` sets `MK_VERBOSE=1`. It
 reports `MK_CK_SLOTS` in `/props`.

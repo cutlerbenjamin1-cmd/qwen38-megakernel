@@ -103,7 +103,8 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             if not self.eng.images:
                 raise RuntimeError(f"{args.lib} has no image input (mk_prefill_img): rebuild it")
             self.vision = Vision(args.vision_lib, args.mmproj, args.model, args.vision_threads, args.image_min_tokens,
-                                 args.image_max_tokens, args.image_cache, args.vision_backend, args.video_cache)
+                                 args.image_max_tokens, args.image_cache, args.vision_backend, args.video_cache,
+                                 cache_mb=args.image_cache_mb, video_cache_mb=args.video_cache_mb)
             if self.vision.n_embd != self.eng.L.mk_n_embd():
                 raise RuntimeError(f"mmproj rows of {self.vision.n_embd} for a model of {self.eng.L.mk_n_embd()}")
             ids = [self.eng.tokenize(t) for t in ("<|vision_start|>", "<|vision_end|>", "<|image_pad|>")]
@@ -209,7 +210,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
                 if not (args.ffmpeg or os.environ.get("MK_FFMPEG")) else
                 f"video input off: ffmpeg not found at {args.ffmpeg or os.environ.get('MK_FFMPEG')}")
             return
-        dec = VideoDecoder(exe)
+        dec = VideoDecoder(exe, getattr(args, "video_codecs", None))
         try:
             dec.check()
         except RuntimeError as e:
