@@ -1024,8 +1024,10 @@ the rest:
 
 The server is meant for one machine or a trusted LAN. It checks an API key only when given one; what it always checks
 is that a web page you happen to open cannot use it. One server is one trust domain: its clients share the conversation
-cache, so a client can tell from its reply's cached-token count (and prompt time) how much of its prompt another
-client's cached conversation begins with.
+cache, so a client can tell from its reply's cached-token count (`prompt_tokens_details.cached_tokens`; Anthropic's
+`cache_read_input_tokens`, the Responses API's `input_tokens_details.cached_tokens`), from `timings.prompt_n` (the
+tokens not reused) and from the prompt time how much of its prompt matched the cached or a parked conversation, also
+another client's, as with llama-server.
 
 - **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET` or `HEAD` of `/health`
   (`/v1/health`) and an `OPTIONS` (CORS preflight) must carry the key, as `Authorization: Bearer KEY` (the OpenAI
