@@ -1,6 +1,7 @@
 """Tests of the full-screen console (server/mk_screen.py) without a terminal: the gauges' arithmetic, the board's
 frames as text, what the server reports to it over HTTP (fake engines from test_mk_server.py), the log file that
 takes file descriptor 2, and the screen's writes to a stream."""
+import contextlib
 import io
 import os
 import re
@@ -520,6 +521,32 @@ class ScreenTests(_Case):
                     os.close(fd)
                 tty.close()
 
+    @unittest.skipUnless(hasattr(os, "openpty") and hasattr(os, "symlink"), "a pseudo-terminal and symbolic links")
+    def test_a_log_file_that_is_a_link_leaves_the_plain_console_and_says_why(self) -> None:
+        import tempfile
+        mk = self.mk
+        with tempfile.TemporaryDirectory() as d:
+            target, link = os.path.join(d, "target"), os.path.join(d, "console.log")
+            with open(target, "wb") as f:
+                f.write(b"keep")
+            os.symlink(target, link)
+            master, slave = os.openpty()
+            tty, lines = open(slave, "w", encoding="utf-8"), []
+            try:
+                with mock.patch.object(sys, "stderr", tty), mock.patch.object(sys, "__stderr__", tty), \
+                        mock.patch.object(os, "tcgetpgrp", lambda fd: os.getpgrp()), \
+                        mock.patch.object(mk, "log", lambda *a: lines.append(" ".join(map(str, a)))), \
+                        mock.patch.dict(os.environ, {"TERM": "xterm", "MK_CONSOLE_LOG": link}):
+                    self.assertIsNone(mk.open_screen(INFO))
+            finally:
+                os.close(master)
+                tty.close()
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), b"keep")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^warning: MK_CONSOLE_LOG: '.*console\.log' is a symbolic link or another reparse "
+                                   r"point, which the console log does not follow: the full-screen view is off")
+
     def test_a_line_from_inside_the_board_does_not_stop_the_screen(self) -> None:
         mk = self.mk
         b = self.board()
@@ -564,14 +591,55 @@ class CaptureTests(_Case):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "console.log")
-            cap = self.mk.Capture(path)
+            for old in (None, b"a crashed run's log"):  # (a file left there is truncated and used)
+                if old is not None:
+                    with open(path, "wb") as f:
+                        f.write(old)
+                cap = self.mk.Capture(path)
+                try:
+                    cap.write("a line")
+                    os.write(2, b"[mk] an engine line\n")
+                    self.assertEqual(cap.lines(), ["[mk] an engine line"])
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), b"a line\n[mk] an engine line\n")
+                finally:
+                    cap.close()
+                self.assertFalse(os.path.exists(path))
+
+    def test_a_named_log_file_is_not_opened_through_a_link(self) -> None:
+        import tempfile
+        mk = self.mk
+        with tempfile.TemporaryDirectory() as d:
+            target, other = os.path.join(d, "target"), os.path.join(d, "other")
+            for p in (target, other):
+                with open(p, "wb") as f:
+                    f.write(b"keep")
+            link, dangling = os.path.join(d, "console.log"), os.path.join(d, "dangling.log")
             try:
-                cap.write("a line")
-                with open(path, "rb") as f:
-                    self.assertEqual(f.read(), b"a line\n")
+                os.symlink(target, link)
+                os.symlink(os.path.join(d, "made"), dangling)
+            except (OSError, NotImplementedError) as e:  # (Windows without the right to make links)
+                self.skipTest(f"no symbolic links: {e}")
+            ino = os.fstat(2).st_ino
+            # (O_NOFOLLOW, and the path Windows takes without it: the link is looked at before the open)
+            for nofollow in ((), (mock.patch.object(os, "O_NOFOLLOW", 0, create=True),)):
+                for path in (link, dangling):
+                    with contextlib.ExitStack() as stack, self.assertRaises(mk.LinkRefused, msg=(path, nofollow)) as cm:
+                        for p in nofollow:
+                            stack.enter_context(p)
+                        mk.Capture(path)
+                    self.assertIn("symbolic link", str(cm.exception))
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), b"keep")  # (not truncated)
+            self.assertFalse(os.path.exists(os.path.join(d, "made")))  # (no link target made)
+            self.assertEqual(os.fstat(2).st_ino, ino)  # (descriptor 2 untouched)
+            fd = os.open(other, os.O_RDONLY)  # (a descriptor of another file than the one at the path)
+            try:
+                with self.assertRaises(mk.LinkRefused) as cm:
+                    mk.open_unfollowed(target, os.O_RDONLY, same=fd)
+                self.assertIn("changed while it was opened", str(cm.exception))
             finally:
-                cap.close()
-            self.assertFalse(os.path.exists(path))
+                os.close(fd)
 
 
 if __name__ == "__main__":
