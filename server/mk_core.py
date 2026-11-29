@@ -53,6 +53,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
     # takes the mark back if the reply's answer is shorter than a summary's (None: no such mark)
     debris = None
     asst_marker = ()  # the tokens of "<|im_start|>assistant": where a prompt's first reply starts (Server.first_reply)
+    control_ids = frozenset()  # the vocabulary's control tokens: their text stays out of replies (Server._generate)
     # (parked, bytes in use, bytes allocated, their token counts, how many are side requests' own, how many have low
     # priority): /metrics and /props read it
     store_gauge = (0, 0, 0, (), 0, 0)
@@ -92,6 +93,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
                 f"{' with --chat-template-kwargs' if kw else ''}: {type(e).__name__}: {one_line(e)}: requests like it get "
                 "a 400 (--chat-template-file gives another template)")
         self.setup_specials(args)
+        self.control_ids = frozenset(self.eng.controls().values())
         im = self.eng.tokenize("<|im_start|>")
         self.im_start = im[0] if len(im) == 1 else None  # checkpoint at the start of the generation prompt
         if self.im_start is not None:

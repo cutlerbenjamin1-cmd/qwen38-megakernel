@@ -1079,8 +1079,11 @@ client's cached conversation begins with.
   - Prompts without such text in their content get the same token ids as with `parse` (checked on 237 requests: the
     test suite's, the repro and API test requests, Claude Code's and OpenCode-shaped agent sessions of 10-25k tokens).
     Assistant turns are content too: a reply that quoted `<|im_end|>` as text comes back as the same text tokens, so
-    exact reuse keeps it; only a control token the model emitted mid-reply (none of the end-of-turn ones: those end the
-    reply) would re-prefill from there.
+    exact reuse keeps it. A control token the model generates mid-reply that does not end it (`<|im_start|>`,
+    `<|vision_pad|>`, ...; the end-of-turn ones end the reply) has no text in the reply (content, reasoning, tool-call
+    arguments), as in llama-server without `--special`; it still counts as a generated token, stop strings still match
+    its text (llama-server's do not), and the console names it. The next turn's prompt then lacks it and re-prefills
+    from there.
 - **Bodies that are not read:** only the bodies of POSTs to the server's routes are read. Any other request with a body
   (a `Content-Length` other than 0, or a `Transfer-Encoding`), e.g. a `GET`, or a POST to another path (404, or 501 for
   llama-server's routes this server lacks, answered before a byte of the body is read or charged to

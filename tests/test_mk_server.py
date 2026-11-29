@@ -1116,6 +1116,96 @@ class StopStringTests(_HttpCase):
             self.assertIn(b"stop must be", data)
 
 
+# === api: control tokens in replies ===
+class ControlTokenTests(_HttpCase):
+    """a control token the model generates that does not end the reply (<|im_start|>, <|vision_pad|>, ...) has no text
+    in the reply (content, reasoning, tool-call arguments; streamed and not), as llama-server's without --special; it
+    still counts as a generated token, stop strings still match its text, the console names it"""
+
+    def test_hidden_text_is_matched_and_never_sent(self) -> None:
+        import random as rnd
+        r = rnd.Random(7)
+        for _ in range(3000):
+            toks = [("".join(r.choice("ab<|>") for _ in range(r.randint(1, 4))), r.random() < 0.3)
+                    for _ in range(r.randint(0, 10))]
+            stops = ["".join(r.choice("ab<|>") for _ in range(r.randint(1, 4))) for _ in range(r.randint(0, 2))]
+            raw, mask = "".join(t for t, _ in toks), [h for t, h in toks for _ in t]
+            plain, hid = self.mk.StopMatcher(stops), self.mk.StopMatcher(stops)
+            want = got = ""
+            for t, h in toks:
+                want += plain.feed(t)
+                got += hid.feed(t, hidden=h)
+                if plain.word is not None:
+                    break
+            want += plain.feed("", final=True)
+            got += hid.feed("", final=True)
+            self.assertTrue(raw.startswith(want))
+            self.assertEqual((got, hid.word), ("".join(c for c, h in zip(want, mask) if not h), plain.word),
+                             (toks, stops))
+
+    def test_the_ids_are_read_at_load(self) -> None:
+        eng = _GgufEngine("")
+        eng.controls = lambda: {"<|im_start|>": 5, "<|vision_pad|>": 9}  # (Engine.controls: the vocabulary's)
+        args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=4096, draft=4, draft_vocab=None, kv="q8",
+                                     no_mtp=False, mtp=None, mmproj=None, ck_every=0, ck_msgs=0, chat_template_src=None)
+        with mock.patch.object(self.mk, "Engine", lambda *a: eng):
+            self.assertEqual(self.mk.Server(args).control_ids, {5, 9})
+
+    THINK = TEMPLATE.replace("assistant\n{% endif %}", "assistant\n{% if enable_thinking %}<think>\n{% endif %}{% endif %}")
+
+    def _reply(self, pieces, ctl, stream, **body):
+        eng = _ScriptEngine([])
+        eng.pieces = [p if isinstance(p, bytes) else p.encode() for p in pieces]
+        srv, http_ = self.serve(eng)
+        srv.template = self.mk.make_template(self.THINK)
+        srv.control_ids = frozenset(1000 + i for i in ctl)
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 50, "stream": stream, **body}
+        lines = []
+        with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+            if not stream:
+                status, data = http_.post(body)
+                self.assertEqual(status, 200, data[:300])
+                o = json.loads(data)
+                c = o["choices"][0]
+                return c["message"], c["finish_reason"], o["usage"]["completion_tokens"], lines
+            _, events = _sse(http_.raw(_request({**body, "stream_options": {"include_usage": True}}), until=b"0\r\n\r\n"))
+        objs = [json.loads(e) for e in events[:-1]]
+        deltas = [c for o in objs for c in o["choices"]]
+        msg = {k: "".join(d["delta"].get(k) or "" for d in deltas) for k in ("content", "reasoning_content")}
+        args = "".join(tc["function"].get("arguments") or "" for d in deltas for tc in d["delta"].get("tool_calls") or [])
+        if args:
+            msg["tool_calls"] = [{"function": {"arguments": args}}]
+        return (msg, [d["finish_reason"] for d in deltas if d["finish_reason"]][-1], objs[-1]["usage"]["completion_tokens"],
+                lines)
+
+    def test_left_out_of_the_reply(self) -> None:
+        for stream in (False, True):
+            msg, finish, n, lines = self._reply(["Hello", "<|im_start|>", " wor", "<|vision_pad|>", "ld"], (1, 3), stream)
+            self.assertEqual((msg["content"], finish, n), ("Hello world", "stop", 6), stream)  # (both counted, and the end)
+            self.assertEqual([ln.split(" ", 1)[1] for ln in lines if "control token" in ln], [
+                "left 2 control tokens the model generated out of the reply's text: <|im_start|>, <|vision_pad|>"])
+            # (a character whose bytes span tokens, a control token between them: the character is whole)
+            msg, _, _, _ = self._reply([b"ok \xe2\x82", "<|im_start|>", b"\xac"], (1,), stream)
+            self.assertEqual(msg["content"], "ok " + chr(0x20AC), stream)
+            # thinking and a tool call's string argument
+            msg, finish, _, _ = self._reply(["Hm", "<|im_start|>", "m.</think>", "\n\n<tool_call>\n<function=read_file>\n"
+                                              "<parameter=path>\n/etc/", "<|box_start|>", "hostname\n</parameter>\n"
+                                              "</function>\n</tool_call>"], (1, 4), stream, tools=TOOLS,
+                                             chat_template_kwargs={"enable_thinking": True})
+            self.assertEqual((msg["reasoning_content"], finish), ("Hmm.", "tool_calls"), stream)
+            self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]), {"path": "/etc/hostname"}, stream)
+
+    def test_stop_strings_still_match_its_text(self) -> None:
+        pieces = ["Hello", " x", "<|im_start|>", "user", " more"]
+        for stream in (False, True):
+            msg, finish, n, _ = self._reply(pieces, (2,), stream, stop=["<|im_start|>"])
+            self.assertEqual((msg["content"], finish, n), ("Hello x", "stop", 3), stream)
+            msg, finish, _, _ = self._reply(pieces, (2,), stream, stop=["x<|im_start|>u"])
+            self.assertEqual((msg["content"], finish), ("Hello", "stop"), stream)  # (the reply's end trimmed, as always)
+            msg, finish, _, _ = self._reply(pieces, (2,), stream, stop=["<|im_start|>assistant"])  # (held, then not)
+            self.assertEqual((msg["content"], finish), ("Hello xuser more", "stop"), stream)
+
+
 # === api: reporting ===
 class ReportingTests(_HttpCase):
     """/health, /props, /v1/models, /slots, /metrics in llama-server's shapes (plus the engine block)"""
@@ -1531,7 +1621,8 @@ TEMPLATES = ROOT / "tests" / "templates"
 
 
 class _GgufEngine(_ScriptEngine):
-    """what Server.__init__ needs of mk.Engine (patched in): the GGUF's chat template, a warm-up, stats"""
+    """what Server.__init__ needs of mk.Engine (patched in): the GGUF's chat template, control tokens (none), a warm-up,
+    stats"""
 
     has_mtp = True
 
@@ -1541,6 +1632,9 @@ class _GgufEngine(_ScriptEngine):
 
     def chat_template(self):
         return self.gguf_template
+
+    def controls(self):
+        return {}
 
     def stats(self):
         return (0, 0, 0)

@@ -211,6 +211,9 @@ class GenerateMixin:
         phase = {"thinking": 0, "answer": 0, "tool call": 0}  # generated tokens by the part of the reply they are in
         steps = stepped = 0  # engine cycles, the tokens they produced
         live, shown = CON.tty(), time.monotonic()
+        # control tokens the model generates that do not end the reply (<|im_start|>, <|vision_pad|>, ...): their text
+        # stays out of the reply, as llama-server's without --special, and stop strings still match it
+        ctl, hidden = self.control_ids, []
         while n_gen < max_new and not aborted:
             if not pending:
                 if gone():  # once per engine cycle: a closed connection stops the GPU work here
@@ -233,8 +236,13 @@ class GenerateMixin:
                 break
             mode0 = parser.mode
             self.tick = self.tick[:3] + (n_gen,)
-            piece = dec.decode(self.eng.piece(t))
-            for kind, delta in parser.feed(stopper.feed(piece)):
+            control = t in ctl
+            if control:  # (decoded apart from the decoder, which may hold a character's first bytes)
+                hidden.append(t)
+                piece = self.eng.piece(t).decode(errors="replace")
+            else:
+                piece = dec.decode(self.eng.piece(t))
+            for kind, delta in parser.feed(stopper.feed(piece, hidden=control)):
                 if emit(kind, delta) is False:
                     aborted = True
                     break
@@ -267,6 +275,10 @@ class GenerateMixin:
                 log(f"#{rid} dropped {plural(len(parser.calls) - 1, 'complete tool call')} after the first "
                     "(parallel_tool_calls false)")
         rest = parser.unparsed()
+        if hidden:  # (shown here, kept out of the reply)
+            names = sorted({self.eng.piece(t).decode(errors="replace") for t in hidden})
+            log(f"#{rid} left {plural(len(hidden), 'control token')} the model generated out of the reply's text: "
+                f"{', '.join(names[:8])}{', ...' if len(names) > 8 else ''}")
         lost = parser.stray()
         if lost:  # (Qwen's template tells the model not to write after a call: rare, but never silent)
             log(f"#{rid} dropped {sum(map(len, lost)):,} chars of text the model wrote between or after its tool calls "

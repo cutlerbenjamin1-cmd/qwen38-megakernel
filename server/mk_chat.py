@@ -549,11 +549,13 @@ def stop_strings(v, field="stop"):
 class StopMatcher:
     """Cuts the generated text at the first occurrence of a stop string, as llama-server does: on the raw text (reasoning,
     content and tool-call markup alike), the stop string and everything after it dropped. Text that could still become
-    the start of a stop string is held back until the next piece decides it (or the end releases it)."""
+    the start of a stop string is held back until the next piece decides it (or the end releases it). Hidden text (a
+    control token's) is matched as the rest is, and never goes out."""
 
     def __init__(self, stops):
         self.stops = stops
         self.held = ""
+        self.mask = None  # whether each character of held is hidden; None: none is
         self.word = None  # the stop string found
 
     def _partial(self, buf):
@@ -568,10 +570,11 @@ class StopMatcher:
                 j = buf.find(s[0], j + 1)
         return best
 
-    def feed(self, text, final=False):
-        """the text that can go out now; after a match (self.word set) nothing more"""
+    def feed(self, text, final=False, hidden=False):
+        """the text that can go out now; after a match (self.word set) nothing more. hidden: the text is matched but
+        does not go out"""
         if not self.stops or self.word is not None:
-            return text if self.word is None else ""
+            return text if self.word is None and not hidden else ""
         buf = self.held + text
         # (a match cannot start in text released before: its start would have been held)
         at = -1
@@ -580,11 +583,16 @@ class StopMatcher:
             if i >= 0 and (at < 0 or i < at):
                 at, self.word = i, s
         if at >= 0:
-            self.held = ""
-            return buf[:at]
-        keep = 0 if final else self._partial(buf)
-        self.held = buf[len(buf) - keep:] if keep else ""
-        return buf[:len(buf) - keep]
+            cut = at
+        else:
+            keep = 0 if final else self._partial(buf)
+            cut = len(buf) - keep
+        self.held = buf[cut:] if at < 0 else ""
+        if not hidden and self.mask is None:
+            return buf[:cut]
+        mask = (self.mask or [False] * (len(buf) - len(text))) + [hidden] * len(text)
+        self.mask = mask[cut:] if at < 0 and any(mask[cut:]) else None
+        return "".join(c for c, h in zip(buf[:cut], mask) if not h)
 
 
 class OutputParser:
