@@ -20,7 +20,7 @@
 // Work units: blockIdx.x < nfull: item blockIdx.x (q tile fastest, then kv head), all tiles, final output.
 // Units beyond nfull split each remaining item into S tile ranges whose partial (o, m, l) go to `part`
 // and are merged by pk_attn2_comb: the last wave of equal-sized items is otherwise mostly idle.
-// (No bench runs pk_attn2 itself: bench/attn_bench.cu runs pk_attn9, whose split partials pk_attn2_comb merges too.)
+// Microbenchmark: bench/attn_bench.cu with A2=1, or fmt f16 (the fp16 cache's form).
 constexpr int A2_XCH = 6 * 32 * (2 * 8 + 2 * 16 + 8); // per head pair: maxima, P fragments, partial sums
 constexpr int A2_SMEM = (6 * A2_Q + 2 * A2_K) * A2_LD * 2 + A2_XCH;
 static_assert(A2_SMEM <= 99 * 1024, "pk_attn2 shared memory");
