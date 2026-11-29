@@ -452,7 +452,7 @@ struct MKEngine::Impl {
         return t == gguf::Q5_K || t == gguf::Q6_K || t == gguf::Q8_0 || t == gguf::Q4_0 || t == gguf::IQ4_NL;
     }
     // The MTP block's re-quantisation (~2.5 s of CPU on UD-Q4_K_XL) runs on a background thread from early in the load
-    // (rq_start; MK_LOAD_RQBG=0: inline); want() takes its results. Same rows, same calls, same bytes.
+    // (rq_start); want() takes its results (a tensor without one it re-quantises itself). Same rows, same calls, same bytes.
     std::map<std::string, std::vector<uint8_t>> rq_res;
     double rq_s = 0; // the background thread's own time
     struct Joiner {
@@ -467,7 +467,7 @@ struct MKEngine::Impl {
     Src want(const std::string & name, int to = -1);
 
     // ---- weight upload ----
-    // Every weight goes up through `upl` (loader.cuh Uploader: a worker thread, MK_LOAD_ASYNC=0 synchronous). Tensors the
+    // Every weight goes up through `upl` (loader.cuh Uploader: a worker thread). Tensors the
     // kernels read as stored are copied straight from the GGUF mapping; repacked ones are built in one of two reused host
     // buffer sets (hset), so the next tensor is prepared while the previous one is copied. Reusing a set changes
     // no uploaded byte (the repacks write every byte they upload).
@@ -498,10 +498,9 @@ struct MKEngine::Impl {
     int wv_n = 0;
     double wv_s = 0;
     size_t wv_relay(Mat & m, const uint8_t * w, const uint8_t * meta, size_t meta_n, uint8_t * out, uint8_t * out_meta);
-    // MK_LOAD_GPURL (default 1): the wv layout made on the device (mkl::wv_dev_launch, on the upload worker: the
-    // pre-wv bytes go to a staging buffer, a kernel writes them re-laid into the matrix's buffer); 0, or a layout / size the
-    // device path does not take: wv_relayout on the host. Same bytes either way.
-    const bool gpurl = !(getenv("MK_LOAD_GPURL") && atoi(getenv("MK_LOAD_GPURL")) == 0);
+    // The wv layout made on the device (mkl::wv_dev_launch, on the upload worker: the pre-wv bytes go to a staging buffer,
+    // a kernel writes them re-laid into the matrix's buffer); a layout / size the device path does not take: wv_relayout on
+    // the host. Same bytes either way.
     std::map<int, WvProbe> wv_probes;
     uint8_t * stg_d = nullptr;   // device staging (cudaMalloc, freed after the weights)
     size_t stg_cap = 0;

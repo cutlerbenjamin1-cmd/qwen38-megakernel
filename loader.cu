@@ -211,7 +211,7 @@ void MKEngine::Impl::requant_q4k(const gguf::Tensor & t, uint8_t * out) {
 }
 
 void MKEngine::Impl::rq_start() {
-    rq_bg = has_mtp && !(getenv("MK_LOAD_RQBG") && atoi(getenv("MK_LOAD_RQBG")) == 0);
+    rq_bg = has_mtp;
     if (!rq_bg) return;
     std::vector<const gguf::Tensor *> ts;
     const gguf::File & mf = mtpf ? *mtpf : file;
@@ -533,7 +533,7 @@ void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8
     const bool q6f = m.type == T_Q6K;
     const size_t on = q6f ? wn + meta_n : wn, omn = q6f ? 0 : meta_n;
     const size_t moff = (wn + 255) & ~(size_t) 255;
-    bool dev = gpurl && wv_dev_ok(m.type, m.N, m.K, m.rb, meta_n, wv_probes);
+    bool dev = wv_dev_ok(m.type, m.N, m.K, m.rb, meta_n, wv_probes);
     if (dev && !stg_d) {
         stg_cap = (size_t) 192 << 20;
         if (cudaMalloc(&stg_d, stg_cap) != cudaSuccess) {
@@ -828,7 +828,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             fprintf(stderr, "[mk] MK_RESERVE_EARLY: stack limit %zu B per thread (mk_cycle's frame %zu B), kernel loads before the KV cache\n",
                     stack_res, (size_t) fa.localSizeBytes);
     }
-    upl.start(!(getenv("MK_LOAD_ASYNC") && atoi(getenv("MK_LOAD_ASYNC")) == 0), cuda_dev);
+    upl.start(cuda_dev);
     // token_embd's mapped pinned table (0.7 GB: ~0.8 s under WSL2) allocated by a helper thread while the weights load
     // (MK_LOAD_PINBG=0: at its turn). The thread selects the engine's device first: a new thread's current device is 0.
     const bool embd_dev = getenv("MK_EMBD_DEVICE") && getenv("MK_EMBD_DEVICE")[0] == '1';
@@ -1171,7 +1171,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (mk_verbose()) fprintf(stderr, "[mk] stock2: K8 bit 1 %d\n", (int) k8_ab);
     // former environment variables (docs/CONFIGURATION.md): only their served forms are in the build
     for (const char * v : {"MK_K1", "MK_K2", "MK_K6", "MK_DATTN", "MK_PF_GLU_MIX", "MK_K8_NT", "MK_ATTN", "MK_ATTN_SPLIT",
-                           "MK_ATTN_PV16", "MK_REENC3", "MK_IQ4NL_Q8", "MK_AB_F32"})
+                           "MK_ATTN_PV16", "MK_REENC3", "MK_IQ4NL_Q8", "MK_AB_F32", "MK_LOAD_ASYNC", "MK_LOAD_GPURL", "MK_LOAD_RQBG",
+                           "MK_LOAD_POOL"})
         if (getenv(v)) fprintf(stderr, "[mk] warning: %s is ignored: only its served form is in the build\n", v);
     {
         // [name, default, largest]: past what a matrix holds the loops stop at its end, so the largest values mean "all"
@@ -1640,10 +1641,10 @@ void MKEngine::Impl::load_report(double pf_wait, size_t pf_bytes) {
     if (mk_verbose())
         fprintf(stderr, "[mk] load %.2f s: context %.2f, read-ahead wait %.2f (%.1f GB read), repack %.2f, wv re-layout %.2f, "
                         "MTP requant wait %.2f (background %.2f), token_embd %.2f, ckpt pool %.2f, prefill scratch %.2f, upload tail %.2f, "
-                        "other %.2f (device allocs %.2f of it), upload stalls %.2f | uploads %.2f GB, %.2f s in copies (%s)\n",
+                        "other %.2f (device allocs %.2f of it), upload stalls %.2f | uploads %.2f GB, %.2f s in copies (worker thread)\n",
                 tot, g("CUDA context"), pf_wait, pf_bytes / 1e9, rep, g("wv re-layout"), g("MTP Q4_K requant (wait for the background thread)"),
                 rq_s, g("token_embd (pinned table)"), g("checkpoint pool (pinned host)"), g("prefill scratch"), g("upload tail (wait)"),
-                tot - known, dalloc_s, g("upload stall (host buffer set busy)"), upl.bytes / 1e9, upl.busy_s, getenv("MK_LOAD_ASYNC") && atoi(getenv("MK_LOAD_ASYNC")) == 0 ? "synchronous" : "worker thread");
+                tot - known, dalloc_s, g("upload stall (host buffer set busy)"), upl.bytes / 1e9, upl.busy_s);
     if (getenv("MK_LOADLOG"))
         for (const auto & p : lc.ph) fprintf(stderr, "[mk-load] %-52s %7.3f s\n", p.first.c_str(), p.second);
 }

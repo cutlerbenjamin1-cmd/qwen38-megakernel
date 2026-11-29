@@ -1023,7 +1023,7 @@ def wv_q6f(w):
 
 
 def wv_dev(t, w, meta, rb, probe):
-    """wv_dev_launch's kernels (wv_dev.cuh, the default MK_LOAD_GPURL=1 path): the wv layout from the repacked rows; probe:
+    """wv_dev_launch's kernels (wv_dev.cuh, the loader's default path): the wv layout from the repacked rows; probe:
     wv_probe's gather table (FM types) as (tab, G, seg)"""
     nb = K // 256
     if t == "Q6_K":  # wv_q6f_dev: one item per (tile, super-block, row of the tile)
@@ -1252,7 +1252,7 @@ class QuantLayoutTests(unittest.TestCase):
                     self.assertTrue(lo < first and first + 128 * (L - 1) < hi, f"{t} K {k}: item {it}'s prefetch leaves its units")
 
     def test_the_device_relayout_gives_the_host_relayouts_bytes(self) -> None:
-        # the served path (MK_LOAD_GPURL=1): wv_dev_ok accepts these shapes, the kernels give wv_relayout's bytes
+        # the served path (the device re-layout): wv_dev_ok accepts these shapes, the kernels give wv_relayout's bytes
         rng = np.random.default_rng(17)
         for t in TYPES:
             raw = gguf_rows(t, rng)

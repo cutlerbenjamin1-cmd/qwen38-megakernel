@@ -443,18 +443,16 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 
 ### Model load
 
-The first six only change how the load runs: the weights on the device are the same bytes (a weight digest compared
-them). With them the CLI loads in 11.9 s cold / 7.4-8.3 s warm (59.7 / 32.4 s without), and the server is ready in
-8.5 / 12.2 s (30.1 / 59.7 s without).
+The first two only change how the load runs: the weights on the device are the same bytes (a weight digest compared
+them). With them and the load's built-in threads and device work (the weight uploads on a worker thread, the wide-verify
+re-layout on the GPU, the MTP layer's re-quantization in the background, a pool of row workers) the CLI loads in 11.9 s
+cold / 7.4-8.3 s warm (59.7 / 32.4 s without all of them), and the server is ready in 8.5 / 12.2 s (30.1 / 59.7 s
+without).
 
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_LOAD_IO` | `8` | read-ahead threads over the GGUF, at most 3 GiB ahead (`0`: off) | same | served |
-| `MK_LOAD_ASYNC` | `1` | `0`: weight uploads on the loading thread instead of a worker thread | same | earlier path |
-| `MK_LOAD_GPURL` | `1` | `0`: the wide-verify weight re-layout on the CPU instead of the GPU | same | earlier path |
-| `MK_LOAD_PINBG` | `1` | `0`: token_embd's pinned host table allocated in turn instead of on a helper thread | same | earlier path |
-| `MK_LOAD_RQBG` | `1` | `0`: the MTP layer's Q4_K re-quantization in turn instead of in the background | same | earlier path |
-| `MK_LOAD_POOL` | `1` | `0`: no pool of row-worker threads (the pool gains nothing measurable) | same | option |
+| `MK_LOAD_PINBG` | `1` | `0`: token_embd's pinned host table allocated in turn instead of on a helper thread (kept for an A/B of the load time: the helper's pin may hold up the loading thread's device allocations) | same | earlier path |
 | `MK_VOCAB_SERIAL` | `0` | CLI: `1` loads the tokenizer before the engine instead of next to it | - | debug |
 | `MK_VERBOSE` | unset (the CLI: on) | set, and not `0`: the load's details on stderr (its steps and times, the weight layouts, the KV fit, libllama's vocabulary log) and the other engine notes; otherwise its warnings, errors, the KV cache line and a load summary (`[mk] loaded in 5.3 s: weights 16.82 GB on the GPU, 82 SMs`). The server's `-v` sets it | - | option |
 | `MK_STATE_WARM_MS` | `1000` | CLI `--state-dir`: GPU warm-up in ms before decoding from a restored state file (`0`: off). Decode right after a 38k restore: 117 / 166 tok/s without, 168 / 168 with | same | served |
@@ -491,6 +489,10 @@ engine ignores them and warns at load when one is set.
 | `MK_REENC3` | Q3_K and IQ3_S in their own layouts ([ENGINE.md](ENGINE.md#the-gguf)) | `1`: Q3_K and IQ3_S re-encoded to Q6_K at load, which also let a Q3_K / IQ3_S `output.weight` through the head's type check (Q6_K or Q8_0) | same |
 | `MK_IQ4NL_Q8` | IQ4_NL in its own layout | set: IQ4_NL tensors re-encoded to Q8_0 at load (the same values at 1.9x the bytes) | same |
 | `MK_AB_F32` | Q8_0 DeltaNet alpha / beta weights as int8 rows, the norm weight applied on the fly | set: those weights folded into fp32 rows at load (+66 MiB) | same |
+| `MK_LOAD_ASYNC` | `1` | `0`: weight uploads on the loading thread instead of a worker thread | same |
+| `MK_LOAD_GPURL` | `1` | `0`: the wide-verify weight re-layout on the CPU instead of the GPU (the loader still makes it on the CPU for a matrix the GPU path does not take) | same |
+| `MK_LOAD_RQBG` | `1` | `0`: the MTP layer's Q4_K re-quantization in turn instead of in the background | same |
+| `MK_LOAD_POOL` | `1` | `0`: no pool of row-worker threads (the pool gains nothing measurable) | same |
 
 ## Compile-time flags
 

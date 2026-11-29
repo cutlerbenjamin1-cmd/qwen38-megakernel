@@ -1,4 +1,4 @@
-// wv device re-layout (MK_LOAD_GPURL): the kernels of wv_host.cuh's permutation on the GPU (launched by
+// wv device re-layout (the loader's default): the kernels of wv_host.cuh's permutation on the GPU (launched by
 // mkl::wv_dev_launch). Included by qwen38_mk.cu inside its anonymous namespace.
 #pragma once
 
