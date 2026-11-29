@@ -909,7 +909,10 @@ characters, a path 200 (the client's error body has the whole message).
 
 On a terminal the server draws a full-screen view instead of scrolling the log (text mode: box and block characters,
 24-bit colors; it needs 80 x 20 characters, a smaller window shows the log). `--plain` (`MK_PLAIN=1`) keeps the log
-lines on a terminal too, with one status line under them that is rewritten in place while a request runs. The view has:
+lines on a terminal too, with one status line under them that is rewritten in place while a request runs. There each
+line is written by the thread that logs it, so a selection in the console window (QuickEdit) or Ctrl+S there pauses
+the server at its next status line until the selection or the pause ends; the full-screen view has no such stall. The
+view has:
 
 - **Engine, since start:** the context in use (the running or last request's prompt and reply; with `--agents` the
   slots busy and waiting instead), the share of all prompt tokens that was reused from the cache, the share of MTP
