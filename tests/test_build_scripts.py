@@ -118,14 +118,14 @@ extern "C" int mk_step(int x) { return other_c(mk_cpp(x)); }
 
 
 class CliManifest(unittest.TestCase):
-    """build.ps1's application manifest of qwen38_mk.exe, as text and XML (that Windows applies it is a check of a build:
-    mt.exe -inputresource and a run with a non-ASCII path)"""
+    """build.ps1's application manifest of qwen38_mk.exe and tools\\*.exe, as text and XML (that Windows applies it is a
+    check of a build: mt.exe -inputresource and a run with a non-ASCII path)"""
 
     def test_utf8_code_page_and_long_paths(self):
         with open(os.path.join(ROOT, "build.ps1"), encoding="utf-8") as f:
             text = f.read()
-        m = re.search(r'Set-Content -Encoding ascii "build_win\\qwen38_mk\.manifest" @\((.*?)\)\r?\n', text, re.S)
-        self.assertIsNotNone(m, "build.ps1 writes no build_win\\qwen38_mk.manifest")
+        m = re.search(r'Set-Content -Encoding ascii "build_win\\exe\.manifest" @\((.*?)\)\r?\n', text, re.S)
+        self.assertIsNotNone(m, "build.ps1 writes no build_win\\exe.manifest")
         root = ET.fromstring("\n".join(re.findall(r"'([^']*)'", m.group(1))).encode())
         v1, v3 = "{urn:schemas-microsoft-com:asm.v1}", "{urn:schemas-microsoft-com:asm.v3}"
         self.assertEqual((root.tag, root.get("manifestVersion")), (v1 + "assembly", "1.0"))
@@ -133,11 +133,20 @@ class CliManifest(unittest.TestCase):
         self.assertIsNotNone(ws)
         self.assertEqual(ws.findtext("{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage"), "UTF-8")
         self.assertEqual(ws.findtext("{http://schemas.microsoft.com/SMI/2016/WindowsSettings}longPathAware"), "true")
-        # the CLI's link embeds it; the library's does not (the code page belongs to the process: python.exe's)
-        cli = re.search(r'Run \$nvcc \(\$link \+ @\("main\.cu"\).*?"-o", "qwen38_mk\.exe"\)\)', text, re.S)
-        self.assertIsNotNone(cli)
-        self.assertIn('"-Xlinker", "/MANIFEST:EMBED", "-Xlinker", "/MANIFESTINPUT:build_win\\qwen38_mk.manifest"',
-                      cli.group(0))
+        self.assertIn('$exeManifest = @("/MANIFEST:EMBED", "/MANIFESTINPUT:build_win\\exe.manifest")', text)
+        # every executable's link embeds it, the DLLs' do not (a code page belongs to the process: python.exe's)
+        runs = {re.search(r'"-o", "([^"]+)"|/Fe([^"]+)"', r).group(0): r for r in re.split(r"\n\s*(?=Run )", text)
+                if r.startswith("Run ") and re.search(r'"-o", "[^"]+"|/Fe[^"]+"', r)}
+        for out, want in (('"-o", "qwen38_mk.exe"', '"-Xlinker", $exeManifest[0], "-Xlinker", $exeManifest[1]'),
+                          ('/Fetools\\$t.exe"', '"/link") + $exeManifest + $llLib'),
+                          ('/Fetools\\mkv_cli.exe"', '"/link") + $exeManifest +'),
+                          ('/Fetools\\vision_ref.exe"', '"/link") + $exeManifest +'),
+                          ('"-o", "qwen38mk.dll"', None), ('/Feqwen38vision.dll"', None)):
+            self.assertIn(out, runs)
+            if want:
+                self.assertIn(want, runs[out])
+            else:
+                self.assertNotIn("exeManifest", runs[out])
         self.assertEqual(text.count("/MANIFESTINPUT:"), 1)
 
 
