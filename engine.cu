@@ -1129,7 +1129,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     const std::vector<int> feed(seq.begin() + n0, seq.end());
     c.mtp_valid = std::min(c.mtp_valid, n0);
     size_t i = 0;
-    bool end_save = !p_->exact; // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part
+    bool end_save = !p_->exact; // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part or ends it
     { // prefill_progress: this call's batched part (an empty range while it is set: total 0)
         const int to = rows_only ? n0 + (int) feed.size() : batched && feed.size() >= 2 ? n0 + (int) feed.size() - 1 : n0;
         p_->pf_to.store(n0);
@@ -1209,6 +1209,10 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         i = head.size();
         c.dn_c = hend;
         c.mtp_valid = c.dn_c;
+        // a ck_exact at the batched part's end (a slot prompt's last chunk asks for end - 1) is saved there: the end save
+        // one position later would take a second slot for the same prompt (with too few staging slots it was not saved,
+        // and the end save stays)
+        if (end_save && ck_exact == hend && p_->ck_find(hend) >= 0) end_save = false;
     }
     if (rows_only) { // (the next chunk continues from here: its prefill reads the control block back)
         c.n = c.dn_c;
