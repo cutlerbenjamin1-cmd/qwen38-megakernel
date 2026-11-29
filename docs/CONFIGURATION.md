@@ -35,7 +35,8 @@ There are four layers. Each one passes its settings down to the next:
 
 A running server shows what it uses in its `/props` reply: the build's commit and `MKFLAGS` (`build_info`), the
 resolved server settings, and the `MK_*` variables below that its environment sets (`engine.env`; paths as file names,
-`MK_API_KEY` as `(set)`, names the server, engine and launchers do not read are left out).
+`MK_API_KEY`, `MK_ALLOW_HOSTS` and `MK_CORS_ORIGINS` as `(set)`, names the server, engine and launchers do not read are
+left out).
 
 Two columns appear in most tables:
 

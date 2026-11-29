@@ -961,7 +961,8 @@ resolved inside the engine), MTP layer and draft depth, draft vocabulary, exact 
 every, messages, pinned, slots), the keep-warm window, `host_cache` (budget, side-request and parking settings, the
 parked conversations and their token counts, how many are side conversations or low priority, whether side
 conversations are kept, host memory in use and allocated), the vision settings, the limits, the `MK_*` variables of the
-server, its engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key; paths, here and in `mtp_file` /
+server, its engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key, and so `MK_ALLOW_HOSTS` and
+`MK_CORS_ORIGINS`, not your machines' names and web UIs' origins; `MK_HOST` as set; paths, here and in `mtp_file` /
 `mmproj`, as file names; other `MK_*` names, such as another program's, are not shown), busy and uptime. Some clients
 (Hermes Agent) read the context size from it. `GET /slots`: one slot with `is_processing`. `GET /v1/models`: the model
 with `meta`.

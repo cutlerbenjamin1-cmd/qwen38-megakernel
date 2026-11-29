@@ -1107,15 +1107,17 @@ class ReportingTests(_HttpCase):
         srv.args.model, srv.args.mtp = "/home/someone/models/test.gguf", r"C:\Users\someone\mtp.gguf"
         env = {"MK_KV": "q8", "MK_MODEL": "/home/someone/models/test.gguf", "MK_MMPROJ": r"C:\Users\someone\mm.gguf",
                "MK_FFMPEG": "/opt/someone/bin/", "MK_STATE_WARM_MS": "0", "MK_API_KEY": "k3y-k3y",
-               "MK_HF_TOKEN": "hf_t0ken", "MK_OTHER_TOOL_DIR": "/home/someone/x"}
+               "MK_HF_TOKEN": "hf_t0ken", "MK_OTHER_TOOL_DIR": "/home/someone/x", "MK_HOST": "192.168.1.20",
+               "MK_ALLOW_HOSTS": "desk.lan,nas.lan", "MK_CORS_ORIGINS": "http://desk.lan:3000"}
         with mock.patch.dict(os.environ, env):
             data = self._get(http_, "/props")[1]
         p = json.loads(data)
         self.assertEqual({k: v for k, v in p["engine"]["env"].items() if k in env},
                          {"MK_KV": "q8", "MK_MODEL": "test.gguf", "MK_MMPROJ": "mm.gguf", "MK_FFMPEG": "bin",
-                          "MK_STATE_WARM_MS": "0", "MK_API_KEY": "(set)"})
+                          "MK_STATE_WARM_MS": "0", "MK_API_KEY": "(set)", "MK_HOST": "192.168.1.20",
+                          "MK_ALLOW_HOSTS": "(set)", "MK_CORS_ORIGINS": "(set)"})
         self.assertEqual((p["model_path"], p["engine"]["mtp_file"]), ("test.gguf", "mtp.gguf"))
-        for secret in (b"someone", b"hf_t0ken", b"k3y-k3y", b"MK_OTHER_TOOL_DIR"):
+        for secret in (b"someone", b"hf_t0ken", b"k3y-k3y", b"MK_OTHER_TOOL_DIR", b"desk.lan", b"nas.lan"):
             self.assertNotIn(secret, data)
 
     def test_the_props_environment_list_has_every_variable_the_sources_read(self) -> None:
