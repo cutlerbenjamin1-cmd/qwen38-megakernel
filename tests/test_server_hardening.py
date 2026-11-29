@@ -2045,6 +2045,20 @@ class StartedServerTests(unittest.TestCase):
             self.assertEqual({"temp": lim.DEF_TEMP, "top-p": lim.DEF_TOP_P, "top-k": lim.DEF_TOP_K, "min-p": lim.DEF_MIN_P},
                              sampling)
 
+    def test_the_inflight_budget_holds_two_largest_bodies_unless_it_is_set(self) -> None:
+        """MK_MAX_INFLIGHT_MB unset (or empty): 256 or 2 x MK_MAX_BODY_MB, the larger; set: its value, at least
+        MK_MAX_BODY_MB"""
+        lim = self.mk.mk_limits
+        # ((MK_MAX_BODY_MB, MK_MAX_INFLIGHT_MB), the budget in MB)
+        cases = (((None, None), 256), (("64", None), 256), (("200", None), 400), (("200", ""), 400),
+                 (("200", "300"), 300), (("200", "100"), 200), ((None, "512"), 512), ((None, "100"), 128))
+        for (body, inflight), want in cases:
+            env = {k: v for k, v in (("MK_MAX_BODY_MB", body), ("MK_MAX_INFLIGHT_MB", inflight)) if v is not None}
+            # (main() rebinds the limits: the next case and test start from the defaults)
+            with mock.patch.object(lim, "MAX_BODY_MB", lim.MAX_BODY_MB), \
+                    mock.patch.object(lim, "MAX_INFLIGHT_MB", lim.MAX_INFLIGHT_MB), self.started(env=env) as run:
+                self.assertEqual((lim.MAX_INFLIGHT_MB, run.httpd.bodies.cap), (want, want << 20), env)
+
 
 class EngineTokenizeTests(unittest.TestCase):
     """Engine.tokenize / controls over a fake library: the default path is mk_tokenize, flags take

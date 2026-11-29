@@ -93,7 +93,7 @@ what they do.
 | templates and output | `--chat-template-file PATH`, `--chat-template TEMPLATE`, `--chat-template-kwargs JSON` (`MK_CHAT_TEMPLATE_KWARGS`), `--reasoning-format` [auto] (`MK_REASONING_FORMAT`), `--content-specials` [text] (`MK_CONTENT_SPECIALS`) |
 | sampling defaults | `--temp` [1.0], `--top-p` [0.95], `--top-k` [20; <= 0: off], `--min-p` [0]: for requests that leave the field out; [sampling](#sampling) |
 | images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--ffmpeg` (`MK_FFMPEG`) |
-| engine environment | `MK_CK_SLOTS` [8; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_WATCHDOG_SPIN` [0.25; 0 frees the CPU core the engine's GPU waits hold: [configuration](CONFIGURATION.md#keep-warm-and-watchdog)], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
+| engine environment | `MK_CK_SLOTS` [8; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_WATCHDOG_SPIN` [0.25; 0 frees the CPU core the engine's GPU waits hold: [configuration](CONFIGURATION.md#keep-warm-and-watchdog)], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256 or 2 x `MK_MAX_BODY_MB`, the larger], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
 
 ## The conversation cache
 
@@ -1089,7 +1089,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | limit | default | answer |
 |---|---|---|
 | request body, `MK_MAX_BODY_MB` | 128 MB | 413, refused before the body is read (also on `Expect: 100-continue`) |
-| request bodies in memory at once, all connections, with the reasoning Responses `encrypted_content` inflates to, `MK_MAX_INFLIGHT_MB` | 256 MB (at least `MK_MAX_BODY_MB`) | 503 with `Retry-After`, and the connection closes |
+| request bodies in memory at once, all connections, with the reasoning Responses `encrypted_content` inflates to, `MK_MAX_INFLIGHT_MB` | 256 MB, or 2 x `MK_MAX_BODY_MB` when that is larger (set: at least `MK_MAX_BODY_MB`) | 503 with `Retry-After`, and the connection closes |
 | a connection's read or write without progress, `MK_TIMEOUT_S` | 600 s (llama-server's `--timeout`; 0: none) | the connection closes: an idle keep-alive one, a stalled request (a reply has the limit below) |
 | a reply's writes waiting for its client to read, in all over the reply, its status line and headers included, streamed or not (fixed) | 60 s, or `MK_TIMEOUT_S` when that is shorter and not 0 | the client counts as gone, as after a disconnect: the generation stops and the engine is free for the requests waiting for it. What the socket takes at once does not count, so a client that reads as the reply comes never nears it; one that reads a little before each write would time out reaches it as one that stopped reading does |
 | a request's arrival, first byte to the last of its body, `MK_REQUEST_TIMEOUT_S` | 300 s (0: none) | the connection closes. A client sending a byte at a time never hits `MK_TIMEOUT_S`, but hits this; generating the reply does not count |

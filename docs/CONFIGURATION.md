@@ -329,7 +329,7 @@ Read by the server only (there is no option for them):
 | `MK_TIMEOUT_S` | `600` | seconds a connection's read or write may make no progress before the connection closes (llama-server's `--timeout`; `0`: none): idle keep-alive connections, stalled requests. A reply (streamed or not, its headers too) whose writes have waited 60 s in all for its client to read (this, when it is shorter and not `0`) counts as a disconnect: the generation stops and the engine is free |
 | `MK_REQUEST_TIMEOUT_S` | `300` | seconds a request may take to arrive, from its first byte to the last of its body, before the connection closes (`0`: no limit): a client sending a byte at a time never hits `MK_TIMEOUT_S`. Generating the reply does not count |
 | `MK_MAX_BODY_MB` | `128` | largest request body in MB, Content-Length or chunked; larger ones get a 413 |
-| `MK_MAX_INFLIGHT_MB` | `256` | request bodies in memory at once in MB, all connections (at least `MK_MAX_BODY_MB`), with the reasoning a Responses request's `encrypted_content` inflates to; a body (or reasoning) past it gets a 503, unless its request is the only one holding any |
+| `MK_MAX_INFLIGHT_MB` | `256`, or 2 x `MK_MAX_BODY_MB` when that is larger | request bodies in memory at once in MB, all connections (set: at least `MK_MAX_BODY_MB`), with the reasoning a Responses request's `encrypted_content` inflates to; a body (or reasoning) past it gets a 503, unless its request is the only one holding any |
 | `MK_MAX_CONNECTIONS` | `256` | open connections; a connection past it gets a 503 |
 | `MK_MAX_IMAGES` | `32` | images per request; more get a 400 |
 | `MK_MAX_VIDEO_FRAMES` | `256` | video frames per request, all of its videos (128 s at 2 fps) |

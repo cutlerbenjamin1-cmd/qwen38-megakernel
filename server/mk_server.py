@@ -26,9 +26,9 @@ Limits (environment): MK_MAX_BODY_MB (request body, Content-Length or chunked, d
 request, default 32),
 MK_MAX_VIDEO_FRAMES (video frames per request, default 256), MK_TIMEOUT_S (a connection that sends and takes nothing
 for this long is closed, default 600, 0 = never), MK_REQUEST_TIMEOUT_S (a request must arrive within this long of its
-first byte, default 300, 0 = no limit), MK_MAX_INFLIGHT_MB (request bodies in memory at once, default 256: past it a
-503), MK_MAX_CONNECTIONS (open connections, default 256: past it a 503); --api-key / MK_API_KEY requires that key on
-every request but GET /health;
+first byte, default 300, 0 = no limit), MK_MAX_INFLIGHT_MB (request bodies in memory at once, default 256 or
+2 x MK_MAX_BODY_MB when larger: past it a 503), MK_MAX_CONNECTIONS (open connections, default 256: past it a 503);
+--api-key / MK_API_KEY requires that key on every request but GET /health;
 the image library refuses images over MK_IMAGE_MAX_PIXELS (default 100,000,000) before decoding them. A request
 whose client disconnects stops at the next prefill chunk (MK_PF_CAP tokens, 2048 by default) or engine cycle. A
 connection the server closes while the client is still sending (an early 4xx for a body it does not read) is half-closed
@@ -326,7 +326,9 @@ def main():
     GatedHandler.timeout = env_int("MK_TIMEOUT_S", TIMEOUT_S, 0) or None  # (StreamRequestHandler applies it)
     mk_limits.REQUEST_TIMEOUT_S = env_int("MK_REQUEST_TIMEOUT_S", mk_limits.REQUEST_TIMEOUT_S, 0)
     mk_limits.MAX_BODY_MB = env_int("MK_MAX_BODY_MB", mk_limits.MAX_BODY_MB)
-    mk_limits.MAX_INFLIGHT_MB = max(env_int("MK_MAX_INFLIGHT_MB", mk_limits.MAX_INFLIGHT_MB), mk_limits.MAX_BODY_MB)  # (a largest body always fits)
+    # (unset: room for two of the largest bodies; set: a largest body always fits)
+    inflight = env_int("MK_MAX_INFLIGHT_MB", max(mk_limits.MAX_INFLIGHT_MB, 2 * mk_limits.MAX_BODY_MB))
+    mk_limits.MAX_INFLIGHT_MB = max(inflight, mk_limits.MAX_BODY_MB)
     mk_limits.MAX_CONNECTIONS = env_int("MK_MAX_CONNECTIONS", mk_limits.MAX_CONNECTIONS)
     mk_limits.MAX_IMAGES = env_int("MK_MAX_IMAGES", mk_limits.MAX_IMAGES)
     mk_limits.MAX_VIDEO_FRAMES = env_int("MK_MAX_VIDEO_FRAMES", mk_limits.MAX_VIDEO_FRAMES)

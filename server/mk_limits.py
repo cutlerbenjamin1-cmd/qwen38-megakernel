@@ -10,7 +10,9 @@ TOPK_MAX = 32
 DEF_TEMP, DEF_TOP_P, DEF_TOP_K, DEF_MIN_P = 1.0, 0.95, 20, 0.0
 # request limits; main() reads them from the environment
 MAX_BODY_MB = 128  # MK_MAX_BODY_MB: request body (several screenshots as base64 data: URLs fit)
-MAX_INFLIGHT_MB = 256  # MK_MAX_INFLIGHT_MB: request bodies in memory at once, all connections (at least MK_MAX_BODY_MB)
+# MK_MAX_INFLIGHT_MB: request bodies in memory at once, all connections (at least MK_MAX_BODY_MB; unset: this or
+# 2 x MK_MAX_BODY_MB, the larger)
+MAX_INFLIGHT_MB = 256
 MAX_CONNECTIONS = 256  # MK_MAX_CONNECTIONS: open connections (each holds a thread)
 REQUEST_TIMEOUT_S = 300  # MK_REQUEST_TIMEOUT_S: a request's headers and body arrive within this long of its first byte
 # a request's header section, all of its lines: past it a 431 before the gate (Host, Origin, API key) has seen it.
