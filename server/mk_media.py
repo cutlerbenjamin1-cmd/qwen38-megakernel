@@ -20,16 +20,25 @@ class Vision:
     """ctypes binding of vision/mk_vision.h (libqwen38vision.so): the CPU image encoder (llama.cpp's libmtmd), plus a
     cache of decoded / encoded images by content hash, so a conversation re-sending its images encodes each once.
     A request pins its images (image() .. release()): the cache never frees an image a request still holds, so it can
-    hold more than --image-cache images while a request runs."""
+    hold more than --image-cache images, or --image-cache-mb of them, while a request runs."""
 
     class Image:
-        def __init__(self, vision, handle, key):
+        def __init__(self, vision, handle, key, frames=1):
             self.v, self.h, self.key = vision, handle, key
             nx, ny = ctypes.c_int(), ctypes.c_int()
             self.n = vision.L.mkv_image_grid(handle, ctypes.byref(nx), ctypes.byref(ny))
             self.nx, self.ny = nx.value, ny.value
+            self.frames = frames  # (2: a video's frame pair)
             self.encode_s = None
             self.pins = 0  # requests holding it (Vision.image / Vision.release)
+
+        def held(self):
+            """the host memory it holds, as the cache budgets count it: its rows once encoded (n x n_embd fp32), else its
+            resized frames (32 x 32 RGB8 pixels a token, each frame: the cpu backend frees them at the encode; the mtmd
+            backend keeps them, as fp32, beside the rows)"""
+            rows = self.n * self.v.n_embd * 4 if self.encode_s is not None else 0
+            px = self.n * 32 * 32 * 3 * self.frames
+            return rows + px * 4 if self.v.backend == "libmtmd" else rows or px
 
         def rows(self):
             """address of the [n][n_embd] fp32 rows, encoding on the first call"""
@@ -67,8 +76,10 @@ class Vision:
     frames_ok = False  # the library has video frames (mkv_frames_load)
     videos = None      # key -> Video, least recently used first (__init__)
     video_cache_max = 0
+    cache_bytes = video_cache_bytes = 0  # --image-cache-mb / --video-cache-mb in bytes (0: no limit but the counts)
 
-    def __init__(self, lib, mmproj, model, threads=0, min_tokens=0, max_tokens=0, cache=8, backend="auto", video_cache=2):
+    def __init__(self, lib, mmproj, model, threads=0, min_tokens=0, max_tokens=0, cache=8, backend="auto", video_cache=2,
+                 cache_mb=2048, video_cache_mb=5120):
         L = self.L = ctypes.CDLL(lib)
         vp, cp = ctypes.c_void_p, ctypes.c_char_p
         for name, res, args in (
@@ -98,6 +109,7 @@ class Vision:
         self.cache_max = max(1, cache)
         self.videos = {}  # key -> Video, least recently used first
         self.video_cache_max = max(0, video_cache)
+        self.cache_bytes, self.video_cache_bytes = max(0, cache_mb) << 20, max(0, video_cache_mb) << 20
 
     def image(self, data):
         """the Image of these file bytes (decoded and preprocessed; encoded lazily by rows()), pinned: the caller
@@ -139,7 +151,7 @@ class Vision:
                     hd = self.L.mkv_frames_load(self.ctx, a, b[2] if b else None, w, h, max_tokens)
                     if not hd:
                         raise BadRequest(f"video frame: {self.L.mkv_last_error().decode(errors='replace')}")
-                    parts.append(Vision.Image(self, hd, f"{key}/{len(parts)}"))
+                    parts.append(Vision.Image(self, hd, f"{key}/{len(parts)}", 2 if b else 1))
                     tokens += parts[-1].n
                     if gone is not None and gone():
                         raise ClientGone()
@@ -161,15 +173,26 @@ class Vision:
 
     def release(self, images):
         """unpins the images of a request (image() / video() once per pin), then frees the least recently used unpinned
-        images beyond --image-cache and videos beyond --video-cache"""
+        images while the cache holds more than --image-cache of them or more than --image-cache-mb (Image.held; the
+        pinned ones count too), and the videos likewise (--video-cache, --video-cache-mb)"""
         for im in images:
             im.pins -= 1
-        extra = len(self.cache) - self.cache_max
-        for key in [k for k, im in self.cache.items() if im.pins <= 0][:max(extra, 0)]:
-            self.cache.pop(key).free()
-        extra = len(self.videos or ()) - self.video_cache_max
-        for key in [k for k, v in (self.videos or {}).items() if all(im.pins <= 0 for im in v.images)][:max(extra, 0)]:
-            self.videos.pop(key).free()
+        Vision.trim(self.cache, self.cache_max, self.cache_bytes, lambda im: im.pins <= 0, Vision.Image.held)
+        Vision.trim(self.videos or {}, self.video_cache_max, self.video_cache_bytes,
+                    lambda v: all(im.pins <= 0 for im in v.images), lambda v: sum(im.held() for im in v.images))
+
+    @staticmethod
+    def trim(entries, most, budget, idle, held):
+        """frees idle entries of entries (key -> entry, least recently used first), the oldest first, while there are
+        more than most or, with a budget (bytes; 0: none), they hold more than it in all (held(entry))"""
+        extra = len(entries) - most
+        over = sum(held(e) for e in entries.values()) - budget if budget else 0
+        for key in [k for k, e in entries.items() if idle(e)]:
+            if extra <= 0 and over <= 0:
+                break
+            e = entries.pop(key)
+            extra, over = extra - 1, over - (held(e) if budget else 0)
+            e.free()
 
     def warm_up(self):
         """one encode of a 64 x 64 grey PNG (not cached): the first encode after the engine's load pays ~0.5 s once

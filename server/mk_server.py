@@ -220,6 +220,10 @@ def main():
                     help="maximum tokens per image (0: the mmproj's default, 4096 for Qwen3.x; fewer encode faster)")
     ap.add_argument("--image-cache", type=int, default=8,
                     help="images kept decoded / encoded for reuse (a request holds all of its own while it runs)")
+    ap.add_argument("--image-cache-mb", type=int, default=env_int("MK_IMAGE_CACHE_MB", 2048, 0), metavar="MB",
+                    help="most host memory in MB the cached images hold between requests (their rows: ~20 KB per "
+                         "token); the images of running requests count and stay (env MK_IMAGE_CACHE_MB; 0: no limit "
+                         "but --image-cache)")
     ap.add_argument("--video-fps", type=float, default=2.0,
                     help="video input (input_video / video_url parts; --mmproj and ffmpeg): frames sampled per second "
                          "(Qwen3-VL's 2, as Hugging Face's processor and llama.cpp); every two frames are one grid of "
@@ -229,6 +233,10 @@ def main():
                          "and fit longer clips; cpu vision backend)")
     ap.add_argument("--video-cache", type=int, default=2,
                     help="videos kept decoded / encoded for reuse by the next requests of a conversation")
+    ap.add_argument("--video-cache-mb", type=int, default=env_int("MK_VIDEO_CACHE_MB", 5120, 0), metavar="MB",
+                    help="most host memory in MB the cached videos hold between requests (~20 KB per token: the "
+                         "default holds one clip as long as the model's whole context); the videos of running requests "
+                         "count and stay (env MK_VIDEO_CACHE_MB; 0: no limit but --video-cache)")
     ap.add_argument("--video-codecs", default=os.environ.get("MK_VIDEO_CODECS") or VideoDecoder.CODECS, metavar="LIST",
                     help="the ffmpeg decoders a client's video may use, comma-separated (`ffmpeg -decoders`), instead "
                          "of the default list: each one parses untrusted files (env MK_VIDEO_CODECS; default "
@@ -280,7 +288,7 @@ def main():
         ap.error("--video-fps: expected a rate in (0, 30]")
     if args.video_max_tokens and args.video_max_tokens < max(8, args.image_min_tokens):
         ap.error("--video-max-tokens: expected 0 or at least 8 (and --image-min-tokens)")
-    for k in ("side_max", "park_mib", "park_min", "park_cks"):
+    for k in ("side_max", "park_mib", "park_min", "park_cks", "image_cache_mb", "video_cache_mb"):
         if getattr(args, k) < 0:
             ap.error(f"--{k.replace('_', '-')}: expected a number >= 0")
     try:

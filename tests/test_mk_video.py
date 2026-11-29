@@ -1,6 +1,7 @@
 """Tests of server/mk_server.py's video input without a GPU: content parts, Qwen3-VL's frame layout and timestamps,
 the PPM frame stream, the ffmpeg decoder (a fake process; the real ffmpeg when one is installed), the frame budget,
 caching / pinning of a video's frame pairs, and requests end to end over a scripted engine and a fake vision library."""
+import argparse
 import base64
 import contextlib
 import http.server
@@ -434,46 +435,199 @@ class VideoDecoderTests(unittest.TestCase):
             self.assertLessEqual({"mp4", "mov", "mkv", "avi", "ts", "mpg", "gif"}, decoded)
 
 
-class VideoOptionTests(unittest.TestCase):
-    """--video-codecs / MK_VIDEO_CODECS at startup: checked before the port opens; the option wins over the variable"""
+class MediaOptionTests(unittest.TestCase):
+    """--video-codecs / MK_VIDEO_CODECS and the media caches' budgets at startup: checked before the port opens; an
+    option wins over its variable"""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.mk = _load_mk_server()
 
-    def _main(self, *argv, env=""):
-        """mk.main() up to the point where it opens the port, MK_VIDEO_CODECS=env: (exit code, or None if it got there;
-        stderr; the decoder list it took)"""
+    def _main(self, *argv, env="", **envs):
+        """mk.main() up to the point where it opens the port, MK_VIDEO_CODECS=env and the other variables envs:
+        (exit code, or None if it got there; stderr; the decoder list it took; the options it parsed)"""
         class Reached(Exception):
             pass
-        err, took, parse = io.StringIO(), [], self.mk.video_codecs
+        err, took, parse, parsed, parse_args = io.StringIO(), [], self.mk.video_codecs, [], argparse.ArgumentParser.parse_args
+        envs = {"MK_VIDEO_CODECS": env, "MK_IMAGE_CACHE_MB": "", "MK_VIDEO_CACHE_MB": "", **envs}
         with mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", *argv]), \
                 mock.patch.object(self.mk, "HTTPServer", side_effect=Reached), \
                 mock.patch.object(self.mk, "video_codecs", lambda s: took.append(parse(s)) or took[-1]), \
-                mock.patch.dict(os.environ, {"MK_VIDEO_CODECS": env}), contextlib.redirect_stderr(err):
+                mock.patch.object(argparse.ArgumentParser, "parse_args",
+                                  lambda ap, *a, **k: parsed.append(parse_args(ap, *a, **k)) or parsed[-1]), \
+                mock.patch.dict(os.environ, envs), contextlib.redirect_stderr(err):
             try:
                 self.mk.main()
             except SystemExit as e:
-                return e.code, err.getvalue(), took
+                return e.code, err.getvalue(), took, parsed[-1] if parsed else None
             except Reached:
-                return None, err.getvalue(), took
+                return None, err.getvalue(), took, parsed[-1]
         self.fail("main() returned")
+
+    def test_the_cache_budgets(self) -> None:
+        mb = (lambda a: (a.image_cache_mb, a.video_cache_mb))
+        code, err, _, args = self._main()
+        self.assertEqual((code, mb(args)), (None, (2048, 5120)), err)
+        code, err, _, args = self._main(MK_IMAGE_CACHE_MB="512", MK_VIDEO_CACHE_MB="0")
+        self.assertEqual((code, mb(args)), (None, (512, 0)), err)
+        code, err, _, args = self._main("--image-cache-mb", "64", "--video-cache-mb", "8192", MK_IMAGE_CACHE_MB="512")
+        self.assertEqual((code, mb(args)), (None, (64, 8192)), err)
+        for argv in (("--image-cache-mb", "-1"), ("--video-cache-mb", "-5")):
+            code, err, _, _ = self._main(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn(f"{argv[0]}: expected a number >= 0", err)
+        code, err, _, _ = self._main(MK_VIDEO_CACHE_MB="4 GB")
+        self.assertIn("MK_VIDEO_CACHE_MB: expected an integer >= 0", str(code))
 
     def test_the_list_is_replaced_by_the_option_or_the_variable(self) -> None:
         default = self.mk.VideoDecoder.CODECS
-        code, err, took = self._main("--mmproj", "mm.gguf")
-        self.assertEqual((code, took), (None, [default]), err)
+        code, err, took, args = self._main("--mmproj", "mm.gguf")
+        self.assertEqual((code, took, args.video_codecs), (None, [default], default), err)
         self.assertNotIn("video decoders:", err)
-        code, err, took = self._main("--mmproj", "mm.gguf", "--video-codecs", f"{default}, prores")
-        self.assertEqual((code, took), (None, [default + ",prores"]), err)
+        code, err, took, args = self._main("--mmproj", "mm.gguf", "--video-codecs", f"{default}, prores")
+        self.assertEqual((code, took, args.video_codecs), (None, [default + ",prores"], default + ",prores"), err)
         self.assertIn(f"video decoders: {default.replace(',', ', ')}, prores (--video-codecs, instead of the default list)",
                       err)
-        self.assertEqual(self._main(env="h264,vp9")[::2], (None, ["h264,vp9"]))
-        self.assertEqual(self._main("--video-codecs", "hevc", env="h264,vp9")[::2], (None, ["hevc"]))
+        self.assertEqual(self._main(env="h264,vp9")[:3:2], (None, ["h264,vp9"]))
+        self.assertEqual(self._main("--video-codecs", "hevc", env="h264,vp9")[:3:2], (None, ["hevc"]))
         for argv, env in ((("--video-codecs", "H264"), ""), ((), "h264;vp9"), (("--video-codecs", ","), "")):
-            code, err, _ = self._main(*argv, env=env)
+            code, err, _, _ = self._main(*argv, env=env)
             self.assertEqual(code, 2, (argv, env))
             self.assertIn("--video-codecs (MK_VIDEO_CODECS): ", err)
+
+
+class MediaCacheBudgetTests(unittest.TestCase):
+    """--image-cache-mb / --video-cache-mb: past its budget a cache frees its least recently used entries that no request
+    holds, as past its count; an entry counts its rows once encoded, else its resized frames (Image.held), and the
+    entries requests hold count too but stay"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = _load_mk_server()
+
+    def _vision(self, lib, backend="vit_cpu", cache=8, cache_kib=0, videos=2, video_kib=0):
+        v = object.__new__(self.mk.Vision)
+        v.L, v.ctx, v.cache, v.cache_max, v.n_embd, v.backend = lib, 1, {}, cache, 1024, backend
+        v.frames_ok, v.videos, v.video_cache_max = True, {}, videos
+        v.cache_bytes, v.video_cache_bytes = cache_kib << 10, video_kib << 10
+        return v
+
+    def _use(self, v, data, encode=True):  # (a request of one image)
+        im = v.image(data)
+        if encode:
+            im.rows()
+        v.release([im])
+        return im
+
+    def test_images_past_the_budget(self) -> None:
+        # (the fake library's images: 4 tokens; rows of 1024 floats: 16 KiB encoded, 12 KiB of resized pixels before)
+        lib = _FakeVisionLib()
+        v = self._vision(lib, cache_kib=40)
+        a = self._use(v, b"a")
+        self.assertEqual(a.held(), 4 * 1024 * 4)
+        self._use(v, b"b")
+        self.assertEqual((len(v.cache), lib.freed), (2, []))  # (32 KiB)
+        self._use(v, b"c")
+        self.assertEqual((sorted(lib.live.values()), lib.freed), ([b"b", b"c"], [b"a"]))  # (48 KiB: the oldest freed)
+        self._use(v, b"b")  # (b used again: now c is the oldest)
+        self._use(v, b"d")
+        self.assertEqual((sorted(lib.live.values()), lib.freed), ([b"b", b"d"], [b"a", b"c"]))
+        # not encoded (a prompt whose image was already in the cached prefix): its resized pixels, 3 bytes a pixel
+        lib = _FakeVisionLib()
+        v = self._vision(lib, cache_kib=40)
+        for d in (b"a", b"b", b"c"):
+            self.assertEqual(self._use(v, d, encode=False).held(), 4 * 32 * 32 * 3)
+        self.assertEqual((len(v.cache), lib.freed), (3, []))  # (36 KiB)
+        # the mtmd backend keeps them as fp32 beside the rows
+        v = self._vision(_FakeVisionLib(), backend="libmtmd")
+        im = v.image(b"a")
+        self.assertEqual(im.held(), 4 * 32 * 32 * 3 * 4)
+        im.rows()
+        self.assertEqual(im.held(), 4 * 32 * 32 * 3 * 4 + 4 * 1024 * 4)
+
+    def test_images_a_request_holds_count_and_stay(self) -> None:
+        lib = _FakeVisionLib()
+        v = self._vision(lib, cache_kib=40)
+        held = v.image(b"held")
+        held.rows()  # (16 KiB, pinned)
+        self._use(v, b"a")
+        self._use(v, b"b")  # (48 KiB: a, the oldest unpinned, goes)
+        self.assertEqual((sorted(lib.live.values()), lib.freed), ([b"b", b"held"], [b"a"]))
+        v.release([held])  # (32 KiB: all stay)
+        self.assertEqual(len(v.cache), 2)
+        lib = _FakeVisionLib()
+        v = self._vision(lib, cache_kib=8)  # (a budget below one image)
+        held = v.image(b"held")
+        held.rows()
+        self._use(v, b"a")
+        self.assertEqual((sorted(lib.live.values()), lib.freed), ([b"held"], [b"a"]))
+        v.release([held])
+        self.assertEqual((v.cache, lib.live, lib.misuse), ({}, {}, []))
+
+    def test_the_counts_still_apply_and_0_is_no_byte_limit(self) -> None:
+        lib = _FakeVisionLib()
+        v = self._vision(lib, cache=2, cache_kib=1 << 20)
+        for d in (b"a", b"b", b"c"):
+            self._use(v, d)
+        self.assertEqual((sorted(lib.live.values()), lib.freed), ([b"b", b"c"], [b"a"]))
+        lib = _FakeVisionLib()
+        v = self._vision(lib, cache=8, cache_kib=0)
+        for i in range(8):
+            self._use(v, b"%d" % i)
+        self.assertEqual((len(v.cache), lib.freed), (8, []))
+
+    def test_videos_past_the_budget(self) -> None:
+        # (the fake library's frames and pairs: 2 tokens; a clip of 5 frames: two pairs and a lone last frame)
+        lib, dec = _FakeVideoLib(), _FakeDecoder(5, self.mk.BadRequest)
+        v = self._vision(lib, videos=2, video_kib=50)
+        a = v.video(b"clip a", dec, 4.0, 0, 100)
+        self.assertEqual([im.held() for im in a.images], [2 * 3072 * 2, 2 * 3072 * 2, 2 * 3072])  # (resized frames)
+        for im in a.images:
+            im.rows()
+        self.assertEqual([im.held() for im in a.images], [2 * 1024 * 4] * 3)  # (24 KiB of rows)
+        v.release(a.images)
+        b = v.video(b"clip b", dec, 4.0, 0, 100)  # (30 KiB not encoded: 54 KiB in all)
+        self.assertEqual((len(v.videos), lib.live != {}), (2, True))
+        v.release(b.images)
+        self.assertEqual(list(v.videos), [b.key])  # (a freed)
+        self.assertEqual((len(lib.live), lib.misuse), (3, []))
+        # a clip a request holds counts and stays: past the budget the idle one goes, though it is the older one
+        c = v.video(b"clip c", dec, 4.0, 0, 100)
+        v.release([])  # (another request ends: b and c, 60 KiB)
+        self.assertEqual(list(v.videos), [c.key])
+        v.video_cache_bytes = 20 << 10  # (below one clip: c stays while it is held, then goes)
+        v.release([])
+        self.assertEqual(list(v.videos), [c.key])
+        v.release(c.images)
+        self.assertEqual((v.videos, lib.live, lib.misuse), ({}, {}, []))
+
+    def test_the_options_reach_the_caches(self) -> None:
+        mk = self.mk
+
+        class Fn:  # (a ctypes function: restype and argtypes can be set)
+            def __init__(self, f):
+                self.f = f
+
+            def __call__(self, *a):
+                return self.f(*a)
+
+        class CDLL:
+            def __init__(self, path):
+                self.fns = {"mkv_params_default": mk.Vision.Params, "mkv_new": lambda *a: 1, "mkv_n_embd": lambda c: 5120,
+                            "mkv_n_threads": lambda c: 4, "mkv_backend": lambda c: 2}
+
+            def __getattr__(self, name):
+                f = Fn(self.fns.get(name, lambda *a: 0))
+                setattr(self, name, f)
+                return f
+        with mock.patch.object(mk.ctypes, "CDLL", CDLL):
+            v = mk.Vision("lib", "mm.gguf", "model.gguf")
+            self.assertEqual((v.cache_max, v.cache_bytes, v.video_cache_max, v.video_cache_bytes),
+                             (8, 2048 << 20, 2, 5120 << 20))  # (the server's defaults)
+            v = mk.Vision("lib", "mm.gguf", "model.gguf", video_cache=3, cache_mb=0, video_cache_mb=100)
+            self.assertEqual((v.cache_bytes, v.video_cache_max, v.video_cache_bytes), (0, 3, 100 << 20))
+        # the default video budget is one clip as long as the model's whole context (262,144 tokens of 5120-float rows)
+        self.assertEqual(262144 * 5120 * 4, 5120 << 20)
 
 
 class VisionBindingTests(unittest.TestCase):
