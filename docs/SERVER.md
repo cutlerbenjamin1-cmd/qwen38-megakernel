@@ -816,7 +816,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   1 x 100,000,000 pixels would take ~14 GB.
 - **One exception**, where llama.cpp's smart resize breaks its own limit: past an aspect ratio of the token limit
   (4096:1 by default; within 200:1 with a low `--image-max-tokens` / `--video-max-tokens`) it clamps the short side up
-  to 32 px after scaling, so a 1,000,000 x 1 PNG of a few KB became 64,000 tokens (hours of CPU encoding, ~16 GB).
+  to 32 px after scaling, so a 1,000,000 x 1 PNG of a few KB becomes 64,000 tokens (hours of CPU encoding, ~16 GB).
   Here the long side is cut so that the image gets at most the limit (the cpu encoder; video frames too), and the mtmd
   backend, which resizes inside libmtmd, refuses such an image (400). Every image within the limit keeps llama.cpp's
   size and pixels.
@@ -927,7 +927,7 @@ video: the prores decoder is not on the server's list (--video-codecs: h264, hev
 
 The list binds every decoder ffmpeg opens for the file, also those its probing would open for the clip's audio and
 subtitle streams (ffmpeg refuses them with an error line, and the clip still decodes): audio is never decoded, so no
-audio decoder belongs on it. Checked with ffmpeg 6.1 (Ubuntu 24.04) and 7.1 (imageio-ffmpeg, Windows): a clip of each
+audio decoder belongs on it. With ffmpeg 6.1 (Ubuntu 24.04) and 7.1 (imageio-ffmpeg, Windows), a clip of each
 codec on the list decodes, with AAC, MP3, MP2, Opus, Vorbis or PCM audio too; FFV1, ProRes, PNG, QuickTime RLE, H.263,
 Sorenson Spark (FLV1), MS-MPEG-4 and raw video get the 400.
 
