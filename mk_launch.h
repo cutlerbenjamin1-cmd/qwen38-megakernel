@@ -69,7 +69,7 @@ void pk_glu(dim3 grid, const float * g, const float * u, __half * out, int ld);
 template <bool Q8> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0 = 0);
 void pk_attn2_comb(dim3 grid, int T, int nfull, int S, const float * part);
 // pk_attn9, pk_attn9_exa_attr, pk_attn9_occupancy: the kernel pk_attn9's launcher, its EXA forms' attributes, its occupancy
-template <bool QROW, bool KLOW, bool EXA = false, int KB = 0, int VB = 0>
+template <bool KLOW, bool EXA = false, int KB = 0, int VB = 0>
 void pk_attn9(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0 = 0, int segt = 0, int exh = 0,
               float * part2 = nullptr, int exa = 0);
 void pk_attn9_combx(dim3 grid, int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * part, const float * part2,

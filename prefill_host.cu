@@ -132,9 +132,9 @@ void MKEngine::Impl::pf_init() {
     CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
     mkl::pk_attn2_occupancy(&occ);
     a2_slots = nsm * occ;
-    // MK_ATTN_S8 (q8 cache): 1 = int8 Q K^T, Q scales per 32-dim block (pk_attn9); 2 = per row; 0 = off (pk_attn2)
+    // MK_ATTN_S8 (q8 cache): 1 = int8 Q K^T, Q scales per 32-dim block (pk_attn9); 0 = off (pk_attn2)
     if (const char * e = getenv("MK_ATTN_S8")) {
-        if (strcmp(e, "0") && strcmp(e, "1") && strcmp(e, "2")) throw std::runtime_error("MK_ATTN_S8: 0, 1 or 2");
+        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error("MK_ATTN_S8: 0 or 1");
         attn_s8 = atoi(e);
     }
     if (attn_s8) {
@@ -248,13 +248,13 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
         const auto pt = ex_part(pcs);
         const int grid = p.nfull + (N - p.nfull) * p.S;
         if (kv_k6v5(slot))
-            mkl::pk_attn9<false, true, true, 6, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+            mkl::pk_attn9<true, true, 6, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
         else if (kv_k5v5(slot))
-            mkl::pk_attn9<false, true, true, 5, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+            mkl::pk_attn9<true, true, 5, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
         else if (hb.kvb[0][slot] != 8)
-            mkl::pk_attn9<false, true, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
-        else if (hb.kvb[1][slot] == 8) mkl::pk_attn9<false, false, true, 0, 8>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
-        else mkl::pk_attn9<false, false, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+            mkl::pk_attn9<true, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+        else if (hb.kvb[1][slot] == 8) mkl::pk_attn9<false, true, 0, 8>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+        else mkl::pk_attn9<false, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
         if (N > p.nfull) mkl::pk_attn9_combx(N - p.nfull, T, n, p.nfull, p.S, ex_segt, p.h, r0, pt.first, pt.second, p.nA);
         return;
     }
@@ -272,14 +272,11 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
         // keeps pk_attn2 (fp16 Q) for comparison.
         const bool kl = hb.kvb[0][slot] != 8; // low-bit K: the expanding instantiation (q8 K: the plain kernel)
         if (attn_s8 == 1) {
-            if (kv_k6v5(slot)) mkl::pk_attn9<false, true, false, 6, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else if (kv_k5v5(slot)) mkl::pk_attn9<false, true, false, 5, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else if (kl) mkl::pk_attn9<false, true>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else if (hb.kvb[1][slot] == 8) mkl::pk_attn9<false, false, false, 0, 8>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else mkl::pk_attn9<false, false>(grid, T, n, slot, nfull, S, hp.y1, r0);
-        } else if (attn_s8 == 2) {
-            if (kl) mkl::pk_attn9<true, true>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else mkl::pk_attn9<true, false>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            if (kv_k6v5(slot)) mkl::pk_attn9<true, false, 6, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            else if (kv_k5v5(slot)) mkl::pk_attn9<true, false, 5, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            else if (kl) mkl::pk_attn9<true>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            else if (hb.kvb[1][slot] == 8) mkl::pk_attn9<false, false, 0, 8>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            else mkl::pk_attn9<false>(grid, T, n, slot, nfull, S, hp.y1, r0);
         }
         else mkl::pk_attn2<true>(grid, T, n, slot, nfull, S, hp.y1, r0);
     } else {
