@@ -1274,8 +1274,8 @@ class ReportingTests(_HttpCase):
         self.assertGreater(len(names), 100)
         self.assertEqual(sorted(names - self.mk.ENV_SHOWN), [])
         self.assertLessEqual(self.mk.ENV_PATHS, self.mk.ENV_SHOWN)
-        # and the converse: every name the list shows is still named by a source or a launcher (one no file names any
-        # more is a dead entry; a former variable the engine warns about is named in its list)
+        # and the converse: every name the list shows is named by a source or a launcher (one no file names is a dead
+        # entry; a former variable the engine warns about is named in its list)
         named = set()
         for p in [*ROOT.glob("*.cu"), *ROOT.glob("*.cpp"), *ROOT.glob("*.h"), *ROOT.glob("*.cuh"), *(ROOT / "vision").glob("*.*"),
                   *(ROOT / "scripts").glob("serve.*"), *[q for q in (ROOT / "server").glob("*.py") if q.name != "mk_srv_info.py"]]:
@@ -1719,7 +1719,7 @@ class PromptPastContextTests(_HttpCase):
     """a generation request whose prompt cannot fit the context is refused before its text is tokenized when its UTF-8
     bytes say so (more than ctx times the vocabulary's longest token piece), and after the tokenizer's first pass when
     that already counts more than ctx tokens (no second pass, no token list), as the same 400; the count routes count
-    it whole, and a prompt that fits is tokenized as before. (The first pass holds 1 Mi ids: the contexts here are
+    it whole, and a prompt that fits is tokenized. (The first pass holds 1 Mi ids: the contexts here are
     larger, so a prompt that fits can take two passes.)"""
 
     BIG = (1 << 20) + 4096
@@ -1752,8 +1752,8 @@ class PromptPastContextTests(_HttpCase):
         n_a = len(srv.render(self.mk.anthropic_to_chat({"messages": [{"role": "user", "content": past}]}))[0])
         self.assertEqual((status, o["error"]["message"], eng.passes),
                          (400, f"prompt is too long: {n_a} tokens > {big - 17} maximum", [n_a]))
-        # the count routes count it whole (two passes); a prompt that fits is prefilled as before, and one in the reply's
-        # room at the context's end is refused after its two passes as before
+        # the count routes count it whole (two passes); a prompt that fits is prefilled, and one in the reply's room at
+        # the context's end is refused after its two passes
         eng.passes.clear()
         status, o = self.post(http_, "/v1/chat/completions/input_tokens", past)
         self.assertEqual((status, o["input_tokens"], eng.passes), (200, big + 1, [big + 1] * 2))

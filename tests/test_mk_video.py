@@ -156,8 +156,8 @@ class VideoDecoderTests(unittest.TestCase):
         self.assertIn("ppm", cmd)
         self.assertEqual(cmd[cmd.index("-protocol_whitelist") + 1], "file")  # (no URLs from inside a "video")
         self.assertLess(cmd.index("-protocol_whitelist"), cmd.index("-i"))
-        # the demuxers: media containers only (the reviewed list), no manifest / playlist / concat list / image sequence
-        # / filter graph (they open other files and URLs)
+        # the demuxers: media containers only, no manifest / playlist / concat list / image sequence / filter graph
+        # (they open other files and URLs)
         formats = cmd[cmd.index("-format_whitelist") + 1]
         self.assertEqual(formats, "mov,mp4,matroska,webm,avi,mpegts,mpeg,ogg,flv,gif")
         for name in ("hls", "applehttp", "dash", "concat", "image2", "lavfi", "sdp", "rtsp", "rtp", "sap", "ffmetadata"):

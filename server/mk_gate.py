@@ -70,7 +70,7 @@ class Gate:
     carry it (authorized)."""
 
     def __init__(self, host="127.0.0.1", allow_hosts=(), cors_origins=(), api_key=None):
-        # (stripped as a client's is, `set MK_API_KEY=abc ` in a .bat matched none; a key of spaces only matches none)
+        # (stripped as a client's is, so `set MK_API_KEY=abc ` in a .bat matches abc; a key of spaces only matches none)
         self.api_key = (api_key.strip() or api_key).encode() if api_key else None
         if api_key and not api_key.isascii():  # (header values arrive as latin-1, when a client sends them at all)
             raise ValueError("--api-key / MK_API_KEY: the key has a character that is not ASCII, which clients "

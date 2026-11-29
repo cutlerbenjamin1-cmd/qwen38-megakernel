@@ -33,7 +33,7 @@
 // items: MKEngine's ex_part), A2=1 (pk_attn2: no EXA form),
 // QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
 // K scales; no fp64 reference), SEED, WARM_MS (default 4000: clocks), NCU_N=<launches> (the first variant of AB_VARS only, for ncu),
-// OUT_REPS (repeat the new kernels' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8),
+// OUT_REPS (repeat the other variants' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8),
 // BETWEEN=<n> (n launches of v0 before each compared launch), REF (the fp64 reference: 1 on, 0 off; default on when no config
 // reaches past 32768 positions).
 #define MK_SHARED_NS // (anonymous, as in qwen38_mk.cu)

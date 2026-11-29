@@ -2126,7 +2126,7 @@ static void init_grid(std::mt19937 & rng) {
 // largest T vs fp64 within CHK_RMS / CHK_MAX of the rows' rms, |wv - dp4a| within CHK_MAX (NaN fails). Built with the
 // engine's layout (-DWV_TILEMAJ=2 -DWV_Q6FM=4 -DWV_Q6HP=1, as `make check` does), the wv kernel's bytes must also equal
 // the engine's load-time re-layout (wv_host.cuh wv_relayout) of the same matrix.
-constexpr double CHK_RMS = 1e-5, CHK_MAX = 1e-4; // (correct kernels, measured 2026-11-01: rms errors <= 6e-7, max <= 4.5e-6)
+constexpr double CHK_RMS = 1e-5, CHK_MAX = 1e-4; // (correct kernels: rms errors <= 6e-7, max <= 4.5e-6)
 constexpr bool ENGINE_LAYOUT = WV_TILEMAJ == 2 && WV_Q6FM != 0 && WV_Q6HP == 1;
 static int check(const std::vector<int> & roles, const std::vector<int> & types) {
     std::mt19937 rng(1234);

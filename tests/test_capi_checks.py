@@ -98,7 +98,7 @@ def allocated(path):
 
 class SparseCopyTests(unittest.TestCase):
     def test_make_sparse_and_extend(self):
-        # (Windows: Python's truncate, the CRT's _chsize_s, writes the zeros, so even a sparse file took 36 MB to all of its
+        # (Windows: Python's truncate, the CRT's _chsize_s, writes the zeros, so even a sparse file takes 36 MB to all of its
         # 1 GiB depending on timing; extend() moves the end with SetEndOfFile, which takes no clusters)
         m = load()
         for k in range(4):
