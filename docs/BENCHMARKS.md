@@ -337,8 +337,9 @@ of open-jet's `bench/parallel_bench.py`) on unsloth's plain `Qwen3.8-27B-Q4_K_M.
 | VRAM at ready, whole card | 22,827 MiB |
 
 - A total adds the requests' decode rates (512 tokens each, temperature 0.6; one of the four ~23k-token replies stopped
-  at 443, one short reply at 484). The two short passes gave 424.6 and 425.0 tok/s with 4 agents, 207.7 and 198.0 with
-  one.
+  at 443, one short reply at 484), open-jet's metric. The client also reports the requests' tokens over the concurrent
+  span (the first request's first content chunk to the last request's end); this run has no such column. The two short
+  passes gave 424.6 and 425.0 tok/s with 4 agents, 207.7 and 198.0 with one.
 - One agent's short-prompt rate follows how many sampled drafts it accepts: twelve passes on 2026-10-30 (v2026.10.30)
   ran 167 to 204 tok/s (median 187) at the same 26.2 to 26.9 ms per engine cycle, with 4.4 to 5.5 tokens per cycle.
 - The "other request" row counts that request's streamed chunks while the long prompt is read; it varies between

@@ -1,10 +1,17 @@
 """Tests of the benchmark scripts (bench/*.py, bench/suite/*.py) without a GPU, a model or a server of the engine: the
 request parameters they send and the numbers they derive, on canned engine output and stub servers."""
+import contextlib
 import importlib.util
+import io
+import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import unittest.mock
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -53,6 +60,67 @@ class ThinkBenchTests(unittest.TestCase):
         self.assertEqual([res[(0, s)]["n"] for s in (0, 1)], [1024, 512])
         self.assertAlmostEqual(tb.tok_weighted(res), 1536 / 11.0, delta=0.005)
         self.assertAlmostEqual(tb.tok_weighted({(0, 0): {"n": 300, "tps": 150.0, "sec": 2.0}}), 150.0)
+
+
+class StreamStub(BaseHTTPRequestHandler):
+    """a streamed chat completion of TOKENS content chunks, DELAY s apart, then the timings chunk (predicted_n)"""
+    TOKENS, DELAY = 6, 0.02
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for _ in range(self.TOKENS):
+            time.sleep(self.DELAY)
+            self.wfile.write(b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n')
+            self.wfile.flush()
+        self.wfile.write(b'data: {"choices": [{"delta": {}}], "timings": {"predicted_n": %d}}\n\ndata: [DONE]\n\n' % self.TOKENS)
+
+
+class ParallelClientTests(unittest.TestCase):
+    def test_the_span_rate_divides_all_tokens_by_the_concurrent_span(self) -> None:
+        pc = load("bench/suite/parallel_client.py", "parallel_client")
+        # (tokens, decode s, first token s, chunk times, end): decoding 10.0-12.0 and 10.5-11.5
+        rate, s = pc.span([(100, 2.0, 0.5, [], 12.0), (50, 1.0, 0.7, [], 11.5)])
+        self.assertEqual((rate, s), (75.0, 2.0))  # (the total decode, open-jet's sum of the rates: 50 + 50 = 100)
+
+    def test_the_totals_carry_the_span_rate_and_the_summary_shows_it(self) -> None:
+        pc = load("bench/suite/parallel_client.py", "parallel_client")
+        sm = load("bench/suite/summarize.py", "suite_summarize")
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), StreamStub)  # (a port of the system's choosing)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                out = os.path.join(d, "parallel.jsonl")
+                argv = ["parallel_client.py", "--url", f"http://127.0.0.1:{srv.server_address[1]}", "--label", "stub",
+                        "--out", out, "--n", "2", "--tests", "short", "--gpu", "none"]
+                with unittest.mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as printed:
+                    pc.main()
+                with open(out, encoding="utf-8") as f:
+                    recs = [json.loads(ln) for ln in f]
+                with unittest.mock.patch.object(sys, "argv", ["summarize.py", out]), \
+                        contextlib.redirect_stdout(io.StringIO()) as table:
+                    sm.main()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertIn("over the span", printed.getvalue())
+        totals = [r for r in recs if r["test"] == "short_total"]
+        self.assertEqual(len(totals), 2)
+        for t in totals:
+            reqs = [r for r in recs if r["test"] == "short" and r["rep"] == t["rep"]]
+            self.assertEqual(len(reqs), 2)
+            # the span holds every request's decode; the rate is all their tokens over it
+            self.assertGreaterEqual(t["span_s"] + 0.002, max(r["decode_s"] for r in reqs))
+            want = sum(r["tokens"] for r in reqs) / t["span_s"]
+            self.assertAlmostEqual(t["span_tps"], want, delta=0.01 * want)  # (span_s is rounded to 1 ms)
+            self.assertAlmostEqual(t["tps"], sum(r["tps"] for r in reqs), delta=0.2)
+        self.assertIn("| short prompts, total decode, 2 at once (tok/s) |", table.getvalue())
+        self.assertIn("| short prompts, tokens over the concurrent span, 2 at once (tok/s) |", table.getvalue())
 
 
 class SuiteQuestionTests(unittest.TestCase):

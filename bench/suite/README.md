@@ -158,7 +158,9 @@ the question totals and the full-context table, and writes them as JSON with `--
   conversation of the speed step.
 - **Preset D's long-context decode rows** are not like-for-like with q8_0's: the replies differ from 2,048 tokens on,
   and with them the share of accepted drafts (see BENCHMARKS.md).
-- **Parallel agents.** Totals are the sums of the per-request decode rates; the short test runs twice and the table
+- **Parallel agents.** Totals are the sums of the per-request decode rates (open-jet's metric); beside them, the
+  requests' tokens over the concurrent span (the first request's first content chunk to the last request's end), which
+  also counts the time a request waits for the others to start or finish. The short test runs twice and the table
   shows the better pass. The ctx test's first tokens show whether the server kept each conversation (a server that keeps
   four 23k-token conversations answers each in a fraction of a second). In the stagger test the other request's rate
   counts its streamed chunks while the long prompt is processed, as open-jet's script does: one chunk per token on
