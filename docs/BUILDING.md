@@ -293,10 +293,13 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   chunk runs whole or in pieces; `pk_attn2`, the prefill attention of `MK_ATTN_S8=0` and of the fp16 cache, and the
   `MK_ATTN_S8=2` form against the same reference; its `HASH` lines let `scripts/gate.sh --ref` compare its outputs
   with the reference build's. Each exits 1 on a failure.
-- **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
-  3.11 and 3.12). A test whose tool is missing skips (ffmpeg, numpy, a C++ compiler, the `openai` / `anthropic` SDKs,
-  a POSIX shell for the scripts' stubs); the CI installs them all and sets `MK_TESTS_NO_SKIP=1`, under which a skip
-  fails (`tests/conftest.py`). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
+- **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Linux with
+  Python 3.10 to 3.14 and on Windows with 3.12). A test whose tool is missing skips (ffmpeg, numpy, a C++ compiler, the
+  `openai` / `anthropic` SDKs, a POSIX shell for the scripts' stubs); the Linux CI installs them all and sets
+  `MK_TESTS_NO_SKIP=1`, under which a skip fails (`tests/conftest.py`). On Windows the tests that need a POSIX shell
+  or file system, a pseudo-terminal, `select.poll` or ffmpeg skip (each skip's reason is in the log), and the job first
+  parses `build.ps1` and `scripts\package_release.ps1` in Windows PowerShell 5.1 and PowerShell 7. With the GGUF
+  parser's check that is all the CI runs: nothing there touches a GPU.
 - **Weight layouts:** `tests/test_quant_layouts.py` (in the same run; it needs numpy and a C++ compiler on PATH, else it
   skips, all but the check that the transcribed kernel functions are unchanged) checks the eight weight types without a
   GPU: the loader's repacks and the wv re-layout, compiled from `loader.cu` / `wv_host.cuh` themselves, and numpy

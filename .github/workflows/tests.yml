@@ -11,9 +11,10 @@ permissions:
 jobs:
   server:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # (a hang is a failure: not GitHub's 6 h limit)
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -29,6 +30,41 @@ jobs:
       - run: python -m pytest -q -rs tests
         env:
           MK_TESTS_NO_SKIP: "1"
+
+  # the suite on Windows: serve.bat's runs, the Windows paths, the C++ harnesses with the runner's MinGW g++; without
+  # MK_TESTS_NO_SKIP, since the tests that need a POSIX shell or ffmpeg skip here (each skip's reason in the log)
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30  # (a hang is a failure: not GitHub's 6 h limit)
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      # build.ps1 and the package script parse in Windows PowerShell 5.1, which runs them, and in PowerShell 7: a syntax
+      # error fails here and not on the build machine
+      - name: PowerShell 5.1 parse
+        shell: powershell
+        run: |
+          $errs = @(foreach ($f in "build.ps1", "scripts\package_release.ps1") {
+              $e = $null
+              $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $f), [ref] $null, [ref] $e)
+              foreach ($x in $e) { "${f}:$($x.Extent.StartLineNumber): $($x.Message)" }
+          })
+          if ($errs.Count) { $errs | ForEach-Object { Write-Host $_ }; throw "parse errors (PowerShell $($PSVersionTable.PSVersion))" }
+      - name: PowerShell 7 parse
+        shell: pwsh
+        run: |
+          $errs = @(foreach ($f in "build.ps1", "scripts\package_release.ps1") {
+              $e = $null
+              $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $f), [ref] $null, [ref] $e)
+              foreach ($x in $e) { "${f}:$($x.Extent.StartLineNumber): $($x.Message)" }
+          })
+          if ($errs.Count) { $errs | ForEach-Object { Write-Host $_ }; throw "parse errors (PowerShell $($PSVersionTable.PSVersion))" }
+      - run: pip install -r requirements.txt pytest openai anthropic numpy
+      - run: python -m pytest -q -rs tests
 
   # the GGUF parser (gguf.h) on malformed files under ASan / UBSan: g++ only (no CUDA; the Makefile's ARCH is sm_86
   # without nvidia-smi and this target does not use it)
