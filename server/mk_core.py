@@ -27,6 +27,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
     video_ok = False  # video input works in this process (mmproj loaded, frame-pair encoder, ffmpeg): /props
     img_spans = ()  # the images of the engine's sequence: (pos, n, key); replaced, never mutated
     stop_word = None  # the stop string that ended the last reply (None: it ended otherwise)
+    context_full = False  # the last reply was cut by the context (finish "length", not by its max_tokens)
     last_prompt = (0, 0)  # the running request's prompt: (tokens, reused tokens), once it is processed
     reasoning_tokens = 0  # the last reply's tokens generated inside its thinking (a Response's reasoning_tokens)
     answer_tokens = 0  # the running (or last) reply's tokens of its answer (not thinking, not a tool call)
@@ -52,6 +53,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
     # takes the mark back if the reply's answer is shorter than a summary's (None: no such mark)
     debris = None
     asst_marker = ()  # the tokens of "<|im_start|>assistant": where a prompt's first reply starts (Server.first_reply)
+    control_ids = frozenset()  # the vocabulary's control tokens: their text stays out of replies (Server._generate)
     # (parked, bytes in use, bytes allocated, their token counts, how many are side requests' own, how many have low
     # priority): /metrics and /props read it
     store_gauge = (0, 0, 0, (), 0, 0)
@@ -94,6 +96,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
         # (fits_text: a token stands for at most this many bytes of a prompt's text; the tests' fake engines: no check)
         self.token_bytes = self.eng.longest_piece() if hasattr(self.eng, "longest_piece") else 0
         self.setup_specials(args)
+        self.control_ids = frozenset(self.eng.controls().values())
         im = self.eng.tokenize("<|im_start|>")
         self.im_start = im[0] if len(im) == 1 else None  # checkpoint at the start of the generation prompt
         if self.im_start is not None:
@@ -268,6 +271,7 @@ class SlotServer(Server):
     one sequence (side requests, parked conversations, pinned checkpoints) are off."""
 
     stop_word = PerRequest()
+    context_full = PerRequest()
     last_prompt = PerRequest()
     reasoning_tokens = PerRequest()
     answer_tokens = PerRequest()

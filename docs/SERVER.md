@@ -575,8 +575,10 @@ them; the request is translated to a chat request, as llama-server does.
   `container` are accepted with a one-time console warning (clients send some of them on every request): a
   structured-output request gets plain text here, where `response_format` on the chat route is a 400.
 - **Replies:** content blocks `thinking` (with an empty signature), `text` and `tool_use` (parsed `input`);
-  `stop_reason` `end_turn`, `max_tokens`, `stop_sequence` (with `stop_sequence`) or `tool_use`; `usage` with
-  `input_tokens` (prefilled), `cache_read_input_tokens` (reused from the cache) and `output_tokens`.
+  `stop_reason` `end_turn`, `max_tokens`, `model_context_window_exceeded` (the reply reached the end of the context
+  before its `max_tokens`, as Anthropic's API reports it; the OpenAI routes say "length" for both), `stop_sequence`
+  (with `stop_sequence`) or `tool_use`; `usage` with `input_tokens` (prefilled), `cache_read_input_tokens` (reused from
+  the cache) and `output_tokens`.
 - **Streams:** `message_start`, `ping`, `content_block_start` / `content_block_delta` (`thinking_delta`, `text_delta`,
   and `input_json_delta` pieces of each tool call's input as it is generated) / `content_block_stop`, `message_delta`,
   `message_stop`; an error after the start is an `error` event.
@@ -648,14 +650,23 @@ Streams follow each API's event format (above). Tool calls are parsed as the mod
   contains it, as llama.cpp's parser reads it). A call counts only with both closing tags (`</function>`,
   `</tool_call>`): one cut by `max_tokens` or a stop string, or left open at the end of the reply, is returned as text
   at the end of `content`. Complete calls before it are still returned; `finish_reason` is "length" after `max_tokens`,
-  else "tool_calls" after complete calls and "stop" without them.
+  and also when the reply has complete calls and a call that was started (its function name written) and never
+  completed, however the reply ended (the end of generation or a stop string inside it, or a new `<tool_call>` before
+  its closing tags), so a client that runs the complete calls sees that the reply is cut (Anthropic `max_tokens`,
+  Responses `incomplete`); else "tool_calls" after complete calls and "stop" without them.
+- A parameter's value is typed by the JSON types its schema allows, as llama.cpp's qwen3-coder parser types it
+  (`type`, a type list, `anyOf` / `oneOf`, `allOf`, `enum`, `const`, a `$ref` into the tool's `parameters`; a parameter
+  without a schema, or one llama.cpp cannot read: any type): only a string, the text (an `Optional[str]` value `1234`
+  stays `"1234"`); no string, JSON (the text when it is not JSON); a string or others, JSON only when the whole value
+  is one of the others (an object, an array, a number, `true` / `false`, `null`; so `null` becomes null where the
+  schema allows it), else the text. `NaN` and `Infinity` are not JSON: text.
 - Streams send each call as it is generated, as OpenAI and llama-server do: a `delta.tool_calls` entry with `index`,
   `id`, `type` and `function.name` (`arguments` "") once the function name is complete, then entries with `index` and
-  pieces of `function.arguments`. A string parameter's value goes out as it is generated (JSON-escaped); other values
-  (schema type not "string"; without a type, a value that starts like JSON) whole at their end, decoded as in the
-  non-streamed reply; the closing brace comes with the call's closing tags. The pieces of a complete call add up to the
-  non-streamed reply's `arguments` byte for byte (a parameter the model gives twice: both values are sent, and a JSON
-  parser keeps the last, as the reply does).
+  pieces of `function.arguments`. A string value goes out as it is generated (JSON-escaped), other values whole at
+  their end, decoded as in the non-streamed reply (a value that may be a string or another type: at its end, unless
+  its first character already rules the others out); the closing brace comes with the call's closing tags. The pieces
+  of a complete call add up to the non-streamed reply's `arguments` byte for byte (a parameter the model gives twice:
+  both values are sent, and a JSON parser keeps the last, as the reply does).
 - A call the stream started that is then cut (`max_tokens`, a stop string) or left open keeps arguments that are not
   valid JSON, its markup is not repeated as `content`, and `finish_reason` is "length" / "stop" as without streaming.
   A client should check `finish_reason` / `stop_reason` before it runs a call: an SDK that parses partial JSON
@@ -677,7 +688,7 @@ Qwen3.8 thinks before it answers unless told not to. The controls, strongest fir
 | `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given (a top-level `reasoning_effort` level replaces theirs: below); `enable_thinking` is `true`, `false` or `null` (another value, such as `"false"` or `0`, is a 400 naming the field: llama-server refuses a string, and the template would read either as thinking on without the effort's instruction) |
 | Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled` or absent: off |
 | `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | a level wins over `chat_template_kwargs`' `reasoning_effort`, as in llama-server v1.0.0; `none` turns thinking off (unless `chat_template_kwargs` turn it on), as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; `high` = `xhigh` under a template that refuses `high` and takes `xhigh` (Qwen's original template; checked once at load), with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one ([Chat template](#chat-template)) |
-| Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them |
+| Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. `/think` and `/no_think` count as a word of their own, at the text's start or after whitespace (`please /think` switches; a path or URL ending in `src/think`, `./no_think` or `http://x/think` does not), with only whitespace after them. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them |
 | `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others, and an `enable_thinking` that is not `true` / `false` / `null`, are refused at startup) |
 | nothing | the template's default: Unsloth's Qwen3.8 template thinks, at `xhigh`, its highest effort (it knows `low`, `medium` and `xhigh`, and reads `high` as `xhigh`) |
 
@@ -691,7 +702,8 @@ stream sends it in `content` only, as llama-server). `/v1/messages` replies keep
 `stop` (a string or a list; at most 64 strings of at most 1,024 characters; empty ones are dropped). As in
 llama-server they are matched on the whole generated text, reasoning and tool-call markup included: the reply ends
 before the first stop string to complete, token by token (a shorter one that completes first wins over a longer one
-that started earlier), with `finish_reason` "stop" ("tool_calls" when complete calls came before it). A stream
+that started earlier), with `finish_reason` "stop" ("tool_calls" when complete calls came before it, "length" when it
+also cut a call started after them: [Streaming and tool calls](#streaming-and-tool-calls)). A stream
 holds back text that could be the start of a stop string until the next token decides it. Tokens the engine accepted in
 the same cycle after the stop (MTP drafts) are dropped; the next request continues from the reply that was sent (the
 reuse finds the divergence, as after `max_tokens`).
@@ -1147,8 +1159,11 @@ another client's, as with llama-server.
   - Prompts without such text in their content get the same token ids as with `parse` (checked on 237 requests: the
     test suite's, the repro and API test requests, Claude Code's and OpenCode-shaped agent sessions of 10-25k tokens).
     Assistant turns are content too: a reply that quoted `<|im_end|>` as text comes back as the same text tokens, so
-    exact reuse keeps it; only a control token the model emitted mid-reply (none of the end-of-turn ones: those end the
-    reply) would re-prefill from there.
+    exact reuse keeps it. A control token the model generates mid-reply that does not end it (`<|im_start|>`,
+    `<|vision_pad|>`, ...; the end-of-turn ones end the reply) has no text in the reply (content, reasoning, tool-call
+    arguments), as in llama-server without `--special`; it still counts as a generated token, stop strings still match
+    its text (llama-server's do not), and the console names it. The next turn's prompt then lacks it and re-prefills
+    from there.
 - **Bodies that are not read:** only the bodies of POSTs to the server's routes are read. Any other request with a body
   (a `Content-Length` other than 0, or a `Transfer-Encoding`), e.g. a `GET`, or a POST to another path (404, or 501 for
   llama-server's routes this server lacks, answered before a byte of the body is read or charged to

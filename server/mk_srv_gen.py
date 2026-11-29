@@ -139,10 +139,11 @@ class GenerateMixin:
         if limit <= 0:
             raise ContextOverflow(len(toks), self.args.ctx)
         max_new = limit if max_new <= 0 else min(max_new, limit)
+        by_ctx = not 0 < asked <= limit  # (the context, not max_tokens, is the reply's limit)
         # tool_choice "none": the tools stay in the prompt, calls are not parsed (returned as text), as llama-server does
         tools = (body.get("tools") or []) if body.get("tool_choice") != "none" else []
         stopper = StopMatcher(stop_strings(body.get("stop")))
-        self.stop_word = None
+        self.stop_word, self.context_full = None, False
         samp = self.sampling(body)
         rid = self.rid
         route, model, t_req = self.req
@@ -210,6 +211,9 @@ class GenerateMixin:
         phase = {"thinking": 0, "answer": 0, "tool call": 0}  # generated tokens by the part of the reply they are in
         steps = stepped = 0  # engine cycles, the tokens they produced
         live, shown = CON.tty(), time.monotonic()
+        # control tokens the model generates that do not end the reply (<|im_start|>, <|vision_pad|>, ...): their text
+        # stays out of the reply, as llama-server's without --special, and stop strings still match it
+        ctl, hidden = self.control_ids, []
         while n_gen < max_new and not aborted:
             if not pending:
                 if gone():  # once per engine cycle: a closed connection stops the GPU work here
@@ -232,8 +236,13 @@ class GenerateMixin:
                 break
             mode0 = parser.mode
             self.tick = self.tick[:3] + (n_gen,)
-            piece = dec.decode(self.eng.piece(t))
-            for kind, delta in parser.feed(stopper.feed(piece)):
+            control = t in ctl
+            if control:  # (decoded apart from the decoder, which may hold a character's first bytes)
+                hidden.append(t)
+                piece = self.eng.piece(t).decode(errors="replace")
+            else:
+                piece = dec.decode(self.eng.piece(t))
+            for kind, delta in parser.feed(stopper.feed(piece, hidden=control)):
                 if emit(kind, delta) is False:
                     aborted = True
                     break
@@ -255,6 +264,9 @@ class GenerateMixin:
         for kind, delta in parser.feed(stopper.feed("", final=True), final=True):
             emit(kind, delta)
         self.stop_word = stopper.word
+        # a reply cut by the context: at the context's limit when it is below max_tokens, or at an engine cycle with no
+        # room left (the loop's other exit before max_new); "length", Anthropic's model_context_window_exceeded
+        full = finish == "length" and not timed_out and (by_ctx or n_gen < max_new)
         self.reasoning_tokens, self.answer_tokens = phase["thinking"], phase["answer"]
         calls = parser.calls
         if body.get("parallel_tool_calls") is False:
@@ -263,6 +275,10 @@ class GenerateMixin:
                 log(f"#{rid} dropped {plural(len(parser.calls) - 1, 'complete tool call')} after the first "
                     "(parallel_tool_calls false)")
         rest = parser.unparsed()
+        if hidden:  # (shown here, kept out of the reply)
+            names = sorted({self.eng.piece(t).decode(errors="replace") for t in hidden})
+            log(f"#{rid} left {plural(len(hidden), 'control token')} the model generated out of the reply's text: "
+                f"{', '.join(names[:8])}{', ...' if len(names) > 8 else ''}")
         lost = parser.stray()
         if lost:  # (Qwen's template tells the model not to write after a call: rare, but never silent)
             log(f"#{rid} dropped {sum(map(len, lost)):,} chars of text the model wrote between or after its tool calls "
@@ -271,9 +287,13 @@ class GenerateMixin:
         if shown:
             emit("content", shown)
         # a call cut by max_tokens is text (a stream's client has it as a call it started, arguments incomplete), and the
-        # reply ends with "length" (complete calls before it are still sent)
+        # reply ends with "length" (complete calls before it are still sent); so does one with complete calls and a call
+        # that was started and never completed, however it ended: a client that runs the complete ones sees the cut
+        broke = False
         if calls and not (rest and finish == "length"):
-            finish = "tool_calls"
+            broke = parser.broken > 0
+            finish = "length" if broke else "tool_calls"
+        self.context_full = full and finish == "length"
         t2 = time.time()
         dt = max(t2 - t1, 1e-9)
         # (one token is the prefill's: no decode rate)
@@ -288,6 +308,8 @@ class GenerateMixin:
         if ph:
             parts.append(ph)
         parts.append(f"finish {finish}" + (f" ({plural(len(calls), 'call')})" if calls else "")
+                     + (" (the context is full)" if self.context_full else "")
+                     + (f" ({plural(parser.broken, 'started call')} not completed)" if broke else "")
                      + (f" (stop string; {dropped} tok of the cycle dropped)" if stopper.word is not None else "")
                      + (f" (t_max_predict_ms; {dropped} tok of the cycle dropped)" if timed_out else ""))
         if t_req:

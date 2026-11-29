@@ -117,6 +117,69 @@ class ToolCallParserTests(unittest.TestCase):
         self.assertIn(', "mode": 12345', frags)  # (the integer whole, at its end)
         self.assertEqual(frags[-1], "}")
 
+    def test_schema_types(self) -> None:
+        """the JSON types a parameter's schema allows, as llama.cpp's common_chat_schema reads them"""
+        mk = self.mk
+        S, N, B, I, F, A, O = mk.T_STRING, mk.T_NULL, mk.T_BOOL, mk.T_INT, mk.T_NUMBER, mk.T_ARRAY, mk.T_OBJECT
+        root = {"$defs": {"Mode": {"enum": ["r", "w"]}, "Pt": {"type": "object"},
+                          "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"type": "null"}]}}, "items": [{"type": "string"}]}
+        deep = {"type": "string"}
+        for _ in range(200):
+            deep = {"anyOf": [deep]}
+        cases = [({"type": "string"}, S), ({"type": ["string", "null"]}, S | N),
+                 ({"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}, S | N),  # (Pydantic Optional[str])
+                 ({"oneOf": [{"type": "integer"}, {"type": "string"}], "anyOf": [{"type": "null"}]}, I | S),
+                 ({"enum": ["1", "2"]}, S), ({"enum": [1, "a", None, 1.5]}, I | S | N | F), ({"const": True}, B),
+                 ({"type": "string", "enum": [None]}, N), ({"type": ["string", "null"], "const": 5}, I),
+                 ({"$ref": "#/$defs/Mode"}, S), ({"$ref": "#/$defs/Pt"}, O), ({"$ref": "#/items/0"}, S),
+                 ({"$ref": "#/$defs/Loop"}, N), ({"$ref": "#/$defs/None"}, mk.T_ANY), ({"$ref": "other.json#/x"}, mk.T_ANY),
+                 ({"allOf": [{"type": ["string", "integer"]}, {"type": ["integer", "null"]}]}, I),
+                 ({"type": "string", "allOf": [{"enum": ["a", 1]}]}, S | I), ({"type": "number"}, F | I),
+                 ({"type": "object", "allOf": [{"type": "array"}]}, A),
+                 ({"properties": {}, "allOf": [{"type": "string"}]}, O), ({"additionalProperties": {}}, O),
+                 ({"additionalProperties": True}, mk.T_ANY), ({"items": {}}, A), ({"pattern": "x"}, S),
+                 ({"format": "date-time"}, S), ({"format": "email"}, mk.T_ANY), ({}, mk.T_ANY),
+                 ({"description": "d"}, mk.T_ANY), ({"type": ""}, mk.T_ANY), ({"type": None}, mk.T_ANY),
+                 # (what llama.cpp's builder refuses: any type here)
+                 ({"type": "file"}, mk.T_ANY), ({"type": []}, mk.T_ANY), ({"type": 5}, mk.T_ANY), (True, mk.T_ANY),
+                 ({"anyOf": []}, mk.T_ANY), ({"enum": []}, mk.T_ANY), ({"format": 5}, mk.T_ANY), (deep, mk.T_ANY)]
+        for schema, want in cases:
+            self.assertEqual(mk.schema_types(schema, root), want, schema)
+
+    def test_values_are_typed_by_the_schema(self) -> None:
+        """as llama.cpp's qwen3-coder parser: only string -> the text; no string -> JSON (the text when it is not
+        JSON); string and others -> JSON only when the whole value is one of the others; no schema: any type"""
+        tools = [{"type": "function", "function": {"name": "t", "parameters": {"type": "object", "properties": {
+            "os": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "sn": {"type": ["string", "null"]},
+            "si": {"type": ["integer", "string"]}, "e": {"enum": ["1", "2"]}, "i": {"type": "integer"}, "any": {},
+            "pt": {"$ref": "#/$defs/Pt"}}, "$defs": {"Pt": {"type": "object"}}}}}]
+        cases = [("os", "1234", "1234"), ("os", "null", None), ("os", "true", "true"), ("os", "[1]", "[1]"),
+                 ("sn", "42", "42"), ("sn", "null", None), ("sn", "nullish", "nullish"),
+                 ("si", "42", 42), ("si", "1.5", 1.5), ("si", "-3e2", -300.0), ("si", "abc", "abc"), ("si", "true", "true"),
+                 ("si", "[1]", "[1]"), ("si", " 42", " 42"), ("si", "42 ", "42 "), ("si", "42\n", "42\n"),
+                 ("si", '"42"', '"42"'), ("si", "", ""), ("e", "1", "1"),
+                 ("i", "7", 7), ("i", " 7", 7), ("i", "x", "x"), ("i", "NaN", "NaN"), ("i", "-Infinity", "-Infinity"),
+                 ("any", "12", 12), ("any", "true", True), ("any", "null", None), ("any", '{"a": [1]}', {"a": [1]}),
+                 ("any", "text", "text"), ("any", '"q"', '"q"'), ("any", " 12", " 12"), ("any", "-Infinity", "-Infinity"),
+                 ("zz", "5", 5), ("zz", "five", "five"), ("pt", '{"x": 1}', {"x": 1})]
+        for key, value, want in cases:
+            text = _call("t", **{key: value})
+            whole = self.mk.ToolCallParser(tools)
+            whole.feed(text, final=True)
+            got = json.loads(whole.calls[0]["function"]["arguments"], parse_constant=self.fail)  # (no NaN / Infinity)
+            self.assertEqual(got, {key: want}, (key, value))
+            self.assertIs(type(got[key]), type(want), (key, value))
+            for n in (1, 2, 5):  # (a stream's pieces add up to the same arguments)
+                p, evs = self._events(text, tools, n)
+                self.assertEqual("".join(ev[2] for ev in evs if ev[0] == "args"), whole.calls[0]["function"]["arguments"])
+        # a value that may still be one of the other types goes out at its end; one whose first character rules them
+        # out, as it is generated
+        for key, value, streamed in (("os", "hello world", True), ("os", "nullable " * 8, False), ("si", "1" * 40 + "x", False),
+                                     ("any", "plain text", True)):
+            _, evs = self._events(_call("t", **{key: value}), tools, 2)
+            frags = [ev[2] for ev in evs if ev[0] == "args"]
+            self.assertEqual(len(frags) > 4, streamed, (value, frags))
+
 
 class ToolCallStreamTests(_HttpCase):
     """the stream's tool calls as they are generated, == the non-streamed reply's"""
@@ -618,6 +681,55 @@ class ContextOverflowTests(_HttpCase):
         self.assertEqual((status, err["type"], err["n_ctx"]), (400, "exceed_context_size_error", 48))
         self.assertTrue(err["message"].startswith(f"request (at least {err['n_prompt_tokens']} tokens)"), err)
         self.assertLess(len(lib.freed) + len(lib.live), 8)  # (stopped decoding images)
+
+    def _stop(self, http_, path, body):
+        """(finish_reason or stop_reason, output tokens) of a reply, streamed or not"""
+        status, data = _post(http_.port, path, body)
+        self.assertEqual(status, 200, data)
+        if body.get("stream"):
+            evs = [json.loads(ln[6:]) for ln in data.decode().split("\n") if ln.startswith("data: {")]
+            if path == "/v1/messages":
+                d = next(e for e in evs if e["type"] == "message_delta")
+                return d["delta"]["stop_reason"], d["usage"]["output_tokens"]
+            return [c["finish_reason"] for e in evs for c in e.get("choices") or [] if c["finish_reason"]][-1], None
+        o = json.loads(data)
+        if path == "/v1/messages":
+            return o["stop_reason"], o["usage"]["output_tokens"]
+        return o["choices"][0]["finish_reason"], o["usage"]["completion_tokens"]
+
+    def test_a_reply_cut_by_the_context(self) -> None:
+        """the context ends the reply before its max_tokens: /v1/messages says model_context_window_exceeded (streamed
+        and not); max_tokens reached first, or at the same token: max_tokens; the OpenAI routes say length either way"""
+        srv, http_ = self.serve(_ScriptEngine([], eog=False), ctx=100)  # (filler tokens, no end)
+        msgs = [{"role": "user", "content": "hi"}]
+        room = 100 - len(srv.render(self.mk.anthropic_to_chat({"messages": msgs}))[0]) - self.mk.ContextOverflow.RESERVE
+        for stream in (False, True):
+            for extra, want in (({"max_tokens": room + 50}, ("model_context_window_exceeded", room)),
+                                ({}, ("model_context_window_exceeded", room)),  # (Anthropic's default 4096)
+                                ({"max_tokens": room}, ("max_tokens", room)),
+                                ({"max_tokens": room - 1}, ("max_tokens", room - 1))):
+                body = {"messages": msgs, "stream": stream, **extra}
+                self.assertEqual(self._stop(http_, "/v1/messages", body), want, (stream, extra))
+            for extra in ({"max_tokens": 500}, {}, {"max_tokens": 3}):
+                body = {"messages": msgs, "stream": stream, **extra}
+                self.assertEqual(self._stop(http_, "/v1/chat/completions", body)[0], "length", (stream, extra))
+
+    def test_an_engine_cycle_with_no_room_is_the_context(self) -> None:
+        class Full(_ScriptEngine):  # (the engine's cycle gives nothing: its context, or its slot's, is full)
+            def prefill(self, *a, **kw):
+                self.cycles = 0
+                return super().prefill(*a, **kw)
+
+            def step(self):
+                return [] if self.cycles >= 2 else super().step()
+        srv, http_ = self.serve(Full([], eog=False))
+        msgs = [{"role": "user", "content": "hi"}]
+        for stream in (False, True):
+            body = {"messages": msgs, "stream": stream, "max_tokens": 10}
+            self.assertEqual(self._stop(http_, "/v1/messages", body), ("model_context_window_exceeded", 5), stream)
+            self.assertEqual(self._stop(http_, "/v1/chat/completions", body)[0], "length", stream)
+            body["max_tokens"] = 5  # (max_tokens reached at the same token)
+            self.assertEqual(self._stop(http_, "/v1/messages", body), ("max_tokens", 5), stream)
 
 
 THINK = TEMPLATE.replace("assistant\n{% endif %}", "assistant\n{% if enable_thinking %}<think>\n{% endif %}{% endif %}")
