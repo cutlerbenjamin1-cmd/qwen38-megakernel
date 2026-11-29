@@ -113,6 +113,7 @@ class InfoMixin:
                             "pinned": bool(g(a, "ck_pin") and g(e, "ck_pins", False)),
                             "slots": self.env_number("MK_CK_SLOTS", 8)},
             "keep_warm_s": self.warm_s, "prefill_cancel": bool(g(e, "_cancel", False)),
+            "pinned_host_mib": g(e, "pinned_mib", lambda: None)(),  # (page-locked host memory now; None: an older library)
             "host_cache": None if self.parked is None else {
                 "budget_mib": self.store_mib, "side_max": g(a, "side_max"), "park_mib": g(a, "park_mib"),
                 "park_min": g(a, "park_min"), "park_checkpoints": g(a, "park_cks"), "parked": self.store_gauge[0],

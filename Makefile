@@ -107,7 +107,7 @@ build/mk_build_info.h: FORCE
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # engine + tokenizer as a shared library with a C API (capi.cpp), used by server/mk_server.py
-libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp qwen38_mk.h build/mk_build_info.h
+libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp qwen38_mk.h qwen38_mk_c.h host_pin.h build/mk_build_info.h
 	$(NVCC) -O3 -std=c++17 $(LINKARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp qwen38_mk.o $(HOST_OBJ) \
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
 

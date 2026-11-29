@@ -1,0 +1,180 @@
+/* The C API of libqwen38mk.so / qwen38mk.dll (capi.cpp): the engine (MKEngine, qwen38_mk.h) and libllama's tokenizer
+ * behind an opaque handle, for C callers and ctypes (server/mk_engine.py). Every export is declared here with its exact
+ * signature; capi.cpp includes this header, so a definition that differs from its declaration does not compile.
+ *
+ * Version: mk_api_version() returns QWEN38_MK_API_VERSION of the header the library was built with. It changes when an
+ * export changes its signature or meaning or is removed; a new export leaves it as it is (a caller looks a newer name
+ * up, e.g. with dlsym / GetProcAddress, as mk_engine.py does with hasattr). The server refuses a library of another
+ * version; a library without mk_api_version (older than it) is served with what its exports offer.
+ *
+ * Device: the engine runs on device 0 of the process (the C API selects no device): choose the GPU with
+ * CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=1 for the second one).
+ *
+ * Errors: a call that fails returns the value its comment names (mostly -1, NULL, INT_MIN for the tokenizer) and
+ * mk_last_error() says why (per thread). A CUDA error inside a call that runs the engine's own sequence resets that
+ * sequence (the next prompt is prefilled in full); a slot call fails its slots instead (mk_slots_open2). Nothing throws
+ * across the API. */
+#ifndef QWEN38_MK_C_H
+#define QWEN38_MK_C_H
+
+#define QWEN38_MK_API_VERSION 1
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* QWEN38_MK_API_VERSION of the library's build */
+int mk_api_version(void);
+/* why the last failed call of this thread failed */
+const char * mk_last_error(void);
+
+/* ---- the engine ---- */
+/* loads the model (ctx positions of KV cache, n_draft MTP drafts per cycle, draft_vocab: a file of int32 token ids or
+ * NULL, kv_mode: 0 fp16, 1 q8_0, -1 auto); NULL on failure. mtp: the MTP layer's source, NULL / "" the model file (or
+ * MK_NO_MTP / MK_MTP), a GGUF path, "none" (MKEngine's constructor) */
+void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_vocab, int kv_mode, const char * mtp);
+void * mk_new(const char * model, int ctx, int n_draft, const char * draft_vocab, int kv_mode);
+/* open-jet's form: kv_ctx > 0 is the engine's own sequence's positions (parallel slots hold their own) */
+void * mk_new2(const char * model, int ctx, int n_draft, const char * draft_vocab, int kv_mode, int kv_ctx);
+/* frees the handle (NULL: nothing, as free(NULL)) */
+void mk_free(void * hp);
+/* 1: the engine has an MTP layer (drafting), 0: plain decoding (depth 0) */
+int mk_has_mtp(void * hp);
+/* 1 if the engine runs MK_EXACT (exact reuse) */
+int mk_exact(void * hp);
+/* the library's build as JSON: commit, flags (MKFLAGS), cuda, maxd (a number: the most tokens of one decode verify pass,
+ * 8 or 16), arch (when nvcc says) */
+const char * mk_build_info(void);
+
+/* ---- the tokenizer ---- */
+/* the GGUF's chat template: its length, up to cap bytes copied (-1: none) */
+int mk_chat_template(void * hp, char * buf, int cap);
+/* text -> token ids, special tokens parsed: the count (negative: -needed; INT_MIN: error) */
+int mk_tokenize(void * hp, const char * text, int len, int * out, int cap);
+/* mk_tokenize with llama_tokenize's add_special / parse_special */
+int mk_tokenize2(void * hp, const char * text, int len, int * out, int cap, int add_special, int parse_special);
+/* a token's llama_token_attr bits (-1: an id outside the vocabulary) */
+int mk_token_attr(void * hp, int tok);
+/* a token's bytes: the count (negative: -needed; INT_MIN: an id outside the vocabulary) */
+int mk_piece(void * hp, int tok, char * buf, int cap);
+int mk_is_eog(void * hp, int tok);
+/* the vocabulary's size */
+int mk_n_vocab(void * hp);
+/* the width of an image row (the model's embedding size) */
+int mk_n_embd(void);
+
+/* ---- the engine's own sequence ---- */
+/* temp 0: greedy; else llama.cpp's order top_k (1..32), top_p, min_p, temperature */
+int mk_set_sampling(void * hp, float temp, float top_p, int top_k, float min_p, unsigned long long seed);
+/* presence / frequency penalty of the engine's own sequence (never the slots) */
+int mk_set_penalty(void * hp, float presence, float frequency);
+/* the draft-depth policy "key=value,..." ("" or NULL: the default) */
+int mk_set_policy(void * hp, const char * spec);
+/* appends tokens to the sequence: the first generated token (negative: error; -2: mk_cancel stopped it) */
+int mk_prefill(void * hp, const int * toks, int n);
+/* mk_prefill with the rewind checkpoint at absolute position ck_at instead of the prompt's end */
+int mk_prefill_ck(void * hp, const int * toks, int n, int ck_at);
+/* mk_prefill with checkpoints at the absolute positions cks[0..ncks) (ck_exact: the one kept exact, or -1) */
+int mk_prefill_cks(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact);
+/* mk_prefill_cks with nimg images: image i covers positions pos[i] .. pos[i] + nx[i] * ny[i] - 1 with the rows embd[i]
+ * ([nx[i] * ny[i]][mk_n_embd()] fp32) */
+int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact, const int * pos,
+                   const int * nx, const int * ny, const float * const * embd, int nimg);
+/* on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary (-2), the sequence back
+ * at the newest checkpoint the call neither saved nor evicted; 0 clears it. A host flag: callable from any thread */
+int mk_cancel(void * hp, int on);
+/* the running prefill's progress: *done of the *total positions of its batched part (any thread) */
+void mk_prefill_progress(void * hp, int * done, int * total);
+/* one decode cycle: writes 1 .. n_draft + 1 tokens, returns the count (negative: error) */
+int mk_step(void * hp, int * out, int cap);
+void mk_reset(void * hp);
+/* drops emitted tokens beyond len positions */
+int mk_truncate(void * hp, int len);
+/* the sequence so far (up to cap tokens): its length */
+int mk_sequence(void * hp, int * out, int cap);
+/* positions folded into the recurrent state */
+int mk_committed(void * hp);
+/* the last checkpoint's position (-1: none); restoring it: 0, or -1 */
+int mk_checkpoint_pos(void * hp);
+int mk_rewind_to_checkpoint(void * hp);
+/* the checkpoints' positions (ascending, up to cap): their count */
+int mk_checkpoints(void * hp, int * out, int cap);
+/* restores the checkpoint at pos: 0, or -1 (none there) */
+int mk_rewind_to(void * hp, int pos);
+/* pins, for each position P of pos[0..n), the checkpoint at the last position in (P - 32, P]: how many were pinned */
+int mk_ck_pin(void * hp, const int * pos, int n);
+/* the pinned checkpoints' positions (ascending, up to cap): their count */
+int mk_ck_pinned(void * hp, int * out, int cap);
+/* test helper: 64-bit digests of the sequence state (up to cap words): their count */
+int mk_state_digest(void * hp, unsigned long long * out, int cap);
+
+/* ---- conversation state in host memory: side requests, parked conversations ---- */
+/* the host store's budget in bytes (0: off, the default) */
+int mk_store_budget(void * hp, long long bytes);
+/* allocates host-store chunks now until bytes are free (within the budget) */
+int mk_store_reserve(void * hp, long long bytes);
+/* out[0..9]: budget, allocated, used bytes, parked entries, the last side_end / park / unpark's bytes and microseconds,
+ * the side request's copy-out microseconds, bytes per KV token, the last side_end_park's bytes and microseconds; the
+ * count written (up to cap) */
+int mk_store_info(void * hp, long long * out, int cap);
+/* bytes per KV token, of the window rings, of the recurrent state, of one checkpoint */
+void mk_kv_sizes(void * hp, long long * per_token, long long * rings, long long * state, long long * checkpoint);
+/* 0 started, 1 no room in the host store (nothing changed), -1 error */
+int mk_side_begin(void * hp);
+/* 1 the kept sequence is back, 0 it was dropped (the store ran full; the engine is reset), -1 error */
+int mk_side_end(void * hp);
+/* mk_side_end with the side request's own conversation parked first: *id its entry (0: not parked) */
+int mk_side_end_park(void * hp, int max_checkpoints, int * id);
+/* right after mk_side_begin: continue parked conversation id: 0, 1 (no room: nothing changed), -1 (no such entry) */
+int mk_side_unpark(void * hp, int id);
+int mk_side_drop(void * hp);
+int mk_side_active(void * hp);
+/* parks a snapshot of the sequence: its id (> 0), 0 (empty sequence), -3 (no room in the store), -1 error */
+int mk_park(void * hp, int max_checkpoints);
+/* the engine becomes parked conversation id (the entry is freed): 0, or -1; continue with a prefill */
+int mk_unpark(void * hp, int id);
+int mk_park_drop(void * hp, int id);
+/* the bytes mk_park would take now (-1: error) */
+long long mk_park_need(void * hp, int max_checkpoints);
+
+/* ---- parallel slots (open-jet's slot API) ---- */
+/* n slots of ctx positions each (0: the most that fit): a slot's positions, or -1. A CUDA error fails the slots the
+ * call ran on: mk_slot_prefill / mk_slots_step(_mixed) refuse them until mk_slot_begin2 starts them from scratch */
+int mk_slots_open2(void * hp, int n, int ctx, int seg_tokens);
+/* open-jet's form: seg_tokens 0 */
+int mk_slots_open(void * hp, int n, int ctx);
+/* slot <- the prompt (temp 0: greedy), reusing what it can: the reused count (or -1); mk_slot_prefill feeds the rest */
+int mk_slot_begin2(void * hp, int slot, const int * toks, int n, float temp, float top_p, int top_k, float min_p,
+                   unsigned long long seed, int share_len, int pin);
+/* open-jet's form: share_len 0, pin 0 */
+int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, float top_p, int top_k, float min_p,
+                  unsigned long long seed);
+/* feeds up to budget prompt tokens: how many remain (0: ready; -1: error; -2: mk_cancel stopped it) */
+int mk_slot_prefill(void * hp, int slot, int budget);
+/* one step of the n slots: out[i * per + j] the j-th token slot i emitted, counts[i] how many (0: its context is full) */
+int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int * counts);
+/* slot pslot's next budget prompt tokens, then mk_slots_step; *remain the prompt tokens left */
+int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts,
+                        int * remain);
+/* the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (long: 32 bits on Windows) */
+int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * accepted);
+/* the slot's sequence (up to cap): its length */
+int mk_slot_sequence(void * hp, int slot, int * out, int cap);
+
+/* ---- keep-warm, statistics ---- */
+/* on 1: (re)starts the MK_KEEP_WARM_S window now; 0: stops the load. The window in seconds (0: off) */
+double mk_keep_warm(void * hp, int on);
+/* the engine's own sequence's decode cycles, drafted tokens and accepted drafts (long: 32 bits on Windows, mk_stats2) */
+void mk_stats(void * hp, long * cycles, long * drafted, long * accepted);
+/* 64-bit values: out[0] decode cycles, [1] drafted tokens, [2] accepted drafts (the engine's own sequence, since the
+ * load or its last reset), [3] the last step's tokens verified, [4] its drafts for the next step, [5] its accepted
+ * drafts, [6] the page-locked host memory the process holds through the library, bytes (the token table, the checkpoint
+ * pool, the host store's chunks, the slots' checkpoints, ...). Writes up to cap values (a later version may append
+ * more): the count written (-1: error) */
+int mk_stats2(void * hp, long long * out, int cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

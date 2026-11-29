@@ -30,9 +30,9 @@ struct MKImage {
 };
 
 struct MKStats {
-    long cycles = 0;
-    long drafted = 0;
-    long accepted = 0;
+    long long cycles = 0;
+    long long drafted = 0;
+    long long accepted = 0;
     int last_T = 0, last_nd = 0, last_acc = 0; // the last step: tokens verified, drafts produced, accepted
 };
 

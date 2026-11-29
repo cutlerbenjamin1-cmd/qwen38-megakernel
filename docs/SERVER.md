@@ -72,7 +72,10 @@ natively on Windows (NVMe). Under WSL2, keep the GGUF on the Linux filesystem: f
 slower. Before it answers requests, the server runs one prefill and one decode cycle, so a context too large for the
 card fails at startup rather than on the first request: the engine refuses a KV cache that does not fit, naming the
 `-c` that fits (with `MK_VRAM_OVERCOMMIT=1` it loads anyway, with a warning, and on a driver with the CUDA sysmem
-fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)).
+fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A startup line gives the page-locked
+(pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table and the `MK_CK_SLOTS`
+checkpoints of ~0.17 GB each) and, with the host cache on, how much more it can pin as it fills; `/props` has the
+current total. There is no overall cap: those settings bound it.
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -958,7 +961,9 @@ not the server. `scripts/console_demo.py` shows the view on made-up requests, wi
 (the commit and engine flags of the engine library, written by the Makefile and `build.ps1`; "unknown" for libraries
 built otherwise). Its `engine` block holds what the server knows for sure: context, the KV format asked for (`auto` is
 resolved inside the engine), MTP layer and draft depth, draft vocabulary, exact reuse, the checkpoint settings (pool,
-every, messages, pinned, slots), the keep-warm window, `host_cache` (budget, side-request and parking settings, the
+every, messages, pinned, slots), the keep-warm window, `pinned_host_mib` (the page-locked host memory the engine library
+holds now, in MiB: the token table, the checkpoint pool, the host cache's chunks as they are allocated and the slots'
+checkpoints; `null` for a library without `mk_stats2`), `host_cache` (budget, side-request and parking settings, the
 parked conversations and their token counts, how many are side conversations or low priority, whether side
 conversations are kept, host memory in use and allocated), the vision settings, the limits, the `MK_*` variables of the
 server, its engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key; paths, here and in `mtp_file` /
@@ -1132,7 +1137,8 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 ## Engine calls behind the server
 
 The server loads the engine library (`libqwen38mk.so`, `qwen38mk.dll` on Windows; `--lib`) through ctypes and uses its
-C API (`capi.cpp`). Where each feature lives, for reading the code:
+C API (`capi.cpp`, declared in `qwen38_mk_c.h`: [ENGINE.md](ENGINE.md#the-c-api)). Where each feature lives, for
+reading the code:
 
 | feature | C API | engine (`MKEngine`) |
 |---|---|---|
@@ -1146,11 +1152,14 @@ C API (`capi.cpp`). Where each feature lives, for reading the code:
 | keep-warm | `mk_keep_warm` | `capi.cpp` |
 | `--agents` | `mk_slots_open2`, `mk_slot_begin2`, `mk_slot_prefill`, `mk_slots_step`, `mk_slot_sequence`, `mk_slot_stats` (open-jet's slot API, which also has `mk_slots_step_mixed`) | `MKEngine::slots_open`, the lanes and their batched launch |
 | `/props` `build_info` | `mk_build_info` (from `mk_build_info.h`, which the Makefile and `build.ps1` write) | - |
+| decode counters, `/props` `pinned_host_mib` | `mk_stats2` (a library before it: `mk_stats`, no pinned total) | `MKEngine::stats`, `host_pin.h` |
+| the C API's version | `mk_api_version` (another version: the server refuses the library at startup) | - |
 | special-token text as text | `mk_tokenize2`, `mk_token_attr` | - |
 | the reuse probe | `mk_state_digest` | - |
 
 A library built before one of these existed lacks the export: the server then turns that feature off with a startup
-line that says to rebuild (with `--mmproj`, a library without `mk_prefill_img` stops it from starting).
+line that says to rebuild (with `--mmproj`, a library without `mk_prefill_img` stops it from starting). A library of
+another C API version (`mk_api_version`) stops the server before the model loads, with a message that says so.
 
 ## Windows
 

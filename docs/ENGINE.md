@@ -266,6 +266,29 @@ engine calls behind each feature under
 - **Keep-warm:** after each request `capi.cpp` runs a one-block, 32-thread polling kernel for `MK_KEEP_WARM_S`
   seconds, each launch ending itself after 50 ms, so the GPU's clocks are still up when the next request comes.
 
+### The C API
+
+`qwen38_mk_c.h` declares every export of `libqwen38mk.so` / `qwen38mk.dll` in C, for C callers and ctypes; the
+release packages ship it. `capi.cpp` includes it, so a definition that differs from its declaration does not compile,
+and `tests/test_engine_capi.py` checks the ctypes declarations of the server, `scripts/capi_checks.py` and
+`bench/slots_bench.py` against it.
+
+- **Version:** `mk_api_version()` returns the header's `QWEN38_MK_API_VERSION` (1). It changes when an export changes
+  its signature or meaning or is removed; a new export leaves it as it is, and a caller looks the new name up (the
+  server with `hasattr`). The server refuses a library of another version before the model loads; a library older than
+  `mk_api_version` is served with what its exports offer.
+- **Counters:** `mk_stats2` gives the engine's decode counters as 64-bit integers (`mk_stats`' `long` is 32 bits on
+  Windows) and the page-locked host memory the process holds through the library: the token table, the checkpoint pool,
+  the host store's chunks as they are allocated, the slots' checkpoints and a few small buffers (every pinned
+  allocation of the engine and the C API goes through `host_pin.h`, which counts it). The server prints it at startup
+  and shows it in `/props` (`engine.pinned_host_mib`).
+- **Build info:** `mk_build_info()`'s JSON has `maxd`, the most tokens of one decode verify pass (8; 16 in the
+  deep-pass build), which the server's reply reserve follows (for a library without it: the `-DMK_MAXD` in its flags).
+- **Open-jet's names** stay as compatibility forms of the newer calls: `mk_new2`, `mk_slots_open`, `mk_slot_begin`,
+  `mk_slots_step_mixed`.
+- **Device:** the engine runs on device 0 of the process (the C API selects no device): choose the GPU with
+  `CUDA_VISIBLE_DEVICES`, e.g. `CUDA_VISIBLE_DEVICES=1` for the second one.
+
 ## KV cache
 
 fp16, or q8_0 (per 32 values, fp16 scale) when fp16 does not fit the context or `--kv q8` asks for it. On top of the
@@ -492,7 +515,8 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
 - `prefill.cuh` / `prefill_gemm.cuh` / `prefill_attn.cuh` - batched prefill kernels, their quantised fp16 GEMM and
   the prefill attention
 - `loader.cuh` - the host side of the model load (read-ahead, reusable buffers); `gguf.h` - minimal mmap GGUF reader
-- `capi.cpp` - C API (engine + libllama tokenizer + keep-warm) for `libqwen38mk.so`
+- `capi.cpp` - C API (engine + libllama tokenizer + keep-warm) for `libqwen38mk.so`; `qwen38_mk_c.h` - its public
+  header ([The C API](#the-c-api)); `host_pin.h` - every pinned host allocation, counted
 - `server/mk_server.py` - the HTTP server's entry point: options and startup ([SERVER.md](SERVER.md));
   `scripts/serve.sh` / `scripts/serve.bat` - the launchers
 - `server/mk_core.py` - `Server` (setup and state) and `SlotServer`; `mk_srv_cache.py`, `mk_srv_info.py`,
