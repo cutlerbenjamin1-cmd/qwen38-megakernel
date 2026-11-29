@@ -269,9 +269,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   kernel's fp16 / int8 arithmetic (3 rows of every 16-row query tile, every head), every output element written and none
   NaN, the instances it runs for q8_0, D and F bit for bit against its instances that read the formats at run time, and
   `MK_EXACT`'s form bit for bit whether split or not (the split items' partials in one buffer or two) and whether the
-  chunk runs whole or in pieces; `pk_attn2`, the prefill attention of `MK_ATTN_S8=0` and of the fp16 cache, and the
-  `MK_ATTN_S8=2` form against the same reference; its `HASH` lines let `scripts/gate.sh --ref` compare its outputs
-  with the reference build's. Each exits 1 on a failure.
+  chunk runs whole or in pieces; `pk_attn2`, the prefill attention of `MK_ATTN_S8=0` and of the fp16 cache, against the
+  same reference; its `HASH` lines let `scripts/gate.sh --ref` compare its outputs with the reference build's. Each
+  exits 1 on a failure.
 - **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
   3.11 and 3.12). A test whose tool is missing skips (ffmpeg, numpy, a C++ compiler, the `openai` / `anthropic` SDKs,
   a POSIX shell for the scripts' stubs); the CI installs them all and sets `MK_TESTS_NO_SKIP=1`, under which a skip

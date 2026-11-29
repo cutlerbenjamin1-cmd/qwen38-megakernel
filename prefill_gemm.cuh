@@ -105,10 +105,7 @@ template <int TYPE> struct HT;
 // SR: smem bytes per weight row; SEP: fp16 scales in a separate double buffer (else in the row:
 // Q6_K rows are 64 B, chunks XOR-swizzled by (row / 2) % 4, scales in the meta chunk's spare 8 B)
 template <> struct HT<TQ4K> { static constexpr int SR = 48, NS = 4; static constexpr bool SEP = true; };
-#ifndef MK_PF_NS_IQ4
-#define MK_PF_NS_IQ4 4 // (experiment) cp.async stages of the IQ4_XS kernels
-#endif
-template <> struct HT<TIQ4> { static constexpr int SR = 48, NS = MK_PF_NS_IQ4; static constexpr bool SEP = true; };
+template <> struct HT<TIQ4> { static constexpr int SR = 48, NS = 4; static constexpr bool SEP = true; };
 template <> struct HT<TIQ4NL> { static constexpr int SR = 48, NS = 4; static constexpr bool SEP = true; };
 template <> struct HT<TQ5K> { static constexpr int SR = 32, NS = 4; static constexpr bool SEP = true; }; // + SBT
 template <> struct HT<TQ6K> { static constexpr int SR = 64, NS = 4; static constexpr bool SEP = false; };

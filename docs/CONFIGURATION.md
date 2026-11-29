@@ -412,7 +412,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_PF_CAP` | `2048`; the launchers use `1024` above 96k context, `serve.bat` `512` above 240k with your own `MK_KV` | tokens per prefill chunk, 128-2048 in steps of 128. The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load | same with exact reuse; not checked without | served |
-| `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `2` one Q scale per row (+5% in the kernel, 1.6 times the Q rounding noise); `0` fp16 tensor cores | changes | served (`1`) |
+| `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `0` fp16 tensor cores. Another value stops the load (one Q scale per row, measured at +5% in the kernel with 1.6 times the Q rounding noise, is not in the build) | changes | served (`1`) |
 | `MK_PREFILL` | batched | `mk`: prompts go through the decode megakernel instead of the batched prefill kernels; slower even at 42 tokens (460 vs 404 ms) | changes | earlier path (upstream's) |
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
 | `MK_PF_BN` | `0`: by prompt size | force one token tile for every prefill GEMM: 32, 64 or 128 | same (32 checked byte-identical on Q4_K_M) | debug |
@@ -489,7 +489,7 @@ warns at load when one is set.
 | `MK_ATTN` | `0` | `1`: the original prefill attention kernel (q8_0 only, no `MK_KV`); the served kernels are 41.6% faster at 101.6k | changes |
 | `MK_ATTN_SPLIT` | `1` | `0`: no tail split of long rows in the prefill attention (the last wave of equal items mostly idle; exact mode never splits) | changes |
 | `MK_ATTN_PV16` | `1` | `0`: the prefill attention's P V accumulated in fp32 instead of fp16 per tile (fp16 runs the tensor cores at full rate; no measurable KLD change) | changes |
-| `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0). `pk_attn9`'s launchers keep the old name (`mkl::pk_attn8`, `pk_attn8_combx`, ... in `mk_launch.h`) | same |
+| `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0) | same |
 | `MK_PFX` bit `256` | clear | `pk_attn2_comb` (the prefill attention's split merge) with 12 rows per warp instead of one row per warp: 45.8 vs 8.6 us per attention layer | same |
 
 ## Compile-time flags
@@ -535,6 +535,7 @@ of them stops the build with an error that names it.
 | `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (putting them there: per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) |
 | `MK_K8_DEF`, `MK_K8_NT` | `6`, `4` | the defaults of the `MK_K8` environment variable and of the former `MK_K8_NT` ([Former environment variables](#former-environment-variables)): `MK_K8`'s bits 2 and 4 are built in, bit 1 is off unless the variable sets it; `pk_dn_prep_t` takes 4 tokens per block | same |
 | `MK_PF_FRAG_G` | `-1` | prefill GEMMs: each kernel makes the next stage's scales and fragments after its own MMA group of the stage (`frag_g`, tuned per kernel), not one group for every kernel | not checked |
+| `MK_PF_NS_IQ4` | `4` | cp.async stages of the IQ4_XS prefill GEMMs (3 stages are 2-5% slower) | not checked |
 | `MK_FFNA` | `7` | the wv phase tops: a per-block dealing table (`cDeal`, checked against the device formulas at load) and ffn_gu_wv's packed loop word, the ssq loads first, the meta-first fill. Its bit 8 (the table's dealing for dn_proj_wv / attn_proj_wv too) is not in the source: with it, their T = 8 instances keep more values in stack slots and their tile parts run ~1 us longer per call | same |
 | `MK_WVREMAT` | `1` | dn_proj_wv / attn_proj_wv take the layer index and rebuild their loop state after each tile call (dn_proj_wv's range end from the dealing table), so only a packed word stays live across it, however ptxas allocates the rest | same |
 | `MK_SILUPAD` | `1` | ffn_gu_wv at T < 8: the padding columns feed silu a 1 (the division's fast path) instead of 0; the real columns are unchanged | same |
@@ -561,7 +562,6 @@ of them stops the build with an error that names it.
 | `MK_PAR_RMAX` | `16` | `16` | rows of a batched slot pass (24 is slower at 3-4 slots); a value up to 8 makes the passes 8 rows (not with `MK_MAXD=16`). The wide pass also needs every main matrix but ffn gate / up in the wide-verify layout and enough SMs | same | served |
 | `MK_K2_TB` | `8` | `8` | tokens per batch of the split-K residual combine | same | option |
 | `MK_CK_PFL` | `12` | `12` | 128-byte lines per warp and matrix that the 16-row phases prefetch to L2 of the next sub-chunk's weights, before each activation fill | same | option |
-| `MK_PF_NS_IQ4` | `4` | `4` | cp.async stages of the IQ4_XS prefill GEMMs (3 stages are 2-5% slower) | not checked | option |
 | `MK_PROFILE` | `0` | `0` | measurement build: the output heads' serial section (ticket, candidates merged, sampled, control done) as four sub-stamps per decode phase, summed with the environment variable `MK_PROFILE` and printed as `# sub` lines by `MK_PROF_DUMP` | same | debug |
 | `MK_PF_INFCHK` | `0` | `0` | debug build: counts fp16 overflows (inf / NaN, clamps) per prefill GEMM and layer, and the DeltaNet scan's fp16 MMA operands past 65504 (not clamped), printed after each prefill (the GEMMs count none on 38k and 101.6k prompts) | same | debug |
 | `MK_SPEC_LOG` | `0` | `0` | analysis build: with `MK_SPEC_LOG_FILE=path`, one JSON line per decode cycle (drafts, their MTP top logits, verify rows, outcome) | not checked | debug |
@@ -696,7 +696,7 @@ builds one of them or `bench/dattn_bench`; `gemv_bench.cu`, `ffn_bench.cu` and `
 | Switch | File | What it does |
 |---|---|---|
 | `AB_VARS=<digits>` (env) | `attn_bench.cu` | prefill attention kernels to run, the first is the reference (0 `pk_attn9` reading the formats at run time, 1 `pk_attn9` as the engine instantiates it for the format; default `01`) |
-| `EXA=1\|2\|3`, `QROW=1`, `A2=1`, `QSCALE`, `SPECIAL=1`, `SEED`, `OUT_REPS`, `BETWEEN`, `DIFF_HIST=1`, `WARM_MS`, `NCU_N`, `REF` (env) | `attn_bench.cu` | MK_EXACT's form (2: split, 3: split over two partial buffers), the per-row Q scales, `pk_attn2` instead (`MK_ATTN_S8=0`; the format `f16` runs the fp16 cache's), inputs, repeated comparisons under other launch timing, where outputs differ, the fp64 reference (`REF=0` off, `1` on; default on up to 32768 positions); the top of the file |
+| `EXA=1\|2\|3`, `A2=1`, `QSCALE`, `SPECIAL=1`, `SEED`, `OUT_REPS`, `BETWEEN`, `DIFF_HIST=1`, `WARM_MS`, `NCU_N`, `REF` (env) | `attn_bench.cu` | MK_EXACT's form (2: split, 3: split over two partial buffers), `pk_attn2` instead (`MK_ATTN_S8=0`; the format `f16` runs the fp16 cache's), inputs, repeated comparisons under other launch timing, where outputs differ, the fp64 reference (`REF=0` off, `1` on; default on up to 32768 positions); the top of the file |
 | `CTX`, `KQ4=1`, `VQ4=1`, `KROT=1`, `TINV=1` (env) | `dattn_bench.cu` | decode attention: cache size, q4 K / V, rotated K, the token-count invariance check |
 | `HINT` (-D) | `ffn_bench.cu` | the load cache hint of the replica (0 none, 1 evict-first L2 policy, 2 256-byte L2 fetch) |
 | `WV_L2PF`, `WV_LD256`, `WV_NOPOL`, `WV_TILEMAJ`, `WV_SBU`, `WV_SPS`, `WV_RH`, `WV_PF`, `WV_Q6FM`, `WV_Q6HP`, `WV2_ROLL`, `WV_V2` (-D) | `wvgemm_bench.cu` | variants of the tensor-core verify GEMM under test: L2 prefetch distance, 256-byte fetch hint, no evict-first policy, tile-major layout, super-blocks per batch, stage / row tiling parameters, prefetch form, Q6_K fragment-ordered forms, rolling prefetch, the v2 kernel |

@@ -394,7 +394,7 @@ __global__ void __launch_bounds__(256) pk_attn2_comb(int T, int nfull, int S, co
 // pk_attn9: pk_attn2's fp16 P V on the q8 cache, with S = Q K^T on int8 tensor cores (mma m16n8k32 s8, int32
 // accumulation) straight from the cache's int8 K: no K conversion, half the S operand bytes, and int8 MMAs at 4x
 // the rate of pk_attn2's fp32-accumulated fp16 MMAs.  Q is quantized in the prologue per (row, 32-dim block) like
-// q8_0 (QROW: one scale per row) and stays in registers as int8 A fragments.  Each block's int32 partial is
+// q8_0 and stays in registers as int8 A fragments.  Each block's int32 partial is
 // converted (I2FP) and scaled by q scale x k scale in fp32 (8 partials per score at HD 256; log2 e is folded into
 // the q scales and P = exp2(s - m)).
 // With Q out of shared memory, the raw q8 K / V tiles (and V scales) stream through a 3-stage cp.async ring; K scales
@@ -484,7 +484,7 @@ constexpr float A8_L2E = 1.4426950408889634f;
 // is cut into absolute segments of segt tiles (segment k = tiles k segt ..), each computed from a fresh online softmax,
 // and folded in order: R <- ex_fold(R, s_k) (ex_ab / ex_f; max in log2 units). A unit computes either a whole item
 // (folding in registers + R in y2), the head of a split item (segments 0 .. nsg - Q - 1, R -> its partial slot) or
-// one tail segment (-> its slot); pk_attn8_combx folds the tails into the head's R in segment order.
+// one tail segment (-> its slot); pk_attn9_combx folds the tails into the head's R in segment order.
 __device__ __forceinline__ void ex_ab(float M, float m, float & Mn, float & a, float & b) {
     Mn = fmaxf(M, m);
     a = M == -INFINITY ? 0.f : exp2f(M - Mn);
@@ -496,7 +496,7 @@ __device__ __forceinline__ float ex_f(float a, float R, float b, float s) { retu
 // (slot q = segment sh + q - 1) in segment order, with pk_attn9's own ex_ab / ex_f arithmetic, then normalised -> y2 (rows
 // r0 + ..). Block = split item; S slots per item (in part for the first exa items, then in part2); exh >= 1 = the head
 // unit's segments (an item may have fewer).
-__global__ void __launch_bounds__(256) pk_attn8_combx(int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * __restrict__ part,
+__global__ void __launch_bounds__(256) pk_attn9_combx(int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * __restrict__ part,
                                                       const float * __restrict__ part2, int exa) { MK_VIEW_INIT();
     const int item = nfull + blockIdx.x, nqt = (T + A2_Q - 1) / A2_Q, qt = item % nqt, g = item / nqt;
     const int t0 = qt * A2_Q, nq = min(A2_Q, T - t0);
@@ -626,7 +626,7 @@ __device__ __forceinline__ float a9_ex2(float x) {
     return y;
 }
 
-template <bool QROW, bool KLOW, bool EXA = false, int KB = 0, int VB = 0>
+template <bool KLOW, bool EXA = false, int KB = 0, int VB = 0>
 __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, int nfull, int S, float * __restrict__ part, int r0 = 0,
                                                      int segt = 0, int exh = 0, float * __restrict__ part2 = nullptr, int exa = 0) { MK_VIEW_INIT();
     static_assert(KB == 0 || (KLOW && KB >= 4 && KB <= 7), "pk_attn9 KB");
@@ -790,9 +790,9 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     }
 
     // Q of head g * 6 + hq, rows g8 and g8 + 8 -> int8 A fragments qf[block] (m16n8k32: a0 / a1 = dims 4 t4 ..
-    // of rows g8 / g8 + 8, a2 / a3 = dims 16 + 4 t4 ..), scales qs (QROW: per row)
+    // of rows g8 / g8 + 8, a2 / a3 = dims 16 + 4 t4 ..), scales qs
     unsigned qf[8][4];
-    float qs[QROW ? 1 : 8][2];
+    float qs[8][2];
     {
         const __half * qg = cP.qh + ((size_t) (r0 + t0) * NH + g * 6 + hq) * HD + 4 * t4;
         auto ldq = [&](int b, int rr, float (&v)[8]) {
@@ -818,30 +818,14 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
             a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
             return fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
         };
-        float am[2] = {0.f, 0.f};
-        if constexpr (QROW) {
-#pragma unroll
-            for (int b = 0; b < 8; b++)
-#pragma unroll
-                for (int rr = 0; rr < 2; rr++) {
-                    float v[8];
-                    ldq(b, rr, v);
-                    am[rr] = qmax(v, am[rr]);
-                }
-            qs[0][0] = am[0] * (A8_L2E / 127.f);
-            qs[0][1] = am[1] * (A8_L2E / 127.f);
-        }
 #pragma unroll
         for (int b = 0; b < 8; b++)
 #pragma unroll
             for (int rr = 0; rr < 2; rr++) {
                 float v[8];
                 ldq(b, rr, v);
-                float a = am[rr];
-                if constexpr (!QROW) {
-                    a = qmax(v, 0.f);
-                    qs[b][rr] = a * (A8_L2E / 127.f);
-                }
+                const float a = qmax(v, 0.f);
+                qs[b][rr] = a * (A8_L2E / 127.f);
                 const float inv = a > 0.f ? 127.f / a : 0.f;
                 int w[8]; // low byte of 1.5 * 2^23 + round(v / scale) = the int8 value
 #pragma unroll
@@ -981,26 +965,15 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
             a8_imma(d1, qf[b], kf[2], kf[3]);
             const float2 k0 = *reinterpret_cast<const float2 *>(ksp + A2_K * b);
             const float2 k1 = *reinterpret_cast<const float2 *>(ksp + A2_K * b + 8);
-            if constexpr (QROW) {
-                s[0][0] = fmaf(a8_i2f(d0[0]), k0.x, s[0][0]);
-                s[0][1] = fmaf(a8_i2f(d0[1]), k0.y, s[0][1]);
-                s[0][2] = fmaf(a8_i2f(d0[2]), k0.x, s[0][2]);
-                s[0][3] = fmaf(a8_i2f(d0[3]), k0.y, s[0][3]);
-                s[1][0] = fmaf(a8_i2f(d1[0]), k1.x, s[1][0]);
-                s[1][1] = fmaf(a8_i2f(d1[1]), k1.y, s[1][1]);
-                s[1][2] = fmaf(a8_i2f(d1[2]), k1.x, s[1][2]);
-                s[1][3] = fmaf(a8_i2f(d1[3]), k1.y, s[1][3]);
-            } else {
-                const float q0 = qs[b][0], q1 = qs[b][1];
-                s[0][0] = fmaf(a8_i2f(d0[0]), q0 * k0.x, s[0][0]);
-                s[0][1] = fmaf(a8_i2f(d0[1]), q0 * k0.y, s[0][1]);
-                s[0][2] = fmaf(a8_i2f(d0[2]), q1 * k0.x, s[0][2]);
-                s[0][3] = fmaf(a8_i2f(d0[3]), q1 * k0.y, s[0][3]);
-                s[1][0] = fmaf(a8_i2f(d1[0]), q0 * k1.x, s[1][0]);
-                s[1][1] = fmaf(a8_i2f(d1[1]), q0 * k1.y, s[1][1]);
-                s[1][2] = fmaf(a8_i2f(d1[2]), q1 * k1.x, s[1][2]);
-                s[1][3] = fmaf(a8_i2f(d1[3]), q1 * k1.y, s[1][3]);
-            }
+            const float q0 = qs[b][0], q1 = qs[b][1];
+            s[0][0] = fmaf(a8_i2f(d0[0]), q0 * k0.x, s[0][0]);
+            s[0][1] = fmaf(a8_i2f(d0[1]), q0 * k0.y, s[0][1]);
+            s[0][2] = fmaf(a8_i2f(d0[2]), q1 * k0.x, s[0][2]);
+            s[0][3] = fmaf(a8_i2f(d0[3]), q1 * k0.y, s[0][3]);
+            s[1][0] = fmaf(a8_i2f(d1[0]), q0 * k1.x, s[1][0]);
+            s[1][1] = fmaf(a8_i2f(d1[1]), q0 * k1.y, s[1][1]);
+            s[1][2] = fmaf(a8_i2f(d1[2]), q1 * k1.x, s[1][2]);
+            s[1][3] = fmaf(a8_i2f(d1[3]), q1 * k1.y, s[1][3]);
             // tile ia's copies (stage st_c): slot k after block 2 k + 1 (its fragment and scale loads are issued), off the barrier's
             // load burst; the stage is free from barrier(it) on and the group must land by barrier(it + 1): it does, it is committed here
             if (b % 2 == 1 && b / 2 < A9_NSL) {
@@ -1010,15 +983,6 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
                 cps[k] += cpi[k];
             }
             if (b == 2 * A9_NSL - 1) pf::cpa_commit();
-        }
-        if constexpr (QROW) {
-#pragma unroll
-            for (int ni = 0; ni < 2; ni++) {
-                s[ni][0] *= qs[0][0];
-                s[ni][1] *= qs[0][0];
-                s[ni][2] *= qs[0][1];
-                s[ni][3] *= qs[0][1];
-            }
         }
         // causal mask, row maxima over the pair, P, row sums: as pk_attn2
         if (kb + A2_K - 1 > qpos0) { // (else every position of the tile is <= qpos0 <= the rows: nothing masked)
