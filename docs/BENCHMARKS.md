@@ -603,8 +603,8 @@ the lower of this engine's two passes, which agreed within 0.7%:
 | reasoning mode (4 prompts x 2 seeds, 1,024 tokens) | 102.5 | 119.4 | 130.1 |
 | prefill, 29.6k-token prompt | 1,528 tok/s | 1,878 tok/s | 1,877 tok/s |
 
-Draft acceptance in reasoning mode: open-jet 55.6%, this engine 61.1% with 4 drafts and 51.8% with 7. Open-jet now
-runs this engine, so the comparison is with 72ba4a7 as it was.
+Draft acceptance in reasoning mode: open-jet 55.6%, this engine 61.1% with 4 drafts and 51.8% with 7. Open-jet's later
+versions run this engine, so the comparison is with 72ba4a7's own engine.
 `code_bench.py` takes its context prompt from the checkout's own `qwen38_mk.cu`, `prefill.cuh` and `prefill_gemm.cuh`,
 whose text differs between commits, so a run of the script on a later checkout is not comparable with these rows
 either.
@@ -895,9 +895,9 @@ Preset F at 262,144 tokens: the 260,896-token prompt in 279 s, decode at that de
   four chat prompts through one CLI process after a warm-up prompt, on the q8_0 KV cache as `bench.py llama` runs
   llama-server, so up to 7 drafts, and no exact reuse: not the engine path the launchers serve, which the server
   benchmarks above measure; a CLI run of that path takes the launchers' settings,
-  [CONFIGURATION.md](CONFIGURATION.md#the-cli-qwen38_mk)). The recipe changed on 2026-11-29: before, the CLI ran its
-  default KV cache (fp16 at `-c 8192`, so at most 4 drafts), a process per prompt and no warm-up on either side, and
-  `--draft` defaulted to 3 against `--spec` 2; CLI rows dated before then are of that recipe. `bench/code_bench.py`
+  [CONFIGURATION.md](CONFIGURATION.md#the-cli-qwen38_mk)). CLI rows dated before 2026-11-29 ran the CLI's default KV
+  cache (fp16 at `-c 8192`, so at most 4 drafts), a process per prompt, no warm-up on either side, and `--draft` 3
+  against `--spec` 2. `bench/code_bench.py`
   and `bench/think_bench.py` are upstream's scripts; `bench/*.cu` are kernel microbenchmarks.
 - **Accuracy against llama.cpp:**
 

@@ -15,7 +15,7 @@ and caching never change the answer ([how](#exact-output)).
 [Quick start](#quick-start) | [Benchmarks](docs/BENCHMARKS.md) | [Supported clients](docs/CLIENTS.md) |
 [Configuration](docs/CONFIGURATION.md) | [Releases](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases)
 
-Built on the megakernel from Louis Forster's [open-jet](https://github.com/L-Forster/open-jet), which now ships
+Built on the megakernel from Louis Forster's [open-jet](https://github.com/L-Forster/open-jet), which ships
 this engine as its own ([credits](#credits-and-license)).
 
 ## Speed

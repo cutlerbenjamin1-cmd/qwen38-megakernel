@@ -134,7 +134,7 @@ each one. This is a tool for tuning, not a faster build: on an RTX 3090 no setti
   refuses a value out of range. A server reports the build in `/props` (`build_info`). A default build prints that the
   variables are ignored; its device code is unchanged, the same PTX as without this feature.
 - **Cost to compile** (2026-11-04): ptxas peaked at 21.5 GiB in 13 minutes, against 21.0 GiB in 12 for the default
-  build. The numeric budgets compile to almost the same code: 8 of 587 functions changed their spills, by 20 bytes or
+  build. The numeric budgets compile to almost the same code: 8 of 587 functions differ in their spills, by 20 bytes or
   less.
 - **Not covered:** prompt processing, which has its own kernels. Also not the eviction hint on the weight loads
   themselves: they load `evict_first`, compiled in, because a run-time switch in the hottest loads would slow the thing
