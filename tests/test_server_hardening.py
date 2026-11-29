@@ -185,6 +185,15 @@ class GateUnitTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.mk.Gate(cors_origins=[bad])
 
+    def test_a_key_that_is_not_ascii_is_refused(self) -> None:
+        # (a header arrives as latin-1 and the key compares as UTF-8: no request could match it)
+        for key in ("cl\xe9", "s3cret\u2013x", "\U0001f511", " \xa0"):
+            with self.assertRaises(ValueError, msg=repr(key)) as cm:
+                self.mk.Gate(api_key=key)
+            self.assertIn("not ASCII", str(cm.exception))
+            self.assertNotIn(key, str(cm.exception))  # (the message does not show the key)
+        self.assertEqual(self.mk.Gate(api_key="s3cret-~!").api_key, b"s3cret-~!")
+
 
 class GateHttpTests(_GateCase):
     """the gate in the HTTP handlers: 403 before anything is read or run, CORS headers on every admitted response"""
@@ -2004,6 +2013,17 @@ class StartedServerTests(unittest.TestCase):
             self.assertEqual(literal, mode == "text", (argv, env))
         # (parse: the tool result's 2 x <|im_end|> + 2 x <|im_start|> are control tokens too)
         self.assertEqual(controls, [controls[0] + (4 if mode == "parse" else 0) for _, _, mode in cases])
+
+    def test_a_key_that_is_not_ascii_ends_the_server_before_it_listens(self) -> None:
+        for argv, env in ((("--api-key", "cl\xe9"), {}), ((), {"MK_API_KEY": "cl\xe9"})):
+            err, clean = io.StringIO(), {k: v for k, v in os.environ.items() if k not in self.ENV}
+            cmd = ["mk_server.py", "-m", "test.gguf", "--plain", "--port", "0", *argv]
+            with mock.patch.dict(os.environ, {**clean, **env}, clear=True), mock.patch.object(sys, "argv", cmd), \
+                    mock.patch.object(self.mk, "listen", side_effect=AssertionError("listened")), \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                self.mk.main()
+            self.assertEqual(cm.exception.code, 2, (argv, env))  # (argparse's error: the usage and the message)
+            self.assertIn("MK_API_KEY: the key has a character that is not ASCII", err.getvalue(), (argv, env))
 
     def test_exact_reuse_is_mk_exact_for_the_engine(self) -> None:
         for argv, want in (((), None), (("--exact-reuse",), "1")):

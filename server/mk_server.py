@@ -128,8 +128,8 @@ def main():
                          "Origin and are not affected)")
     ap.add_argument("--api-key", default=os.environ.get("MK_API_KEY") or None, metavar="KEY",
                     help="require this key on every request but GET /health, as 'Authorization: Bearer KEY' or "
-                         "'x-api-key: KEY'; others get a 401 (env MK_API_KEY, which keeps the key out of the process "
-                         "list)")
+                         "'x-api-key: KEY'; others get a 401; ASCII only (env MK_API_KEY, which keeps the key out of "
+                         "the process list)")
     ap.add_argument("-c", "--ctx", type=int, default=None,
                     help="context positions (default 32768; with --agents: per slot, 0 = the most that fit, the default "
                          "there)")
