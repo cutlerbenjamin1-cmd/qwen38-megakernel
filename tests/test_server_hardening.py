@@ -1413,10 +1413,16 @@ class TransportTests(_GateCase):
             self.assertIn(b"\r\nServer: mk-server\r\n", head + b"\r\n")
             self.assertEqual(self.shape(path, body), kind, req[:40])
         # a request line without a valid HTTP/1.x version: the stdlib answers HTTP/0.9's way, the body alone
+        # (3.10 - 3.12), or with a status line and headers before it (3.13.18, 3.14.10)
         for req, code, kind in ((b"GET /health HTTP/9.9\r\n\r\n", 505, "not_supported"),
                                 (b"GET /health HTTP/x\r\n\r\n", 400, "invalid_request_error"),
                                 (b"what\r\n\r\n", 400, "invalid_request_error")):
-            err = json.loads(http_.raw(req, timeout=10))["error"]
+            out = http_.raw(req, timeout=10)
+            if out.startswith(b"HTTP/"):
+                head, _, out = out.partition(b"\r\n\r\n")
+                self.assertTrue(head.startswith(b"HTTP/1.1 %d " % code), (req, head[:200]))
+                self.assertIn(b"\r\nServer: mk-server\r\n", head + b"\r\n")
+            err = json.loads(out)["error"]
             self.assertEqual((err["code"], err["type"]), (code, kind), req)
         out = http_.raw(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         self.assertIn(b"\r\nServer: mk-server\r\n", out)
