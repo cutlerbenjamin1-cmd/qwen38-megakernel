@@ -566,7 +566,8 @@ them; the request is translated to a chat request, as llama-server does.
   (`--chat-template-kwargs '{"preserve_thinking": false}'` drops those before the last user message).
 - **Effort:** `output_config.effort` (Claude Code's `/effort`) sets the template's reasoning effort while thinking is
   on: `low` and `medium` as named, `high` (what Claude Code sends by default) and `max` as `xhigh`, the template's
-  default, so a default session's prompt is the one it gets without the field. `chat_template_kwargs` win.
+  default, so a default session's prompt is the one it gets without the field. It wins over a `chat_template_kwargs`
+  `reasoning_effort`, as the chat route's top-level `reasoning_effort` does.
 - **Fields the server does not act on:** `output_format`, `output_config`'s format, `context_management` and
   `container` are accepted with a one-time console warning (clients send some of them on every request): a
   structured-output request gets plain text here, where `response_format` on the chat route is a 400.
@@ -670,9 +671,9 @@ Qwen3.8 thinks before it answers unless told not to. The controls, strongest fir
 
 | control | effect |
 |---|---|
-| `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given; `enable_thinking` is `true`, `false` or `null` (another value, such as `"false"` or `0`, is a 400 naming the field: llama-server refuses a string, and the template would read either as thinking on without the effort's instruction) |
+| `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given (a top-level `reasoning_effort` level replaces theirs: below); `enable_thinking` is `true`, `false` or `null` (another value, such as `"false"` or `0`, is a 400 naming the field: llama-server refuses a string, and the template would read either as thinking on without the effort's instruction) |
 | Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled` or absent: off |
-| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | `none` turns thinking off, as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one (Qwen's original template answers `high` with a 400: [Chat template](#chat-template)) |
+| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | a level wins over `chat_template_kwargs`' `reasoning_effort`, as in llama-server v1.0.0; `none` turns thinking off (unless `chat_template_kwargs` turn it on), as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one (Qwen's original template answers `high` with a 400: [Chat template](#chat-template)) |
 | Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them |
 | `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others, and an `enable_thinking` that is not `true` / `false` / `null`, are refused at startup) |
 | nothing | the template's default: Unsloth's Qwen3.8 template thinks, at `xhigh`, its highest effort (it knows `low`, `medium` and `xhigh`, and reads `high` as `xhigh`) |

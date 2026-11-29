@@ -58,7 +58,10 @@ class PromptMixin:
         if why:
             raise BadRequest(f"chat_template_kwargs.{why}")
         kw = dict(kw)
-        eff = body.get("reasoning_effort")  # (OpenAI's top-level field; chat_template_kwargs win)
+        # OpenAI's top-level field: its level wins over chat_template_kwargs' reasoning_effort, as in llama-server v1.0.0
+        # (which sets the kwarg once the request's and the server's are merged); none turns thinking off unless the
+        # kwargs turn it on
+        eff = body.get("reasoning_effort")
         if isinstance(eff, str) and eff:
             if eff == "none":  # (as llama-server)
                 kw.setdefault("enable_thinking", False)
@@ -67,7 +70,7 @@ class PromptMixin:
                     self.warn_once(f"effort-{eff}", f"reasoning effort {eff!r} is taken as 'xhigh' (the chat "
                                                     f"template's highest)")
                     eff = "xhigh"
-                kw.setdefault("reasoning_effort", {"minimal": "low"}.get(eff, eff))
+                kw["reasoning_effort"] = {"minimal": "low"}.get(eff, eff)
         if "enable_thinking" not in kw:  # (Qwen3's soft switches, which Qwen3.8's template ignores: the request's own)
             soft = soft_switch(body.get("messages") or [])
             if soft is not None:

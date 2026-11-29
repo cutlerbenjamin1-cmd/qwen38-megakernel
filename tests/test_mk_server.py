@@ -1243,7 +1243,18 @@ class RequestParamTests(_HttpCase):
         self.assertEqual(r({"reasoning_effort": "none"}), "-|False")
         self.assertEqual(r({"reasoning_effort": "minimal"}), "low|-")
         self.assertEqual(r({"reasoning_effort": "high"}), "high|-")
-        self.assertEqual(r({"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "medium"}}), "medium|-")
+        # (the top-level level wins over chat_template_kwargs', as in llama-server v1.0.0; none leaves their thinking)
+        self.assertEqual(r({"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "medium"}}), "high|-")
+        self.assertEqual(r({"reasoning_effort": "minimal", "chat_template_kwargs": {"reasoning_effort": "medium"}}),
+                         "low|-")
+        self.assertEqual(r({"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": True}}), "-|True")
+        srv.args.chat_template_kwargs = {"reasoning_effort": "medium"}  # (the server's default: under both)
+        self.assertEqual(r({"reasoning_effort": "low"}), "low|-")
+        self.assertEqual(r({"chat_template_kwargs": {"reasoning_effort": "xhigh"}}), "xhigh|-")
+        # (Anthropic's output_config.effort is the top-level field of its chat request: it wins too)
+        anth = {"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "enabled"},
+                "output_config": {"effort": "low"}, "chat_template_kwargs": {"reasoning_effort": "medium"}}
+        self.assertEqual(srv.render(self.mk.anthropic_to_chat(anth))[0], "low|True")
 
 
 # === api: Anthropic Messages ===
