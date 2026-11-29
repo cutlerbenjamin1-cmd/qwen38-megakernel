@@ -43,10 +43,12 @@ class _GateCase(base._HttpCase):
         return srv, http_
 
     @staticmethod
-    def ask(http_, method, path, headers=(), body=None):
-        """one request with these headers (and Connection: close; no Host unless given) to the server http_ (.port);
-        (status, headers, body)"""
-        lines = [f"{method} {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in headers] + ["Connection: close"]
+    def ask(http_, method, path, headers=(), body=None, host=True, version="HTTP/1.1"):
+        """one request with these headers (and Connection: close; Host: 127.0.0.1 unless they have a Host or host is
+        False) to the server http_ (.port); (status, headers, body)"""
+        if host and not any(k.lower() == "host" for k, _ in headers):
+            headers = [("Host", "127.0.0.1"), *headers]
+        lines = [f"{method} {path} {version}"] + [f"{k}: {v}" for k, v in headers] + ["Connection: close"]
         if body is not None:
             lines.append(f"Content-Length: {len(body)}")
         out = b""
@@ -185,6 +187,15 @@ class GateUnitTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.mk.Gate(cors_origins=[bad])
 
+    def test_a_key_that_is_not_ascii_is_refused(self) -> None:
+        # (a header arrives as latin-1 and the key compares as UTF-8: no request could match it)
+        for key in ("cl\xe9", "s3cret\u2013x", "\U0001f511", " \xa0"):
+            with self.assertRaises(ValueError, msg=repr(key)) as cm:
+                self.mk.Gate(api_key=key)
+            self.assertIn("not ASCII", str(cm.exception))
+            self.assertNotIn(key, str(cm.exception))  # (the message does not show the key)
+        self.assertEqual(self.mk.Gate(api_key="s3cret-~!").api_key, b"s3cret-~!")
+
 
 class GateHttpTests(_GateCase):
     """the gate in the HTTP handlers: 403 before anything is read or run, CORS headers on every admitted response"""
@@ -215,14 +226,74 @@ class GateHttpTests(_GateCase):
 
     def test_clients_without_origin_are_unaffected(self) -> None:
         srv, http_ = self.gated()
-        # curl -d without -H (form content type), the SDKs (application/json), no Host at all (HTTP/1.0 style)
+        # curl -d without -H (form content type), the SDKs (application/json), no Host at all (HTTP/1.0)
         for ctype in ("application/x-www-form-urlencoded", "application/json", "text/plain"):
             st, h, body = self.ask(http_, "POST", "/v1/chat/completions",
                                    [("Host", f"localhost:{http_.port}"), ("Content-Type", ctype)], self.CHAT)
             self.assertEqual(st, 200, body)
             self.assertIsNone(h["Access-Control-Allow-Origin"])
-        st, _, _ = self.ask(http_, "GET", "/health", [])
+        st, _, _ = self.ask(http_, "GET", "/health", [], host=False, version="HTTP/1.0")
         self.assertEqual(st, 200)
+
+    def test_an_http_1_1_request_without_a_host_is_a_400(self) -> None:
+        # (RFC 9112 3.2, as llama-server's cpp-httplib: HTTP/1.0 has no Host; 1.2 and later minors are 1.1 here, as the
+        # stdlib reads them)
+        for gate in ({}, {"api_key": "k", "cors_origins": ["http://localhost:5173"]}):
+            srv, http_ = self.gated(**gate)
+            key = [("x-api-key", "k")] if gate else []
+            for version, method, path, extra, body, want in (
+                    ("HTTP/1.1", "GET", "/health", [], None, 400), ("HTTP/1.2", "GET", "/health", [], None, 400),
+                    ("HTTP/1.1", "POST", "/v1/messages", key, b"{}", 400),
+                    ("HTTP/1.1", "POST", "/v1/chat/completions", key + [("Origin", "http://localhost:5173")], self.CHAT,
+                     400),
+                    ("HTTP/1.1", "POST", "/v1/chat/completions", key + [("Expect", "100-continue")], self.CHAT, 400),
+                    ("HTTP/1.0", "GET", "/health", [], None, 200),
+                    ("HTTP/1.0", "POST", "/v1/chat/completions", key, self.CHAT, 200)):
+                st, h, out = self.ask(http_, method, path, extra, body, host=False, version=version)
+                self.assertEqual(st, want, (gate, version, method, path, extra, out[:200]))
+                if want == 400:
+                    err = json.loads(out)["error"]
+                    self.assertIn("needs a Host header", err["message"])
+                    self.assertEqual(err["type"], "invalid_request_error")  # (Anthropic's shape on /v1/messages too)
+                    self.assertEqual((h["Connection"], h["Access-Control-Allow-Origin"]), ("close", None))
+            self.assertEqual(sum(c[0] == "prefill" for c in srv.eng.calls), 1, gate)  # (the HTTP/1.0 POST's only)
+            self.assertEqual(self.ask(http_, "GET", "/health", [("Host", "localhost")])[0], 200)
+        # (the loading handler's: the same)
+        httpd = self.mk.HTTPServer(("127.0.0.1", 0), self.mk.make_loading_handler())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        loading = types.SimpleNamespace(port=httpd.server_address[1])
+        self.assertEqual(self.ask(loading, "GET", "/health", [], host=False)[0], 400)
+        self.assertEqual(self.ask(loading, "GET", "/health", [])[0], 503)
+
+    def test_with_an_api_key_a_failure_tells_the_client_no_exception_text(self) -> None:
+        # (an exception's text can name a local path: a server other machines reach says only that it failed, its
+        # console line has the text; without a key the client gets the text, as llama-server's e.what())
+        class PathEngine(base._ScriptEngine):
+            def tokenize(self, text, *a):
+                if text == "probe":
+                    raise OSError(2, "No such file or directory", "/home/someone/models/secret.gguf")
+                return super().tokenize(text, *a)
+        hi = [{"role": "user", "content": "hi"}]
+        cases = [("/tokenize", {"content": "probe"}, b"secret.gguf", 500)] + [
+            (path, {**body, "stream": stream}, b"no finite logit", 200 if stream else 500)
+            for path, body in (("/v1/chat/completions", {"messages": hi, "max_tokens": 30}),
+                               ("/v1/messages", {"messages": hi, "max_tokens": 30}),
+                               ("/v1/responses", {"input": "hi", "max_output_tokens": 30})) for stream in (False, True)]
+        for gate in ({"api_key": "k"}, {}):
+            for path, body, secret, status in cases:
+                srv, http_ = self.gated(PathEngine(["a"] * 40, fail_at=3), **gate)
+                err = io.StringIO()
+                with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+                    st, _, out = self.ask(http_, "POST", path, [("x-api-key", "k")], json.dumps(body).encode())
+                self.assertEqual(st, status, (gate, path, body, out[:300]))
+                self.assertIn(secret, err.getvalue().encode(), (gate, path, body))  # (the console has it)
+                if gate:
+                    self.assertNotIn(secret, out, (path, body))
+                    self.assertIn(self.mk.INTERNAL_ERROR.encode(), out, (path, body))
+                else:
+                    self.assertIn(secret, out, (path, body))
 
     def test_an_expect_100_request_is_refused_before_its_body(self) -> None:
         _, http_ = self.gated()
@@ -2005,6 +2076,17 @@ class StartedServerTests(unittest.TestCase):
         # (parse: the tool result's 2 x <|im_end|> + 2 x <|im_start|> are control tokens too)
         self.assertEqual(controls, [controls[0] + (4 if mode == "parse" else 0) for _, _, mode in cases])
 
+    def test_a_key_that_is_not_ascii_ends_the_server_before_it_listens(self) -> None:
+        for argv, env in ((("--api-key", "cl\xe9"), {}), ((), {"MK_API_KEY": "cl\xe9"})):
+            err, clean = io.StringIO(), {k: v for k, v in os.environ.items() if k not in self.ENV}
+            cmd = ["mk_server.py", "-m", "test.gguf", "--plain", "--port", "0", *argv]
+            with mock.patch.dict(os.environ, {**clean, **env}, clear=True), mock.patch.object(sys, "argv", cmd), \
+                    mock.patch.object(self.mk, "listen", side_effect=AssertionError("listened")), \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                self.mk.main()
+            self.assertEqual(cm.exception.code, 2, (argv, env))  # (argparse's error: the usage and the message)
+            self.assertIn("MK_API_KEY: the key has a character that is not ASCII", err.getvalue(), (argv, env))
+
     def test_exact_reuse_is_mk_exact_for_the_engine(self) -> None:
         for argv, want in (((), None), (("--exact-reuse",), "1")):
             with self.started(*argv):
@@ -2044,6 +2126,20 @@ class StartedServerTests(unittest.TestCase):
                               "stop strings": (lim.MAX_STOP, lim.MAX_STOP_LEN)}, doc)
             self.assertEqual({"temp": lim.DEF_TEMP, "top-p": lim.DEF_TOP_P, "top-k": lim.DEF_TOP_K, "min-p": lim.DEF_MIN_P},
                              sampling)
+
+    def test_the_inflight_budget_holds_two_largest_bodies_unless_it_is_set(self) -> None:
+        """MK_MAX_INFLIGHT_MB unset (or empty): 256 or 2 x MK_MAX_BODY_MB, the larger; set: its value, at least
+        MK_MAX_BODY_MB"""
+        lim = self.mk.mk_limits
+        # ((MK_MAX_BODY_MB, MK_MAX_INFLIGHT_MB), the budget in MB)
+        cases = (((None, None), 256), (("64", None), 256), (("200", None), 400), (("200", ""), 400),
+                 (("200", "300"), 300), (("200", "100"), 200), ((None, "512"), 512), ((None, "100"), 128))
+        for (body, inflight), want in cases:
+            env = {k: v for k, v in (("MK_MAX_BODY_MB", body), ("MK_MAX_INFLIGHT_MB", inflight)) if v is not None}
+            # (main() rebinds the limits: the next case and test start from the defaults)
+            with mock.patch.object(lim, "MAX_BODY_MB", lim.MAX_BODY_MB), \
+                    mock.patch.object(lim, "MAX_INFLIGHT_MB", lim.MAX_INFLIGHT_MB), self.started(env=env) as run:
+                self.assertEqual((lim.MAX_INFLIGHT_MB, run.httpd.bodies.cap), (want, want << 20), env)
 
 
 class EngineTokenizeTests(unittest.TestCase):

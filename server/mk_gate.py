@@ -57,7 +57,8 @@ def origin_key(origin):
 
 class Gate:
     """Which requests the server answers (main sets HTTPServer.gate; without one, every request).
-    Host: localhost, an IP address, the --host name or an --allow-host one (any port), or none (HTTP/1.0). A web page
+    Host: localhost, an IP address, the --host name or an --allow-host one (any port), or none (HTTP/1.0; an HTTP/1.1
+    request without one is a 400 before the gate: GatedHandler.admit). A web page
     that points its own site's name at this machine (DNS rebinding) is refused: it would be same-origin with the server
     and could read the replies, /props and /metrics.
     Origin (browsers send it with every POST and every cross-site request): the server's own (Origin's host and port ==
@@ -71,6 +72,9 @@ class Gate:
     def __init__(self, host="127.0.0.1", allow_hosts=(), cors_origins=(), api_key=None):
         # (stripped as a client's is, `set MK_API_KEY=abc ` in a .bat matched none; a key of spaces only matches none)
         self.api_key = (api_key.strip() or api_key).encode() if api_key else None
+        if api_key and not api_key.isascii():  # (header values arrive as latin-1, when a client sends them at all)
+            raise ValueError("--api-key / MK_API_KEY: the key has a character that is not ASCII, which clients "
+                             "cannot send in a header reliably (no request would match it): choose an ASCII key")
         names = [h.strip().lower().rstrip(".") for h in allow_hosts if h.strip()]
         self.any_host = "*" in names
         self.hosts = {"localhost"} | {h for h in names if h != "*"}
@@ -363,13 +367,19 @@ class GatedHandler(BaseHTTPRequestHandler):
 
     def admit(self):
         """True if the gate lets the request through (asked once per request); else it is answered with a 400 (a
-        malformed header section), a 403 (host, origin) or a 401 (API key)"""
+        malformed header section, an HTTP/1.1 request without a Host header: RFC 9112 3.2), a 403 (host, origin) or a
+        401 (API key)"""
         if self.admitted is None:
             gate = getattr(self.server, "gate", None)
             why, self.cors = gate.check(self.headers) if gate else (None, None)
             code, kind = 403, "permission_error"
             if malformed(self.header_lines):
                 why, self.cors = "malformed header section (a line that is not a header field, or a folded one)", None
+                code, kind = 400, "invalid_request_error"
+            # (HTTP/1.1 and later as the stdlib compares versions: parse_request has checked the version's form)
+            elif (not self.headers.get_all("Host")
+                  and tuple(int(n) for n in self.request_version.partition("/")[2].split(".")) >= (1, 1)):
+                why, self.cors = "an HTTP/1.1 request needs a Host header (RFC 9112 3.2)", None
                 code, kind = 400, "invalid_request_error"
             elif why is None and gate and not gate.authorized(self.command, self.path, self.headers):
                 why = "invalid or missing API key (the server was started with --api-key / MK_API_KEY)"

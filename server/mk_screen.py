@@ -2,16 +2,18 @@
 requests instead of the scrolling log. Text mode as on a PC of the early 1990s: the VGA palette, and code page 437's
 box, shade and half-block characters only."""
 import collections
+import errno
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
 import time
 import unicodedata
 
-from mk_log import secs
+from mk_log import log, secs
 
 MIN_W, MIN_H = 80, 20  # a smaller window shows the log
 KEPT_LINES = 2000  # log lines kept for the log view, and written to the terminal when the screen closes
@@ -766,25 +768,71 @@ class Feed:
         return 2
 
 
+class LinkRefused(OSError):
+    """MK_CONSOLE_LOG names a symbolic link or another reparse point: the log is not written through it"""
+
+
+def open_unfollowed(path, flags, mode=0o600, same=None):
+    """os.open(path, flags, mode) that follows no symbolic link at path (its last part) and opens no other reparse
+    point: O_NOFOLLOW where the OS has it (POSIX); without it (Windows, whose os.open follows links and creates a
+    missing target) a link there is refused before the open. On every OS the file opened must then be the one lstat
+    finds at path (checked on the descriptor: a path changed meanwhile is caught too), and with same (a descriptor) that
+    file. Else LinkRefused, with nothing written: flags without O_TRUNC, the caller truncates"""
+    def link(st):
+        return stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    refused = f"{path!r} is a symbolic link or another reparse point, which the console log does not follow"
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if not nofollow and link(os.lstat(path)):
+            raise LinkRefused(refused)
+    except FileNotFoundError:
+        pass
+    try:
+        fd = os.open(path, flags | nofollow, mode)
+    except OSError as e:  # (O_NOFOLLOW on a link: ELOOP; FreeBSD's EMLINK)
+        if nofollow and e.errno in (errno.ELOOP, getattr(errno, "EMLINK", None)):
+            raise LinkRefused(refused) from None
+        raise
+    try:
+        at, got = os.lstat(path), os.fstat(fd)
+        if link(at):
+            raise LinkRefused(refused)
+        ref = os.fstat(same) if same is not None else at
+        if (got.st_dev, got.st_ino) != (at.st_dev, at.st_ino) or (got.st_dev, got.st_ino) != (ref.st_dev, ref.st_ino):
+            raise LinkRefused(f"{path!r} changed while it was opened (a link put there?)")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 class Capture:
     """the console's log file, and file descriptor 2 while the screen is up. The engine's library writes its lines to
     descriptor 2 itself, which would land in the middle of the picture: the descriptor is pointed at the file, and
     lines() returns what the engine added since. The server's own lines are written there as well (write), so the file
     is the whole console in order and on disk at once: when the process is ended from inside the engine (its watchdog,
     a sticky CUDA error: _exit, which runs no cleanup) the reason and the log are there to read.
-    A clean close removes it. path: the file to use (MK_CONSOLE_LOG), else a new one in the temporary directory."""
+    A clean close removes it. path: the file to use (MK_CONSOLE_LOG; a symbolic link or reparse point there is not
+    followed: LinkRefused), else a new one in the temporary directory."""
 
     def __init__(self, path=None):
         binary = getattr(os, "O_BINARY", 0)
         if path:
-            self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND | binary, 0o600)
+            self.fd = open_unfollowed(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | binary)
+            try:
+                os.ftruncate(self.fd, 0)
+                rd = open_unfollowed(path, os.O_RDONLY | binary, same=self.fd)
+            except BaseException:
+                os.close(self.fd)
+                raise
+            self.rd = os.fdopen(rd, "rb")
         else:
             fd, path = tempfile.mkstemp(prefix="mk-server-", suffix=".log")
             os.close(fd)
             self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | binary)
+            self.rd = open(path, "rb")
         self.path, self.tail, self.lock = path, b"", threading.Lock()
         self.own = collections.deque()  # the server's lines written and not yet read back (lines() leaves them out)
-        self.rd = open(path, "rb")
         self.saved = os.dup(2)
         os.dup2(self.fd, 2)
 
@@ -1059,11 +1107,13 @@ def open_screen(info):
         if restore is None:
             raise OSError("no VT sequences")
         capture = Capture(os.environ.get("MK_CONSOLE_LOG"))
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as e:
         if restore is not None:
             restore()
         if fd is not None:
             os.close(fd)
+        if isinstance(e, LinkRefused):  # (the view needs its log file: the plain console, and why)
+            log(f"warning: MK_CONSOLE_LOG: {e}: the full-screen view is off, the console shows the log lines")
         return None
     out = open(fd, "w", encoding="utf-8", errors="replace", newline="")
 

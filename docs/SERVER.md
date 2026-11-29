@@ -96,7 +96,7 @@ what they do.
 | templates and output | `--chat-template-file PATH`, `--chat-template TEMPLATE`, `--chat-template-kwargs JSON` (`MK_CHAT_TEMPLATE_KWARGS`), `--reasoning-format` [auto] (`MK_REASONING_FORMAT`), `--content-specials` [text] (`MK_CONTENT_SPECIALS`) |
 | sampling defaults | `--temp` [1.0], `--top-p` [0.95], `--top-k` [20; <= 0: off], `--min-p` [0]: for requests that leave the field out; [sampling](#sampling) |
 | images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--image-cache-mb` [2048] (`MK_IMAGE_CACHE_MB`), `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--video-cache-mb` [5120] (`MK_VIDEO_CACHE_MB`), `--video-codecs` [[the decoder list](#video-decoders)] (`MK_VIDEO_CODECS`), `--ffmpeg` (`MK_FFMPEG`) |
-| engine environment | `MK_CK_SLOTS` [8; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_WATCHDOG_SPIN` [0.25; 0 frees the CPU core the engine's GPU waits hold: [configuration](CONFIGURATION.md#keep-warm-and-watchdog)], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
+| engine environment | `MK_CK_SLOTS` [8; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_WATCHDOG_SPIN` [0.25; 0 frees the CPU core the engine's GPU waits hold: [configuration](CONFIGURATION.md#keep-warm-and-watchdog)], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256 or 2 x `MK_MAX_BODY_MB`, the larger], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
 
 ## The conversation cache
 
@@ -579,9 +579,11 @@ them; the request is translated to a chat request, as llama-server does.
   before its `max_tokens`, as Anthropic's API reports it; the OpenAI routes say "length" for both), `stop_sequence`
   (with `stop_sequence`) or `tool_use`; `usage` with `input_tokens` (prefilled), `cache_read_input_tokens` (reused from
   the cache) and `output_tokens`.
-- **Streams:** `message_start`, `ping`, `content_block_start` / `content_block_delta` (`thinking_delta`, `text_delta`,
-  and `input_json_delta` pieces of each tool call's input as it is generated) / `content_block_stop`, `message_delta`,
-  `message_stop`; an error after the start is an `error` event.
+- **Streams:** `message_start` and `ping` when the prefill starts (with images to encode, when they start encoding),
+  `ping` again every 10 s while they encode and while a long prefill runs ([Streaming](#streaming-and-tool-calls)),
+  `content_block_start` / `content_block_delta` (`thinking_delta`, `text_delta`, and `input_json_delta` pieces of each
+  tool call's input as it is generated) / `content_block_stop`, `message_delta`, `message_stop`; an error after the
+  start is an `error` event.
 - **Errors** in Anthropic's shape: `{"type": "error", "error": {"type": "invalid_request_error", ...}}`.
 
 ### OpenAI Responses API
@@ -644,7 +646,19 @@ the prompt exactly as a generation request would (template, tools, images as the
 
 ### Streaming and tool calls
 
-Streams follow each API's event format (above). Tool calls are parsed as the model writes them:
+Streams follow each API's event format (above). A stream opens (status 200, its headers and first event) when the
+prompt's images start encoding or its prefill begins, not at the first token: on `/v1/chat/completions` with the
+`{"role": "assistant", "content": null}` chunk, on `/v1/messages` with `message_start` and a `ping`, on `/v1/responses`
+with `response.created` and `response.in_progress`. While the prompt is processed (image encodes, a long prefill), a
+stream that has sent nothing for 10 s gets a keep-alive: an SSE comment line (`: keep-alive`) on chat (with
+`return_progress` the prefill's `prompt_progress` chunks come instead), a `ping` event on `/v1/messages`,
+`response.in_progress` on `/v1/responses`; clients and proxies with a read timeout drop a silent stream (Codex after
+300 s). The events from the first token on are those of a stream without them. What is refused before the opening (bad
+parameters, a prompt longer than the context, the 503s) is an HTTP error with its status; a failure after it is the
+stream's last event ([errors](#errors-cancels-and-disconnects)). A request waiting for the engine (with `--agents`, for
+a free slot) sends nothing until its prompt starts.
+
+Tool calls are parsed as the model writes them:
 
 - A parameter's value runs to its `</parameter>`, so it may hold any text, tool-call markup included (a file that
   contains it, as llama.cpp's parser reads it). A call counts only with both closing tags (`</function>`,
@@ -984,7 +998,10 @@ characters, a path 200 (the client's error body has the whole message).
 
 On a terminal the server draws a full-screen view instead of scrolling the log (text mode: box and block characters,
 24-bit colors; it needs 80 x 20 characters, a smaller window shows the log). `--plain` (`MK_PLAIN=1`) keeps the log
-lines on a terminal too, with one status line under them that is rewritten in place while a request runs. The view has:
+lines on a terminal too, with one status line under them that is rewritten in place while a request runs. There each
+line is written by the thread that logs it, so a selection in the console window (QuickEdit) or Ctrl+S there pauses
+the server at its next status line until the selection or the pause ends; the full-screen view has no such stall. The
+view has:
 
 - **Engine, since start:** the context in use (the running or last request's prompt and reply; with `--agents` the
   slots busy and waiting instead), the share of all prompt tokens that was reused from the cache, the share of MTP
@@ -1013,10 +1030,11 @@ model file's name or a log line) shows as `?`.
 The engine ends the process itself, without any cleanup, when its watchdog fires or a CUDA error is sticky (the CUDA
 context is unusable; other CUDA errors are an HTTP error: [errors](#errors-cancels-and-disconnects)). For that case
 every console line, the engine's last ones included, is also written at once to a log file (named in the first
-line of the log; `MK_CONSOLE_LOG` sets it; it is removed when the view closes). `scripts/serve.bat` then gives the
-terminal back and prints the file. Started another way, the terminal stays in the view after such an exit: `cls` on
-Windows or `reset` elsewhere brings it back, and the file has the log. On Linux and macOS the view is used only when
-the server runs in the foreground of its terminal.
+line of the log; `MK_CONSOLE_LOG` sets it, and a symbolic link or other reparse point at that path is not followed:
+the console then stays plain, with a line saying why; it is removed when the view closes). `scripts/serve.bat` then
+gives the terminal back and prints the file. Started another way, the terminal stays in the view after such an exit:
+`cls` on Windows or `reset` elsewhere brings it back, and the file has the log. On Linux and macOS the view is used
+only when the server runs in the foreground of its terminal.
 
 The view is drawn 10 times a second while a request runs, 4 times while the model loads and once a second
 otherwise. The server reports a request's progress 4 times a second; between two reports the bars and levels glide
@@ -1068,7 +1086,10 @@ the rest:
 - **Engine errors:** a CUDA error or non-finite logits make the engine throw; the server answers HTTP 500 and keeps
   serving. In a stream that has started (status 200 sent), the error is the last event, OpenAI style: `data: {"error":
   {"message": ..., "type": "server_error", "code": 500}}`, then `data: [DONE]` (Anthropic: an `error` event; Responses:
-  `response.failed`). Errors carry llama-server's `code` (the HTTP status) next to `message` and `type`.
+  `response.failed`). Errors carry llama-server's `code` (the HTTP status) next to `message` and `type`. The message
+  of such a failure is the exception's text, as llama-server's; with an API key set (a server other machines reach) it
+  is `internal error, see the server's console` instead (an exception's text can name a local path), and the console
+  line has the text. 4xx messages and the server's own 503 texts are the same either way.
 - **A prompt longer than the context** (the reply needs 16 tokens of it) is a 400 in llama-server's machine-readable
   shape, `{"error": {"code": 400, "type": "exceed_context_size_error", "message": "request (N tokens) exceeds the
   available context size (C tokens), try increasing it", "n_prompt_tokens": N, "n_ctx": C}}`: clients that compact or
@@ -1116,16 +1137,18 @@ another client's, as with llama-server.
   (`/v1/health`) and an `OPTIONS` (CORS preflight) must carry the key, as `Authorization: Bearer KEY` (the OpenAI
   clients' `api_key`) or `x-api-key: KEY` (the Anthropic clients'); others get a 401 with `WWW-Authenticate: Bearer`
   (llama-server's error shape; Anthropic's on `/v1/messages`, the Responses API's on `/v1/responses`) before the body is
-  read. Prefer the environment variable: an option shows in the process list. Over plain HTTP the key crosses the
-  network in clear text: beyond a trusted LAN, put a TLS reverse proxy in front. A server listening on anything but a
-  loopback address without a key says so in a warning at startup: anyone who can reach the port can use the model and
-  read its replies.
+  read. The key is ASCII: one with any other character ends the server at startup with a message (clients cannot send
+  it in a header reliably). Prefer the environment variable: an option shows in the process list. Over plain HTTP the
+  key crosses the network in clear text: beyond a trusted LAN, put a TLS reverse proxy in front. A server listening on
+  anything but a loopback address without a key says so in a warning at startup: anyone who can reach the port can use
+  the model and read its replies.
 
 - **Host names (DNS rebinding):** a request whose `Host` is not `localhost`, an IP address, the `--host` name or an
   `--allow-host` name (any port; repeatable or comma-separated, env `MK_ALLOW_HOSTS`) gets a 403 naming the option. A
   web page that points its own domain at this machine would otherwise be same-origin with the server and could read
   `/props`, `/metrics` and the replies. `--allow-host '*'` accepts any name (e.g. behind a reverse proxy) and turns this
-  check off. Reaching the server by its machine name from the LAN needs that name in `MK_ALLOW_HOSTS`.
+  check off. Reaching the server by its machine name from the LAN needs that name in `MK_ALLOW_HOSTS`. An HTTP/1.1
+  request without a `Host` header gets a 400 (RFC 9112 3.2, as llama-server's); an HTTP/1.0 one needs none.
 - **Origins (other sites' pages):** a request with an `Origin` header (browsers send one with every POST and every
   cross-origin request) is answered only when that origin is the server's own (Origin's host and port equal `Host`'s)
   or listed with `--cors-origin` (repeatable or comma-separated, env `MK_CORS_ORIGINS`; default none; `*` is refused:
@@ -1179,7 +1202,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | limit | default | answer |
 |---|---|---|
 | request body, `MK_MAX_BODY_MB` | 128 MB | 413, refused before the body is read (also on `Expect: 100-continue`) |
-| request bodies in memory at once, all connections, with the reasoning Responses `encrypted_content` inflates to, `MK_MAX_INFLIGHT_MB` | 256 MB (at least `MK_MAX_BODY_MB`) | 503 with `Retry-After`, and the connection closes |
+| request bodies in memory at once, all connections, with the reasoning Responses `encrypted_content` inflates to, `MK_MAX_INFLIGHT_MB` | 256 MB, or 2 x `MK_MAX_BODY_MB` when that is larger (set: at least `MK_MAX_BODY_MB`) | 503 with `Retry-After`, and the connection closes |
 | a connection's read or write without progress, `MK_TIMEOUT_S` | 600 s (llama-server's `--timeout`; 0: none) | the connection closes: an idle keep-alive one, a stalled request (a reply has the limit below) |
 | a reply's writes waiting for its client to read, in all over the reply, its status line and headers included, streamed or not (fixed) | 60 s, or `MK_TIMEOUT_S` when that is shorter and not 0 | the client counts as gone, as after a disconnect: the generation stops and the engine is free for the requests waiting for it. What the socket takes at once does not count, so a client that reads as the reply comes never nears it; one that reads a little before each write would time out reaches it as one that stopped reading does |
 | a request's arrival, first byte to the last of its body, `MK_REQUEST_TIMEOUT_S` | 300 s (0: none) | the connection closes. A client sending a byte at a time never hits `MK_TIMEOUT_S`, but hits this; generating the reply does not count |

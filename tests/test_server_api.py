@@ -1,7 +1,8 @@
 """API completeness of server/mk_server.py without a GPU:
 tool calls whose values hold tool-call markup, tool-call arguments streamed as they are generated (OpenAI and Anthropic
 shapes, the official SDKs' stream accumulators when installed), Anthropic typed tools and unknown blocks, the context
-overflow error, reasoning format and template defaults, llama-server's extra request fields, chunked request bodies."""
+overflow error, reasoning format and template defaults, llama-server's extra request fields, streams that open when the
+prompt's processing starts and keep alive through it, chunked request bodies."""
 import base64
 import http.client
 import io
@@ -900,6 +901,128 @@ class RequestFieldTests(_HttpCase):
                              ({"samplers": "kkpmt"}, "samplers"), ({"samplers": 3}, "samplers")):
             status, data = http_.post({**base, **extra})
             self.assertEqual((status, json.loads(data)["error"]["message"].split(":")[0]), (400, field), extra)
+
+
+class StreamOpeningTests(_HttpCase):
+    """streamed chat completions and messages open (status 200, headers, the first event) when the image encodes or
+    the prefill start, not at the first token, and send a keep-alive every RESP_KEEPALIVE_S while the prompt is
+    processed: an SSE comment on chat, Anthropic's ping on /v1/messages (after message_start); the rest of the stream is
+    a stream's without them; a failure after the opening is an event of the stream, a refusal before it a status"""
+
+    HI = [{"role": "user", "content": "hello"}]
+    # (route, request, the first content event's bytes)
+    ROUTES = (("/v1/chat/completions", {"messages": HI, "max_tokens": 20, "stream": True}, b'"content": "a'),
+              ("/v1/messages", {"messages": HI, "max_tokens": 20, "stream": True}, b"event: content_block_start"))
+
+    def timed(self, http_, path, body, first):
+        """(seconds to the response's head, seconds to the first content event, the raw response)"""
+        data = json.dumps(body).encode()
+        req = (b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+               b"Connection: close\r\n\r\n%s")
+        out, t_head, t_first, t0 = b"", None, None, time.monotonic()
+        with socket.create_connection(("127.0.0.1", http_.port), timeout=20) as s:
+            s.sendall(req % (path.encode(), len(data), data))
+            while True:
+                b = s.recv(65536)
+                if not b:
+                    break
+                out += b
+                if t_head is None and b"\r\n\r\n" in out:
+                    t_head = time.monotonic() - t0
+                if t_first is None and first in out:
+                    t_first = time.monotonic() - t0
+        return t_head, t_first, out
+
+    def events(self, path, raw):
+        """the stream's events without the ids and times that differ between runs, its keep-alives left out (chat:
+        comments, which _sse drops; messages: the pings after message_start's own)"""
+        if path == "/v1/chat/completions":
+            return [{k: v for k, v in json.loads(e).items() if k not in ("id", "created", "timings")}
+                    for e in _sse(raw)[1][:-1]]
+        evs = _sse_events(raw)[1]
+        evs[0][1]["message"]["id"] = ""
+        return evs[:2] + [e for e in evs[2:] if e[0] != "ping"]
+
+    def test_a_stream_opens_when_the_prefill_starts_and_keeps_alive(self) -> None:
+        for path, body, first in self.ROUTES:
+            _, http_ = self.serve(_ScriptEngine(["a", "b", "c"]))
+            want = self.events(path, self.timed(http_, path, body, first)[2])  # (an instant prefill: no keep-alives)
+            _, http_ = self.serve(_ProgressEngine(["a", "b", "c"], n_chunks=6, chunk_s=0.25))  # (1.5 s of prefill)
+            with mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.3):
+                t_head, t_first, raw = self.timed(http_, path, body, first)
+            self.assertLess(t_head, 0.75, path)  # (at the prefill's start, its 1.5 s still to come)
+            self.assertGreater(t_first, 1.4, path)
+            before = raw[:raw.rindex(b"data: ", 0, raw.index(first))]  # (to the first content event)
+            if path == "/v1/chat/completions":
+                self.assertGreaterEqual(before.count(b"\r\n: keep-alive\n\n\r\n"), 2, before)  # (~0.5, ~1.0, ~1.5 s)
+                self.assertEqual(before.count(b"data: "), 1, before)  # (the role chunk, then comments only)
+            else:
+                names = [n for n, _ in _sse_events(raw)[1]]
+                names = names[:names.index("content_block_start")]
+                self.assertEqual(names[0], "message_start")
+                self.assertGreaterEqual(len(names), 4, names)  # (its ping, then at ~0.5, ~1.0, ~1.5 s)
+                self.assertEqual(set(names[1:]), {"ping"})
+            self.assertEqual(self.events(path, raw), want, path)  # (message_start's usage too)
+
+    def test_a_stream_opens_when_its_images_start_encoding(self) -> None:
+        class SlowEncode(_FakeVisionLib):  # (1.2 s of CPU encoding before the prefill; the prefill itself is instant)
+            def mkv_image_encode(self, ctx, h):
+                time.sleep(1.2)
+                return super().mkv_image_encode(ctx, h)
+        png = base64.b64encode(b"png").decode()
+        parts = {"/v1/chat/completions": {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}},
+                 "/v1/messages": {"type": "image",
+                                  "source": {"type": "base64", "media_type": "image/png", "data": png}}}
+        for path, body, first in self.ROUTES:
+            srv, http_ = self.serve(_ScriptEngine(["a", "b", "c"]))
+            v = object.__new__(self.mk.Vision)
+            v.L, v.ctx, v.cache, v.cache_max = SlowEncode(), 1, {}, 8
+            srv.vision, srv.vis_start, srv.vis_end, srv.img_pad = v, 1001, 1002, 1003
+            body = {**body, "messages": [{"role": "user", "content": [{"type": "text", "text": "what?"}, parts[path]]}]}
+            with mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.3):
+                t_head, t_first, raw = self.timed(http_, path, body, first)
+            self.assertLess(t_head, 0.6, path)
+            self.assertGreater(t_first, 1.1, path)
+            before = raw[:raw.index(first)]
+            if path == "/v1/chat/completions":
+                self.assertGreaterEqual(before.count(b": keep-alive\n\n"), 2, before)  # (~0.5, ~1.0 s)
+            else:
+                evs = _sse_events(raw)[1]
+                self.assertGreaterEqual([n for n, _ in evs].count("ping"), 3)  # (its own, then ~0.5, ~1.0 s)
+                start, delta = evs[0][1]["message"]["usage"], evs[-2][1]["usage"]  # (message_start's, message_delta's)
+                self.assertEqual((evs[0][0], evs[-2][0]), ("message_start", "message_delta"))
+                self.assertEqual((start["input_tokens"], start["cache_read_input_tokens"]),
+                                 (delta["input_tokens"], delta["cache_read_input_tokens"]))
+                self.assertGreater(start["input_tokens"], 6)  # (the image's rows are in it)
+
+    def test_a_failure_after_the_opening_is_an_event_and_a_refusal_before_it_a_status(self) -> None:
+        class FailingPrefill(_ProgressEngine):
+            def prefill(self, toks, ck_at=-1, cks=(), images=()):
+                time.sleep(0.3)
+                raise RuntimeError("prefill: out of memory (test)")
+        for path, body, first in self.ROUTES:
+            srv, http_ = self.serve(FailingPrefill(["a"]))
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+                _, _, raw = self.timed(http_, path, body, first)
+            self.assertTrue(raw.startswith(b"HTTP/1.1 200 "), raw[:200])
+            self.assertIn("out of memory (test)", err.getvalue())
+            if path == "/v1/chat/completions":
+                payloads = _sse(raw)[1]
+                self.assertEqual(payloads[-1], b"[DONE]")
+                e = json.loads(payloads[-2])["error"]
+                self.assertEqual((e["type"], e["code"], e["message"]),
+                                 ("server_error", 500, "prefill: out of memory (test)"))
+            else:
+                evs = _sse_events(raw)[1]
+                self.assertEqual([n for n, _ in evs][:2] + [evs[-1][0]], ["message_start", "ping", "error"])
+                self.assertEqual(evs[-1][1]["error"], {"type": "api_error", "message": "prefill: out of memory (test)"})
+            # (refused before the opening: a prompt over the context, a bad parameter)
+            srv.args.ctx = 8
+            for bad in ({"messages": [{"role": "user", "content": "x" * 50}]}, {"temperature": "hot"}):
+                st, _, raw = self.timed(http_, path, {**body, **bad}, first)
+                self.assertTrue(raw.startswith(b"HTTP/1.1 400 "), (path, bad, raw[:200]))
+                self.assertNotIn(b"text/event-stream", raw)
 
 
 class ChunkedBodyTests(_HttpCase):
