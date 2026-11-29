@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (not on native Windows: its bash.exe is WSL's, which gets the Windows paths as mangled Linux ones)
@@ -114,6 +115,30 @@ extern "C" int mk_step(int x) { return other_c(mk_cpp(x)); }
             # the link's form: nvcc hands -Xlinker on to g++
             got = self.exports(d, "-Xlinker", "--version-script=" + os.path.join(ROOT, "libqwen38mk.map"))
             self.assertEqual(got, {"mk_version", "mk_step"})
+
+
+class CliManifest(unittest.TestCase):
+    """build.ps1's application manifest of qwen38_mk.exe, as text and XML (that Windows applies it is a check of a build:
+    mt.exe -inputresource and a run with a non-ASCII path)"""
+
+    def test_utf8_code_page_and_long_paths(self):
+        with open(os.path.join(ROOT, "build.ps1"), encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r'Set-Content -Encoding ascii "build_win\\qwen38_mk\.manifest" @\((.*?)\)\r?\n', text, re.S)
+        self.assertIsNotNone(m, "build.ps1 writes no build_win\\qwen38_mk.manifest")
+        root = ET.fromstring("\n".join(re.findall(r"'([^']*)'", m.group(1))).encode())
+        v1, v3 = "{urn:schemas-microsoft-com:asm.v1}", "{urn:schemas-microsoft-com:asm.v3}"
+        self.assertEqual((root.tag, root.get("manifestVersion")), (v1 + "assembly", "1.0"))
+        ws = root.find(f"{v3}application/{v3}windowsSettings")
+        self.assertIsNotNone(ws)
+        self.assertEqual(ws.findtext("{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage"), "UTF-8")
+        self.assertEqual(ws.findtext("{http://schemas.microsoft.com/SMI/2016/WindowsSettings}longPathAware"), "true")
+        # the CLI's link embeds it; the library's does not (the code page belongs to the process: python.exe's)
+        cli = re.search(r'Run \$nvcc \(\$link \+ @\("main\.cu"\).*?"-o", "qwen38_mk\.exe"\)\)', text, re.S)
+        self.assertIsNotNone(cli)
+        self.assertIn('"-Xlinker", "/MANIFEST:EMBED", "-Xlinker", "/MANIFESTINPUT:build_win\\qwen38_mk.manifest"',
+                      cli.group(0))
+        self.assertEqual(text.count("/MANIFESTINPUT:"), 1)
 
 
 @unittest.skipUnless(BASH and shutil.which("sed"), "needs a POSIX shell and sed (not native Windows)")
