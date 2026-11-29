@@ -1,6 +1,7 @@
 """Tests of the full-screen console (server/mk_screen.py) without a terminal: the gauges' arithmetic, the board's
 frames as text, what the server reports to it over HTTP (fake engines from test_mk_server.py), the log file that
-takes file descriptor 2, and the screen's writes to a stream."""
+takes file descriptor 2, and the screen's writes to a stream; where there are pseudo-terminals, the POSIX paths on
+one."""
 import contextlib
 import io
 import os
@@ -18,6 +19,32 @@ FULL, HALF = chr(0x2588), chr(0x2584)
 # the screen's own sequences in what it writes: colors, a row's position, the clear and reset, synchronized output
 OWN = re.compile(r"\x1b\[(?:38;2;\d+;\d+;\d+;48;2;\d+;\d+;\d+m|\d+;1H|0m|2J|\?2026[hl])")
 INFO = {"model": "model.gguf", "url": "http://127.0.0.1:8089", "ctx": 100000, "slots": 0}
+# test_the_screen_on_a_pseudo_terminal's child, on the pty, the leader of a session of its own: argv[1] the server's
+# directory; a failed check closes the screen first, so its traceback reaches the terminal
+PTY_CHILD = """\
+import fcntl, os, struct, sys, termios, time
+sys.path.insert(0, sys.argv[1])
+import mk_screen
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)  # (the pty becomes its controlling terminal, its process group the foreground)
+fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+assert os.tcgetpgrp(0) == os.getpgrp(), "not in the foreground"
+mode, log = termios.tcgetattr(0), os.environ["MK_CONSOLE_LOG"]
+s = mk_screen.open_screen({"model": "m.gguf", "url": "http://127.0.0.1:1", "ctx": 1000, "slots": 0})
+assert s is not None, "no screen"
+try:
+    assert (s.size(), s.capture.path) == ((100, 30), log), (s.size(), s.capture.path)
+    assert termios.tcgetattr(0)[3] & (termios.ICANON | termios.ECHO) == 0, "the keys' mode"
+    os.write(2, b"[mk] an engine line\\n")
+    end = time.monotonic() + 10
+    while s.board.mode != "log" and time.monotonic() < end:  # (the key the parent sends)
+        time.sleep(0.02)
+    assert s.board.mode == "log", "the key did not arrive"
+    with open(log, "rb") as f:
+        assert b"[mk] an engine line" in f.read(), "the log file"
+finally:
+    s.close()
+assert termios.tcgetattr(0) == mode and os.isatty(2) and not os.path.exists(log), "after close"
+"""
 
 
 class _Case(unittest.TestCase):
@@ -546,6 +573,50 @@ class ScreenTests(_Case):
         self.assertEqual(len(lines), 1, lines)
         self.assertRegex(lines[0], r"^warning: MK_CONSOLE_LOG: '.*console\.log' is a symbolic link or another reparse "
                                    r"point, which the console log does not follow: the full-screen view is off")
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "openpty"), "a POSIX pseudo-terminal")
+    def test_the_screen_on_a_pseudo_terminal(self) -> None:
+        """the POSIX paths on a terminal that is a process's own, in its foreground (a child in a session of its own,
+        PTY_CHILD): open_screen, the keys' mode (termios), the window's size, the log file MK_CONSOLE_LOG names with an
+        engine line from descriptor 2, a key read, close (the terminal's mode and descriptor 2 back, the log lines
+        written, the file gone)"""
+        import select
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "TERM": "xterm", "MK_CONSOLE_LOG": os.path.join(d, "console.log"),
+                   "PYTHONDONTWRITEBYTECODE": "1"}
+            master, slave = os.openpty()
+            try:  # (subprocess: no Python runs between its fork and exec, as pty.fork's would in a threaded process)
+                p = subprocess.Popen([sys.executable, "-c", PTY_CHILD, str(base.ROOT / "server")], stdin=slave,
+                                     stdout=slave, stderr=slave, env=env, start_new_session=True)
+            finally:
+                os.close(slave)
+            out, sent, end = b"", False, time.monotonic() + 30
+            try:
+                while time.monotonic() < end:
+                    if not sent and self.mk.Screen.ENTER.encode() in out:
+                        os.write(master, b"l")  # (the log view's key)
+                        sent = True
+                    if select.select([master], [], [], 0.1)[0]:
+                        try:
+                            data = os.read(master, 65536)
+                        except OSError:  # (EIO: the child closed the terminal)
+                            break
+                        if not data:
+                            break
+                        out += data
+            finally:
+                os.close(master)
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:  # (stuck)
+                    p.kill()
+                    p.wait()
+        self.assertEqual(p.returncode, 0, out.decode("utf-8", "replace")[-3000:])
+        tail = out[out.rindex(self.mk.Screen.LEAVE.encode()):].decode("utf-8", "replace")
+        self.assertIn("console log, kept if the server ends without closing its screen", tail)
+        self.assertIn("[mk] an engine line", tail)  # (the log lines after the screen, the engine's among them)
 
     def test_a_line_from_inside_the_board_does_not_stop_the_screen(self) -> None:
         mk = self.mk
