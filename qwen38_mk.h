@@ -6,9 +6,11 @@
 #include <string>
 #include <vector>
 
-// A failed (non-sticky) CUDA call inside the engine, or no finite logit. The sequence it ran on is then undefined:
-// reset() it before the next use (the C API does; a slot call marks its slots failed, see slots_open). Sticky errors
-// (the CUDA context is lost) exit the process with code 4.
+// A failed (non-sticky) CUDA call inside the engine, no finite logit, or another failure part way through a prefill (a
+// std::bad_alloc, a host check) once it began to change the sequence (before that, prefill() throws the failure itself
+// and has changed nothing). The sequence it ran on is then undefined: reset() it before the next use (the C API does; a
+// slot call marks its slots failed, see slots_open). Sticky errors (the CUDA context is lost) exit the process with
+// code 4.
 struct MKCudaError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -28,9 +30,9 @@ struct MKImage {
 };
 
 struct MKStats {
-    long cycles = 0;
-    long drafted = 0;
-    long accepted = 0;
+    long long cycles = 0;
+    long long drafted = 0;
+    long long accepted = 0;
     int last_T = 0, last_nd = 0, last_acc = 0; // the last step: tokens verified, drafts produced, accepted
 };
 
@@ -117,10 +119,11 @@ class MKEngine {
     std::vector<int> ck_pinned() const;
     // Asks a batched prefill running on another thread (or the next one) to stop at its next chunk boundary: a host flag
     // read between chunks, no GPU work, callable from any thread. That prefill() then waits for the chunks already on
-    // the GPU and throws MKCancelled, with nothing of it kept: the sequence, the recurrent state and the checkpoints go
-    // back to the last checkpoint that existed before the call (or to a reset when there is none), the draft vocabulary
-    // and the image spans to what they were at that position. Each prefill() clears the flag when it returns;
-    // cancel(false) clears it too.
+    // the GPU and throws MKCancelled, with nothing of it kept: the sequence and the recurrent state go back to the newest
+    // checkpoint the call neither saved nor evicted (the checkpoints it saved are dropped, and so are those it evicted
+    // to make room for them, whose slots may hold its snapshots: e.g. back at 4096, not at 5120, when it took 5120's
+    // slot), or to a reset when there is none; the draft vocabulary and the image spans go back to what they were at
+    // that position. Each prefill() clears the flag when it returns; cancel(false) clears it too.
     void cancel(bool on = true);
     // Progress of the prefill() running on another thread (callable from any thread; host counters, no GPU work): *done
     // of the *total positions of its batched part are processed. After it returns: that prefill's last values.
@@ -258,6 +261,7 @@ class MKEngine {
                       const std::vector<MKImage> & images);
     static int n_vocab();
     static int n_embd(); // width of an MKImage row
+    static int maxd();   // MAXD: the most tokens of one decode verify pass (8; 16 in a -DMK_MAXD=16 build)
     // Keep-warm load (capi.cpp, MK_KEEP_WARM_S): launches one kernel of blocks x threads on `stream` (a cudaStream_t)
     // that touches no engine memory and ends when the word at stop (device pointer of host-mapped memory) becomes
     // non-zero, or after ms milliseconds; spin 1 = every thread busy-loops, 0 = one thread polls with __nanosleep.

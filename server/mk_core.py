@@ -118,6 +118,10 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
         self.lock = FifoLock()
         self.warned = set()
         self.setup_slots(args)
+        pin = getattr(self.eng, "pinned_mib", lambda: None)()  # (page-locked host memory; None: an older library)
+        if pin is not None:
+            more = f"; the host cache pins up to {self.store_mib:,} MiB more as it fills" if self.parked is not None else ""
+            log(f"pinned host memory: {pin:,.1f} MiB{more}")
         drafts = f"{args.draft} drafts" if self.eng.has_mtp else "no drafts (no MTP layer)"
         exact = ", exact reuse" if self.eng.exact else ""
         self.t_start = time.time()

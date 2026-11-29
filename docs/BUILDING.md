@@ -346,8 +346,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - `qwen38_mk.cu`, `prefill*.cuh`, `wv.cuh`, `wv_dev.cuh`: the engine's device code; `engine.cu`, `engine_impl.h` and
   the other host files of the Makefile's `HOST_SRC`, `loader.cuh`, `wv_host.cuh`: its host side; `mk_shared.cuh`,
   `mk_launch.h`, `qwen38_mk.h` (the API), `gguf.h`: shared ([ENGINE.md](ENGINE.md#files) has what each file holds)
-- `capi.cpp`: the C API of `libqwen38mk.so` / `qwen38mk.dll` (and the keep-warm thread); `libqwen38mk.map`: the
-  library's exports (a linker version script)
+- `capi.cpp`: the C API of `libqwen38mk.so` / `qwen38mk.dll` (and the keep-warm thread); `qwen38_mk_c.h`: its public
+  header ([ENGINE.md](ENGINE.md#the-c-api)); `libqwen38mk.map`: the library's exports (a linker version script)
 - `main.cu`: the `qwen38_mk` CLI; `logit_stats.h`: the accuracy comparison shared by the CLI and the tools
 - `server/mk_server.py`: the HTTP server's entry point; the other `server/mk_*.py`: the rest of it
   ([ENGINE.md](ENGINE.md#files) has what each file holds)

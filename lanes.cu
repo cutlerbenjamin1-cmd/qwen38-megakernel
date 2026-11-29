@@ -107,8 +107,8 @@ void MKEngine::Impl::slots_ok(const std::vector<int> & slots) {
 void MKEngine::Impl::ck_slots_free(std::vector<CkSlot> & v) noexcept {
     for (CkSlot & s : v) {
         if (s.ev) cudaEventDestroy(s.ev);
-        if (s.mem) cudaFreeHost(s.mem);
-        if (s.ring) cudaFreeHost(s.ring);
+        if (s.mem) mk_host_free(s.mem);
+        if (s.ring) mk_host_free(s.ring);
     }
     v.clear();
 }
@@ -118,7 +118,7 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
     cudaDeviceSynchronize();
     for (Lane & l : lanes) {
         ck_slots_free(l.ck);
-        if (l.ctl_eg_host) cudaFreeHost(const_cast<Ctl *>(l.ctl_eg_host));
+        if (l.ctl_eg_host) mk_host_free(const_cast<Ctl *>(l.ctl_eg_host));
     }
     lanes.clear();
     for (size_t i = na; i < allocs.size(); i++) use_pool ? cudaFreeAsync(allocs[i], 0) : cudaFree(allocs[i]);
@@ -136,7 +136,7 @@ auto MKEngine::Impl::ck_new_slots(int n) -> std::vector<CkSlot> {
     const size_t nf = CK_NS + CK_NC + CK_NH;
     for (int i = 0; i < n; i++) {
         CkSlot s;
-        if (cudaHostAlloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
+        if (mk_host_alloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
             cudaGetLastError();
             fprintf(stderr, "[mk] warning: no pinned host memory for slot checkpoint %d: keeping %d\n", i + 1, i);
             break;
@@ -152,7 +152,7 @@ auto MKEngine::Impl::ck_new_slots(int n) -> std::vector<CkSlot> {
             ck_slots_free(v);
             throw;
         }
-        if (ring_bytes_ck > 0 && cudaHostAlloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
+        if (ring_bytes_ck > 0 && mk_host_alloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
             s.ring = nullptr; // (as ck_alloc's: restores of this checkpoint refill the rings, not exact)
             fprintf(stderr, "[mk] warning: no pinned host memory for a slot checkpoint's KV window rings: its restores refill them (not exact)\n");
@@ -347,7 +347,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         b.rope = rope;
         {
             Ctl * ce = nullptr;
-            CK(cudaHostAlloc(reinterpret_cast<void **>(&ce), sizeof(Ctl), cudaHostAllocMapped));
+            CK(mk_host_alloc(reinterpret_cast<void **>(&ce), sizeof(Ctl), cudaHostAllocMapped));
             memset(ce, 0, sizeof(Ctl));
             l.ctl_eg_host = ce;
             CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&b.ctl_eg), ce, 0));
@@ -694,11 +694,11 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
             std::vector<int> o;
             const Ctl & c = I.hctl;
             if (c.n + MAXD + 2 < I.ctx) { // (else full: no tokens)
-                step(o);
+                const int T = I.step_live(o); // (the slot's counters only: stats are the engine's own sequence's)
                 MKStats & st = I.lanes[ks[0]].stats;
                 st.cycles++;
-                st.drafted += stats.last_T - 1;
-                st.accepted += stats.last_acc;
+                st.drafted += T - 1;
+                st.accepted += c.n_acc;
             }
             out[at[0]] = o;
         } else if (ks.size() >= 2) {

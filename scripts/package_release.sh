@@ -34,7 +34,7 @@ case " $FLAGS " in *" -DMK_L2_TUNE=1 "*) L2=(scripts/l2_sweep.py) ;; esac
 # the text files below are copied from the working tree: each must be the commit's (not edited since, and no untracked
 # or ignored file among them)
 SRC=('server/*.py' scripts/serve.sh scripts/exactness.py "${L2[@]}" docs README.md LICENSE THIRD_PARTY_NOTICES.md
-     requirements.txt draft_vocab_32k.bin)
+     requirements.txt draft_vocab_32k.bin qwen38_mk_c.h)
 DIFF="$(git status --porcelain --untracked-files=all --ignored -- "${SRC[@]}")"
 [ -z "$DIFF" ] || { echo "files to package are not the commit's (git status):" >&2; echo "$DIFF" >&2; exit 1; }
 
@@ -69,7 +69,7 @@ for f in "${ELF_TOOLS[@]}"; do patchelf --set-rpath '$ORIGIN/..' "$STAGE/$f"; do
 cp server/*.py "$STAGE/server/"
 cp scripts/serve.sh scripts/exactness.py "${L2[@]}" "$STAGE/scripts/"
 cp -r docs "$STAGE/"
-cp README.md LICENSE THIRD_PARTY_NOTICES.md requirements.txt draft_vocab_32k.bin "$STAGE/"
+cp README.md LICENSE THIRD_PARTY_NOTICES.md requirements.txt draft_vocab_32k.bin qwen38_mk_c.h "$STAGE/"
 cp "$LLAMA/LICENSE" "$STAGE/licenses/llama.cpp-LICENSE"
 for f in "$LLAMA"/licenses/*; do [ -f "$f" ] && cp "$f" "$STAGE/licenses/llama.cpp-$(basename "$f")"; done
 sed -n '/^This software is available under 2 licenses/,$p' "$LLAMA/vendor/stb/stb_image.h" > "$STAGE/licenses/stb_image-LICENSE"

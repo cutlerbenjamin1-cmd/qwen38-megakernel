@@ -8,20 +8,33 @@ import threading
 
 from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 
+# the C API version this binding is written for: qwen38_mk_c.h's QWEN38_MK_API_VERSION (tests/test_engine_capi.py checks
+# that they agree)
+API_VERSION = 1
+
 # a -DMK_MAXD definition in the build's flags (nvcc's -D NAME=VALUE or -DNAME=VALUE; a C integer: decimal, hex, octal)
 MAXD_FLAG = re.compile(r"-D\s*MK_MAXD=(0[xX][0-9a-fA-F]+|\d+)(?![\w.])")
+# mk_build_info's maxd field in build info that is not JSON (MKFLAGS with a quote; the field comes after the flags)
+MAXD_RAW = re.compile(r'"maxd": (\d+)[,}]')
 
 
 def reply_reserve(build):
     """the positions a reply leaves free at the context's end (ContextOverflow.RESERVE) for a library's build (mk_build_info):
-    the engine steps while n + MAXD + 2 < ctx, MAXD the verify pass's rows, 8, or 16 in a -DMK_MAXD=16 build (the last
-    definition in the flags counts, as for the compiler; build info that is not JSON is searched as text)"""
-    text = (build.get("flags", build.get("raw", "")) if isinstance(build, dict) else "")
-    found = MAXD_FLAG.findall(str(text))
-    if not found:
+    the engine steps while n + MAXD + 2 < ctx, MAXD the verify pass's rows, 8, or 16 in a -DMK_MAXD=16 build. MAXD is the
+    build's own number ("maxd"); a library before it: the last -DMK_MAXD definition in the flags, as for the compiler.
+    Build info that is not JSON is searched as text"""
+    if not isinstance(build, dict):
         return ContextOverflow.RESERVE
-    v = found[-1]
-    maxd = int(v, 16) if v[:2] in ("0x", "0X") else int(v, 8) if len(v) > 1 and v[0] == "0" else int(v)
+    maxd = build.get("maxd")
+    if "raw" in build:
+        found = MAXD_RAW.findall(str(build["raw"]))
+        maxd = int(found[-1]) if found else None
+    if not (isinstance(maxd, int) and not isinstance(maxd, bool) and maxd > 0):
+        found = MAXD_FLAG.findall(str(build.get("flags", build.get("raw", ""))))
+        if not found:
+            return ContextOverflow.RESERVE
+        v = found[-1]
+        maxd = int(v, 16) if v[:2] in ("0x", "0X") else int(v, 8) if len(v) > 1 and v[0] == "0" else int(v)
     return max(ContextOverflow.RESERVE, maxd + 3)
 
 
@@ -43,6 +56,14 @@ class Engine:
 
     def __init__(self, lib, model, ctx, n_draft, draft_vocab, kv_mode=-1, mtp=None):
         L = self.L = ctypes.CDLL(lib)
+        # a library of another C API version is refused before the load; one before mk_api_version is served with what
+        # its exports offer (the hasattr checks below)
+        if hasattr(L, "mk_api_version"):
+            L.mk_api_version.restype, L.mk_api_version.argtypes = ctypes.c_int, []
+            v = L.mk_api_version()
+            if v != API_VERSION:
+                raise RuntimeError(f"{lib} has C API version {v}, this server needs version {API_VERSION} "
+                                   f"(qwen38_mk_c.h): use a library and a server of the same build (rebuild the library)")
         vp, ip, cp = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p
         sig = {
             "mk_new": (vp, [cp, ctypes.c_int, ctypes.c_int, cp, ctypes.c_int]),
@@ -118,11 +139,16 @@ class Engine:
         self._progress = hasattr(L, "mk_prefill_progress")
         if self._progress:
             L.mk_prefill_progress.restype, L.mk_prefill_progress.argtypes = None, [vp, ip, ip]
-        # decode statistics; the library's build (commit, engine flags; libraries before it: unknown)
+        # decode statistics (mk_stats2: 64-bit, with the page-locked host memory; libraries before it: mk_stats, whose
+        # long is 32 bits on Windows); the library's build (commit, engine flags; libraries before it: unknown)
         self._stats = hasattr(L, "mk_stats")
         if self._stats:
             lp = ctypes.POINTER(ctypes.c_long)
             L.mk_stats.restype, L.mk_stats.argtypes = None, [vp, lp, lp, lp]
+        self._stats2 = hasattr(L, "mk_stats2")
+        if self._stats2:
+            L.mk_stats2.restype = ctypes.c_int
+            L.mk_stats2.argtypes = [vp, ctypes.POINTER(ctypes.c_longlong), ctypes.c_int]
         # conversation state in host memory: side requests and parked conversations (libraries before it: neither)
         self.store = hasattr(L, "mk_park")
         if self.store:
@@ -184,11 +210,29 @@ class Engine:
 
     def stats(self):
         """(decode cycles, drafted tokens, accepted drafts) since the load, or None (a library without mk_stats)"""
+        if self._stats2:
+            out = (ctypes.c_longlong * 3)()
+            if self.L.mk_stats2(self.h, out, 3) == 3:
+                return out[0], out[1], out[2]
         if not self._stats:
             return None
         c, d, a = ctypes.c_long(), ctypes.c_long(), ctypes.c_long()
         self.L.mk_stats(self.h, ctypes.byref(c), ctypes.byref(d), ctypes.byref(a))
         return c.value, d.value, a.value
+
+    def pinned_bytes(self):
+        """the page-locked host memory the process holds through the library now, bytes (the token table, the checkpoint
+        pool, the host store's chunks, the slots' checkpoints, ...: mk_stats2's out[6]; host counters, any thread), or
+        None (a library without mk_stats2)"""
+        if not self._stats2:
+            return None
+        out = (ctypes.c_longlong * 7)()
+        return out[6] if self.L.mk_stats2(self.h, out, 7) == 7 else None
+
+    def pinned_mib(self):
+        """pinned_bytes in MiB (one decimal), or None"""
+        b = self.pinned_bytes()
+        return None if b is None else round(b / 2**20, 1)
 
     def _err(self, what):
         return RuntimeError(f"{what}: {self.L.mk_last_error().decode(errors='replace')}")
@@ -266,7 +310,7 @@ class Engine:
     def cancel_when(self, gone, every=0.05):
         """runs the block (a prefill call) next to a watcher thread that polls gone() every `every` seconds: once it
         returns True, the engine stops the prefill at its next chunk boundary (mk_cancel: a host flag) and the call
-        raises PrefillCancelled, with the engine back at its last checkpoint before the prefill"""
+        raises PrefillCancelled, with the engine back at the newest checkpoint the prefill neither saved nor evicted"""
         if not self._cancel or gone is None:
             yield
             return
@@ -485,8 +529,8 @@ class Engine:
     def slot_prefill(self, slot, budget):
         """feeds up to `budget` of the slot's prompt tokens; returns how many are left (0: the slot decodes from the next
         cycle on, which emits its first token). Budget 0: the rest is abandoned (the slot keeps what was fed).
-        PrefillCancelled: mk_cancel (cancel_when) stopped it at a chunk boundary, the slot is back at its last
-        checkpoint before the call (slot_sequence)"""
+        PrefillCancelled: mk_cancel (cancel_when) stopped it at a chunk boundary, the slot is back at the newest
+        checkpoint the call neither saved nor evicted (slot_sequence)"""
         r = self.L.mk_slot_prefill(self.h, slot, budget)
         if r == -2:
             raise PrefillCancelled(self.L.mk_last_error().decode(errors="replace"))

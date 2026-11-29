@@ -5,6 +5,7 @@
 #include <array>
 #include "mk_shared.cuh"
 #include "mk_launch.h"
+#include "host_pin.h" // (every pinned host allocation: mk_host_alloc / mk_host_free)
 
 using namespace mk;
 
