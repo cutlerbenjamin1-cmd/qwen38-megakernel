@@ -240,6 +240,9 @@ Notes:
   system prompt, then its last word changed. The row is the prompt time of the edited request.
 - **Questions:** 282 items, greedy, zero-shot, the same prompts for both engines, thinking off except for the 10
   MATH-500 items with thinking; scored offline. The llama.cpp answers come from the same client in the same session.
+  Every run on this page gave MMLU-Pro answers at most 1,024 tokens, which cut 22 to 25 of its 70 replies on
+  2026-11-12 before they named a choice; [bench/suite](../bench/suite/README.md) gives them 4,096, so a run of the
+  suite does not compare with these MMLU-Pro and total rows.
 
 ### Changes since the 2026-10-20 run
 

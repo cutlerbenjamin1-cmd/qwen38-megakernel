@@ -131,10 +131,10 @@ def p_gsm8k(it):
             f"'Answer: <number>'.\n\n{it['question']}"), 768, False
 
 
-def p_mmlu_pro(it):
+def p_mmlu_pro(it):  # (4,096 tokens: 1,024 cuts about a third of the replies before they name a choice)
     opts = "\n".join(f"({LET[i]}) {o}" for i, o in enumerate(it["options"]))
     return (f"The following is a multiple choice question about {it['category']}. Think step by step, then finish with "
-            f"'The answer is (X)' where X is the letter of the correct option.\n\nQuestion: {it['question']}\nOptions:\n{opts}"), 1024, False
+            f"'The answer is (X)' where X is the letter of the correct option.\n\nQuestion: {it['question']}\nOptions:\n{opts}"), 4096, False
 
 
 def p_arc_c(it):
