@@ -495,6 +495,19 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual((s.mix, s.chunk, s.solo), (128, 512, 1024))
         self.idle(srv)
 
+    def test_slot_prefill_chunk_line(self) -> None:
+        """MK_VERBOSE: one line names the tokens fed per call while no slot decodes (MK_PF_SOLO), in the form of the
+        engine's line for MK_PF_CAP (the exactness agents leg requires it); none without MK_VERBOSE"""
+        for verbose, solo, want in (
+                (True, "100 ", ["[mk] slot prefill chunk: 100 tokens (MK_PF_SOLO 100)"]),
+                (True, "", ["[mk] slot prefill chunk: 0 tokens (MK_PF_SOLO 0: the whole prompt in one call)"]),
+                (False, "100", [])):
+            with unittest.mock.patch.dict("os.environ", {"MK_PF_SOLO": solo}), \
+                    unittest.mock.patch.object(self.mk, "VERBOSE", verbose), \
+                    unittest.mock.patch.object(self.mk.CON, "line") as line:
+                self.mk.SlotScheduler(_SlotEngine(), 1, 4096)
+            self.assertEqual([c.args[0] for c in line.call_args_list], want, (verbose, solo))
+
     def test_follow_up_goes_back_to_its_slot(self) -> None:
         eng = _SlotEngine()
         srv, http_ = self.serve(eng, n=3)

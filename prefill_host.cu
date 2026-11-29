@@ -88,6 +88,7 @@ void MKEngine::Impl::pf_init() {
     if (cap != req)
         fprintf(stderr, "[mk] MK_PF_CAP %d -> %d: MK_EXACT checkpoints keep the KV window rings, %d rows (MK_KV_WIN=%d), and a "
                         "prefill chunk must not wrap them\n", req, cap, hb.kvrc, hb.kvwin);
+    if (mk_verbose()) fprintf(stderr, "[mk] prefill chunk: %d tokens (MK_PF_CAP %d)\n", cap, req);
     hp.cap = cap;
     mem_mark("before prefill scratch");
     hp.x = dalloc<float>((size_t) cap * D);
