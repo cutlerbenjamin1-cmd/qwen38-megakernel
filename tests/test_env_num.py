@@ -1,7 +1,7 @@
 """env_num.h, the engine's reader of its numeric MK_* settings, built as a small library with the first C++17 compiler on
 PATH (tests/cxx_probe.py; none: a skip). An integer is an optional sign and decimal digits, a number a whole strtod parse
 that is finite, both with blanks around them; empty or blank is the default; anything else is refused with a message
-that names the variable and its value. Every value it takes is the number atoi / atof gave for it.
+that names the variable and its value. Every value it takes is the number atoi / atof gives for it.
 
 MK_ENV_NUM_DIR: the directory whose env_num.h is tested (default: this tree's)."""
 import ctypes
