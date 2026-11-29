@@ -32,6 +32,9 @@ MK_VIDEO_MAX_TOKENS MK_VOCAB_SERIAL MK_VRAM_MARGIN MK_VRAM_OVERCOMMIT MK_WATCHDO
 """.split())
 ENV_PATHS = frozenset("MK_MODEL MK_MMPROJ MK_MTP MK_CHAT_TEMPLATE_FILE MK_FFMPEG MK_CONSOLE_LOG MK_SPEC_LOG_FILE "
                       "MK_PROF_DUMP_FILE MK_PYTHON".split())
+# shown as (set): the key, and the names of the user's machines and the origins of their web UIs (MK_HOST, the bind
+# address, stays: it tells why a LAN client cannot connect)
+ENV_SET = frozenset("MK_API_KEY MK_ALLOW_HOSTS MK_CORS_ORIGINS".split())
 
 
 def file_name(p):
@@ -40,9 +43,9 @@ def file_name(p):
 
 
 def env_shown(environ):
-    """engine.env of /props: ENV_SHOWN's variables as set, MK_API_KEY as (set) (/props ends up in bug reports), path
+    """engine.env of /props: ENV_SHOWN's variables as set, ENV_SET's as (set) (/props ends up in bug reports), path
     values as their file names"""
-    return {k: "(set)" if k == "MK_API_KEY" and v else
+    return {k: "(set)" if k in ENV_SET and v else
             file_name(v) if k in ENV_PATHS or os.path.isabs(v) or re.match(r"[A-Za-z]:[\\/]", v) else v
             for k, v in sorted(environ.items()) if k in ENV_SHOWN}
 

@@ -569,7 +569,8 @@ them; the request is translated to a chat request, as llama-server does.
   (`--chat-template-kwargs '{"preserve_thinking": false}'` drops those before the last user message).
 - **Effort:** `output_config.effort` (Claude Code's `/effort`) sets the template's reasoning effort while thinking is
   on: `low` and `medium` as named, `high` (what Claude Code sends by default) and `max` as `xhigh`, the template's
-  default, so a default session's prompt is the one it gets without the field. `chat_template_kwargs` win.
+  default, so a default session's prompt is the one it gets without the field. It wins over a `chat_template_kwargs`
+  `reasoning_effort`, as the chat route's top-level `reasoning_effort` does.
 - **Fields the server does not act on:** `output_format`, `output_config`'s format, `context_management` and
   `container` are accepted with a one-time console warning (clients send some of them on every request): a
   structured-output request gets plain text here, where `response_format` on the chat route is a 400.
@@ -673,11 +674,11 @@ Qwen3.8 thinks before it answers unless told not to. The controls, strongest fir
 
 | control | effect |
 |---|---|
-| `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given |
+| `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given (a top-level `reasoning_effort` level replaces theirs: below); `enable_thinking` is `true`, `false` or `null` (another value, such as `"false"` or `0`, is a 400 naming the field: llama-server refuses a string, and the template would read either as thinking on without the effort's instruction) |
 | Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled` or absent: off |
-| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | `none` turns thinking off, as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one (Qwen's original template answers `high` with a 400: [Chat template](#chat-template)) |
+| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | a level wins over `chat_template_kwargs`' `reasoning_effort`, as in llama-server v1.0.0; `none` turns thinking off (unless `chat_template_kwargs` turn it on), as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; `high` = `xhigh` under a template that refuses `high` and takes `xhigh` (Qwen's original template; checked once at load), with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one ([Chat template](#chat-template)) |
 | Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them |
-| `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others are refused at startup) |
+| `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others, and an `enable_thinking` that is not `true` / `false` / `null`, are refused at startup) |
 | nothing | the template's default: Unsloth's Qwen3.8 template thinks, at `xhigh`, its highest effort (it knows `low`, `medium` and `xhigh`, and reads `high` as `xhigh`) |
 
 Where the thinking goes: `--reasoning-format` / a request's `reasoning_format` (llama-server's option, `auto` by
@@ -745,9 +746,11 @@ requests, `/apply-template`, token counts and `/props` `chat_template`; the last
 cannot be read, the template does not compile, or it fails on a short conversation (system, user, assistant, user).
 The template in use (the GGUF's too) is also rendered on that conversation with `--chat-template-kwargs` at load:
 when it fails, the console warns that requests like it get a 400 (the server starts).
-Use: a fine-tune of the same model whose GGUF ships Qwen's original template, which answers a second system message, a
-turn without a user query or `reasoning_effort` "high" with a 400; Unsloth's template (the one in its Qwen3.8-27B
-GGUFs) takes all three. (A `developer` message is a system message under any template without `<|channel|>`.)
+Use: a fine-tune of the same model whose GGUF ships Qwen's original template, which answers a second system message or
+a turn without a user query with a 400; Unsloth's template (the one in its Qwen3.8-27B GGUFs) takes both. (The original
+refuses the reasoning effort "high" too: a request's `reasoning_effort` "high" is rendered as "xhigh", its highest, under
+a template that refuses "high" and takes "xhigh", found once at load; a `chat_template_kwargs` "high" reaches it as
+sent.) (A `developer` message is a system message under any template without `<|channel|>`.)
 
 ### Images
 
@@ -1023,7 +1026,8 @@ holds now, in MiB: the token table, the checkpoint pool, the host cache's chunks
 checkpoints; `null` for a library without `mk_stats2`), `host_cache` (budget, side-request and parking settings, the
 parked conversations and their token counts, how many are side conversations or low priority, whether side
 conversations are kept, host memory in use and allocated), the vision settings, the limits, the `MK_*` variables of the
-server, its engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key; paths, here and in `mtp_file` /
+server, its engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key, and so `MK_ALLOW_HOSTS` and
+`MK_CORS_ORIGINS`, not your machines' names and web UIs' origins; `MK_HOST` as set; paths, here and in `mtp_file` /
 `mmproj`, as file names; other `MK_*` names, such as another program's, are not shown), busy and uptime. Some clients
 (Hermes Agent) read the context size from it. `GET /slots`: one slot with `is_processing`. `GET /v1/models`: the model
 with `meta`.
@@ -1057,7 +1061,12 @@ the rest:
   shape, `{"error": {"code": 400, "type": "exceed_context_size_error", "message": "request (N tokens) exceeds the
   available context size (C tokens), try increasing it", "n_prompt_tokens": N, "n_ctx": C}}`: clients that compact or
   trim key on the type and the two numbers. With images the counting stops at the first image past the context ("at
-  least N tokens"), and no more images are decoded once the prompt cannot fit. On `/v1/messages` it is Anthropic's
+  least N tokens"), and no more images are decoded once the prompt cannot fit. A text that cannot fit is not tokenized
+  whole either: one of more UTF-8 bytes than the context times the vocabulary's longest token piece (read from the
+  tokenizer at load) is refused before the tokenizer runs ("at least N tokens", N its bytes divided by that length),
+  and one whose first tokenizer pass (room for 1,048,576 ids) already counts more tokens than the context holds is
+  refused with that count, without the second pass that would build its ids. The count routes count every prompt
+  whole. On `/v1/messages` it is Anthropic's
   `invalid_request_error` "prompt is too long: N tokens > M maximum" (the text Claude Code reads before it compacts;
   M = C - 17) with the same two fields; on `/v1/responses`, OpenAI's `invalid_request_error` with code
   `context_length_exceeded` and the two fields. Streams get it as the status, before the stream starts.
@@ -1085,8 +1094,10 @@ the rest:
 
 The server is meant for one machine or a trusted LAN. It checks an API key only when given one; what it always checks
 is that a web page you happen to open cannot use it. One server is one trust domain: its clients share the conversation
-cache, so a client can tell from its reply's cached-token count (and prompt time) how much of its prompt another
-client's cached conversation begins with.
+cache, so a client can tell from its reply's cached-token count (`prompt_tokens_details.cached_tokens`; Anthropic's
+`cache_read_input_tokens`, the Responses API's `input_tokens_details.cached_tokens`), from `timings.prompt_n` (the
+tokens not reused) and from the prompt time how much of its prompt matched the cached or a parked conversation, also
+another client's, as with llama-server.
 
 - **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET` or `HEAD` of `/health`
   (`/v1/health`) and an `OPTIONS` (CORS preflight) must carry the key, as `Authorization: Bearer KEY` (the OpenAI
@@ -1163,6 +1174,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | aspect ratio of an image or video frame, long side / short side (fixed: Hugging Face's Qwen-VL processor's) | 200 | 400, checked from the size before decoding or resizing |
 | video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (128 s at 2 fps) | 400 as soon as the frame past it is decoded |
 | stop strings | 64, of at most 1,024 characters | 400 |
+| a generation request's prompt text (fixed) | the context times the vocabulary's longest token piece, in UTF-8 bytes (it cannot fit) | 400 "exceeds the available context size", before the text is tokenized ([Errors](#errors-cancels-and-disconnects)) |
 
 - **Bodies:** a request body needs a `Content-Length` (411 without one; 400 when malformed) or `Transfer-Encoding:
   chunked` (Node's `fetch` with a stream body, Go clients, proxies that do not buffer; as llama-server). Chunks are

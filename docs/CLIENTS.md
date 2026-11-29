@@ -110,8 +110,9 @@ env_key = "MK_CLIENT_KEY"          # the variable Codex reads its key from: set 
   found"); `show_raw_agent_reasoning` to see the thinking: the server returns the reasoning as text and generates no
   reasoning summaries.
 - **Effort:** `model_reasoning_effort` low, medium, high (= xhigh, the template's default) and xhigh work; minimal is
-  low; max and ultra are taken as xhigh; none turns thinking off. That is Unsloth's template (its GGUFs'): Qwen's
-  original template, in some fine-tunes' GGUFs, answers high with a 400 ([SERVER.md](SERVER.md#chat-template)).
+  low; max and ultra are taken as xhigh; none turns thinking off. Unsloth's template (its GGUFs') reads high as xhigh;
+  under Qwen's original template, in some fine-tunes' GGUFs, which refuses high, the server sends xhigh for it
+  ([SERVER.md](SERVER.md#chat-template)).
 - **Side requests:** none seen; every Codex request carries its tools.
 - **Tasks run:** create a file, find and fix a failing test, a `codex exec resume` follow-up that adds a function and
   its test, a question about a 4,900-line file read in chunks (to 69k tokens of context), an image (`-i` and Codex's

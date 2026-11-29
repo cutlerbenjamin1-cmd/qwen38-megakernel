@@ -38,6 +38,10 @@ def reply_reserve(build):
     return max(ContextOverflow.RESERVE, maxd + 3)
 
 
+# the ids Engine.tokenize's first pass has room for at most: a text with more is tokenized twice (the first pass counts)
+TOKENIZE_IDS = 1 << 20
+
+
 def c_ints(values):
     """a list of ints (token ids) as a C int array for the C API, through array('i') (C int too): several times faster
     than ctypes' constructor for a long prompt, the same bytes; a value outside int's range is an OverflowError, where
@@ -243,10 +247,11 @@ class Engine:
         self.L.mk_chat_template(self.h, buf, n)
         return buf.raw[:n].decode()
 
-    def tokenize(self, text, special=True, add_special=False):
+    def tokenize(self, text, special=True, add_special=False, most=None):
         """text -> token ids. special: the text of control tokens (<|im_start|>, ...) becomes those tokens, else plain text;
         add_special: the vocabulary's BOS / EOS where it adds them (llama_tokenize's parse_special / add_special;
-        other than the defaults they need mk_tokenize2: ValueError without it)"""
+        other than the defaults they need mk_tokenize2: ValueError without it). most: a text whose first pass counts
+        more tokens is ContextOverflow(count, most) there, without the second pass (a prompt that cannot fit)"""
         b = text.encode()
         if len(b) > 2 ** 31 - 1:  # (the C API takes the length as an int)
             raise BadRequest(f"a prompt text of {len(b):,} bytes: the tokenizer takes at most 2 GiB")
@@ -258,10 +263,12 @@ class Engine:
                 return self.L.mk_tokenize2(self.h, b, len(b), out, cap, int(add_special), int(special))
         else:
             raise ValueError("parse_special false / add_special need a newer libqwen38mk (mk_tokenize2)")
-        cap = min(len(b) + 16, 1 << 20)  # (a longer text is tokenized twice: the first call returns its count)
+        cap = min(len(b) + 16, TOKENIZE_IDS)  # (a longer text is tokenized twice: the first call returns its count)
         out = (ctypes.c_int * cap)()
         n = run(out, cap)
         if -2 ** 31 < n < 0:  # (-count: a longer buffer; INT_MIN: an error)
+            if most is not None and -n > most:
+                raise ContextOverflow(-n, most)
             cap = -n
             out = (ctypes.c_int * cap)()
             n = run(out, cap)
@@ -297,6 +304,16 @@ class Engine:
             if n >= 0:  # (an error, INT_MIN, is not kept: the next call asks the library again)
                 self._pieces[tok] = p
         return p
+
+    def longest_piece(self):
+        """the byte length of the vocabulary's longest token piece, as piece() gives it (a control token's text too): the
+        most text a token of tokenize() stands for. 0 without mk_n_vocab. One call per token id (a 152k vocabulary:
+        ~0.17 s), no piece kept."""
+        buf, most = ctypes.create_string_buffer(256), 0
+        for t in range(self.n_vocab):
+            n = self.L.mk_piece(self.h, t, buf, 256)
+            most = max(most, -n if -2 ** 31 < n < 0 else n)  # (-size: longer than the buffer; INT_MIN: an error)
+        return most
 
     def is_eog(self, tok):
         return bool(self.L.mk_is_eog(self.h, tok))
