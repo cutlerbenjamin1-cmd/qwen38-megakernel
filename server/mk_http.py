@@ -1067,7 +1067,7 @@ class HTTPServer(ThreadingHTTPServer):
     client is not reset in the middle of its upload and gets the answer (the reason) instead of a connection error."""
     daemon_threads = True
     gate = None  # the request Gate (main sets it; None: every request is answered)
-    request_queue_size = 128  # (the listen backlog, llama-server's cpp-httplib's: socketserver's 5 stalled the 7th connect)
+    request_queue_size = 128  # (the listen backlog, llama-server's cpp-httplib's: socketserver's 5 stalls the 7th connect)
     def __init__(self, *a, **kw):
         self.bodies = BodyBudget(max(mk_limits.MAX_INFLIGHT_MB, mk_limits.MAX_BODY_MB) << 20)
         self.slots = threading.BoundedSemaphore(mk_limits.MAX_CONNECTIONS)
