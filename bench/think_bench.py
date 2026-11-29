@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reasoning-mode benchmark under open-jet's Qwen3.8 thinking preset (temperature 1.0, top_p 0.95,
 top_k 20, thinking on with the chat template's default xhigh effort): llama.cpp llama-server with
-open-jet's flags vs the megakernel.  Both get the identically rendered prompt.
+open-jet's flags vs the megakernel.  Both get the identically rendered prompt.  The 'all' row is token-weighted: the
+runs' tokens (the first one included, as llama-server's predicted_n counts it) over their decode time.
 
   python3 bench/think_bench.py [--seeds 2] [-n 1024]
 """
@@ -70,6 +71,7 @@ def run_llama(prompts, seeds, n):
                                                                       cache_prompt=False, **SAMPLING))
                 t = r["timings"]
                 res[(i, s)] = dict(n=t["predicted_n"], tps=t["predicted_per_second"],
+                                   sec=t["predicted_n"] / t["predicted_per_second"],  # (= its predicted_ms)
                                    acc=(t.get("draft_n_accepted", 0), t.get("draft_n", 0)))
                 print(f"[llama] p{i} seed{s}: {t['predicted_n']} tok, {t['predicted_per_second']:.1f} tok/s, "
                       f"drafts {t.get('draft_n_accepted')}/{t.get('draft_n')}", flush=True)
@@ -91,11 +93,18 @@ def run_mk(prompts, seeds, n, d):
             m = re.search(r"decode (\d+) tok in [\d.]+ s = ([\d.]+) tok/s.*accepted (\d+)/(\d+).*?([\d.]+) tok/cycle", out)
             if not m:
                 raise RuntimeError(out[-2000:])
-            res[(i, s)] = dict(n=int(m.group(1)) + 1, tps=float(m.group(2)), acc=(int(m.group(3)), int(m.group(4))),
+            # n: the reply's tokens with the first (the prefill's), as llama-server's predicted_n; sec: the CLI's decode
+            # time, decoded / tps (the decode line's count leaves the first token out)
+            dec, tps = int(m.group(1)), float(m.group(2))
+            res[(i, s)] = dict(n=dec + 1, tps=tps, sec=dec / tps if dec else 0.0, acc=(int(m.group(3)), int(m.group(4))),
                                tpc=float(m.group(5)))
             print(f"[mk d={d}] p{i} seed{s}: {m.group(1)} tok, {float(m.group(2)):.1f} tok/s, {m.group(5)} tok/cycle",
                   flush=True)
     return res
+
+
+def tok_weighted(r):  # total tokens / total decode time
+    return sum(v["n"] for v in r.values()) / sum(v["sec"] for v in r.values())
 
 
 def main():
@@ -108,9 +117,6 @@ def main():
     ll = run_llama(prompts, args.seeds, args.n)
     m3 = run_mk(prompts, args.seeds, args.n, 3)
     m4 = run_mk(prompts, args.seeds, args.n, 4)
-
-    def tok_weighted(r):  # total tokens / total time
-        return sum(v["n"] for v in r.values()) / sum(v["n"] / v["tps"] for v in r.values())
 
     print("\n## Thinking mode, open-jet sampling preset (decode tok/s, mean over seeds)\n")
     print("| prompt | llama.cpp (MTP 2) | megakernel -d 3 | megakernel -d 4 |\n|---|---|---|---|")

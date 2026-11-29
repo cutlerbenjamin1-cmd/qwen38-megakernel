@@ -3,6 +3,7 @@ request parameters they send and the numbers they derive, on canned engine outpu
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +19,40 @@ def load(rel, name):
     finally:
         sys.path.remove(os.path.dirname(spec.origin))
     return mod
+
+
+def stub(d, name, src):
+    """an executable #! Python script in d"""
+    p = os.path.join(d, name)
+    with open(p, "w") as f:
+        f.write(f"#!{sys.executable}\n{src}")
+    os.chmod(p, 0o755)
+    return p
+
+
+# qwen38_mk's decode line for a run of 1023 tokens after the first in 7 s (seed 1000), 511 in 4 s (seed 1001): the rates
+# as the CLI rounds them
+STUB_THINK_CLI = r'''
+import sys
+seed = sys.argv[sys.argv.index("--seed") + 1]
+n, s = (1023, 7.0) if seed == "1000" else (511, 4.0)
+sys.stderr.write("[mk] prompt 40 tok in 0.050 s (800.0 tok/s)\n[mk] decode %d tok in %.3f s = %.2f tok/s | cycles 300, "
+                 "accepted 600/900 drafts (66.7%%), 3.41 tok/cycle\n" % (n, s, n / s))
+'''
+
+
+@unittest.skipIf(os.name == "nt", "the stub engines run as #! scripts")
+class ThinkBenchTests(unittest.TestCase):
+    def test_the_token_weighted_rate_takes_the_measured_decode_time(self) -> None:
+        tb = load("bench/think_bench.py", "think_bench")
+        with tempfile.TemporaryDirectory() as d:
+            tb.MK, tb.TMP = stub(d, "qwen38_mk", STUB_THINK_CLI), d
+            res = tb.run_mk(["a prompt"], 2, 1024, 4)
+        # a run's tokens count the first one, as llama-server's predicted_n does (1024 and 512); its time is the CLI's
+        # decode time (7 s and 4 s), not (decoded + 1) / rate
+        self.assertEqual([res[(0, s)]["n"] for s in (0, 1)], [1024, 512])
+        self.assertAlmostEqual(tb.tok_weighted(res), 1536 / 11.0, delta=0.005)
+        self.assertAlmostEqual(tb.tok_weighted({(0, 0): {"n": 300, "tps": 150.0, "sec": 2.0}}), 150.0)
 
 
 class SuiteQuestionTests(unittest.TestCase):
