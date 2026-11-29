@@ -1,13 +1,18 @@
 """Tests of the build and launch scripts without a GPU or a compiler: the Makefile's engine command lines (make -n, no
 nvidia-smi: ARCH is given or a stub answers), scripts/gate.sh's KL parse and --out guard (a stub tree, no leg that runs
-anything), scripts/serve.sh's number check (refused before any file is looked at)."""
+anything), scripts/serve.sh's number check (refused before any file is looked at), scripts/package_release.sh on a stub
+tree (stub toolchain, empty binaries)."""
+import datetime
+import hashlib
 import os
 import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (not on native Windows: its bash.exe is WSL's, which gets the Windows paths as mangled Linux ones)
@@ -64,6 +69,76 @@ class MakefileFlags(unittest.TestCase):
                                                 "with the NVIDIA driver.\"\nexit 9\n")
             for l in self.make_n(path=d + os.pathsep + os.environ.get("PATH", "")):
                 self.assertIn(" -arch=sm_86 ", l)
+
+    def test_the_library_link_takes_the_version_script(self):
+        for target, script in (("libqwen38mk.so", True), ("qwen38_mk", False)):
+            r = subprocess.run([MAKE, "-n", "-B", "ARCH=sm_86", target], cwd=ROOT, env=clean_env(), capture_output=True,
+                               text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = re.search(r"\s-Xlinker --version-script=libqwen38mk\.map\s", r.stdout)
+            self.assertEqual(got is not None, script, target + ": " + r.stdout)
+
+
+@unittest.skipUnless(POSIX and all(shutil.which(t) for t in ("g++", "ar", "nm")), "needs g++, ar and nm (not native Windows)")
+class LibraryExports(unittest.TestCase):
+    """libqwen38mk.map, the version script of libqwen38mk.so's link, on a small library of the same kinds of symbols: the
+    C API (extern "C" mk_*), C++ code (a template instance too), a C function of another name and a static archive's"""
+    API = r'''
+extern "C" int cudaStub(int);
+namespace eng { int helper(int x) { return cudaStub(x) * 2; } }
+template <class T> T twice(T x) { return x + x; }
+int mk_cpp(int x) { return twice(x); }
+extern "C" int other_c(int x) { return x + 3; }
+extern "C" int mk_version(void) { return eng::helper(1); }
+extern "C" int mk_step(int x) { return other_c(mk_cpp(x)); }
+'''
+
+    def exports(self, d, *link):
+        r = subprocess.run(["g++", "-shared", "-fPIC", "api.cpp", "-L.", "-lrtstub", *link, "-o", "lib.so"], cwd=d,
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = subprocess.run(["nm", "-D", "--defined-only", "lib.so"], cwd=d, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {l.split()[-1] for l in r.stdout.splitlines() if l.strip()}
+
+    def test_only_the_c_api_is_exported(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "rt.cpp"), "w") as f:
+                f.write('extern "C" int cudaStub(int x) { return x + 1; }\n')
+            with open(os.path.join(d, "api.cpp"), "w") as f:
+                f.write(self.API)
+            for cmd in (["g++", "-c", "-fPIC", "rt.cpp", "-o", "rt.o"], ["ar", "rcs", "librtstub.a", "rt.o"]):
+                r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, r.stderr)
+            # (without it the archive's function and the C++ code are exported too)
+            self.assertLessEqual({"cudaStub", "other_c", "_Z6mk_cppi", "mk_step"}, self.exports(d))
+            # the link's form: nvcc hands -Xlinker on to g++
+            got = self.exports(d, "-Xlinker", "--version-script=" + os.path.join(ROOT, "libqwen38mk.map"))
+            self.assertEqual(got, {"mk_version", "mk_step"})
+
+
+class CliManifest(unittest.TestCase):
+    """build.ps1's application manifest of qwen38_mk.exe, as text and XML (that Windows applies it is a check of a build:
+    mt.exe -inputresource and a run with a non-ASCII path)"""
+
+    def test_utf8_code_page_and_long_paths(self):
+        with open(os.path.join(ROOT, "build.ps1"), encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r'Set-Content -Encoding ascii "build_win\\qwen38_mk\.manifest" @\((.*?)\)\r?\n', text, re.S)
+        self.assertIsNotNone(m, "build.ps1 writes no build_win\\qwen38_mk.manifest")
+        root = ET.fromstring("\n".join(re.findall(r"'([^']*)'", m.group(1))).encode())
+        v1, v3 = "{urn:schemas-microsoft-com:asm.v1}", "{urn:schemas-microsoft-com:asm.v3}"
+        self.assertEqual((root.tag, root.get("manifestVersion")), (v1 + "assembly", "1.0"))
+        ws = root.find(f"{v3}application/{v3}windowsSettings")
+        self.assertIsNotNone(ws)
+        self.assertEqual(ws.findtext("{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage"), "UTF-8")
+        self.assertEqual(ws.findtext("{http://schemas.microsoft.com/SMI/2016/WindowsSettings}longPathAware"), "true")
+        # the CLI's link embeds it; the library's does not (the code page belongs to the process: python.exe's)
+        cli = re.search(r'Run \$nvcc \(\$link \+ @\("main\.cu"\).*?"-o", "qwen38_mk\.exe"\)\)', text, re.S)
+        self.assertIsNotNone(cli)
+        self.assertIn('"-Xlinker", "/MANIFEST:EMBED", "-Xlinker", "/MANIFESTINPUT:build_win\\qwen38_mk.manifest"',
+                      cli.group(0))
+        self.assertEqual(text.count("/MANIFESTINPUT:"), 1)
 
 
 @unittest.skipUnless(BASH and shutil.which("sed"), "needs a POSIX shell and sed (not native Windows)")
@@ -141,6 +216,98 @@ class GateScript(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             with open(os.path.join(out, "MANIFEST.run")) as f:
                 self.assertIn(f"build kind: {kind}\n", f.read())
+
+
+@unittest.skipUnless(BASH and all(shutil.which(t) for t in ("git", "tar", "gzip", "sha256sum", "sed")),
+                     "needs a POSIX shell, git, tar, gzip, sha256sum and sed (not native Windows)")
+class PackageScript(unittest.TestCase):
+    """scripts/package_release.sh in a stub tree: a git repository of the packaged text files whose commit has a fixed
+    time, empty files for the binaries, a stub llama.cpp folder and stubs for nvcc, cuobjdump, patchelf, ldd, objdump and
+    g++ (nothing is compiled or patched)"""
+    DATE = "2026-11-20T10:00:00+01:00"
+    NAME = "qwen38-megakernel-vtest-linux-x64-sm86"
+    STUBS = {
+        "nvcc": 'echo "nvcc: NVIDIA (R) Cuda compiler driver"\necho "Cuda compilation tools, release 13.2, V13.2.78"\n'
+                'echo "Build cuda_13.2.r13.2/compiler.0_0"\n',
+        "cuobjdump": 'case "$1" in\n--list-elf) echo "ELF file    1: x.1.sm_86.cubin" ;;\n--list-ptx) ;;\n'
+                     '-xelf) echo cubin > x.1.sm_86.cubin ;;\nesac\n',
+        "patchelf": "exit 0\n",
+        "ldd": 'printf "\\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\\n"\n',
+        "objdump": 'echo "0 DF *UND* 0 GLIBC_2.38 memcpy"\necho "0 DF *UND* 0 GLIBCXX_3.4.32 _Znwm"\n',
+        "g++": 'echo "g++ (stub) 13.3.0"\n',
+    }
+
+    def put(self, path, text="x\n"):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = self._tmp.name
+        self.tree, self.llama, self.bin, self.out = (os.path.join(tmp, n) for n in ("repo", "llama.cpp", "bin", "dist"))
+        self.home = os.path.join(tmp, "home")
+        os.makedirs(self.home)
+        for f in ("server/mk_server.py", "scripts/serve.sh", "scripts/exactness.py", "scripts/l2_sweep.py", "docs/BUILDING.md",
+                  "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt", "draft_vocab_32k.bin"):
+            self.put(os.path.join(self.tree, f))
+        shutil.copy(os.path.join(ROOT, "scripts", "package_release.sh"), os.path.join(self.tree, "scripts"))
+        env = clean_env(HOME=self.home, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid", GIT_AUTHOR_DATE=self.DATE,
+                        GIT_COMMITTER_DATE=self.DATE)
+        for cmd in (["init", "-q"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "stub"]):
+            subprocess.run(["git", *cmd], cwd=self.tree, env=env, check=True, capture_output=True, timeout=30)
+        self.commit = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], cwd=self.tree, env=env, check=True,
+                                     capture_output=True, text=True, timeout=30).stdout.strip()
+        for f in ("qwen38_mk", "libqwen38mk.so", "libqwen38vision.so", "tools/llama_ref", "tools/vocab_freq", "tools/mkv_cli",
+                  "tools/vision_ref"):
+            self.put(os.path.join(self.tree, f), "elf\n")
+        for l in ("libllama", "libggml", "libggml-base", "libggml-cpu", "libmtmd"):
+            self.put(os.path.join(self.llama, "build", "bin", l + ".so.0"), "elf\n")
+        self.put(os.path.join(self.llama, "LICENSE"), "MIT\n")
+        self.put(os.path.join(self.llama, "licenses", "LICENSE-x"), "MIT\n")
+        self.put(os.path.join(self.llama, "vendor", "stb", "stb_image.h"), "code\nThis software is available under 2 licenses\n")
+        self.put(os.path.join(self.llama, "vendor", "miniaudio", "miniaudio.h"),
+                 "code\nThis software is available as a choice of the following licenses\n")
+        self.put(os.path.join(self.llama, "ggml", "src", "ggml-cpu", "llamafile", "sgemm.cpp"),
+                 "// Copyright 2024 Mozilla Foundation\n// SOFTWARE.\ncode\n")
+        self.put(os.path.join(self.llama, "build", "CMakeCache.txt"), "GGML_CUDA:BOOL=OFF\nGGML_NATIVE:BOOL=OFF\n")
+        os.makedirs(self.bin)
+        for n, text in self.STUBS.items():
+            stub(os.path.join(self.bin, n), "#!/bin/sh\n" + text)
+
+    def package(self, flags):
+        """the tarball of a build with MKFLAGS flags (the script must succeed)"""
+        self.put(os.path.join(self.tree, "build", "mk_build_info.h"),
+                 f'#define MK_BUILD_COMMIT "{self.commit}"\n#define MK_BUILD_FLAGS "{flags}"\n')
+        env = clean_env(PATH=self.bin + os.pathsep + os.environ.get("PATH", ""), NVCC=os.path.join(self.bin, "nvcc"),
+                        HOME=self.home, GIT_CONFIG_NOSYSTEM="1")
+        r = subprocess.run([BASH, os.path.join(self.tree, "scripts", "package_release.sh"), "--version", "vtest", "--llama",
+                            self.llama, "--out", self.out], env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return os.path.join(self.out, self.NAME + ".tar.gz")
+
+    def test_l2_sweep_only_in_an_l2_tuning_package(self):
+        for flags, l2 in (("", False), ("-DMK_SPEC_LOG=1", False), ("-DMK_L2_TUNE=1", True),
+                          ("-DMK_SPEC_LOG=1 -DMK_L2_TUNE=1", True)):
+            with tarfile.open(self.package(flags)) as t:
+                names = set(t.getnames())
+            self.assertIn(self.NAME + "/scripts/exactness.py", names)
+            self.assertEqual(self.NAME + "/scripts/l2_sweep.py" in names, l2, flags)
+
+    def test_the_commits_time_in_build_info_and_on_every_entry(self):
+        when = int(datetime.datetime.fromisoformat(self.DATE).timestamp())
+        tgz = self.package("")
+        with open(tgz, "rb") as f:
+            first = hashlib.sha256(f.read()).hexdigest()
+        with tarfile.open(tgz) as t:
+            self.assertEqual({m.name: m.mtime for m in t.getmembers() if m.mtime != when}, {})
+            info = t.extractfile(self.NAME + "/BUILD_INFO.txt").read().decode()
+        self.assertIn(f"\nbuilt      {self.DATE}\n", info)
+        # the same commit and build packed again: the same bytes
+        with open(self.package(""), "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), first)
 
 
 @unittest.skipUnless(BASH, "needs a POSIX shell (not native Windows)")

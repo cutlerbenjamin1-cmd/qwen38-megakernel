@@ -28,9 +28,12 @@ for f in "${ELF_ROOT[@]}" "${ELF_TOOLS[@]}"; do [ -f "$f" ] || { echo "missing $
 COMMIT="$(sed -n 's/^#define MK_BUILD_COMMIT "\(.*\)"/\1/p' build/mk_build_info.h)"
 FLAGS="$(sed -n 's/^#define MK_BUILD_FLAGS "\(.*\)"/\1/p' build/mk_build_info.h)"
 [ "$COMMIT" = "$(git rev-parse --short=12 HEAD)" ] || { echo "the build is of '$COMMIT', HEAD is $(git rev-parse --short=12 HEAD): run make again" >&2; exit 1; }
+# scripts/l2_sweep.py times the L2 prefetch budgets, which only a -DMK_L2_TUNE=1 build reads: in that build's package only
+L2=()
+case " $FLAGS " in *" -DMK_L2_TUNE=1 "*) L2=(scripts/l2_sweep.py) ;; esac
 # the text files below are copied from the working tree: each must be the commit's (not edited since, and no untracked
 # or ignored file among them)
-SRC=('server/*.py' scripts/serve.sh scripts/exactness.py scripts/l2_sweep.py docs README.md LICENSE THIRD_PARTY_NOTICES.md
+SRC=('server/*.py' scripts/serve.sh scripts/exactness.py "${L2[@]}" docs README.md LICENSE THIRD_PARTY_NOTICES.md
      requirements.txt draft_vocab_32k.bin)
 DIFF="$(git status --porcelain --untracked-files=all --ignored -- "${SRC[@]}")"
 [ -z "$DIFF" ] || { echo "files to package are not the commit's (git status):" >&2; echo "$DIFF" >&2; exit 1; }
@@ -64,7 +67,7 @@ for f in "${ELF_ROOT[@]}" "${LIBS[@]}"; do patchelf --set-rpath '$ORIGIN' "$STAG
 for f in "${ELF_TOOLS[@]}"; do patchelf --set-rpath '$ORIGIN/..' "$STAGE/$f"; done
 
 cp server/*.py "$STAGE/server/"
-cp scripts/serve.sh scripts/exactness.py scripts/l2_sweep.py "$STAGE/scripts/"
+cp scripts/serve.sh scripts/exactness.py "${L2[@]}" "$STAGE/scripts/"
 cp -r docs "$STAGE/"
 cp README.md LICENSE THIRD_PARTY_NOTICES.md requirements.txt draft_vocab_32k.bin "$STAGE/"
 cp "$LLAMA/LICENSE" "$STAGE/licenses/llama.cpp-LICENSE"
@@ -96,6 +99,7 @@ GLIBCXX=$(find "$STAGE" -type f \( -name '*.so*' -o -name qwen38_mk -o -path '*/
 # the driver needs to support the toolkit's CUDA version (the runtime is linked statically)
 CUDA_VER="$("$NVCC" --version | sed -n 's/.*release \([0-9]*\.[0-9]*\),.*/\1/p')"
 [ -n "$CUDA_VER" ] || { echo "no CUDA version in $NVCC --version" >&2; exit 1; }
+# (built: the commit's time, as on the tarball's entries, so that a package of the same commit and build is the same bytes)
 cat > "$STAGE/BUILD_INFO.txt" << EOF
 qwen38-megakernel $VERSION, Linux x86-64
 commit     $COMMIT (https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/tree/$COMMIT)
@@ -105,7 +109,7 @@ CUDA       $("$NVCC" --version | tail -n1)
 compiler   $(g++ --version | head -n1)
 llama.cpp  $(git -C "$LLAMA" describe --tags 2>/dev/null) (https://github.com/ggml-org/llama.cpp/tree/$(git -C "$LLAMA" describe --tags 2>/dev/null)), $(grep -E '^(GGML_(CUDA|NATIVE|AVX2|AVX512|OPENMP)):' "$LLAMA/build/CMakeCache.txt" | sed 's/:BOOL//' | tr '\n' ' ')
 needs      $GLIBC, $GLIBCXX (libstdc++), an NVIDIA driver with CUDA $CUDA_VER support, an x86-64 CPU with AVX2
-built      $(date -u +%Y-%m-%dT%H:%MZ)
+built      $(git log -1 --format=%cI HEAD)
 EOF
 cat > "$STAGE/QUICKSTART.txt" << 'EOF'
 qwen38-megakernel: Qwen3.8-27B on one 24 GB NVIDIA GPU, with an OpenAI / Anthropic / OpenAI Responses compatible server.
