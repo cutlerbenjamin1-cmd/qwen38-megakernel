@@ -5021,7 +5021,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
                 if (lane == 0) {
                     s_tok[row] = best;
                     if (LSE) m[LM_BEST] = v;
-                    if (!draft && !(v > -INFINITY)) cB.err[0] = 1;
+                    if (!draft && !(fabsf(v) < INFINITY)) cB.err[0] = 1; // (no finite logit, or +inf: an overflow)
                 }
             }
             if (h + 1 < TL / TLL) __syncthreads(); // (the next half's chains overwrite the lists)
@@ -5045,7 +5045,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
         if (lane == 0) {
             s_tok[warp] = (draft && cW.draft_ids) ? cW.draft_ids[ix] : ix;
             if (LSE) m[LM_BEST] = pen ? b : b * m[0];
-            if (!draft && !(b > -INFINITY)) cB.err[0] = 1;
+            if (!draft && !(fabsf(b) < INFINITY)) cB.err[0] = 1; // (no finite logit, or +inf: an overflow)
         }
     }
     if (tid == 0) *cB.cnt = 0;
