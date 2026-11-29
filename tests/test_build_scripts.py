@@ -250,7 +250,8 @@ class PackageScript(unittest.TestCase):
         self.home = os.path.join(tmp, "home")
         os.makedirs(self.home)
         for f in ("server/mk_server.py", "scripts/serve.sh", "scripts/exactness.py", "scripts/l2_sweep.py", "docs/BUILDING.md",
-                  "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt", "draft_vocab_32k.bin"):
+                  "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt", "draft_vocab_32k.bin",
+                  "qwen38_mk_c.h"):
             self.put(os.path.join(self.tree, f))
         shutil.copy(os.path.join(ROOT, "scripts", "package_release.sh"), os.path.join(self.tree, "scripts"))
         env = clean_env(HOME=self.home, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
