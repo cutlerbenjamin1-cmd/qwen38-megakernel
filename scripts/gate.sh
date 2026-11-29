@@ -7,7 +7,9 @@
 # holding a recorded reference, or files but no earlier gate run's). A reference is kept only if all its checks passed
 # (its MANIFEST says PASS), and it holds for the GPU, driver and model files it was recorded with: the token ids of a
 # sampled run or a KL report are not portable to another GPU. The MANIFEST keeps the MK_* environment the gate
-# inherited; --ref fails on another one.
+# inherited (--ref fails on another one) and the kind of build gated: release (make RELEASE=1, machine code only: what
+# the packages ship) or default (also the PTX and line tables), from cuobjdump --list-ptx of the library (unknown
+# without cuobjdump).
 # Options: --out DIR (default gate-out; --record writes to its DIR), --legs LIST (default: all, see LEGS), --model2 <gguf>
 # (a second model: one more greedy run and the 4-slot checks), --kld-ref FILE (tools/llama_ref's reference: the kld leg),
 # --capi FILE (default scripts/capi_checks.py) and --capi-cases "CASE ..." (default: the script's own), --python PY (with
@@ -86,9 +88,18 @@ mkenv=
 for v in $(compgen -e | LC_ALL=C sort); do
     [[ ($v == MK_* || $v == CAPI_*) && $v != MK_MODEL && $v != MK_API_KEY ]] && mkenv+=" $v=${!v//$'\n'/\\n}"
 done
+# the kind of build gated (a release gates the build it packages)
+kind="unknown (no cuobjdump)"
+cuo=$(command -v cuobjdump || { [ -x /usr/local/cuda/bin/cuobjdump ] && echo /usr/local/cuda/bin/cuobjdump; })
+if [ -n "$cuo" ]; then
+    if lp=$("$cuo" --list-elf --list-ptx "$LIB" 2>/dev/null) && [[ $lp == *"ELF file"* ]]; then
+        if [[ $lp == *"PTX file"* ]]; then kind="default (PTX + line tables)"; else kind="release (machine code only)"; fi
+    else kind="unknown (cuobjdump could not read $(basename "$LIB"))"; fi
+fi
 {
     echo "head: $(git -C "$REPO" describe --always --dirty 2>/dev/null) ($(git -C "$REPO" branch --show-current 2>/dev/null))"
     echo "build: $(grep -ho '"[^"]*"' "$REPO/build/mk_build_info.h" 2>/dev/null | tr '\n' ' ')"
+    echo "build kind: $kind"
     echo "gpu: $gpu"
     echo "model: $(fid "$MODEL")"
     [ -z "$MODEL2" ] || echo "model2: $(fid "$MODEL2")"

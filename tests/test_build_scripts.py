@@ -81,9 +81,9 @@ class GateScript(unittest.TestCase):
             r = subprocess.run(["sed", "-n", m.group(1)], input=line, capture_output=True, text=True, timeout=10)
             self.assertEqual(r.stdout.strip(), mean)
 
-    def run_gate(self, out):
-        """gate.sh copied into a stub tree (empty engine files, a stub nvidia-smi), only the kld leg, which skips
-        without --kld-ref"""
+    def run_gate(self, out, cuobjdump=None):
+        """gate.sh copied into a stub tree (empty engine files, a stub nvidia-smi and, given its script, cuobjdump), only
+        the kld leg, which skips without --kld-ref"""
         tree = os.path.join(self.tmp, "repo")
         os.makedirs(os.path.join(tree, "scripts"), exist_ok=True)
         shutil.copy(self.GATE, os.path.join(tree, "scripts", "gate.sh"))
@@ -93,6 +93,8 @@ class GateScript(unittest.TestCase):
         bin_dir = os.path.join(self.tmp, "bin")
         os.makedirs(bin_dir, exist_ok=True)
         stub(os.path.join(bin_dir, "nvidia-smi"), "#!/bin/sh\nexit 0\n")
+        if cuobjdump:
+            stub(os.path.join(bin_dir, "cuobjdump"), cuobjdump)
         env = clean_env(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""))
         return subprocess.run([BASH, os.path.join(tree, "scripts", "gate.sh"), "-m", os.path.join(tree, "model.gguf"),
                                "--out", out, "--legs", "kld"], env=env, capture_output=True, text=True, timeout=120)
@@ -124,6 +126,21 @@ class GateScript(unittest.TestCase):
             self.assertIn("skip kld: no --kld-ref", r.stdout)
             with open(os.path.join(out, "gate.log")) as f:
                 self.assertIn("GATE PASS", f.read())
+
+    def test_manifest_records_the_kind_of_build(self):
+        # cuobjdump --list-elf --list-ptx of the library: machine code only (make RELEASE=1), with PTX (the default
+        # build), or a file it cannot read (the gate goes on: unknown)
+        elf = 'echo "ELF file    1: libqwen38mk.1.sm_86.cubin"\n'
+        for n, script, kind in (("release", "#!/bin/sh\n" + elf, "release (machine code only)"),
+                                ("default", "#!/bin/sh\n" + elf + 'echo "PTX file    1: qwen38_mk.sm_86.ptx"\n',
+                                 "default (PTX + line tables)"),
+                                ("unreadable", "#!/bin/sh\necho 'cuobjdump fatal' >&2\nexit 1\n",
+                                 "unknown (cuobjdump could not read libqwen38mk.so)")):
+            out = os.path.join(self.tmp, "out_" + n)
+            r = self.run_gate(out, cuobjdump=script)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(os.path.join(out, "MANIFEST.run")) as f:
+                self.assertIn(f"build kind: {kind}\n", f.read())
 
 
 @unittest.skipUnless(BASH, "needs a POSIX shell (not native Windows)")
