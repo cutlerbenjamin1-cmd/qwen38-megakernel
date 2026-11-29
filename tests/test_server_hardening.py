@@ -43,10 +43,12 @@ class _GateCase(base._HttpCase):
         return srv, http_
 
     @staticmethod
-    def ask(http_, method, path, headers=(), body=None):
-        """one request with these headers (and Connection: close; no Host unless given) to the server http_ (.port);
-        (status, headers, body)"""
-        lines = [f"{method} {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in headers] + ["Connection: close"]
+    def ask(http_, method, path, headers=(), body=None, host=True, version="HTTP/1.1"):
+        """one request with these headers (and Connection: close; Host: 127.0.0.1 unless they have a Host or host is
+        False) to the server http_ (.port); (status, headers, body)"""
+        if host and not any(k.lower() == "host" for k, _ in headers):
+            headers = [("Host", "127.0.0.1"), *headers]
+        lines = [f"{method} {path} {version}"] + [f"{k}: {v}" for k, v in headers] + ["Connection: close"]
         if body is not None:
             lines.append(f"Content-Length: {len(body)}")
         out = b""
@@ -224,14 +226,46 @@ class GateHttpTests(_GateCase):
 
     def test_clients_without_origin_are_unaffected(self) -> None:
         srv, http_ = self.gated()
-        # curl -d without -H (form content type), the SDKs (application/json), no Host at all (HTTP/1.0 style)
+        # curl -d without -H (form content type), the SDKs (application/json), no Host at all (HTTP/1.0)
         for ctype in ("application/x-www-form-urlencoded", "application/json", "text/plain"):
             st, h, body = self.ask(http_, "POST", "/v1/chat/completions",
                                    [("Host", f"localhost:{http_.port}"), ("Content-Type", ctype)], self.CHAT)
             self.assertEqual(st, 200, body)
             self.assertIsNone(h["Access-Control-Allow-Origin"])
-        st, _, _ = self.ask(http_, "GET", "/health", [])
+        st, _, _ = self.ask(http_, "GET", "/health", [], host=False, version="HTTP/1.0")
         self.assertEqual(st, 200)
+
+    def test_an_http_1_1_request_without_a_host_is_a_400(self) -> None:
+        # (RFC 9112 3.2, as llama-server's cpp-httplib: HTTP/1.0 has no Host; 1.2 and later minors are 1.1 here, as the
+        # stdlib reads them)
+        for gate in ({}, {"api_key": "k", "cors_origins": ["http://localhost:5173"]}):
+            srv, http_ = self.gated(**gate)
+            key = [("x-api-key", "k")] if gate else []
+            for version, method, path, extra, body, want in (
+                    ("HTTP/1.1", "GET", "/health", [], None, 400), ("HTTP/1.2", "GET", "/health", [], None, 400),
+                    ("HTTP/1.1", "POST", "/v1/messages", key, b"{}", 400),
+                    ("HTTP/1.1", "POST", "/v1/chat/completions", key + [("Origin", "http://localhost:5173")], self.CHAT,
+                     400),
+                    ("HTTP/1.1", "POST", "/v1/chat/completions", key + [("Expect", "100-continue")], self.CHAT, 400),
+                    ("HTTP/1.0", "GET", "/health", [], None, 200),
+                    ("HTTP/1.0", "POST", "/v1/chat/completions", key, self.CHAT, 200)):
+                st, h, out = self.ask(http_, method, path, extra, body, host=False, version=version)
+                self.assertEqual(st, want, (gate, version, method, path, extra, out[:200]))
+                if want == 400:
+                    err = json.loads(out)["error"]
+                    self.assertIn("needs a Host header", err["message"])
+                    self.assertEqual(err["type"], "invalid_request_error")  # (Anthropic's shape on /v1/messages too)
+                    self.assertEqual((h["Connection"], h["Access-Control-Allow-Origin"]), ("close", None))
+            self.assertEqual(sum(c[0] == "prefill" for c in srv.eng.calls), 1, gate)  # (the HTTP/1.0 POST's only)
+            self.assertEqual(self.ask(http_, "GET", "/health", [("Host", "localhost")])[0], 200)
+        # (the loading handler's: the same)
+        httpd = self.mk.HTTPServer(("127.0.0.1", 0), self.mk.make_loading_handler())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        loading = types.SimpleNamespace(port=httpd.server_address[1])
+        self.assertEqual(self.ask(loading, "GET", "/health", [], host=False)[0], 400)
+        self.assertEqual(self.ask(loading, "GET", "/health", [])[0], 503)
 
     def test_an_expect_100_request_is_refused_before_its_body(self) -> None:
         _, http_ = self.gated()

@@ -1040,7 +1040,8 @@ client's cached conversation begins with.
   `--allow-host` name (any port; repeatable or comma-separated, env `MK_ALLOW_HOSTS`) gets a 403 naming the option. A
   web page that points its own domain at this machine would otherwise be same-origin with the server and could read
   `/props`, `/metrics` and the replies. `--allow-host '*'` accepts any name (e.g. behind a reverse proxy) and turns this
-  check off. Reaching the server by its machine name from the LAN needs that name in `MK_ALLOW_HOSTS`.
+  check off. Reaching the server by its machine name from the LAN needs that name in `MK_ALLOW_HOSTS`. An HTTP/1.1
+  request without a `Host` header gets a 400 (RFC 9112 3.2, as llama-server's); an HTTP/1.0 one needs none.
 - **Origins (other sites' pages):** a request with an `Origin` header (browsers send one with every POST and every
   cross-origin request) is answered only when that origin is the server's own (Origin's host and port equal `Host`'s)
   or listed with `--cors-origin` (repeatable or comma-separated, env `MK_CORS_ORIGINS`; default none; `*` is refused:
