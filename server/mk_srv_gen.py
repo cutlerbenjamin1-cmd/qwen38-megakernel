@@ -265,7 +265,7 @@ class GenerateMixin:
             emit(kind, delta)
         self.stop_word = stopper.word
         # a reply cut by the context: at the context's limit when it is below max_tokens, or at an engine cycle with no
-        # room left (the loop's other exit before max_new); "length" either way, Anthropic's model_context_window_exceeded
+        # room left (the loop's other exit before max_new); "length", Anthropic's model_context_window_exceeded
         full = finish == "length" and not timed_out and (by_ctx or n_gen < max_new)
         self.reasoning_tokens, self.answer_tokens = phase["thinking"], phase["answer"]
         calls = parser.calls

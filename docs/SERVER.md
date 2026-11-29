@@ -650,13 +650,19 @@ Streams follow each API's event format (above). Tool calls are parsed as the mod
   completed, however the reply ended (the end of generation or a stop string inside it, or a new `<tool_call>` before
   its closing tags), so a client that runs the complete calls sees that the reply is cut (Anthropic `max_tokens`,
   Responses `incomplete`); else "tool_calls" after complete calls and "stop" without them.
+- A parameter's value is typed by the JSON types its schema allows, as llama.cpp's qwen3-coder parser types it
+  (`type`, a type list, `anyOf` / `oneOf`, `allOf`, `enum`, `const`, a `$ref` into the tool's `parameters`; a parameter
+  without a schema, or one llama.cpp cannot read: any type): only a string, the text (an `Optional[str]` value `1234`
+  stays `"1234"`); no string, JSON (the text when it is not JSON); a string or others, JSON only when the whole value
+  is one of the others (an object, an array, a number, `true` / `false`, `null`; so `null` becomes null where the
+  schema allows it), else the text. `NaN` and `Infinity` are not JSON: text.
 - Streams send each call as it is generated, as OpenAI and llama-server do: a `delta.tool_calls` entry with `index`,
   `id`, `type` and `function.name` (`arguments` "") once the function name is complete, then entries with `index` and
-  pieces of `function.arguments`. A string parameter's value goes out as it is generated (JSON-escaped); other values
-  (schema type not "string"; without a type, a value that starts like JSON) whole at their end, decoded as in the
-  non-streamed reply; the closing brace comes with the call's closing tags. The pieces of a complete call add up to the
-  non-streamed reply's `arguments` byte for byte (a parameter the model gives twice: both values are sent, and a JSON
-  parser keeps the last, as the reply does).
+  pieces of `function.arguments`. A string value goes out as it is generated (JSON-escaped), other values whole at
+  their end, decoded as in the non-streamed reply (a value that may be a string or another type: at its end, unless
+  its first character already rules the others out); the closing brace comes with the call's closing tags. The pieces
+  of a complete call add up to the non-streamed reply's `arguments` byte for byte (a parameter the model gives twice:
+  both values are sent, and a JSON parser keeps the last, as the reply does).
 - A call the stream started that is then cut (`max_tokens`, a stop string) or left open keeps arguments that are not
   valid JSON, its markup is not repeated as `content`, and `finish_reason` is "length" / "stop" as without streaming.
   A client should check `finish_reason` / `stop_reason` before it runs a call: an SDK that parses partial JSON

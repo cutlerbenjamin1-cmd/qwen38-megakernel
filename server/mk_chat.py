@@ -148,6 +148,128 @@ PARAM_HEAD_RE = re.compile(r"<parameter=([^>\n]+)>")
 TAG_NAME_RE = re.compile(r"[^>\n]*")  # (a name that may still be completing: nothing that ends it yet)
 SPACE_RE = re.compile(r"\s*")
 
+# A parameter's value is typed by the JSON types its schema allows, as llama.cpp's qwen3-coder parser types it
+# (common/parsers/qwen3-coder.cpp, the types from common/json-schema.cpp's value_types): one bit per type
+T_NULL, T_BOOL, T_NUMBER, T_INT, T_STRING, T_ARRAY, T_OBJECT = (1 << i for i in range(7))
+T_ANY = (1 << 7) - 1
+SCHEMA_TYPES = {"null": T_NULL, "boolean": T_BOOL, "number": T_NUMBER | T_INT, "integer": T_INT, "string": T_STRING,
+                "array": T_ARRAY, "object": T_OBJECT}
+STRING_FORMATS = {"date", "time", "date-time", "uuid", "uuid1", "uuid2", "uuid3", "uuid4", "uuid5"}
+SCHEMA_DEPTH = 128  # (llama.cpp's COMMON_RECURSIVE_LIMIT)
+SCHEMA_NODES = 4096  # schema nodes read for one parameter's types, at most (shared $refs are read again each time)
+# the types a value that may be a string is tried as, by its first character (an object, an array, a number, true /
+# false, null; a JSON string is not one of them: its quotes stay in the text)
+FIRST_TYPES = {"{": T_OBJECT, "[": T_ARRAY, "t": T_BOOL, "f": T_BOOL, "n": T_NULL,
+               **{c: T_NUMBER | T_INT for c in "-0123456789"}}
+
+
+class Unsupported(Exception):
+    """a schema llama.cpp's builder refuses"""
+
+
+def _value_types(v):
+    """the types of a JSON value (a const or enum value), as llama.cpp's json_type"""
+    if v is None:
+        return T_NULL
+    if isinstance(v, bool):
+        return T_BOOL
+    if isinstance(v, int):
+        return T_INT
+    if isinstance(v, float):
+        return T_NUMBER
+    if isinstance(v, str):
+        return T_STRING
+    return T_ARRAY if isinstance(v, list) else T_OBJECT
+
+
+def _schema_types(s, root, refs, depth, left):
+    """the types schema s allows, in the order llama.cpp's builder reads its keywords: $ref, oneOf / anyOf (their
+    union), a type list (each type with the rest of the schema), const, enum, then the type, and without one the
+    keywords that imply it. refs: the $refs being read (one again is a cycle: no type); left: [nodes still allowed]"""
+    left[0] -= 1
+    if depth > SCHEMA_DEPTH or left[0] < 0 or not isinstance(s, dict):
+        raise Unsupported
+    if "$ref" in s:
+        ref = s["$ref"]
+        if not isinstance(ref, str) or not ref.startswith("#/"):  # (references into the same document only)
+            raise Unsupported
+        if ref in refs:
+            return 0
+        target = root
+        for sel in ref[2:].split("/"):
+            if isinstance(target, dict) and sel in target:
+                target = target[sel]
+            elif isinstance(target, list) and sel.isdigit() and int(sel) < len(target):
+                target = target[int(sel)]
+            else:
+                raise Unsupported
+        return _schema_types(target, root, refs | {ref}, depth + 1, left)
+    for key in ("oneOf", "anyOf"):
+        if key in s:
+            alts = s[key]
+            if not isinstance(alts, list) or not alts:
+                raise Unsupported
+            bits = 0
+            for a in alts:
+                bits |= _schema_types(a, root, refs, depth + 1, left)
+            return bits
+    typ = s.get("type")
+    if isinstance(typ, list):
+        if not typ:
+            raise Unsupported
+        bits = 0
+        for t in typ:
+            bits |= _schema_types({**s, "type": t}, root, refs, depth + 1, left)
+        return bits
+    if "const" in s:
+        return _value_types(s["const"])
+    if "enum" in s:
+        if not isinstance(s["enum"], list) or not s["enum"]:
+            raise Unsupported
+        bits = 0
+        for v in s["enum"]:
+            bits |= _value_types(v)
+        return bits
+    if typ is not None and not isinstance(typ, str):
+        raise Unsupported
+    props = "properties" in s or ("additionalProperties" in s and s["additionalProperties"] is not True)
+    if "allOf" in s and (typ == "string" or not props and (not typ or typ == "object")):  # (the intersection)
+        if not isinstance(s["allOf"], list) or not s["allOf"]:
+            raise Unsupported
+        bits = T_ANY
+        for a in s["allOf"]:
+            bits &= _schema_types(a, root, refs, depth + 1, left)
+        return bits
+    if typ:
+        if typ not in SCHEMA_TYPES:
+            raise Unsupported
+        return SCHEMA_TYPES[typ]
+    if props:
+        return T_OBJECT
+    if "items" in s or "prefixItems" in s:
+        return T_ARRAY
+    if "pattern" in s or "minLength" in s or "maxLength" in s:
+        return T_STRING
+    if "format" in s:
+        if not isinstance(s["format"], str):
+            raise Unsupported
+        if s["format"] in STRING_FORMATS:
+            return T_STRING
+    return T_ANY
+
+
+def schema_types(schema, root):
+    """the JSON types a tool parameter's schema allows (T_* bits) in its tool's parameters (root, for $refs); a
+    schema llama.cpp's builder refuses, or one past SCHEMA_DEPTH / SCHEMA_NODES: any type, as without a schema"""
+    try:
+        return _schema_types(schema, root, frozenset(), 0, [SCHEMA_NODES])
+    except (Unsupported, RecursionError):
+        return T_ANY
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not JSON")  # (json.loads takes NaN and Infinity; JSON, and llama.cpp, do not)
+
 
 class ToolCallParser:
     """Qwen's tool calls in the generated text (from its first <tool_call>), parsed as the text arrives. `calls`: the
@@ -156,17 +278,23 @@ class ToolCallParser:
     string parameter's value as it is generated (JSON-escaped), any other value whole at its end (it is decoded as JSON
     there), the closing brace with the call's closing tags, so the arguments become valid JSON only when the call is
     complete. A complete call's fragments add up to its arguments byte for byte (a parameter given twice: both values
-    are sent, the arguments hold the last one, as a JSON parser reads the sent text). A parameter is a string when
-    its schema type is "string", or it has no type and does not start like a JSON value.
+    are sent, the arguments hold the last one, as a JSON parser reads the sent text). A value is typed by the JSON
+    types its schema allows (schema_types; a parameter without one, or not in the schema: any type), as llama.cpp's
+    qwen3-coder parser: without string, JSON (the text itself when it is not JSON); only string, the text; string
+    and others, JSON when the whole value is one of the others (an object, an array, a number, true / false, null),
+    else the text, decided at the value's end unless its first character already rules the others out.
     one (parallel_tool_calls false): no call is started in the stream after a complete one. Decisions do not depend on
     how the text is split into pieces: a tag that may still be completing waits for more text."""
 
     def __init__(self, tools, events=False, one=False):
-        self.schemas = {}
+        self.schemas = {}  # a tool's (parameter schemas, its parameters schema: the root of their $refs)
         for t in tools or []:
             fn = t.get("function", t) if isinstance(t, dict) else {}
-            props = (fn.get("parameters") or {}).get("properties") if isinstance(fn, dict) else None
-            self.schemas[fn.get("name") if isinstance(fn, dict) else None] = props if isinstance(props, dict) else {}
+            params = fn.get("parameters") if isinstance(fn, dict) else None
+            props = params.get("properties") if isinstance(params, dict) else None
+            self.schemas[fn.get("name") if isinstance(fn, dict) else None] = (props if isinstance(props, dict) else {},
+                                                                              params)
+        self.types = {}  # (tool, parameter): its types (schema_types), read when a call first has the parameter
         self.events, self.one = events, one
         self.text, self.pos, self.state = "", 0, "seek"
         self.calls = []
@@ -234,9 +362,8 @@ class ToolCallParser:
             self.pos, self.state = self.start + len(TOOL_OPEN), "seek"  # (not a call)
             return True
         name = m.group(1).strip()
-        props = self.schemas.get(name, {})
-        self.cur = c = {"start": self.start, "name": name, "id": "call_" + uuid.uuid4().hex[:24], "props": props,
-                        "args": {}, "n": 0, "index": None, "carried": not (self.one and self.calls)}
+        self.cur = c = {"start": self.start, "name": name, "id": "call_" + uuid.uuid4().hex[:24], "args": {}, "n": 0,
+                        "index": None, "carried": not (self.one and self.calls)}
         if self.events and c["carried"]:
             c["index"], self.started = self.started, self.started + 1
             out.append(("start", c["index"], c["id"], name))
@@ -288,11 +415,30 @@ class ToolCallParser:
             return False
         vs += t[vs] == "\n"
         key = m.group(1).strip()
-        spec = c["props"].get(key)
-        typ = spec.get("type") if isinstance(spec, dict) else None
-        c.update(key=key, vstart=vs, vscan=vs, vsent=vs, kind="string" if typ == "string" else None if typ is None else "json")
+        types = self.types.get((c["name"], key))
+        if types is None:
+            props, root = self.schemas.get(c["name"], ({}, None))
+            types = self.types[c["name"], key] = schema_types(props[key], root) if key in props else T_ANY
+        # kind: string (streamed as it comes), json (whole at its end), None (string or json: decided by the value)
+        kind = "json" if not types & T_STRING else "string" if types == T_STRING else None
+        c.update(key=key, vstart=vs, vscan=vs, vsent=vs, types=types, kind=kind)
         self.state = "value"
         return True
+
+    @staticmethod
+    def _json(text, strict):
+        """(True, the value) when text is JSON (strict: of one of the types `strict`, with no whitespace around it, as
+        llama.cpp tries a value that may be a string), else (False, None)"""
+        try:
+            v = json.loads(text, parse_constant=_no_constant)
+        except (ValueError, RecursionError):  # (not JSON, an integer past the digit limit, nested too deep)
+            return False, None
+        if strict:  # (a number is one for an integer type too, as llama.cpp's json_number; a JSON string is not tried)
+            got = _value_types(v)
+            got = T_NUMBER | T_INT if got & (T_NUMBER | T_INT) else 0 if got == T_STRING else got
+            if not got & strict or text != text.strip(" \t\n\r"):
+                return False, None
+        return True, v
 
     def _value(self, final, out):
         t, c = self.text, self.cur
@@ -312,11 +458,11 @@ class ToolCallParser:
     def _send_value(self, upto, done, out):
         """the value's text up to `upto` (done: its end): a string's as it comes, another value's at its end"""
         t, c = self.text, self.cur
-        if c["kind"] is None:  # (no type in the schema: decided by its first character)
-            head = t[c["vstart"]:upto].strip()[:1]
+        if c["kind"] is None:  # (a string or another type: a first character none of the others starts is a string)
+            head = t[c["vstart"]:upto][:1]
             if not head and not done:
                 return
-            c["kind"] = "json" if head in "[{0123456789-tfn" else "string"
+            c["kind"] = "union" if FIRST_TYPES.get(head, 0) & c["types"] else "string"
         key = json.dumps(c["key"], ensure_ascii=False)
         if c["kind"] == "string":
             if c["vsent"] == c["vstart"] and not c.get("opened"):
@@ -334,11 +480,10 @@ class ToolCallParser:
         if not done:
             return
         val = t[c["vstart"]:upto]
-        try:
-            val = json.loads(val)
-        except (ValueError, RecursionError):  # (not JSON: the text itself)
-            pass
-        else:  # (the model wrote a lone surrogate's escape: U+FFFD, as in a request; the stream's events need UTF-8)
+        ok, parsed = self._json(val, c["types"] & ~T_STRING if c["kind"] == "union" else 0)
+        if ok:  # (else the text itself)
+            val = parsed
+            # (the model wrote a lone surrogate's escape: U+FFFD, as in a request; the stream's events need UTF-8)
             if SURROGATE_TEXT.search(t, c["vstart"], upto):
                 val = replace_surrogates(val)[0]
         self._arg((", " if c["n"] else "{") + key + ": " + json.dumps(val, ensure_ascii=False), out)

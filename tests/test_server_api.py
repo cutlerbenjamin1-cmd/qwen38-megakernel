@@ -117,6 +117,69 @@ class ToolCallParserTests(unittest.TestCase):
         self.assertIn(', "mode": 12345', frags)  # (the integer whole, at its end)
         self.assertEqual(frags[-1], "}")
 
+    def test_schema_types(self) -> None:
+        """the JSON types a parameter's schema allows, as llama.cpp's common_chat_schema reads them"""
+        mk = self.mk
+        S, N, B, I, F, A, O = mk.T_STRING, mk.T_NULL, mk.T_BOOL, mk.T_INT, mk.T_NUMBER, mk.T_ARRAY, mk.T_OBJECT
+        root = {"$defs": {"Mode": {"enum": ["r", "w"]}, "Pt": {"type": "object"},
+                          "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"type": "null"}]}}, "items": [{"type": "string"}]}
+        deep = {"type": "string"}
+        for _ in range(200):
+            deep = {"anyOf": [deep]}
+        cases = [({"type": "string"}, S), ({"type": ["string", "null"]}, S | N),
+                 ({"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}, S | N),  # (Pydantic Optional[str])
+                 ({"oneOf": [{"type": "integer"}, {"type": "string"}], "anyOf": [{"type": "null"}]}, I | S),
+                 ({"enum": ["1", "2"]}, S), ({"enum": [1, "a", None, 1.5]}, I | S | N | F), ({"const": True}, B),
+                 ({"type": "string", "enum": [None]}, N), ({"type": ["string", "null"], "const": 5}, I),
+                 ({"$ref": "#/$defs/Mode"}, S), ({"$ref": "#/$defs/Pt"}, O), ({"$ref": "#/items/0"}, S),
+                 ({"$ref": "#/$defs/Loop"}, N), ({"$ref": "#/$defs/None"}, mk.T_ANY), ({"$ref": "other.json#/x"}, mk.T_ANY),
+                 ({"allOf": [{"type": ["string", "integer"]}, {"type": ["integer", "null"]}]}, I),
+                 ({"type": "string", "allOf": [{"enum": ["a", 1]}]}, S | I), ({"type": "number"}, F | I),
+                 ({"type": "object", "allOf": [{"type": "array"}]}, A),
+                 ({"properties": {}, "allOf": [{"type": "string"}]}, O), ({"additionalProperties": {}}, O),
+                 ({"additionalProperties": True}, mk.T_ANY), ({"items": {}}, A), ({"pattern": "x"}, S),
+                 ({"format": "date-time"}, S), ({"format": "email"}, mk.T_ANY), ({}, mk.T_ANY),
+                 ({"description": "d"}, mk.T_ANY), ({"type": ""}, mk.T_ANY), ({"type": None}, mk.T_ANY),
+                 # (what llama.cpp's builder refuses: any type here)
+                 ({"type": "file"}, mk.T_ANY), ({"type": []}, mk.T_ANY), ({"type": 5}, mk.T_ANY), (True, mk.T_ANY),
+                 ({"anyOf": []}, mk.T_ANY), ({"enum": []}, mk.T_ANY), ({"format": 5}, mk.T_ANY), (deep, mk.T_ANY)]
+        for schema, want in cases:
+            self.assertEqual(mk.schema_types(schema, root), want, schema)
+
+    def test_values_are_typed_by_the_schema(self) -> None:
+        """as llama.cpp's qwen3-coder parser: only string -> the text; no string -> JSON (the text when it is not
+        JSON); string and others -> JSON only when the whole value is one of the others; no schema: any type"""
+        tools = [{"type": "function", "function": {"name": "t", "parameters": {"type": "object", "properties": {
+            "os": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "sn": {"type": ["string", "null"]},
+            "si": {"type": ["integer", "string"]}, "e": {"enum": ["1", "2"]}, "i": {"type": "integer"}, "any": {},
+            "pt": {"$ref": "#/$defs/Pt"}}, "$defs": {"Pt": {"type": "object"}}}}}]
+        cases = [("os", "1234", "1234"), ("os", "null", None), ("os", "true", "true"), ("os", "[1]", "[1]"),
+                 ("sn", "42", "42"), ("sn", "null", None), ("sn", "nullish", "nullish"),
+                 ("si", "42", 42), ("si", "1.5", 1.5), ("si", "-3e2", -300.0), ("si", "abc", "abc"), ("si", "true", "true"),
+                 ("si", "[1]", "[1]"), ("si", " 42", " 42"), ("si", "42 ", "42 "), ("si", "42\n", "42\n"),
+                 ("si", '"42"', '"42"'), ("si", "", ""), ("e", "1", "1"),
+                 ("i", "7", 7), ("i", " 7", 7), ("i", "x", "x"), ("i", "NaN", "NaN"), ("i", "-Infinity", "-Infinity"),
+                 ("any", "12", 12), ("any", "true", True), ("any", "null", None), ("any", '{"a": [1]}', {"a": [1]}),
+                 ("any", "text", "text"), ("any", '"q"', '"q"'), ("any", " 12", " 12"), ("any", "-Infinity", "-Infinity"),
+                 ("zz", "5", 5), ("zz", "five", "five"), ("pt", '{"x": 1}', {"x": 1})]
+        for key, value, want in cases:
+            text = _call("t", **{key: value})
+            whole = self.mk.ToolCallParser(tools)
+            whole.feed(text, final=True)
+            got = json.loads(whole.calls[0]["function"]["arguments"], parse_constant=self.fail)  # (no NaN / Infinity)
+            self.assertEqual(got, {key: want}, (key, value))
+            self.assertIs(type(got[key]), type(want), (key, value))
+            for n in (1, 2, 5):  # (a stream's pieces add up to the same arguments)
+                p, evs = self._events(text, tools, n)
+                self.assertEqual("".join(ev[2] for ev in evs if ev[0] == "args"), whole.calls[0]["function"]["arguments"])
+        # a value that may still be one of the other types goes out at its end; one whose first character rules them
+        # out, as it is generated
+        for key, value, streamed in (("os", "hello world", True), ("os", "nullable " * 8, False), ("si", "1" * 40 + "x", False),
+                                     ("any", "plain text", True)):
+            _, evs = self._events(_call("t", **{key: value}), tools, 2)
+            frags = [ev[2] for ev in evs if ev[0] == "args"]
+            self.assertEqual(len(frags) > 4, streamed, (value, frags))
+
 
 class ToolCallStreamTests(_HttpCase):
     """the stream's tool calls as they are generated, == the non-streamed reply's"""
