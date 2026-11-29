@@ -74,7 +74,7 @@ prompts and 45.5 against 36.6 at 38k ([BENCHMARKS.md](BENCHMARKS.md#without-draf
 The output is not byte-identical to llama.cpp's: the arithmetic is ordered and rounded differently, so where two tokens
 are close the other one can win, and a generation then continues differently. Measured against llama.cpp's own
 next-token distributions (same GGUF; reference: llama.cpp b10246 generating token by token with its q8_0 KV cache;
-13 sequences of this repo's code and docs, 13,299 positions scored after a 1024-token prompt each), UD-Q4_K_XL with
+13 sequences of open-jet's code and docs, 13,299 positions scored after a 1024-token prompt each), UD-Q4_K_XL with
 the q8_0 KV cache agrees on 98.737% of the top tokens with a mean KL divergence of 0.00119 nats (without exact reuse,
 the CLI's default; with it 98.662% / 0.00118, 2026-10-14). llama.cpp's own batched run scores 98.489% / 0.00166
 against the same reference: a scale for how far two orderings of the same arithmetic drift apart, since the reference

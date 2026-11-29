@@ -701,8 +701,9 @@ are not clamped. The runs below (73fd978) have the GEMM counters only.
 
 The engine is not bit-identical to llama.cpp: the arithmetic is ordered and rounded differently, so where two tokens are
 close the other one can win. It is scored against llama.cpp's own next-token distributions: llama.cpp b10246 generating
-token by token with its q8_0 KV cache, on 13 sequences of this repository's code and docs (13,299 positions scored after
-a 1,024-token prompt each), with the 256 most likely tokens stored per position (`tools/llama_ref`, `--kld`).
+token by token with its q8_0 KV cache, on 13 sequences of open-jet's code and docs of 2026-10-11 (13,299 positions
+scored after a 1,024-token prompt each; [the text](#reproducing)), with the 256 most likely tokens stored per position
+(`tools/llama_ref`, `--kld`).
 
 | against llama.cpp generating token by token | top token agrees | KL divergence (mean, nats) | perplexity (reference 2.8099) |
 |---|---|---|---|
@@ -902,11 +903,22 @@ Preset F at 262,144 tokens: the 260,896-token prompt in 279 s, decode at that de
 
   The published numbers' reference is llama.cpp b10246's: `make tools/llama_ref LLAMA=<a b10246 llama.cpp build>`
   rebuilds it. With the v1.0.0 build next to this repository the reference is v1.0.0's, against which these numbers are
-  not measured. `code.txt` and `prose.txt` stand for the 13 sequences, which are not named here.
+  not measured. Its text (2026-10-11) is two files from upstream open-jet at
+  [2993f47](https://github.com/L-Forster/open-jet/tree/2993f47fd044adedb4bd4709d655239cc22b671c): `code.txt`, the
+  first 37,000 bytes of `megakernel/qwen38_mk.cu` (this repository's `qwen38_mk.cu` at 0f40d41), and `prose.txt`, its
+  `README.md`, `docs/*.md` and `docs/*/*.md` in that order, cut to 60,000 bytes. The 13 sequences (`--max-chunks 13`,
+  2,048 tokens each) are the first 80,673 bytes of the two: all of `code.txt`, then `README.md`,
+  `docs/benchmarking.md` to `docs/quickstart.md` and the start of `docs/telemetry.md`. On UD-Q4_K_XL the reference's
+  perplexity is 2.8099.
 
   ```sh
+  # the text, from a checkout of open-jet at 2993f47 in $OJ:
+  #   code.txt  sha256 8ba6be382726e73bb9850b66631c7c7739f58ec11d4dae65048ce8708f079940
+  #   prose.txt sha256 899ad43ca9a1f986402ca9a35e3866a9b4590ebd40ac05fcdd03376ff7052f41
+  head -c 37000 "$OJ/megakernel/qwen38_mk.cu" > code.txt
+  (cd "$OJ" && cat README.md docs/*.md docs/*/*.md) | head -c 60000 > prose.txt
   make tools/llama_ref
-  tools/llama_ref -m model.gguf -f code.txt -f prose.txt --score-from 1024 -b 1 --ref-out llama.ref
+  tools/llama_ref -m model.gguf -f code.txt -f prose.txt --score-from 1024 -b 1 --max-chunks 13 --ref-out llama.ref
   tools/llama_ref -m model.gguf --kld llama.ref                            # llama.cpp batched, for scale
   ./qwen38_mk -m model.gguf --kld llama.ref --score-path mixed --kv q8     # this engine
   # long context: one sequence of N tokens, its last 4,096 positions scored (here N = 100,352)
