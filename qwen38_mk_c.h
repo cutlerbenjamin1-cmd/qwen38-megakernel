@@ -7,8 +7,9 @@
  * up, e.g. with dlsym / GetProcAddress, as mk_engine.py does with hasattr). The server refuses a library of another
  * version; a library without mk_api_version (older than it) is served with what its exports offer.
  *
- * Device: the engine runs on device 0 of the process (the C API selects no device): choose the GPU with
- * CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=1 for the second one).
+ * Device: the engine runs on the CUDA device current in the thread that calls mk_new (device 0 unless the caller set
+ * another; the C API selects none): choose the GPU with CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=1 for the
+ * second one).
  *
  * Errors: a call that fails returns the value its comment names (mostly -1, NULL, INT_MIN for the tokenizer) and
  * mk_last_error() says why (per thread). A CUDA error inside a call that runs the engine's own sequence resets that
