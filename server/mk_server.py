@@ -198,8 +198,8 @@ def main():
                          "(env MK_REASONING_FORMAT)")
     ap.add_argument("--chat-template-kwargs", default=os.environ.get("MK_CHAT_TEMPLATE_KWARGS") or None, metavar="JSON",
                     help="defaults for every request's chat_template_kwargs (a JSON object of "
-                         + ", ".join(TEMPLATE_KWARGS) + "; enable_thinking true or false; the request's own win), "
-                         "e.g. '{\"enable_thinking\": false}' "
+                         + ", ".join(TEMPLATE_KWARGS) + "; enable_thinking true, false or null; the request's "
+                         "own win), e.g. '{\"enable_thinking\": false}' "
                          "(env MK_CHAT_TEMPLATE_KWARGS)")
     ap.add_argument("--temp", type=float, default=mk_limits.DEF_TEMP, metavar="T",
                     help=f"sampling temperature of a request without one (0: greedy; default {mk_limits.DEF_TEMP:g})")

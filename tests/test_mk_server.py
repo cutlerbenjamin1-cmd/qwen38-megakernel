@@ -2074,8 +2074,8 @@ class ChatTemplateOptionTests(_HttpCase):
                                ("/v1/responses", {"model": "m", "input": "hi", **kw})):
                 status, o = self._post(http_, path, body)
                 self.assertEqual(status, 400, (path, v, o))
-                self.assertIn("chat_template_kwargs.enable_thinking must be true or false, not a", o["error"]["message"],
-                              (path, v))
+                self.assertIn("chat_template_kwargs.enable_thinking must be true, false or null, not a",
+                              o["error"]["message"], (path, v))
         def prompt(kw):
             return self._post(http_, "/apply-template", {"messages": user, "chat_template_kwargs": kw})
         for v, think in ((True, True), (False, False)):
@@ -2090,7 +2090,7 @@ class ChatTemplateOptionTests(_HttpCase):
         for v in ('"false"', "0", "[]"):
             code, err, _ = self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)
             self.assertEqual(code, 2, v)
-            self.assertIn("--chat-template-kwargs: enable_thinking must be true or false, not a", err)
+            self.assertIn("--chat-template-kwargs: enable_thinking must be true, false or null, not a", err)
             with mock.patch.dict(os.environ, {"MK_CHAT_TEMPLATE_KWARGS": '{"enable_thinking": %s}' % v}):
                 self.assertEqual(self._main()[0], 2, v)
         for v in ("false", "null"):

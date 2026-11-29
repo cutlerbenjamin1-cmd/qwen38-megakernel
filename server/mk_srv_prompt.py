@@ -40,7 +40,7 @@ def thinking_flag_error(kw):
         return None
     kind = ("a string" if isinstance(v, str) else "a number" if isinstance(v, (int, float)) else
             "an array" if isinstance(v, list) else "an object")
-    return f"enable_thinking must be true or false, not {kind}"
+    return f"enable_thinking must be true, false or null, not {kind}"
 
 
 class PromptMixin:
