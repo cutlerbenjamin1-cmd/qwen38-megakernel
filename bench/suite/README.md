@@ -1,11 +1,12 @@
 # Benchmark suite
 
 The clients, items and scoring behind the server tables in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md) (the full run
-of 2026-11-12, with preset F's 262,144-token run) and the README: the same prompts, request parameters, item
+of 2026-11-29, with preset F's 262,144-token run) and the README: the same prompts, request parameters, item
 selection, warm-up requests, timing fields and scoring rules. Point them at this engine's server or at llama.cpp's
 `llama-server` (the comparison column) and the numbers are comparable with the published ones, within the
-session-to-session spread described there, except MMLU-Pro's: `qa_client.py` gives its answers up to 4,096 tokens, the
-published runs gave them 1,024 (which cut about a third of them before they named a choice).
+session-to-session spread described there. `qa_client.py` gives MMLU-Pro answers up to 4,096 tokens; the runs before
+2026-11-29 gave them 1,024 (which cut about a third of them before they named a choice), so their MMLU-Pro rows and
+totals do not compare.
 
 No dataset is part of this repository. `fetch.py` downloads them on your machine, picks the items listed in
 `items.json` and checks each one against the hash recorded there.
@@ -86,7 +87,7 @@ context). The VRAM rows are for the whole card, so nothing else should run on it
 The from-scratch step needs side requests and parking off: with them on, the short request the client sends to clear
 the cache runs beside the cached conversation and keeps it, and the long prompt is then served from the cache.
 
-The llama.cpp columns were measured with llama.cpp b12024's `llama-server` (2026-11-12), tuned (q8_0 KV cache, 4 MTP
+The llama.cpp columns were measured with llama.cpp b12845's `llama-server` (2026-11-29), tuned (q8_0 KV cache, 4 MTP
 drafts; no `--spec-type` without drafts), on the same model file:
 
 ```sh
@@ -103,17 +104,17 @@ The parallel step serves several agents at once, on unsloth's plain `Qwen3.8-27B
 model). This engine: `python3 server/mk_server.py -m Qwen3.8-27B-Q4_K_M.gguf --agents 4 -d 7 --kv q8 --port 8080`. Upstream,
 from an open-jet checkout at f246ff0 with its megakernel built: `python3 megakernel/server/mk_server.py -m
 Qwen3.8-27B-Q4_K_M.gguf --agents 4 --port 8080`, and with `--lib <this engine's libqwen38mk.so> -d 7` added, open-jet's
-server driving this engine. llama-server: `--parallel 4`, with the context it needs for four 23k-token conversations.
+server driving this engine. llama-server: `--parallel 4 -c 100000`, the context four 23k-token conversations need.
 
 ## 3. Run the steps
 
 All clients take `--url` (default `http://127.0.0.1:8080`), `--label` (a name for the configuration, written into every
-record) and `--out` (a JSON-lines file; records are appended). Times are for an RTX 3090 on 2026-11-12.
+record) and `--out` (a JSON-lines file; records are appended). Times are for an RTX 3090 on 2026-11-29.
 
 | Step | Server | Command | Time |
 |---|---|---|---|
 | speed | 120k (q8_0 or preset D) | `python -I bench/suite/speed_client.py --label q8 --out speed.jsonl` | ~3 min |
-| questions | the same server, after the speed step | `python -I bench/suite/qa_client.py --label q8 --out qa.jsonl` | ~26 min at 1,024 MMLU-Pro tokens, up to ~8 min more at 4,096 |
+| questions | the same server, after the speed step | `python -I bench/suite/qa_client.py --label q8 --out qa.jsonl` | ~28 min |
 | from-scratch prefill | 120k, side requests and parking off | `python -I bench/suite/scratch_client.py --label q8 --out scratch.jsonl` | ~2 min |
 | full context | preset F at 262,144 | `python -I bench/suite/maxctx_client.py --label max_f --ctx 262144 --out max.jsonl` | ~37 min |
 | parallel agents | `--agents 4`, Q4_K_M | `python -I bench/suite/parallel_client.py --label agents --n 4 --out parallel.jsonl`, then the same with `--n 1 --tests short,ctx` | ~2 min |
@@ -151,7 +152,7 @@ the question totals and the full-context table, and writes them as JSON with `--
   you want.
 - **Re-runs.** `--sub LABEL:KEY[,KEY]=OTHER` takes some rows of a column from another label, e.g. a step re-run after
   something disturbed it. Keys: the row keys listed in `summarize.py`'s usage, `qa` (all question sets) or `qa.SET`.
-  The 2026-11-12 table needed none; the 2026-10-20 one was made with
+  The 2026-11-12 and 2026-11-29 tables needed none; the 2026-10-20 one was made with
   `--sub D:edit_msg,edit_sys,qa.gsm8k,qa.mmlu_pro=D_rerun` and its from-scratch
   rows came from separate labels (`--sub q8:pf101k=q8_scratch`).
 - **Question time** includes, on this engine, the side requests and parks the questions cause beside the cached long

@@ -1,8 +1,8 @@
 # qwen38-megakernel
 
-**Qwen3.8-27B on a single 24 GB GPU, decoding 1.8-2x faster than llama.cpp.**
+**Qwen3.8-27B on a single 24 GB GPU, decoding 1.7-2.2x faster than llama.cpp.**
 
-A CUDA engine and server built for one model. On an RTX 3090 it decodes 169 tok/s on short prompts and 118 tok/s with
+A CUDA engine and server built for one model. On an RTX 3090 it decodes 167 tok/s on short prompts and 117 tok/s with
 100k tokens of context, and fits the model's full 262k context on the card: older K / V drop to 5-6 bits (K
 Hadamard-rotated in preset F) while the newest 2,561 to 3,200 positions stay in a q8_0 ring, where attention puts most
 of its weight. It speaks the OpenAI, Anthropic and OpenAI Responses APIs, so coding agents and chat UIs connect to it
@@ -20,27 +20,27 @@ this engine as its own ([credits](#credits-and-license)).
 
 ## Speed
 
-Against llama.cpp's `llama-server` (b12024, tuned, q8_0 KV cache, at 4 MTP drafts, its fastest setting), same session,
-same client, prompts and model file. RTX 3090, unsloth's UD-Q4_K_XL, 120k context, release v2026.11.11 at its default 7
-drafts, with the q8_0 KV cache and with [preset F](#the-full-262k-context-on-24-gb).
+Against llama.cpp's `llama-server` (b12845, tuned, q8_0 KV cache, at 4 MTP drafts), same session, same client, prompts
+and model file. RTX 3090, unsloth's UD-Q4_K_XL, 120k context, this engine at 9205b9d with its default 7 drafts, with the
+q8_0 KV cache and with [preset F](#the-full-262k-context-on-24-gb).
 
 | | llama.cpp | qwen38-megakernel, q8_0 | qwen38-megakernel, preset F |
 |---|---|---|---|
-| greedy decode, short prompts | 87.2 tok/s | **168.7 tok/s** (1.9x) | **162.9 tok/s** (1.9x) |
-| sampled decode, thinking on | 73.2 tok/s | **148.8 tok/s** (2.0x) | **149.1 tok/s** (2.0x) |
-| decode at 38k context | 66.1 tok/s | **129.3 tok/s** (2.0x) | **112.8 tok/s** (1.7x) |
-| decode at 101.6k context | 55.2 tok/s | **117.5 tok/s** (2.1x) | **124.8 tok/s** (2.3x) |
-| read a 101.6k-token prompt | 95.6 s | **67.4 s** (1.4x) | **69.8 s** (1.4x) |
-| first token, short prompt (the server's `prompt_ms`) | 140 ms | **61 ms** (2.3x) | **61 ms** (2.3x) |
-| edit an earlier message in an 11.7k-token chat | 303 ms | **69 ms** (4.4x) | **72 ms** (4.2x) |
-| 282 benchmark questions (GSM8K, MMLU-Pro, ARC-C, MATH-500, HumanEval, NIAH, LongBench v2) | 229 right, 2,537 s | **230 right, 1,544 s** (1.6x) | **229 right, 1,580 s** (1.6x) |
-| VRAM, idle at 120k context | 23.1 GiB | **21.4 GiB** | **20.1 GiB** |
+| greedy decode, short prompts | 96.8 tok/s | **167.0 tok/s** (1.7x) | **161.1 tok/s** (1.7x) |
+| sampled decode, thinking on | 81.6 tok/s | **147.1 tok/s** (1.8x) | **147.5 tok/s** (1.8x) |
+| decode at 38k context | 73.5 tok/s | **127.9 tok/s** (1.7x) | **111.7 tok/s** (1.5x) |
+| decode at 101.6k context | 53.7 tok/s | **117.2 tok/s** (2.2x) | **124.6 tok/s** (2.3x) |
+| read a 101.6k-token prompt | 98.2 s | **67.4 s** (1.5x) | **69.9 s** (1.4x) |
+| first token, short prompt (the server's `prompt_ms`) | 106 ms | **61 ms** (1.7x) | **62 ms** (1.7x) |
+| edit an earlier message in an 11.7k-token chat | 268 ms | **70 ms** (3.9x) | **69 ms** (3.9x) |
+| 282 benchmark questions (GSM8K, MMLU-Pro, ARC-C, MATH-500, HumanEval, NIAH, LongBench v2) | 243 right, 2,720 s | **245 right, 1,700 s** (1.6x) | **245 right, 1,751 s** (1.6x) |
+| VRAM, idle at 120k context | 22.5 GiB | **21.4 GiB** | **19.9 GiB** |
 
-With drafting off on both sides it's still 11% faster on short prompts and 45% faster at 101.6k context, so the gain
-isn't only speculation. Preset F's replies differ from q8_0's, so its decode rows aren't like-for-like. llama.cpp's
-first-token time moves between sessions (117 ms on 2026-11-06, the same build). VRAM is the whole card, with the
-desktop's 0.9 GiB. Token-weighted rates, the no-draft table and the method are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md). Every row is one session.
+With drafting off on both sides it's still 9% faster on short prompts and 45% faster at 101.6k context, so the gain
+isn't only speculation. Preset F's replies differ from q8_0's, so its decode rows aren't like-for-like. This llama.cpp
+decodes 11% faster on short prompts than b12024 did on 2026-11-12 and 3% slower at 101.6k. The questions give MMLU-Pro
+answers up to 4,096 tokens (1,024 in earlier runs). VRAM is the whole card, with the desktop's 0.7 GiB. Token-weighted
+rates, the no-draft table and the method are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Every row is one session.
 
 ## What you get
 
@@ -53,8 +53,8 @@ desktop's 0.9 GiB. Token-weighted rates, the no-draft table and the method are i
   switching between conversations.
 - **[OpenAI, Anthropic and Responses APIs](#works-with-your-coding-agent)**, tested with 11 coding agents and chat UIs.
 - **Images and video**, encoded on the CPU, so the encoder takes no VRAM.
-- **Several agents at once:** `--agents 4` serves 425 tok/s in total on short prompts (Q4_K_M), 355 with ~23k tokens
-  of context each, against 137 and 97 for llama.cpp's `llama-server --parallel 4` measured on 2026-11-02, sampled
+- **Several agents at once:** `--agents 4` serves 432 tok/s in total on short prompts (Q4_K_M), 368 with ~23k tokens
+  of context each, against 309 and 205 for llama.cpp b12845's `llama-server --parallel 4` in the same session, sampled
   ([parallel agents](docs/BENCHMARKS.md#parallel-agents)).
 - **Prebuilt packages** for Windows and Linux.
 - **[In active development](docs/EXPERIMENTAL.md):** the [deep pass](docs/EXPERIMENTAL.md#the-deep-pass) (up to 15 drafts per step, q8_0 KV
@@ -174,10 +174,10 @@ weight and where low-bit storage costs accuracy.
 | | q8_0 (default) | preset D | preset F |
 |---|---|---|---|
 | K / V bits (newest 2.5k-3.2k positions at 8) | 8 / 8 | 6 / 5 | 5, rotated / 5 |
-| VRAM, idle server at 120k context (a 2026-11-06 session; the speed table's is of 2026-11-12) | 21.2 GiB | 20.1 GiB | 19.8 GiB |
+| VRAM, idle server at 120k context (a 2026-11-06 session; the speed table's is of 2026-11-29) | 21.2 GiB | 20.1 GiB | 19.8 GiB |
 | full 262,144-token context on 24 GB | no | yes | yes |
 | KL against llama.cpp at 32k / 100k context | 0.00219 / 0.00217 | 0.00236 / 0.00226 | 0.00242 / 0.00218 |
-| 282 benchmark questions | 230 right | 230 right | 229 right |
+| 282 benchmark questions (2026-11-06, MMLU-Pro answers capped at 1,024 tokens) | 230 right | 230 right | 229 right |
 | read a 101.6k-token prompt (2026-11-06) | 68.5 s | 71.1 s | 70.7 s |
 
 At the full context, preset F reads a 260,896-token prompt in about 4.6 minutes and decodes at that depth at 79 tok/s,
@@ -200,9 +200,9 @@ same request sent fresh would.
 
 | prompt time | llama.cpp | qwen38-megakernel |
 |---|---|---|
-| follow-up turn in an 11.8k-token chat | 258 ms | **170 ms** |
-| edit an earlier message in an 11.7k-token chat | 303 ms | **69 ms** |
-| edit the end of a 9.1k-token system prompt | 879 ms | **82 ms** |
+| follow-up turn in an 11.8k-token chat | 209 ms | **169 ms** |
+| edit an earlier message in an 11.7k-token chat | 268 ms | **70 ms** |
+| edit the end of a 9.1k-token system prompt | 891 ms | **82 ms** |
 
 - **Follow-ups and edits** resume from DeltaNet checkpoints, one at every message start and every 4,096 tokens. The
   follow-up turn re-reads the previous reply, which is what keeps it exact.

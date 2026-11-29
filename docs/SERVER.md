@@ -493,14 +493,14 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 
 ### Speed with several agents
 
-Four agents at once (Q4_K_M, `--agents 4 -d 7 --kv q8`, RTX 3090) decode 425 tok/s in total on short coding prompts and
-355 tok/s with a ~23k-token context each; one agent alone ran 208 and 198 tok/s on short prompts in two passes, which
+Four agents at once (Q4_K_M, `--agents 4 -d 7 --kv q8`, RTX 3090) decode 432 tok/s in total on short coding prompts and
+368 tok/s with a ~23k-token context each; one agent alone ran 190 and 204 tok/s on short prompts in two passes, which
 depends on how many sampled drafts it accepts. Exact mode (`MK_EXACT=1`, the `--agents` default) costs nothing measurable,
 and open-jet's own server running the same engine library measures the same within run-to-run noise. Numbers and method:
 [BENCHMARKS.md](BENCHMARKS.md#parallel-agents).
 
 A prompt that arrives while others decode is fed beside their cycles (`MK_PF_MIX`), so they keep going: a ~20k-token
-prompt got its first token after 13.1 s while the other request decoded at 13.4 tok/s. Feeding it whole instead
+prompt got its first token after 13.1 s while the other request decoded at 13.3 tok/s. Feeding it whole instead
 (`MK_PF_MIX=0 MK_PF_CHUNK=0`) gets the first token about 30% sooner, but the other request all but stops meanwhile
 (0.6 tok/s).
 
