@@ -1012,7 +1012,8 @@ the rest:
   prefill a watcher thread checks every 50 ms and asks the engine to stop at its next prefill chunk (a host flag read
   between chunks of `MK_PF_CAP` tokens, no device sync); the chunk running and the one queued behind it finish, so the
   engine is free 1-2 chunks later. Nothing of a stopped prefill
-  counts: the engine drops the checkpoints it saved and goes back to the last checkpoint from before it (or resets),
+  counts: the engine drops the checkpoints it saved and those it evicted for them, and goes back to the newest
+  checkpoint the call neither saved nor evicted (or resets),
   with the draft vocabulary as it was at that position, so the next request answers as on a server that never saw it. A
   client that leaves during decoding leaves what was generated in the cache, as after a reply cut by `max_tokens`, and
   the next request reuses or rewinds it as usual. A disconnect during a side request brings the kept conversation back
