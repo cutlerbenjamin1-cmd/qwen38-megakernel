@@ -15,8 +15,8 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include "host_pin.h" // (the pinned host allocations: cudaHostAlloc / cudaFreeHost, counted)
 
-#include "host_pin.h"
 #include "llama.h"
 #include "qwen38_mk.h"
 #include "qwen38_mk_c.h"

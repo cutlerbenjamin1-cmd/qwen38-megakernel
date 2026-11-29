@@ -197,7 +197,8 @@ class SlotScheduler:
     budget; a last chunk of 32 tokens or fewer joins the one before, so the prompt keeps its checkpoint), so a prompt that
     arrives while others decode gets the reply it gets alone. A closed job is dropped from the queue, its prefill abandoned at the next chunk, or its slot left out of the
     next cycle; a prompt fed by a call of its own (no slot decodes, or MK_PF_MIX=0) is stopped inside the call, at the
-    engine's next chunk (Engine.cancel_when), the slot back at its last checkpoint before the call. Open-jet's
+    engine's next chunk (Engine.cancel_when), the slot back at the newest checkpoint the call neither saved nor
+    evicted. Open-jet's
     SlotScheduler (--parallel / --agents), with jobs that can be closed at any point.
 
     With MK_EXACT (exact reuse; --agents sets it), a prompt never reuses the rows a slot decoded: those depend on how many
