@@ -891,10 +891,13 @@ Preset F at 262,144 tokens: the 260,896-token prompt in 279 s, decode at that de
   fetched by `fetch.py`); without a server, `python3 bench/slots_bench.py <gguf> all` checks the engine's slots against
   each conversation alone and times them.
 - **Speed, CLI:** `python3 bench/bench.py mk --draft 4 -n 512 --draft-vocab draft_vocab_32k.bin --model <gguf>` (the
-  four chat prompts through the CLI; it runs the CLI's default KV cache, so at most 4 drafts, and no exact reuse: not
-  the engine path the launchers serve, which the server benchmarks above measure; a CLI run of that path takes the
-  launchers' settings, [CONFIGURATION.md](CONFIGURATION.md#the-cli-qwen38_mk)); `bench/code_bench.py` and
-  `bench/think_bench.py` are upstream's scripts; `bench/*.cu` are kernel microbenchmarks.
+  four chat prompts through one CLI process after a warm-up prompt, on the q8_0 KV cache as `bench.py llama` runs
+  llama-server, so up to 7 drafts, and no exact reuse: not the engine path the launchers serve, which the server
+  benchmarks above measure; a CLI run of that path takes the launchers' settings,
+  [CONFIGURATION.md](CONFIGURATION.md#the-cli-qwen38_mk)). The recipe changed on 2026-11-29: before, the CLI ran its
+  default KV cache (fp16 at `-c 8192`, so at most 4 drafts), a process per prompt and no warm-up on either side, and
+  `--draft` defaulted to 3 against `--spec` 2; CLI rows dated before then are of that recipe. `bench/code_bench.py`
+  and `bench/think_bench.py` are upstream's scripts; `bench/*.cu` are kernel microbenchmarks.
 - **Accuracy against llama.cpp:**
 
   The published numbers' reference is llama.cpp b10246's: `make tools/llama_ref LLAMA=<a b10246 llama.cpp build>`

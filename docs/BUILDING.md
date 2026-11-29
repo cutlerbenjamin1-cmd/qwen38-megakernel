@@ -307,8 +307,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Images:** `tools/mkv_cli` encodes images and writes their rows. `tools/vision_ref` writes llama.cpp's reference for
   an image prompt plus the rows it fed, and `qwen38_mk --kld <ref> --kld-images <rows>` scores it.
 - **Speed:** `python3 bench/bench.py mk --draft 4 -n 512 --draft-vocab draft_vocab_32k.bin --model <gguf>` (4 chat
-  prompts through the CLI; it uses the CLI's default KV cache, so at most 4 drafts). `bench/*.cu` are kernel
-  microbenchmarks.
+  prompts through one CLI process after a warm-up prompt, on the q8_0 KV cache, so up to 7 drafts). `bench/*.cu` are
+  kernel microbenchmarks.
 - **Windows against Linux:** run the exactness checks on both builds of the same commit, the second with
   `--compare <the first's output directory>`: every token id, state digest and server reply must be identical, and so
   should the `--kld` report. Release packages include the script, so a downloaded package can be checked the same way,

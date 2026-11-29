@@ -5,6 +5,9 @@ import importlib.util
 import io
 import json
 import os
+import shlex
+import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -60,6 +63,106 @@ class ThinkBenchTests(unittest.TestCase):
         self.assertEqual([res[(0, s)]["n"] for s in (0, 1)], [1024, 512])
         self.assertAlmostEqual(tb.tok_weighted(res), 1536 / 11.0, delta=0.005)
         self.assertAlmostEqual(tb.tok_weighted({(0, 0): {"n": 300, "tps": 150.0, "sec": 2.0}}), 150.0)
+
+
+# qwen38_mk for bench.py: logs its command line (one JSON line per run to STUB_LOG); a --batch job writes the ids and the
+# decode line to <prefix>.out / .err, 1 tok/s for the warm-up job's prefix, 100 for the others
+STUB_BENCH_CLI = r'''
+import json, os, shlex, sys
+argv = sys.argv[1:]
+jobs = [shlex.split(ln) for ln in open(argv[argv.index("--batch") + 1], encoding="utf-8")] if "--batch" in argv else []
+with open(os.environ["STUB_LOG"], "a") as f:
+    f.write(json.dumps({"argv": argv, "jobs": jobs}) + "\n")
+for job in jobs:
+    prefix = job[job.index("-o") + 1]
+    tps = 1.0 if os.path.basename(prefix) == "warmup" else 100.0
+    with open(prefix + ".out", "w") as o, open(prefix + ".err", "w") as e:
+        o.write("IN_IDS: 1 2\nIDS: 7 8 9\n")
+        e.write("[mk] decode 50 tok in %.3f s = %.2f tok/s | cycles 20, accepted 30/40 drafts (75.0%%), 2.50 tok/cycle\n"
+                % (50 / tps, tps))
+'''
+
+# llama-server for bench.py: /health, and /completion with 1 tok/s for its first request (the warm-up), 50 for the
+# others; logs each request's body (STUB_LOG)
+STUB_LLAMA = r'''
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+port, n = int(sys.argv[sys.argv.index("--port") + 1]), [0]
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def send(self, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        self.send({"status": "ok"})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with open(os.environ["STUB_LOG"], "a") as f:
+            f.write(json.dumps({"argv": sys.argv[1:], "body": body}) + "\n")
+        n[0] += 1
+        self.send({"content": "x", "tokens": [1], "timings": {"predicted_n": 10, "predicted_per_second": 1.0 if n[0] == 1 else 50.0,
+                                                              "draft_n": 4, "draft_n_accepted": 2}})
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+'''
+
+
+@unittest.skipIf(os.name == "nt", "the stub engines run as #! scripts")
+class BenchPyTests(unittest.TestCase):
+    def run_bench(self, d, *argv):
+        bp = load("bench/bench.py", "bench_py")
+        bp.MK, bp.LLAMA_SERVER = stub(d, "qwen38_mk", STUB_BENCH_CLI), stub(d, "llama-server", STUB_LLAMA)
+        shutil.copy(os.path.join(ROOT, "bench", "prompts.txt"), d)
+        bp.HERE = d  # (the prompts, and llama_server.log out of the checkout)
+        log = os.path.join(d, "log.jsonl")
+        with unittest.mock.patch.dict(os.environ, {"STUB_LOG": log}), \
+                unittest.mock.patch.object(sys, "argv", ["bench.py", *argv, "--model", os.path.join(d, "m.gguf")]), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            bp.main()
+        with open(log, encoding="utf-8") as f:
+            return bp, [json.loads(ln) for ln in f], printed.getvalue()
+
+    def test_the_cli_side_runs_the_q8_cache_in_one_process_after_a_warm_up(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            bp, runs, printed = self.run_bench(d, "mk", "--draft-vocab", "dv.bin", "--reps", "2",
+                                               "--dump", os.path.join(d, "dump"))
+            with open(os.path.join(d, "dump", "mk_p3.json"), encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"tokens": [7, 8, 9]})
+            ps = bp.prompts()
+        self.assertEqual(len(ps), 4)
+        self.assertEqual(len(runs), 1, runs)  # (one model load for every prompt)
+        argv, jobs = runs[0]["argv"], runs[0]["jobs"]
+        self.assertEqual(argv[argv.index("--kv") + 1], "q8")  # (as llama-server's -ctk / -ctv q8_0: up to 7 drafts)
+        self.assertEqual(argv[argv.index("-c") + 1], "8192")
+        self.assertEqual(argv[argv.index("--draft-vocab") + 1], "dv.bin")
+        self.assertEqual([j[j.index("-p") + 1] for j in jobs], [ps[0]] + [p for p in ps for _ in range(2)])
+        self.assertEqual(os.path.basename(jobs[0][jobs[0].index("-o") + 1]), "warmup")
+        for j in jobs:  # (the depth of llama-server's side by default: 2)
+            self.assertEqual((j[j.index("-d") + 1], j[j.index("-n") + 1]), ("2", "512"))
+        self.assertIn("mk draft=2 warm-up: 50 tok", printed)
+        self.assertIn("mk draft=2: mean 100.00 tok/s", printed)  # (the warm-up not counted)
+
+    def test_a_batch_argument_keeps_quotes_and_backslashes(self) -> None:
+        bp = load("bench/bench.py", "bench_py")
+        s = 'say "hi" to C:\\dir\\ and \\"q\\" \'x\''
+        self.assertEqual(bp.batch_arg(s)[0] + bp.batch_arg(s)[-1], '""')
+        # (qwen38_mk's split_line: inside "...", a backslash escapes " and \ only, as POSIX shell quoting does for these)
+        self.assertEqual(shlex.split(bp.batch_arg(s)), [s])
+
+    def test_the_server_side_warms_up_once_at_the_same_depth(self) -> None:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        with tempfile.TemporaryDirectory() as d:
+            bp, reqs, printed = self.run_bench(d, "llama", "--port", str(port))
+            ps = bp.prompts()
+        self.assertEqual([r["body"]["prompt"] for r in reqs], [bp.chat(p) for p in [ps[0]] + ps])
+        argv = reqs[0]["argv"]
+        self.assertEqual(argv[argv.index("--spec-draft-n-max") + 1], "2")
+        self.assertEqual((argv[argv.index("-ctk") + 1], argv[argv.index("-c") + 1]), ("q8_0", "8192"))
+        self.assertIn("llama spec=2: mean 50.00 tok/s", printed)
 
 
 class StreamStub(BaseHTTPRequestHandler):
