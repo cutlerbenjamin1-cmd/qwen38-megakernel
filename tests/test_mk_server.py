@@ -72,6 +72,16 @@ class MegakernelServerParsingTests(unittest.TestCase):
         with self.assertRaises(self.mk.BadRequest):
             self.mk.normalize_messages([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}])
 
+    def test_a_soft_switch_is_a_word_of_its_own(self) -> None:
+        cases = {"please /think": True, "/think": True, "/no_think": False, "fix it\n/no_think \n": False,
+                 "a\t/think": True, "hi /no_think <think></think>": False, "look at src/think": None,
+                 "see a/no_think": None, "./think": None, "open http://x/think": None, "src/no_think ": None,
+                 "/think.": None, "x</think>/no_think": None}
+        for text, want in cases.items():
+            self.assertIs(self.mk.soft_switch([{"role": "user", "content": text}]), want, text)
+        self.assertIsNone(self.mk.soft_switch([{"role": "system", "content": "rules in docs/no_think"},
+                                               {"role": "user", "content": "hi"}]))
+
 
 
 class _FakeEngine:
