@@ -295,7 +295,7 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--chat-template-file PATH` | `MK_CHAT_TEMPLATE_FILE` (launchers) | the GGUF's template | a Jinja chat template file instead of the GGUF's (llama-server's option) | changes (prompt) |
 | `--chat-template TEMPLATE` | - | the GGUF's template | the template itself (`chatml`: llama.cpp's ChatML); the last of the two options wins | changes (prompt) |
 | `--reasoning-format` | `MK_REASONING_FORMAT` | `auto` | llama-server's: `auto` / `deepseek` (thinking as `reasoning_content`), `deepseek-legacy`, `none` (left in the content); a request's `reasoning_format` wins | - (formatting) |
-| `--chat-template-kwargs JSON` | `MK_CHAT_TEMPLATE_KWARGS` | none | defaults under every request's `chat_template_kwargs` (keys `enable_thinking`, `preserve_thinking`, `reasoning_effort`; `enable_thinking` `true` or `false`, else the server does not start); the request's own win | changes (prompt) |
+| `--chat-template-kwargs JSON` | `MK_CHAT_TEMPLATE_KWARGS` | none | defaults under every request's `chat_template_kwargs` (keys `enable_thinking`, `preserve_thinking`, `reasoning_effort`; `enable_thinking` `true`, `false` or `null`, else the server does not start); the request's own win | changes (prompt) |
 | `--temp` | - | `1.0` | sampling temperature of a request that sends none (0: greedy) | - (sampling) |
 | `--top-p` | - | `0.95` | top_p of a request that sends none; (0, 1] | - (sampling) |
 | `--top-k` | - | `20` | top_k of a request that sends none; <= 0: off (32, the engine's maximum); above 32 refused | - (sampling) |
@@ -396,7 +396,7 @@ the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: e
 
 `MK_POLICY` (and the CLI's `--policy`) take comma-separated `key=value` items; an empty string means the defaults.
 Every key changes only which drafts are made and verified, never the output (greedy ids identical; sampled output
-keeps its distribution). The defaults were tuned on replayed logs and live A/B runs.
+keeps its distribution). The defaults are tuned on replayed decode logs.
 
 | Key | Default | What it does |
 |---|---|---|
@@ -422,7 +422,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_PF_CAP` | `2048`; the launchers use `1024` above 96k context, `serve.bat` `512` above 240k with your own `MK_KV` | tokens per prefill chunk, 128-2048 in steps of 128. The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load. With `MK_VERBOSE` the load names the chunk it runs and the one asked for (`[mk] prefill chunk: 1280 tokens (MK_PF_CAP 2048)`) | same with exact reuse; not checked without | served |
-| `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `0` fp16 tensor cores. Another value stops the load (one Q scale per row, measured at +5% in the kernel with 1.6 times the Q rounding noise, is not in the build) | changes | served (`1`) |
+| `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `0` fp16 tensor cores. Another value stops the load (one Q scale per row, +5% in the kernel with 1.6 times the Q rounding noise, is not in the build) | changes | served (`1`) |
 | `MK_PREFILL` | batched | `mk`: prompts go through the decode megakernel instead of the batched prefill kernels; slower even at 42 tokens (460 vs 404 ms) | changes | earlier path (upstream's) |
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
 | `MK_PF_BN` | `0`: by prompt size | force one token tile for every prefill GEMM: 32, 64 or 128 | same (32 checked byte-identical on Q4_K_M) | debug |
@@ -460,7 +460,7 @@ without).
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_LOAD_IO` | `8` | read-ahead threads over the GGUF, at most 3 GiB ahead (`0`: off) | same | served |
-| `MK_LOAD_PINBG` | `1` | `0`: token_embd's pinned host table allocated in turn instead of on a helper thread (kept for an A/B of the load time: the helper's pin may hold up the loading thread's device allocations) | same | earlier path |
+| `MK_LOAD_PINBG` | `1` | `0`: token_embd's pinned host table allocated in turn instead of on a helper thread (the helper's pin may hold up the loading thread's device allocations) | same | earlier path |
 | `MK_VOCAB_SERIAL` | `0` | CLI: `1` loads the tokenizer before the engine instead of next to it | - | debug |
 | `MK_VERBOSE` | unset (the CLI: on) | set, and not `0`: the load's details on stderr (its steps and times, the weight layouts, the KV fit, libllama's vocabulary log) and the other engine notes; otherwise its warnings, errors, the KV cache line and a load summary (`[mk] loaded in 5.3 s: weights 16.82 GB on the GPU, 82 SMs`). The server's `-v` sets it | - | option |
 | `MK_STATE_WARM_MS` | `1000` | CLI `--state-dir`: GPU warm-up in ms before decoding from a restored state file (`0`: off). Decode right after a 38k restore: 117 / 166 tok/s without, 168 / 168 with | same | served |
@@ -533,7 +533,7 @@ of them stops the build with an error that names it.
 | `MK_EGRESS` | `1` | each launch's control block reaches the host through mapped memory, barrier counts carry across launches, draft-vocabulary uploads run asynchronously (+2 MiB): +0.74..+1.34% on Linux over two holds, +0.8..+1.0% native Windows | same |
 | `MK_WV_Q6F` | `1` | every main-layer Q6_K matrix fragment-ordered on the tensor-core path: ms per cycle -1.5% at 101.6k, -2.6% at 38k (q8_0) | changes (KL 0.00119 mixed after it) |
 | `MK_K5` | `1` | the DeltaNet projection -> core grid barrier becomes a split barrier: the 48 heads go to the first 48 blocks that finish, which load their state and replay accepted drafts before they wait. +1.11% at 38k, +0.75% at 101.6k | same |
-| `MK_GSYNC` | `0` | the grid barrier's form: `0` upstream's; `1`-`3` flag-broadcast and relaxed-polling variants, measured slower (0.61-0.94 us against 0.51-0.55 us per barrier). The barrier benchmark (`MK_GSB`) runs every form | same |
+| `MK_GSYNC` | `0` | the grid barrier's form: `0` upstream's; `1`-`3` flag-broadcast and relaxed-polling variants, slower (0.61-0.94 us against 0.51-0.55 us per barrier). The barrier benchmark (`MK_GSB`) runs every form | same |
 | `MK_K7` | `1` | the DeltaNet state laid out so that each warp access is contiguous: the core phase 26.7 -> 18.3 us per call; `0`: upstream's layout | same |
 | `MK_W48` | `1` | decode attention for 6-8 tokens in one pass over all 48 query rows instead of two head-group passes: 101.6k at 7 drafts 41.2 -> 38.0 ms per cycle on q8_0 | same |
 | `MK_DA_ROUTE` | `1` | decode attention chunks of one K / V tile (contexts up to 640) on the simpler kernel: short-context decode +0.4-0.5% | same |
