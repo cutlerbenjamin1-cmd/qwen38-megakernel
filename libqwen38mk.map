@@ -1,0 +1,9 @@
+/* libqwen38mk.so's exported symbols (a linker version script, the Makefile's link of the library): the C API's mk_*
+   functions (capi.cpp) and nothing else. The engine's C++ symbols (its classes and functions, their typeinfo and
+   vtables, the std:: template instances it compiles, its static singletons) stay its own, so that another library in
+   the process (libllama, loaded with it) can neither bind to them nor replace them with its own copies; qwen38mk.dll's
+   .def file (build.ps1) exports the same names. */
+{
+  global: mk_*;
+  local: *;
+};

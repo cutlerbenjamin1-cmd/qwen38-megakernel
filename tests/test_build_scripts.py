@@ -69,6 +69,52 @@ class MakefileFlags(unittest.TestCase):
             for l in self.make_n(path=d + os.pathsep + os.environ.get("PATH", "")):
                 self.assertIn(" -arch=sm_86 ", l)
 
+    def test_the_library_link_takes_the_version_script(self):
+        for target, script in (("libqwen38mk.so", True), ("qwen38_mk", False)):
+            r = subprocess.run([MAKE, "-n", "-B", "ARCH=sm_86", target], cwd=ROOT, env=clean_env(), capture_output=True,
+                               text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = re.search(r"\s-Xlinker --version-script=libqwen38mk\.map\s", r.stdout)
+            self.assertEqual(got is not None, script, target + ": " + r.stdout)
+
+
+@unittest.skipUnless(POSIX and all(shutil.which(t) for t in ("g++", "ar", "nm")), "needs g++, ar and nm (not native Windows)")
+class LibraryExports(unittest.TestCase):
+    """libqwen38mk.map, the version script of libqwen38mk.so's link, on a small library of the same kinds of symbols: the
+    C API (extern "C" mk_*), C++ code (a template instance too), a C function of another name and a static archive's"""
+    API = r'''
+extern "C" int cudaStub(int);
+namespace eng { int helper(int x) { return cudaStub(x) * 2; } }
+template <class T> T twice(T x) { return x + x; }
+int mk_cpp(int x) { return twice(x); }
+extern "C" int other_c(int x) { return x + 3; }
+extern "C" int mk_version(void) { return eng::helper(1); }
+extern "C" int mk_step(int x) { return other_c(mk_cpp(x)); }
+'''
+
+    def exports(self, d, *link):
+        r = subprocess.run(["g++", "-shared", "-fPIC", "api.cpp", "-L.", "-lrtstub", *link, "-o", "lib.so"], cwd=d,
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = subprocess.run(["nm", "-D", "--defined-only", "lib.so"], cwd=d, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {l.split()[-1] for l in r.stdout.splitlines() if l.strip()}
+
+    def test_only_the_c_api_is_exported(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "rt.cpp"), "w") as f:
+                f.write('extern "C" int cudaStub(int x) { return x + 1; }\n')
+            with open(os.path.join(d, "api.cpp"), "w") as f:
+                f.write(self.API)
+            for cmd in (["g++", "-c", "-fPIC", "rt.cpp", "-o", "rt.o"], ["ar", "rcs", "librtstub.a", "rt.o"]):
+                r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, r.stderr)
+            # (without it the archive's function and the C++ code are exported too)
+            self.assertLessEqual({"cudaStub", "other_c", "_Z6mk_cppi", "mk_step"}, self.exports(d))
+            # the link's form: nvcc hands -Xlinker on to g++
+            got = self.exports(d, "-Xlinker", "--version-script=" + os.path.join(ROOT, "libqwen38mk.map"))
+            self.assertEqual(got, {"mk_version", "mk_step"})
+
 
 @unittest.skipUnless(BASH and shutil.which("sed"), "needs a POSIX shell and sed (not native Windows)")
 class GateScript(unittest.TestCase):

@@ -106,10 +106,13 @@ build/mk_build_info.h: FORCE
 		"$(strip $(MKFLAGS))" > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
+# libqwen38mk.so exports the C API's mk_* functions and nothing else (libqwen38mk.map, a linker version script)
+libqwen38mk.so: libqwen38mk.map
 # engine + tokenizer as a shared library with a C API (capi.cpp), used by server/mk_server.py
 libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp qwen38_mk.h build/mk_build_info.h
 	$(NVCC) -O3 -std=c++17 $(LINKARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp qwen38_mk.o $(HOST_OBJ) \
-		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
+		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) \
+		-Xlinker --version-script=libqwen38mk.map -o $@
 
 tools/vocab_freq: tools/vocab_freq.cpp
 	g++ -O2 -std=c++17 $(LLAMA_MAP) -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(LLAMA)/build/bin -lllama \
