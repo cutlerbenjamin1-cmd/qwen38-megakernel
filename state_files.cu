@@ -88,7 +88,7 @@ void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, 
                                         "MK_RESERVE_EARLY", "MK_VRAM_", // (device memory placement / load checks)
                                         "MK_GSB",                     // (gsync bench: decode only)
                                         "MK_K1=", "MK_K2=", "MK_K6=", "MK_DATTN=", "MK_PF_GLU_MIX", "MK_K8_NT", "MK_ATTN=",
-                                        "MK_ATTN_SPLIT", "MK_ATTN_PV16", // (former variables: ignored)
+                                        "MK_ATTN_SPLIT", "MK_ATTN_PV16", "MK_REENC3=", "MK_IQ4NL_Q8=", "MK_AB_F32=", // (former variables: ignored)
                                         "MK_PF_PROFILE", "MK_PF_GAPS", "MK_PF_SYNC", // (prefill timing / launch flow)
                                         "MK_CK_DEVICE", "MK_STORE_", "MK_SLOT_RESERVE", "MK_CUDAMALLOC", // (placement)
                                         "MK_VERBOSE", "MK_AGENTS"}; // (console output)

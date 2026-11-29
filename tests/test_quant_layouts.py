@@ -257,10 +257,6 @@ MKT int mkt_repack_q3k(const uint8_t * src, uint8_t * q, uint8_t * meta, int nb,
 MKT int mkt_repack_iq3s(const uint8_t * src, uint8_t * q, uint8_t * meta, int nb, const float * y, const uint32_t * grid) {
     return repack_iq3s(src, q, meta, nb, y, std::vector<uint32_t>(grid, grid + 512));
 }
-MKT void mkt_reencode_q6k(uint32_t type, const uint8_t * src, const float * f, uint8_t * out, int64_t K) {
-    reencode_q6k(type, src, f, out, K);
-}
-MKT void mkt_reencode_iq4nl_q80(const uint8_t * src, uint8_t * out, int64_t K) { reencode_iq4nl_q80(src, out, K); }
 MKT int mkt_wv_dev_ok(int type, int N, int K, int rb, size_t meta_n) {
     std::map<int, WvProbe> probes;
     return wv_dev_ok(type, N, K, rb, meta_n, probes);
@@ -279,8 +275,7 @@ MKT int mkt_wv_probe(int type, uint32_t * tab, int cap, int * G, int * seg) {
 def _tu():
     loader = _read("loader.cu")
     shared = [ln.replace("__host__ __device__ ", "") for ln in _lines(_read("mk_shared.cuh"), SHARED, "mk_shared.cuh")]
-    funcs = [_fn(loader, n) for n in ("put_q6k", "reencode_q6k", "reencode_iq4nl_q80", "repack_iq4xs", "repack_iq4nl",
-                                      "q3k_scales", "repack_q3k", "repack_iq3s")]
+    funcs = [_fn(loader, n) for n in ("repack_iq4xs", "repack_iq4nl", "q3k_scales", "repack_q3k", "repack_iq3s")]
     tail = TU_TAIL.replace("@Q6K@", _loop(loader, "repack Q6_K two-stream")).replace("@Q80@", _loop(loader, "repack Q8_0"))
     return "\n".join([TU_HEAD] + shared + [_read("wv_host.cuh").replace("#pragma once", "")] + funcs + [tail])
 
@@ -310,8 +305,6 @@ def _build(d):
         L.mkt_repack_iq4xs.argtypes = L.mkt_repack_iq4nl.argtypes = [vp, vp, sz]
         L.mkt_repack_q3k.argtypes = [vp, vp, vp, i32, vp]
         L.mkt_repack_iq3s.argtypes = [vp, vp, vp, i32, vp, vp]
-        L.mkt_reencode_q6k.argtypes = [ctypes.c_uint32, vp, vp, vp, ctypes.c_int64]
-        L.mkt_reencode_iq4nl_q80.argtypes = [vp, vp, ctypes.c_int64]
         L.mkt_wv_dev_ok.argtypes = [i32, i32, i32, i32, sz]
         L.mkt_wv_probe.argtypes = [i32, vp, i32, vp, vp]
         return L
@@ -1275,20 +1268,6 @@ class QuantLayoutTests(unittest.TestCase):
             out, om = wv_dev(t, pre, meta, rb, probe)
             self.assertTrue(np.array_equal(out, wv), f"{t}: the device re-layout's bytes differ from wv_relayout's")
             self.assertTrue((om is None and wmeta is None) or np.array_equal(om, wmeta), f"{t}: the device re-layout's meta differs")
-
-    def test_reencodes_keep_every_value(self) -> None:
-        # loader.cu's opt-in re-encodes (MK_IQ4NL_Q8: IQ4_NL as Q8_0; Q3_K / IQ3_S as Q6_K) give ggml the same values
-        rng = np.random.default_rng(11)
-        for src, dst in (("IQ4_NL", "Q8_0"), ("Q3_K", "Q6_K"), ("IQ3_S", "Q6_K")):
-            raw = gguf_rows(src, rng)
-            y = np.ascontiguousarray(values(ggml(src, raw)))
-            out = np.zeros((N, K // BLOCK[dst][0] * BLOCK[dst][1]), np.uint8)
-            for r in range(N):
-                if dst == "Q8_0":
-                    self.lib.mkt_reencode_iq4nl_q80(_ptr(raw[r]), _ptr(out[r]), K)
-                else:
-                    self.lib.mkt_reencode_q6k(TID[src], _ptr(raw[r]), _ptr(y[r]), _ptr(out[r]), K)
-            self.assertTrue(np.array_equal(values(ggml(dst, out)), y), f"{src} -> {dst}: values changed")
 
 
 @unittest.skipIf(np is None, "numpy is not installed")

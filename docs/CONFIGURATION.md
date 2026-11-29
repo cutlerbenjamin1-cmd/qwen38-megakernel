@@ -445,7 +445,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 
 The first six only change how the load runs: the weights on the device are the same bytes (a weight digest compared
 them). With them the CLI loads in 11.9 s cold / 7.4-8.3 s warm (59.7 / 32.4 s without), and the server is ready in
-8.5 / 12.2 s (30.1 / 59.7 s without). The next three are earlier weight formats, kept for A/B.
+8.5 / 12.2 s (30.1 / 59.7 s without).
 
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
@@ -455,9 +455,6 @@ them). With them the CLI loads in 11.9 s cold / 7.4-8.3 s warm (59.7 / 32.4 s wi
 | `MK_LOAD_PINBG` | `1` | `0`: token_embd's pinned host table allocated in turn instead of on a helper thread | same | earlier path |
 | `MK_LOAD_RQBG` | `1` | `0`: the MTP layer's Q4_K re-quantization in turn instead of in the background | same | earlier path |
 | `MK_LOAD_POOL` | `1` | `0`: no pool of row-worker threads (the pool gains nothing measurable) | same | option |
-| `MK_IQ4NL_Q8` | unset | set: IQ4_NL tensors converted to Q8_0 at load (the same arithmetic as native IQ4_NL) | same | earlier path |
-| `MK_REENC3` | `0` | `1`: Q3_K and IQ3_S re-encoded to Q6_K at load (bit-identical to the native kernels) | same | earlier path |
-| `MK_AB_F32` | unset | set: the Q8_0 DeltaNet alpha / beta weights folded into fp32 rows at load (+66 MiB) instead of int8 rows formed on the fly | same | earlier path |
 | `MK_VOCAB_SERIAL` | `0` | CLI: `1` loads the tokenizer before the engine instead of next to it | - | debug |
 | `MK_VERBOSE` | unset (the CLI: on) | set, and not `0`: the load's details on stderr (its steps and times, the weight layouts, the KV fit, libllama's vocabulary log) and the other engine notes; otherwise its warnings, errors, the KV cache line and a load summary (`[mk] loaded in 5.3 s: weights 16.82 GB on the GPU, 82 SMs`). The server's `-v` sets it | - | option |
 | `MK_STATE_WARM_MS` | `1000` | CLI `--state-dir`: GPU warm-up in ms before decoding from a restored state file (`0`: off). Decode right after a 38k restore: 117 / 166 tok/s without, 168 / 168 with | same | served |
@@ -473,8 +470,8 @@ them). With them the CLI loads in 11.9 s cold / 7.4-8.3 s warm (59.7 / 32.4 s wi
 
 ### Former environment variables
 
-These switches selected earlier forms of a kernel; only the served form is in the source. The engine ignores them and
-warns at load when one is set.
+These switches selected earlier forms of a kernel or of the model load; only the served form is in the source. The
+engine ignores them and warns at load when one is set.
 
 | Former variable | Built in | What it selected | Output against the removed form |
 |---|---|---|---|
@@ -491,6 +488,9 @@ warns at load when one is set.
 | `MK_ATTN_PV16` | `1` | `0`: the prefill attention's P V accumulated in fp32 instead of fp16 per tile (fp16 runs the tensor cores at full rate; no measurable KLD change) | changes |
 | `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0). `pk_attn9`'s launchers keep the old name (`mkl::pk_attn8`, `pk_attn8_combx`, ... in `mk_launch.h`) | same |
 | `MK_PFX` bit `256` | clear | `pk_attn2_comb` (the prefill attention's split merge) with 12 rows per warp instead of one row per warp: 45.8 vs 8.6 us per attention layer | same |
+| `MK_REENC3` | Q3_K and IQ3_S in their own layouts ([ENGINE.md](ENGINE.md#the-gguf)) | `1`: Q3_K and IQ3_S re-encoded to Q6_K at load, which also let a Q3_K / IQ3_S `output.weight` through the head's type check (Q6_K or Q8_0) | same |
+| `MK_IQ4NL_Q8` | IQ4_NL in its own layout | set: IQ4_NL tensors re-encoded to Q8_0 at load (the same values at 1.9x the bytes) | same |
+| `MK_AB_F32` | Q8_0 DeltaNet alpha / beta weights as int8 rows, the norm weight applied on the fly | set: those weights folded into fp32 rows at load (+66 MiB) | same |
 
 ## Compile-time flags
 
@@ -653,7 +653,8 @@ logging, timing or the load path: names starting with `MK_STATE`, `MK_POLICY`, `
 `MK_MEMLOG`, `MK_LOADLOG`, `MK_LOAD_`, `MK_WDIGEST`, `MK_WATCHDOG`, `MK_CK_SLOTS`, `MK_STACK_LIMIT`,
 `MK_RESERVE_EARLY`, `MK_VRAM_`, `MK_GSB`, `MK_PF_PROFILE`, `MK_PF_GAPS`, `MK_PF_SYNC`, `MK_CK_DEVICE`, `MK_STORE_`,
 `MK_SLOT_RESERVE`, `MK_CUDAMALLOC`, `MK_VERBOSE`, `MK_AGENTS`, and the former `MK_K1`, `MK_K2`, `MK_K6`, `MK_DATTN`,
-`MK_PF_GLU_MIX`, `MK_K8_NT`, `MK_ATTN`, `MK_ATTN_SPLIT`, `MK_ATTN_PV16`; nor any variable whose name marks a secret
+`MK_PF_GLU_MIX`, `MK_K8_NT`, `MK_ATTN`, `MK_ATTN_SPLIT`, `MK_ATTN_PV16`, `MK_REENC3`, `MK_IQ4NL_Q8`, `MK_AB_F32`; nor any
+variable whose name marks a secret
 (`KEY`, `TOKEN`, `SECRET`, `PASS` or `PASSWORD` as one of the `_`-separated words of its name, as `MK_API_KEY` and
 `MK_CLIENT_KEY`: the key is stored in the file in clear text). Any other change saves a new file instead of restoring a
 stale one. A file is on the disk before it takes its name (on Linux readable by its owner only: `0600`, a new directory

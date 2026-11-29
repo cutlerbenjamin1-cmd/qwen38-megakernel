@@ -6,70 +6,6 @@
 
 namespace {
 
-// GGUF Q6_K block (210 B: ql[128] | qh[64] | int8 scales[16] | fp16 d) from 256 integers q in [-32, 31],
-// one scale per 16 of them and the bits of d.
-void put_q6k(uint8_t * blk, const int * q, const int8_t * sc, uint16_t dbits) {
-    uint8_t *ql = blk, *qh = blk + 128;
-    for (int n = 0; n < 2; n++)
-        for (int l = 0; l < 32; l++) {
-            const int v0 = q[128 * n + l] + 32, v1 = q[128 * n + l + 32] + 32;
-            const int v2 = q[128 * n + l + 64] + 32, v3 = q[128 * n + l + 96] + 32;
-            ql[64 * n + l] = (uint8_t) ((v0 & 0xF) | ((v2 & 0xF) << 4));
-            ql[64 * n + l + 32] = (uint8_t) ((v1 & 0xF) | ((v3 & 0xF) << 4));
-            qh[32 * n + l] = (uint8_t) (((v0 >> 4) & 3) | (((v1 >> 4) & 3) << 2) | (((v2 >> 4) & 3) << 4) | (((v3 >> 4) & 3) << 6));
-        }
-    memcpy(blk + 192, sc, 16);
-    memcpy(blk + 208, &dbits, 2);
-}
-
-// Q3_K or IQ3_S row -> Q6_K with the same values. Both store a small integer times d times an integer
-// sub-block scale (Q3_K: d (sc - 32) q, q in [-4, 3], per 16; IQ3_S: d (1 + 2 s) q, |q| <= 15, per 32),
-// so q = value / (d * scale) is exact and Q6_K holds it with the same d and scale. f: the row dequantized.
-void reencode_q6k(uint32_t type, const uint8_t * src, const float * f, uint8_t * out, int64_t K) {
-    for (int64_t b = 0; b < K / 256; b++) {
-        const uint8_t * blk = src + b * 110;
-        const float * y = f + b * 256;
-        uint16_t dbits;
-        int8_t sc[16];
-        if (type == gguf::Q3_K) { // hmask[32] | qs[64] | scales[12] (6 bits each) | fp16 d
-            memcpy(&dbits, blk + 108, 2);
-            uint32_t aux[4];
-            memcpy(aux, blk + 96, 12);
-            const uint32_t m1 = 0x03030303u, m2 = 0x0f0f0f0fu, tmp = aux[2];
-            aux[2] = ((aux[0] >> 4) & m2) | (((tmp >> 4) & m1) << 4);
-            aux[3] = ((aux[1] >> 4) & m2) | (((tmp >> 6) & m1) << 4);
-            aux[0] = (aux[0] & m2) | (((tmp >> 0) & m1) << 4);
-            aux[1] = (aux[1] & m2) | (((tmp >> 2) & m1) << 4);
-            for (int i = 0; i < 16; i++) sc[i] = (int8_t) ((int) reinterpret_cast<const uint8_t *>(aux)[i] - 32);
-        } else { // IQ3_S: fp16 d | qs[64] | qh[8] | signs[32] | scales[4] (4 bits per 32)
-            memcpy(&dbits, blk, 2);
-            for (int i = 0; i < 16; i++) sc[i] = (int8_t) (1 + 2 * ((blk[106 + i / 4] >> (4 * ((i / 2) & 1))) & 0xf));
-        }
-        const float d = ggml_fp16_to_fp32(dbits);
-        int q[256];
-        for (int e = 0; e < 256; e++) {
-            const float s = d * (float) sc[e / 16];
-            q[e] = s == 0.0f ? 0 : (int) lrintf(y[e] / s);
-        }
-        put_q6k(out + b * 210, q, sc, dbits);
-    }
-}
-
-// IQ4_NL row (18 B blocks: fp16 d | 16 bytes of 4-bit indices) -> Q8_0 (fp16 d | 32 int8) with the same
-// d and q = kvalues_iq4nl[index]: the same values.
-void reencode_iq4nl_q80(const uint8_t * src, uint8_t * out, int64_t K) {
-    static const int8_t kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-    for (int64_t b = 0; b < K / 32; b++) {
-        const uint8_t * s = src + b * 18;
-        uint8_t * o = out + b * 34;
-        memcpy(o, s, 2);
-        for (int j = 0; j < 16; j++) {
-            o[2 + j] = (uint8_t) kv[s[2 + j] & 0xf];
-            o[2 + j + 16] = (uint8_t) kv[s[2 + j] >> 4];
-        }
-    }
-}
-
 // Q4_0 row (18 B blocks: fp16 d | 16 bytes, element j in the low nibble of byte j and element j + 16 in its high nibble,
 // value d * (q - 8)) -> Q8_0 with the same d and q - 8 as int8: the same values (Q4_0 tensors outside the MTP block)
 void reencode_q40_q80(const uint8_t * src, uint8_t * out, int64_t K) {
@@ -309,12 +245,11 @@ auto MKEngine::Impl::want(const std::string & name, int to) -> Src {
     s.nbytes = t.nbytes;
     const bool to_f32 = to == T_F32 && t.type != gguf::F32;
     const bool to_q4 = !to_f32 && req_q4 && requant_type(t.type);
-    const bool to_q6 = !to_f32 && !to_q4 && reenc3 && (t.type == gguf::Q3_K || t.type == gguf::IQ3_S);
-    // native IQ4_NL unless MK_IQ4NL_Q8; Q4_0 (outside the MTP block) always (the kernels do not read it)
-    const bool to_q8 = !to_f32 && !to_q4 && ((t.type == gguf::IQ4_NL && getenv("MK_IQ4NL_Q8")) || t.type == gguf::Q4_0);
-    if (!to_f32 && !to_q4 && !to_q6 && !to_q8) return s; // anything the kernels cannot read is refused by up_mat / need()
+    // Q4_0 (outside the MTP block): the kernels do not read it
+    const bool to_q8 = !to_f32 && !to_q4 && t.type == gguf::Q4_0;
+    if (!to_f32 && !to_q4 && !to_q8) return s; // anything the kernels cannot read is refused by up_mat / need()
     const ggml_type from = (ggml_type) t.type;
-    const ggml_type dst = to_f32 ? GGML_TYPE_F32 : to_q4 ? GGML_TYPE_Q4_K : to_q6 ? GGML_TYPE_Q6_K : GGML_TYPE_Q8_0;
+    const ggml_type dst = to_f32 ? GGML_TYPE_F32 : to_q4 ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0;
     const int64_t K = (int64_t) t.ne[0];
     int64_t rows = 1;
     for (size_t d = 1; d < t.ne.size(); d++) rows *= (int64_t) t.ne[d];
@@ -347,9 +282,7 @@ auto MKEngine::Impl::want(const std::string & name, int to) -> Src {
             memcpy(out, f.data(), (size_t) K * 4);
             return;
         }
-        if (to_q6) reencode_q6k(t.type, src, f.data(), out, K);
-        else if (t.type == gguf::Q4_0) reencode_q40_q80(src, out, K);
-        else reencode_iq4nl_q80(src, out, K);
+        reencode_q40_q80(src, out, K);
         g.resize((size_t) K);
         tr_dst->to_float(out, g.data(), K);
         if (memcmp(f.data(), g.data(), (size_t) K * 4) != 0) exact = false;
@@ -992,10 +925,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             L.snorm = up_f32(blk(i, "ssm_norm.weight"), HK);
             const auto & raw_a = tget(blk(i, "ssm_alpha.weight"));
             const auto & raw_b = tget(blk(i, "ssm_beta.weight"));
-            if (raw_a.type == gguf::Q8_0 && raw_b.type == gguf::Q8_0 && shape2(raw_a.ne, D, NVH) && shape2(raw_b.ne, D, NVH) &&
-                !getenv("MK_AB_F32")) {
+            if (raw_a.type == gguf::Q8_0 && raw_b.type == gguf::Q8_0 && shape2(raw_a.ne, D, NVH) && shape2(raw_b.ne, D, NVH)) {
                 // Q8_0 alpha / beta (UD) kept as int8 rows + fp16 block scales; the kernels form
-                // (q * d) * attn_norm on the fly, the same fp32 values as the folded rows below (MK_AB_F32=1)
+                // (q * d) * attn_norm on the fly, the same fp32 values as the folded rows below
                 HSet & S = hset();
                 const size_t nq = (size_t) 2 * NVH * D, nd = (size_t) 2 * NVH * (D / 32);
                 int8_t * q = reinterpret_cast<int8_t *>(S.q.get(nq));
@@ -1208,7 +1140,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     CK(mkl::set_cW(&hw, sizeof(ModelW)));
     mem_mark("cW symbol (module load)");
     if (n_conv && mk_verbose())
-        fprintf(stderr, "[mk] %d tensors re-encoded in %.1f s (exact: Q3_K / IQ3_S -> Q6_K with MK_REENC3, IQ4_NL -> Q8_0 with MK_IQ4NL_Q8; ssm_alpha / beta -> F32)\n",
+        fprintf(stderr, "[mk] %d tensors re-encoded in %.1f s (exact: Q4_0 -> Q8_0; ssm_alpha / beta -> F32)\n",
                 n_conv, conv_s);
     if (n_nat && mk_verbose())
         fprintf(stderr, "[mk] %d Q3_K / IQ3_S tensors repacked to their native layouts in %.1f s (exact, checked per row)\n", n_nat, nat_s);
@@ -1239,7 +1171,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (mk_verbose()) fprintf(stderr, "[mk] stock2: K8 bit 1 %d\n", (int) k8_ab);
     // former environment variables (docs/CONFIGURATION.md): only their served forms are in the build
     for (const char * v : {"MK_K1", "MK_K2", "MK_K6", "MK_DATTN", "MK_PF_GLU_MIX", "MK_K8_NT", "MK_ATTN", "MK_ATTN_SPLIT",
-                           "MK_ATTN_PV16"})
+                           "MK_ATTN_PV16", "MK_REENC3", "MK_IQ4NL_Q8", "MK_AB_F32"})
         if (getenv(v)) fprintf(stderr, "[mk] warning: %s is ignored: only its served form is in the build\n", v);
     {
         // [name, default, largest]: past what a matrix holds the loops stop at its end, so the largest values mean "all"

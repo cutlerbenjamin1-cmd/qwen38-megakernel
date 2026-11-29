@@ -396,10 +396,9 @@ struct MKEngine::Impl {
         return (T *) p;
     }
 
-    // A tensor of the file in a type the kernels read. Q4_0 is re-encoded as Q8_0 (MK_IQ4NL_Q8: IQ4_NL too;
-    // MK_REENC3: Q3_K and IQ3_S as Q6_K), exactly: every weight is a small integer times an fp16 scale in both (checked
-    // bit for bit against ggml's dequantization of the source row). `to == T_F32` dequantizes
-    // (ssm_alpha / ssm_beta, which are folded into fp32 rows).
+    // A tensor of the file in a type the kernels read. Q4_0 is re-encoded as Q8_0, exactly: every weight is a small
+    // integer times an fp16 scale in both (checked bit for bit against ggml's dequantization of the source row).
+    // `to == T_F32` dequantizes (ssm_alpha / ssm_beta, which are folded into fp32 rows).
     struct Src {
         uint32_t type = 0;
         std::vector<uint64_t> ne;
@@ -429,8 +428,6 @@ struct MKEngine::Impl {
     int dq4_rows = 0; // rows of the copy (0: none)
     void set_draft_q4(int on);
 
-    // MK_REENC3=1: Q3_K and IQ3_S re-encoded to Q6_K at load (instead of their native layouts; A/B tests)
-    const bool reenc3 = getenv("MK_REENC3") && atoi(getenv("MK_REENC3")) != 0;
     int n_nat = 0; // Q3_K / IQ3_S tensors repacked to their native layouts
     double nat_s = 0;
     bool iq3s_grid_up = false;
