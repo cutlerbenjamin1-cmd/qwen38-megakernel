@@ -3034,7 +3034,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Decode attention on the all-q8 cache: attn_core_t's per-row arithmetic (bit-identical partials, so also T-invariant),
-// restructured for long contexts. Microbenchmark: bench/dattn_bench.cu.
+// restructured for long contexts. Microbenchmark: bench/kvattn_bench.cu.
 // - Three-deep software pipeline with ONE block barrier per tile: interval j computes S(j) = Q K(j)^T, the online softmax
 //   of tile j - 1 and O = O * alpha + P(j - 2) V(j - 2) on specialised warps, and issues the next copies:
 //     warps 0-3   S for positions 8 w .. 8 w + 7, all row tiles (one K fragment conversion feeds the MT chains)

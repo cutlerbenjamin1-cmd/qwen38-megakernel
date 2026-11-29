@@ -14,14 +14,9 @@ tools/mkv_cli
 tools/vision_ref
 tests/gguf_fuzz
 # microbenchmark binaries (bench/*.cu) and benchmark scratch output
-bench/ffn_bench
-bench/ffn_bench_h*
-bench/gemv_bench
 bench/mmq_bench
 bench/mmq_e*
-bench/resid_bench
 bench/wvgemm_bench
-bench/dattn_bench
 bench/attn_bench
 bench/kvattn_bench
 bench/kvattn_tinv
