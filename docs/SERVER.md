@@ -472,8 +472,8 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of the next cycle; a client
   that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed stops it at
   the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot decoding), the engine's next
-  1,024-token chunk inside the call (`mk_cancel`), the slot back at its last checkpoint before the call. A prompt fed
-  whole holds the scheduler until it is read: requests that arrive meanwhile wait for it.
+  1,024-token chunk inside the call (`mk_cancel`), the slot back at the newest checkpoint the call neither saved nor
+  evicted. A prompt fed whole holds the scheduler until it is read: requests that arrive meanwhile wait for it.
 - **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
   (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
   The single-conversation cache features are off: side requests, parked conversations, pinned checkpoints and the

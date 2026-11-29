@@ -630,8 +630,9 @@ int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks
 int mk_n_embd() { return MKEngine::n_embd(); }
 
 // on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary and returns -2, with the
-// sequence back at the last checkpoint before it (MKEngine::cancel; a host flag, no GPU work, never waits); 0 clears it
-// (every prefill clears it when it returns). The server calls it when the client disconnects during a long prompt.
+// sequence back at the newest checkpoint the call neither saved nor evicted (MKEngine::cancel; a host flag, no GPU work,
+// never waits); 0 clears it (every prefill clears it when it returns). The server calls it when the client disconnects
+// during a long prompt.
 int mk_cancel(void * hp, int on) {
     return caught(-1, [&] {
         static_cast<Handle *>(hp)->eng->cancel(on != 0);
