@@ -56,6 +56,20 @@ TEMPLATE_EXAMPLE = [{"role": "system", "content": "You are a helpful assistant"}
                     {"role": "assistant", "content": "Hi there"}, {"role": "user", "content": "How are you?"}]
 
 
+def effort_high(template):
+    """the reasoning_effort a request's "high" is rendered with: "xhigh" under a template that refuses "high" and takes
+    "xhigh" (Qwen's original Qwen3.8 template: low, medium, xhigh), else "high". Probed once at load, as llama-server
+    v1.0.0 probes a template's effort levels (common/jinja/caps.cpp): one user turn, thinking on."""
+    def takes(level):
+        try:
+            template.render(messages=[{"role": "user", "content": "User message"}], add_generation_prompt=True,
+                            enable_thinking=True, reasoning_effort=level)
+        except Exception:  # (raise_exception, or any other failure: not a level it takes)
+            return False
+        return True
+    return "xhigh" if not takes("high") and takes("xhigh") else "high"
+
+
 def chat_template_source(kind, value):
     """the chat template of --chat-template-file PATH (kind "file": the file's text, UTF-8; CRLF line ends are read as
     LF, as llama-server on Windows reads it, and a byte-order mark is dropped) or --chat-template TEMPLATE (kind

@@ -34,6 +34,8 @@ def thinking_flag_error(kw):
 
 
 class PromptMixin:
+    effort_high = "high"  # what a request's reasoning_effort high is rendered with (mk_template.effort_high, at load)
+
     def prompt_tokens(self, body):
         """the token count of the request's prompt (rendered with the chat template, images as their tokens), without
         generating: /v1/messages/count_tokens, /v1/chat/completions/input_tokens, /v1/responses/input_tokens. A request
@@ -65,11 +67,15 @@ class PromptMixin:
         if isinstance(eff, str) and eff:
             if eff == "none":  # (as llama-server)
                 kw.setdefault("enable_thinking", False)
-            else:  # (the template knows low / medium / high / xhigh)
+            else:  # (Qwen3.8's templates know low / medium / xhigh; Unsloth's reads high as xhigh itself)
                 if eff in ("max", "ultra"):  # (Codex offers them for its own models: the template's highest instead)
                     self.warn_once(f"effort-{eff}", f"reasoning effort {eff!r} is taken as 'xhigh' (the chat "
                                                     f"template's highest)")
                     eff = "xhigh"
+                elif eff == "high" and self.effort_high != "high":  # (Codex's default; Qwen's original template's 400)
+                    self.warn_once("effort-high", f"reasoning effort 'high' is taken as {self.effort_high!r}: the chat "
+                                                  "template has no 'high' level")
+                    eff = self.effort_high
                 kw["reasoning_effort"] = {"minimal": "low"}.get(eff, eff)
         if "enable_thinking" not in kw:  # (Qwen3's soft switches, which Qwen3.8's template ignores: the request's own)
             soft = soft_switch(body.get("messages") or [])

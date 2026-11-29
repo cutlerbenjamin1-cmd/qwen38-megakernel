@@ -673,7 +673,7 @@ Qwen3.8 thinks before it answers unless told not to. The controls, strongest fir
 |---|---|
 | `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given (a top-level `reasoning_effort` level replaces theirs: below); `enable_thinking` is `true`, `false` or `null` (another value, such as `"false"` or `0`, is a 400 naming the field: llama-server refuses a string, and the template would read either as thinking on without the effort's instruction) |
 | Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled` or absent: off |
-| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | a level wins over `chat_template_kwargs`' `reasoning_effort`, as in llama-server v1.0.0; `none` turns thinking off (unless `chat_template_kwargs` turn it on), as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one (Qwen's original template answers `high` with a 400: [Chat template](#chat-template)) |
+| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | a level wins over `chat_template_kwargs`' `reasoning_effort`, as in llama-server v1.0.0; `none` turns thinking off (unless `chat_template_kwargs` turn it on), as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; `high` = `xhigh` under a template that refuses `high` and takes `xhigh` (Qwen's original template; checked once at load), with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one ([Chat template](#chat-template)) |
 | Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them |
 | `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others, and an `enable_thinking` that is not `true` / `false` / `null`, are refused at startup) |
 | nothing | the template's default: Unsloth's Qwen3.8 template thinks, at `xhigh`, its highest effort (it knows `low`, `medium` and `xhigh`, and reads `high` as `xhigh`) |
@@ -743,9 +743,11 @@ requests, `/apply-template`, token counts and `/props` `chat_template`; the last
 cannot be read, the template does not compile, or it fails on a short conversation (system, user, assistant, user).
 The template in use (the GGUF's too) is also rendered on that conversation with `--chat-template-kwargs` at load:
 when it fails, the console warns that requests like it get a 400 (the server starts).
-Use: a fine-tune of the same model whose GGUF ships Qwen's original template, which answers a second system message, a
-turn without a user query or `reasoning_effort` "high" with a 400; Unsloth's template (the one in its Qwen3.8-27B
-GGUFs) takes all three. (A `developer` message is a system message under any template without `<|channel|>`.)
+Use: a fine-tune of the same model whose GGUF ships Qwen's original template, which answers a second system message or
+a turn without a user query with a 400; Unsloth's template (the one in its Qwen3.8-27B GGUFs) takes both. (The original
+refuses the reasoning effort "high" too: a request's `reasoning_effort` "high" is rendered as "xhigh", its highest, under
+a template that refuses "high" and takes "xhigh", found once at load; a `chat_template_kwargs` "high" reaches it as
+sent.) (A `developer` message is a system message under any template without `<|channel|>`.)
 
 ### Images
 

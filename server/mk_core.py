@@ -18,7 +18,7 @@ from mk_srv_cache import CacheMixin, SIDE_STORE_MIB
 from mk_srv_gen import GenerateMixin
 from mk_srv_info import InfoMixin
 from mk_srv_prompt import MISS_MIN, PromptMixin
-from mk_template import CHATML_TEMPLATE, TEMPLATE_EXAMPLE, LiteralTemplate, make_template
+from mk_template import CHATML_TEMPLATE, TEMPLATE_EXAMPLE, LiteralTemplate, effort_high, make_template
 
 
 class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
@@ -90,6 +90,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             log(f"warning: the chat template fails on a short conversation (system, user, assistant, user)"
                 f"{' with --chat-template-kwargs' if kw else ''}: {type(e).__name__}: {one_line(e)}: requests like it get "
                 "a 400 (--chat-template-file gives another template)")
+        self.effort_high = effort_high(self.template)  # (a request's reasoning_effort high: render)
         self.setup_specials(args)
         im = self.eng.tokenize("<|im_start|>")
         self.im_start = im[0] if len(im) == 1 else None  # checkpoint at the start of the generation prompt

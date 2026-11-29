@@ -1703,9 +1703,11 @@ class ChatTemplateOptionTests(_HttpCase):
                          "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n")
 
     def test_requests_the_original_template_refuses_render_under_unsloths(self) -> None:
-        """a fine-tune shipping Qwen's original template: 400s for a second system message, a turn with no user query,
-        reasoning_effort high; with --chat-template-file of unsloth's template the same requests render. A developer
-        message is a system message under either (llama-server's mapping for templates without <|channel|>)"""
+        """a fine-tune shipping Qwen's original template: 400s for a second system message and a turn with no user query;
+        a request's reasoning_effort high, which that template refuses, is taken as xhigh, its highest (its
+        chat_template_kwargs' high is the template's 400); with --chat-template-file of unsloth's template the same
+        requests render. A developer message is a system message under either (llama-server's mapping for templates
+        without <|channel|>)"""
         user = {"role": "user", "content": "hi"}
         dev = {"messages": [{"role": "developer", "content": "Be brief."}, user]}
         bodies = {
@@ -1715,13 +1717,26 @@ class ChatTemplateOptionTests(_HttpCase):
                                                  {"role": "assistant", "content": "", "tool_calls": [self.CALL]},
                                                  {"role": "tool", "tool_call_id": "c1", "content": "host"}],
                                     "tools": TOOLS},
-            "Unexpected reasoning effort high": {"messages": [user], "reasoning_effort": "high"},
         }
-        _, http_ = self._server(self.ORIGINAL)
+        high = {"messages": [user], "reasoning_effort": "high"}
+        srv, http_ = self._server(self.ORIGINAL)
         for why, body in bodies.items():
             status, o = self._post(http_, "/v1/chat/completions", {**body, "max_tokens": 5})
             self.assertEqual(status, 400, why)
             self.assertIn(why, o["error"]["message"])
+        status, o = self._post(http_, "/apply-template", high)
+        self.assertEqual(status, 200, o)
+        self.assertIn("Reasoning effort is set to xhigh", o["prompt"])
+        self.assertEqual(o, self._post(http_, "/apply-template", {**high, "reasoning_effort": "xhigh"})[1])
+        self.assertEqual(srv.effort_high, "xhigh")
+        self.assertEqual(self._post(http_, "/v1/chat/completions", {**high, "max_tokens": 5})[0], 200)
+        resp = {"model": "m", "input": "hi", "reasoning": {"effort": "high"}, "max_output_tokens": 5}
+        self.assertEqual(self._post(http_, "/v1/responses", resp)[0], 200)
+        status, o = self._post(http_, "/apply-template", {"messages": [user],
+                                                           "chat_template_kwargs": {"reasoning_effort": "high"}})
+        self.assertEqual(status, 400, o)
+        self.assertIn("Unexpected reasoning effort high", o["error"]["message"])
+        bodies["reasoning_effort high"] = high
         status, o = self._post(http_, "/v1/chat/completions", {**dev, "max_tokens": 5})
         self.assertEqual(status, 200, o)
         as_system = {"messages": [{"role": "system", "content": "Be brief."}, user]}
@@ -1735,10 +1750,13 @@ class ChatTemplateOptionTests(_HttpCase):
             self.assertTrue(o["prompt"].endswith("<|im_start|>assistant\n<think>\n"), why)
         p = self._post(http_, "/apply-template", dev)[1]["prompt"]
         self.assertTrue(p.startswith("<|im_start|>system\n") and "Be brief.<|im_end|>" in p, p)  # (developer = system)
-        p = self._post(http_, "/apply-template", bodies["Unexpected reasoning effort high"])[1]["prompt"]
+        p = self._post(http_, "/apply-template", high)[1]["prompt"]
         self.assertIn("Reasoning effort is set to xhigh", p)  # (unsloth's template maps high to xhigh)
+        self.assertEqual(srv.effort_high, "high")  # (so the server hands it high)
         status, o = self._post(http_, "/v1/chat/completions", {**bodies["No user query found"], "max_tokens": 5})
         self.assertEqual(status, 200, o)
+        _, http_ = self._server("{% for m in messages %}{{ m.content }}{% endfor %}[{{ reasoning_effort }}]")
+        self.assertEqual(self._post(http_, "/apply-template", high)[1]["prompt"], "hi[high]")  # (a template with high)
         # (a template with GPT-OSS's channels has a developer role of its own: the message keeps it, as in llama-server)
         _, http_ = self._server("{# <|channel|> #}{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}")
         self.assertEqual(self._post(http_, "/apply-template", dev)[1]["prompt"], "<|developer|>Be brief.<|user|>hi")
