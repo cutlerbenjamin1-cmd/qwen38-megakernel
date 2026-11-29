@@ -1505,6 +1505,18 @@ class AnthropicTests(_HttpCase):
                          self.THINK)
         self.assertEqual(o["content"], [{"type": "thinking", "thinking": "Hmm.", "signature": ""}, {"type": "text", "text": "Four"}])
 
+    def test_stop_sequence_only_with_its_stop_reason(self) -> None:
+        base = {"model": "claude-x", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "read_file", "input_schema": TOOLS[0]["function"]["parameters"]}], "stop_sequences": ["DONE"]}
+        cases = {"tool_use": ToolCallCutTests.PIECES + ["\nDO", "NE later"],
+                 "max_tokens": ToolCallCutTests.PIECES + ["\n", CALL[:CALL.index("/etc")], "DONE"]}
+        for want, pieces in cases.items():
+            _, o = self._msg(_ScriptEngine(pieces), base)
+            self.assertEqual((o["stop_reason"], o["stop_sequence"]), (want, None))
+            _, ev = self._msg(_ScriptEngine(pieces), {**base, "stream": True})
+            d = [d["delta"] for n, d in ev if n == "message_delta"][0]
+            self.assertEqual((d["stop_reason"], d["stop_sequence"]), (want, None))
+
     def test_thinking_budget_is_noted_as_not_enforced(self) -> None:
         def keys(thinking):
             notes = []

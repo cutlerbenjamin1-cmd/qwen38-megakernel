@@ -541,10 +541,11 @@ def make_handler(srv):
             if parts["content"]:
                 blocks.append({"type": "text", "text": "".join(parts["content"])})
             blocks += [anthropic_tool_use(c) for c in calls]
+            reason = anthropic_stop_reason(finish, srv.stop_word, srv.context_full)
             self._json(200, {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "model": model,
-                             "content": blocks,
-                             "stop_reason": anthropic_stop_reason(finish, srv.stop_word, srv.context_full),
-                             "stop_sequence": srv.stop_word, "usage": anthropic_usage(usage)})
+                             "content": blocks, "stop_reason": reason,
+                             "stop_sequence": srv.stop_word if reason == "stop_sequence" else None,
+                             "usage": anthropic_usage(usage)})
 
         def _stream_head(self):
             """ends an event stream's headers: chunked, or for HTTP/1.0 (no chunked) a body that ends with the connection"""
@@ -705,9 +706,9 @@ def make_handler(srv):
                 srv.on_progress = None
             start()
             close()
+            reason = anthropic_stop_reason(finish, srv.stop_word, srv.context_full)
             event("message_delta", {"type": "message_delta", "delta": {
-                "stop_reason": anthropic_stop_reason(finish, srv.stop_word, srv.context_full),
-                "stop_sequence": srv.stop_word},
+                "stop_reason": reason, "stop_sequence": srv.stop_word if reason == "stop_sequence" else None},
                 "usage": anthropic_usage(usage)})
             event("message_stop", {"type": "message_stop"}, last=True)
 
