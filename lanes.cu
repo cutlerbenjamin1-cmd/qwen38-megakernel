@@ -694,11 +694,11 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
             std::vector<int> o;
             const Ctl & c = I.hctl;
             if (c.n + MAXD + 2 < I.ctx) { // (else full: no tokens)
-                step(o);
+                const int T = I.step_live(o); // (the slot's counters only: stats are the engine's own sequence's)
                 MKStats & st = I.lanes[ks[0]].stats;
                 st.cycles++;
-                st.drafted += stats.last_T - 1;
-                st.accepted += stats.last_acc;
+                st.drafted += T - 1;
+                st.accepted += c.n_acc;
             }
             out[at[0]] = o;
         } else if (ks.size() >= 2) {
