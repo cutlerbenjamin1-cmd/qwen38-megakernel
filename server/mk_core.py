@@ -27,6 +27,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
     video_ok = False  # video input works in this process (mmproj loaded, frame-pair encoder, ffmpeg): /props
     img_spans = ()  # the images of the engine's sequence: (pos, n, key); replaced, never mutated
     stop_word = None  # the stop string that ended the last reply (None: it ended otherwise)
+    context_full = False  # the last reply was cut by the context (finish "length", not by its max_tokens)
     last_prompt = (0, 0)  # the running request's prompt: (tokens, reused tokens), once it is processed
     reasoning_tokens = 0  # the last reply's tokens generated inside its thinking (a Response's reasoning_tokens)
     answer_tokens = 0  # the running (or last) reply's tokens of its answer (not thinking, not a tool call)
@@ -260,6 +261,7 @@ class SlotServer(Server):
     one sequence (side requests, parked conversations, pinned checkpoints) are off."""
 
     stop_word = PerRequest()
+    context_full = PerRequest()
     last_prompt = PerRequest()
     reasoning_tokens = PerRequest()
     answer_tokens = PerRequest()

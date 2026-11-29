@@ -619,6 +619,55 @@ class ContextOverflowTests(_HttpCase):
         self.assertTrue(err["message"].startswith(f"request (at least {err['n_prompt_tokens']} tokens)"), err)
         self.assertLess(len(lib.freed) + len(lib.live), 8)  # (stopped decoding images)
 
+    def _stop(self, http_, path, body):
+        """(finish_reason or stop_reason, output tokens) of a reply, streamed or not"""
+        status, data = _post(http_.port, path, body)
+        self.assertEqual(status, 200, data)
+        if body.get("stream"):
+            evs = [json.loads(ln[6:]) for ln in data.decode().split("\n") if ln.startswith("data: {")]
+            if path == "/v1/messages":
+                d = next(e for e in evs if e["type"] == "message_delta")
+                return d["delta"]["stop_reason"], d["usage"]["output_tokens"]
+            return [c["finish_reason"] for e in evs for c in e.get("choices") or [] if c["finish_reason"]][-1], None
+        o = json.loads(data)
+        if path == "/v1/messages":
+            return o["stop_reason"], o["usage"]["output_tokens"]
+        return o["choices"][0]["finish_reason"], o["usage"]["completion_tokens"]
+
+    def test_a_reply_cut_by_the_context(self) -> None:
+        """the context ends the reply before its max_tokens: /v1/messages says model_context_window_exceeded (streamed
+        and not); max_tokens reached first, or at the same token: max_tokens; the OpenAI routes say length either way"""
+        srv, http_ = self.serve(_ScriptEngine([], eog=False), ctx=100)  # (filler tokens, no end)
+        msgs = [{"role": "user", "content": "hi"}]
+        room = 100 - len(srv.render(self.mk.anthropic_to_chat({"messages": msgs}))[0]) - self.mk.ContextOverflow.RESERVE
+        for stream in (False, True):
+            for extra, want in (({"max_tokens": room + 50}, ("model_context_window_exceeded", room)),
+                                ({}, ("model_context_window_exceeded", room)),  # (Anthropic's default 4096)
+                                ({"max_tokens": room}, ("max_tokens", room)),
+                                ({"max_tokens": room - 1}, ("max_tokens", room - 1))):
+                body = {"messages": msgs, "stream": stream, **extra}
+                self.assertEqual(self._stop(http_, "/v1/messages", body), want, (stream, extra))
+            for extra in ({"max_tokens": 500}, {}, {"max_tokens": 3}):
+                body = {"messages": msgs, "stream": stream, **extra}
+                self.assertEqual(self._stop(http_, "/v1/chat/completions", body)[0], "length", (stream, extra))
+
+    def test_an_engine_cycle_with_no_room_is_the_context(self) -> None:
+        class Full(_ScriptEngine):  # (the engine's cycle gives nothing: its context, or its slot's, is full)
+            def prefill(self, *a, **kw):
+                self.cycles = 0
+                return super().prefill(*a, **kw)
+
+            def step(self):
+                return [] if self.cycles >= 2 else super().step()
+        srv, http_ = self.serve(Full([], eog=False))
+        msgs = [{"role": "user", "content": "hi"}]
+        for stream in (False, True):
+            body = {"messages": msgs, "stream": stream, "max_tokens": 10}
+            self.assertEqual(self._stop(http_, "/v1/messages", body), ("model_context_window_exceeded", 5), stream)
+            self.assertEqual(self._stop(http_, "/v1/chat/completions", body)[0], "length", stream)
+            body["max_tokens"] = 5  # (max_tokens reached at the same token)
+            self.assertEqual(self._stop(http_, "/v1/messages", body), ("max_tokens", 5), stream)
+
 
 THINK = TEMPLATE.replace("assistant\n{% endif %}", "assistant\n{% if enable_thinking %}<think>\n{% endif %}{% endif %}")
 

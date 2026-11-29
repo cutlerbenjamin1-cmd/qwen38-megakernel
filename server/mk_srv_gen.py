@@ -139,10 +139,11 @@ class GenerateMixin:
         if limit <= 0:
             raise ContextOverflow(len(toks), self.args.ctx)
         max_new = limit if max_new <= 0 else min(max_new, limit)
+        by_ctx = not 0 < asked <= limit  # (the context, not max_tokens, is the reply's limit)
         # tool_choice "none": the tools stay in the prompt, calls are not parsed (returned as text), as llama-server does
         tools = (body.get("tools") or []) if body.get("tool_choice") != "none" else []
         stopper = StopMatcher(stop_strings(body.get("stop")))
-        self.stop_word = None
+        self.stop_word, self.context_full = None, False
         samp = self.sampling(body)
         rid = self.rid
         route, model, t_req = self.req
@@ -255,6 +256,9 @@ class GenerateMixin:
         for kind, delta in parser.feed(stopper.feed("", final=True), final=True):
             emit(kind, delta)
         self.stop_word = stopper.word
+        # a reply cut by the context: at the context's limit when it is below max_tokens, or at an engine cycle with no
+        # room left (the loop's other exit before max_new); "length" either way, Anthropic's model_context_window_exceeded
+        full = finish == "length" and not timed_out and (by_ctx or n_gen < max_new)
         self.reasoning_tokens, self.answer_tokens = phase["thinking"], phase["answer"]
         calls = parser.calls
         if body.get("parallel_tool_calls") is False:
@@ -274,6 +278,7 @@ class GenerateMixin:
         # reply ends with "length" (complete calls before it are still sent)
         if calls and not (rest and finish == "length"):
             finish = "tool_calls"
+        self.context_full = full and finish == "length"
         t2 = time.time()
         dt = max(t2 - t1, 1e-9)
         # (one token is the prefill's: no decode rate)
@@ -288,6 +293,7 @@ class GenerateMixin:
         if ph:
             parts.append(ph)
         parts.append(f"finish {finish}" + (f" ({plural(len(calls), 'call')})" if calls else "")
+                     + (" (the context is full)" if self.context_full else "")
                      + (f" (stop string; {dropped} tok of the cycle dropped)" if stopper.word is not None else "")
                      + (f" (t_max_predict_ms; {dropped} tok of the cycle dropped)" if timed_out else ""))
         if t_req:

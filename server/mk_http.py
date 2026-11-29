@@ -531,7 +531,8 @@ def make_handler(srv):
                 blocks.append({"type": "text", "text": "".join(parts["content"])})
             blocks += [anthropic_tool_use(c) for c in calls]
             self._json(200, {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "model": model,
-                             "content": blocks, "stop_reason": anthropic_stop_reason(finish, srv.stop_word),
+                             "content": blocks,
+                             "stop_reason": anthropic_stop_reason(finish, srv.stop_word, srv.context_full),
                              "stop_sequence": srv.stop_word, "usage": anthropic_usage(usage)})
 
         def _stream_head(self):
@@ -672,7 +673,8 @@ def make_handler(srv):
             start()
             close()
             event("message_delta", {"type": "message_delta", "delta": {
-                "stop_reason": anthropic_stop_reason(finish, srv.stop_word), "stop_sequence": srv.stop_word},
+                "stop_reason": anthropic_stop_reason(finish, srv.stop_word, srv.context_full),
+                "stop_sequence": srv.stop_word},
                 "usage": anthropic_usage(usage)})
             event("message_stop", {"type": "message_stop"}, last=True)
 

@@ -571,8 +571,10 @@ them; the request is translated to a chat request, as llama-server does.
   `container` are accepted with a one-time console warning (clients send some of them on every request): a
   structured-output request gets plain text here, where `response_format` on the chat route is a 400.
 - **Replies:** content blocks `thinking` (with an empty signature), `text` and `tool_use` (parsed `input`);
-  `stop_reason` `end_turn`, `max_tokens`, `stop_sequence` (with `stop_sequence`) or `tool_use`; `usage` with
-  `input_tokens` (prefilled), `cache_read_input_tokens` (reused from the cache) and `output_tokens`.
+  `stop_reason` `end_turn`, `max_tokens`, `model_context_window_exceeded` (the reply reached the end of the context
+  before its `max_tokens`, as Anthropic's API reports it; the OpenAI routes say "length" for both), `stop_sequence`
+  (with `stop_sequence`) or `tool_use`; `usage` with `input_tokens` (prefilled), `cache_read_input_tokens` (reused from
+  the cache) and `output_tokens`.
 - **Streams:** `message_start`, `ping`, `content_block_start` / `content_block_delta` (`thinking_delta`, `text_delta`,
   and `input_json_delta` pieces of each tool call's input as it is generated) / `content_block_stop`, `message_delta`,
   `message_stop`; an error after the start is an `error` event.

@@ -578,6 +578,13 @@ class AgentsTests(unittest.TestCase):
         r = _reply_of("/v1/chat/completions", body, *http_.post(body))
         self.assertEqual(r[3], "length")
         self.assertLess(r[4], 600 - 380 - 16)
+        # /v1/messages: the reply the slot's context cut says so, a reply beside it ends as its own did
+        anth = {"model": "m", "max_tokens": 4000, "temperature": 0}
+        reqs = [("/v1/messages", dict(anth, messages=body["messages"][1:])),
+                ("/v1/messages", dict(anth, messages=[{"role": "user", "content": "hello there"}])),
+                ("/v1/messages", dict(anth, stream=True, messages=body["messages"][1:]))]
+        self.assertEqual([o[1] for o in self.run_all(http_, reqs)],
+                         ["model_context_window_exceeded", "end_turn", "model_context_window_exceeded"])
         status, data = http_.post(_chat("y" * 700))
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(data)["error"]["n_ctx"], 600)

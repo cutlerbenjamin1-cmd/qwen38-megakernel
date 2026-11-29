@@ -236,9 +236,10 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
     return out
 
 
-def anthropic_stop_reason(finish, stop_word):
+def anthropic_stop_reason(finish, stop_word, context_full=False):
+    """context_full: the reply was cut by the context, not by max_tokens (Anthropic's model_context_window_exceeded)"""
     if finish == "length":
-        return "max_tokens"
+        return "model_context_window_exceeded" if context_full else "max_tokens"
     if finish == "tool_calls":
         return "tool_use"
     return "stop_sequence" if stop_word is not None else "end_turn"
