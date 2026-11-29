@@ -1213,6 +1213,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | aspect ratio of an image or video frame, long side / short side (fixed: Hugging Face's Qwen-VL processor's) | 200 | 400, checked from the size before decoding or resizing |
 | video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (128 s at 2 fps) | 400 as soon as the frame past it is decoded |
 | stop strings | 64, of at most 1,024 characters | 400 |
+| arrays and objects nested in a request body, or in a tool call's arguments (fixed) | 512 levels, on every Python (its own json stops where the version and the thread's stack let it) | 400 "the request body must be a JSON object"; arguments nested deeper count as not JSON |
 | a generation request's prompt text (fixed) | the context times the vocabulary's longest token piece, in UTF-8 bytes (it cannot fit) | 400 "exceeds the available context size", before the text is tokenized ([Errors](#errors-cancels-and-disconnects)) |
 
 - **Bodies:** a request body needs a `Content-Length` (411 without one; 400 when malformed) or `Transfer-Encoding:

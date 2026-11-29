@@ -575,11 +575,31 @@ class ConnectionTests(_GateCase):
 
     def test_a_body_nested_too_deep_is_a_400(self) -> None:
         srv, http_ = self.serve(base._ScriptEngine(["ok"]))
-        for body in (b"[" * 100000 + b"]" * 100000, b'{"messages": ' + b"[" * 100000 + b"]" * 100000 + b"}"):
+        d, ok = self.mk.JSON_DEPTH, b'{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "x": '
+        # (100,000 deep: past json's own limit on 3.10-3.13, and on 3.14 unless the thread's stack holds it; one level
+        # past JSON_DEPTH parses on every Python, and the server's limit refuses it)
+        for body in (b"[" * 100000 + b"]" * 100000, b'{"messages": ' + b"[" * 100000 + b"]" * 100000 + b"}",
+                     b'{"messages": ' + b"[" * d + b"]" * d + b"}", ok + b"[" * d + b"]" * d + b"}"):
             st, _, out = self.ask(http_, "POST", "/v1/chat/completions", [("Content-Type", "application/json")], body)
-            self.assertEqual(st, 400)
+            self.assertEqual(st, 400, body[:20])
             self.assertIn(b"must be a JSON object", out)
         self.assertEqual(srv.eng.calls, [])
+        body = ok + b"[" * (d - 1) + b"]" * (d - 1) + b"}"  # (JSON_DEPTH levels with the body's own object: taken)
+        st, _, out = self.ask(http_, "POST", "/v1/chat/completions", [("Content-Type", "application/json")], body)
+        self.assertEqual(st, 200, out[:200])
+
+    def test_json_loads_takes_json_depth_levels_on_every_python(self) -> None:
+        loads, d = self.mk.json_loads, self.mk.JSON_DEPTH
+        # (at the limit, arrays and objects; many arrays side by side: past the openers' count, the walk decides)
+        for text in ("[" * d + "]" * d, '{"a": ' * (d - 1) + "{}" + "}" * (d - 1), "[" + "[1], " * 2000 + "[]]"):
+            for t in (text, text.encode(), bytearray(text.encode())):
+                self.assertIsInstance(loads(t), (list, dict))
+        for text in ("[" * (d + 1) + "]" * (d + 1), '{"a": ' * d + "{}" + "}" * d,
+                     "[[], " + "[" * d + "1" + "]" * d + "]", "[" * 100000 + "]" * 100000):
+            for t in (text, text.encode()):
+                with self.assertRaises(ValueError):
+                    loads(t)
+        self.assertEqual(loads('{"a": [1, {"b": null}]}'), {"a": [1, {"b": None}]})
 
     def test_an_integer_past_the_digit_limit_is_a_400(self) -> None:
         srv, http_ = self.serve(base._ScriptEngine(["ok"]))
@@ -1226,7 +1246,8 @@ class BadFieldTests(_GateCase):
             notes = []
             out = self.mk.normalize_messages([{"role": "assistant", "content": "", "tool_calls": [call]}], None, notes)
             return out[0]["tool_calls"][0]["function"]["arguments"], [k for k, _ in notes]
-        for args in ("not json", "1" * 5000, "[" * 100000 + "]" * 100000, "[1]", "5", 5, ["x"]):
+        deep = '{"a": ' + "[" * self.mk.JSON_DEPTH + "]" * self.mk.JSON_DEPTH + "}"  # (parses on every Python)
+        for args in ("not json", "1" * 5000, "[" * 100000 + "]" * 100000, deep, "[1]", "5", 5, ["x"]):
             self.assertEqual(norm(args), ({}, ["tool-call-arguments"]), str(args)[:20])  # (a one-time warning)
         for args, want in (("", {}), ("  ", {}), (None, {}), ('{"a": 1}', {"a": 1}), ({"a": 1}, {"a": 1})):
             self.assertEqual(norm(args), (want, []), args)  # (no arguments, or an object: nothing to say)
@@ -2136,6 +2157,8 @@ class StartedServerTests(unittest.TestCase):
             out[name] = int(re.search(r"^\| " + row, table, re.M).group(1))
         m = re.search(r"^\| stop strings \| ([0-9]+), of at most ([0-9,]+) characters", table, re.M)
         out["stop strings"] = (int(m.group(1)), int(m.group(2).replace(",", "")))
+        out["JSON nesting (levels)"] = int(re.search(r"^\| arrays and objects nested [^|]*\| ([0-9]+) levels", table,
+                                                     re.M).group(1))
         return out
 
     def test_the_limits_it_runs_with_are_the_documented_defaults(self) -> None:
@@ -2144,7 +2167,7 @@ class StartedServerTests(unittest.TestCase):
         self.maxDiff = None
         lim = self.mk.mk_limits
         doc = self.documented_limits()
-        self.assertEqual(len(doc), 11, doc)  # (the table's 8 variables and 3 fixed limits: a row the parse missed fails)
+        self.assertEqual(len(doc), 12, doc)  # (the table's 8 variables and 4 fixed limits: a row the parse missed fails)
         conf = (base.ROOT / "docs" / "CONFIGURATION.md").read_text(encoding="utf-8")
         sampling = {m.group(1): float(m.group(2))
                     for m in re.finditer(r"^\| `--(temp|top-p|top-k|min-p)` \| - \| `([0-9.]+)` \|", conf, re.M)}
@@ -2155,7 +2178,8 @@ class StartedServerTests(unittest.TestCase):
                               "MK_MAX_CONNECTIONS": run.httpd.slots._initial_value,  # (the semaphore built from it)
                               "header section (KiB)": lim.HEADER_MAX_BYTES >> 10, "MK_MAX_IMAGES": lim.MAX_IMAGES,
                               "MK_IMAGE_MAX_PIXELS": lim.IMAGE_MAX_PIXELS, "MK_MAX_VIDEO_FRAMES": lim.MAX_VIDEO_FRAMES,
-                              "stop strings": (lim.MAX_STOP, lim.MAX_STOP_LEN)}, doc)
+                              "stop strings": (lim.MAX_STOP, lim.MAX_STOP_LEN),
+                              "JSON nesting (levels)": lim.JSON_DEPTH}, doc)
             self.assertEqual({"temp": lim.DEF_TEMP, "top-p": lim.DEF_TOP_P, "top-k": lim.DEF_TOP_K, "min-p": lim.DEF_MIN_P},
                              sampling)
 

@@ -2,7 +2,7 @@
 import json
 import re
 
-from mk_chat import stop_strings
+from mk_chat import json_loads, stop_strings
 from mk_errors import BadRequest
 
 
@@ -253,7 +253,7 @@ def anthropic_usage(usage):
 
 def anthropic_tool_use(call):
     try:
-        args = json.loads(call["function"]["arguments"])
+        args = json_loads(call["function"]["arguments"])
     except ValueError:
         args = {}
     return {"type": "tool_use", "id": "toolu_" + call["id"].removeprefix("call_"), "name": call["function"]["name"],

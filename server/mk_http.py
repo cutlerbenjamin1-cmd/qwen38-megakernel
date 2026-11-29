@@ -18,7 +18,7 @@ from mk_anthropic import (
     ANTHROPIC_ERRORS, anthropic_stop_reason, anthropic_to_chat, anthropic_tool_use, anthropic_usage,
     takes_mid_system,
 )
-from mk_chat import check_params, replace_surrogates
+from mk_chat import check_params, json_loads, replace_surrogates
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS, Overloaded
 from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, RefusalLines, error_object
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
@@ -324,8 +324,8 @@ def make_handler(srv):
                 self._error(400, "the request body must be JSON in UTF-8 (RFC 8259), not UTF-16 or UTF-32", anth)
                 return
             try:
-                body = json.loads(raw or b"{}")
-            except (ValueError, RecursionError):  # (not JSON or UTF-8, an integer past the digit limit, nested too deep)
+                body = json_loads(raw or b"{}")
+            except ValueError:  # (not JSON or UTF-8, an integer past the digit limit, nested past JSON_DEPTH)
                 body = None
             if not isinstance(body, dict):
                 self._error(400, "the request body must be a JSON object", anth)
@@ -814,7 +814,7 @@ def make_handler(srv):
                     event({"type": "response.content_part.done", **at, "content_index": 0, "part": done["content"][0]})
                 else:  # (a call's arguments are valid JSON only when it is complete: ToolCallParser)
                     try:
-                        json.loads(text)
+                        json_loads(text)
                         status = "completed"
                     except ValueError:
                         status = "incomplete"

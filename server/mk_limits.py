@@ -26,6 +26,10 @@ FLT_MAX = 3.4028234663852886e38  # (the engine takes sampling values as fp32)
 WARN_KEYS, WARN_KEY_LEN, WARN_TEXT_LEN = 256, 128, 2000  # warn_once: its keys and texts can come from a request
 MAX_IMAGES = 32  # MK_MAX_IMAGES: images per request
 MAX_STOP, MAX_STOP_LEN = 64, 1024  # stop strings per request, characters per stop string
+# levels of arrays / objects in JSON the server parses (request bodies, tool-call arguments): deeper is not JSON to it.
+# Python's json stops where the version and the thread's stack let it (under 1,000 on 3.10 / 3.11, ~10,000 on 3.12 /
+# 3.13, on 3.14 as deep as the stack holds: ~65,000 with 8 MB), so the server checks its own limit, below all of them
+JSON_DEPTH = 512
 MAX_VIDEO_FRAMES = 256  # MK_MAX_VIDEO_FRAMES: video frames per request (all of its videos; 128 s at 2 fps)
 IMAGE_MAX_PIXELS = 100_000_000  # MK_IMAGE_MAX_PIXELS (the vision library's too): larger video frames are not decoded
 VIDEO_DECODE_S = 300  # a video's ffmpeg decode is stopped after this many seconds (400)

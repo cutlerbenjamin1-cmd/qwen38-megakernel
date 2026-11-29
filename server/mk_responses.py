@@ -6,6 +6,7 @@ import time
 import zlib
 
 import mk_limits
+from mk_chat import json_loads
 from mk_errors import BadRequest
 
 
@@ -324,7 +325,7 @@ def responses_call(call_id, name, arguments, info, status="completed"):
     key = call_id.removeprefix("call_")
     if name in info["custom"]:
         try:
-            inp = json.loads(arguments).get("input")
+            inp = json_loads(arguments).get("input")
         except (ValueError, AttributeError):
             inp = None
         return {"type": "custom_tool_call", "id": "ctc_" + key, "call_id": call_id, "name": name,

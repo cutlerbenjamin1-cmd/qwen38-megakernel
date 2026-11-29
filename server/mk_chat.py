@@ -6,7 +6,7 @@ import secrets
 import uuid
 
 from mk_errors import BadRequest
-from mk_limits import MAX_STOP, MAX_STOP_LEN
+from mk_limits import JSON_DEPTH, MAX_STOP, MAX_STOP_LEN
 from mk_media import VIDEO_PARTS, image_bytes, video_bytes
 
 MEDIA_MARKER = "<__media__>"  # llama-server's (mtmd_default_marker)
@@ -55,6 +55,38 @@ def replace_surrogates(value):
         else:
             stack.pop()
     return value, n
+
+
+def nested_deeper(value, limit):
+    """whether a value as json.loads made it has more than limit levels of arrays / objects (the outermost one is the
+    first); no recursion"""
+    if type(value) is not dict and type(value) is not list:
+        return False
+    stack = [iter(value.values() if type(value) is dict else value)]
+    while stack:
+        for v in stack[-1]:
+            t = type(v)
+            if t is dict or t is list:
+                if len(stack) >= limit:
+                    return True
+                stack.append(iter(v.values() if t is dict else v))
+                break
+        else:
+            stack.pop()
+    return False
+
+
+def json_loads(text, **kw):
+    """json.loads with at most JSON_DEPTH levels of nesting on every Python: ValueError for text that is not JSON (or
+    not UTF-8), holds an integer past the digit limit or is nested deeper"""
+    try:
+        v = json.loads(text, **kw)
+    except RecursionError:
+        raise ValueError(f"JSON nested deeper than {JSON_DEPTH} levels") from None
+    opens = (b"[", b"{") if isinstance(text, (bytes, bytearray)) else ("[", "{")
+    if text.count(opens[0]) + text.count(opens[1]) > JSON_DEPTH and nested_deeper(v, JSON_DEPTH):
+        raise ValueError(f"JSON nested deeper than {JSON_DEPTH} levels")
+    return v
 
 
 def request_marker():
@@ -122,8 +154,8 @@ def normalize_messages(messages, media=None, notes=None, marker=MEDIA_MARKER):
                 args = given = fn.get("arguments")
                 if isinstance(args, str):
                     try:
-                        args = json.loads(args) if args.strip() else {}
-                    except (ValueError, RecursionError):  # (not JSON, an integer past the digit limit, nested too deep)
+                        args = json_loads(args) if args.strip() else {}
+                    except ValueError:  # (not JSON, an integer past the digit limit, nested past JSON_DEPTH)
                         args = None
                     if SURROGATE_TEXT.search(given):  # (a lone one has no UTF-8 form: the tokenizer would fail)
                         args = replace_surrogates(args)[0]
@@ -430,8 +462,8 @@ class ToolCallParser:
         """(True, the value) when text is JSON (strict: of one of the types `strict`, with no whitespace around it, as
         llama.cpp tries a value that may be a string), else (False, None)"""
         try:
-            v = json.loads(text, parse_constant=_no_constant)
-        except (ValueError, RecursionError):  # (not JSON, an integer past the digit limit, nested too deep)
+            v = json_loads(text, parse_constant=_no_constant)
+        except ValueError:  # (not JSON, an integer past the digit limit, nested past JSON_DEPTH)
             return False, None
         if strict:  # (a number is one for an integer type too, as llama.cpp's json_number; a JSON string is not tried)
             got = _value_types(v)
