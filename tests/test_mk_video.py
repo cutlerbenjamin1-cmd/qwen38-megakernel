@@ -163,9 +163,11 @@ class VideoDecoderTests(unittest.TestCase):
         for name in ("hls", "applehttp", "dash", "concat", "image2", "lavfi", "sdp", "rtsp", "rtp", "sap", "ffmetadata"):
             self.assertNotIn(name, formats.split(","))
         self.assertLess(cmd.index("-format_whitelist"), cmd.index("-i"))
-        # the decoders: what clients send (AV1 by the software decoders ffmpeg builds pick for it), an input option
-        self.assertEqual(cmd[cmd.index("-codec_whitelist") + 1], "h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,"
+        # the decoders: what clients send (AV1 by the software decoders ffmpeg builds pick for it, not the native av1,
+        # which decodes only with a hardware accelerator), an input option
+        self.assertEqual(cmd[cmd.index("-codec_whitelist") + 1], "h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,"
                                                                  "mpeg2video,mjpeg,gif,theora")
+        self.assertNotIn("av1", self.mk.VideoDecoder.CODECS.split(","))
         self.assertLess(cmd.index("-codec_whitelist"), cmd.index("-i"))
         dec = self.mk.VideoDecoder("ffmpeg", "h264,prores")  # (--video-codecs: the list replaced)
         with mock.patch.object(self.mk.subprocess, "Popen", return_value=_FakeProc(_ppm(4, 2))) as popen:
@@ -176,7 +178,7 @@ class VideoDecoderTests(unittest.TestCase):
     def test_a_decoder_off_the_list_is_a_400_naming_it(self) -> None:
         # (ffmpeg 6.1's stderr for an FFV1 + AAC Matroska clip under the default list: the probing refuses both
         # decoders, then opening the video's fails; exit code 234)
-        wl = b"'h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora'"
+        wl = b"'h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora'"
         err61 = (b"[ffv1 @ 0x5e0a2dc82ac0] Codec (ffv1) not on whitelist " + wl + b"\n"
                  b"[aac @ 0x5e0a2dc833c0] Codec (aac) not on whitelist " + wl + b"\n    Last message repeated 1 times\n"
                  b"[ffv1 @ 0x5e0a2dca3c00] Codec (ffv1) not on whitelist " + wl + b"\n"
@@ -189,7 +191,7 @@ class VideoDecoderTests(unittest.TestCase):
                  b"Invalid argument\r\nError opening output file pipe:1.\r\nError opening output files: Invalid argument\r\n")
         for err, dec, want in ((err61, self.mk.VideoDecoder("ffmpeg"),
                                 "video: the ffv1 decoder is not on the server's list (--video-codecs: h264, hevc, vp8, "
-                                "vp9, av1, libdav1d, libaom-av1, mpeg4, mpeg1video, mpeg2video, mjpeg, gif, theora)"),
+                                "vp9, libdav1d, libaom-av1, mpeg4, mpeg1video, mpeg2video, mjpeg, gif, theora)"),
                                (err71, self.mk.VideoDecoder("ffmpeg", "h264,av1"),
                                 "video: the libaom-av1 decoder is not on the server's list (--video-codecs: h264, av1)")):
             with mock.patch.object(self.mk.subprocess, "Popen", return_value=_FakeProc(b"", err, 234)), \

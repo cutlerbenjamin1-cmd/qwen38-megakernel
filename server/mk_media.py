@@ -387,8 +387,9 @@ class VideoDecoder:
     # rights, and ffmpeg has ~300 for video, most of them for rare formats, where many of its memory-safety bugs have
     # been found; so the rest are refused (--video-codecs / MK_VIDEO_CODECS replace the list:
     # docs/SERVER.md#video-decoders). ffmpeg checks the decoder it picks, by its own name: AV1 decodes with libdav1d or
-    # libaom-av1, whichever the build has (its native av1 needs a hardware accelerator)
-    CODECS = "h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora"
+    # libaom-av1, whichever the build has (not its native av1: that one decodes only with a hardware accelerator, which
+    # the server does not ask for, so it would be parsing code for nothing)
+    CODECS = "h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora"
 
     def __init__(self, exe, codecs=None):
         self.exe = exe

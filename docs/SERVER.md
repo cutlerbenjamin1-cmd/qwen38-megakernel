@@ -878,18 +878,19 @@ ffmpeg's `-codec_whitelist`). The default list is what phones, browsers' recorde
 give:
 
 ```text
-h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora
+h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora
 ```
 
 H.264, HEVC (H.265), VP8, VP9, AV1, MPEG-4 Part 2 (Xvid, DivX), MPEG-1 and MPEG-2, Motion JPEG, GIF and Theora. The
 names are ffmpeg's decoder names, not codec names: for each stream ffmpeg picks the first decoder of its codec that the
 build has, and checks that one against the list (it does not try the next). So AV1 needs `libdav1d` (Ubuntu's ffmpeg
-picks it) or `libaom-av1` (the imageio-ffmpeg build for Windows has no dav1d); ffmpeg's own `av1` decoder works only
-with a hardware accelerator, which the server does not ask for. A clip in any other codec gets a 400 that names the
-decoder it needs:
+picks it) or `libaom-av1` (the imageio-ffmpeg build for Windows has no dav1d). ffmpeg's own `av1` decoder is not on
+the list: it works only with a hardware accelerator, which the server does not ask for, so it would parse a client's
+bytes and decode nothing (an ffmpeg build with neither of the two decodes no AV1; adding `av1` does not change that). A
+clip in any other codec gets a 400 that names the decoder it needs:
 
 ```text
-video: the prores decoder is not on the server's list (--video-codecs: h264, hevc, vp8, vp9, av1, libdav1d, ...)
+video: the prores decoder is not on the server's list (--video-codecs: h264, hevc, vp8, vp9, libdav1d, ...)
 ```
 
 The list binds every decoder ffmpeg opens for the file, also those its probing would open for the clip's audio and
@@ -910,9 +911,9 @@ Sorenson Spark (FLV1), MS-MPEG-4 and raw video get the 400.
 above names the one a clip needs). For example, for Apple ProRes clips:
 
 ```sh
-python3 server/mk_server.py ... --video-codecs h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora,prores
+python3 server/mk_server.py ... --video-codecs h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora,prores
 # or in the environment, which the launchers pass on (Windows: set MK_VIDEO_CODECS=... before scripts\serve.bat)
-MK_VIDEO_CODECS=h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora,prores scripts/serve.sh
+MK_VIDEO_CODECS=h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora,prores scripts/serve.sh
 ```
 
 The list replaces the default one: a decoder you leave out is refused, so a shorter list (`h264,hevc`) narrows it
