@@ -114,8 +114,8 @@ class Drv:
 
     def cap(self, nbytes):
         """a pool of at most nbytes on the device, made its current pool (the engine's cudaMallocAsync source). None when
-        the driver does not enforce the cap (checked first, see cap_works) or the engine does not allocate from pools."""
-        if os.environ.get("MK_CUDAMALLOC", "")[:1] == "1" or not self.cap_works():
+        the driver does not enforce the cap (checked first, see cap_works)."""
+        if not self.cap_works():
             return None
         pool = self._pool(nbytes)
         if not pool:
@@ -230,8 +230,6 @@ NOCAP = ("the engine's allocations cannot be capped here: {}")
 
 
 def nocap_why():
-    if os.environ.get("MK_CUDAMALLOC", "")[:1] == "1":
-        return NOCAP.format("MK_CUDAMALLOC=1 (one cudaMalloc per buffer, outside any memory pool), so the request is not bounded")
     return NOCAP.format("the driver does not enforce a memory pool's maxSize (a 128 MiB allocation from a 64 MiB pool succeeded)")
 
 

@@ -283,10 +283,10 @@ exact reuse, each checkpoint also holds the window rings as of its position. The
 D', E and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accuracy, VRAM and speed:
 [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
-Before the cache is allocated, the engine checks it against the free device memory (`MK_RESERVE_EARLY`, on by
-default): its bytes, the window rings, the prefill scratch and `MK_VRAM_MARGIN` must fit, else the load stops with an
-error naming the `-c` that fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1` (or
-`MK_RESERVE_EARLY=0`) the load goes on with a warning: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the
+Before the cache is allocated, the engine checks it against the free device memory: its bytes, the window rings, the
+prefill scratch and `MK_VRAM_MARGIN` must fit, else the load stops with an
+error naming the `-c` that fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1`
+the load goes on with a warning: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the
 rest in system memory, read over PCIe and much slower, and without the fallback (Linux) the allocation fails with an
 error that names the cache's size, the free memory and what fits. `--agents`' slots have their own check
 (`MK_SLOT_SPILL`).

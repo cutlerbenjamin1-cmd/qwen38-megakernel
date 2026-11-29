@@ -212,8 +212,9 @@ void MKEngine::Impl::mem_mark(const char * tag) {
     mark_alloc = alloc_bytes;
 }
 
-// MK_RESERVE_EARLY: a full device (cudaMemGetInfo's free ~0) means the CUDA sysmem fallback (Windows, WSL2) may have put part of
-// this process's memory in system memory; a stack limit above the one reserved at load means a kernel's frame was reserved late
+// At load end and after the first launch: a full device (cudaMemGetInfo's free ~0) means the CUDA sysmem fallback (Windows,
+// WSL2) may have put part of this process's memory in system memory; a stack limit above the one reserved at load means a
+// kernel's frame was reserved late
 void MKEngine::Impl::vram_check(const char * where) {
     size_t fr = 0, tot = 0, stk = 0;
     CK(cudaMemGetInfo(&fr, &tot));
@@ -403,7 +404,7 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score) {
     if (err_host[0] | err_host[1]) launch_failed();
     launches_seen++;
     if (memlog && launches_seen == 1) mem_mark("first mk_cycle launch");
-    if (reserve_early && launches_seen == 1) vram_check("first mk_cycle launch");
+    if (launches_seen == 1) vram_check("first mk_cycle launch");
     if (profiling && mode == MODE_DECODE) prof_collect(T);
 
 }

@@ -43,7 +43,7 @@ int MKEngine::Impl::pf_cap_eff(bool ring_ck, int kvrc) const {
 }
 
 // pf_init's scratch in bytes at `cap` tokens (ex: MK_EXACT), dalloc's 16-byte pads included: keep in step with pf_init (the
-// loader compares the two after pf_init when MK_RESERVE_EARLY is on)
+// loader compares the two after pf_init)
 size_t MKEngine::Impl::pf_scratch_bytes(int cap, bool ex) {
     bool all_fused = true;
     for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);

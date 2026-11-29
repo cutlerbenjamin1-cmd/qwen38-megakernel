@@ -312,10 +312,9 @@ struct MKEngine::Impl {
     size_t alloc_bytes = 0, mark_alloc = 0, mark_free = 0;
     long launches_seen = 0, pf_runs_seen = 0;
     void mem_mark(const char * tag);
-    // MK_RESERVE_EARLY=1 (loader.cu): the local-memory reservation (stack limit stack_res, mk_cycle's frame) at the context and
-    // the kernels' lazy loads before the KV cache is sized, which is then checked against what is really left (it refuses
-    // with the -c that fits); vram_check warns at load end and after the first launch if the device is full
-    bool reserve_early = false;
+    // (loader.cu) the local-memory reservation (stack limit stack_res, mk_cycle's frame) at the context and the kernels'
+    // lazy loads before the KV cache is sized, which is then checked against what is really left (it refuses with the -c
+    // that fits); vram_check warns at load end and after the first launch if the device is full
     size_t stack_res = 0;
     void vram_check(const char * where);
 
@@ -335,7 +334,7 @@ struct MKEngine::Impl {
 
     // Device buffers come from the default memory pool (stream-ordered allocator, never trimmed): it packs the
     // allocations, where cudaMalloc rounds each one up to whole 2 MiB pages (~0.5 GB over the ~900 weight tensors).
-    // MK_CUDAMALLOC=1: plain cudaMalloc.
+    // A device without memory pools: plain cudaMalloc.
     bool pool_init = false, use_pool = true;
     int cuda_dev = 0;    // the device current at construction (a caller's cudaSetDevice)
     double dalloc_s = 0; // time in dalloc (load report)
@@ -357,10 +356,9 @@ struct MKEngine::Impl {
                     poison_skip.push_back(atol(s));
                 fprintf(stderr, "[mk] MK_POISON=1: device allocations filled with 0xFF bytes (test mode; %zu skipped)\n", poison_skip.size());
             }
-            const char * cm = getenv("MK_CUDAMALLOC");
             int ok = 0;
             cudaDeviceGetAttribute(&ok, cudaDevAttrMemoryPoolsSupported, cuda_dev);
-            use_pool = ok && !(cm && cm[0] == '1');
+            use_pool = ok != 0;
             if (use_pool) {
                 cudaMemPool_t pool;
                 CK(cudaDeviceGetDefaultMemPool(&pool, cuda_dev));
@@ -599,8 +597,8 @@ struct MKEngine::Impl {
     void pf_init();
     int pf_cap_req() const;                   // tokens per prefill chunk as requested (MK_PF_CAP), before pf_init's ring clamp
     int pf_cap_eff(bool ring_ck, int kvrc) const; // after it: what pf_init allocates for (and the fit check counts)
-    void pf_kernel_attrs();                   // the prefill GEMMs' attributes (pf_init; MK_RESERVE_EARLY: before the KV cache too)
-    size_t pf_scratch_bytes(int cap, bool ex); // the device bytes pf_init's scratch takes (MK_RESERVE_EARLY's fit check)
+    void pf_kernel_attrs();                   // the prefill GEMMs' attributes (pf_init; before the KV cache too)
+    size_t pf_scratch_bytes(int cap, bool ex); // the device bytes pf_init's scratch takes (the KV fit check)
 
     // causal attention of the chunk's T queries (positions n ..) over the cache of attention slot `slot` -> y2
     int a2_slots = 0;

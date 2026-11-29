@@ -813,19 +813,18 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                                      " only: rebuild for it (make ARCH=..., build.ps1 -Arch ...; docs/BUILDING.md)");
     }
 #endif
-    // MK_RESERVE_EARLY (default 1; 0: the reservation and kernel loads after the KV cache): the driver reserves local memory
-    // for every thread slot by the stack limit and grows it at the first launch whose frame needs more; set to mk_cycle's
-    // frame (the largest; prefill kernels' <= 40 B) here, before the weights, and kept, it does not come last, where a full
-    // device leaves it to system memory (Windows / WSL2 sysmem fallback)
-    reserve_early = !getenv("MK_RESERVE_EARLY") || atoi(getenv("MK_RESERVE_EARLY")) != 0;
-    if (reserve_early) {
+    // The driver reserves local memory for every thread slot by the stack limit (its default 1 KB per thread: 123 MiB) and
+    // grows it at the first launch whose frame needs more; set to mk_cycle's frame (the largest; prefill kernels' <= 40 B)
+    // here, before the weights, and kept (the kernels' code loads before the KV cache too), it does not come last, where a
+    // full device leaves it to system memory (Windows / WSL2 sysmem fallback)
+    {
         cudaFuncAttributes fa{};
         CK(cudaFuncGetAttributes(&fa, mkl::k_mk_cycle));
         const char * sl = getenv("MK_STACK_LIMIT");
         stack_res = std::max((size_t) fa.localSizeBytes, sl ? (size_t) atol(sl) : (size_t) 0);
         CK(cudaDeviceSetLimit(cudaLimitStackSize, stack_res));
         if (mk_verbose())
-            fprintf(stderr, "[mk] MK_RESERVE_EARLY: stack limit %zu B per thread (mk_cycle's frame %zu B), kernel loads before the KV cache\n",
+            fprintf(stderr, "[mk] stack limit %zu B per thread (mk_cycle's frame %zu B), kernel loads before the KV cache\n",
                     stack_res, (size_t) fa.localSizeBytes);
     }
     upl.start(cuda_dev);
@@ -1172,7 +1171,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // former environment variables (docs/CONFIGURATION.md): only their served forms are in the build
     for (const char * v : {"MK_K1", "MK_K2", "MK_K6", "MK_DATTN", "MK_PF_GLU_MIX", "MK_K8_NT", "MK_ATTN", "MK_ATTN_SPLIT",
                            "MK_ATTN_PV16", "MK_REENC3", "MK_IQ4NL_Q8", "MK_AB_F32", "MK_LOAD_ASYNC", "MK_LOAD_GPURL", "MK_LOAD_RQBG",
-                           "MK_LOAD_POOL"})
+                           "MK_LOAD_POOL", "MK_RESERVE_EARLY", "MK_CUDAMALLOC"})
         if (getenv(v)) fprintf(stderr, "[mk] warning: %s is ignored: only its served form is in the build\n", v);
     {
         // [name, default, largest]: past what a matrix holds the loops stop at its end, so the largest values mean "all"
@@ -1214,7 +1213,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     }
     CK(mkl::wv_deal_init(nsm)); // (every mk_cycle launch that runs a wv phase has nsm blocks)
     hb.ctx = ctx + KV_PAD; // rows per kv head (KV_PAD: the MTP draft rows written past the last admitted position)
-    // the device buffers after the KV cache (MK_RESERVE_EARLY: before it, so that its fit check sees them)
+    // the device buffers, before the KV cache so that its fit check sees them
     auto dev_bufs = [&] {
         hb.apart = dalloc<float>((size_t) NKV * MAX_CH * AR * 256);
         hb.aml = dalloc<float2>((size_t) NKV * MAX_CH * AR);
@@ -1258,8 +1257,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.prof = profiling ? dalloc<unsigned long long>(4096 + 1024 * 128) : nullptr;
         mem_mark("logits, sampling, ctl");
     };
-    size_t free_pre = 0; // (MK_RESERVE_EARLY: the free memory where MK_RESERVE_EARLY=0 sizes the cache, for its auto type)
-    if (reserve_early) {
+    size_t free_pre = 0; // (the free memory before the kernel loads and device buffers: the auto KV type is decided on it)
+    {
         size_t t = 0;
         CK(cudaMemGetInfo(&free_pre, &t));
         // lazy module loading: a kernel's code loads at its first use; mk_cycle's and the prefill kernels' now
@@ -1279,7 +1278,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         // A non-empty MK_KV picks the quantized cache in auto mode too.
         const char * kv_spec = getenv("MK_KV");
         const bool want_kv = kv_spec && kv_spec[0];
-        const bool q8 = kv_mode == 1 || (kv_mode < 0 && (want_kv || rows * HD * 4 + (size_t) 1536 * 1024 * 1024 > (reserve_early ? free_pre : free_b)));
+        const bool q8 = kv_mode == 1 || (kv_mode < 0 && (want_kv || rows * HD * 4 + (size_t) 1536 * 1024 * 1024 > free_pre));
         hb.kvq8 = q8;
         // MK_ATT_I8=1 or 2 (q8 cache, -DMK_ATT_I8=1 builds): int8 Q.K^T in the decode attention of the all-q8 slots, in
         // every kernel (aq_i8_s): exact across draft depths and lanes, not bit-identical to the default fp16 Q (KLD-gated)
@@ -1365,9 +1364,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 vbytes[w] += srows * HD * hb.kvb[w][s] / 8;
                 n4 += hb.kvb[w][s] != 8 || (w == 0 ? hb.kvr[s] : hb.kvrv[s]);
             }
-        size_t fit_b = 0; // (MK_RESERVE_EARLY: the cache's device bytes, rings included, as its fit check counts them)
-        if (reserve_early) {
-            // MK_RESERVE_EARLY: the cache, its MK_KV_WIN rings and what is allocated after them (the prefill scratch, a device
+        size_t fit_b = 0; // (the cache's device bytes, rings included, as its fit check counts them)
+        {
+            // the fit check: the cache, its MK_KV_WIN rings and what is allocated after them (the prefill scratch, a device
             // checkpoint) plus MK_VRAM_MARGIN MiB for what loads later (kernels at the first prefill / launch, the driver)
             // against the device memory left now: under it, refuse with the -c that fits (MK_VRAM_OVERCOMMIT=1: warn, load)
             size_t ring_b = 0, rc = 0;
@@ -1406,7 +1405,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             const long long avail = (long long) fr + (long long) (res > used ? res - used : 0);
             const long long left = avail - (long long) (fit_b + post);
             if (mk_verbose())
-                fprintf(stderr, "[mk] KV fit (MK_RESERVE_EARLY): %.1f MiB free (+ %.1f in the pool), the cache %.1f MiB (rings %.1f), after it "
+                fprintf(stderr, "[mk] KV fit: %.1f MiB free (+ %.1f in the pool), the cache %.1f MiB (rings %.1f), after it "
                                 "%.1f (prefill scratch %.1f): %.1f MiB left, margin %.1f (MK_VRAM_MARGIN)\n",
                         fr / MiB, (avail - (long long) fr) / MiB, fit_b / MiB, ring_b / MiB, post / MiB, scr / MiB, left / MiB, margin / MiB);
             if (left < margin) {
@@ -1496,8 +1495,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                         kvwr - ATT_BUCKET + 1, kvwr, nr, hb.kvwin, hb.kvrc, ring_bytes / 1048576.0);
         }
         const double gb = q8 ? (vbytes[0] + vbytes[1] + 2.0 * rows * (HD / 32) * 2 + ring_bytes) / 1e9 : rows * HD * 4.0 / 1e9;
-        if (reserve_early && alloc_bytes - ab0 != fit_b)
-            fprintf(stderr, "[mk] warning: MK_RESERVE_EARLY's fit check counted %zu bytes for the KV cache, it took %zu: update the check\n",
+        if (alloc_bytes - ab0 != fit_b)
+            fprintf(stderr, "[mk] warning: the KV fit check counted %zu bytes for the KV cache, it took %zu: update the check\n",
                     fit_b, alloc_bytes - ab0);
         // (--agents, MK_AGENTS: this is the engine's own sequence, for the warm-up; slots_open reports the slots' caches)
         const char * agents = getenv("MK_AGENTS");
@@ -1527,7 +1526,6 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         }
     }
     mem_mark("KV cache");
-    if (!reserve_early) dev_bufs();
     if (const char * spec = getenv("MK_KV_EMU_SPEC")) kv_emu_parse(spec);
     {
         int * eh = nullptr;
@@ -1549,14 +1547,6 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     int nb = 0;
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, mkl::k_mk_cycle, NT, SM_TOTAL));
     if (nb < 1) throw std::runtime_error("megakernel does not fit on an SM");
-    // The driver reserves local memory for every thread slot of the device (1,536 per SM x 82 SMs), sized by
-    // the larger of the stack-size limit (default 1 KB per thread = 123 MiB) and the launched kernels' own
-    // (static) frames. No kernel here needs a dynamic stack, so the limit only adds a floor: drop it. (MK_RESERVE_EARLY: set to
-    // mk_cycle's frame at the context and kept.)
-    if (!reserve_early) {
-        const char * sl = getenv("MK_STACK_LIMIT");
-        CK(cudaDeviceSetLimit(cudaLimitStackSize, sl ? (size_t) atol(sl) : 0));
-    }
     if (memlog) {
         mem_mark("mk_cycle attributes");
         cudaFuncAttributes fa{};
@@ -1579,8 +1569,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         auto _ = lc.scope("prefill scratch");
         const size_t ab = alloc_bytes;
         pf_init();
-        if (reserve_early && alloc_bytes - ab != pf_scratch_bytes(hp.cap, exact))
-            fprintf(stderr, "[mk] warning: MK_RESERVE_EARLY's fit check counted %zu bytes for the prefill scratch, pf_init took %zu: update "
+        if (alloc_bytes - ab != pf_scratch_bytes(hp.cap, exact))
+            fprintf(stderr, "[mk] warning: the KV fit check counted %zu bytes for the prefill scratch, pf_init took %zu: update "
                             "pf_scratch_bytes\n", pf_scratch_bytes(hp.cap, exact), alloc_bytes - ab);
     }
     ck_make_plan();
@@ -1602,7 +1592,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     pfx_mtp.reset();
     mtpf.reset();
     if (getenv("MK_WDIGEST")) weights_digest();
-    if (reserve_early) vram_check("load end");
+    vram_check("load end");
     if (mk_verbose()) {
         fprintf(stderr, "[mk] weights %.2f GB on device, %d SMs, ctx %d, n_draft %d\n", wbytes / 1e9, nsm, ctx, ndraft);
     } else {
