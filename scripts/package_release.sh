@@ -31,7 +31,8 @@ FLAGS="$(sed -n 's/^#define MK_BUILD_FLAGS "\(.*\)"/\1/p' build/mk_build_info.h)
 # the text files below are copied from the working tree: each must be the commit's (not edited since, and no untracked
 # or ignored file among them)
 SRC=('server/*.py' scripts/serve.sh scripts/exactness.py scripts/l2_sweep.py docs README.md LICENSE THIRD_PARTY_NOTICES.md
-     requirements.txt draft_vocab_32k.bin qwen38_mk_c.h)
+     requirements.txt draft_vocab_32k.bin)
+SRC+=(qwen38_mk_c.h)
 DIFF="$(git status --porcelain --untracked-files=all --ignored -- "${SRC[@]}")"
 [ -z "$DIFF" ] || { echo "files to package are not the commit's (git status):" >&2; echo "$DIFF" >&2; exit 1; }
 

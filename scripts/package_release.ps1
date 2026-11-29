@@ -37,7 +37,8 @@ if ($commit -ne $head) { throw "the build is of '$commit', HEAD is ${head}: run 
 # the text files below are copied from the working tree: each must be the commit's (not edited since, and no untracked
 # or ignored file among them)
 $src = @("server/*.py", "scripts/serve.bat", "scripts/exactness.py", "scripts/l2_sweep.py", "docs", "README.md", "LICENSE",
-         "THIRD_PARTY_NOTICES.md", "requirements.txt", "draft_vocab_32k.bin", "qwen38_mk_c.h")
+         "THIRD_PARTY_NOTICES.md", "requirements.txt", "draft_vocab_32k.bin")
+$src += "qwen38_mk_c.h"
 $diff = @(git status --porcelain --untracked-files=all --ignored -- @src)
 if ($LASTEXITCODE -ne 0) { throw "git status failed ($LASTEXITCODE)" }
 if ($diff.Count) { $diff | ForEach-Object { Write-Host $_ }; throw "files to package are not the commit's (git status, above)" }
