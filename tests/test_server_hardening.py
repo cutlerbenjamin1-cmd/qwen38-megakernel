@@ -267,6 +267,34 @@ class GateHttpTests(_GateCase):
         self.assertEqual(self.ask(loading, "GET", "/health", [], host=False)[0], 400)
         self.assertEqual(self.ask(loading, "GET", "/health", [])[0], 503)
 
+    def test_with_an_api_key_a_failure_tells_the_client_no_exception_text(self) -> None:
+        # (an exception's text can name a local path: a server other machines reach says only that it failed, its
+        # console line has the text; without a key the client gets the text, as llama-server's e.what())
+        class PathEngine(base._ScriptEngine):
+            def tokenize(self, text, *a):
+                if text == "probe":
+                    raise OSError(2, "No such file or directory", "/home/someone/models/secret.gguf")
+                return super().tokenize(text, *a)
+        hi = [{"role": "user", "content": "hi"}]
+        cases = [("/tokenize", {"content": "probe"}, b"secret.gguf", 500)] + [
+            (path, {**body, "stream": stream}, b"no finite logit", 200 if stream else 500)
+            for path, body in (("/v1/chat/completions", {"messages": hi, "max_tokens": 30}),
+                               ("/v1/messages", {"messages": hi, "max_tokens": 30}),
+                               ("/v1/responses", {"input": "hi", "max_output_tokens": 30})) for stream in (False, True)]
+        for gate in ({"api_key": "k"}, {}):
+            for path, body, secret, status in cases:
+                srv, http_ = self.gated(PathEngine(["a"] * 40, fail_at=3), **gate)
+                err = io.StringIO()
+                with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+                    st, _, out = self.ask(http_, "POST", path, [("x-api-key", "k")], json.dumps(body).encode())
+                self.assertEqual(st, status, (gate, path, body, out[:300]))
+                self.assertIn(secret, err.getvalue().encode(), (gate, path, body))  # (the console has it)
+                if gate:
+                    self.assertNotIn(secret, out, (path, body))
+                    self.assertIn(self.mk.INTERNAL_ERROR.encode(), out, (path, body))
+                else:
+                    self.assertIn(secret, out, (path, body))
+
     def test_an_expect_100_request_is_refused_before_its_body(self) -> None:
         _, http_ = self.gated()
         with socket.create_connection(("127.0.0.1", http_.port), timeout=10) as s:

@@ -58,6 +58,17 @@ def with_trace(e):
     return f"{e!r}\n{traceback.format_exc().rstrip()}"
 
 
+INTERNAL_ERROR = "internal error, see the server's console"  # (failure_text with an API key set)
+
+
+def failure_text(server, e):
+    """what a client is told of an unexpected failure (a 500, or a stream's error event once it has started): the
+    exception's text, or with an API key set (a server other machines reach) INTERNAL_ERROR, as an exception's text can
+    name a local path. The console line has it in full (with_trace)"""
+    gate = getattr(server, "gate", None)
+    return INTERNAL_ERROR if gate is not None and gate.api_key else str(e)
+
+
 def fix_surrogates(raw, body):
     """(body, n): the parsed body with each lone UTF-16 surrogate in its keys and strings replaced by U+FFFD (a pair
     is one character by then, untouched), as a JS client's own UTF-8 encoder would (they cut strings inside a pair):
@@ -346,7 +357,7 @@ def make_handler(srv):
                 except Exception as e:  # (answered, not a dropped connection)
                     log(f"{path} error:", with_trace(e))
                     try:
-                        self._error(500, str(e), anth)
+                        self._error(500, failure_text(self.server, e), anth)
                     except Exception:
                         pass
                 return
@@ -366,7 +377,7 @@ def make_handler(srv):
                 else:
                     log(f"#{rid} error:", with_trace(e))
                     try:
-                        self._error(500, str(e), anth)
+                        self._error(500, failure_text(self.server, e), anth)
                     except Exception:
                         pass
                 CON.event("end", rid, how="refused" if bad else "error")
@@ -418,7 +429,7 @@ def make_handler(srv):
                         self.close_connection = True
                     else:
                         try:
-                            self._error(500, str(e), anth)
+                            self._error(500, failure_text(self.server, e), anth)
                         except Exception:
                             pass
                 finally:
@@ -667,7 +678,8 @@ def make_handler(srv):
                 bad = isinstance(e, BadRequest)
                 log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
                 event("error", {"type": "error", "error": {"type": "invalid_request_error" if bad else "api_error",
-                                                         "message": str(e)}}, last=True)
+                                                         "message": str(e) if bad else failure_text(self.server, e)}},
+                      last=True)
                 return
             start()
             close()
@@ -848,7 +860,8 @@ def make_handler(srv):
                 bad = isinstance(e, BadRequest)
                 log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
                 event({"type": "response.failed", "response": response("failed", error={
-                    "code": "invalid_prompt" if bad else "server_error", "message": str(e)})}, last=True)
+                    "code": "invalid_prompt" if bad else "server_error",
+                    "message": str(e) if bad else failure_text(self.server, e)})}, last=True)
                 return
             finally:
                 srv.on_progress = None
@@ -932,7 +945,8 @@ def make_handler(srv):
                 # the status (200) and part of the reply are out: the error is the stream's last event, OpenAI style
                 bad = isinstance(e, BadRequest)
                 log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
-                err = {"message": str(e), "type": "invalid_request_error" if bad else "server_error", "code": 400 if bad else 500}
+                err = {"message": str(e) if bad else failure_text(self.server, e),
+                       "type": "invalid_request_error" if bad else "server_error", "code": 400 if bad else 500}
                 send(b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\n")
                 send(b"data: [DONE]\n\n", last=True)
                 return
