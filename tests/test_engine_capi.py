@@ -219,7 +219,18 @@ class EngineSignatureTests(unittest.TestCase):
         double, long long) has its argtypes"""
         sigs, path = c_signatures(), ROOT / "scripts" / "capi_checks.py"
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        ns = {"ctypes": ctypes, "vp": ctypes.c_void_p, "ip": ctypes.POINTER(ctypes.c_int)}
+        ns = {"ctypes": ctypes}
+        for node in ast.walk(tree):  # (the file's names for ctypes types: vp, ip = ctypes.c_void_p, ...)
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                t, v = node.targets[0], node.value
+                for n, e in (zip(t.elts, v.elts) if isinstance(t, ast.Tuple) and isinstance(v, ast.Tuple) else [(t, v)]):
+                    if isinstance(n, ast.Name) and isinstance(e, (ast.Attribute, ast.Call)) and "ctypes." in ast.unparse(e):
+                        try:  # (only expressions of ctypes and those names: a type, kept)
+                            val = eval(compile(ast.Expression(e), str(path), "eval"), {"__builtins__": {}}, ns)  # noqa: S307
+                        except Exception:
+                            continue
+                        if isinstance(val, type):
+                            ns[n.id] = val
         decl, called = {}, set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr.startswith("mk_"):
