@@ -20,6 +20,7 @@
 #endif
 #include <vector>
 
+#include "env_num.h"
 #include "llama.h"
 #include "logit_stats.h"
 #include "qwen38_mk.h"
@@ -317,7 +318,7 @@ static int run(int argc, char ** argv) {
             if (t.joinable()) t.join();
         }
     } vj;
-    if (getenv("MK_VOCAB_SERIAL") && atoi(getenv("MK_VOCAB_SERIAL")) != 0) load_vocab();
+    if (mkenv::env_int("MK_VOCAB_SERIAL", 0) != 0) load_vocab();
     else vj.t = std::thread(load_vocab);
     const llama_vocab * vocab = nullptr;
     auto need_vocab = [&] {

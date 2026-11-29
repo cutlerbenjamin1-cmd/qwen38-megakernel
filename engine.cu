@@ -212,8 +212,9 @@ void MKEngine::Impl::mem_mark(const char * tag) {
     mark_alloc = alloc_bytes;
 }
 
-// MK_RESERVE_EARLY: a full device (cudaMemGetInfo's free ~0) means the CUDA sysmem fallback (Windows, WSL2) may have put part of
-// this process's memory in system memory; a stack limit above the one reserved at load means a kernel's frame was reserved late
+// At load end and after the first launch: a full device (cudaMemGetInfo's free ~0) means the CUDA sysmem fallback (Windows,
+// WSL2) may have put part of this process's memory in system memory; a stack limit above the one reserved at load means a
+// kernel's frame was reserved late
 void MKEngine::Impl::vram_check(const char * where) {
     size_t fr = 0, tot = 0, stk = 0;
     CK(cudaMemGetInfo(&fr, &tot));
@@ -403,7 +404,7 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score) {
     if (err_host[0] | err_host[1]) launch_failed();
     launches_seen++;
     if (memlog && launches_seen == 1) mem_mark("first mk_cycle launch");
-    if (reserve_early && launches_seen == 1) vram_check("first mk_cycle launch");
+    if (launches_seen == 1) vram_check("first mk_cycle launch");
     if (profiling && mode == MODE_DECODE) prof_collect(T);
 
 }
@@ -475,8 +476,8 @@ static long g_sub_n[MAXD + 1][PH_COUNT];
 void MKEngine::Impl::prof_collect(int T) {
     std::vector<unsigned long long> pr(4096 + 1024 * 128);
     CK(cudaMemcpy(pr.data(), hb.prof, pr.size() * 8, cudaMemcpyDeviceToHost));
-    static const long dump_at = getenv("MK_PROF_DUMP") ? atol(getenv("MK_PROF_DUMP")) : 0;
-    static const long dump_n = getenv("MK_PROF_DUMP_N") ? std::max(1L, atol(getenv("MK_PROF_DUMP_N"))) : 1;
+    static const long dump_at = (long) mkenv::env_ll("MK_PROF_DUMP", 0, LONG_MIN, LONG_MAX);
+    static const long dump_n = std::max(1L, (long) mkenv::env_ll("MK_PROF_DUMP_N", 1, LONG_MIN, LONG_MAX));
     if (dump_at > 0 && launches_seen >= dump_at && launches_seen < dump_at + dump_n)
         prof_dump(pr, launches_seen, T, nsm, dump_n > 1);
     unsigned long long prev = pr[0] >> 8;
@@ -581,7 +582,7 @@ void MKEngine::Impl::print_profile() {
 
 void MKEngine::Impl::gsync_bench_host(int N) {
     bar_live = false; // (these launches zero the barrier words themselves and leave no BAR_BASE)
-    const int reps = getenv("MK_GSB_REPS") ? std::max(3, atoi(getenv("MK_GSB_REPS"))) : 15;
+    const int reps = std::max(3, mkenv::env_int("MK_GSB_REPS", 15));
     mkl::st_warm(nsm * 4, (unsigned long long) 1500 * 1000000ull);
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
@@ -626,8 +627,8 @@ void MKEngine::Impl::gsync_bench_host(int N) {
 
 void MKEngine::Impl::bench() {
     bar_live = false; // (these launches zero the barrier words themselves and leave no BAR_BASE)
-    if (const char * g = getenv("MK_GSB")) {
-        gsync_bench_host(std::max(1, atoi(g)));
+    if (const auto g = mkenv::opt_int("MK_GSB")) {
+        gsync_bench_host(std::max(1, *g));
         return;
     }
     const char * names[3] = {"ffn_gu", "ffn_down", "dn_proj"};
@@ -1129,7 +1130,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     const std::vector<int> feed(seq.begin() + n0, seq.end());
     c.mtp_valid = std::min(c.mtp_valid, n0);
     size_t i = 0;
-    bool end_save = !p_->exact; // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part
+    bool end_save = !p_->exact; // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part or ends it
     { // prefill_progress: this call's batched part (an empty range while it is set: total 0)
         const int to = rows_only ? n0 + (int) feed.size() : batched && feed.size() >= 2 ? n0 + (int) feed.size() - 1 : n0;
         p_->pf_to.store(n0);
@@ -1209,6 +1210,10 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         i = head.size();
         c.dn_c = hend;
         c.mtp_valid = c.dn_c;
+        // a ck_exact at the batched part's end (a slot prompt's last chunk asks for end - 1) is saved there: the end save
+        // one position later would take a second slot for the same prompt (with too few staging slots it was not saved,
+        // and the end save stays)
+        if (end_save && ck_exact == hend && p_->ck_find(hend) >= 0) end_save = false;
     }
     if (rows_only) { // (the next chunk continues from here: its prefill reads the control block back)
         c.n = c.dn_c;

@@ -87,9 +87,9 @@ inline size_t wv_relayout(int type, int N, int K, int rb, const uint8_t * w, con
     return meta_n;
 }
 
-// ---- device re-layout (MK_LOAD_GPURL, default 1): the same permutation on the GPU, from the bytes as uploaded ---------
+// ---- device re-layout (the loader's default): the same permutation on the GPU, from the bytes as uploaded ------------
 // The loader uploads a matrix in its pre-wv layout into a staging buffer and one of wv_dev.cuh's kernels writes the wv layout into
-// the matrix's own buffer (exact: the same bytes as wv_relayout; checked against the host path by MK_WDIGEST).
+// the matrix's own buffer (exact: the same bytes as wv_relayout; tests/test_quant_layouts.py checks the kernels against it).
 // - fragment-major types (wv_fm: IQ4_XS, Q4_K / Q5_K) move whole 8-byte words: their gather table is made by
 //   running wv_relayout itself on a probe of 16 rows whose words hold their own (row, word) positions (wv_probe), so this
 //   path follows any change of the host code;

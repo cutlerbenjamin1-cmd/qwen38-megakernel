@@ -340,7 +340,7 @@ Read by the server only (there is no option for them):
 | `MK_MAX_VIDEO_FRAMES` | `256` | video frames per request, all of its videos (128 s at 2 fps) |
 | `MK_PF_MIX` | `256` | `--agents`: rows of a waiting prompt fed right before each decode cycle of the decoding slots (`mk_slot_prefill`, then `mk_slots_step`: separate launches), so they keep decoding while a long prompt is read; `0`: `MK_PF_CHUNK` tokens between the cycles. With `MK_EXACT` (the `--agents` default) a chunk before the prompt's last ends on the 32-token scan grid (up to 31 tokens off this budget), a last chunk of 32 tokens or fewer joins the one before (so the prompt keeps its checkpoint), and the chunking changes no reply |
 | `MK_PF_CHUNK` | `512` | `--agents` with `MK_PF_MIX=0`: prompt tokens fed between two decode cycles (`0`: the whole prompt, the other slots wait); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX` |
-| `MK_PF_SOLO` | `0` | `--agents`: prompt tokens fed per call while no slot decodes (`0`: the whole prompt); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX` |
+| `MK_PF_SOLO` | `0` | `--agents`: prompt tokens fed per call while no slot decodes (`0`: the whole prompt); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX`. With `-v` the server names it at start (`[mk] slot prefill chunk: 100 tokens (MK_PF_SOLO 100)`) |
 | `MK_IMAGE_MAX_PIXELS` | `100000000` | largest image or video frame in pixels, checked from the file header before decoding; also read by the vision library. The server reads it only with `--mmproj` |
 
 `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`, `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_MAX_VIDEO_FRAMES` and
@@ -358,6 +358,10 @@ llama-server's `LLAMA_ARG_*` variables are not read.
 Read by the engine library (server) and the CLI when the model loads, unless said otherwise. Each row shows the values
 the code checks: `0` turns a default-on switch off, `1` turns a default-off one on, and "set" means any value turns it
 on (even `0`). The measurement and test switches are in [their own section](#measurement-test-and-debug-switches).
+A numeric value is read strictly: an integer is an optional sign and decimal digits, a number (seconds, MiB) a decimal
+number that is finite, each with any blanks around it (a Windows `set X=60 ` keeps the trailing blank), and an empty
+value is the default. Anything else (`O60`, `2048x`, `1.5` for an integer, `inf`) stops the load, or the call that reads
+the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: expected an integer`.
 
 ### KV cache
 
@@ -417,7 +421,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
-| `MK_PF_CAP` | `2048`; the launchers use `1024` above 96k context, `serve.bat` `512` above 240k with your own `MK_KV` | tokens per prefill chunk, 128-2048 in steps of 128. The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load | same with exact reuse; not checked without | served |
+| `MK_PF_CAP` | `2048`; the launchers use `1024` above 96k context, `serve.bat` `512` above 240k with your own `MK_KV` | tokens per prefill chunk, 128-2048 in steps of 128. The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load. With `MK_VERBOSE` the load names the chunk it runs and the one asked for (`[mk] prefill chunk: 1280 tokens (MK_PF_CAP 2048)`) | same with exact reuse; not checked without | served |
 | `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `0` fp16 tensor cores. Another value stops the load (one Q scale per row, measured at +5% in the kernel with 1.6 times the Q rounding noise, is not in the build) | changes | served (`1`) |
 | `MK_PREFILL` | batched | `mk`: prompts go through the decode megakernel instead of the batched prefill kernels; slower even at 42 tokens (460 vs 404 ms) | changes | earlier path (upstream's) |
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
@@ -440,30 +444,23 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_STORE_CHUNK_MIB` | `32` | chunk size of the host store that holds parked conversations and side requests: pinned chunks allocated on first use and reused | - | option |
-| `MK_CUDAMALLOC` | `0` | `1`: one `cudaMalloc` per buffer instead of the stream-ordered memory pool, which packs the allocations (cudaMalloc rounds each to 2 MiB pages: ~0.5 GB over the ~900 weight tensors) | same | earlier path |
-| `MK_STACK_LIMIT` | `0` | the CUDA per-thread stack limit in bytes. The driver reserves local memory for every thread slot (1,536 per SM) by the larger of this and the kernels' own frames: on an RTX 3090 the megakernel's 720-byte frame (736 in the deep-pass build) reserves ~86 MiB, the driver's 1 KB default would reserve ~123 MiB | - | earlier path |
-| `MK_RESERVE_EARLY` | `1` | `0`: the stack limit, the kernels' code and the device buffers come after the KV cache, with no fit check or full-device report. `1` (default): device memory placement for a nearly full GPU. The stack limit is set to the megakernel's frame right after the CUDA context is made (before the weights; `MK_STACK_LIMIT` raises it) and kept, and the kernels' code (loaded on first use) loads before the KV cache, so neither is placed last. The KV cache is then checked against the free memory: its bytes plus the RoPE table, the prefill scratch and `MK_VRAM_MARGIN` must fit, else the load stops with the `-c` that fits. At load end and after the first launch a full device is reported (the CUDA sysmem fallback of Windows / WSL2 then keeps part of the process in system memory: slower decode that varies per process) | same | option |
-| `MK_VRAM_MARGIN` | `384` | MiB that `MK_RESERVE_EARLY`'s KV fit check keeps free past what it counts: the memory pool's overshoot (~100 MiB at a full cache) and the free figure's movement with the desktop's own use (up to ~150 MiB between processes on WSL2) | same | option |
-| `MK_VRAM_OVERCOMMIT` | `0` | `1`: `MK_RESERVE_EARLY`'s fit check warns instead of stopping the load | same | option |
+| `MK_STACK_LIMIT` | `0` | a CUDA per-thread stack limit in bytes above the megakernel's frame. For a nearly full GPU the engine sets the limit to the larger of the two right after the CUDA context is made (before the weights) and keeps it, and loads the kernels' code (loaded on first use) before the KV cache, so neither is placed last. The driver reserves local memory for every thread slot (1,536 per SM) by the larger of the limit and the kernels' own frames: on an RTX 3090 the megakernel's 720-byte frame (736 in the deep-pass build) reserves ~86 MiB, the driver's 1 KB default would reserve ~123 MiB | - | option |
+| `MK_VRAM_MARGIN` | `384` | MiB that the KV fit check keeps free past what it counts. Before the KV cache is allocated it is checked against the free device memory: its bytes plus the RoPE table, the prefill scratch and this margin must fit, else the load stops with the `-c` that fits; at load end and after the first launch a full device is reported (the CUDA sysmem fallback of Windows / WSL2 then keeps part of the process in system memory: slower decode that varies per process). The margin covers the memory pool's overshoot (~100 MiB at a full cache) and the free figure's movement with the desktop's own use (up to ~150 MiB between processes on WSL2) | same | option |
+| `MK_VRAM_OVERCOMMIT` | `0` | `1`: the KV fit check warns instead of stopping the load | same | option |
 | `MK_EMBD_DEVICE` | `0` | `1`: token_embd in device memory (+0.72 GB of VRAM) instead of mapped pinned host memory, whose rows the kernels fetch over PCIe (no measurable time difference) | not checked (the same rows) | debug |
 
 ### Model load
 
-The first six only change how the load runs: the weights on the device are the same bytes (a weight digest compared
-them). With them the CLI loads in 11.9 s cold / 7.4-8.3 s warm (59.7 / 32.4 s without), and the server is ready in
-8.5 / 12.2 s (30.1 / 59.7 s without). The next three are earlier weight formats, kept for A/B.
+The first two only change how the load runs: the weights on the device are the same bytes (a weight digest compared
+them). With them and the load's built-in threads and device work (the weight uploads on a worker thread, the wide-verify
+re-layout on the GPU, the MTP layer's re-quantization in the background, a pool of row workers) the CLI loads in 11.9 s
+cold / 7.4-8.3 s warm (59.7 / 32.4 s without all of them), and the server is ready in 8.5 / 12.2 s (30.1 / 59.7 s
+without).
 
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_LOAD_IO` | `8` | read-ahead threads over the GGUF, at most 3 GiB ahead (`0`: off) | same | served |
-| `MK_LOAD_ASYNC` | `1` | `0`: weight uploads on the loading thread instead of a worker thread | same | earlier path |
-| `MK_LOAD_GPURL` | `1` | `0`: the wide-verify weight re-layout on the CPU instead of the GPU | same | earlier path |
-| `MK_LOAD_PINBG` | `1` | `0`: token_embd's pinned host table allocated in turn instead of on a helper thread | same | earlier path |
-| `MK_LOAD_RQBG` | `1` | `0`: the MTP layer's Q4_K re-quantization in turn instead of in the background | same | earlier path |
-| `MK_LOAD_POOL` | `1` | `0`: no pool of row-worker threads (the pool gains nothing measurable) | same | option |
-| `MK_IQ4NL_Q8` | unset | set: IQ4_NL tensors converted to Q8_0 at load (the same arithmetic as native IQ4_NL) | same | earlier path |
-| `MK_REENC3` | `0` | `1`: Q3_K and IQ3_S re-encoded to Q6_K at load (bit-identical to the native kernels) | same | earlier path |
-| `MK_AB_F32` | unset | set: the Q8_0 DeltaNet alpha / beta weights folded into fp32 rows at load (+66 MiB) instead of int8 rows formed on the fly | same | earlier path |
+| `MK_LOAD_PINBG` | `1` | `0`: token_embd's pinned host table allocated in turn instead of on a helper thread (kept for an A/B of the load time: the helper's pin may hold up the loading thread's device allocations) | same | earlier path |
 | `MK_VOCAB_SERIAL` | `0` | CLI: `1` loads the tokenizer before the engine instead of next to it | - | debug |
 | `MK_VERBOSE` | unset (the CLI: on) | set, and not `0`: the load's details on stderr (its steps and times, the weight layouts, the KV fit, libllama's vocabulary log) and the other engine notes; otherwise its warnings, errors, the KV cache line and a load summary (`[mk] loaded in 5.3 s: weights 16.82 GB on the GPU, 82 SMs`). The server's `-v` sets it | - | option |
 | `MK_STATE_WARM_MS` | `1000` | CLI `--state-dir`: GPU warm-up in ms before decoding from a restored state file (`0`: off). Decode right after a 38k restore: 117 / 166 tok/s without, 168 / 168 with | same | served |
@@ -479,8 +476,8 @@ them). With them the CLI loads in 11.9 s cold / 7.4-8.3 s warm (59.7 / 32.4 s wi
 
 ### Former environment variables
 
-These switches selected earlier forms of a kernel; only the served form is in the source. The engine ignores them and
-warns at load when one is set.
+These switches selected earlier forms of a kernel or of the model load; only the served form is in the source. The
+engine ignores them and warns at load when one is set.
 
 | Former variable | Built in | What it selected | Output against the removed form |
 |---|---|---|---|
@@ -497,6 +494,15 @@ warns at load when one is set.
 | `MK_ATTN_PV16` | `1` | `0`: the prefill attention's P V accumulated in fp32 instead of fp16 per tile (fp16 runs the tensor cores at full rate; no measurable KLD change) | changes |
 | `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0) | same |
 | `MK_PFX` bit `256` | clear | `pk_attn2_comb` (the prefill attention's split merge) with 12 rows per warp instead of one row per warp: 45.8 vs 8.6 us per attention layer | same |
+| `MK_REENC3` | Q3_K and IQ3_S in their own layouts ([ENGINE.md](ENGINE.md#the-gguf)) | `1`: Q3_K and IQ3_S re-encoded to Q6_K at load, which also let a Q3_K / IQ3_S `output.weight` through the head's type check (Q6_K or Q8_0) | same |
+| `MK_IQ4NL_Q8` | IQ4_NL in its own layout | set: IQ4_NL tensors re-encoded to Q8_0 at load (the same values at 1.9x the bytes) | same |
+| `MK_AB_F32` | Q8_0 DeltaNet alpha / beta weights as int8 rows, the norm weight applied on the fly | set: those weights folded into fp32 rows at load (+66 MiB) | same |
+| `MK_LOAD_ASYNC` | `1` | `0`: weight uploads on the loading thread instead of a worker thread | same |
+| `MK_LOAD_GPURL` | `1` | `0`: the wide-verify weight re-layout on the CPU instead of the GPU (the loader still makes it on the CPU for a matrix the GPU path does not take) | same |
+| `MK_LOAD_RQBG` | `1` | `0`: the MTP layer's Q4_K re-quantization in turn instead of in the background | same |
+| `MK_LOAD_POOL` | `1` | `0`: no pool of row-worker threads (the pool gains nothing measurable) | same |
+| `MK_RESERVE_EARLY` | `1` | `0`: the stack limit, the kernels' code and the device buffers after the KV cache, with no KV fit check or full-device report (`MK_VRAM_OVERCOMMIT=1` loads past the check) | same |
+| `MK_CUDAMALLOC` | `0`: device buffers from the stream-ordered memory pool (plain `cudaMalloc` on a device without memory pools) | `1`: one `cudaMalloc` per buffer, which rounds each to 2 MiB pages (~0.5 GB more over the ~900 weight tensors) | same |
 
 ## Compile-time flags
 
@@ -659,7 +665,8 @@ logging, timing or the load path: names starting with `MK_STATE`, `MK_POLICY`, `
 `MK_MEMLOG`, `MK_LOADLOG`, `MK_LOAD_`, `MK_WDIGEST`, `MK_WATCHDOG`, `MK_CK_SLOTS`, `MK_STACK_LIMIT`,
 `MK_RESERVE_EARLY`, `MK_VRAM_`, `MK_GSB`, `MK_PF_PROFILE`, `MK_PF_GAPS`, `MK_PF_SYNC`, `MK_CK_DEVICE`, `MK_STORE_`,
 `MK_SLOT_RESERVE`, `MK_CUDAMALLOC`, `MK_VERBOSE`, `MK_AGENTS`, and the former `MK_K1`, `MK_K2`, `MK_K6`, `MK_DATTN`,
-`MK_PF_GLU_MIX`, `MK_K8_NT`, `MK_ATTN`, `MK_ATTN_SPLIT`, `MK_ATTN_PV16`; nor any variable whose name marks a secret
+`MK_PF_GLU_MIX`, `MK_K8_NT`, `MK_ATTN`, `MK_ATTN_SPLIT`, `MK_ATTN_PV16`, `MK_REENC3`, `MK_IQ4NL_Q8`, `MK_AB_F32`; nor any
+variable whose name marks a secret
 (`KEY`, `TOKEN`, `SECRET`, `PASS` or `PASSWORD` as one of the `_`-separated words of its name, as `MK_API_KEY` and
 `MK_CLIENT_KEY`: the key is stored in the file in clear text). Any other change saves a new file instead of restoring a
 stale one. A file is on the disk before it takes its name (on Linux readable by its owner only: `0600`, a new directory

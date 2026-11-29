@@ -31,8 +31,8 @@ inline void a2_plan(int T, int n0, int slots, size_t part_floats, int & nfull, i
 // MK_PF_CAP: tokens per prefill chunk (multiple of 128); scratch 0.25 MB per token (MK_EXACT, every gate / up pair fused)
 // to 0.32 MB (a pair not fused): pf_scratch_bytes
 int MKEngine::Impl::pf_cap_req() const {
-    const char * e = getenv("MK_PF_CAP");
-    return e ? std::max(128, std::min(2048, atoi(e) / 128 * 128)) : 2048;
+    const std::optional<int> e = mkenv::opt_int("MK_PF_CAP");
+    return e ? std::max(128, std::min(2048, *e / 128 * 128)) : 2048;
 }
 
 // the chunk pf_init allocates for: pf_cap_req, but no longer than the KV window rings (kvrc rows) when MK_EXACT checkpoints
@@ -43,11 +43,11 @@ int MKEngine::Impl::pf_cap_eff(bool ring_ck, int kvrc) const {
 }
 
 // pf_init's scratch in bytes at `cap` tokens (ex: MK_EXACT), dalloc's 16-byte pads included: keep in step with pf_init (the
-// loader compares the two after pf_init when MK_RESERVE_EARLY is on)
+// loader compares the two after pf_init)
 size_t MKEngine::Impl::pf_scratch_bytes(int cap, bool ex) {
     bool all_fused = true;
     for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);
-    const bool y1full = getenv("MK_PF_Y1") && atoi(getenv("MK_PF_Y1")) == 1;
+    const bool y1full = mkenv::env_int("MK_PF_Y1", 0) == 1;
     const size_t c = cap;
     return c * D * 4 * 2 + c * 4 + c * 2 * D * 2 + c * FF * 2 + c * (all_fused ? QG : FF) * 4 +
            c * (ex && all_fused && !y1full ? VD : FF) * 4 + c * VD * 4 + c * QKV * 2 + c * 2 * NVH * 4 + (size_t) 8 * c * 2 * NVH * 4 +
@@ -83,11 +83,12 @@ void MKEngine::Impl::pf_kernel_attrs() {
 void MKEngine::Impl::pf_init() {
     if (pf_ready) return;
     const int req = pf_cap_req(), cap = pf_cap_eff(ring_bytes_ck > 0, hb.kvrc);
-    if (const char * e = getenv("MK_PF_CAP"); e && atoi(e) != req)
-        fprintf(stderr, "[mk] MK_PF_CAP %s -> %d (a multiple of 128, 128 .. 2048)\n", e, req);
+    if (const auto e = mkenv::opt_int("MK_PF_CAP"); e && *e != req)
+        fprintf(stderr, "[mk] MK_PF_CAP %d -> %d (a multiple of 128, 128 .. 2048)\n", *e, req);
     if (cap != req)
         fprintf(stderr, "[mk] MK_PF_CAP %d -> %d: MK_EXACT checkpoints keep the KV window rings, %d rows (MK_KV_WIN=%d), and a "
                         "prefill chunk must not wrap them\n", req, cap, hb.kvrc, hb.kvwin);
+    if (mk_verbose()) fprintf(stderr, "[mk] prefill chunk: %d tokens (MK_PF_CAP %d)\n", cap, req);
     hp.cap = cap;
     mem_mark("before prefill scratch");
     hp.x = dalloc<float>((size_t) cap * D);
@@ -104,7 +105,7 @@ void MKEngine::Impl::pf_init() {
     // mode: its capacity bounds the split count, i.e. the numerics, so it stays FF there). In MK_EXACT mode with every
     // gate / up pair fused (same-type or V2 mixed), y1's other users need VD floats per token (DeltaNet z; attention
     // k / v, 2 KVD; EXA partials, whose split is numerically free): 45 KB less per token. MK_PF_Y1=1: always FF.
-    const bool y1full = getenv("MK_PF_Y1") && atoi(getenv("MK_PF_Y1")) == 1;
+    const bool y1full = mkenv::env_int("MK_PF_Y1", 0) == 1;
     y1_floats = (size_t) cap * (exact && all_fused && !y1full ? VD : FF);
     hp.y1 = dalloc<float>(y1_floats);
     hp.y2 = dalloc<float>((size_t) cap * VD);
@@ -121,8 +122,8 @@ void MKEngine::Impl::pf_init() {
     mem_mark("prefill scratch");
     CK(mkl::set_cP(&hp, sizeof(PBufs)));
     pf_kernel_attrs();
-    if (const char * e = getenv("MK_PF_BN")) { // force one GEMM token tile (tuning / tests); 0 = by prompt size
-        pf_bn_force = atoi(e);
+    if (const auto e = mkenv::opt_int("MK_PF_BN")) { // force one GEMM token tile (tuning / tests); 0 = by prompt size
+        pf_bn_force = *e;
         if (pf_bn_force != 0 && pf_bn_force != 32 && pf_bn_force != 64 && pf_bn_force != 128)
             throw std::runtime_error("MK_PF_BN: 0, 32, 64 or 128");
     }
@@ -150,15 +151,15 @@ void MKEngine::Impl::pf_init() {
     // attention kernels run unsplit (one online softmax per row over absolute tiles)
     if (exact) {
         attn_split = false;
-        if (const char * e = getenv("MK_EXACT_SEG")) ex_segt = std::max(1, atoi(e) / A2_K);
-        if (const char * e = getenv("MK_EXACT_SPLIT")) ex_split = atoi(e) != 0;
+        if (const auto e = mkenv::opt_int("MK_EXACT_SEG")) ex_segt = std::max(1, *e / A2_K);
+        if (const auto e = mkenv::opt_int("MK_EXACT_SPLIT")) ex_split = *e != 0;
         mkl::pk_attn9_exa_attr();
     }
     // MK_PFX (bits, each a non-default launch order): 1 pf_fork off, 4 pk_ab2 after the DN in-projection join (not
     // before it), 8 attention k on pf_s2 and v on pf_s3 next to q (not k then q on stream 0, v on pf_s2); other bits are
     // ignored (the kernels they selected are not in the build)
     if (const char * e = getenv("MK_PFX")) {
-        pfx_bits = atoi(e);
+        pfx_bits = (int) mkenv::parse_int("MK_PFX", e, INT_MIN, INT_MAX).value_or(0);
         if (pfx_bits & ~(1 | 4 | 8)) fprintf(stderr, "[mk] warning: MK_PFX=%s: only bits 1, 4 and 8 are read\n", e);
         pfx_bits &= 1 | 4 | 8;
     }
@@ -175,8 +176,8 @@ void MKEngine::Impl::pf_init() {
         CK(cudaStreamCreateWithFlags(&pf_s3, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&pf_e2, cudaEventDisableTiming));
     }
-    if (const char * e = getenv("MK_PF_SYNC")) pf_sync = atoi(e) != 0;
-    if (const char * e = getenv("MK_PF_GAPS")) pf_gaps = atoi(e) != 0;
+    if (const auto e = mkenv::opt_int("MK_PF_SYNC")) pf_sync = *e != 0;
+    if (const auto e = mkenv::opt_int("MK_PF_GAPS")) pf_gaps = *e != 0;
     for (cudaEvent_t & e : pf_cev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     mem_mark("prefill kernel attributes");
     pf_ready = true;

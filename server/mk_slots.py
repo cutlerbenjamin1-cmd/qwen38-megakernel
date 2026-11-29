@@ -7,9 +7,10 @@ import threading
 import time
 import traceback
 
+import mk_log
 from mk_errors import ContextOverflow, PrefillCancelled
 from mk_limits import env_int
-from mk_log import log
+from mk_log import CON, log
 
 
 class FifoLock:
@@ -217,6 +218,9 @@ class SlotScheduler:
         self.mix = env_int("MK_PF_MIX", 256, 0)
         self.chunk = env_int("MK_PF_CHUNK", 512, 0)
         self.solo = env_int("MK_PF_SOLO", 0, 0)
+        if mk_log.VERBOSE:  # (tokens per call while no slot decodes, in the form of the engine's line for MK_PF_CAP)
+            CON.line(f"[mk] slot prefill chunk: {self.solo} tokens (MK_PF_SOLO {self.solo}"
+                     f"{': the whole prompt in one call' if not self.solo else ''})")
         self.watch = getattr(eng, "cancel_when", None)
         self.cv = threading.Condition()
         self.pending = collections.deque()  # jobs waiting for a slot (under cv)

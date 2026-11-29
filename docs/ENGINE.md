@@ -152,8 +152,8 @@ the MTP block, the prefill `gemm` for all), so every projection of the trunk and
 | Q4_K, Q5_K | the main-pass matrices re-laid-out at load into fragment-ordered tiles (values unchanged); the MTP block's as stored (Q5_K re-quantised to Q4_K) |
 | Q6_K, Q8_0 | re-laid-out at load (values unchanged) |
 | IQ4_XS | re-laid-out at load in pairs of 256-weight blocks, 272 B per pair (both block headers, then each block's index bytes in Q4_K order); 4-bit indices mapped to int8 weights with `__byte_perm` |
-| Q3_K, IQ3_S | re-laid-out at load (values + scales streams, 114 / 112 B per 256 weights); the GEMV and the prefill GEMM feed exactly the integers and scales of the Q6_K re-encode they replace (`MK_REENC3=1`): bit-identical results at ~0.54x the bytes |
-| IQ4_NL | re-laid-out at load into 144-byte blocks of 256 weights (the eight fp16 scales, then the index bytes); bit-identical to the Q8_0 re-encode it replaces (`MK_IQ4NL_Q8=1`) at 0.53x the bytes |
+| Q3_K, IQ3_S | re-laid-out at load (values + scales streams, 114 / 112 B per 256 weights); the GEMV and the prefill GEMM feed exactly the integers and scales of a Q6_K re-encode of the same values: bit-identical results at ~0.54x its bytes |
+| IQ4_NL | re-laid-out at load into 144-byte blocks of 256 weights (the eight fp16 scales, then the index bytes); bit-identical to a Q8_0 re-encode of the same values at 0.53x its bytes |
 | Q4_0 | re-encoded to Q8_0 at load (the same values, ~1.9x the bytes in VRAM), then read as Q8_0; in the MTP block re-quantized to Q4_K (below) |
 
 `token_embd` can be Q4_K, Q6_K or Q8_0: it stays in mapped pinned host memory (not in VRAM) as stored, and each lookup
@@ -161,9 +161,9 @@ the MTP block, the prefill `gemm` for all), so every projection of the trunk and
 way ggml does. `output` can be Q6_K or Q8_0 (Q8_0: ~0.3 GB more VRAM; lm_head and the draft head switch on the type
 around the row reader). Q8_0 `ssm_alpha` /
 `ssm_beta` (UD) stay int8 with their block scales and the kernels apply the norm weight on the fly; other types are
-dequantized to F32 at load and folded with the norm weight into fp32 rows (the same values; `MK_AB_F32=1` forces this
-path). The exact re-encodes keep every weight's value (both formats store a small integer times the same fp16 `d` and an
-integer sub-block scale), and the loader checks each re-encoded row (to Q6_K or Q8_0) and each native Q3_K / IQ3_S row
+dequantized to F32 at load and folded with the norm weight into fp32 rows (the same values). The exact re-encode keeps
+every weight's value (both formats store a small integer times the same fp16 `d`), and the loader checks each
+re-encoded row (Q4_0 to Q8_0) and each native Q3_K / IQ3_S row
 bit for bit against ggml's dequantization of the original. The other re-layouts (Q6_K, Q8_0, IQ4_XS, IQ4_NL, the
 wide-verify tiles) move bytes without a check at load; `MK_WDIGEST=1` hashes the loaded weights, to compare two
 loaders. A file with any other type is refused, naming the first tensor that does not match.
@@ -306,10 +306,10 @@ exact reuse, each checkpoint also holds the window rings as of its position. The
 D', E and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accuracy, VRAM and speed:
 [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
-Before the cache is allocated, the engine checks it against the free device memory (`MK_RESERVE_EARLY`, on by
-default): its bytes, the window rings, the prefill scratch and `MK_VRAM_MARGIN` must fit, else the load stops with an
-error naming the `-c` that fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1` (or
-`MK_RESERVE_EARLY=0`) the load goes on with a warning: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the
+Before the cache is allocated, the engine checks it against the free device memory: its bytes, the window rings, the
+prefill scratch and `MK_VRAM_MARGIN` must fit, else the load stops with an
+error naming the `-c` that fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1`
+the load goes on with a warning: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the
 rest in system memory, read over PCIe and much slower, and without the fallback (Linux) the allocation fails with an
 error that names the cache's size, the free memory and what fits. `--agents`' slots have their own check
 (`MK_SLOT_SPILL`).

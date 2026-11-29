@@ -1261,12 +1261,13 @@ class ReportingTests(_HttpCase):
             self.assertNotIn(secret, data)
 
     def test_the_props_environment_list_has_every_variable_the_sources_read(self) -> None:
-        # (the server's literals, the engine's and vision library's getenv calls and tables, the launchers' variables)
+        # (the server's literals, the engine's and vision library's getenv calls, env_num.h reads and tables, the launchers'
+        # variables)
         names = set()
         for p in (ROOT / "server").glob("*.py"):
             names |= set(re.findall(r"[\"'](MK_[A-Z0-9_]*[A-Z0-9])[\"']", p.read_text(encoding="utf-8")))
         for p in [*ROOT.glob("*.cu"), *ROOT.glob("*.cpp"), *ROOT.glob("*.h"), *ROOT.glob("*.cuh"), *(ROOT / "vision").glob("*.*")]:
-            names |= set(re.findall(r'(?:getenv\s*\(\s*|\{\s*)"(MK_[A-Z0-9_]*[A-Z0-9])"',
+            names |= set(re.findall(r'(?:getenv\s*\(\s*|mkenv::\w+\s*\(\s*|\{\s*)"(MK_[A-Z0-9_]*[A-Z0-9])"',
                                     p.read_text(encoding="utf-8", errors="replace")))
         for p in (ROOT / "scripts").glob("serve.*"):
             names |= set(re.findall(r"\bMK_[A-Z0-9_]*[A-Z0-9]\b", p.read_text(encoding="utf-8", errors="replace")))

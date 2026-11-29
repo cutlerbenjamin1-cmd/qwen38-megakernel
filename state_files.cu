@@ -88,7 +88,7 @@ void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, 
                                         "MK_RESERVE_EARLY", "MK_VRAM_", // (device memory placement / load checks)
                                         "MK_GSB",                     // (gsync bench: decode only)
                                         "MK_K1=", "MK_K2=", "MK_K6=", "MK_DATTN=", "MK_PF_GLU_MIX", "MK_K8_NT", "MK_ATTN=",
-                                        "MK_ATTN_SPLIT", "MK_ATTN_PV16", // (former variables: ignored)
+                                        "MK_ATTN_SPLIT", "MK_ATTN_PV16", "MK_REENC3=", "MK_IQ4NL_Q8=", "MK_AB_F32=", // (former variables: ignored)
                                         "MK_PF_PROFILE", "MK_PF_GAPS", "MK_PF_SYNC", // (prefill timing / launch flow)
                                         "MK_CK_DEVICE", "MK_STORE_", "MK_SLOT_RESERVE", "MK_CUDAMALLOC", // (placement)
                                         "MK_VERBOSE", "MK_AGENTS"}; // (console output)
@@ -206,6 +206,9 @@ void MKEngine::Impl::st_save(const std::string & path, const std::string & key, 
 
 bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, int hend) {
     static const char magic[9] = "MKSTATE2";
+    // MK_STATE_WARM_MS (default 1000; 0: off): GPU warm-up before the decode (st_warm, at the end), read first (a value it
+    // refuses fails the call before the file is read)
+    const double wms = mkenv::env_num("MK_STATE_WARM_MS", 1000.0);
     const auto t0 = lclk::now();
     const int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
@@ -274,8 +277,6 @@ bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, 
     }
     munmap(mp, fsz);
     kv_top = std::max(kv_top, hend); // (as pf_run of 0 .. hend - 1)
-    // MK_STATE_WARM_MS (default 1000; 0: off): GPU warm-up before the decode (st_warm)
-    const double wms = getenv("MK_STATE_WARM_MS") ? atof(getenv("MK_STATE_WARM_MS")) : 1000.0;
     if (wms > 0) {
         mkl::st_warm(nsm * 4, (unsigned long long) (std::min(wms, 1e12) * 1e6)); // (ns; 1e12 ms: in range, never reached)
         CK(cudaGetLastError());
