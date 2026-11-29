@@ -1016,10 +1016,12 @@ def case_digest_W1024(L):
 
 def case_cancel(L):
     """A prefill stopped by mk_cancel keeps nothing of itself (MKEngine::cancel: what a client leaving during a long prompt
-    runs). With the flag set before the call it stops at its first chunk boundary and returns -2, the sequence back at the
-    last checkpoint before it; the rest fed again from there gives the state of a fresh prefill of the same tokens,
-    bitwise, and the same next 64 greedy ids (MK_EXACT, MK_PF_CAP 1024: the stopped part spans several chunks). A slot's
-    prefill (mk_slot_prefill -2, the --agents path) likewise: fed on, its next 64 greedy ids are those of a slot fed whole."""
+    runs). With the flag set before the call it stops at its first chunk boundary and returns -2; the checkpoints it saved
+    are gone and so are those it evicted to make room for them (ck_assign, before its first chunk: their slots may hold its
+    snapshots), and the sequence is back at the newest checkpoint left from before the call. The rest fed again from there
+    gives the state of a fresh prefill of the same tokens, bitwise, and the same next 64 greedy ids (MK_EXACT, MK_PF_CAP
+    1024: the stopped part spans several chunks). A slot's prefill (mk_slot_prefill -2, the --agents path) likewise: fed on,
+    its next 64 greedy ids are those of a slot fed whole."""
     os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_PF_CAP": "1024"})
     L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
     L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
@@ -1067,7 +1069,7 @@ def case_cancel(L):
         L.mk_checkpoints(h, a, n)
         return list(a[:n])
 
-    M = N // 2
+    M = N // 2 // 32 * 32  # (on the 32-token scan grid, where MK_EXACT's prefills start)
     ok = check(N - M > 3 * 1024, f"the prompt ({N} tokens): its second half spans more than three prefill chunks")
     first = prefill(toks, grid)
     assert first >= 0, err(L)
@@ -1079,9 +1081,10 @@ def case_cancel(L):
     r = prefill(toks[M:], [c for c in grid if c >= M])
     L.mk_cancel(h, 0)
     ok &= check(r == -2, f"the second half with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L)
-    pos, want = L.mk_sequence(h, None, 0), max(before, default=0)
-    ok &= check(pos == want and checkpoints() == [c for c in before if c <= pos],
-                f"the sequence back at the last checkpoint before it ({pos} of {want}), none of its checkpoints kept")
+    pos, kept = L.mk_sequence(h, None, 0), checkpoints()
+    ok &= check(set(kept) <= set(before) and pos == max(kept, default=0) and pos <= M,
+                f"the sequence back at the newest checkpoint left from before it ({pos}; kept {kept} of {before}), none of "
+                "the stopped prefill's")
     first = prefill(toks[pos:], [c for c in grid if c > pos])
     ok &= check(first >= 0, f"the rest fed again from {pos}", L)
     ok &= check(first >= 0 and digest() == fresh, "state bitwise equal to the fresh prefill")
