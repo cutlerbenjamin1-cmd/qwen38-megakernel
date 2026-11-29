@@ -313,12 +313,13 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
   `python scripts\exactness.py -m <gguf>`) checks the README's [exact output](../README.md#exact-output) claims on the
   GPU: greedy ids identical at 0, 4 and 7 drafts and without the MTP
-  layer, over up to 2,048 tokens at no drafts and 7, and under eleven draft policies (the default and ten `MK_POLICY`
-  settings); the exact-reuse state digest and ids
-  independent of the prefill chunk size; a warm server's follow-up, edited and sampled replies equal to a fresh server's,
-  at 32k and at ~100k with the launchers' settings; parked conversations, a side request and resumed sessions equal to a
-  fresh server's; a follow-up at ~255k on preset F; and with `--agents 1` a prompt fed in slot prefill chunks of 100
-  tokens getting the greedy reply it gets fed whole. With thinking on, a warm server's follow-up over `/v1/messages` and
+  layer, over up to 2,048 tokens at no drafts and 7, and under eleven draft policies (the defaults, with `MK_POLICY`
+  empty whatever the caller set, and ten `MK_POLICY` settings); the exact-reuse state digest and ids
+  independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a warm server's
+  follow-up, edited and sampled replies equal to a fresh server's, at 32k and at ~100k with the launchers' settings;
+  parked conversations, a side request and resumed sessions equal to a fresh server's; a follow-up at ~255k on preset
+  F; and with `--agents 1` a prompt fed in slot prefill chunks of 100 tokens (the server's line must name them) getting
+  the greedy reply it gets fed whole. With thinking on, a warm server's follow-up over `/v1/messages` and
   over `/v1/responses` equal to a fresh server's; with a vision projector (`--mmproj`, found as `scripts/serve.sh` finds
   it; without one the check is a SKIP), an image turn's follow-up, an edit right after the image and the turn with
   another image equal to a fresh server's. Each per-cache check runs on q8_0 and on presets D and F (`--presets`; E by
@@ -333,8 +334,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Images:** `tools/mkv_cli` encodes images and writes their rows. `tools/vision_ref` writes llama.cpp's reference for
   an image prompt plus the rows it fed, and `qwen38_mk --kld <ref> --kld-images <rows>` scores it.
 - **Speed:** `python3 bench/bench.py mk --draft 4 -n 512 --draft-vocab draft_vocab_32k.bin --model <gguf>` (4 chat
-  prompts through the CLI; it uses the CLI's default KV cache, so at most 4 drafts). `bench/*.cu` are kernel
-  microbenchmarks.
+  prompts through one CLI process after a warm-up prompt, on the q8_0 KV cache, so up to 7 drafts). `bench/*.cu` are
+  kernel microbenchmarks.
 - **Windows against Linux:** run the exactness checks on both builds of the same commit, the second with
   `--compare <the first's output directory>`: every token id, state digest and server reply must be identical, and so
   should the `--kld` report. Release packages include the script, so a downloaded package can be checked the same way,

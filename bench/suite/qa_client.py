@@ -5,7 +5,8 @@ usage: python -I bench/suite/qa_client.py --label L --out qa.jsonl [--url URL] [
 Greedy (temperature 0, top_k 1), zero-shot, thinking off except math500_think; the answer text, token counts and the
 server's timings are recorded per item and scored offline (score.py). Items already answered under the same label in
 --out are skipped, so an interrupted run resumes. Needs a server at 120,000 tokens of context (NIAH and LongBench v2
-prompts reach ~100k tokens); ~28 minutes on the reference machine.
+prompts reach ~100k tokens); ~28 minutes on the reference machine with MMLU-Pro at the published runs' 1,024 answer
+tokens, up to ~8 more at common.py's 4,096.
 Item files come from fetch.py (untrusted downloads): their text only goes into prompts, nothing is executed here."""
 import argparse
 import json

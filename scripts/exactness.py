@@ -68,9 +68,10 @@ Checks the exactness claims of README.md ("Exact output") on this build:
   mtp     greedy ids without the MTP layer (--no-mtp, depth 0) equal the drafted ones
   long    the same at no drafts and the deepest over --long-tokens of output: a near-tie can take 1,000 tokens to come up
           (each cache; a run shorter than --long-min fails: it would prove nothing)
-  policy  greedy ids under every draft policy of POLICIES equal the long check's without drafts
+  policy  greedy ids under every draft policy of POLICIES equal the long check's without drafts (MK_POLICY empty: the
+          first is the engine's defaults whatever the caller set)
   chunks  with exact reuse (MK_EXACT=1) the state digest and greedy ids after a ~5k-token prompt do not depend on the
-          prefill chunk size (MK_PF_CAP; each cache)
+          prefill chunk size (MK_PF_CAP, which the engine's MK_VERBOSE line must show it runs; each cache)
   server  with --exact-reuse, a follow-up turn, an edited turn and a sampled follow-up (fixed seed) on a warm server
           equal the same request sent to a fresh server (and the warm server did reuse its cache; each cache)
   park    conversations parked in host memory and brought back, and one kept beside a side request, answer like a fresh
@@ -79,8 +80,8 @@ Checks the exactness claims of README.md ("Exact output") on this build:
   deep    the server check at ~--deep-tokens of context, as the launchers run it: 120k, MK_PF_CAP 1024, plus an edit inside
           the prompt (each cache)
   full    a follow-up at ~--full-tokens on preset F at 262,144, serve.bat's default up there
-  agents  with --agents 1 (MK_EXACT), the chunks prompt fed in slot prefill chunks of 100 tokens (MK_PF_SOLO) gets the
-          greedy reply it gets fed whole (q8_0, and preset F past its window)
+  agents  with --agents 1 (MK_EXACT), the chunks prompt fed in slot prefill chunks of 100 tokens (MK_PF_SOLO, which the
+          server's -v line must show it runs) gets the greedy reply it gets fed whole (q8_0, and preset F past its window)
   thinking with thinking on, a follow-up over /v1/messages (as Claude Code sends one: the reply's thinking and text
           blocks back) and over /v1/responses (as Codex does: its reasoning and message items back) on a warm server
           equals the same request on a fresh server (q8_0; the first turn must have thought)
@@ -378,6 +379,27 @@ class Server:
 
 
 WINDOW_ON = r"KV recent window"  # the engine's load line for a window ring (loader.cu)
+# MK_VERBOSE's chunk lines: the engine's at load (the prefill chunk it runs), the --agents server's at start (its slot
+# prefill chunk, MK_PF_SOLO)
+PF_CHUNK = r"^\[mk\] prefill chunk: (\d+) tokens"
+SLOT_CHUNK = r"^\[mk\] slot prefill chunk: (\d+) tokens"
+
+
+def chunk_took_effect(name, log, pattern, label, setting, want):
+    """the log's chunk line names the chunk the check runs at (setting = want), else a LegFailed: a chunk setting that did
+    not take effect would make the chunk checks compare a run with itself"""
+    try:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            lines = [m.group(0) for m in re.finditer(pattern + r".*$", f.read(), re.M)]
+    except OSError:
+        lines = []
+    got = sorted({int(re.match(pattern, ln).group(1)) for ln in lines})
+    if not got:
+        raise LegFailed(f"{name}: no '[mk] {label}' line in its log (MK_VERBOSE), so {setting}={want} is not shown to have "
+                        "taken effect", tail(log))
+    if got != [want]:
+        raise LegFailed(f"{name}: the log names a {label} of {' / '.join(map(str, got))} tokens, not the {want} of "
+                        f"{setting}={want}", "\n".join(lines))
 
 
 class Check:
@@ -554,9 +576,10 @@ class Check:
                     self.same(what, got)
 
     def policy(self):
+        # (MK_POLICY empty: the default job, which sets no --policy, runs the engine's defaults whatever the caller set)
         top = max(self.a.depths)
         jobs = [(f"policy_{i}", ["-p", ESSAY, "-d", str(top)] + (["--policy", spec] if spec else [])) for i, (_, spec) in enumerate(POLICIES)]
-        self.batch("policy", jobs, n=self.a.long_tokens, ctx=16384)
+        self.batch("policy", jobs, n=self.a.long_tokens, ctx=16384, env={"MK_POLICY": ""})
         got = {"no drafts": self.rec.get("long/q8/essay/d0")}
         for i, (label, _) in enumerate(POLICIES):
             got[label] = self.rec[f"policy/{label}"] = self.ids(f"policy_{i}")
@@ -570,7 +593,7 @@ class Check:
         # preset F (the served one) on the long check's prompt past its window, against that check's run without drafts
         src = ["-f", self.long_file(ESSAY), "-d", str(top)]
         jobs = [(f"policy_F_{i}", src + (["--policy", spec] if spec else [])) for i, (_, spec) in enumerate(POLICIES)]
-        self.batch("policy_F", jobs, n=self.a.long_tokens, ctx=16384, env=PRESETS["F"])
+        self.batch("policy_F", jobs, n=self.a.long_tokens, ctx=16384, env={**PRESETS["F"], "MK_POLICY": ""})
         got = {"no drafts": self.rec.get("long/F/code/d0")}
         for i, (label, _) in enumerate(POLICIES):
             got[label] = self.rec[f"F/policy/{label}"] = self.ids(f"policy_F_{i}")
@@ -588,6 +611,8 @@ class Check:
             for cap in CHUNKS:
                 name = f"chunks_{preset}_{cap}"
                 self.cli(name, args, {"MK_EXACT": "1", "MK_PF_CAP": str(cap), **PRESETS[preset]})
+                # (each cap a multiple of 128 and no longer than the presets' window rings: the engine runs it as asked)
+                chunk_took_effect(name, self.path(name, "err"), PF_CHUNK, "prefill chunk", "MK_PF_CAP", cap)
                 self.rec[self.tag(preset, f"chunks/{cap}/digest")] = self.err_match(name, r"state digest after the prefill: ([0-9a-f]+)")
                 self.rec[self.tag(preset, f"chunks/{cap}/ids")] = self.ids(name)
             n = self.err_match(f"chunks_{preset}_{CHUNKS[0]}", r"prompt (\d+) tok") or "?"
@@ -711,6 +736,8 @@ class Check:
             for n in SOLO:
                 with Server(self, f"agents_{pre}solo{n}", ["--agents", "1"], {"MK_PF_SOLO": str(n), **PRESETS[preset]}) as s:
                     got[n], _ = s.chat(msgs, {"temperature": 0})
+                    s.logf.flush()
+                    chunk_took_effect(s.name, s.log, SLOT_CHUNK, "slot prefill chunk", "MK_PF_SOLO", n)
                 self.rec[self.tag(preset, f"agents/solo {n}")] = got[n]
             a, b = SOLO
             self.verdict(got[a] == got[b], f"agents{label}: the chunks prompt fed in slot prefill chunks of {a} (MK_PF_SOLO) "

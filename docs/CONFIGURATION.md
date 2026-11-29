@@ -676,7 +676,7 @@ These are for measuring and checking, not for serving. Each one's usage text is 
 | `tools/vit_check` (the CPU encoder against libmtmd: pixels, rows, time; `make tools/vit_check`; exit 8 when a preprocessed image differs from libmtmd's) | `-m`, `--mmproj`, `-t N`, `-r N`, `--dump PREFIX`, `--max-tokens N`, `--pair` (video frame pairs), `--pixels` (the pixel comparison only, no encodes), then the images |
 | `tools/vocab_freq` (builds a draft vocabulary) | `vocab_freq model.gguf N out.bin < files.txt`: the N most frequent tokens of the listed text files, plus every special and control token |
 | `tests/gguf_fuzz` (the GGUF parser on malformed files, AddressSanitizer / UBSan) | no options: every check; `--dump FILE`: the parsed keys and tensors of a GGUF; env `GGUF_FUZZ_ONLY="<check>"` runs one check |
-| `bench/bench.py` (decode speed, llama-server against the engine, same prompts) | `llama\|mk`, `--spec N` (llama-server's MTP drafts, default 2), `--draft N` (default 3), `-n N` (512), `--ctx N` (8192), `--reps N`, `--port N` (8091), `--dump DIR` (the first repeat's replies as JSON), `--draft-vocab FILE`, `--model FILE`; env `MK_BIN` (the engine binary, default `./qwen38_mk`) |
+| `bench/bench.py` (decode speed, llama-server against the engine, same prompts, both on the q8_0 KV cache, one model load and one warm-up prompt each) | `llama\|mk`, `--spec N` (llama-server's MTP drafts, default 2), `--draft N` (the engine's, 0-7, default 2 as `--spec`), `-n N` (512), `--ctx N` (8192), `--reps N`, `--port N` (8091), `--dump DIR` (the first repeat's replies as JSON), `--draft-vocab FILE`, `--model FILE`; env `MK_BIN` (the engine binary, default `./qwen38_mk`) |
 | `bench/code_bench.py` (code workloads, both engines) | `--ctx-sizes LIST` (default 0,2000,4000,8000,16000,30000), `--reps N` (2), `-n N` (256), `--model FILE` |
 | `bench/think_bench.py` (thinking-mode decode, both engines) | `--seeds N` (2), `-n N` (1024) |
 | `bench/wv_extract.py` | `[qwen38_mk.cu] [out.cuh]`: copies the engine's dp4a GEMV code from `mk_shared.cuh` and `qwen38_mk.cu` into `bench/wv_ref.cuh` for `wvgemm_bench` (`make check` runs it first) |
@@ -695,15 +695,12 @@ These are for measuring and checking, not for serving. Each one's usage text is 
 
 The CUDA microbenchmarks in `bench/`: `make check` builds and runs `wvgemm_bench`, `mmq_bench`, `kvattn_tinv`
 (`kvattn_bench.cu` on the kernels `bench/kvattn_gen.py` cuts out of `qwen38_mk.cu`) and `attn_bench`; `make bench/<name>`
-builds one of them or `bench/dattn_bench`; `gemv_bench.cu`, `ffn_bench.cu` and `resid_bench.cu` have no rule
-(`nvcc -O3 -std=c++17 -arch=sm_86 bench/<name>.cu -o bench/<name>`). They take these switches:
+builds one of them. They take these switches:
 
 | Switch | File | What it does |
 |---|---|---|
 | `AB_VARS=<digits>` (env) | `attn_bench.cu` | prefill attention kernels to run, the first is the reference (0 `pk_attn9` reading the formats at run time, 1 `pk_attn9` as the engine instantiates it for the format; default `01`) |
 | `EXA=1\|2\|3`, `A2=1`, `QSCALE`, `SPECIAL=1`, `SEED`, `OUT_REPS`, `BETWEEN`, `DIFF_HIST=1`, `WARM_MS`, `NCU_N`, `REF` (env) | `attn_bench.cu` | MK_EXACT's form (2: split, 3: split over two partial buffers), `pk_attn2` instead (`MK_ATTN_S8=0`; the format `f16` runs the fp16 cache's), inputs, repeated comparisons under other launch timing, where outputs differ, the fp64 reference (`REF=0` off, `1` on; default on up to 32768 positions); the top of the file |
-| `CTX`, `KQ4=1`, `VQ4=1`, `KROT=1`, `TINV=1` (env) | `dattn_bench.cu` | decode attention: cache size, q4 K / V, rotated K, the token-count invariance check |
-| `HINT` (-D) | `ffn_bench.cu` | the load cache hint of the replica (0 none, 1 evict-first L2 policy, 2 256-byte L2 fetch) |
 | `WV_L2PF`, `WV_LD256`, `WV_NOPOL`, `WV_TILEMAJ`, `WV_SBU`, `WV_SPS`, `WV_RH`, `WV_PF`, `WV_Q6FM`, `WV_Q6HP`, `WV2_ROLL`, `WV_V2` (-D) | `wvgemm_bench.cu` | variants of the tensor-core verify GEMM under test: L2 prefetch distance, 256-byte fetch hint, no evict-first policy, tile-major layout, super-blocks per batch, stage / row tiling parameters, prefetch form, Q6_K fragment-ordered forms, rolling prefetch, the v2 kernel |
 | `WV_MODE` (-D) | `wvgemm_bench.cu` | diagnostics: 0 normal, 1 loads only, 2 compute only |
 | `WV_QUICK`, `WV_T8ONLY`, `WV_DPMAX5`, `WV_DPONLY`, `WV_Q6ONLY` (-D) | `wvgemm_bench.cu` | shorter experiment builds: fewer token counts, dp4a up to T 5 only, dp4a only, Q6_K only |

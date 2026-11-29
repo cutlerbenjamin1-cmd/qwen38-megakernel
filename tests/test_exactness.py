@@ -17,13 +17,15 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "exactness.py")
 
-# qwen38_mk: ids and a digest from the prompt (+ STUB_SALT); STUB_BREAK=d<n> / cap<n> changes them at that depth / chunk;
-# depths above 0 report drafts unless STUB_NO_DRAFTS=1
+# qwen38_mk: ids and a digest from the prompt (+ STUB_SALT); STUB_BREAK=d<n> / cap<n> / policy <spec> changes them at that
+# depth / chunk / draft policy (a job's --policy, else MK_POLICY, as the engine takes it; at depths above 0); depths above
+# 0 report drafts unless STUB_NO_DRAFTS=1; with MK_VERBOSE the prefill chunk line (STUB_BREAK=pfcap: 2048 whatever
+# MK_PF_CAP asks; nopfline: none)
 STUB_CLI = r'''
 import hashlib, os, re, shlex, sys
 
 def run(args, out, err):
-    prompt, depth, sampled, dig, policy = "default", "2", False, False, ""
+    prompt, depth, sampled, dig, policy = "default", "2", False, False, os.environ.get("MK_POLICY", "")
     i = 0
     while i < len(args):
         a = args[i]
@@ -36,7 +38,8 @@ def run(args, out, err):
         elif a in ("-n", "-o", "--top-p", "--top-k", "--seed"): i += 1
         i += 1
     kv = os.environ.get("MK_KV", "")
-    brk = os.environ.get("STUB_BREAK", "") in ("d" + depth, "cap" + os.environ.get("MK_PF_CAP", "-"), "policy " + policy,
+    brk = os.environ.get("STUB_BREAK", "") in ("d" + depth, "cap" + os.environ.get("MK_PF_CAP", "-"),
+                                               "policy " + policy if depth != "0" else "-",  # (a policy only chooses drafts)
                                                kv + "/d" + depth if kv else "-", kv + "/cap" + os.environ.get("MK_PF_CAP", "-") if kv else "-")
     h = hashlib.sha256((os.environ.get("STUB_SALT", "") + kv + prompt + ("s" if sampled else "")).encode()).digest()
     ids = [str(b) for b in h[:12]]
@@ -54,6 +57,9 @@ if os.environ.get("STUB_FAIL"):
 argv = sys.argv[1:]
 if os.environ.get("MK_KV_WIN") and os.environ.get("STUB_BREAK") != "nowindow":
     sys.stderr.write("[mk] KV recent window: the last 2561..3200 positions of 32 low-bit sides stay q8\n")
+if os.environ.get("MK_VERBOSE", "") not in ("", "0") and os.environ.get("STUB_BREAK") != "nopfline":
+    req = max(128, min(2048, int(os.environ.get("MK_PF_CAP") or 2048) // 128 * 128))
+    sys.stderr.write("[mk] prefill chunk: %d tokens (MK_PF_CAP %d)\n" % (2048 if os.environ.get("STUB_BREAK") == "pfcap" else req, req))
 if "--no-mtp" in argv:
     sys.stderr.write("[mk] MTP layer off (--no-mtp / MK_NO_MTP=1): plain decoding, depth 0\n")
 if "--batch" in argv:
@@ -70,7 +76,8 @@ else:
 # on; STUB_BREAK=warm changes every reply after a server's first, STUB_BREAK=nocache reports no reuse, STUB_BREAK=solo<n>
 # changes the replies of a server started with MK_PF_SOLO=n, STUB_BREAK=nolog logs no park or side request; /v1/messages
 # and /v1/responses answer with thinking (STUB_BREAK=nothink: without); a request with an image to a server started
-# without --mmproj is refused
+# without --mmproj is refused; with --agents and -v the slot prefill chunk line (STUB_BREAK=slotchunk: 0 whatever
+# MK_PF_SOLO asks; noslotline: none)
 STUB_SERVER = r'''
 import hashlib, json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -78,6 +85,9 @@ port = int(sys.argv[sys.argv.index("--port") + 1])
 served = [0]
 if os.environ.get("MK_KV_WIN") and os.environ.get("STUB_BREAK") != "nowindow":
     print("[mk] KV recent window", flush=True)
+if "--agents" in sys.argv and "-v" in sys.argv and os.environ.get("STUB_BREAK") != "noslotline":
+    solo = 0 if os.environ.get("STUB_BREAK") == "slotchunk" else int(os.environ.get("MK_PF_SOLO") or 0)
+    print("[mk] slot prefill chunk: %d tokens (MK_PF_SOLO %d)" % (solo, solo), flush=True)
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -199,6 +209,25 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertIn("FAIL chunks D: MK_EXACT state digest", out)  # (STUB_BREAK has no cache in it: every cache's chunks break)
         self.assertIn("FAIL chunks: greedy ids identical", out)
 
+    def test_a_chunk_size_that_did_not_take_effect_fails(self) -> None:
+        rc, out = self.run_script("pfcap", "--legs", "chunks", "--presets", "q8", STUB_BREAK="pfcap")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL chunks_q8_1280: the log names a prefill chunk of 2048 tokens, not the 1280 of MK_PF_CAP=1280", out)
+        rc, out = self.run_script("nopf", "--legs", "chunks", "--presets", "q8", STUB_BREAK="nopfline")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL chunks_q8_2048: no '[mk] prefill chunk' line in its log (MK_VERBOSE), so MK_PF_CAP=2048 is not "
+                      "shown to have taken effect", out)
+
+    def test_a_slot_prefill_chunk_that_did_not_take_effect_fails(self) -> None:
+        rc, out = self.run_script("slotc", "--legs", "agents", "--presets", "q8", STUB_BREAK="slotchunk")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL agents_solo100: the log names a slot prefill chunk of 0 tokens, not the 100 of MK_PF_SOLO=100",
+                      out)
+        rc, out = self.run_script("slotn", "--legs", "agents", "--presets", "q8", STUB_BREAK="noslotline")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL agents_solo100: no '[mk] slot prefill chunk' line in its log (MK_VERBOSE), so MK_PF_SOLO=100 "
+                      "is not shown to have taken effect", out)
+
     def test_a_warm_server_that_answers_differently_fails(self) -> None:
         rc, out = self.run_script("warm", "--legs", "server", STUB_BREAK="warm")
         self.assertEqual(rc, 1, out)
@@ -241,6 +270,16 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL policy: greedy ids under every draft policy equal no drafts", out)
         self.assertIn("tight gates vs no drafts: first difference at output token 5", out)
+
+    def test_the_default_policy_job_runs_the_defaults_whatever_the_caller_set(self) -> None:
+        # (a caller's MK_POLICY that changes the drafted ids: the long check runs under it and fails, the policy batches
+        # run with it empty, so their first job is the engine's defaults and the policy checks pass)
+        rc, out = self.run_script("polenv", "--legs", "long,policy", "--presets", "q8,F", MK_POLICY="stop=0.3",
+                                  STUB_BREAK="policy stop=0.3")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL long, q8, essay: greedy ids over 12 tokens identical at no drafts and 7", out)
+        self.assertIn("PASS policy: greedy ids under every draft policy equal no drafts", out)
+        self.assertIn("PASS policy F past its window: greedy ids under every draft policy equal no drafts", out)
 
     def test_policy_needs_the_long_check(self) -> None:
         rc, out = self.run_script("bad2", "--legs", "policy")

@@ -13,7 +13,8 @@ request parameters (temperature 0.6, top_p 0.95, top_k 20, thinking off, streame
 (its src/**/*.py, rebuilt by fetch.py) and measurements: a request's tokens are the stream's timings.predicted_n, its
 decode time runs from the first content chunk to the end of the stream; the stagger's "other request" rate counts its
 content chunks inside the window (one per token on servers that stream token by token). Totals are the sums of the
-per-request rates.
+per-request rates (open-jet's metric); beside them, the requests' tokens over the concurrent span (from the first
+request's first content chunk to the last request's end).
 One JSON line per request and per test in --out; summarize.py prints the parallel table from them.
 Servers: this engine's `server/mk_server.py --agents N`, open-jet's `mk_server.py --agents N`, or llama-server
 `--parallel N` (needs the stream's `timings`)."""
@@ -37,7 +38,8 @@ STAGGER_CHARS = 88000  # open-jet's stagger context (~20k tokens); ctx sends all
 
 
 def request(url, content, max_tokens, temperature=0.6):
-    """Streams one chat completion: (decoded tokens, decode seconds, seconds to first token, content-chunk times)."""
+    """Streams one chat completion: (decoded tokens, decode seconds, seconds to first token, content-chunk times, the
+    time it ended)."""
     body = {"messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, "temperature": temperature,
             "top_p": 0.95, "top_k": 20, "stream": True, "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -54,8 +56,15 @@ def request(url, content, max_tokens, temperature=0.6):
                 n = j["timings"].get("predicted_n")
     if n is None:
         raise RuntimeError("the stream carried no timings.predicted_n (the token count this client reports)")
-    first = times[0] if times else t0
-    return n, time.time() - first, first - t0, times
+    first, end = times[0] if times else t0, time.time()
+    return n, end - first, first - t0, times, end
+
+
+def span(res):
+    """concurrent requests' (tokens over their span, the span in seconds): the span runs from the first request's first
+    content chunk to the last one's end"""
+    s = max(r[4] for r in res) - min(r[4] - r[1] for r in res)
+    return (sum(r[0] for r in res) / s if s > 0 else None), s
 
 
 def concurrent(url, contents, max_tokens):
@@ -86,12 +95,13 @@ class Out:
         self.f.flush()
 
     def per_request(self, test, rep, res):
-        for i, (tok, dec, ttft, _) in enumerate(res):
+        for i, (tok, dec, ttft, _, _) in enumerate(res):
             self.write({"test": test, "rep": rep, "i": i, "tokens": tok, "decode_s": round(dec, 3), "ttft_s": round(ttft, 3),
                         "tps": round(tok / dec, 2) if dec > 0 else None})
-        tps = [tok / dec for tok, dec, _, _ in res if dec > 0]
-        self.write({"test": f"{test}_total", "rep": rep, "tps": round(sum(tps), 1),
-                    "ttft_max_s": round(max(r[2] for r in res), 3)})
+        tps = [tok / dec for tok, dec, _, _, _ in res if dec > 0]
+        sp, s = span(res)
+        self.write({"test": f"{test}_total", "rep": rep, "tps": round(sum(tps), 1), "span_tps": sp and round(sp, 1),
+                    "span_s": round(s, 3), "ttft_max_s": round(max(r[2] for r in res), 3)})
 
     def gpu_state(self, tag):
         v = self.gpu.query("temperature.gpu,clocks.sm,clocks.mem,memory.used")
@@ -118,7 +128,7 @@ def main():
             res = concurrent(url, [TASKS[i % 4] + " Output only code." for i in range(a.n)], a.max)
             out.per_request("short", rep, res)
             print(f"{a.label}: short x{a.n}: decode per request " + ", ".join(f"{r[0] / r[1]:.0f}" for r in res) +
-                  f" tok/s (total {sum(r[0] / r[1] for r in res):.0f})", flush=True)
+                  f" tok/s (total {sum(r[0] / r[1] for r in res):.0f}; over the span {span(res)[0] or 0:.0f})", flush=True)
     if "ctx" in tests:
         prompts = [f"[session {i} {stamp}]\n{ctx}\n\n{TASKS[i % 4]} Output only code." for i in range(a.n)]
         for p in prompts:  # (each context processed once first)
@@ -127,8 +137,8 @@ def main():
         out.per_request("ctx", 0, res)
         out.gpu_state("after_ctx")
         print(f"{a.label}: ctx x{a.n}: decode per request " + ", ".join(f"{r[0] / r[1]:.0f}" for r in res) +
-              f" tok/s (total {sum(r[0] / r[1] for r in res):.0f}); first token " + ", ".join(f"{r[2]:.1f}" for r in res) +
-              " s", flush=True)
+              f" tok/s (total {sum(r[0] / r[1] for r in res):.0f}; over the span {span(res)[0] or 0:.0f}); first token " +
+              ", ".join(f"{r[2]:.1f}" for r in res) + " s", flush=True)
     if "stagger" in tests:
         got = {}
 
