@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include "env_num.h"
 #include "mk_shared.cuh"
 #include "mk_launch.h"
 
@@ -100,7 +101,7 @@ struct MKEngine::Impl {
     void ctl_fetch(Ctl & c);
     bool err_mtp_warned = false;
 #if MK_TEST_NAN
-    int test_nan_at = getenv("MK_TEST_NAN_AT") ? atoi(getenv("MK_TEST_NAN_AT")) : 0, test_nan_n = 0;
+    int test_nan_at = mkenv::env_int("MK_TEST_NAN_AT", 0), test_nan_n = 0;
 #endif
     void launch_failed();
     // Rewrites hb.rope's rows from the first position where `spans` and `rope_spans` differ (none: no copy). Text rows are
@@ -350,10 +351,13 @@ struct MKEngine::Impl {
         void * p;
         if (!pool_init) {
             pool_init = true;
-            poison = getenv("MK_POISON") && atoi(getenv("MK_POISON")) != 0;
+            poison = mkenv::env_int("MK_POISON", 0) != 0;
             if (poison) {
-                for (const char * s = getenv("MK_POISON_SKIP"); s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : "")
-                    poison_skip.push_back(atol(s));
+                for (const char * s = getenv("MK_POISON_SKIP"); s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : "") {
+                    const char * c = strchr(s, ',');
+                    const std::string item = c ? std::string(s, c) : std::string(s);
+                    if (const auto v = mkenv::parse_int("MK_POISON_SKIP", item.c_str(), LONG_MIN, LONG_MAX)) poison_skip.push_back((long) *v);
+                }
                 fprintf(stderr, "[mk] MK_POISON=1: device allocations filled with 0xFF bytes (test mode; %zu skipped)\n", poison_skip.size());
             }
             int ok = 0;
@@ -808,7 +812,7 @@ struct MKEngine::Impl {
     // a free list (cudaHostAlloc runs at ~1 GB/s under WSL2, a first touch of pageable memory about as slow: a chunk is
     // paid for once), at most hs_budget bytes (MKEngine::store_budget; 0: no store). A Blob lays items (bytes of device or
     // host memory) end to end over its chunks; blob_get copies each item back to where it came from.
-    size_t hs_chunk = (size_t) (getenv("MK_STORE_CHUNK_MIB") ? std::max(1, atoi(getenv("MK_STORE_CHUNK_MIB"))) : 32) << 20;
+    size_t hs_chunk = (size_t) std::max(1, mkenv::env_int("MK_STORE_CHUNK_MIB", 32)) << 20;
     size_t hs_budget = 0, hs_alloc = 0;
     std::vector<char *> hs_free;
     double hs_ms = 0;      // the last side / park operation: wall time

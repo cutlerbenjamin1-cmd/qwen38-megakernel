@@ -223,7 +223,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         // the RMAX-row pass (wv.cuh "batched passes wider than MAXT rows") runs every main matrix but ffn_gate / ffn_up in
         // the wv layout, and one item per warp in every weight phase
         std::string why = wide_why();
-        if (getenv("MK_PAR_RMAX") && atoi(getenv("MK_PAR_RMAX")) <= MAXT) why = "MK_PAR_RMAX";
+        if (const auto r = mkenv::opt_int("MK_PAR_RMAX"); r && *r <= MAXT) why = "MK_PAR_RMAX";
         par_wide = why.empty();
         if (mk_verbose())
             fprintf(stderr, "[mk] parallel slots: batched passes of %s\n", par_wide ? (std::to_string(RMAX) + " rows").c_str()
@@ -239,7 +239,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     if (lctx <= 0) {
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        const size_t reserve = (size_t) (getenv("MK_SLOT_RESERVE_MIB") ? atol(getenv("MK_SLOT_RESERVE_MIB")) : 1536) << 20;
+        const size_t reserve = (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536) << 20;
         const size_t avail = free_b > reserve ? free_b - reserve : 0;
         int lo = 0, hi = lmax;
         while (lo < hi) {
@@ -255,7 +255,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // puts the rest in system memory, charged to Windows commit, and the KV cache is then read over PCIe (4 x 200000
     // positions beside a ctx 8192 engine on a 24 GB GPU: ~26 GB of it, Windows commit down to 0 free).
     // MK_SLOT_SPILL=1: no check (the driver decides).
-    if (!(getenv("MK_SLOT_SPILL") && atoi(getenv("MK_SLOT_SPILL")) != 0)) {
+    if (mkenv::env_int("MK_SLOT_SPILL", 0) == 0) {
         const size_t need = slots_need(lctx);
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
@@ -289,7 +289,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         rope = dalloc<float2>(rt.size(), false);
         CK(cudaMemcpy(rope, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
     }
-    const int nck = getenv("MK_SLOT_CK") ? std::max(1, std::min(64, atoi(getenv("MK_SLOT_CK")))) : 2; // (1-64, as MK_CK_SLOTS)
+    const int nck = std::max(1, std::min(64, mkenv::env_int("MK_SLOT_CK", 2))); // (1-64, as MK_CK_SLOTS)
     lanes.resize(n);
     for (int k = 0; k < n; k++) {
         Lane & l = lanes[k];
@@ -365,7 +365,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         seq.clear();
         lane_out();
 #if MK_TEST_SLOTS_FAIL
-        if (getenv("MK_TEST_SLOTS_FAIL_AT") && atoi(getenv("MK_TEST_SLOTS_FAIL_AT")) == k) {
+        if (const auto f = mkenv::opt_int("MK_TEST_SLOTS_FAIL_AT"); f && *f == k) {
             fprintf(stderr, "[mk] MK_TEST_SLOTS_FAIL: slots_open fails after lane %d\n", k);
             throw MKCudaError("MK_TEST_SLOTS_FAIL: slots_open failed after lane " + std::to_string(k));
         }

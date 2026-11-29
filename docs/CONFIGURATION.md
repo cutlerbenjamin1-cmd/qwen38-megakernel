@@ -352,6 +352,10 @@ llama-server's `LLAMA_ARG_*` variables are not read.
 Read by the engine library (server) and the CLI when the model loads, unless said otherwise. Each row shows the values
 the code checks: `0` turns a default-on switch off, `1` turns a default-off one on, and "set" means any value turns it
 on (even `0`). The measurement and test switches are in [their own section](#measurement-test-and-debug-switches).
+A numeric value is read strictly: an integer is an optional sign and decimal digits, a number (seconds, MiB) a decimal
+number that is finite, each with any blanks around it (a Windows `set X=60 ` keeps the trailing blank), and an empty
+value is the default. Anything else (`O60`, `2048x`, `1.5` for an integer, `inf`) stops the load, or the call that reads
+the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: expected an integer`.
 
 ### KV cache
 

@@ -15,6 +15,7 @@
 
 #include <cuda_runtime.h>
 
+#include "env_num.h"
 #include "llama.h"
 #include "qwen38_mk.h"
 
@@ -333,7 +334,7 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
         h->eng = new MKEngine(model, ctx, n_draft, draft_vocab ? draft_vocab : "", kv_mode, mtp ? mtp : "");
         // keep-warm (MK_KEEP_WARM_S seconds, default 120; 0 = off): armed by mk_keep_warm only
         const char * ks = getenv("MK_KEEP_WARM_S");
-        const double sec = ks && *ks ? atof(ks) : 120.0;
+        const double sec = mkenv::env_num("MK_KEEP_WARM_S", 120.0);
         WarmLoad load;
         if (!parse_load(getenv("MK_KEEP_WARM_LOAD"), load))
             fprintf(stderr, "[mk] keep-warm: MK_KEEP_WARM_LOAD '%s' ignored (blocks,threads,on_ms,off_ms,spin)\n",

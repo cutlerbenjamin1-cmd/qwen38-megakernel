@@ -7,7 +7,7 @@ void MKEngine::Impl::ck_alloc() {
     const char * cd = getenv("MK_CK_DEVICE");
     ck_dev = cd && cd[0] == '1';
     int nslots = 8;
-    if (const char * e = getenv("MK_CK_SLOTS")) nslots = std::max(1, std::min(64, atoi(e)));
+    if (const auto e = mkenv::opt_int("MK_CK_SLOTS")) nslots = std::max(1, std::min(64, *e));
     const size_t nf = CK_NS + CK_NC + CK_NH;
     for (int i = 0; i < (ck_dev ? 1 : nslots); i++) {
         CkSlot s;
@@ -37,7 +37,7 @@ void MKEngine::Impl::ck_alloc() {
     for (auto & e : ck_ev_grp) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     for (auto & e : stg_ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     // MK_EXACT (see `exact`): with MK_KV_WIN rings, each checkpoint also holds the rings as of its position
-    if (const char * e = getenv("MK_EXACT")) exact = atoi(e) != 0;
+    if (const auto e = mkenv::opt_int("MK_EXACT")) exact = *e != 0;
     if (exact && hb.kvwin > 0) {
         if (ck_dev) throw std::runtime_error("MK_EXACT with MK_KV_WIN needs host checkpoints (MK_CK_DEVICE=0)");
         for (int s = 0; s < N_ATT_SLOTS; s++)

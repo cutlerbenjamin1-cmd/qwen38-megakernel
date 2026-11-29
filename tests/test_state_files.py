@@ -168,6 +168,7 @@ static int cudaGetLastError() { return 0; }
 namespace mkl { static void st_warm(int, unsigned long long) {} }
 using lclk = std::chrono::steady_clock;
 static double lsec(lclk::time_point t) { return std::chrono::duration<double>(lclk::now() - t).count(); }
+@ENVNUM@
 @WDHASH@
 @PIECE@
 struct MKEngine { struct Impl {
@@ -263,7 +264,8 @@ def _roundtrip_tu():
     if piece is None:
         raise LookupError("state_files.cu: no ST_PIECE line: the source changed, update tests/test_state_files.py")
     wd = _cut("\n" + (ROOT / "loader.cuh").read_text(encoding="utf-8"), "inline unsigned long long wd_hash(")
-    return (RT_TU.replace("@WDHASH@", wd).replace("@PIECE@", piece.group(0))
+    return (RT_TU.replace("@ENVNUM@", (ROOT / "env_num.h").read_text(encoding="utf-8")).replace("@WDHASH@", wd)
+            .replace("@PIECE@", piece.group(0))
             .replace("@SAVE@", _cut(src, "void MKEngine::Impl::st_save(")).replace("@LOAD@", _cut(src, "bool MKEngine::Impl::st_load(")))
 
 

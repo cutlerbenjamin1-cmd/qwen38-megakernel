@@ -719,7 +719,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         // MTP source: the mtp argument (CLI --mtp FILE / --no-mtp), else MK_NO_MTP=1 / MK_MTP=FILE, else the model file's
         std::string mtp = mtp_;
         if (mtp.empty()) {
-            if (getenv("MK_NO_MTP") && atoi(getenv("MK_NO_MTP")) != 0) mtp = "none";
+            if (mkenv::env_int("MK_NO_MTP", 0) != 0) mtp = "none";
             else if (getenv("MK_MTP") && getenv("MK_MTP")[0]) mtp = getenv("MK_MTP");
         }
         const bool file_mtp = file.tensors.count("blk." + std::to_string(NL) + ".nextn.eh_proj.weight") != 0;
@@ -779,7 +779,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     }
     // read-ahead of the tensor data from here on (loader.cuh Prefetch; MK_LOAD_IO threads, 0: off), 3 GiB ahead at most
     // (the model file without an MTP block it does not supply; a --mtp file: its MTP block only, a few threads)
-    if (const int nio = getenv("MK_LOAD_IO") ? atoi(getenv("MK_LOAD_IO")) : 8; nio > 0) {
+    if (const int nio = mkenv::env_int("MK_LOAD_IO", 8); nio > 0) {
         if (has_mtp && !mtpf) pfx.reset(new Prefetch(file, nio, (size_t) 3 << 30));
         else pfx.reset(new Prefetch(file, nio, (size_t) 3 << 30, [](const std::string & n) { return !is_mtp_name(n); }));
         if (mtpf) pfx_mtp.reset(new Prefetch(*mtpf, std::max(1, nio / 4), (size_t) 3 << 30, is_mtp_name));
@@ -820,8 +820,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     {
         cudaFuncAttributes fa{};
         CK(cudaFuncGetAttributes(&fa, mkl::k_mk_cycle));
-        const char * sl = getenv("MK_STACK_LIMIT");
-        stack_res = std::max((size_t) fa.localSizeBytes, sl ? (size_t) atol(sl) : (size_t) 0);
+        stack_res = std::max((size_t) fa.localSizeBytes, (size_t) mkenv::env_ll("MK_STACK_LIMIT", 0));
         CK(cudaDeviceSetLimit(cudaLimitStackSize, stack_res));
         if (mk_verbose())
             fprintf(stderr, "[mk] stack limit %zu B per thread (mk_cycle's frame %zu B), kernel loads before the KV cache\n",
@@ -841,24 +840,28 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         if (embd_err == cudaSuccess) embd_err = cudaHostAlloc(&embd_host, embd_nb, cudaHostAllocMapped | cudaHostAllocWriteCombined);
         embd_pin_s = lsec(t0);
     };
-    if (!embd_dev && !(getenv("MK_LOAD_PINBG") && atoi(getenv("MK_LOAD_PINBG")) == 0)) embd_th.t = std::thread(embd_alloc);
+    if (!embd_dev && mkenv::env_int("MK_LOAD_PINBG", 1) != 0) embd_th.t = std::thread(embd_alloc);
     nsm = std::min(prop.multiProcessorCount, MK_MAX_GRID); // (blocks of the persistent kernel)
     if (nsm < prop.multiProcessorCount)
         fprintf(stderr, "[mk] %d SMs: the persistent kernel runs %d blocks (MK_MAX_GRID)\n", prop.multiProcessorCount, nsm);
     CK(cudaEventCreateWithFlags(&wd_ev, cudaEventDisableTiming));
-    if (const char * w = getenv("MK_WATCHDOG")) wd_limit = atof(w);
-    if (const char * w = getenv("MK_WATCHDOG_SPIN")) wd_spin_s = atof(w);
-    // (NaN: a wait would never time out, or never sleep)
-    if (std::isnan(wd_limit)) throw std::runtime_error(std::string("MK_WATCHDOG=") + getenv("MK_WATCHDOG") + ": seconds (0: plain waits)");
-    if (std::isnan(wd_spin_s))
-        throw std::runtime_error(std::string("MK_WATCHDOG_SPIN=") + getenv("MK_WATCHDOG_SPIN") + ": seconds (0: the waits sleep from the start)");
+    // (finite: with NaN a wait would never time out, or never sleep)
+    wd_limit = mkenv::env_num("MK_WATCHDOG", wd_limit, "seconds (0: plain waits)");
+    wd_spin_s = mkenv::env_num("MK_WATCHDOG_SPIN", wd_spin_s, "seconds (0: the waits sleep from the start)");
     upl.wd_s = wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; // (the weight upload: as the prefill chunks)
     if (const char * f = getenv("MK_FAULT")) {
         const std::string s = f;
         const size_t c = s.find(':');
         fault_kind = s.compare(0, c, "cuda") == 0 ? 1 : s.compare(0, c, "sticky") == 0 ? 2 : 0;
-        fault_at = c == std::string::npos ? 1 : atoi(s.c_str() + c + 1);
-        if (!fault_kind || fault_at < 1) throw std::runtime_error("MK_FAULT: cuda:<n> or sticky:<n>");
+        fault_at = 1;
+        if (c != std::string::npos) {
+            try {
+                fault_at = (int) mkenv::parse_int("MK_FAULT", s.c_str() + c + 1, INT_MIN, INT_MAX).value_or(0);
+            } catch (const std::runtime_error &) {
+                fault_at = 0; // (refused below, with the whole value)
+            }
+        }
+        if (!fault_kind || fault_at < 1) throw std::runtime_error("MK_FAULT=" + s + ": cuda:<n> or sticky:<n>");
     }
     if (memlog) {
         CK(cudaFree(0));
@@ -1164,8 +1167,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     mem_mark("GDN recurrent state");
     // MK_K8 bit 1 (prefill, exact): pk_ab2 on a second stream; its other bits are ignored
     if (const char * e = getenv("MK_K8")) {
-        k8_ab = (atoi(e) & 1) != 0;
-        if (atoi(e) & ~1) fprintf(stderr, "[mk] warning: MK_K8=%s: bits 2 and 4 are built in, only bit 1 is read\n", e);
+        const int k8 = (int) mkenv::parse_int("MK_K8", e, INT_MIN, INT_MAX).value_or(0);
+        k8_ab = (k8 & 1) != 0;
+        if (k8 & ~1) fprintf(stderr, "[mk] warning: MK_K8=%s: bits 2 and 4 are built in, only bit 1 is read\n", e);
     }
     if (mk_verbose()) fprintf(stderr, "[mk] stock2: K8 bit 1 %d\n", (int) k8_ab);
     // former environment variables (docs/CONFIGURATION.md): only their served forms are in the build
@@ -1191,13 +1195,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         std::string l2s;
         for (const L2Env & e : l2env) {
             *e.v = e.def;
-            if (const char * s = getenv(e.name); s && *s) {
-                char * end;
-                const long x = strtol(s, &end, 10);
-                if (*end || x < 0 || x > e.hi)
-                    throw std::runtime_error(std::string(e.name) + "=" + s + ": an integer from 0 to " + std::to_string(e.hi));
-                *e.v = (int) x;
-            }
+            if (const char * s = getenv(e.name))
+                if (const auto x = mkenv::parse_int(e.name, s, 0, e.hi)) *e.v = (int) *x;
             l2s += std::string(" ") + e.name + "=" + std::to_string(*e.v);
         }
         CK(mkl::set_cL2(&l2, sizeof(l2)));
@@ -1265,7 +1264,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         CK(cudaFuncSetAttribute(mkl::k_mk_cycle, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_TOTAL));
         pf_kernel_attrs();
         mkl::pk_attn_attr();
-        if (getenv("MK_EXACT") ? atoi(getenv("MK_EXACT")) != 0 : exact) mkl::pk_attn8_exa_attr();
+        if (mkenv::env_int("MK_EXACT", exact) != 0) mkl::pk_attn8_exa_attr();
         mem_mark("kernel loads (early)");
         dev_bufs();
     }
@@ -1283,7 +1282,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         // MK_ATT_I8=1 or 2 (q8 cache, -DMK_ATT_I8=1 builds): int8 Q.K^T in the decode attention of the all-q8 slots, in
         // every kernel (aq_i8_s): exact across draft depths and lanes, not bit-identical to the default fp16 Q (KLD-gated)
         {
-            const int ai8 = getenv("MK_ATT_I8") ? atoi(getenv("MK_ATT_I8")) : 0;
+            const int ai8 = mkenv::env_int("MK_ATT_I8", 0);
 #if MK_ATT_I8
             hb.att_i8 = q8 && (ai8 == 1 || ai8 == 2) ? 1 : 0;
             if (hb.att_i8)
@@ -1297,10 +1296,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         }
         // MK_MTP_WIN=N: the MTP block's decode attention sees the last N positions only (its prefill attention and
         // the KV layout are unchanged). Drafts are verified, so the output is exact; acceptance can change.
-        hb.mtp_win = getenv("MK_MTP_WIN") ? atoi(getenv("MK_MTP_WIN")) : 0;
+        hb.mtp_win = mkenv::env_int("MK_MTP_WIN", 0);
         if (hb.mtp_win > 0) fprintf(stderr, "[mk] MTP decode attention window %d positions (MK_MTP_WIN)\n", hb.mtp_win);
         // the catch-up rows before the last 5 run K / V only (same drafts; not in MK_KV_EMU builds); env MK_MTP_KVC=0: off
-        hb.mtp_kvc = !(getenv("MK_MTP_KVC") && atoi(getenv("MK_MTP_KVC")) == 0);
+        hb.mtp_kvc = mkenv::env_int("MK_MTP_KVC", 1) != 0;
         // MK_KV (q8 cache): per attention slot and K / V, q8_0 (default), q4 (kv_store_q4) or q5 / q6 / q7
         // (kv_store_qn), e.g. "V*=6r,K16=4r": comma-separated <K|V|*><slot>=<4..8>[r], slot 0..15 = attention layer
         // 4 slot + 3, 16 = MTP block, * or empty = all slots; r: stored Hadamard-rotated (K: the queries get the same
@@ -1344,11 +1343,11 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             hb.kvb[0][s] = hb.kvb[1][s] = 8;
             hb.kvr[s] = hb.kvrv[s] = 0;
         }
-        // MK_KV_WIN (with MK_KV): the window's positions, read as atoi does (0, negative or not a number: no window), at
-        // most 2^30 (the ring and window-start arithmetic is int)
+        // MK_KV_WIN (with MK_KV): the window's positions (0 or negative: no window), at most 2^30 (the ring and window-start
+        // arithmetic is int)
         int kv_win = 0;
-        if (const char * w = getenv("MK_KV_WIN"); w && w[0]) {
-            const long v = strtol(w, nullptr, 10);
+        if (const char * w = getenv("MK_KV_WIN"); w && mkenv::parse_int("MK_KV_WIN", w)) {
+            const long long v = *mkenv::parse_int("MK_KV_WIN", w);
             if (!want_kv) {
                 if (v > 0) fprintf(stderr, "[mk] MK_KV_WIN ignored: the window is for MK_KV's low-bit sides (MK_KV is empty)\n");
             } else if (v > (1L << 30)) {
@@ -1373,7 +1372,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             if (kv_win > 0) {
                 const int win = kv_win;
                 rc = (size_t) ((win + ATT_BUCKET - 1) / ATT_BUCKET + 1) * ATT_BUCKET + ATP; // (hb.kvrc below)
-                const bool all = getenv("MK_KV_WIN_ALL") && atoi(getenv("MK_KV_WIN_ALL")) != 0;
+                const bool all = mkenv::env_int("MK_KV_WIN_ALL", 0) != 0;
                 for (int w = 0; w < 2; w++)
                     for (int s = 0; s < kv_slots; s++)
                         if (hb.kvb[w][s] != 8 || all) ring_b += (size_t) NKV * rc * (HD + HD / 16) + 32;
@@ -1382,7 +1381,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             const size_t row_b = (q8 ? (vbytes[0] + vbytes[1]) / hb.ctx + (size_t) kv_slots * NKV * (HD / 32) * 4
                                      : (size_t) kv_slots * NKV * HD * 4) + 32 * sizeof(float2);
             fit_b = (q8 ? vbytes[0] + vbytes[1] + (size_t) 2 * rows * (HD / 32) * 2 + 64 : rows * HD * 4 + 32) + ring_b;
-            const bool ex = getenv("MK_EXACT") ? atoi(getenv("MK_EXACT")) != 0 : exact;
+            const bool ex = mkenv::env_int("MK_EXACT", exact) != 0;
             const char * cd = getenv("MK_CK_DEVICE");
             // (exact checkpoints keep the rings when there are any: ck_pool's ring_bytes_ck > 0, which pf_init's cap reads)
             const size_t scr = pf_scratch_bytes(pf_cap_eff(ex && ring_b > 0, (int) rc), ex);
@@ -1398,10 +1397,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 CK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
             }
             const double MiB = 1048576.0;
-            const char * mg = getenv("MK_VRAM_MARGIN");
             // (384: the pool reserves ~100 MiB over the cache's bytes, and the free figure moves by up to ~150 MiB between processes
             // with the desktop's use; at the -c a 256 MiB margin gives, free memory can drop below 5 MiB)
-            const long long margin = (long long) ((mg ? std::max(0.0, atof(mg)) : 384.0) * MiB);
+            const long long margin = (long long) (std::max(0.0, mkenv::env_num("MK_VRAM_MARGIN", 384.0)) * MiB);
             const long long avail = (long long) fr + (long long) (res > used ? res - used : 0);
             const long long left = avail - (long long) (fit_b + post);
             if (mk_verbose())
@@ -1420,7 +1418,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                          "WSL2) would put the overflow in system memory (slower decode, varying per process); other drivers fail later. "
                          "%s (MK_VRAM_OVERCOMMIT=1: load anyway)",
                          avail / MiB, ctx, fit_b / MiB, post / MiB, (margin - left) / MiB, margin / MiB, fits.c_str());
-                if (!(getenv("MK_VRAM_OVERCOMMIT") && atoi(getenv("MK_VRAM_OVERCOMMIT")) != 0)) throw std::runtime_error(msg);
+                if (mkenv::env_int("MK_VRAM_OVERCOMMIT", 0) == 0) throw std::runtime_error(msg);
                 fprintf(stderr, "[mk] warning: %s\n", msg);
             }
         }
@@ -1476,7 +1474,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             // MK_KV_WIN_ALL=1 (test knob): rings for the q8 sides too. Their ring rows are the same q8 rows as the main
             // buffer (and k_ring_refill re-stores a q8 row exactly), so output must stay byte-identical to no window:
             // exercises the ring write / read / refill paths with an exact expectation.
-            const bool win_all = getenv("MK_KV_WIN_ALL") && atoi(getenv("MK_KV_WIN_ALL")) != 0;
+            const bool win_all = mkenv::env_int("MK_KV_WIN_ALL", 0) != 0;
             int nr = 0;
             for (int w = 0; w < 2; w++)
                 for (int s = 0; s < kv_slots; s++)
@@ -1499,8 +1497,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             fprintf(stderr, "[mk] warning: the KV fit check counted %zu bytes for the KV cache, it took %zu: update the check\n",
                     fit_b, alloc_bytes - ab0);
         // (--agents, MK_AGENTS: this is the engine's own sequence, for the warm-up; slots_open reports the slots' caches)
-        const char * agents = getenv("MK_AGENTS");
-        if (mk_verbose() || !(agents && atoi(agents) > 0)) {
+        if (mk_verbose() || mkenv::env_int("MK_AGENTS", 0) <= 0) {
             char t[160];
             snprintf(t, sizeof t, "[mk] KV cache %s, %.2f GB for %s positions", q8 ? kv_label().c_str() : "fp16", gb,
                      grouped(ctx).c_str());

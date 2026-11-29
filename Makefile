@@ -89,12 +89,12 @@ qwen38_mk.o: qwen38_mk.cu mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h prefill.c
 
 # the host side (no device code: a change here does not rebuild qwen38_mk.o); the same flags, so the shared definitions agree
 HOST_SRC = engine.cu ck_pool.cu loader.cu prefill_host.cu state_files.cu host_store.cu lanes.cu
-HOST_HDR = engine_impl.h mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h load_checks.h loader.cuh wv_host.cuh
+HOST_HDR = engine_impl.h env_num.h mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h load_checks.h loader.cuh wv_host.cuh
 HOST_OBJ = $(HOST_SRC:.cu=.o)
 $(HOST_OBJ): %.o: %.cu $(HOST_HDR) build/nvflags
 	$(NVCC) $(NVFLAGS) -I$(LLAMA)/ggml/include -MD -MF $@.d -c $< -o $@
 
-qwen38_mk: qwen38_mk.o $(HOST_OBJ) main.cu logit_stats.h
+qwen38_mk: qwen38_mk.o $(HOST_OBJ) main.cu env_num.h logit_stats.h
 	$(NVCC) -O3 -std=c++17 $(LINKARCH) -I$(LLAMA)/include -I$(LLAMA)/ggml/include main.cu qwen38_mk.o $(HOST_OBJ) \
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
 
@@ -107,7 +107,7 @@ build/mk_build_info.h: FORCE
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # engine + tokenizer as a shared library with a C API (capi.cpp), used by server/mk_server.py
-libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp qwen38_mk.h build/mk_build_info.h
+libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp env_num.h qwen38_mk.h build/mk_build_info.h
 	$(NVCC) -O3 -std=c++17 $(LINKARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp qwen38_mk.o $(HOST_OBJ) \
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
 

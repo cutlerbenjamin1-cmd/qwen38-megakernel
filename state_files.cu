@@ -206,6 +206,9 @@ void MKEngine::Impl::st_save(const std::string & path, const std::string & key, 
 
 bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, int hend) {
     static const char magic[9] = "MKSTATE2";
+    // MK_STATE_WARM_MS (default 1000; 0: off): GPU warm-up before the decode (st_warm, at the end), read first (a value it
+    // refuses fails the call before the file is read)
+    const double wms = mkenv::env_num("MK_STATE_WARM_MS", 1000.0);
     const auto t0 = lclk::now();
     const int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
@@ -274,8 +277,6 @@ bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, 
     }
     munmap(mp, fsz);
     kv_top = std::max(kv_top, hend); // (as pf_run of 0 .. hend - 1)
-    // MK_STATE_WARM_MS (default 1000; 0: off): GPU warm-up before the decode (st_warm)
-    const double wms = getenv("MK_STATE_WARM_MS") ? atof(getenv("MK_STATE_WARM_MS")) : 1000.0;
     if (wms > 0) {
         mkl::st_warm(nsm * 4, (unsigned long long) (std::min(wms, 1e12) * 1e6)); // (ns; 1e12 ms: in range, never reached)
         CK(cudaGetLastError());

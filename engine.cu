@@ -476,8 +476,8 @@ static long g_sub_n[MAXD + 1][PH_COUNT];
 void MKEngine::Impl::prof_collect(int T) {
     std::vector<unsigned long long> pr(4096 + 1024 * 128);
     CK(cudaMemcpy(pr.data(), hb.prof, pr.size() * 8, cudaMemcpyDeviceToHost));
-    static const long dump_at = getenv("MK_PROF_DUMP") ? atol(getenv("MK_PROF_DUMP")) : 0;
-    static const long dump_n = getenv("MK_PROF_DUMP_N") ? std::max(1L, atol(getenv("MK_PROF_DUMP_N"))) : 1;
+    static const long dump_at = (long) mkenv::env_ll("MK_PROF_DUMP", 0, LONG_MIN, LONG_MAX);
+    static const long dump_n = std::max(1L, (long) mkenv::env_ll("MK_PROF_DUMP_N", 1, LONG_MIN, LONG_MAX));
     if (dump_at > 0 && launches_seen >= dump_at && launches_seen < dump_at + dump_n)
         prof_dump(pr, launches_seen, T, nsm, dump_n > 1);
     unsigned long long prev = pr[0] >> 8;
@@ -582,7 +582,7 @@ void MKEngine::Impl::print_profile() {
 
 void MKEngine::Impl::gsync_bench_host(int N) {
     bar_live = false; // (these launches zero the barrier words themselves and leave no BAR_BASE)
-    const int reps = getenv("MK_GSB_REPS") ? std::max(3, atoi(getenv("MK_GSB_REPS"))) : 15;
+    const int reps = std::max(3, mkenv::env_int("MK_GSB_REPS", 15));
     mkl::st_warm(nsm * 4, (unsigned long long) 1500 * 1000000ull);
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
@@ -627,8 +627,8 @@ void MKEngine::Impl::gsync_bench_host(int N) {
 
 void MKEngine::Impl::bench() {
     bar_live = false; // (these launches zero the barrier words themselves and leave no BAR_BASE)
-    if (const char * g = getenv("MK_GSB")) {
-        gsync_bench_host(std::max(1, atoi(g)));
+    if (const auto g = mkenv::opt_int("MK_GSB")) {
+        gsync_bench_host(std::max(1, *g));
         return;
     }
     const char * names[3] = {"ffn_gu", "ffn_down", "dn_proj"};

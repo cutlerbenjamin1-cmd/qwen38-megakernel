@@ -1,8 +1,9 @@
 """docs/CONFIGURATION.md against the MK_* names of the code, both ways: every name the code reads is in it, every
 variable its tables list is read, and no doc names an MK_* the code does not have. Sources only (no build, no engine).
 
-What counts as read: the engine's and vision library's getenv("MK_...") calls and the name tables it loops getenv over
-(loader.cu's former variables and L2 budgets; the state-file key's skip list holds prefixes, not reads), every quoted
+What counts as read: the engine's and vision library's getenv("MK_...") calls, env_num.h's readers of the numeric ones
+(mkenv::env_int("MK_...", ...) and the like) and the name tables it loops getenv over (loader.cu's former variables and
+L2 budgets; the state-file key's skip list holds prefixes, not reads), every quoted
 MK_* literal of the Python (server, scripts, bench, tools) and every MK_* word of the launchers' commands. The test
 suite's own switches (quoted MK_* literals of tests/conftest.py: not settings of the build, launchers, server or engine,
 so not CONFIGURATION.md's) exist too, and the CI workflows may name only variables something reads."""
@@ -52,7 +53,7 @@ def read_names():
     got = {}
     for p in C_FILES:
         t, f = _text(p), p.relative_to(ROOT).as_posix()
-        for m in re.finditer(r'getenv\s*\(\s*"(' + NAME + ')"', t):
+        for m in re.finditer(r'(?:getenv|mkenv::\w+)\s*\(\s*"(' + NAME + ')"', t):
             got.setdefault(m[1], f"{f} (getenv)")
         for m in re.finditer(r"for \(const char \* \w+ : \{(.*?)\}\)", t, re.S):  # (a list of names getenv'd in a loop)
             for n in re.findall(r'"(' + NAME + ')"', m[1]):
