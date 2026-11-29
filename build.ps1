@@ -89,6 +89,21 @@ function Copy-LlamaDlls([string] $dir) {
 }
 
 New-Item -ItemType Directory -Force build_win | Out-Null
+# the executables' application manifest (Windows 10 1903 and later; older Windows ignores it): the process's ANSI code
+# page is UTF-8, so that their arguments (model and image paths, -p prompts), file opens and getenv take any character,
+# as llama.cpp's file opens (UTF-8) expect; and paths longer than MAX_PATH where Windows allows them (LongPathsEnabled).
+# Linked into qwen38_mk.exe and tools\*.exe; not into the DLLs, which run in their host's process (its code page)
+Set-Content -Encoding ascii "build_win\exe.manifest" @(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">',
+    '  <application xmlns="urn:schemas-microsoft-com:asm.v3">',
+    '    <windowsSettings>',
+    '      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>',
+    '      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>',
+    '    </windowsSettings>',
+    '  </application>',
+    '</assembly>')
+$exeManifest = @("/MANIFEST:EMBED", "/MANIFESTINPUT:build_win\exe.manifest")
 if (& $want "engine") {
     Run "cl.exe" ($cl + @("/c", "compat_win32.cpp", "/Fobuild_win\compat_win32.obj"))
     $nvBase = @("-O3", "-std=c++17") + $nvArch + @("-Xptxas", "-dlcm=cg", "-Xptxas", "-v", "-Xcompiler", $hostFlags) + $trim +
@@ -138,27 +153,14 @@ if (& $want "engine") {
     # its calls (/EHs does not undo the c; cl warns D9025)
     Run $nvcc ($link + @("-Xcompiler", "/EHc-", "-shared", "-Ibuild_win", "capi.cpp") + $engineObj + @("build_win\compat_win32.obj") +
                $llLib + @("-Xlinker", "/DEF:build_win\qwen38mk.def", "-o", "qwen38mk.dll"))
-    # the CLI's application manifest (Windows 10 1903 and later; older Windows ignores it): the process's ANSI code page is
-    # UTF-8, so that its arguments (model paths, -p prompts), file opens and getenv take any character, as llama.cpp's
-    # file opens (UTF-8) expect; and paths longer than MAX_PATH where Windows allows them (LongPathsEnabled)
-    Set-Content -Encoding ascii "build_win\qwen38_mk.manifest" @(
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-        '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">',
-        '  <application xmlns="urn:schemas-microsoft-com:asm.v3">',
-        '    <windowsSettings>',
-        '      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>',
-        '      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>',
-        '    </windowsSettings>',
-        '  </application>',
-        '</assembly>')
     Run $nvcc ($link + @("main.cu") + $engineObj + @("build_win\compat_win32.obj") + $llLib +
-               @("-Xlinker", "/MANIFEST:EMBED", "-Xlinker", "/MANIFESTINPUT:build_win\qwen38_mk.manifest", "-o", "qwen38_mk.exe"))
+               @("-Xlinker", $exeManifest[0], "-Xlinker", $exeManifest[1], "-o", "qwen38_mk.exe"))
     Copy-LlamaDlls $PSScriptRoot
 }
 if (& $want "tools") {
     foreach ($t in @("vocab_freq", "llama_ref")) {
         Run "cl.exe" ($cl + @("/I$Llama\include", "/I$Llama\ggml\include", "tools\$t.cpp", "/Fobuild_win\$t.obj",
-                              "/Fetools\$t.exe", "/link") + $llLib)
+                              "/Fetools\$t.exe", "/link") + $exeManifest + $llLib)
     }
     Copy-LlamaDlls (Join-Path $PSScriptRoot "tools")
 }
@@ -173,8 +175,10 @@ if (& $want "vision") {
     Write-Def "vision\mk_vision.cpp" "mkv_" "qwen38vision.dll" "build_win\qwen38vision.def"
     Run "cl.exe" ($cl + $vinc + @("/LD", "vision\mk_vision.cpp", "build_win\vit_cpu.obj", "build_win\vision_win32.obj",
                                   "/Fobuild_win\mk_vision.obj", "/Feqwen38vision.dll", "/link", "/DEF:build_win\qwen38vision.def") + $vlib)
-    Run "cl.exe" ($cl + @("/Ivision", "vision\mkv_cli.cpp", "/Fobuild_win\mkv_cli.obj", "/Fetools\mkv_cli.exe", "/link", "qwen38vision.lib"))
-    Run "cl.exe" ($cl + $vinc + @("tools\vision_ref.cpp", "/Fobuild_win\vision_ref.obj", "/Fetools\vision_ref.exe", "/link") + $vlib)
+    Run "cl.exe" ($cl + @("/Ivision", "vision\mkv_cli.cpp", "/Fobuild_win\mkv_cli.obj", "/Fetools\mkv_cli.exe", "/link") + $exeManifest +
+                  @("qwen38vision.lib"))
+    Run "cl.exe" ($cl + $vinc + @("tools\vision_ref.cpp", "/Fobuild_win\vision_ref.obj", "/Fetools\vision_ref.exe", "/link") + $exeManifest +
+                  $vlib)
     Copy-LlamaDlls $PSScriptRoot
     Copy-Item qwen38vision.dll tools -Force
     Copy-LlamaDlls (Join-Path $PSScriptRoot "tools")

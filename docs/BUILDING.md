@@ -182,9 +182,9 @@ python -m venv .venv; .venv\Scripts\pip install -r requirements.txt huggingface_
 - **What `build.ps1` builds:** `qwen38mk.dll` (the server's engine), `qwen38_mk.exe` (CLI), `qwen38vision.dll` and
   `tools\*.exe`, with the Makefile's nvcc flags and `MKFLAGS`. It writes `ptxas.log` and copies llama.cpp's DLLs next
   to the outputs. It finds Visual Studio 2022 itself (vswhere) and sets up its environment.
-- **`qwen38_mk.exe`'s manifest:** the CLI runs in the UTF-8 code page (Windows 10 1903 or later), so that model paths,
-  `-p` prompts and other arguments with any characters reach it intact, and takes paths longer than 260 characters
-  where Windows allows them (`LongPathsEnabled`).
+- **The executables' manifest:** `qwen38_mk.exe` and `tools\*.exe` run in the UTF-8 code page (Windows 10 1903 or
+  later), so that model and image paths, `-p` prompts and other arguments with any characters reach them intact, and
+  take paths longer than 260 characters where Windows allows them (`LongPathsEnabled`).
 - **Parameters:** `-MkFlags` sets `MKFLAGS`; `-Targets engine|vision|tools` builds one part (`vision`
   needs no CUDA compile); `-Arch sm_86` overrides the GPU architecture (default: the first GPU's); `-Llama` points at
   another llama.cpp build; `-Cuda` at the toolkit; `-Release` is the packages' build (as `make RELEASE=1`, and source
