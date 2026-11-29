@@ -858,8 +858,8 @@ void mk_stats(void * hp, long * cycles, long * drafted, long * accepted) {
 
 // out[0..6]: the engine's own sequence's decode cycles, drafted tokens, accepted drafts, the last step's tokens verified,
 // its drafts for the next step, its accepted drafts, then the page-locked host bytes of the process (mk_host_pinned);
-// returns the count written (up to cap). Host counters only: no GPU work, no wait (the server reads it from its HTTP
-// threads for /props)
+// returns the count written (up to cap). Host values only, no GPU work and no wait: callable from any thread (the server's
+// /props reads it from an HTTP thread), the counters then as a step running meanwhile has them
 int mk_stats2(void * hp, long long * out, int cap) {
     return caught(-1, [&] {
         const MKStats & s = static_cast<Handle *>(hp)->eng->stats;
