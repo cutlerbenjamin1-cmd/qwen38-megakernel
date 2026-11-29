@@ -174,6 +174,9 @@ class ToolCallParser:
         self.end = 0  # where the last complete call ends in text
         self.started = 0  # calls started in the stream
         self.open = []  # where the calls started in the stream that did not complete begin
+        # calls the reply would carry that were started (their function name read) and never completed: left open at
+        # the end, or a new <tool_call> before their closing tags
+        self.broken = 0
         self.cur = None  # the call being read
 
     def feed(self, text, final=False):
@@ -233,8 +236,8 @@ class ToolCallParser:
         name = m.group(1).strip()
         props = self.schemas.get(name, {})
         self.cur = c = {"start": self.start, "name": name, "id": "call_" + uuid.uuid4().hex[:24], "props": props,
-                        "args": {}, "n": 0, "index": None}
-        if self.events and not (self.one and self.calls):
+                        "args": {}, "n": 0, "index": None, "carried": not (self.one and self.calls)}
+        if self.events and c["carried"]:
             c["index"], self.started = self.started, self.started + 1
             out.append(("start", c["index"], c["id"], name))
         self.pos, self.state = m.end(), "between"
@@ -349,6 +352,7 @@ class ToolCallParser:
     def _drop(self):
         """the call being read is not a call: a new <tool_call> before its closing tags, or (returns False: the end)
         left open at the end of the text, whose unclosed value or tag may hold anything (no call is looked for in it)"""
+        self.broken += self.cur["carried"]
         if self.cur["index"] is not None:
             self.open.append(self.cur["start"])
         self.cur, self.state = None, "seek"
@@ -603,6 +607,11 @@ class OutputParser:
     def calls(self):
         """the complete tool calls (OpenAI's shape)"""
         return self.tc.calls if self.tc else []
+
+    @property
+    def broken(self):
+        """how many calls the reply would carry were started and never completed (ToolCallParser.broken)"""
+        return self.tc.broken if self.tc else 0
 
     def feed(self, text, final=False):
         """returns [(kind, text)] with kind in {reasoning, content}, and ("tool_call", delta) (calls)"""

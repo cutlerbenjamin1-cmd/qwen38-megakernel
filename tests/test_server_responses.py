@@ -484,6 +484,22 @@ class ResponsesHttpTests(_HttpCase):
         self.assertEqual([(x["type"], x["status"]) for x in final["output"]],
                          [("reasoning", "completed"), ("message", "completed"), ("function_call", "incomplete")])
 
+    def test_a_complete_call_with_a_started_call_left_open_is_incomplete(self) -> None:
+        """a complete call, then one started and left open (the end of generation inside it): incomplete with
+        max_output_tokens, as a cut by max_output_tokens, streamed and not; the complete call is still returned"""
+        srv, http_ = self.serve_unsloth(_pieces(self.REPLY + "\n" + self.WRITE[:40]))
+        body = _codex(CODEX_INPUT)
+        _, _, ev = _post(http_.port, "/v1/responses", body)
+        final = self.check_stream(ev)
+        self.assertEqual((ev[-1][0], final["status"], final["incomplete_details"]),
+                         ("response.incomplete", "incomplete", {"reason": "max_output_tokens"}))
+        self.assertEqual([(x["type"], x["status"]) for x in final["output"]],
+                         [("reasoning", "completed"), ("message", "completed"), ("function_call", "completed"),
+                          ("function_call", "incomplete")])
+        _, _, o = _post(http_.port, "/v1/responses", {**body, "stream": False})
+        self.assertEqual((o["status"], o["incomplete_details"], [x["type"] for x in o["output"]]),
+                         ("incomplete", {"reason": "max_output_tokens"}, ["reasoning", "message", "function_call"]))
+
     def test_errors(self) -> None:
         srv, http_ = self.serve_unsloth(["ok"])
         for body in ({"input": "x", "previous_response_id": "resp_1"}, {"input": "x", "tool_choice": "required"},

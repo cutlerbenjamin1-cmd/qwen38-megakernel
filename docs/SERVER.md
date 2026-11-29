@@ -646,7 +646,10 @@ Streams follow each API's event format (above). Tool calls are parsed as the mod
   contains it, as llama.cpp's parser reads it). A call counts only with both closing tags (`</function>`,
   `</tool_call>`): one cut by `max_tokens` or a stop string, or left open at the end of the reply, is returned as text
   at the end of `content`. Complete calls before it are still returned; `finish_reason` is "length" after `max_tokens`,
-  else "tool_calls" after complete calls and "stop" without them.
+  and also when the reply has complete calls and a call that was started (its function name written) and never
+  completed, however the reply ended (the end of generation or a stop string inside it, or a new `<tool_call>` before
+  its closing tags), so a client that runs the complete calls sees that the reply is cut (Anthropic `max_tokens`,
+  Responses `incomplete`); else "tool_calls" after complete calls and "stop" without them.
 - Streams send each call as it is generated, as OpenAI and llama-server do: a `delta.tool_calls` entry with `index`,
   `id`, `type` and `function.name` (`arguments` "") once the function name is complete, then entries with `index` and
   pieces of `function.arguments`. A string parameter's value goes out as it is generated (JSON-escaped); other values
@@ -689,7 +692,8 @@ stream sends it in `content` only, as llama-server). `/v1/messages` replies keep
 `stop` (a string or a list; at most 64 strings of at most 1,024 characters; empty ones are dropped). As in
 llama-server they are matched on the whole generated text, reasoning and tool-call markup included: the reply ends
 before the first stop string to complete, token by token (a shorter one that completes first wins over a longer one
-that started earlier), with `finish_reason` "stop" ("tool_calls" when complete calls came before it). A stream
+that started earlier), with `finish_reason` "stop" ("tool_calls" when complete calls came before it, "length" when it
+also cut a call started after them: [Streaming and tool calls](#streaming-and-tool-calls)). A stream
 holds back text that could be the start of a stop string until the next token decides it. Tokens the engine accepted in
 the same cycle after the stop (MTP drafts) are dropped; the next request continues from the reply that was sent (the
 reuse finds the divergence, as after `max_tokens`).

@@ -592,6 +592,46 @@ class ToolCallCutTests(_HttpCase):
                 with self.assertRaises(ValueError):  # (never valid JSON: a client cannot run it)
                     json.loads(calls[0]["function"]["arguments"])
 
+    def test_complete_calls_with_a_started_call_left_incomplete_are_length(self) -> None:
+        """complete calls and a call that was started (its function name written) and never completed, however the reply
+        ended (the end of generation inside it, a stop string, a new <tool_call> before its closing tags): length, so a
+        client that runs the complete calls sees the reply is cut (Anthropic max_tokens, Responses incomplete); a
+        broken call without complete ones, a <tool_call> that names no function, or a call parallel_tool_calls false
+        drops anyway keep their finish"""
+        stopped = CALL.replace("/etc/hostname", "/etc/STOPHERE")
+        cases = [(CALL + "\n" + CALL[:40], {}, "length", 1),  # (the end of generation inside its first parameter)
+                 (CALL[:CALL.index("</function>")] + CALL, {}, "length", 1),  # (a new call before the closing tags)
+                 (CALL + "\n" + stopped, {"stop": ["STOPHERE"]}, "length", 1),
+                 (CALL + "\n" + CALL[:40], {"parallel_tool_calls": False}, "tool_calls", 1),
+                 (CALL + "\n<tool_call>\n", {}, "tool_calls", 1),
+                 (CALL + "\n" + CALL, {}, "tool_calls", 2),
+                 ("Let me look.\n\n" + CALL[:40], {}, "stop", 0)]
+        for text, extra, want, n_calls in cases:
+            pieces = [text[i:i + 3] for i in range(0, len(text), 3)]
+            _, http_ = self.serve(_ScriptEngine(pieces))
+            body = {"messages": [{"role": "user", "content": "hostname?"}], "tools": TOOLS, "max_tokens": 500, **extra}
+            status, data = http_.post(body)
+            c = json.loads(data)["choices"][0]
+            self.assertEqual((c["finish_reason"], len(c["message"].get("tool_calls") or [])), (want, n_calls), text)
+            _, events = _sse(http_.raw(_request({**body, "stream": True}), until=b"0\r\n\r\n"))
+            finish = [ch["finish_reason"] for e in events[:-1] for ch in json.loads(e)["choices"] if ch["finish_reason"]]
+            self.assertEqual(finish, [want], text)
+            # Anthropic: the length path's max_tokens
+            anth = {"model": "m", "max_tokens": 500, "messages": body["messages"],
+                    "tools": [{"name": "read_file", "input_schema": TOOLS[0]["function"]["parameters"]}],
+                    **({"stop_sequences": extra["stop"]} if "stop" in extra else {}),
+                    **({"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}} if extra.get("parallel_tool_calls")
+                       is False else {})}
+            reason = {"length": "max_tokens", "tool_calls": "tool_use", "stop": "end_turn"}[want]
+            c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=20)
+            c.request("POST", "/v1/messages", json.dumps(anth), {"Content-Type": "application/json"})
+            self.assertEqual(json.loads(c.getresponse().read())["stop_reason"], reason, text)
+            c.close()
+            raw = http_.raw(_request({**anth, "stream": True}).replace(b"/v1/chat/completions", b"/v1/messages"),
+                            until=b"0\r\n\r\n")
+            self.assertEqual([d["delta"]["stop_reason"] for n, d in _sse_events(raw)[1] if n == "message_delta"], [reason],
+                             text)
+
 
 # === srv: image ownership, MK_MAX_IMAGES ===
 class _FakeVisionLib:

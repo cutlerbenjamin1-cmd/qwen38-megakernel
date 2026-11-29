@@ -275,9 +275,12 @@ class GenerateMixin:
         if shown:
             emit("content", shown)
         # a call cut by max_tokens is text (a stream's client has it as a call it started, arguments incomplete), and the
-        # reply ends with "length" (complete calls before it are still sent)
+        # reply ends with "length" (complete calls before it are still sent); so does one with complete calls and a call
+        # that was started and never completed, however it ended: a client that runs the complete ones sees the cut
+        broke = False
         if calls and not (rest and finish == "length"):
-            finish = "tool_calls"
+            broke = parser.broken > 0
+            finish = "length" if broke else "tool_calls"
         self.context_full = full and finish == "length"
         t2 = time.time()
         dt = max(t2 - t1, 1e-9)
@@ -294,6 +297,7 @@ class GenerateMixin:
             parts.append(ph)
         parts.append(f"finish {finish}" + (f" ({plural(len(calls), 'call')})" if calls else "")
                      + (" (the context is full)" if self.context_full else "")
+                     + (f" ({plural(parser.broken, 'started call')} not completed)" if broke else "")
                      + (f" (stop string; {dropped} tok of the cycle dropped)" if stopper.word is not None else "")
                      + (f" (t_max_predict_ms; {dropped} tok of the cycle dropped)" if timed_out else ""))
         if t_req:
