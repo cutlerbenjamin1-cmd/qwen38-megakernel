@@ -20,6 +20,19 @@ PIN_MIN = 1024  # a shared prefix shorter than this is not pinned (Server.ck_pin
 MISS_MIN = 256
 
 
+def thinking_flag_error(kw):
+    """what is wrong with chat_template_kwargs' enable_thinking (a request's, or --chat-template-kwargs'), else None.
+    true and false are taken, and null, handed to the template as it is (llama-server v1.0.0 takes it so, and refuses a
+    string). Any other value would reach the template too, where it fails both of Qwen3.8's tests `enable_thinking is
+    true` and `is false`: thinking on without the reasoning effort's instruction, a prompt no boolean renders."""
+    v = kw.get("enable_thinking")
+    if v is None or isinstance(v, bool):
+        return None
+    kind = ("a string" if isinstance(v, str) else "a number" if isinstance(v, (int, float)) else
+            "an array" if isinstance(v, list) else "an object")
+    return f"enable_thinking must be true or false, not {kind}"
+
+
 class PromptMixin:
     def prompt_tokens(self, body):
         """the token count of the request's prompt (rendered with the chat template, images as their tokens), without
@@ -41,6 +54,9 @@ class PromptMixin:
         kw = body.get("chat_template_kwargs") or {}
         if not isinstance(kw, dict):
             raise BadRequest("chat_template_kwargs must be an object")
+        why = thinking_flag_error(kw)
+        if why:
+            raise BadRequest(f"chat_template_kwargs.{why}")
         kw = dict(kw)
         eff = body.get("reasoning_effort")  # (OpenAI's top-level field; chat_template_kwargs win)
         if isinstance(eff, str) and eff:
