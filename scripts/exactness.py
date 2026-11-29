@@ -68,7 +68,8 @@ Checks the exactness claims of README.md ("Exact output") on this build:
   mtp     greedy ids without the MTP layer (--no-mtp, depth 0) equal the drafted ones
   long    the same at no drafts and the deepest over --long-tokens of output: a near-tie can take 1,000 tokens to come up
           (each cache; a run shorter than --long-min fails: it would prove nothing)
-  policy  greedy ids under every draft policy of POLICIES equal the long check's without drafts
+  policy  greedy ids under every draft policy of POLICIES equal the long check's without drafts (MK_POLICY empty: the
+          first is the engine's defaults whatever the caller set)
   chunks  with exact reuse (MK_EXACT=1) the state digest and greedy ids after a ~5k-token prompt do not depend on the
           prefill chunk size (MK_PF_CAP; each cache)
   server  with --exact-reuse, a follow-up turn, an edited turn and a sampled follow-up (fixed seed) on a warm server
@@ -554,9 +555,10 @@ class Check:
                     self.same(what, got)
 
     def policy(self):
+        # (MK_POLICY empty: the default job, which sets no --policy, runs the engine's defaults whatever the caller set)
         top = max(self.a.depths)
         jobs = [(f"policy_{i}", ["-p", ESSAY, "-d", str(top)] + (["--policy", spec] if spec else [])) for i, (_, spec) in enumerate(POLICIES)]
-        self.batch("policy", jobs, n=self.a.long_tokens, ctx=16384)
+        self.batch("policy", jobs, n=self.a.long_tokens, ctx=16384, env={"MK_POLICY": ""})
         got = {"no drafts": self.rec.get("long/q8/essay/d0")}
         for i, (label, _) in enumerate(POLICIES):
             got[label] = self.rec[f"policy/{label}"] = self.ids(f"policy_{i}")
@@ -570,7 +572,7 @@ class Check:
         # preset F (the served one) on the long check's prompt past its window, against that check's run without drafts
         src = ["-f", self.long_file(ESSAY), "-d", str(top)]
         jobs = [(f"policy_F_{i}", src + (["--policy", spec] if spec else [])) for i, (_, spec) in enumerate(POLICIES)]
-        self.batch("policy_F", jobs, n=self.a.long_tokens, ctx=16384, env=PRESETS["F"])
+        self.batch("policy_F", jobs, n=self.a.long_tokens, ctx=16384, env={**PRESETS["F"], "MK_POLICY": ""})
         got = {"no drafts": self.rec.get("long/F/code/d0")}
         for i, (label, _) in enumerate(POLICIES):
             got[label] = self.rec[f"F/policy/{label}"] = self.ids(f"policy_F_{i}")

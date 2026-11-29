@@ -17,13 +17,14 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "exactness.py")
 
-# qwen38_mk: ids and a digest from the prompt (+ STUB_SALT); STUB_BREAK=d<n> / cap<n> changes them at that depth / chunk;
-# depths above 0 report drafts unless STUB_NO_DRAFTS=1
+# qwen38_mk: ids and a digest from the prompt (+ STUB_SALT); STUB_BREAK=d<n> / cap<n> / policy <spec> changes them at that
+# depth / chunk / draft policy (a job's --policy, else MK_POLICY, as the engine takes it; at depths above 0); depths above
+# 0 report drafts unless STUB_NO_DRAFTS=1
 STUB_CLI = r'''
 import hashlib, os, re, shlex, sys
 
 def run(args, out, err):
-    prompt, depth, sampled, dig, policy = "default", "2", False, False, ""
+    prompt, depth, sampled, dig, policy = "default", "2", False, False, os.environ.get("MK_POLICY", "")
     i = 0
     while i < len(args):
         a = args[i]
@@ -36,7 +37,8 @@ def run(args, out, err):
         elif a in ("-n", "-o", "--top-p", "--top-k", "--seed"): i += 1
         i += 1
     kv = os.environ.get("MK_KV", "")
-    brk = os.environ.get("STUB_BREAK", "") in ("d" + depth, "cap" + os.environ.get("MK_PF_CAP", "-"), "policy " + policy,
+    brk = os.environ.get("STUB_BREAK", "") in ("d" + depth, "cap" + os.environ.get("MK_PF_CAP", "-"),
+                                               "policy " + policy if depth != "0" else "-",  # (a policy only chooses drafts)
                                                kv + "/d" + depth if kv else "-", kv + "/cap" + os.environ.get("MK_PF_CAP", "-") if kv else "-")
     h = hashlib.sha256((os.environ.get("STUB_SALT", "") + kv + prompt + ("s" if sampled else "")).encode()).digest()
     ids = [str(b) for b in h[:12]]
@@ -241,6 +243,16 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL policy: greedy ids under every draft policy equal no drafts", out)
         self.assertIn("tight gates vs no drafts: first difference at output token 5", out)
+
+    def test_the_default_policy_job_runs_the_defaults_whatever_the_caller_set(self) -> None:
+        # (a caller's MK_POLICY that changes the drafted ids: the long check runs under it and fails, the policy batches
+        # run with it empty, so their first job is the engine's defaults and the policy checks pass)
+        rc, out = self.run_script("polenv", "--legs", "long,policy", "--presets", "q8,F", MK_POLICY="stop=0.3",
+                                  STUB_BREAK="policy stop=0.3")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL long, q8, essay: greedy ids over 12 tokens identical at no drafts and 7", out)
+        self.assertIn("PASS policy: greedy ids under every draft policy equal no drafts", out)
+        self.assertIn("PASS policy F past its window: greedy ids under every draft policy equal no drafts", out)
 
     def test_policy_needs_the_long_check(self) -> None:
         rc, out = self.run_script("bad2", "--legs", "policy")

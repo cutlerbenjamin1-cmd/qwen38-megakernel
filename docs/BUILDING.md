@@ -287,8 +287,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
   `python scripts\exactness.py -m <gguf>`) checks the README's [exact output](../README.md#exact-output) claims on the
   GPU: greedy ids identical at 0, 4 and 7 drafts and without the MTP
-  layer, over up to 2,048 tokens at no drafts and 7, and under eleven draft policies (the default and ten `MK_POLICY`
-  settings); the exact-reuse state digest and ids
+  layer, over up to 2,048 tokens at no drafts and 7, and under eleven draft policies (the defaults, with `MK_POLICY`
+  empty whatever the caller set, and ten `MK_POLICY` settings); the exact-reuse state digest and ids
   independent of the prefill chunk size; a warm server's follow-up, edited and sampled replies equal to a fresh server's,
   at 32k and at ~100k with the launchers' settings; parked conversations, a side request and resumed sessions equal to a
   fresh server's; a follow-up at ~255k on preset F; and with `--agents 1` a prompt fed in slot prefill chunks of 100
