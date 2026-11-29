@@ -267,6 +267,32 @@ class GateHttpTests(_GateCase):
         self.assertEqual(self.ask(loading, "GET", "/health", [], host=False)[0], 400)
         self.assertEqual(self.ask(loading, "GET", "/health", [])[0], 503)
 
+    def test_an_http_0_9_request_line_is_answered_as_on_python_3_12(self) -> None:
+        # (a request line without a version: Python 3.13+ reads no headers for it and leaves them a dict, on which the
+        # gate's reads raised: no answer, and a traceback on the console per connection. Simulated on 3.12.)
+        import http.server
+        parse = http.server.BaseHTTPRequestHandler.parse_request
+
+        def as_313(handler):
+            ok = parse(handler)
+            if ok and handler.request_version == "HTTP/0.9":
+                handler.headers = {}
+            return ok
+        for simulate in (False, True):
+            for gate in ({}, {"api_key": "k"}):
+                _, http_ = self.gated(**gate)
+                err, con = io.StringIO(), self.mk.Console()
+                as_3_13 = (mock.patch.object(http.server.BaseHTTPRequestHandler, "parse_request", as_313) if simulate
+                           else contextlib.nullcontext())
+                with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", con), as_3_13:
+                    health = http_.raw(b"GET /health\r\n\r\n", timeout=10)
+                    models = http_.raw(b"GET /v1/models\r\n\r\n", timeout=10)
+                # (HTTP/0.9's answer: the body alone, then the connection closes)
+                self.assertEqual(health, b'{"status": "ok"}', (simulate, gate, err.getvalue()[-500:]))
+                self.assertTrue(models.startswith(b'{"error": {"code": 401' if gate else b'{"object": "list"'),
+                                (simulate, gate, models[:100]))
+                self.assertNotIn("Traceback", err.getvalue(), (simulate, gate))
+
     def test_with_an_api_key_a_failure_tells_the_client_no_exception_text(self) -> None:
         # (an exception's text can name a local path: a server other machines reach says only that it failed, its
         # console line has the text; without a key the client gets the text, as llama-server's e.what())
