@@ -1358,6 +1358,7 @@ std::vector<int> MKEngine::score(const std::vector<int> & tokens) {
 
 int MKEngine::n_vocab() { return VOCAB; }
 int MKEngine::n_embd() { return D; }
+int MKEngine::maxd() { return MAXD; }
 int MKEngine::warm_launch(void * stream, const unsigned * stop, double ms, int blocks, int threads, int spin) {
     // (ms <= 1e12: its nanoseconds fit the kernel's 64-bit count)
     if (blocks < 1 || threads < 1 || threads > 1024 || !(ms > 0.0 && ms <= 1e12)) return (int) cudaErrorInvalidValue;

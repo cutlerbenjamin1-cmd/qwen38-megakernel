@@ -261,6 +261,7 @@ class MKEngine {
                       const std::vector<MKImage> & images);
     static int n_vocab();
     static int n_embd(); // width of an MKImage row
+    static int maxd();   // MAXD: the most tokens of one decode verify pass (8; 16 in a -DMK_MAXD=16 build)
     // Keep-warm load (capi.cpp, MK_KEEP_WARM_S): launches one kernel of blocks x threads on `stream` (a cudaStream_t)
     // that touches no engine memory and ends when the word at stop (device pointer of host-mapped memory) becomes
     // non-zero, or after ms milliseconds; spin 1 = every thread busy-loops, 0 = one thread polls with __nanosleep.

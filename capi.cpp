@@ -924,6 +924,7 @@ void mk_last(void * hp, int * T, int * nd, int * acc) {
 }
 
 // the library's build as JSON: {"commit", "flags" (the engine's MKFLAGS), "cuda" (the runtime it was built against),
+// "maxd" (a number: MKEngine::maxd, the most tokens of one decode verify pass, which the server's reply reserve follows),
 // "arch" (nvcc's GPU architectures, when nvcc says)} for the server's /props; commit and flags are "unknown" when the
 // build did not write mk_build_info.h
 const char * mk_build_info() {
@@ -931,6 +932,7 @@ const char * mk_build_info() {
         static const std::string s = [] {
             std::string j = "{\"commit\": \"" MK_BUILD_COMMIT "\", \"flags\": \"" MK_BUILD_FLAGS "\", \"cuda\": \"" +
                             std::to_string(CUDART_VERSION / 1000) + "." + std::to_string(CUDART_VERSION % 1000 / 10) + "\"";
+            j += ", \"maxd\": " + std::to_string(MKEngine::maxd());
 #ifdef __CUDA_ARCH_LIST__
             j += ", \"arch\": \"" MK_STR(__CUDA_ARCH_LIST__) "\"";
 #endif

@@ -92,5 +92,22 @@ class EngineSignatureTests(unittest.TestCase):
         self.assertEqual(sigs["mk_last_error"], ("const char *", []))
 
 
+class ReplyReserveMaxdTests(unittest.TestCase):
+    """the reply reserve follows mk_build_info's maxd (the library's own MAXD) before its flags, which only a library
+    without the field is read by"""
+
+    def test_the_build_s_maxd_comes_first(self) -> None:
+        rr = _load_mk_server().reply_reserve
+        self.assertEqual([rr({"commit": "x", "flags": "", "maxd": 16}), rr({"flags": "unknown", "maxd": 16}),
+                          rr({"flags": "-DMK_MAXD=16", "maxd": 8}), rr({"flags": "", "maxd": 8})], [19, 19, 16, 16])
+        # a field that is no positive integer is not one: the flags decide
+        self.assertEqual([rr({"flags": "-DMK_MAXD=16", "maxd": m}) for m in ("8", True, 0, -1, 8.0, None)], [19] * 6)
+        self.assertEqual([rr({"flags": "", "maxd": m}) for m in ("16", True, 1.5)], [16] * 3)
+        # build info that is not JSON (MKFLAGS with a quote): the field after the flags, else the flags
+        raw = '{"commit": "x", "flags": "-DMK_TAG="a" -DMK_MAXD=8", "cuda": "13.2", "maxd": %s}'
+        self.assertEqual([rr({"raw": raw % 16}), rr({"raw": raw % 8}), rr({"raw": raw.replace(', "maxd": %s', "")})],
+                         [19, 16, 16])
+
+
 if __name__ == "__main__":
     unittest.main()
