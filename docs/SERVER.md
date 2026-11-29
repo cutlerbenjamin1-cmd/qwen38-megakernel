@@ -573,9 +573,11 @@ them; the request is translated to a chat request, as llama-server does.
 - **Replies:** content blocks `thinking` (with an empty signature), `text` and `tool_use` (parsed `input`);
   `stop_reason` `end_turn`, `max_tokens`, `stop_sequence` (with `stop_sequence`) or `tool_use`; `usage` with
   `input_tokens` (prefilled), `cache_read_input_tokens` (reused from the cache) and `output_tokens`.
-- **Streams:** `message_start`, `ping`, `content_block_start` / `content_block_delta` (`thinking_delta`, `text_delta`,
-  and `input_json_delta` pieces of each tool call's input as it is generated) / `content_block_stop`, `message_delta`,
-  `message_stop`; an error after the start is an `error` event.
+- **Streams:** `message_start` and `ping` when the prefill starts (with images to encode, when they start encoding),
+  `ping` again every 10 s while they encode and while a long prefill runs ([Streaming](#streaming-and-tool-calls)),
+  `content_block_start` / `content_block_delta` (`thinking_delta`, `text_delta`, and `input_json_delta` pieces of each
+  tool call's input as it is generated) / `content_block_stop`, `message_delta`, `message_stop`; an error after the
+  start is an `error` event.
 - **Errors** in Anthropic's shape: `{"type": "error", "error": {"type": "invalid_request_error", ...}}`.
 
 ### OpenAI Responses API
@@ -638,7 +640,19 @@ the prompt exactly as a generation request would (template, tools, images as the
 
 ### Streaming and tool calls
 
-Streams follow each API's event format (above). Tool calls are parsed as the model writes them:
+Streams follow each API's event format (above). A stream opens (status 200, its headers and first event) when the
+prompt's images start encoding or its prefill begins, not at the first token: on `/v1/chat/completions` with the
+`{"role": "assistant", "content": null}` chunk, on `/v1/messages` with `message_start` and a `ping`, on `/v1/responses`
+with `response.created` and `response.in_progress`. While the prompt is processed (image encodes, a long prefill), a
+stream that has sent nothing for 10 s gets a keep-alive: an SSE comment line (`: keep-alive`) on chat (with
+`return_progress` the prefill's `prompt_progress` chunks come instead), a `ping` event on `/v1/messages`,
+`response.in_progress` on `/v1/responses`; clients and proxies with a read timeout drop a silent stream (Codex after
+300 s). The events from the first token on are those of a stream without them. What is refused before the opening (bad
+parameters, a prompt longer than the context, the 503s) is an HTTP error with its status; a failure after it is the
+stream's last event ([errors](#errors-cancels-and-disconnects)). A request waiting for the engine (with `--agents`, for
+a free slot) sends nothing until its prompt starts.
+
+Tool calls are parsed as the model writes them:
 
 - A parameter's value runs to its `</parameter>`, so it may hold any text, tool-call markup included (a file that
   contains it, as llama.cpp's parser reads it). A call counts only with both closing tags (`</function>`,

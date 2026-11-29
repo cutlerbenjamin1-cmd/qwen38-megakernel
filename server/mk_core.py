@@ -59,7 +59,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
     cache_s = 0.0  # the seconds its parks and restores took (not prefill time: the prompt line's rate leaves them out)
     tick = (0, 0.0, 0.0, 0)  # the running reply's (prompt tokens, prompt ms, its start, generated tokens): timings_now
     # --agents (SlotServer): the slot scheduler (None: one request at a time on the engine's own sequence); the running
-    # request's return_progress callback (its handler sets it), slot job, slot sampling and wait for a free slot (seconds)
+    # stream's progress callback (its handler sets it), slot job, slot sampling and wait for a free slot (seconds)
     sched = None
     on_progress = None
     job = None

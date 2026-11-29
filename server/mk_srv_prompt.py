@@ -234,11 +234,11 @@ class PromptMixin:
             th.join()
 
     @contextlib.contextmanager
-    def encode_progress(self, todo):
-        """the todo image encodes before a prefill: a request's on_progress.encoding (the Responses stream's keep-alive),
-        when it has one and todo > 0, is called as they start and from a watcher thread every 0.5 s while they run (the
-        encoder's C call releases the GIL). The watcher is joined before the prefill (prompt_progress), so the two never
-        write to the client at once."""
+    def encode_progress(self, todo, cached, total):
+        """the todo image encodes before the prefill of toks[cached:total]: a request's on_progress.encoding(cached,
+        total) (a stream's opening and keep-alive), when it has one and todo > 0, is called as they start and from a
+        watcher thread every 0.5 s while they run (the encoder's C call releases the GIL). The watcher is joined before
+        the prefill (prompt_progress), so the two never write to the client at once."""
         cb = getattr(getattr(self, "on_progress", None), "encoding", None)
         if cb is None or not todo:
             yield
@@ -247,8 +247,8 @@ class PromptMixin:
 
         def watch():
             while not stop.wait(0.5):
-                cb()
-        cb()
+                cb(cached, total)
+        cb(cached, total)
         th = threading.Thread(target=watch, name="mk-encode-progress", daemon=True)
         th.start()
         try:
@@ -259,10 +259,10 @@ class PromptMixin:
 
     @contextlib.contextmanager
     def prompt_progress(self, cached, total):
-        """a request's return_progress (self.on_progress set): on_progress(cached, processed, total) when the prefill
-        starts, from a watcher thread every 0.5 s while it runs (the engine's mk_prefill_progress; ctypes releases the
-        GIL) and when it is done, as llama-server's prompt_progress events. The watcher is joined before the request
-        thread goes on, so the two never write to the client at once."""
+        """a stream's progress (self.on_progress set: its opening, keep-alive, return_progress): on_progress(cached,
+        processed, total) when the prefill starts, from a watcher thread every 0.5 s while it runs (the engine's
+        mk_prefill_progress; ctypes releases the GIL) and when it is done, as llama-server's prompt_progress events.
+        The watcher is joined before the request thread goes on, so the two never write to the client at once."""
         cb = getattr(self, "on_progress", None)
         if cb is None:
             yield
@@ -345,7 +345,7 @@ class PromptMixin:
                 eng.keep_warm()
             imgs, armed = [], time.monotonic()
             todo, k = sum(1 for _, im in fed if im.encode_s is None), 0
-            with self.encode_progress(todo):
+            with self.encode_progress(todo, start, len(toks)):
                 for p, im in fed:  # (a video's frame pairs encode for seconds to minutes: a client that left stops them)
                     if imgs and im.encode_s is None:
                         if gone is not None and gone():
