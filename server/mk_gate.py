@@ -351,6 +351,9 @@ class GatedHandler(BaseHTTPRequestHandler):
             return False
         finally:
             self.rfile = rfile
+        # (Python 3.13+ leaves an HTTP/0.9 request's headers a dict, none read: 3.12's empty header block instead)
+        if parsed and not hasattr(self.headers, "get_all"):
+            self.headers = self.MessageClass()
         if not (parsed and self.admit()):
             return False
         self.unread = (self.command not in self.BODY_METHODS and self.has_body()
