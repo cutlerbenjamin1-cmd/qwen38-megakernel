@@ -92,7 +92,7 @@ what they do.
 | conversation cache | `--exact-reuse` (`MK_EXACT=1`), `--ck-every` [4096], `--ck-msgs` [1], `--ck-pin` [1], `--side-max` [8192] (`MK_SIDE_MAX`), `--park-mib` [8192] (`MK_PARK_MIB`), `--park-min` [1024], `--park-cks` [2]: [the conversation cache](#the-conversation-cache) |
 | templates and output | `--chat-template-file PATH`, `--chat-template TEMPLATE`, `--chat-template-kwargs JSON` (`MK_CHAT_TEMPLATE_KWARGS`), `--reasoning-format` [auto] (`MK_REASONING_FORMAT`), `--content-specials` [text] (`MK_CONTENT_SPECIALS`) |
 | sampling defaults | `--temp` [1.0], `--top-p` [0.95], `--top-k` [20; <= 0: off], `--min-p` [0]: for requests that leave the field out; [sampling](#sampling) |
-| images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--ffmpeg` (`MK_FFMPEG`) |
+| images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--video-codecs` [[the decoder list](#video-decoders)] (`MK_VIDEO_CODECS`), `--ffmpeg` (`MK_FFMPEG`) |
 | engine environment | `MK_CK_SLOTS` [8; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_WATCHDOG_SPIN` [0.25; 0 frees the CPU core the engine's GPU waits hold: [configuration](CONFIGURATION.md#keep-warm-and-watchdog)], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
 
 ## The conversation cache
@@ -808,9 +808,11 @@ else the binary of the `imageio-ffmpeg` Python package, which bundles one for Wi
 takes video clips: llama-server's `{"type": "input_video", "input_video": {"data": <base64>}}` and vLLM-style
 `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}` (no remote or file URLs). The containers
 read are MP4 / MOV (3GP, M4V), Matroska / WebM, AVI, MPEG-TS, MPEG-PS, Ogg, FLV and GIF (ffmpeg's `-format_whitelist`),
-with any codec the ffmpeg reads; anything else is a 400, including DASH manifests, HLS playlists and concat lists, which
-would make ffmpeg open other files or URLs. `/props` `modalities.video` says whether video works in this process;
-without ffmpeg, or with an older vision library, a video request gets a 400 naming what is missing. There is no audio.
+in the codecs of the server's [decoder list](#video-decoders): H.264, HEVC, VP8, VP9, AV1, MPEG-4 Part 2, MPEG-1 /
+MPEG-2, Motion JPEG, GIF and Theora by default. Another container or codec is a 400, including DASH manifests, HLS
+playlists and concat lists, which would make ffmpeg open other files or URLs. `/props` `modalities.video` says whether
+video works in this process; without ffmpeg, or with an older vision library, a video request gets a 400 naming what is
+missing. There is no audio.
 
 ```sh
 VID=$(base64 -w0 clip.mp4)
@@ -863,6 +865,55 @@ the earlier segments again; cached segments keep their rows (~20 KB per token, b
 context fills, start a new conversation from a summary plus the latest segments (one prefill, no re-encode). Tested
 with 3 s segments of 480 x 272 at 4 fps: 10 ticks of 3.7-4.2 s each (3.0 s of encoding), and the model placed a color
 change at the right time after 30 s of feed.
+
+#### Video decoders
+
+ffmpeg decodes a clip with the decoders on the server's list only (`--video-codecs LIST`, env `MK_VIDEO_CODECS`;
+ffmpeg's `-codec_whitelist`). The default list is what phones, browsers' recorders, screen recorders and GIF makers
+give:
+
+```text
+h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora
+```
+
+H.264, HEVC (H.265), VP8, VP9, AV1, MPEG-4 Part 2 (Xvid, DivX), MPEG-1 and MPEG-2, Motion JPEG, GIF and Theora. The
+names are ffmpeg's decoder names, not codec names: for each stream ffmpeg picks the first decoder of its codec that the
+build has, and checks that one against the list (it does not try the next). So AV1 needs `libdav1d` (Ubuntu's ffmpeg
+picks it) or `libaom-av1` (the imageio-ffmpeg build for Windows has no dav1d); ffmpeg's own `av1` decoder works only
+with a hardware accelerator, which the server does not ask for. A clip in any other codec gets a 400 that names the
+decoder it needs:
+
+```text
+video: the prores decoder is not on the server's list (--video-codecs: h264, hevc, vp8, vp9, av1, libdav1d, ...)
+```
+
+The list binds every decoder ffmpeg opens for the file, also those its probing would open for the clip's audio and
+subtitle streams (ffmpeg refuses them with an error line, and the clip still decodes): audio is never decoded, so no
+audio decoder belongs on it. Checked with ffmpeg 6.1 (Ubuntu 24.04) and 7.1 (imageio-ffmpeg, Windows): a clip of each
+codec on the list decodes, with AAC, MP3, MP2, Opus, Vorbis or PCM audio too; FFV1, ProRes, PNG, QuickTime RLE, H.263,
+Sorenson Spark (FLV1), MS-MPEG-4 and raw video get the 400.
+
+> **Warning: why there is a list.** A decoder is code that parses whatever bytes the client sends, inside an ffmpeg
+> process that runs with the server's rights (your account's) and no sandbox. ffmpeg has about 300 video decoders, most
+> of them for rare, old or niche formats (game cutscenes, screen capture, video editing) that see little use and less
+> testing, and many of ffmpeg's memory-safety bugs (CVEs) have been found in them. A file picks its decoder: inside an
+> allowed container such as Matroska any codec can be named, so anyone who can POST to the server (with `--api-key`,
+> anyone with the key) can steer a crafted file to any decoder on the list. Every decoder you add puts more of that code
+> within their reach. Add only what your clients actually send, and keep your ffmpeg up to date.
+
+**To allow another decoder**, copy the default list and append its name (`ffmpeg -decoders` lists the names; the 400
+above names the one a clip needs). For example, for Apple ProRes clips:
+
+```sh
+python3 server/mk_server.py ... --video-codecs h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora,prores
+# or in the environment, which the launchers pass on (Windows: set MK_VIDEO_CODECS=... before scripts\serve.bat)
+MK_VIDEO_CODECS=h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora,prores scripts/serve.sh
+```
+
+The list replaces the default one: a decoder you leave out is refused, so a shorter list (`h264,hevc`) narrows it
+further. The option wins over the variable. Names are lower case and comma-separated; anything else stops the server at
+startup with a message, and a list other than the default is named on the console at startup. The container must be
+one of those read too ([Video](#video)); that list is fixed.
 
 ## Keep-warm
 
@@ -1080,7 +1131,8 @@ client's cached conversation begins with.
   llama-server's routes this server lacks, answered before a byte of the body is read or charged to
   `MK_MAX_INFLIGHT_MB`), is answered with `Connection: close` and the connection closes, so the body is never taken for
   the next request (behind a reverse proxy: a request the proxy never saw).
-- **Untrusted uploads:** the limits below refuse oversized bodies, images and video frames before they are decoded.
+- **Untrusted uploads:** the limits below refuse oversized bodies, images and video frames before they are decoded, and
+  video is decoded with a short list of ffmpeg's decoders only ([Video decoders](#video-decoders)).
 
 ## Limits
 

@@ -51,6 +51,7 @@ from mk_gate import Gate, GatedHandler, exposure_warning
 from mk_http import listen, make_handler, make_loading_handler
 from mk_limits import TIMEOUT_S, env_int
 from mk_log import CON, log
+from mk_media import VideoDecoder, video_codecs
 from mk_template import ChatTemplateArg, chat_template_source, jinja2_too_old
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -228,6 +229,10 @@ def main():
                          "and fit longer clips; cpu vision backend)")
     ap.add_argument("--video-cache", type=int, default=2,
                     help="videos kept decoded / encoded for reuse by the next requests of a conversation")
+    ap.add_argument("--video-codecs", default=os.environ.get("MK_VIDEO_CODECS") or VideoDecoder.CODECS, metavar="LIST",
+                    help="the ffmpeg decoders a client's video may use, comma-separated (`ffmpeg -decoders`), instead "
+                         "of the default list: each one parses untrusted files (env MK_VIDEO_CODECS; default "
+                         f"{VideoDecoder.CODECS}; docs/SERVER.md#video-decoders)")
     ap.add_argument("--ffmpeg", default=None,
                     help="ffmpeg executable (or its directory) for video input (env MK_FFMPEG; default: ffmpeg on PATH, "
                          "else the imageio-ffmpeg package's)")
@@ -278,6 +283,12 @@ def main():
     for k in ("side_max", "park_mib", "park_min", "park_cks"):
         if getattr(args, k) < 0:
             ap.error(f"--{k.replace('_', '-')}: expected a number >= 0")
+    try:
+        args.video_codecs = video_codecs(args.video_codecs)
+    except ValueError as e:
+        ap.error(f"--video-codecs (MK_VIDEO_CODECS): {e}")
+    if args.mmproj and args.video_codecs != VideoDecoder.CODECS:
+        log(f"video decoders: {args.video_codecs.replace(',', ', ')} (--video-codecs, instead of the default list)")
     if args.content_specials not in ("text", "parse"):  # (an MK_CONTENT_SPECIALS default is not checked by choices)
         ap.error(f"MK_CONTENT_SPECIALS: expected text or parse, not {args.content_specials!r}")
     if args.reasoning_format not in REASONING_FORMATS:

@@ -335,6 +335,17 @@ def find_ffmpeg(explicit=None):
         return None
 
 
+def video_codecs(s):
+    """the decoder list of --video-codecs / MK_VIDEO_CODECS: ffmpeg decoder names (`ffmpeg -decoders`), comma-separated,
+    spaces around them dropped; ValueError for none, or a name that is no ffmpeg decoder's (they are lower case)"""
+    names = [c.strip() for c in s.split(",") if c.strip()]
+    bad = [c for c in names if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", c)]
+    if bad or not names:
+        raise ValueError(f"not an ffmpeg decoder name: {bad[0][:40]!r} (`ffmpeg -decoders` lists them)" if bad else
+                         "expected ffmpeg decoder names, comma-separated")
+    return ",".join(names)
+
+
 class VideoDecoder:
     """video file bytes -> RGB24 frames through an ffmpeg executable, sampled by ffmpeg's fps filter as llama.cpp's
     mtmd-helper does (`-vf fps=F`, rgb24), but read as a PPM stream (each frame carries its size: no ffprobe needed).
@@ -347,9 +358,18 @@ class VideoDecoder:
     # that read nothing but the file (mov's external tracks, enable_drefs, are off by default). Not DASH / HLS /
     # concat: a manifest or playlist opens other files and URLs (ffmpeg 6's dash outside -protocol_whitelist too)
     FORMATS = "mov,mp4,matroska,webm,avi,mpegts,mpeg,ogg,flv,gif"
+    # the decoders ffmpeg may open for the file (-codec_whitelist, an input option: it binds every decoder opened for
+    # it, those its probing of the audio and subtitle streams would open too; audio is not decoded): what phones,
+    # browsers, screen recorders and GIFs give. A decoder parses the client's bytes in a process with the server's
+    # rights, and ffmpeg has ~300 for video, most of them for rare formats, where many of its memory-safety bugs have
+    # been found; so the rest are refused (--video-codecs / MK_VIDEO_CODECS replace the list:
+    # docs/SERVER.md#video-decoders). ffmpeg checks the decoder it picks, by its own name: AV1 decodes with libdav1d or
+    # libaom-av1, whichever the build has (its native av1 needs a hardware accelerator)
+    CODECS = "h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora"
 
-    def __init__(self, exe):
+    def __init__(self, exe, codecs=None):
         self.exe = exe
+        self.codecs = codecs or self.CODECS
         self.version = ""
 
     def check(self, timeout=20):
@@ -375,7 +395,7 @@ class VideoDecoder:
             with open(path, "wb") as f:
                 f.write(data)
             cmd = [self.exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
-                   "-format_whitelist", self.FORMATS,
+                   "-format_whitelist", self.FORMATS, "-codec_whitelist", self.codecs,
                    "-max_pixels", str(min(mk_limits.IMAGE_MAX_PIXELS + self.MAX_PIXELS_SLACK, 2 ** 31 - 1)), "-i", path,
                    "-an", "-sn", "-vf", f"fps={fps:.6f}", "-f", "image2pipe", "-c:v", "ppm", "-pix_fmt", "rgb24", "pipe:1"]
             try:
@@ -435,6 +455,12 @@ class VideoDecoder:
             if fmt and n == 0:  # (-format_whitelist: a manifest, a playlist, another container)
                 raise BadRequest(f"video: {fmt[1][:40]} input is refused (the containers read: "
                                  f"{self.FORMATS.replace(',', ', ')})")
+            # (-codec_whitelist: the video stream's decoder is the last one refused, when ffmpeg could not open it; the
+            # refusals before it are the probing's, of audio decoders, which do not stop a decode)
+            off = re.findall(r"Codec \(([\w.-]+)\) not on whitelist", err.decode(errors="replace"))
+            if off and n == 0 and b"Error while opening decoder" in err:
+                raise BadRequest(f"video: the {off[-1][:40]} decoder is not on the server's list (--video-codecs: "
+                                 f"{self.codecs.replace(',', ', ')})")
             if n == 0:  # (ffmpeg's last line; the temporary file as "input": ffmpeg <= 6.0 names it in full)
                 msg = err.decode(errors="replace").replace(path, "input").replace(d, ".").strip().splitlines()
                 raise BadRequest("video: no frames decoded" + (f" ({msg[-1][:300]})" if msg else ""))

@@ -209,7 +209,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
                 if not (args.ffmpeg or os.environ.get("MK_FFMPEG")) else
                 f"video input off: ffmpeg not found at {args.ffmpeg or os.environ.get('MK_FFMPEG')}")
             return
-        dec = VideoDecoder(exe)
+        dec = VideoDecoder(exe, getattr(args, "video_codecs", None))
         try:
             dec.check()
         except RuntimeError as e:

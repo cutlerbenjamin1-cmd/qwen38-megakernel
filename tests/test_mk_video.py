@@ -2,12 +2,14 @@
 the PPM frame stream, the ffmpeg decoder (a fake process; the real ffmpeg when one is installed), the frame budget,
 caching / pinning of a video's frame pairs, and requests end to end over a scripted engine and a fake vision library."""
 import base64
+import contextlib
 import http.server
 import io
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -160,6 +162,58 @@ class VideoDecoderTests(unittest.TestCase):
         for name in ("hls", "applehttp", "dash", "concat", "image2", "lavfi", "sdp", "rtsp", "rtp", "sap", "ffmetadata"):
             self.assertNotIn(name, formats.split(","))
         self.assertLess(cmd.index("-format_whitelist"), cmd.index("-i"))
+        # the decoders: what clients send (AV1 by the software decoders ffmpeg builds pick for it), an input option
+        self.assertEqual(cmd[cmd.index("-codec_whitelist") + 1], "h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,"
+                                                                 "mpeg2video,mjpeg,gif,theora")
+        self.assertLess(cmd.index("-codec_whitelist"), cmd.index("-i"))
+        dec = self.mk.VideoDecoder("ffmpeg", "h264,prores")  # (--video-codecs: the list replaced)
+        with mock.patch.object(self.mk.subprocess, "Popen", return_value=_FakeProc(_ppm(4, 2))) as popen:
+            list(dec.frames(b"video", 4.0, 10))
+        cmd = popen.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("-codec_whitelist") + 1], "h264,prores")
+
+    def test_a_decoder_off_the_list_is_a_400_naming_it(self) -> None:
+        # (ffmpeg 6.1's stderr for an FFV1 + AAC Matroska clip under the default list: the probing refuses both
+        # decoders, then opening the video's fails; exit code 234)
+        wl = b"'h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora'"
+        err61 = (b"[ffv1 @ 0x5e0a2dc82ac0] Codec (ffv1) not on whitelist " + wl + b"\n"
+                 b"[aac @ 0x5e0a2dc833c0] Codec (aac) not on whitelist " + wl + b"\n    Last message repeated 1 times\n"
+                 b"[ffv1 @ 0x5e0a2dca3c00] Codec (ffv1) not on whitelist " + wl + b"\n"
+                 b"[vist#0:0/ffv1 @ 0x5e0a2dc9dcc0] Error while opening decoder: Invalid argument\n"
+                 b"[vost#0:0/ppm @ 0x5e0a2dca16c0] Error initializing a simple filtergraph\n"
+                 b"Error opening output file pipe:1.\nError opening output files: Invalid argument\n")
+        # (ffmpeg 7.1's (imageio-ffmpeg on Windows, no libdav1d) for AV1 under a list of the native av1 only)
+        err71 = (b"[libaom-av1 @ 00000000028f7400] Codec (libaom-av1) not on whitelist 'h264,av1'\r\n"
+                 b"[vist#0:0/av1 @ 00000000028e6040] [dec:libaom-av1 @ 00000000028e9c40] Error while opening decoder: "
+                 b"Invalid argument\r\nError opening output file pipe:1.\r\nError opening output files: Invalid argument\r\n")
+        for err, dec, want in ((err61, self.mk.VideoDecoder("ffmpeg"),
+                                "video: the ffv1 decoder is not on the server's list (--video-codecs: h264, hevc, vp8, "
+                                "vp9, av1, libdav1d, libaom-av1, mpeg4, mpeg1video, mpeg2video, mjpeg, gif, theora)"),
+                               (err71, self.mk.VideoDecoder("ffmpeg", "h264,av1"),
+                                "video: the libaom-av1 decoder is not on the server's list (--video-codecs: h264, av1)")):
+            with mock.patch.object(self.mk.subprocess, "Popen", return_value=_FakeProc(b"", err, 234)), \
+                    self.assertRaises(self.mk.BadRequest) as cm:
+                list(dec.frames(b"video", 4.0, 10))
+            self.assertEqual(str(cm.exception), want)
+        # an audio decoder the probing refused does not matter: the frames are decoded (H.264 + AAC), and a clip that
+        # gives none for another reason is not blamed on it
+        aac = b"[aac @ 0x62328f4e97c0] Codec (aac) not on whitelist " + wl + b"\n    Last message repeated 1 times\n"
+        out, _ = self._frames(_FakeProc(_ppm(4, 2) * 2, aac))
+        self.assertEqual(len(out), 2)
+        with self.assertRaises(self.mk.BadRequest) as cm:
+            self._frames(_FakeProc(b"", aac + b"[h264 @ 0x1] no frame!\n", 1))
+        self.assertEqual(str(cm.exception), "video: no frames decoded ([h264 @ 0x1] no frame!)")
+
+    def test_the_decoder_list_option(self) -> None:
+        vc = self.mk.video_codecs
+        self.assertEqual(vc(self.mk.VideoDecoder.CODECS), self.mk.VideoDecoder.CODECS)
+        self.assertEqual(vc(" h264, prores ,,libaom-av1 "), "h264,prores,libaom-av1")
+        for bad, msg in (("", "expected ffmpeg decoder names"), (" , ", "expected ffmpeg decoder names"),
+                         ("h264,H265", "not an ffmpeg decoder name: 'H265'"), ("h264 hevc", "'h264 hevc'"),
+                         ("h264;rm -rf", "'h264;rm -rf'"), ("*", "'*'")):
+            with self.assertRaises(ValueError) as cm:
+                vc(bad)
+            self.assertIn(msg, str(cm.exception), bad)
 
     def test_a_container_off_the_whitelist_is_a_400_naming_it(self) -> None:
         # (ffmpeg 6.1's stderr for a concat list under -format_whitelist; exit code 234)
@@ -259,17 +313,67 @@ class VideoDecoderTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ffmpeg"), "no ffmpeg on PATH")
     def test_a_real_clip(self) -> None:
         mk = self.mk
-        with tempfile.TemporaryDirectory() as d:
-            clip = os.path.join(d, "c.mkv")
-            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=2",
-                            "-c:v", "ffv1", clip], check=True, timeout=60)
-            data = open(clip, "rb").read()
+
+        def clip(codec):
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, "c.mkv")
+                subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=2",
+                                "-c:v", codec, p], check=True, timeout=60)
+                return open(p, "rb").read()
         dec = mk.VideoDecoder(shutil.which("ffmpeg"))
         self.assertIn("ffmpeg", dec.check())
-        frames = list(dec.frames(data, 4.0, 100))
+        frames = list(dec.frames(clip("mpeg4"), 4.0, 100))
         self.assertEqual([(w, h, len(b)) for w, h, b in frames], [(64, 48, 64 * 48 * 3)] * 8)
         with self.assertRaises(mk.BadRequest):
             list(dec.frames(b"not a video at all", 4.0, 100))
+        # FFV1 (a lossless archival codec: no client sends it) is off the list, and decodes once it is on it
+        ffv1 = clip("ffv1")
+        with self.assertRaises(mk.BadRequest) as cm:
+            list(dec.frames(ffv1, 4.0, 100))
+        self.assertTrue(str(cm.exception).startswith("video: the ffv1 decoder is not on the server's list (--video-codecs: "
+                                                     "h264, hevc, "), str(cm.exception))
+        self.assertEqual(len(list(mk.VideoDecoder(dec.exe, dec.CODECS + ",ffv1").frames(ffv1, 4.0, 100))), 8)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "no ffmpeg on PATH")
+    def test_the_listed_decoders_decode_the_rest_are_refused(self) -> None:
+        # a clip of each codec on the list that this ffmpeg can encode, some with audio (the probing's refusal of the
+        # audio decoder does not matter), and codecs off it; AV1 decodes with whichever decoder the build picks
+        mk, ff = self.mk, shutil.which("ffmpeg")
+        dec = mk.VideoDecoder(ff)
+        listed = [("h264", "mp4", ("-c:v", "libx264", "-pix_fmt", "yuv420p")),
+                  ("hevc", "mp4", ("-c:v", "libx265", "-pix_fmt", "yuv420p", "-x265-params", "log-level=error")),
+                  ("vp8", "webm", ("-c:v", "libvpx")), ("vp9", "webm", ("-c:v", "libvpx-vp9")),
+                  ("av1", "webm", ("-c:v", "libaom-av1", "-cpu-used", "8", "-pix_fmt", "yuv420p")),
+                  ("av1", "mkv", ("-c:v", "libsvtav1", "-pix_fmt", "yuv420p")),
+                  ("mpeg4", "avi", ("-c:v", "mpeg4")), ("mpeg1video", "mpg", ("-c:v", "mpeg1video", "-r", "25")),
+                  ("mpeg2video", "ts", ("-c:v", "mpeg2video", "-r", "25")), ("mjpeg", "avi", ("-c:v", "mjpeg")),
+                  ("gif", "gif", ("-c:v", "gif")), ("theora", "ogv", ("-c:v", "libtheora")),
+                  ("mpeg4 + aac", "mp4", ("-c:v", "mpeg4", "-c:a", "aac")),
+                  ("mpeg2video + mp2", "ts", ("-c:v", "mpeg2video", "-r", "25", "-c:a", "mp2"))]
+        refused = [("ffv1", "mkv", ("-c:v", "ffv1")), ("png", "mov", ("-c:v", "png")), ("flv", "flv", ("-c:v", "flv")),
+                   ("rawvideo", "avi", ("-c:v", "rawvideo", "-pix_fmt", "yuv420p"))]
+        made = []
+        with tempfile.TemporaryDirectory() as d:
+            for i, (name, ext, args) in enumerate(listed + refused):
+                p = os.path.join(d, f"{i}.{ext}")
+                audio = ("-f", "lavfi", "-i", "sine=frequency=440:duration=1") if "-c:a" in args else ()
+                r = subprocess.run([ff, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=4:duration=1",
+                                    *audio, *args, p], capture_output=True, timeout=120)
+                if r.returncode != 0:  # (this ffmpeg has no encoder for it)
+                    continue
+                made.append(name)
+                data = open(p, "rb").read()
+                if (name, ext, args) in listed:
+                    frames = list(dec.frames(data, 4.0, 100))
+                    self.assertEqual({(w, h) for w, h, _ in frames}, {(64, 48)}, name)
+                    self.assertGreaterEqual(len(frames), 2, name)
+                else:
+                    with self.assertRaises(mk.BadRequest, msg=name) as cm:
+                        list(dec.frames(data, 4.0, 100))
+                    self.assertIn(f"video: the {name} decoder is not on the server's list", str(cm.exception))
+        # (ffmpeg's own encoders: in every build)
+        self.assertLessEqual({"mpeg4", "mpeg1video", "mpeg2video", "mjpeg", "gif", "mpeg4 + aac", "mpeg2video + mp2",
+                              "ffv1", "png", "flv", "rawvideo"}, set(made))
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "no ffmpeg on PATH")
     def test_manifests_and_playlists_are_refused_media_containers_decode(self) -> None:
@@ -313,18 +417,63 @@ class VideoDecoderTests(unittest.TestCase):
                 if name.startswith("dash"):
                     self.assertIn("video: dash input is refused (the containers read: mov, mp4, ", str(cm.exception))
             self.assertEqual(hits, [])  # (no request reached the listener)
-            # the containers read (webm and ogg need libvpx / libtheora in this ffmpeg)
-            codecs = {"mp4": "mpeg4", "mov": "mpeg4", "mkv": "ffv1", "webm": "libvpx", "avi": "mjpeg",
-                      "ts": "mpeg2video", "mpg": "mpeg1video", "ogv": "libtheora", "flv": "flv1", "gif": "gif"}
-            decoded = set()
+            # the containers read, each with a codec on the decoder list (webm, ogg and flv need libvpx / libtheora /
+            # libx264 in this ffmpeg)
+            codecs = {"mp4": "mpeg4", "mov": "mpeg4", "mkv": "mpeg4", "webm": "libvpx", "avi": "mjpeg",
+                      "ts": "mpeg2video", "mpg": "mpeg1video", "ogv": "libtheora", "flv": "libx264", "gif": "gif"}
+            made, decoded = set(), set()
             for ext, codec in codecs.items():
                 data = clip("c." + ext, "-c:v", codec)
                 if data is not None:
+                    made.add(ext)
                     frames = list(dec.frames(data, 4.0, 100))
                     self.assertEqual({(w, h) for w, h, _ in frames}, {(64, 48)}, ext)
                     self.assertIn(len(frames), (4, 5), ext)
                     decoded.add(ext)
-            self.assertLessEqual({"mp4", "mov", "mkv", "avi", "ts", "mpg", "flv", "gif"}, decoded)
+            self.assertEqual(decoded, made)
+            self.assertLessEqual({"mp4", "mov", "mkv", "avi", "ts", "mpg", "gif"}, decoded)
+
+
+class VideoOptionTests(unittest.TestCase):
+    """--video-codecs / MK_VIDEO_CODECS at startup: checked before the port opens; the option wins over the variable"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = _load_mk_server()
+
+    def _main(self, *argv, env=""):
+        """mk.main() up to the point where it opens the port, MK_VIDEO_CODECS=env: (exit code, or None if it got there;
+        stderr; the decoder list it took)"""
+        class Reached(Exception):
+            pass
+        err, took, parse = io.StringIO(), [], self.mk.video_codecs
+        with mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", *argv]), \
+                mock.patch.object(self.mk, "HTTPServer", side_effect=Reached), \
+                mock.patch.object(self.mk, "video_codecs", lambda s: took.append(parse(s)) or took[-1]), \
+                mock.patch.dict(os.environ, {"MK_VIDEO_CODECS": env}), contextlib.redirect_stderr(err):
+            try:
+                self.mk.main()
+            except SystemExit as e:
+                return e.code, err.getvalue(), took
+            except Reached:
+                return None, err.getvalue(), took
+        self.fail("main() returned")
+
+    def test_the_list_is_replaced_by_the_option_or_the_variable(self) -> None:
+        default = self.mk.VideoDecoder.CODECS
+        code, err, took = self._main("--mmproj", "mm.gguf")
+        self.assertEqual((code, took), (None, [default]), err)
+        self.assertNotIn("video decoders:", err)
+        code, err, took = self._main("--mmproj", "mm.gguf", "--video-codecs", f"{default}, prores")
+        self.assertEqual((code, took), (None, [default + ",prores"]), err)
+        self.assertIn(f"video decoders: {default.replace(',', ', ')}, prores (--video-codecs, instead of the default list)",
+                      err)
+        self.assertEqual(self._main(env="h264,vp9")[::2], (None, ["h264,vp9"]))
+        self.assertEqual(self._main("--video-codecs", "hevc", env="h264,vp9")[::2], (None, ["hevc"]))
+        for argv, env in ((("--video-codecs", "H264"), ""), ((), "h264;vp9"), (("--video-codecs", ","), "")):
+            code, err, _ = self._main(*argv, env=env)
+            self.assertEqual(code, 2, (argv, env))
+            self.assertIn("--video-codecs (MK_VIDEO_CODECS): ", err)
 
 
 class VisionBindingTests(unittest.TestCase):
