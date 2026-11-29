@@ -50,11 +50,28 @@ folder, `cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF
 -DGGML_F16C=ON -DGGML_OPENMP=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
 "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"`; it needs `patchelf`, which re-points the binaries at their own
 folder, and refuses a package in which a file, or the engine's device code, names your home folder, this tree or the
-llama.cpp tree) and `scripts\package_release.ps1` (after `build.ps1 -Release`; it bundles the Visual C++ runtime from
-Visual Studio 2022's redistributable folder and makes the same checks, with `dumpbin` for the DLLs' imports). Both
-refuse a build that is not a release build and text files that are not the commit's. Each writes its package's line
-into `SHA256SUMS.txt` in the output folder (both into the same file when they share it); upload it with the packages.
-A release packages the build it gated (the release build under [Linux and WSL2](#linux-and-wsl2)).
+llama.cpp tree) and `scripts\package_release.ps1` (after `build.ps1 -Release`, against a llama.cpp built as below; it
+bundles the Visual C++ runtime from Visual Studio 2022's redistributable folder, makes the same checks, with `dumpbin`
+for the DLLs' imports, and refuses llama.cpp DLLs that are not its build's or a build whose `build\CMakeCache.txt` has
+`GGML_NATIVE` on). Both refuse a build that is not a release build and text files that are not the commit's.
+`BUILD_INFO.txt`'s `built` time and every entry of the tarball or zip are the commit's time, so that a package of the
+same commit and build is the same bytes. `scripts/l2_sweep.py` is in a package only when its build's `MKFLAGS` has
+`-DMK_L2_TUNE=1` ([L2 prefetch budgets](EXPERIMENTAL.md#l2-prefetch-budgets)). Each writes its package's line into
+`SHA256SUMS.txt` in the output folder (both into the same file when they share it); upload it with the packages. A
+release packages the build it gated (the release build under [Linux and WSL2](#linux-and-wsl2)).
+
+The Windows packages' llama.cpp (v1.0.0) is portable too, for AVX2 rather than this PC's instruction set, and its source
+paths are trimmed from its DLLs (`/d1trimfile`). Configure it afresh (an earlier cache would keep its instruction-set
+settings) in PowerShell from an "x64 Native Tools" prompt for VS 2022, in the llama.cpp folder (a path without spaces),
+then run `build.ps1 -Release` again, which copies its DLLs:
+
+```powershell
+cmake --fresh -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON "-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /d1trimfile:$PWD" "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /d1trimfile:$PWD"
+cmake --build build --target llama mtmd
+```
+
+`/DWIN32 /D_WINDOWS` and `/EHsc` are CMake's own MSVC defaults, which flags given on the command line replace. With
+MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options of the other compilers only).
 
 ## Requirements
 

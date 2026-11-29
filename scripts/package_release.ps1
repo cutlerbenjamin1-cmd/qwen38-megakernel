@@ -34,13 +34,33 @@ $commit = ($info | Select-String '^#define MK_BUILD_COMMIT "(.*)"').Matches[0].G
 $flags = ($info | Select-String '^#define MK_BUILD_FLAGS "(.*)"').Matches[0].Groups[1].Value
 $head = (git rev-parse --short=12 HEAD).Trim()
 if ($commit -ne $head) { throw "the build is of '$commit', HEAD is ${head}: run build.ps1 again" }
+# scripts\l2_sweep.py times the L2 prefetch budgets, which only a -DMK_L2_TUNE=1 build reads: in that build's package only
+$l2 = @(if (@(-split $flags) -contains "-DMK_L2_TUNE=1") { "scripts/l2_sweep.py" })
 # the text files below are copied from the working tree: each must be the commit's (not edited since, and no untracked
 # or ignored file among them)
-$src = @("server/*.py", "scripts/serve.bat", "scripts/exactness.py", "scripts/l2_sweep.py", "docs", "README.md", "LICENSE",
+$src = @("server/*.py", "scripts/serve.bat", "scripts/exactness.py") + $l2 + @("docs", "README.md", "LICENSE",
          "THIRD_PARTY_NOTICES.md", "requirements.txt", "draft_vocab_32k.bin")
 $diff = @(git status --porcelain --untracked-files=all --ignored -- @src)
 if ($LASTEXITCODE -ne 0) { throw "git status failed ($LASTEXITCODE)" }
 if ($diff.Count) { $diff | ForEach-Object { Write-Host $_ }; throw "files to package are not the commit's (git status, above)" }
+# llama.cpp's DLLs run on other PCs: a GGML_NATIVE build is compiled for this PC's CPU (docs\BUILDING.md, "Prebuilt
+# packages", has the portable configure line)
+$cache = Join-Path $Llama "build\CMakeCache.txt"
+$native = @(if (Test-Path $cache) {
+    Get-Content $cache | Where-Object { $_ -match "^GGML_NATIVE:" } | ForEach-Object { "$(($_ -split '=', 2)[1])".Trim() }
+})
+# (CMake's false constants; any other value is true)
+if ($native.Count -and $native[0] -notmatch "^(0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|.*-NOTFOUND)?$") {
+    throw ("llama.cpp in $Llama is a GGML_NATIVE=$($native[0]) build, compiled for this PC's CPU only: configure it " +
+           "portable and build it again (docs\BUILDING.md, Prebuilt packages)")
+}
+# (the package takes llama.cpp's DLLs from this folder, where build.ps1 copied them: they must be that build's)
+foreach ($f in $binRoot | Where-Object { $_ -match "^(llama|ggml.*|mtmd)\.dll$" }) {
+    $built = Join-Path $Llama "build\bin\$f"
+    if (-not (Test-Path $built) -or (Get-FileHash $f).Hash -ne (Get-FileHash $built).Hash) {
+        throw "$f is not the one in $Llama\build\bin: run build.ps1 again (it copies llama.cpp's DLLs), or pass its -Llama"
+    }
+}
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -version "[17.0,18.0)" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath |
@@ -78,7 +98,7 @@ Copy-Item ($binRoot | Where-Object { $_ -match "\.dll$" -and $_ -ne "qwen38mk.dl
 Copy-Item $vcrt $stage
 Copy-Item $vcrt "$stage\tools"
 Copy-Item "server\*.py" "$stage\server"
-Copy-Item "scripts\serve.bat", "scripts\exactness.py", "scripts\l2_sweep.py" "$stage\scripts"
+Copy-Item (@("scripts\serve.bat", "scripts\exactness.py") + $l2) "$stage\scripts"
 Copy-Item -Recurse "docs" $stage
 Copy-Item @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt", "draft_vocab_32k.bin") $stage
 Copy-Item "$Llama\LICENSE" "$stage\licenses\llama.cpp-LICENSE"
@@ -126,10 +146,10 @@ if (($nvccOut -join " ") -notmatch "release (\d+\.\d+),") { throw "no CUDA versi
 $cudaVer = $Matches[1]
 $llamaTag = (git -C $Llama describe --tags 2>$null)
 # llama.cpp's configuration, as package_release.sh writes it
-$cache = Join-Path $Llama "build\CMakeCache.txt"
 $llamaCfg = if (Test-Path $cache) {
     (Get-Content $cache | Where-Object { $_ -match "^GGML_(CUDA|NATIVE|AVX2|AVX512|OPENMP):" } | ForEach-Object { $_ -replace ":BOOL", "" }) -join " "
 } else { "(no build\CMakeCache.txt)" }
+# (built: the commit's time, as on the zip's entries, so that a package of the same commit and build is the same bytes)
 Write-Lines "$stage\BUILD_INFO.txt" @(
     "qwen38-megakernel $Version, Windows x64",
     "commit     $commit (https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/tree/$commit)",
@@ -139,7 +159,7 @@ Write-Lines "$stage\BUILD_INFO.txt" @(
     "compiler   MSVC $($redist.Name) (Visual Studio 2022)",
     "llama.cpp  $llamaTag (https://github.com/ggml-org/llama.cpp/tree/$llamaTag), $llamaCfg",
     "needs      Windows 10 / 11 x64, an NVIDIA driver with CUDA $cudaVer support, an x86-64 CPU with AVX2",
-    "built      $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mmZ'))"
+    "built      $(git log -1 --format=%cI HEAD)"
 )
 Write-Lines "$stage\QUICKSTART.txt" @(
     "qwen38-megakernel: Qwen3.8-27B on one 24 GB NVIDIA GPU, with an OpenAI / Anthropic / OpenAI Responses compatible server.",
@@ -188,15 +208,21 @@ try {
 if ($leaks.Count) { $leaks | ForEach-Object { Write-Host $_ }; throw "build paths in the package (above)" }
 
 # entries named with "/" (Compress-Archive on Windows PowerShell 5.1 writes "\", which unzip on Linux / macOS keeps as
-# part of one flat file name), in name order
+# part of one flat file name), in name order, each with the commit's time (in UTC: a zip entry's time has no zone), so
+# that the same files give the same bytes
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $zip = Join-Path $Out "$name.zip"
 if (Test-Path $zip) { Remove-Item $zip }
+$when = [DateTimeOffset]::FromUnixTimeSeconds([long](git log -1 --format=%ct HEAD))
 $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
 try {
     Get-ChildItem $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
-        $entry = "$name/" + $_.FullName.Substring($stage.Length + 1).Replace("\", "/")
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $entry, [IO.Compression.CompressionLevel]::Optimal)
+        $entry = $archive.CreateEntry("$name/" + $_.FullName.Substring($stage.Length + 1).Replace("\", "/"),
+                                      [IO.Compression.CompressionLevel]::Optimal)
+        # (before the entry is written: its time is fixed from then on)
+        $entry.LastWriteTime = $when
+        $in = [IO.File]::OpenRead($_.FullName)
+        try { $w = $entry.Open(); try { $in.CopyTo($w) } finally { $w.Dispose() } } finally { $in.Dispose() }
     }
 } finally { $archive.Dispose() }
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()

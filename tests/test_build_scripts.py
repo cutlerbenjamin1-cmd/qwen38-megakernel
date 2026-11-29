@@ -1,11 +1,15 @@
 """Tests of the build and launch scripts without a GPU or a compiler: the Makefile's engine command lines (make -n, no
 nvidia-smi: ARCH is given or a stub answers), scripts/gate.sh's KL parse and --out guard (a stub tree, no leg that runs
-anything), scripts/serve.sh's number check (refused before any file is looked at)."""
+anything), scripts/serve.sh's number check (refused before any file is looked at), scripts/package_release.sh on a stub
+tree (stub toolchain, empty binaries)."""
+import datetime
+import hashlib
 import os
 import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -141,6 +145,98 @@ class GateScript(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             with open(os.path.join(out, "MANIFEST.run")) as f:
                 self.assertIn(f"build kind: {kind}\n", f.read())
+
+
+@unittest.skipUnless(BASH and all(shutil.which(t) for t in ("git", "tar", "gzip", "sha256sum", "sed")),
+                     "needs a POSIX shell, git, tar, gzip, sha256sum and sed (not native Windows)")
+class PackageScript(unittest.TestCase):
+    """scripts/package_release.sh in a stub tree: a git repository of the packaged text files whose commit has a fixed
+    time, empty files for the binaries, a stub llama.cpp folder and stubs for nvcc, cuobjdump, patchelf, ldd, objdump and
+    g++ (nothing is compiled or patched)"""
+    DATE = "2026-11-20T10:00:00+01:00"
+    NAME = "qwen38-megakernel-vtest-linux-x64-sm86"
+    STUBS = {
+        "nvcc": 'echo "nvcc: NVIDIA (R) Cuda compiler driver"\necho "Cuda compilation tools, release 13.2, V13.2.78"\n'
+                'echo "Build cuda_13.2.r13.2/compiler.0_0"\n',
+        "cuobjdump": 'case "$1" in\n--list-elf) echo "ELF file    1: x.1.sm_86.cubin" ;;\n--list-ptx) ;;\n'
+                     '-xelf) echo cubin > x.1.sm_86.cubin ;;\nesac\n',
+        "patchelf": "exit 0\n",
+        "ldd": 'printf "\\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\\n"\n',
+        "objdump": 'echo "0 DF *UND* 0 GLIBC_2.38 memcpy"\necho "0 DF *UND* 0 GLIBCXX_3.4.32 _Znwm"\n',
+        "g++": 'echo "g++ (stub) 13.3.0"\n',
+    }
+
+    def put(self, path, text="x\n"):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = self._tmp.name
+        self.tree, self.llama, self.bin, self.out = (os.path.join(tmp, n) for n in ("repo", "llama.cpp", "bin", "dist"))
+        self.home = os.path.join(tmp, "home")
+        os.makedirs(self.home)
+        for f in ("server/mk_server.py", "scripts/serve.sh", "scripts/exactness.py", "scripts/l2_sweep.py", "docs/BUILDING.md",
+                  "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt", "draft_vocab_32k.bin"):
+            self.put(os.path.join(self.tree, f))
+        shutil.copy(os.path.join(ROOT, "scripts", "package_release.sh"), os.path.join(self.tree, "scripts"))
+        env = clean_env(HOME=self.home, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid", GIT_AUTHOR_DATE=self.DATE,
+                        GIT_COMMITTER_DATE=self.DATE)
+        for cmd in (["init", "-q"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "stub"]):
+            subprocess.run(["git", *cmd], cwd=self.tree, env=env, check=True, capture_output=True, timeout=30)
+        self.commit = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], cwd=self.tree, env=env, check=True,
+                                     capture_output=True, text=True, timeout=30).stdout.strip()
+        for f in ("qwen38_mk", "libqwen38mk.so", "libqwen38vision.so", "tools/llama_ref", "tools/vocab_freq", "tools/mkv_cli",
+                  "tools/vision_ref"):
+            self.put(os.path.join(self.tree, f), "elf\n")
+        for l in ("libllama", "libggml", "libggml-base", "libggml-cpu", "libmtmd"):
+            self.put(os.path.join(self.llama, "build", "bin", l + ".so.0"), "elf\n")
+        self.put(os.path.join(self.llama, "LICENSE"), "MIT\n")
+        self.put(os.path.join(self.llama, "licenses", "LICENSE-x"), "MIT\n")
+        self.put(os.path.join(self.llama, "vendor", "stb", "stb_image.h"), "code\nThis software is available under 2 licenses\n")
+        self.put(os.path.join(self.llama, "vendor", "miniaudio", "miniaudio.h"),
+                 "code\nThis software is available as a choice of the following licenses\n")
+        self.put(os.path.join(self.llama, "ggml", "src", "ggml-cpu", "llamafile", "sgemm.cpp"),
+                 "// Copyright 2024 Mozilla Foundation\n// SOFTWARE.\ncode\n")
+        self.put(os.path.join(self.llama, "build", "CMakeCache.txt"), "GGML_CUDA:BOOL=OFF\nGGML_NATIVE:BOOL=OFF\n")
+        os.makedirs(self.bin)
+        for n, text in self.STUBS.items():
+            stub(os.path.join(self.bin, n), "#!/bin/sh\n" + text)
+
+    def package(self, flags):
+        """the tarball of a build with MKFLAGS flags (the script must succeed)"""
+        self.put(os.path.join(self.tree, "build", "mk_build_info.h"),
+                 f'#define MK_BUILD_COMMIT "{self.commit}"\n#define MK_BUILD_FLAGS "{flags}"\n')
+        env = clean_env(PATH=self.bin + os.pathsep + os.environ.get("PATH", ""), NVCC=os.path.join(self.bin, "nvcc"),
+                        HOME=self.home, GIT_CONFIG_NOSYSTEM="1")
+        r = subprocess.run([BASH, os.path.join(self.tree, "scripts", "package_release.sh"), "--version", "vtest", "--llama",
+                            self.llama, "--out", self.out], env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return os.path.join(self.out, self.NAME + ".tar.gz")
+
+    def test_l2_sweep_only_in_an_l2_tuning_package(self):
+        for flags, l2 in (("", False), ("-DMK_SPEC_LOG=1", False), ("-DMK_L2_TUNE=1", True),
+                          ("-DMK_SPEC_LOG=1 -DMK_L2_TUNE=1", True)):
+            with tarfile.open(self.package(flags)) as t:
+                names = set(t.getnames())
+            self.assertIn(self.NAME + "/scripts/exactness.py", names)
+            self.assertEqual(self.NAME + "/scripts/l2_sweep.py" in names, l2, flags)
+
+    def test_the_commits_time_in_build_info_and_on_every_entry(self):
+        when = int(datetime.datetime.fromisoformat(self.DATE).timestamp())
+        tgz = self.package("")
+        with open(tgz, "rb") as f:
+            first = hashlib.sha256(f.read()).hexdigest()
+        with tarfile.open(tgz) as t:
+            self.assertEqual({m.name: m.mtime for m in t.getmembers() if m.mtime != when}, {})
+            info = t.extractfile(self.NAME + "/BUILD_INFO.txt").read().decode()
+        self.assertIn(f"\nbuilt      {self.DATE}\n", info)
+        # the same commit and build packed again: the same bytes
+        with open(self.package(""), "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), first)
 
 
 @unittest.skipUnless(BASH, "needs a POSIX shell (not native Windows)")
