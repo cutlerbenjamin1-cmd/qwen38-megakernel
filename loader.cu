@@ -837,7 +837,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     auto embd_alloc = [&] {
         const auto t0 = lclk::now();
         embd_err = cudaSetDevice(cuda_dev);
-        if (embd_err == cudaSuccess) embd_err = cudaHostAlloc(&embd_host, embd_nb, cudaHostAllocMapped | cudaHostAllocWriteCombined);
+        if (embd_err == cudaSuccess) embd_err = mk_host_alloc(&embd_host, embd_nb, cudaHostAllocMapped | cudaHostAllocWriteCombined);
         embd_pin_s = lsec(t0);
     };
     if (!embd_dev && mkenv::env_int("MK_LOAD_PINBG", 1) != 0) embd_th.t = std::thread(embd_alloc);
@@ -1067,7 +1067,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hw.draft_ids = did;
         dv_ids = ids;
         dv_base = (int) ids.size();
-        if (const cudaError_t e = cudaHostAlloc(reinterpret_cast<void **>(&dv_pin), ((size_t) cap + 1) * 4, cudaHostAllocDefault);
+        if (const cudaError_t e = mk_host_alloc(reinterpret_cast<void **>(&dv_pin), ((size_t) cap + 1) * 4, cudaHostAllocDefault);
             e != cudaSuccess) {
             (void) cudaGetLastError();
             dv_pin = nullptr; // (synchronous copies)
@@ -1264,7 +1264,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         CK(cudaFuncSetAttribute(mkl::k_mk_cycle, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_TOTAL));
         pf_kernel_attrs();
         mkl::pk_attn_attr();
-        if (mkenv::env_int("MK_EXACT", exact) != 0) mkl::pk_attn8_exa_attr();
+        if (mkenv::env_int("MK_EXACT", exact) != 0) mkl::pk_attn9_exa_attr();
         mem_mark("kernel loads (early)");
         dev_bufs();
     }
@@ -1526,14 +1526,14 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (const char * spec = getenv("MK_KV_EMU_SPEC")) kv_emu_parse(spec);
     {
         int * eh = nullptr;
-        CK(cudaHostAlloc(reinterpret_cast<void **>(&eh), 2 * sizeof(int), cudaHostAllocMapped));
+        CK(mk_host_alloc(reinterpret_cast<void **>(&eh), 2 * sizeof(int), cudaHostAllocMapped));
         eh[0] = eh[1] = 0;
         err_host = eh;
         CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&hb.err), eh, 0));
     }
     {
         Ctl * ce = nullptr;
-        CK(cudaHostAlloc(reinterpret_cast<void **>(&ce), sizeof(Ctl), cudaHostAllocMapped));
+        CK(mk_host_alloc(reinterpret_cast<void **>(&ce), sizeof(Ctl), cudaHostAllocMapped));
         memset(ce, 0, sizeof(Ctl));
         ctl_eg_host = ce;
         CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&hb.ctl_eg), ce, 0));

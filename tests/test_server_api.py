@@ -1032,8 +1032,8 @@ class StartupBranchTests(_HttpCase):
             version = "ffmpeg version 7.1 Copyright"
             fail = None
 
-            def __init__(self, exe):
-                self.exe = exe
+            def __init__(self, exe, codecs=None):
+                self.exe, self.codecs = exe, codecs
 
             def check(self):
                 if Decoder.fail:
@@ -1052,6 +1052,7 @@ class StartupBranchTests(_HttpCase):
             return srv.video_ok, srv.decoder, lines
         ok, dec, lines = run()
         self.assertEqual((ok, dec.exe, lines), (True, "/usr/bin/ffmpeg", []))
+        self.assertEqual(run(video_codecs="h264,prores")[1].codecs, "h264,prores")  # (--video-codecs)
         self.assertEqual(run(frames_ok=False)[::2], (False, ["video input off: libqwen38vision.so has no video frames "
                                                              "(mkv_frames_load): rebuild it"]))
         self.assertEqual(run(exe=None)[::2], (False, ["video input off: no ffmpeg (--ffmpeg / MK_FFMPEG, ffmpeg on PATH, or "

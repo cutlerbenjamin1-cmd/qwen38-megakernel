@@ -240,6 +240,9 @@ Notes:
   system prompt, then its last word changed. The row is the prompt time of the edited request.
 - **Questions:** 282 items, greedy, zero-shot, the same prompts for both engines, thinking off except for the 10
   MATH-500 items with thinking; scored offline. The llama.cpp answers come from the same client in the same session.
+  Every run on this page gave MMLU-Pro answers at most 1,024 tokens, which cut 22 to 25 of its 70 replies on
+  2026-11-12 before they named a choice; [bench/suite](../bench/suite/README.md) gives them 4,096, so a run of the
+  suite does not compare with these MMLU-Pro and total rows.
 
 ### Changes since the 2026-10-20 run
 
@@ -334,8 +337,9 @@ of open-jet's `bench/parallel_bench.py`) on unsloth's plain `Qwen3.8-27B-Q4_K_M.
 | VRAM at ready, whole card | 22,827 MiB |
 
 - A total adds the requests' decode rates (512 tokens each, temperature 0.6; one of the four ~23k-token replies stopped
-  at 443, one short reply at 484). The two short passes gave 424.6 and 425.0 tok/s with 4 agents, 207.7 and 198.0 with
-  one.
+  at 443, one short reply at 484), open-jet's metric. The client also reports the requests' tokens over the concurrent
+  span (the first request's first content chunk to the last request's end); this run has no such column. The two short
+  passes gave 424.6 and 425.0 tok/s with 4 agents, 207.7 and 198.0 with one.
 - One agent's short-prompt rate follows how many sampled drafts it accepts: twelve passes on 2026-10-30 (v2026.10.30)
   ran 167 to 204 tok/s (median 187) at the same 26.2 to 26.9 ms per engine cycle, with 4.4 to 5.5 tokens per cycle.
 - The "other request" row counts that request's streamed chunks while the long prompt is read; it varies between
@@ -697,8 +701,9 @@ are not clamped. The runs below (73fd978) have the GEMM counters only.
 
 The engine is not bit-identical to llama.cpp: the arithmetic is ordered and rounded differently, so where two tokens are
 close the other one can win. It is scored against llama.cpp's own next-token distributions: llama.cpp b10246 generating
-token by token with its q8_0 KV cache, on 13 sequences of this repository's code and docs (13,299 positions scored after
-a 1,024-token prompt each), with the 256 most likely tokens stored per position (`tools/llama_ref`, `--kld`).
+token by token with its q8_0 KV cache, on 13 sequences of open-jet's code and docs of 2026-10-11 (13,299 positions
+scored after a 1,024-token prompt each; [the text](#reproducing)), with the 256 most likely tokens stored per position
+(`tools/llama_ref`, `--kld`).
 
 | against llama.cpp generating token by token | top token agrees | KL divergence (mean, nats) | perplexity (reference 2.8099) |
 |---|---|---|---|
@@ -887,19 +892,33 @@ Preset F at 262,144 tokens: the 260,896-token prompt in 279 s, decode at that de
   fetched by `fetch.py`); without a server, `python3 bench/slots_bench.py <gguf> all` checks the engine's slots against
   each conversation alone and times them.
 - **Speed, CLI:** `python3 bench/bench.py mk --draft 4 -n 512 --draft-vocab draft_vocab_32k.bin --model <gguf>` (the
-  four chat prompts through the CLI; it runs the CLI's default KV cache, so at most 4 drafts, and no exact reuse: not
-  the engine path the launchers serve, which the server benchmarks above measure; a CLI run of that path takes the
-  launchers' settings, [CONFIGURATION.md](CONFIGURATION.md#the-cli-qwen38_mk)); `bench/code_bench.py` and
-  `bench/think_bench.py` are upstream's scripts; `bench/*.cu` are kernel microbenchmarks.
+  four chat prompts through one CLI process after a warm-up prompt, on the q8_0 KV cache as `bench.py llama` runs
+  llama-server, so up to 7 drafts, and no exact reuse: not the engine path the launchers serve, which the server
+  benchmarks above measure; a CLI run of that path takes the launchers' settings,
+  [CONFIGURATION.md](CONFIGURATION.md#the-cli-qwen38_mk)). The recipe changed on 2026-11-29: before, the CLI ran its
+  default KV cache (fp16 at `-c 8192`, so at most 4 drafts), a process per prompt and no warm-up on either side, and
+  `--draft` defaulted to 3 against `--spec` 2; CLI rows dated before then are of that recipe. `bench/code_bench.py`
+  and `bench/think_bench.py` are upstream's scripts; `bench/*.cu` are kernel microbenchmarks.
 - **Accuracy against llama.cpp:**
 
   The published numbers' reference is llama.cpp b10246's: `make tools/llama_ref LLAMA=<a b10246 llama.cpp build>`
   rebuilds it. With the v1.0.0 build next to this repository the reference is v1.0.0's, against which these numbers are
-  not measured. `code.txt` and `prose.txt` stand for the 13 sequences, which are not named here.
+  not measured. Its text (2026-10-11) is two files from upstream open-jet at
+  [2993f47](https://github.com/L-Forster/open-jet/tree/2993f47fd044adedb4bd4709d655239cc22b671c): `code.txt`, the
+  first 37,000 bytes of `megakernel/qwen38_mk.cu` (this repository's `qwen38_mk.cu` at 0f40d41), and `prose.txt`, its
+  `README.md`, `docs/*.md` and `docs/*/*.md` in that order, cut to 60,000 bytes. The 13 sequences (`--max-chunks 13`,
+  2,048 tokens each) are the first 80,673 bytes of the two: all of `code.txt`, then `README.md`,
+  `docs/benchmarking.md` to `docs/quickstart.md` and the start of `docs/telemetry.md`. On UD-Q4_K_XL the reference's
+  perplexity is 2.8099.
 
   ```sh
+  # the text, from a checkout of open-jet at 2993f47 in $OJ:
+  #   code.txt  sha256 8ba6be382726e73bb9850b66631c7c7739f58ec11d4dae65048ce8708f079940
+  #   prose.txt sha256 899ad43ca9a1f986402ca9a35e3866a9b4590ebd40ac05fcdd03376ff7052f41
+  head -c 37000 "$OJ/megakernel/qwen38_mk.cu" > code.txt
+  (cd "$OJ" && cat README.md docs/*.md docs/*/*.md) | head -c 60000 > prose.txt
   make tools/llama_ref
-  tools/llama_ref -m model.gguf -f code.txt -f prose.txt --score-from 1024 -b 1 --ref-out llama.ref
+  tools/llama_ref -m model.gguf -f code.txt -f prose.txt --score-from 1024 -b 1 --max-chunks 13 --ref-out llama.ref
   tools/llama_ref -m model.gguf --kld llama.ref                            # llama.cpp batched, for scale
   ./qwen38_mk -m model.gguf --kld llama.ref --score-path mixed --kv q8     # this engine
   # long context: one sequence of N tokens, its last 4,096 positions scored (here N = 100,352)

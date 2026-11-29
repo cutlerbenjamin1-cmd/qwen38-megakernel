@@ -72,7 +72,10 @@ natively on Windows (NVMe). Under WSL2, keep the GGUF on the Linux filesystem: f
 slower. Before it answers requests, the server runs one prefill and one decode cycle, so a context too large for the
 card fails at startup rather than on the first request: the engine refuses a KV cache that does not fit, naming the
 `-c` that fits (with `MK_VRAM_OVERCOMMIT=1` it loads anyway, with a warning, and on a driver with the CUDA sysmem
-fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)).
+fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A startup line gives the page-locked
+(pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table and the `MK_CK_SLOTS`
+checkpoints of ~0.17 GB each) and, with the host cache on, how much more it can pin as it fills; `/props` has the
+current total. There is no overall cap: those settings bound it.
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -92,7 +95,7 @@ what they do.
 | conversation cache | `--exact-reuse` (`MK_EXACT=1`), `--ck-every` [4096], `--ck-msgs` [1], `--ck-pin` [1], `--side-max` [8192] (`MK_SIDE_MAX`), `--park-mib` [8192] (`MK_PARK_MIB`), `--park-min` [1024], `--park-cks` [2]: [the conversation cache](#the-conversation-cache) |
 | templates and output | `--chat-template-file PATH`, `--chat-template TEMPLATE`, `--chat-template-kwargs JSON` (`MK_CHAT_TEMPLATE_KWARGS`), `--reasoning-format` [auto] (`MK_REASONING_FORMAT`), `--content-specials` [text] (`MK_CONTENT_SPECIALS`) |
 | sampling defaults | `--temp` [1.0], `--top-p` [0.95], `--top-k` [20; <= 0: off], `--min-p` [0]: for requests that leave the field out; [sampling](#sampling) |
-| images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--ffmpeg` (`MK_FFMPEG`) |
+| images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--image-cache-mb` [2048] (`MK_IMAGE_CACHE_MB`), `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--video-cache-mb` [5120] (`MK_VIDEO_CACHE_MB`), `--video-codecs` [[the decoder list](#video-decoders)] (`MK_VIDEO_CODECS`), `--ffmpeg` (`MK_FFMPEG`) |
 | engine environment | `MK_CK_SLOTS` [8; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_WATCHDOG_SPIN` [0.25; 0 frees the CPU core the engine's GPU waits hold: [configuration](CONFIGURATION.md#keep-warm-and-watchdog)], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
 
 ## The conversation cache
@@ -472,8 +475,8 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of the next cycle; a client
   that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed stops it at
   the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot decoding), the engine's next
-  1,024-token chunk inside the call (`mk_cancel`), the slot back at its last checkpoint before the call. A prompt fed
-  whole holds the scheduler until it is read: requests that arrive meanwhile wait for it.
+  1,024-token chunk inside the call (`mk_cancel`), the slot back at the newest checkpoint the call neither saved nor
+  evicted. A prompt fed whole holds the scheduler until it is read: requests that arrive meanwhile wait for it.
 - **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
   (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
   The single-conversation cache features are off: side requests, parked conversations, pinned checkpoints and the
@@ -566,7 +569,8 @@ them; the request is translated to a chat request, as llama-server does.
   (`--chat-template-kwargs '{"preserve_thinking": false}'` drops those before the last user message).
 - **Effort:** `output_config.effort` (Claude Code's `/effort`) sets the template's reasoning effort while thinking is
   on: `low` and `medium` as named, `high` (what Claude Code sends by default) and `max` as `xhigh`, the template's
-  default, so a default session's prompt is the one it gets without the field. `chat_template_kwargs` win.
+  default, so a default session's prompt is the one it gets without the field. It wins over a `chat_template_kwargs`
+  `reasoning_effort`, as the chat route's top-level `reasoning_effort` does.
 - **Fields the server does not act on:** `output_format`, `output_config`'s format, `context_management` and
   `container` are accepted with a one-time console warning (clients send some of them on every request): a
   structured-output request gets plain text here, where `response_format` on the chat route is a 400.
@@ -670,11 +674,11 @@ Qwen3.8 thinks before it answers unless told not to. The controls, strongest fir
 
 | control | effect |
 |---|---|
-| `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given |
+| `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given (a top-level `reasoning_effort` level replaces theirs: below); `enable_thinking` is `true`, `false` or `null` (another value, such as `"false"` or `0`, is a 400 naming the field: llama-server refuses a string, and the template would read either as thinking on without the effort's instruction) |
 | Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled` or absent: off |
-| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | `none` turns thinking off, as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one (Qwen's original template answers `high` with a 400: [Chat template](#chat-template)) |
+| `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | a level wins over `chat_template_kwargs`' `reasoning_effort`, as in llama-server v1.0.0; `none` turns thinking off (unless `chat_template_kwargs` turn it on), as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; `high` = `xhigh` under a template that refuses `high` and takes `xhigh` (Qwen's original template; checked once at load), with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one ([Chat template](#chat-template)) |
 | Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them |
-| `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others are refused at startup) |
+| `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others, and an `enable_thinking` that is not `true` / `false` / `null`, are refused at startup) |
 | nothing | the template's default: Unsloth's Qwen3.8 template thinks, at `xhigh`, its highest effort (it knows `low`, `medium` and `xhigh`, and reads `high` as `xhigh`) |
 
 Where the thinking goes: `--reasoning-format` / a request's `reasoning_format` (llama-server's option, `auto` by
@@ -742,9 +746,11 @@ requests, `/apply-template`, token counts and `/props` `chat_template`; the last
 cannot be read, the template does not compile, or it fails on a short conversation (system, user, assistant, user).
 The template in use (the GGUF's too) is also rendered on that conversation with `--chat-template-kwargs` at load:
 when it fails, the console warns that requests like it get a 400 (the server starts).
-Use: a fine-tune of the same model whose GGUF ships Qwen's original template, which answers a second system message, a
-turn without a user query or `reasoning_effort` "high" with a 400; Unsloth's template (the one in its Qwen3.8-27B
-GGUFs) takes all three. (A `developer` message is a system message under any template without `<|channel|>`.)
+Use: a fine-tune of the same model whose GGUF ships Qwen's original template, which answers a second system message or
+a turn without a user query with a 400; Unsloth's template (the one in its Qwen3.8-27B GGUFs) takes both. (The original
+refuses the reasoning effort "high" too: a request's `reasoning_effort` "high" is rendered as "xhigh", its highest, under
+a template that refuses "high" and takes "xhigh", found once at load; a `chat_template_kwargs` "high" reaches it as
+sent.) (A `developer` message is a system message under any template without `<|channel|>`.)
 
 ### Images
 
@@ -790,7 +796,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   size and pixels.
 - **Reuse:** an image's placeholder tokens are all alike, so the reused prefix ends at the first image that is not the
   same file (content hash) at the same place. Decoded and encoded images are cached (`--image-cache` [8] images between
-  requests; a request holds every image it references until it ends, so it may use more).
+  requests, in at most `--image-cache-mb` [2048] MB: an encoded image holds its rows, 20 KB a token, 80 MB at 4,096
+  tokens; past either limit the least recently used one is freed; a request holds every image it references until it
+  ends, so it may use more).
 - **Encode time** (Ryzen 9 5900XT, 16 cores, BF16 mmproj, steady state): 0.51 s for a 448 x 448 image (196
   tokens), 0.78 s for 640 x 480 (300), 3.56 s for 1024 x 1024 (1,024). The first encode after the load costs ~0.5 s
   more, which the server absorbs with a warm-up encode at startup; a new image after the CPU has been idle takes
@@ -808,9 +816,11 @@ else the binary of the `imageio-ffmpeg` Python package, which bundles one for Wi
 takes video clips: llama-server's `{"type": "input_video", "input_video": {"data": <base64>}}` and vLLM-style
 `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}` (no remote or file URLs). The containers
 read are MP4 / MOV (3GP, M4V), Matroska / WebM, AVI, MPEG-TS, MPEG-PS, Ogg, FLV and GIF (ffmpeg's `-format_whitelist`),
-with any codec the ffmpeg reads; anything else is a 400, including DASH manifests, HLS playlists and concat lists, which
-would make ffmpeg open other files or URLs. `/props` `modalities.video` says whether video works in this process;
-without ffmpeg, or with an older vision library, a video request gets a 400 naming what is missing. There is no audio.
+in the codecs of the server's [decoder list](#video-decoders): H.264, HEVC, VP8, VP9, AV1, MPEG-4 Part 2, MPEG-1 /
+MPEG-2, Motion JPEG, GIF and Theora by default. Another container or codec is a 400, including DASH manifests, HLS
+playlists and concat lists, which would make ffmpeg open other files or URLs. `/props` `modalities.video` says whether
+video works in this process; without ffmpeg, or with an older vision library, a video request gets a 400 naming what is
+missing. There is no audio.
 
 ```sh
 VID=$(base64 -w0 clip.mp4)
@@ -836,8 +846,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   b10246 writes `Video:`, a lone first frame and a `[0m5.00s]` text after every 5 s.)
 - **Reuse:** each frame or pair is an image to the reuse logic (its key: the clip's hash, the frame rate, the token
   limit and its place), so a follow-up turn reuses the whole clip. Decoded and encoded clips are cached
-  (`--video-cache` [2] clips between requests); a request holds all of its own. A client that disconnects stops the
-  decode and the encodes between pairs.
+  (`--video-cache` [2] clips between requests, in at most `--video-cache-mb` [5120] MB: a clip's rows take 20 KB a
+  token, so the default keeps one clip as long as the model's whole context of 262,144 tokens, or two of half that;
+  past either limit the least recently used clip is freed); a request holds all of its own. A client that disconnects
+  stops the decode and the encodes between pairs.
 - **Limits:** at most `MK_MAX_VIDEO_FRAMES` [256] frames per request (all of its videos; 128 s at 2 fps), and frames of
   more than `MK_IMAGE_MAX_PIXELS` pixels or an aspect ratio over 200 are refused from their header ([Limits](#limits)).
   A clip whose frames' tokens alone pass the context stops decoding at the first pair that does (the context's 400).
@@ -859,10 +871,61 @@ stream time as a text part) to the conversation you re-send; send "watching" req
 their one-token reply, and ask a question whenever you want an answer. Each request then encodes and prefills only the
 new segment (the earlier ones are reused up to the checkpoint at the generation prompt), so a tick costs the same at
 any stream age. Set `--video-cache` to at least the number of segments in the conversation, or every request decodes
-the earlier segments again; cached segments keep their rows (~20 KB per token, bounded by the context). When the
+the earlier segments again; cached segments keep their rows (~20 KB per token, bounded by the context: the default
+`--video-cache-mb` holds a whole context of them, one feed's; raise it for several feeds at once). When the
 context fills, start a new conversation from a summary plus the latest segments (one prefill, no re-encode). Tested
 with 3 s segments of 480 x 272 at 4 fps: 10 ticks of 3.7-4.2 s each (3.0 s of encoding), and the model placed a color
 change at the right time after 30 s of feed.
+
+#### Video decoders
+
+ffmpeg decodes a clip with the decoders on the server's list only (`--video-codecs LIST`, env `MK_VIDEO_CODECS`;
+ffmpeg's `-codec_whitelist`). The default list is what phones, browsers' recorders, screen recorders and GIF makers
+give:
+
+```text
+h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora
+```
+
+H.264, HEVC (H.265), VP8, VP9, AV1, MPEG-4 Part 2 (Xvid, DivX), MPEG-1 and MPEG-2, Motion JPEG, GIF and Theora. The
+names are ffmpeg's decoder names, not codec names: for each stream ffmpeg picks the first decoder of its codec that the
+build has, and checks that one against the list (it does not try the next). So AV1 needs `libdav1d` (Ubuntu's ffmpeg
+picks it) or `libaom-av1` (the imageio-ffmpeg build for Windows has no dav1d). ffmpeg's own `av1` decoder is not on
+the list: it works only with a hardware accelerator, which the server does not ask for, so it would parse a client's
+bytes and decode nothing (an ffmpeg build with neither of the two decodes no AV1; adding `av1` does not change that). A
+clip in any other codec gets a 400 that names the decoder it needs:
+
+```text
+video: the prores decoder is not on the server's list (--video-codecs: h264, hevc, vp8, vp9, libdav1d, ...)
+```
+
+The list binds every decoder ffmpeg opens for the file, also those its probing would open for the clip's audio and
+subtitle streams (ffmpeg refuses them with an error line, and the clip still decodes): audio is never decoded, so no
+audio decoder belongs on it. Checked with ffmpeg 6.1 (Ubuntu 24.04) and 7.1 (imageio-ffmpeg, Windows): a clip of each
+codec on the list decodes, with AAC, MP3, MP2, Opus, Vorbis or PCM audio too; FFV1, ProRes, PNG, QuickTime RLE, H.263,
+Sorenson Spark (FLV1), MS-MPEG-4 and raw video get the 400.
+
+> **Warning: why there is a list.** A decoder is code that parses whatever bytes the client sends, inside an ffmpeg
+> process that runs with the server's rights (your account's) and no sandbox. ffmpeg has about 300 video decoders, most
+> of them for rare, old or niche formats (game cutscenes, screen capture, video editing) that see little use and less
+> testing, and many of ffmpeg's memory-safety bugs (CVEs) have been found in them. A file picks its decoder: inside an
+> allowed container such as Matroska any codec can be named, so anyone who can POST to the server (with `--api-key`,
+> anyone with the key) can steer a crafted file to any decoder on the list. Every decoder you add puts more of that code
+> within their reach. Add only what your clients actually send, and keep your ffmpeg up to date.
+
+**To allow another decoder**, copy the default list and append its name (`ffmpeg -decoders` lists the names; the 400
+above names the one a clip needs). For example, for Apple ProRes clips:
+
+```sh
+python3 server/mk_server.py ... --video-codecs h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora,prores
+# or in the environment, which the launchers pass on (Windows: set MK_VIDEO_CODECS=... before scripts\serve.bat)
+MK_VIDEO_CODECS=h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora,prores scripts/serve.sh
+```
+
+The list replaces the default one: a decoder you leave out is refused, so a shorter list (`h264,hevc`) narrows it
+further. The option wins over the variable. Names are lower case and comma-separated; anything else stops the server at
+startup with a message, and a list other than the default is named on the console at startup. The container must be
+one of those read too ([Video](#video)); that list is fixed.
 
 ## Keep-warm
 
@@ -958,10 +1021,13 @@ not the server. `scripts/console_demo.py` shows the view on made-up requests, wi
 (the commit and engine flags of the engine library, written by the Makefile and `build.ps1`; "unknown" for libraries
 built otherwise). Its `engine` block holds what the server knows for sure: context, the KV format asked for (`auto` is
 resolved inside the engine), MTP layer and draft depth, draft vocabulary, exact reuse, the checkpoint settings (pool,
-every, messages, pinned, slots), the keep-warm window, `host_cache` (budget, side-request and parking settings, the
+every, messages, pinned, slots), the keep-warm window, `pinned_host_mib` (the page-locked host memory the engine library
+holds now, in MiB: the token table, the checkpoint pool, the host cache's chunks as they are allocated and the slots'
+checkpoints; `null` for a library without `mk_stats2`), `host_cache` (budget, side-request and parking settings, the
 parked conversations and their token counts, how many are side conversations or low priority, whether side
 conversations are kept, host memory in use and allocated), the vision settings, the limits, the `MK_*` variables of the
-server, its engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key; paths, here and in `mtp_file` /
+server, its engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key, and so `MK_ALLOW_HOSTS` and
+`MK_CORS_ORIGINS`, not your machines' names and web UIs' origins; `MK_HOST` as set; paths, here and in `mtp_file` /
 `mmproj`, as file names; other `MK_*` names, such as another program's, are not shown), busy and uptime. Some clients
 (Hermes Agent) read the context size from it. `GET /slots`: one slot with `is_processing`. `GET /v1/models`: the model
 with `meta`.
@@ -995,7 +1061,12 @@ the rest:
   shape, `{"error": {"code": 400, "type": "exceed_context_size_error", "message": "request (N tokens) exceeds the
   available context size (C tokens), try increasing it", "n_prompt_tokens": N, "n_ctx": C}}`: clients that compact or
   trim key on the type and the two numbers. With images the counting stops at the first image past the context ("at
-  least N tokens"), and no more images are decoded once the prompt cannot fit. On `/v1/messages` it is Anthropic's
+  least N tokens"), and no more images are decoded once the prompt cannot fit. A text that cannot fit is not tokenized
+  whole either: one of more UTF-8 bytes than the context times the vocabulary's longest token piece (read from the
+  tokenizer at load) is refused before the tokenizer runs ("at least N tokens", N its bytes divided by that length),
+  and one whose first tokenizer pass (room for 1,048,576 ids) already counts more tokens than the context holds is
+  refused with that count, without the second pass that would build its ids. The count routes count every prompt
+  whole. On `/v1/messages` it is Anthropic's
   `invalid_request_error` "prompt is too long: N tokens > M maximum" (the text Claude Code reads before it compacts;
   M = C - 17) with the same two fields; on `/v1/responses`, OpenAI's `invalid_request_error` with code
   `context_length_exceeded` and the two fields. Streams get it as the status, before the stream starts.
@@ -1023,8 +1094,10 @@ the rest:
 
 The server is meant for one machine or a trusted LAN. It checks an API key only when given one; what it always checks
 is that a web page you happen to open cannot use it. One server is one trust domain: its clients share the conversation
-cache, so a client can tell from its reply's cached-token count (and prompt time) how much of its prompt another
-client's cached conversation begins with.
+cache, so a client can tell from its reply's cached-token count (`prompt_tokens_details.cached_tokens`; Anthropic's
+`cache_read_input_tokens`, the Responses API's `input_tokens_details.cached_tokens`), from `timings.prompt_n` (the
+tokens not reused) and from the prompt time how much of its prompt matched the cached or a parked conversation, also
+another client's, as with llama-server.
 
 - **API key** (`--api-key KEY`, env `MK_API_KEY`; default none): every request but a `GET` or `HEAD` of `/health`
   (`/v1/health`) and an `OPTIONS` (CORS preflight) must carry the key, as `Authorization: Bearer KEY` (the OpenAI
@@ -1080,7 +1153,8 @@ client's cached conversation begins with.
   llama-server's routes this server lacks, answered before a byte of the body is read or charged to
   `MK_MAX_INFLIGHT_MB`), is answered with `Connection: close` and the connection closes, so the body is never taken for
   the next request (behind a reverse proxy: a request the proxy never saw).
-- **Untrusted uploads:** the limits below refuse oversized bodies, images and video frames before they are decoded.
+- **Untrusted uploads:** the limits below refuse oversized bodies, images and video frames before they are decoded, and
+  video is decoded with a short list of ffmpeg's decoders only ([Video decoders](#video-decoders)).
 
 ## Limits
 
@@ -1100,6 +1174,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | aspect ratio of an image or video frame, long side / short side (fixed: Hugging Face's Qwen-VL processor's) | 200 | 400, checked from the size before decoding or resizing |
 | video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (128 s at 2 fps) | 400 as soon as the frame past it is decoded |
 | stop strings | 64, of at most 1,024 characters | 400 |
+| a generation request's prompt text (fixed) | the context times the vocabulary's longest token piece, in UTF-8 bytes (it cannot fit) | 400 "exceeds the available context size", before the text is tokenized ([Errors](#errors-cancels-and-disconnects)) |
 
 - **Bodies:** a request body needs a `Content-Length` (411 without one; 400 when malformed) or `Transfer-Encoding:
   chunked` (Node's `fetch` with a stream body, Go clients, proxies that do not buffer; as llama-server). Chunks are
@@ -1132,7 +1207,8 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 ## Engine calls behind the server
 
 The server loads the engine library (`libqwen38mk.so`, `qwen38mk.dll` on Windows; `--lib`) through ctypes and uses its
-C API (`capi.cpp`). Where each feature lives, for reading the code:
+C API (`capi.cpp`, declared in `qwen38_mk_c.h`: [ENGINE.md](ENGINE.md#the-c-api)). Where each feature lives, for
+reading the code:
 
 | feature | C API | engine (`MKEngine`) |
 |---|---|---|
@@ -1146,11 +1222,14 @@ C API (`capi.cpp`). Where each feature lives, for reading the code:
 | keep-warm | `mk_keep_warm` | `capi.cpp` |
 | `--agents` | `mk_slots_open2`, `mk_slot_begin2`, `mk_slot_prefill`, `mk_slots_step`, `mk_slot_sequence`, `mk_slot_stats` (open-jet's slot API, which also has `mk_slots_step_mixed`) | `MKEngine::slots_open`, the lanes and their batched launch |
 | `/props` `build_info` | `mk_build_info` (from `mk_build_info.h`, which the Makefile and `build.ps1` write) | - |
+| decode counters, `/props` `pinned_host_mib` | `mk_stats2` (a library before it: `mk_stats`, no pinned total) | `MKEngine::stats`, `host_pin.h` |
+| the C API's version | `mk_api_version` (another version: the server refuses the library at startup) | - |
 | special-token text as text | `mk_tokenize2`, `mk_token_attr` | - |
 | the reuse probe | `mk_state_digest` | - |
 
 A library built before one of these existed lacks the export: the server then turns that feature off with a startup
-line that says to rebuild (with `--mmproj`, a library without `mk_prefill_img` stops it from starting).
+line that says to rebuild (with `--mmproj`, a library without `mk_prefill_img` stops it from starting). A library of
+another C API version (`mk_api_version`) stops the server before the model loads, with a message that says so.
 
 ## Windows
 

@@ -117,7 +117,7 @@ if (& $want "engine") {
                               "prefill_gemm.cuh", "prefill_attn.cuh", "wv.cuh", "wv_dev.cuh") "ptxas.log"
     # the host side, same flags (the shared definitions must agree)
     $hostSrc = @("engine.cu", "ck_pool.cu", "loader.cu", "prefill_host.cu", "state_files.cu", "host_store.cu", "lanes.cu")
-    $hostHdr = @("engine_impl.h", "env_num.h", "mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "load_checks.h", "compat_win32.h", "loader.cuh", "wv_host.cuh")
+    $hostHdr = @("engine_impl.h", "env_num.h", "mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "load_checks.h", "compat_win32.h", "loader.cuh", "wv_host.cuh", "host_pin.h")
     foreach ($s in $hostSrc) { Build-Cu $s $hostHdr "" }
     $engineObj = @("build_win\qwen38_mk.obj") + ($hostSrc | ForEach-Object { "build_win\" + [IO.Path]::GetFileNameWithoutExtension($_) + ".obj" })
     Write-Def "capi.cpp" "mk_" "qwen38mk.dll" "build_win\qwen38mk.def"
@@ -138,7 +138,21 @@ if (& $want "engine") {
     # its calls (/EHs does not undo the c; cl warns D9025)
     Run $nvcc ($link + @("-Xcompiler", "/EHc-", "-shared", "-Ibuild_win", "capi.cpp") + $engineObj + @("build_win\compat_win32.obj") +
                $llLib + @("-Xlinker", "/DEF:build_win\qwen38mk.def", "-o", "qwen38mk.dll"))
-    Run $nvcc ($link + @("main.cu") + $engineObj + @("build_win\compat_win32.obj") + $llLib + @("-o", "qwen38_mk.exe"))
+    # the CLI's application manifest (Windows 10 1903 and later; older Windows ignores it): the process's ANSI code page is
+    # UTF-8, so that its arguments (model paths, -p prompts), file opens and getenv take any character, as llama.cpp's
+    # file opens (UTF-8) expect; and paths longer than MAX_PATH where Windows allows them (LongPathsEnabled)
+    Set-Content -Encoding ascii "build_win\qwen38_mk.manifest" @(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">',
+        '  <application xmlns="urn:schemas-microsoft-com:asm.v3">',
+        '    <windowsSettings>',
+        '      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>',
+        '      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>',
+        '    </windowsSettings>',
+        '  </application>',
+        '</assembly>')
+    Run $nvcc ($link + @("main.cu") + $engineObj + @("build_win\compat_win32.obj") + $llLib +
+               @("-Xlinker", "/MANIFEST:EMBED", "-Xlinker", "/MANIFESTINPUT:build_win\qwen38_mk.manifest", "-o", "qwen38_mk.exe"))
     Copy-LlamaDlls $PSScriptRoot
 }
 if (& $want "tools") {

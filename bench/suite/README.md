@@ -4,7 +4,8 @@ The clients, items and scoring behind the server tables in [docs/BENCHMARKS.md](
 of 2026-11-12, with preset F's 262,144-token run) and the README: the same prompts, request parameters, item
 selection, warm-up requests, timing fields and scoring rules. Point them at this engine's server or at llama.cpp's
 `llama-server` (the comparison column) and the numbers are comparable with the published ones, within the
-session-to-session spread described there.
+session-to-session spread described there, except MMLU-Pro's: `qa_client.py` gives its answers up to 4,096 tokens, the
+published runs gave them 1,024 (which cut about a third of them before they named a choice).
 
 No dataset is part of this repository. `fetch.py` downloads them on your machine, picks the items listed in
 `items.json` and checks each one against the hash recorded there.
@@ -112,7 +113,7 @@ record) and `--out` (a JSON-lines file; records are appended). Times are for an 
 | Step | Server | Command | Time |
 |---|---|---|---|
 | speed | 120k (q8_0 or preset D) | `python -I bench/suite/speed_client.py --label q8 --out speed.jsonl` | ~3 min |
-| questions | the same server, after the speed step | `python -I bench/suite/qa_client.py --label q8 --out qa.jsonl` | ~26 min |
+| questions | the same server, after the speed step | `python -I bench/suite/qa_client.py --label q8 --out qa.jsonl` | ~26 min at 1,024 MMLU-Pro tokens, up to ~8 min more at 4,096 |
 | from-scratch prefill | 120k, side requests and parking off | `python -I bench/suite/scratch_client.py --label q8 --out scratch.jsonl` | ~2 min |
 | full context | preset F at 262,144 | `python -I bench/suite/maxctx_client.py --label max_f --ctx 262144 --out max.jsonl` | ~37 min |
 | parallel agents | `--agents 4`, Q4_K_M | `python -I bench/suite/parallel_client.py --label agents --n 4 --out parallel.jsonl`, then the same with `--n 1 --tests short,ctx` | ~2 min |
@@ -157,7 +158,9 @@ the question totals and the full-context table, and writes them as JSON with `--
   conversation of the speed step.
 - **Preset D's long-context decode rows** are not like-for-like with q8_0's: the replies differ from 2,048 tokens on,
   and with them the share of accepted drafts (see BENCHMARKS.md).
-- **Parallel agents.** Totals are the sums of the per-request decode rates; the short test runs twice and the table
+- **Parallel agents.** Totals are the sums of the per-request decode rates (open-jet's metric); beside them, the
+  requests' tokens over the concurrent span (the first request's first content chunk to the last request's end), which
+  also counts the time a request waits for the others to start or finish. The short test runs twice and the table
   shows the better pass. The ctx test's first tokens show whether the server kept each conversation (a server that keeps
   four 23k-token conversations answers each in a fraction of a second). In the stagger test the other request's rate
   counts its streamed chunks while the long prompt is processed, as open-jet's script does: one chunk per token on

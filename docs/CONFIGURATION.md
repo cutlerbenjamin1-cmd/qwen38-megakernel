@@ -35,7 +35,8 @@ There are four layers. Each one passes its settings down to the next:
 
 A running server shows what it uses in its `/props` reply: the build's commit and `MKFLAGS` (`build_info`), the
 resolved server settings, and the `MK_*` variables below that its environment sets (`engine.env`; paths as file names,
-`MK_API_KEY` as `(set)`, names the server, engine and launchers do not read are left out).
+`MK_API_KEY`, `MK_ALLOW_HOSTS` and `MK_CORS_ORIGINS` as `(set)`, names the server, engine and launchers do not read are
+left out).
 
 Two columns appear in most tables:
 
@@ -248,9 +249,10 @@ Everything else is read from the environment by the server or the engine, so it 
 launcher: `MK_KV`, `MK_KV_WIN`, `MK_KEEP_WARM_S`, `MK_DRAFT_Q4`, `MK_MTP`, `MK_NO_MTP`, `MK_SIDE_MAX`, `MK_PARK_MIB`,
 `MK_ALLOW_HOSTS`, `MK_CORS_ORIGINS`, `MK_API_KEY`, `MK_CHAT_TEMPLATE_KWARGS`, `MK_CONTENT_SPECIALS`,
 `MK_REASONING_FORMAT`, `MK_TIMEOUT_S`, `MK_REQUEST_TIMEOUT_S`, `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`,
-`MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_AGENTS`,
-`MK_PF_MIX`, `MK_PF_CHUNK`, `MK_PF_SOLO`, `MK_CK_EVERY`, `MK_VERBOSE`, `MK_PLAIN`, `MK_CONSOLE_LOG` (most of them also
-described at the top of `scripts/serve.sh`) and every engine variable below.
+`MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_VIDEO_CODECS`,
+`MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`, `MK_PF_MIX`, `MK_PF_CHUNK`, `MK_PF_SOLO`, `MK_CK_EVERY`,
+`MK_VERBOSE`, `MK_PLAIN`, `MK_CONSOLE_LOG` (most of them also described at the top of `scripts/serve.sh`) and every
+engine variable below.
 
 The launchers do not pass `--park-min`, `--park-cks`, `--ck-every`, `--ck-msgs`, `--ck-pin`, `--image-min-tokens`,
 `--image-cache`, `--video-cache`, `--vision-threads`, `--vision-backend`, `--chat-template`, `--lib`, `--vision-lib`
@@ -293,7 +295,7 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--chat-template-file PATH` | `MK_CHAT_TEMPLATE_FILE` (launchers) | the GGUF's template | a Jinja chat template file instead of the GGUF's (llama-server's option) | changes (prompt) |
 | `--chat-template TEMPLATE` | - | the GGUF's template | the template itself (`chatml`: llama.cpp's ChatML); the last of the two options wins | changes (prompt) |
 | `--reasoning-format` | `MK_REASONING_FORMAT` | `auto` | llama-server's: `auto` / `deepseek` (thinking as `reasoning_content`), `deepseek-legacy`, `none` (left in the content); a request's `reasoning_format` wins | - (formatting) |
-| `--chat-template-kwargs JSON` | `MK_CHAT_TEMPLATE_KWARGS` | none | defaults under every request's `chat_template_kwargs` (keys `enable_thinking`, `preserve_thinking`, `reasoning_effort`); the request's own win | changes (prompt) |
+| `--chat-template-kwargs JSON` | `MK_CHAT_TEMPLATE_KWARGS` | none | defaults under every request's `chat_template_kwargs` (keys `enable_thinking`, `preserve_thinking`, `reasoning_effort`; `enable_thinking` `true` or `false`, else the server does not start); the request's own win | changes (prompt) |
 | `--temp` | - | `1.0` | sampling temperature of a request that sends none (0: greedy) | - (sampling) |
 | `--top-p` | - | `0.95` | top_p of a request that sends none; (0, 1] | - (sampling) |
 | `--top-k` | - | `20` | top_k of a request that sends none; <= 0: off (32, the engine's maximum); above 32 refused | - (sampling) |
@@ -305,9 +307,12 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--image-min-tokens` | - | `0`: the projector's | fewest tokens per image | changes (image rows) |
 | `--image-max-tokens` | `MK_IMAGE_MAX_TOKENS` (launchers) | `0`: the projector's (4096 for Qwen3.x) | most tokens per image; fewer encode faster | changes (image rows) |
 | `--image-cache` | - | `8` | images kept decoded / encoded for reuse by later requests | - |
+| `--image-cache-mb MB` | `MK_IMAGE_CACHE_MB` | `2048` | most host memory in MB the cached images hold between requests: past it, as past `--image-cache`, the least recently used are freed; the images of running requests count but stay. An image holds its rows once encoded (20 KB a token for the 27B: 80 MB at 4,096 tokens), before that its resized pixels (3 KB a token; the mtmd backend keeps them as fp32, 12 KB a token, beside the rows). At the defaults the count binds first (8 images of 80 MB); `0`: no limit but `--image-cache` | - |
 | `--video-fps` | `MK_VIDEO_FPS` (launchers) | `2.0` (Qwen3-VL's, as Hugging Face's processor and llama.cpp) | video frames sampled per second, in (0, 30]; two frames make one grid of tokens, after its time as text | changes (video rows) |
 | `--video-max-tokens` | `MK_VIDEO_MAX_TOKENS` (launchers) | `0`: `--image-max-tokens` | most tokens per frame pair (0 or at least 8; the cpu backend only); fewer fit longer clips | changes (video rows) |
 | `--video-cache` | - | `2` | videos kept decoded / encoded for the next requests of a conversation | - |
+| `--video-cache-mb MB` | `MK_VIDEO_CACHE_MB` | `5120`: one clip as long as the model's whole context (262,144 tokens of 20 KB) | most host memory in MB the cached videos hold between requests, counted as for images (a frame pair before its encode: 6 KB a token): past it, as past `--video-cache`, the least recently used clips are freed; the clips of running requests count but stay. `0`: no limit but `--video-cache` (two clips of up to a context each) | - |
+| `--video-codecs LIST` | `MK_VIDEO_CODECS` | `h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora` (AV1 by libdav1d or libaom-av1: ffmpeg's own `av1` decodes only with a hardware accelerator) | the ffmpeg decoders a client's video may use (ffmpeg's `-codec_whitelist`; decoder names as `ffmpeg -decoders` lists them, comma-separated): a clip that needs another gets a 400 naming its decoder. The list replaces the default one, so to add a decoder copy the default list and append it. Each decoder is code that parses untrusted files in the ffmpeg process: add only what your clients send ([SERVER.md](SERVER.md#video-decoders)) | - |
 | `--ffmpeg` | `MK_FFMPEG` | `ffmpeg` (Windows: `ffmpeg.exe`, not `.bat` / `.cmd`) in a PATH folder, absolute entries only (never the current folder), else the imageio-ffmpeg package's | the ffmpeg executable (or its folder) for video input; without one, video requests get a 400 | - |
 | `-v`, `--verbose` | `MK_VERBOSE` | off | the console's details too: the engine's load steps and libllama's vocabulary log, the host cache's parks, restores, evictions and side-request ends; without it the console has a startup summary, each request's three lines, warnings and errors ([SERVER.md](SERVER.md#the-console)) | - |
 | `--plain` | `MK_PLAIN` | off | on a terminal too, the console as log lines with a status line, not the [full-screen view](SERVER.md#the-full-screen-view); a file or a pipe always gets the log lines. Set it where a terminal is attached but nobody watches it (`docker run -t`, a compose service with `tty: true`: `docker logs` would hold screen frames) | - |
@@ -340,8 +345,9 @@ Read by the server only (there is no option for them):
 
 `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`, `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_MAX_VIDEO_FRAMES` and
 `MK_IMAGE_MAX_PIXELS` must be positive integers, the three `MK_PF_*` integers >= 0: anything else ends the server at
-startup with a message. `MK_SIDE_MAX`, `MK_PARK_MIB`, `MK_AGENTS`, `MK_CK_EVERY`, `MK_TIMEOUT_S` and
-`MK_REQUEST_TIMEOUT_S` accept `0` (off). The server sets `MK_EXACT=1` for the engine when `--exact-reuse` is given, and
+startup with a message. `MK_SIDE_MAX`, `MK_PARK_MIB`, `MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`,
+`MK_CK_EVERY`, `MK_TIMEOUT_S` and `MK_REQUEST_TIMEOUT_S` accept `0` (off).
+The server sets `MK_EXACT=1` for the engine when `--exact-reuse` is given, and
 with `--agents` sets `MK_EXACT=1`, `MK_PF_CAP=1024` and `MK_CK_SLOTS=1` unless they are set, and `MK_AGENTS` to the
 slot count (the engine's load lines then leave out its own warm-up sequence's KV cache); `-v` sets `MK_VERBOSE=1`. It
 reports `MK_CK_SLOTS` in `/props`.
@@ -416,7 +422,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_PF_CAP` | `2048`; the launchers use `1024` above 96k context, `serve.bat` `512` above 240k with your own `MK_KV` | tokens per prefill chunk, 128-2048 in steps of 128. The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load. With `MK_VERBOSE` the load names the chunk it runs and the one asked for (`[mk] prefill chunk: 1280 tokens (MK_PF_CAP 2048)`) | same with exact reuse; not checked without | served |
-| `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `2` one Q scale per row (+5% in the kernel, 1.6 times the Q rounding noise); `0` fp16 tensor cores | changes | served (`1`) |
+| `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `0` fp16 tensor cores. Another value stops the load (one Q scale per row, measured at +5% in the kernel with 1.6 times the Q rounding noise, is not in the build) | changes | served (`1`) |
 | `MK_PREFILL` | batched | `mk`: prompts go through the decode megakernel instead of the batched prefill kernels; slower even at 42 tokens (460 vs 404 ms) | changes | earlier path (upstream's) |
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
 | `MK_PF_BN` | `0`: by prompt size | force one token tile for every prefill GEMM: 32, 64 or 128 | same (32 checked byte-identical on Q4_K_M) | debug |
@@ -486,7 +492,7 @@ engine ignores them and warns at load when one is set.
 | `MK_ATTN` | `0` | `1`: the original prefill attention kernel (q8_0 only, no `MK_KV`); the served kernels are 41.6% faster at 101.6k | changes |
 | `MK_ATTN_SPLIT` | `1` | `0`: no tail split of long rows in the prefill attention (the last wave of equal items mostly idle; exact mode never splits) | changes |
 | `MK_ATTN_PV16` | `1` | `0`: the prefill attention's P V accumulated in fp32 instead of fp16 per tile (fp16 runs the tensor cores at full rate; no measurable KLD change) | changes |
-| `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0). `pk_attn9`'s launchers keep the old name (`mkl::pk_attn8`, `pk_attn8_combx`, ... in `mk_launch.h`) | same |
+| `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0) | same |
 | `MK_PFX` bit `256` | clear | `pk_attn2_comb` (the prefill attention's split merge) with 12 rows per warp instead of one row per warp: 45.8 vs 8.6 us per attention layer | same |
 | `MK_REENC3` | Q3_K and IQ3_S in their own layouts ([ENGINE.md](ENGINE.md#the-gguf)) | `1`: Q3_K and IQ3_S re-encoded to Q6_K at load, which also let a Q3_K / IQ3_S `output.weight` through the head's type check (Q6_K or Q8_0) | same |
 | `MK_IQ4NL_Q8` | IQ4_NL in its own layout | set: IQ4_NL tensors re-encoded to Q8_0 at load (the same values at 1.9x the bytes) | same |
@@ -541,6 +547,7 @@ of them stops the build with an error that names it.
 | `MK_WV_OUT` | `0` | the out / ssm_out matrices of the offset types (Q3_K, IQ3_S) are not on the tensor-core path at every T (putting them there: per cycle +1.4% at 38k, no change at 101.6k) | changes (KL 0.00116 mixed) |
 | `MK_K8_DEF`, `MK_K8_NT` | `6`, `4` | the defaults of the `MK_K8` environment variable and of the former `MK_K8_NT` ([Former environment variables](#former-environment-variables)): `MK_K8`'s bits 2 and 4 are built in, bit 1 is off unless the variable sets it; `pk_dn_prep_t` takes 4 tokens per block | same |
 | `MK_PF_FRAG_G` | `-1` | prefill GEMMs: each kernel makes the next stage's scales and fragments after its own MMA group of the stage (`frag_g`, tuned per kernel), not one group for every kernel | not checked |
+| `MK_PF_NS_IQ4` | `4` | cp.async stages of the IQ4_XS prefill GEMMs (3 stages are 2-5% slower) | not checked |
 | `MK_FFNA` | `7` | the wv phase tops: a per-block dealing table (`cDeal`, checked against the device formulas at load) and ffn_gu_wv's packed loop word, the ssq loads first, the meta-first fill. Its bit 8 (the table's dealing for dn_proj_wv / attn_proj_wv too) is not in the source: with it, their T = 8 instances keep more values in stack slots and their tile parts run ~1 us longer per call | same |
 | `MK_WVREMAT` | `1` | dn_proj_wv / attn_proj_wv take the layer index and rebuild their loop state after each tile call (dn_proj_wv's range end from the dealing table), so only a packed word stays live across it, however ptxas allocates the rest | same |
 | `MK_SILUPAD` | `1` | ffn_gu_wv at T < 8: the padding columns feed silu a 1 (the division's fast path) instead of 0; the real columns are unchanged | same |
@@ -567,7 +574,6 @@ of them stops the build with an error that names it.
 | `MK_PAR_RMAX` | `16` | `16` | rows of a batched slot pass (24 is slower at 3-4 slots); a value up to 8 makes the passes 8 rows (not with `MK_MAXD=16`). The wide pass also needs every main matrix but ffn gate / up in the wide-verify layout and enough SMs | same | served |
 | `MK_K2_TB` | `8` | `8` | tokens per batch of the split-K residual combine | same | option |
 | `MK_CK_PFL` | `12` | `12` | 128-byte lines per warp and matrix that the 16-row phases prefetch to L2 of the next sub-chunk's weights, before each activation fill | same | option |
-| `MK_PF_NS_IQ4` | `4` | `4` | cp.async stages of the IQ4_XS prefill GEMMs (3 stages are 2-5% slower) | not checked | option |
 | `MK_PROFILE` | `0` | `0` | measurement build: the output heads' serial section (ticket, candidates merged, sampled, control done) as four sub-stamps per decode phase, summed with the environment variable `MK_PROFILE` and printed as `# sub` lines by `MK_PROF_DUMP` | same | debug |
 | `MK_PF_INFCHK` | `0` | `0` | debug build: counts fp16 overflows (inf / NaN, clamps) per prefill GEMM and layer, and the DeltaNet scan's fp16 MMA operands past 65504 (not clamped), printed after each prefill (the GEMMs count none on 38k and 101.6k prompts) | same | debug |
 | `MK_SPEC_LOG` | `0` | `0` | analysis build: with `MK_SPEC_LOG_FILE=path`, one JSON line per decode cycle (drafts, their MTP top logits, verify rows, outcome) | not checked | debug |
@@ -678,7 +684,7 @@ These are for measuring and checking, not for serving. Each one's usage text is 
 | `tools/vit_check` (the CPU encoder against libmtmd: pixels, rows, time; `make tools/vit_check`; exit 8 when a preprocessed image differs from libmtmd's) | `-m`, `--mmproj`, `-t N`, `-r N`, `--dump PREFIX`, `--max-tokens N`, `--pair` (video frame pairs), `--pixels` (the pixel comparison only, no encodes), then the images |
 | `tools/vocab_freq` (builds a draft vocabulary) | `vocab_freq model.gguf N out.bin < files.txt`: the N most frequent tokens of the listed text files, plus every special and control token |
 | `tests/gguf_fuzz` (the GGUF parser on malformed files, AddressSanitizer / UBSan) | no options: every check; `--dump FILE`: the parsed keys and tensors of a GGUF; env `GGUF_FUZZ_ONLY="<check>"` runs one check |
-| `bench/bench.py` (decode speed, llama-server against the engine, same prompts) | `llama\|mk`, `--spec N` (llama-server's MTP drafts, default 2), `--draft N` (default 3), `-n N` (512), `--ctx N` (8192), `--reps N`, `--port N` (8091), `--dump DIR` (the first repeat's replies as JSON), `--draft-vocab FILE`, `--model FILE`; env `MK_BIN` (the engine binary, default `./qwen38_mk`) |
+| `bench/bench.py` (decode speed, llama-server against the engine, same prompts, both on the q8_0 KV cache, one model load and one warm-up prompt each) | `llama\|mk`, `--spec N` (llama-server's MTP drafts, default 2), `--draft N` (the engine's, 0-7, default 2 as `--spec`), `-n N` (512), `--ctx N` (8192), `--reps N`, `--port N` (8091), `--dump DIR` (the first repeat's replies as JSON), `--draft-vocab FILE`, `--model FILE`; env `MK_BIN` (the engine binary, default `./qwen38_mk`) |
 | `bench/code_bench.py` (code workloads, both engines) | `--ctx-sizes LIST` (default 0,2000,4000,8000,16000,30000), `--reps N` (2), `-n N` (256), `--model FILE` |
 | `bench/think_bench.py` (thinking-mode decode, both engines) | `--seeds N` (2), `-n N` (1024) |
 | `bench/wv_extract.py` | `[qwen38_mk.cu] [out.cuh]`: copies the engine's dp4a GEMV code from `mk_shared.cuh` and `qwen38_mk.cu` into `bench/wv_ref.cuh` for `wvgemm_bench` (`make check` runs it first) |
@@ -697,15 +703,12 @@ These are for measuring and checking, not for serving. Each one's usage text is 
 
 The CUDA microbenchmarks in `bench/`: `make check` builds and runs `wvgemm_bench`, `mmq_bench`, `kvattn_tinv`
 (`kvattn_bench.cu` on the kernels `bench/kvattn_gen.py` cuts out of `qwen38_mk.cu`) and `attn_bench`; `make bench/<name>`
-builds one of them or `bench/dattn_bench`; `gemv_bench.cu`, `ffn_bench.cu` and `resid_bench.cu` have no rule
-(`nvcc -O3 -std=c++17 -arch=sm_86 bench/<name>.cu -o bench/<name>`). They take these switches:
+builds one of them. They take these switches:
 
 | Switch | File | What it does |
 |---|---|---|
 | `AB_VARS=<digits>` (env) | `attn_bench.cu` | prefill attention kernels to run, the first is the reference (0 `pk_attn9` reading the formats at run time, 1 `pk_attn9` as the engine instantiates it for the format; default `01`) |
-| `EXA=1\|2\|3`, `QROW=1`, `A2=1`, `QSCALE`, `SPECIAL=1`, `SEED`, `OUT_REPS`, `BETWEEN`, `DIFF_HIST=1`, `WARM_MS`, `NCU_N`, `REF` (env) | `attn_bench.cu` | MK_EXACT's form (2: split, 3: split over two partial buffers), the per-row Q scales, `pk_attn2` instead (`MK_ATTN_S8=0`; the format `f16` runs the fp16 cache's), inputs, repeated comparisons under other launch timing, where outputs differ, the fp64 reference (`REF=0` off, `1` on; default on up to 32768 positions); the top of the file |
-| `CTX`, `KQ4=1`, `VQ4=1`, `KROT=1`, `TINV=1` (env) | `dattn_bench.cu` | decode attention: cache size, q4 K / V, rotated K, the token-count invariance check |
-| `HINT` (-D) | `ffn_bench.cu` | the load cache hint of the replica (0 none, 1 evict-first L2 policy, 2 256-byte L2 fetch) |
+| `EXA=1\|2\|3`, `A2=1`, `QSCALE`, `SPECIAL=1`, `SEED`, `OUT_REPS`, `BETWEEN`, `DIFF_HIST=1`, `WARM_MS`, `NCU_N`, `REF` (env) | `attn_bench.cu` | MK_EXACT's form (2: split, 3: split over two partial buffers), `pk_attn2` instead (`MK_ATTN_S8=0`; the format `f16` runs the fp16 cache's), inputs, repeated comparisons under other launch timing, where outputs differ, the fp64 reference (`REF=0` off, `1` on; default on up to 32768 positions); the top of the file |
 | `WV_L2PF`, `WV_LD256`, `WV_NOPOL`, `WV_TILEMAJ`, `WV_SBU`, `WV_SPS`, `WV_RH`, `WV_PF`, `WV_Q6FM`, `WV_Q6HP`, `WV2_ROLL`, `WV_V2` (-D) | `wvgemm_bench.cu` | variants of the tensor-core verify GEMM under test: L2 prefetch distance, 256-byte fetch hint, no evict-first policy, tile-major layout, super-blocks per batch, stage / row tiling parameters, prefetch form, Q6_K fragment-ordered forms, rolling prefetch, the v2 kernel |
 | `WV_MODE` (-D) | `wvgemm_bench.cu` | diagnostics: 0 normal, 1 loads only, 2 compute only |
 | `WV_QUICK`, `WV_T8ONLY`, `WV_DPMAX5`, `WV_DPONLY`, `WV_Q6ONLY` (-D) | `wvgemm_bench.cu` | shorter experiment builds: fewer token counts, dp4a up to T 5 only, dp4a only, Q6_K only |

@@ -133,14 +133,14 @@ void MKEngine::Impl::pf_init() {
     CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
     mkl::pk_attn2_occupancy(&occ);
     a2_slots = nsm * occ;
-    // MK_ATTN_S8 (q8 cache): 1 = int8 Q K^T, Q scales per 32-dim block (pk_attn9); 2 = per row; 0 = off (pk_attn2)
+    // MK_ATTN_S8 (q8 cache): 1 = int8 Q K^T, Q scales per 32-dim block (pk_attn9); 0 = off (pk_attn2)
     if (const char * e = getenv("MK_ATTN_S8")) {
-        if (strcmp(e, "0") && strcmp(e, "1") && strcmp(e, "2")) throw std::runtime_error("MK_ATTN_S8: 0, 1 or 2");
+        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error("MK_ATTN_S8: 0 or 1");
         attn_s8 = atoi(e);
     }
     if (attn_s8) {
         int occ8 = 0;
-        mkl::pk_attn8_occupancy(&occ8);
+        mkl::pk_attn9_occupancy(&occ8);
         if (occ8 != occ) { // the split plan assumes pk_attn2's residency
             fprintf(stderr, "[mk] prefill attention: pk_attn9 runs %d blocks per SM here, pk_attn2 %d, which the split plan "
                             "assumes: MK_ATTN_S8 %d -> 0 (fp16 Q K^T, slower)\n", occ8, occ, attn_s8);
@@ -153,7 +153,7 @@ void MKEngine::Impl::pf_init() {
         attn_split = false;
         if (const auto e = mkenv::opt_int("MK_EXACT_SEG")) ex_segt = std::max(1, *e / A2_K);
         if (const auto e = mkenv::opt_int("MK_EXACT_SPLIT")) ex_split = *e != 0;
-        mkl::pk_attn8_exa_attr();
+        mkl::pk_attn9_exa_attr();
     }
     // MK_PFX (bits, each a non-default launch order): 1 pf_fork off, 4 pk_ab2 after the DN in-projection join (not
     // before it), 8 attention k on pf_s2 and v on pf_s3 next to q (not k then q on stream 0, v on pf_s2); other bits are
@@ -192,7 +192,7 @@ auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap) -> Ex
     if (ex_memo.size() > 4096) ex_memo.clear();
     // costs in key tiles (~3.2 us of one CTA): c0 per CTA (Q fragments, pipeline fill); cf per fold of a segment into R
     // (R.o read + write, 192 KB at a resident CTA's share of DRAM bandwidth); cw per partial slot written; cc per slot
-    // read by pk_attn8_combx (the whole GPU's bandwidth, after the attention kernel)
+    // read by pk_attn9_combx (the whole GPU's bandwidth, after the attention kernel)
     const double c0 = 2.0, cf = 4.0, cw = 3.0, cc = 0.04;
     std::vector<int> nt(N); // key tiles of each item
     for (int i = 0; i < N; i++) {
@@ -219,7 +219,7 @@ auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap) -> Ex
                 const int e = std::min(t, k1 * segt);
                 run(e - k0 * segt + c0 + cw + (u == 0 ? cf * ((e - 1) / segt) : 0.0));
             }
-        // + pk_attn8_combx: one more launch, reads S partial slots per split item
+        // + pk_attn9_combx: one more launch, reads S partial slots per split item
         return *std::max_element(fr.begin(), fr.end()) + (ns > 0 ? c0 + cc * ns * S : 0.0);
     };
     ExPlan best{N, 1, 0, 0};
@@ -249,14 +249,14 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
         const auto pt = ex_part(pcs);
         const int grid = p.nfull + (N - p.nfull) * p.S;
         if (kv_k6v5(slot))
-            mkl::pk_attn8<false, true, true, 6, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+            mkl::pk_attn9<true, true, 6, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
         else if (kv_k5v5(slot))
-            mkl::pk_attn8<false, true, true, 5, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+            mkl::pk_attn9<true, true, 5, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
         else if (hb.kvb[0][slot] != 8)
-            mkl::pk_attn8<false, true, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
-        else if (hb.kvb[1][slot] == 8) mkl::pk_attn8<false, false, true, 0, 8>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
-        else mkl::pk_attn8<false, false, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
-        if (N > p.nfull) mkl::pk_attn8_combx(N - p.nfull, T, n, p.nfull, p.S, ex_segt, p.h, r0, pt.first, pt.second, p.nA);
+            mkl::pk_attn9<true, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+        else if (hb.kvb[1][slot] == 8) mkl::pk_attn9<false, true, 0, 8>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+        else mkl::pk_attn9<false, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+        if (N > p.nfull) mkl::pk_attn9_combx(N - p.nfull, T, n, p.nfull, p.S, ex_segt, p.h, r0, pt.first, pt.second, p.nA);
         return;
     }
     // y1 (k, v of the layer) is free between pk_attn_prep and the FFN: partials of split items
@@ -273,14 +273,11 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
         // keeps pk_attn2 (fp16 Q) for comparison.
         const bool kl = hb.kvb[0][slot] != 8; // low-bit K: the expanding instantiation (q8 K: the plain kernel)
         if (attn_s8 == 1) {
-            if (kv_k6v5(slot)) mkl::pk_attn8<false, true, false, 6, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else if (kv_k5v5(slot)) mkl::pk_attn8<false, true, false, 5, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else if (kl) mkl::pk_attn8<false, true>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else if (hb.kvb[1][slot] == 8) mkl::pk_attn8<false, false, false, 0, 8>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else mkl::pk_attn8<false, false>(grid, T, n, slot, nfull, S, hp.y1, r0);
-        } else if (attn_s8 == 2) {
-            if (kl) mkl::pk_attn8<true, true>(grid, T, n, slot, nfull, S, hp.y1, r0);
-            else mkl::pk_attn8<true, false>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            if (kv_k6v5(slot)) mkl::pk_attn9<true, false, 6, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            else if (kv_k5v5(slot)) mkl::pk_attn9<true, false, 5, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            else if (kl) mkl::pk_attn9<true>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            else if (hb.kvb[1][slot] == 8) mkl::pk_attn9<false, false, 0, 8>(grid, T, n, slot, nfull, S, hp.y1, r0);
+            else mkl::pk_attn9<false>(grid, T, n, slot, nfull, S, hp.y1, r0);
         }
         else mkl::pk_attn2<true>(grid, T, n, slot, nfull, S, hp.y1, r0);
     } else {

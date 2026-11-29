@@ -293,12 +293,12 @@ void MKEngine::Impl::release() noexcept {
     ck_free(); // (checkpoint copies may still read or write device buffers)
     for (auto & l : lanes) { // (a live lane's resources are in Impl's members, the engine's own ones in its Lane)
         ck_slots_free(l.ck);
-        if (l.ctl_eg_host) cudaFreeHost(const_cast<Ctl *>(l.ctl_eg_host));
+        if (l.ctl_eg_host) mk_host_free(const_cast<Ctl *>(l.ctl_eg_host));
     }
     for (auto & p : parked)
-        for (char * c : p.second.blob.chunks) cudaFreeHost(c);
-    for (char * c : sw_blob.chunks) cudaFreeHost(c);
-    for (char * c : hs_free) cudaFreeHost(c);
+        for (char * c : p.second.blob.chunks) mk_host_free(c);
+    for (char * c : sw_blob.chunks) mk_host_free(c);
+    for (char * c : hs_free) mk_host_free(c);
     for (cudaStream_t s : {pf_s2, pf_s3}) // (MK_K8 bit 1, pf_fork)
         if (s) {
             cudaStreamSynchronize(s);
@@ -315,11 +315,11 @@ void MKEngine::Impl::release() noexcept {
     for (void * t : wv_tabs) cudaFree(t);
     stg_d = nullptr;
     wv_tabs.clear();
-    if (embd_host) cudaFreeHost(embd_host);
-    if (emb_host) cudaFreeHost(emb_host);
-    if (err_host) cudaFreeHost(const_cast<int *>(err_host));
-    if (ctl_eg_host) cudaFreeHost(const_cast<Ctl *>(ctl_eg_host));
-    if (dv_pin) cudaFreeHost(dv_pin);
+    if (embd_host) mk_host_free(embd_host);
+    if (emb_host) mk_host_free(emb_host);
+    if (err_host) mk_host_free(const_cast<int *>(err_host));
+    if (ctl_eg_host) mk_host_free(const_cast<Ctl *>(ctl_eg_host));
+    if (dv_pin) mk_host_free(dv_pin);
 }
 
 void MKEngine::Impl::pool_trim() noexcept {
@@ -338,10 +338,10 @@ void MKEngine::Impl::emb_reserve(size_t floats) {
     if (floats <= emb_cap) return;
     pf_init();
     wait_all("the work queued before an image prompt", wd_long()); // (no kernel still reads the old rows)
-    if (emb_host) CK(cudaFreeHost(emb_host));
+    if (emb_host) CK(mk_host_free(emb_host));
     emb_host = nullptr;
     emb_cap = 0;
-    CK(cudaHostAlloc(reinterpret_cast<void **>(&emb_host), floats * sizeof(float), cudaHostAllocMapped));
+    CK(mk_host_alloc(reinterpret_cast<void **>(&emb_host), floats * sizeof(float), cudaHostAllocMapped));
     emb_cap = floats;
     float * dev = nullptr;
     CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev), emb_host, 0));
@@ -1363,6 +1363,7 @@ std::vector<int> MKEngine::score(const std::vector<int> & tokens) {
 
 int MKEngine::n_vocab() { return VOCAB; }
 int MKEngine::n_embd() { return D; }
+int MKEngine::maxd() { return MAXD; }
 int MKEngine::warm_launch(void * stream, const unsigned * stop, double ms, int blocks, int threads, int spin) {
     // (ms <= 1e12: its nanoseconds fit the kernel's 64-bit count)
     if (blocks < 1 || threads < 1 || threads > 1024 || !(ms > 0.0 && ms <= 1e12)) return (int) cudaErrorInvalidValue;

@@ -149,6 +149,8 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #error "MK_K8_NT is built in (its served value): drop -DMK_K8_NT"
 #elif defined(MK_PF_FRAG_G)
 #error "MK_PF_FRAG_G is built in (its served value): drop -DMK_PF_FRAG_G"
+#elif defined(MK_PF_NS_IQ4)
+#error "MK_PF_NS_IQ4 is built in (its served value): drop -DMK_PF_NS_IQ4"
 #elif defined(A9_RS) || defined(A9_CP) || defined(A9_EX) || defined(A9_MX)
 #error "A9_RS, A9_CP, A9_EX and A9_MX are built in (their served values): drop the -D"
 #endif

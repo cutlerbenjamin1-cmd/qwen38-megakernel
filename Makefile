@@ -89,7 +89,7 @@ qwen38_mk.o: qwen38_mk.cu mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h prefill.c
 
 # the host side (no device code: a change here does not rebuild qwen38_mk.o); the same flags, so the shared definitions agree
 HOST_SRC = engine.cu ck_pool.cu loader.cu prefill_host.cu state_files.cu host_store.cu lanes.cu
-HOST_HDR = engine_impl.h env_num.h mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h load_checks.h loader.cuh wv_host.cuh
+HOST_HDR = engine_impl.h env_num.h mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h load_checks.h loader.cuh wv_host.cuh host_pin.h
 HOST_OBJ = $(HOST_SRC:.cu=.o)
 $(HOST_OBJ): %.o: %.cu $(HOST_HDR) build/nvflags
 	$(NVCC) $(NVFLAGS) -I$(LLAMA)/ggml/include -MD -MF $@.d -c $< -o $@
@@ -106,10 +106,13 @@ build/mk_build_info.h: FORCE
 		"$(strip $(MKFLAGS))" > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
+# libqwen38mk.so exports the C API's mk_* functions and nothing else (libqwen38mk.map, a linker version script)
+libqwen38mk.so: libqwen38mk.map
 # engine + tokenizer as a shared library with a C API (capi.cpp), used by server/mk_server.py
-libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp env_num.h qwen38_mk.h build/mk_build_info.h
+libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp env_num.h qwen38_mk.h qwen38_mk_c.h host_pin.h build/mk_build_info.h
 	$(NVCC) -O3 -std=c++17 $(LINKARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp qwen38_mk.o $(HOST_OBJ) \
-		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
+		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) \
+		-Xlinker --version-script=libqwen38mk.map -o $@
 
 tools/vocab_freq: tools/vocab_freq.cpp
 	g++ -O2 -std=c++17 $(LLAMA_MAP) -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(LLAMA)/build/bin -lllama \
@@ -135,16 +138,13 @@ exactness: qwen38_mk libqwen38mk.so
 # copy of the engine's dp4a code, is regenerated from mk_shared.cuh + qwen38_mk.cu every time and rewritten only when it
 # changes. kvattn_tinv tinv: the engine's decode attention kernels (cut out of qwen38_mk.cu by bench/kvattn_gen.py every
 # time, rewritten only when they change) T-invariant: each row of a T-row launch (T 2..8) equal to a 1-row launch's, on
-# q8_0, D, F and K8 / V5 with the window. (dattn_bench TINV=1 tests its own frozen copies: by hand.)
+# q8_0, D, F and K8 / V5 with the window.
 bench/wv_ref.cuh: FORCE
 	@python3 bench/wv_extract.py qwen38_mk.cu $@.tmp > /dev/null
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 bench/wvgemm_bench: bench/wvgemm_bench.cu bench/wv_ref.cuh wv_host.cuh
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -DWV_TILEMAJ=2 -DWV_PF=0 -DWV_Q6FM=4 -DWV_Q6HP=1 $< -o $@
-
-bench/dattn_bench: bench/dattn_bench.cu
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas -dlcm=cg $< -o $@
 
 # kvattn_bench with both of its cuts the working tree's (its A/B use is by hand: the top of the file)
 build/kvattn/kvattn_new.inc: FORCE
@@ -166,8 +166,8 @@ bench/mmq_bench: bench/mmq_bench.cu prefill_gemm.cuh mk_shared.cuh mk_launch.h w
 # window, against a host fp64 attention within a bound from its fp16 / int8 arithmetic, every element written, as the engine
 # runs it for q8 / D / F bit for bit against its run-time-format instances, MK_EXACT's form bit for bit split or not (the
 # split items' partials in one buffer or two) and whole or in pieces; pk_attn2 (MK_ATTN_S8=0 on q8 / F, the fp16 cache's
-# prefill attention: f16) and the QROW form (MK_ATTN_S8=2) against the same reference; its copies of the engine's helpers
-# must be the engine's text (bench/attn_copies.py)
+# prefill attention: f16) against the same reference; its copies of the engine's helpers must be the engine's text
+# (bench/attn_copies.py)
 bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh mk_shared.cuh qwen38_mk.cu prefill_gemm.cuh prefill_host.cu bench/attn_copies.py
 	@python3 bench/attn_copies.py
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $< -o $@
@@ -182,7 +182,6 @@ check: bench/wvgemm_bench bench/kvattn_tinv bench/mmq_bench bench/attn_bench
 	EXA=3 bench/attn_bench F 16384 0 1024:6000
 	EXA=3 bench/attn_bench F 65536 0 1024:40000
 	for f in f16 q8 F; do A2=1 bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done
-	for f in q8 F; do QROW=1 bench/attn_bench $$f 16384 0 1024:0 1024:6000 || exit 1; done
 
 # every GPU check of a build in one run (scripts/gate.sh; the GPU to itself, ~85 min on an RTX 3090):
 #   make gate MK_MODEL=<gguf> GATE_ARGS="--record DIR"   (a reference)   or   GATE_ARGS="--ref DIR"
@@ -192,7 +191,7 @@ gate: qwen38_mk libqwen38mk.so
 
 clean:
 	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o $(HOST_OBJ) qwen38_mk.o.d $(HOST_OBJ:=.d) ptxas.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check vision/vit_cpu.o tests/gguf_fuzz \
-		bench/wvgemm_bench bench/dattn_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/wv_ref.cuh.tmp
+		bench/wvgemm_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/wv_ref.cuh.tmp
 	rm -rf build/kvattn
 
 .PHONY: all vision clean exactness check gate FORCE

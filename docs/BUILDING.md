@@ -50,11 +50,28 @@ folder, `cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF
 -DGGML_F16C=ON -DGGML_OPENMP=OFF "-DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"
 "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD=llama.cpp"`; it needs `patchelf`, which re-points the binaries at their own
 folder, and refuses a package in which a file, or the engine's device code, names your home folder, this tree or the
-llama.cpp tree) and `scripts\package_release.ps1` (after `build.ps1 -Release`; it bundles the Visual C++ runtime from
-Visual Studio 2022's redistributable folder and makes the same checks, with `dumpbin` for the DLLs' imports). Both
-refuse a build that is not a release build and text files that are not the commit's. Each writes its package's line
-into `SHA256SUMS.txt` in the output folder (both into the same file when they share it); upload it with the packages.
-A release packages the build it gated (the release build under [Linux and WSL2](#linux-and-wsl2)).
+llama.cpp tree) and `scripts\package_release.ps1` (after `build.ps1 -Release`, against a llama.cpp built as below; it
+bundles the Visual C++ runtime from Visual Studio 2022's redistributable folder, makes the same checks, with `dumpbin`
+for the DLLs' imports, and refuses llama.cpp DLLs that are not its build's or a build whose `build\CMakeCache.txt` has
+`GGML_NATIVE` on). Both refuse a build that is not a release build and text files that are not the commit's.
+`BUILD_INFO.txt`'s `built` time and every entry of the tarball or zip are the commit's time, so that a package of the
+same commit and build is the same bytes. `scripts/l2_sweep.py` is in a package only when its build's `MKFLAGS` has
+`-DMK_L2_TUNE=1` ([L2 prefetch budgets](EXPERIMENTAL.md#l2-prefetch-budgets)). Each writes its package's line into
+`SHA256SUMS.txt` in the output folder (both into the same file when they share it); upload it with the packages. A
+release packages the build it gated (the release build under [Linux and WSL2](#linux-and-wsl2)).
+
+The Windows packages' llama.cpp (v1.0.0) is portable too, for AVX2 rather than this PC's instruction set, and its source
+paths are trimmed from its DLLs (`/d1trimfile`). Configure it afresh (an earlier cache would keep its instruction-set
+settings) in PowerShell from an "x64 Native Tools" prompt for VS 2022, in the llama.cpp folder (a path without spaces),
+then run `build.ps1 -Release` again, which copies its DLLs:
+
+```powershell
+cmake --fresh -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON "-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /d1trimfile:$PWD" "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /d1trimfile:$PWD"
+cmake --build build --target llama mtmd
+```
+
+`/DWIN32 /D_WINDOWS` and `/EHsc` are CMake's own MSVC defaults, which flags given on the command line replace. With
+MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options of the other compilers only).
 
 ## Requirements
 
@@ -86,7 +103,9 @@ A release packages the build it gated (the release build under [Linux and WSL2](
 - **CPU for the fast image encoder:** x86-64 with AVX2 + FMA (x86-64-v3: Zen 2+, Haswell+). The encoder is compiled for
   it in its own object, so the library still loads on older CPUs, which then use libmtmd.
 - **ffmpeg** for video input only (optional): on `PATH`, named by `MK_FFMPEG` / `--ffmpeg`, or the one bundled with
-  `pip install imageio-ffmpeg`. Without it the server answers video requests with a 400.
+  `pip install imageio-ffmpeg`. Without it the server answers video requests with a 400. The server lets it use a short
+  list of its decoders only ([SERVER.md](SERVER.md#video-decoders)); AV1 needs a build with libdav1d or libaom-av1
+  (Ubuntu's ffmpeg and imageio-ffmpeg's Windows one have one).
 
 ## Linux and WSL2
 
@@ -107,7 +126,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_h
 
 What `make` builds:
 - `qwen38_mk`: the command-line engine (benchmarks, accuracy checks, `--ids`).
-- `libqwen38mk.so`: the engine and tokenizer behind a C API (`capi.cpp`), loaded by `server/mk_server.py`.
+- `libqwen38mk.so`: the engine and tokenizer behind a C API (`capi.cpp`), loaded by `server/mk_server.py`. It exports
+  the API's `mk_*` functions and nothing else (`libqwen38mk.map`): the engine's C++ symbols stay its own.
 - `tools/vocab_freq` (builds a draft vocabulary) and `tools/llama_ref` (llama.cpp's next-token distributions for the
   accuracy check).
 - `libqwen38vision.so`, `tools/mkv_cli` and `tools/vision_ref` (the CPU image encoder and its tools), when
@@ -164,6 +184,9 @@ python -m venv .venv; .venv\Scripts\pip install -r requirements.txt huggingface_
 - **What `build.ps1` builds:** `qwen38mk.dll` (the server's engine), `qwen38_mk.exe` (CLI), `qwen38vision.dll` and
   `tools\*.exe`, with the Makefile's nvcc flags and `MKFLAGS`. It writes `ptxas.log` and copies llama.cpp's DLLs next
   to the outputs. It finds Visual Studio 2022 itself (vswhere) and sets up its environment.
+- **`qwen38_mk.exe`'s manifest:** the CLI runs in the UTF-8 code page (Windows 10 1903 or later), so that model paths,
+  `-p` prompts and other arguments with any characters reach it intact, and takes paths longer than 260 characters
+  where Windows allows them (`LongPathsEnabled`).
 - **Parameters:** `-MkFlags` sets `MKFLAGS`; `-Targets engine|vision|tools` builds one part (`vision`
   needs no CUDA compile); `-Arch sm_86` overrides the GPU architecture (default: the first GPU's); `-Llama` points at
   another llama.cpp build; `-Cuda` at the toolkit; `-Release` is the packages' build (as `make RELEASE=1`, and source
@@ -269,13 +292,16 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   kernel's fp16 / int8 arithmetic (3 rows of every 16-row query tile, every head), every output element written and none
   NaN, the instances it runs for q8_0, D and F bit for bit against its instances that read the formats at run time, and
   `MK_EXACT`'s form bit for bit whether split or not (the split items' partials in one buffer or two) and whether the
-  chunk runs whole or in pieces; `pk_attn2`, the prefill attention of `MK_ATTN_S8=0` and of the fp16 cache, and the
-  `MK_ATTN_S8=2` form against the same reference; its `HASH` lines let `scripts/gate.sh --ref` compare its outputs
-  with the reference build's. Each exits 1 on a failure.
-- **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Python 3.10,
-  3.11 and 3.12). A test whose tool is missing skips (ffmpeg, numpy, a C++ compiler, the `openai` / `anthropic` SDKs,
-  a POSIX shell for the scripts' stubs); the CI installs them all and sets `MK_TESTS_NO_SKIP=1`, under which a skip
-  fails (`tests/conftest.py`). It and the GGUF parser's check are all the CI runs: nothing there touches a GPU.
+  chunk runs whole or in pieces; `pk_attn2`, the prefill attention of `MK_ATTN_S8=0` and of the fp16 cache, against the
+  same reference; its `HASH` lines let `scripts/gate.sh --ref` compare its outputs with the reference build's. Each
+  exits 1 on a failure.
+- **Server tests:** `python -m pytest -q tests` runs without a GPU, against fake engines (the CI runs it on Linux with
+  Python 3.10 to 3.14 and on Windows with 3.12). A test whose tool is missing skips (ffmpeg, numpy, a C++ compiler, the
+  `openai` / `anthropic` SDKs, a POSIX shell for the scripts' stubs); the Linux CI installs them all and sets
+  `MK_TESTS_NO_SKIP=1`, under which a skip fails (`tests/conftest.py`). On Windows the tests that need a POSIX shell
+  or file system, a pseudo-terminal, `select.poll` or ffmpeg skip (each skip's reason is in the log), and the job first
+  parses `build.ps1` and `scripts\package_release.ps1` in Windows PowerShell 5.1 and PowerShell 7. With the GGUF
+  parser's check that is all the CI runs: nothing there touches a GPU.
 - **Weight layouts:** `tests/test_quant_layouts.py` (in the same run; it needs numpy and a C++ compiler on PATH, else it
   skips, all but the check that the transcribed kernel functions are unchanged) checks the eight weight types without a
   GPU: the loader's repacks and the wv re-layout, compiled from `loader.cu` / `wv_host.cuh` themselves, and numpy
@@ -287,12 +313,13 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
   `python scripts\exactness.py -m <gguf>`) checks the README's [exact output](../README.md#exact-output) claims on the
   GPU: greedy ids identical at 0, 4 and 7 drafts and without the MTP
-  layer, over up to 2,048 tokens at no drafts and 7, and under eleven draft policies (the default and ten `MK_POLICY`
-  settings); the exact-reuse state digest and ids
-  independent of the prefill chunk size; a warm server's follow-up, edited and sampled replies equal to a fresh server's,
-  at 32k and at ~100k with the launchers' settings; parked conversations, a side request and resumed sessions equal to a
-  fresh server's; a follow-up at ~255k on preset F; and with `--agents 1` a prompt fed in slot prefill chunks of 100
-  tokens getting the greedy reply it gets fed whole. With thinking on, a warm server's follow-up over `/v1/messages` and
+  layer, over up to 2,048 tokens at no drafts and 7, and under eleven draft policies (the defaults, with `MK_POLICY`
+  empty whatever the caller set, and ten `MK_POLICY` settings); the exact-reuse state digest and ids
+  independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a warm server's
+  follow-up, edited and sampled replies equal to a fresh server's, at 32k and at ~100k with the launchers' settings;
+  parked conversations, a side request and resumed sessions equal to a fresh server's; a follow-up at ~255k on preset
+  F; and with `--agents 1` a prompt fed in slot prefill chunks of 100 tokens (the server's line must name them) getting
+  the greedy reply it gets fed whole. With thinking on, a warm server's follow-up over `/v1/messages` and
   over `/v1/responses` equal to a fresh server's; with a vision projector (`--mmproj`, found as `scripts/serve.sh` finds
   it; without one the check is a SKIP), an image turn's follow-up, an edit right after the image and the turn with
   another image equal to a fresh server's. Each per-cache check runs on q8_0 and on presets D and F (`--presets`; E by
@@ -307,8 +334,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Images:** `tools/mkv_cli` encodes images and writes their rows. `tools/vision_ref` writes llama.cpp's reference for
   an image prompt plus the rows it fed, and `qwen38_mk --kld <ref> --kld-images <rows>` scores it.
 - **Speed:** `python3 bench/bench.py mk --draft 4 -n 512 --draft-vocab draft_vocab_32k.bin --model <gguf>` (4 chat
-  prompts through the CLI; it uses the CLI's default KV cache, so at most 4 drafts). `bench/*.cu` are kernel
-  microbenchmarks.
+  prompts through one CLI process after a warm-up prompt, on the q8_0 KV cache, so up to 7 drafts). `bench/*.cu` are
+  kernel microbenchmarks.
 - **Windows against Linux:** run the exactness checks on both builds of the same commit, the second with
   `--compare <the first's output directory>`: every token id, state digest and server reply must be identical, and so
   should the `--kld` report. Release packages include the script, so a downloaded package can be checked the same way,
@@ -319,7 +346,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - `qwen38_mk.cu`, `prefill*.cuh`, `wv.cuh`, `wv_dev.cuh`: the engine's device code; `engine.cu`, `engine_impl.h` and
   the other host files of the Makefile's `HOST_SRC`, `loader.cuh`, `wv_host.cuh`: its host side; `mk_shared.cuh`,
   `mk_launch.h`, `qwen38_mk.h` (the API), `gguf.h`: shared ([ENGINE.md](ENGINE.md#files) has what each file holds)
-- `capi.cpp`: the C API of `libqwen38mk.so` / `qwen38mk.dll` (and the keep-warm thread)
+- `capi.cpp`: the C API of `libqwen38mk.so` / `qwen38mk.dll` (and the keep-warm thread); `qwen38_mk_c.h`: its public
+  header ([ENGINE.md](ENGINE.md#the-c-api)); `libqwen38mk.map`: the library's exports (a linker version script)
 - `main.cu`: the `qwen38_mk` CLI; `logit_stats.h`: the accuracy comparison shared by the CLI and the tools
 - `server/mk_server.py`: the HTTP server's entry point; the other `server/mk_*.py`: the rest of it
   ([ENGINE.md](ENGINE.md#files) has what each file holds)

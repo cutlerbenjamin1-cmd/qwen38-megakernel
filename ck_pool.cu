@@ -11,7 +11,7 @@ void MKEngine::Impl::ck_alloc() {
     const size_t nf = CK_NS + CK_NC + CK_NH;
     for (int i = 0; i < (ck_dev ? 1 : nslots); i++) {
         CkSlot s;
-        if (!ck_dev && cudaHostAlloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
+        if (!ck_dev && mk_host_alloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
             cudaGetLastError();
             s.mem = nullptr;
             if (i > 0) {
@@ -47,7 +47,7 @@ void MKEngine::Impl::ck_alloc() {
                     ring_bytes_ck += ring_vb() + ring_sb();
                 }
         for (auto & s : ck)
-            if (cudaHostAlloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
+            if (mk_host_alloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
                 cudaGetLastError();
                 s.ring = nullptr;
                 fprintf(stderr, "[mk] warning: no pinned host memory for a checkpoint's KV window rings: its restores refill them (not exact)\n");
@@ -77,8 +77,8 @@ void MKEngine::Impl::ck_free() {
     if (ck_sv) cudaStreamSynchronize(ck_sv);
     for (auto & s : ck) {
         if (s.ev) cudaEventDestroy(s.ev);
-        if (s.mem && !ck_dev) cudaFreeHost(s.mem);
-        if (s.ring) cudaFreeHost(s.ring);
+        if (s.mem && !ck_dev) mk_host_free(s.mem);
+        if (s.ring) mk_host_free(s.ring);
     }
     for (cudaEvent_t e : rs_ev)
         if (e) cudaEventDestroy(e);

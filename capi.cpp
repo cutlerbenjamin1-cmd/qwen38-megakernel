@@ -1,4 +1,5 @@
-// C API over MKEngine plus libllama's tokenizer (vocab only), for the HTTP server (server/mk_server.py).
+// C API over MKEngine plus libllama's tokenizer (vocab only), for the HTTP server (server/mk_server.py). Every export is
+// declared in qwen38_mk_c.h, the public header (a definition here that differs from it does not compile).
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -16,8 +17,10 @@
 #include <cuda_runtime.h>
 
 #include "env_num.h"
+#include "host_pin.h"
 #include "llama.h"
 #include "qwen38_mk.h"
+#include "qwen38_mk_c.h"
 
 // the build's commit and engine flags for mk_build_info: written by the build into its output directory (Makefile:
 // build/, build.ps1: build_win\), which it puts on the include path of this file
@@ -117,7 +120,7 @@ class Warmer {
         if (th_.joinable()) th_.join();
         if (ev_) cudaEventDestroy(ev_);
         if (st_) cudaStreamDestroy(st_);
-        if (stop_h_) cudaFreeHost((void *) stop_h_);
+        if (stop_h_) mk_host_free((void *) stop_h_);
     }
     double seconds() const { return seconds_; }
     const WarmLoad & load() const { return load_; }
@@ -161,7 +164,7 @@ class Warmer {
         int dev = 0;
         void * p = nullptr;
         cudaError_t e = cudaGetDevice(&dev);
-        if (e == cudaSuccess) e = cudaHostAlloc(&p, sizeof(unsigned), cudaHostAllocMapped);
+        if (e == cudaSuccess) e = mk_host_alloc(&p, sizeof(unsigned), cudaHostAllocMapped);
         if (e == cudaSuccess) {
             stop_h_ = static_cast<volatile unsigned *>(p);
             *stop_h_ = 0;
@@ -234,7 +237,6 @@ struct Handle {
     llama_model * lm = nullptr;
     const llama_vocab * vocab = nullptr;
     Warmer * warm = nullptr; // MK_KEEP_WARM_S > 0
-    std::string err;
 };
 thread_local std::string g_err;
 
@@ -450,17 +452,14 @@ int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int
     }
 }
 
-int mk_slot_segment(void * hp, int slot) {
-    return caught(-1, [&] { return static_cast<Handle *>(hp)->eng->slot_segment(slot); });
-}
-
-// the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (0, or -1 for no such slot)
+// the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (0, or -1 for no such slot; long: 32 bits
+// on Windows)
 int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * accepted) {
     try {
         const MKStats s = static_cast<Handle *>(hp)->eng->slot_stats(slot); // (host counters: no GPU work)
-        *cycles = s.cycles;
-        *drafted = s.drafted;
-        *accepted = s.accepted;
+        *cycles = (long) s.cycles;
+        *drafted = (long) s.drafted;
+        *accepted = (long) s.accepted;
         return 0;
     } catch (...) {
         g_err = exc_what();
@@ -474,18 +473,6 @@ int mk_slot_sequence(void * hp, int slot, int * out, int cap) {
         const auto s = gpu_engine(hp)->slot_sequence(slot); // (lane_in / lane_out synchronise)
         for (int i = 0; i < std::min(cap, (int) s.size()); i++) out[i] = s[i];
         return (int) s.size();
-    } catch (...) {
-        g_err = exc_what();
-        return -1;
-    }
-}
-
-// (test) the hidden state of the slot's last processed position -> out[0 .. n), returns its size
-int mk_slot_h(void * hp, int slot, float * out, int n) {
-    try {
-        const auto h = gpu_engine(hp)->slot_h(slot);
-        for (int i = 0; i < std::min(n, (int) h.size()); i++) out[i] = h[i];
-        return (int) h.size();
     } catch (...) {
         g_err = exc_what();
         return -1;
@@ -631,8 +618,9 @@ int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks
 int mk_n_embd() { return MKEngine::n_embd(); }
 
 // on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary and returns -2, with the
-// sequence back at the last checkpoint before it (MKEngine::cancel; a host flag, no GPU work, never waits); 0 clears it
-// (every prefill clears it when it returns). The server calls it when the client disconnects during a long prompt.
+// sequence back at the newest checkpoint the call neither saved nor evicted (MKEngine::cancel; a host flag, no GPU work,
+// never waits); 0 clears it (every prefill clears it when it returns). The server calls it when the client disconnects
+// during a long prompt.
 int mk_cancel(void * hp, int on) {
     return caught(-1, [&] {
         static_cast<Handle *>(hp)->eng->cancel(on != 0);
@@ -731,16 +719,6 @@ int mk_ck_pinned(void * hp, int * out, int cap) {
 // 1 if the engine runs MK_EXACT (exact reuse: restore a checkpoint instead of appending to decoded rows)
 int mk_exact(void * hp) {
     return caught(-1, [&] { return static_cast<Handle *>(hp)->eng->exact() ? 1 : 0; });
-}
-// test helper: MKEngine::draft_vocab (the device's draft-vocabulary rows, checked against the host's list) into out (up
-// to cap ids); returns the count (0: no draft vocabulary), -1 on error
-int mk_draft_vocab(void * hp, int * out, int cap) {
-    return guarded(hp, [&](MKEngine * e) {
-        const auto v = e->draft_vocab();
-        if (out)
-            for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
-        return (int) v.size();
-    });
 }
 // test helper: MKEngine::state_digest into out (up to cap words); returns the word count (negative on error)
 int mk_state_digest(void * hp, unsigned long long * out, int cap) {
@@ -855,9 +833,6 @@ int mk_park_drop(void * hp, int id) {
 long long mk_park_need(void * hp, int max_checkpoints) {
     return caught(-1LL, [&] { return (long long) static_cast<Handle *>(hp)->eng->park_need(max_checkpoints); });
 }
-long long mk_park_bytes(void * hp, int id) {
-    return caught(-1LL, [&] { return (long long) static_cast<Handle *>(hp)->eng->park_bytes(id); });
-}
 
 // keep-warm (MK_KEEP_WARM_S): on 1 (re)starts the window now (the server: once ready and after every request), 0 stops
 // the load now. Returns the window in seconds (0: off, also when the load could not start or failed).
@@ -871,59 +846,33 @@ double mk_keep_warm(void * hp, int on) {
     });
 }
 
-// measurement helpers: a keep-warm load without an engine (window in seconds, load as MK_KEEP_WARM_LOAD; null: the
-// default); mk_warm_set(w, 1) starts the window, mk_warm_set(w, 0) stops the load and returns the microseconds it
-// waited for the running kernel to end (what a request waits)
-void * mk_warm_new(double seconds, const char * load) {
-    return caught(static_cast<void *>(nullptr), [&]() -> void * {
-        WarmLoad w;
-        if (!(seconds > 0.0) || !parse_load(load, w)) {
-            g_err = "mk_warm_new: seconds must be > 0 and load 'blocks,threads,on_ms,off_ms,spin'";
-            return nullptr;
-        }
-        return new Warmer(seconds, w);
-    });
-}
-// (-1: error)
-double mk_warm_set(void * w, int on) {
-    return caught(-1.0, [&] {
-        auto * x = static_cast<Warmer *>(w);
-        if (on) {
-            x->arm();
-            return 0.0;
-        }
-        return x->pause();
-    });
-}
-void mk_warm_free(void * w) {
-    caught(0, [&] {
-        delete static_cast<Warmer *>(w);
-        return 0;
-    });
-}
-
+// (long: 32 bits on Windows; mk_stats2 has the 64-bit counts)
 void mk_stats(void * hp, long * cycles, long * drafted, long * accepted) {
     caught(0, [&] {
         const auto & s = static_cast<Handle *>(hp)->eng->stats;
-        *cycles = s.cycles;
-        *drafted = s.drafted;
-        *accepted = s.accepted;
+        *cycles = (long) s.cycles;
+        *drafted = (long) s.drafted;
+        *accepted = (long) s.accepted;
         return 0;
     });
 }
 
-// the last step: tokens verified (T), drafts produced for the next step, drafts accepted
-void mk_last(void * hp, int * T, int * nd, int * acc) {
-    caught(0, [&] {
-        const auto & s = static_cast<Handle *>(hp)->eng->stats;
-        *T = s.last_T;
-        *nd = s.last_nd;
-        *acc = s.last_acc;
-        return 0;
+// out[0..6]: the engine's own sequence's decode cycles, drafted tokens, accepted drafts, the last step's tokens verified,
+// its drafts for the next step, its accepted drafts, then the page-locked host bytes of the process (mk_host_pinned);
+// returns the count written (up to cap). Host values only, no GPU work and no wait: callable from any thread (the server's
+// /props reads it from an HTTP thread), the counters then as a step running meanwhile has them
+int mk_stats2(void * hp, long long * out, int cap) {
+    return caught(-1, [&] {
+        const MKStats & s = static_cast<Handle *>(hp)->eng->stats;
+        const long long v[] = {s.cycles, s.drafted, s.accepted, s.last_T, s.last_nd, s.last_acc, (long long) mk_host_pinned()};
+        const int n = out ? std::max(0, std::min(cap, (int) (sizeof v / sizeof v[0]))) : 0;
+        for (int i = 0; i < n; i++) out[i] = v[i];
+        return n;
     });
 }
 
 // the library's build as JSON: {"commit", "flags" (the engine's MKFLAGS), "cuda" (the runtime it was built against),
+// "maxd" (a number: MKEngine::maxd, the most tokens of one decode verify pass, which the server's reply reserve follows),
 // "arch" (nvcc's GPU architectures, when nvcc says)} for the server's /props; commit and flags are "unknown" when the
 // build did not write mk_build_info.h
 const char * mk_build_info() {
@@ -931,6 +880,7 @@ const char * mk_build_info() {
         static const std::string s = [] {
             std::string j = "{\"commit\": \"" MK_BUILD_COMMIT "\", \"flags\": \"" MK_BUILD_FLAGS "\", \"cuda\": \"" +
                             std::to_string(CUDART_VERSION / 1000) + "." + std::to_string(CUDART_VERSION % 1000 / 10) + "\"";
+            j += ", \"maxd\": " + std::to_string(MKEngine::maxd());
 #ifdef __CUDA_ARCH_LIST__
             j += ", \"arch\": \"" MK_STR(__CUDA_ARCH_LIST__) "\"";
 #endif
@@ -939,5 +889,8 @@ const char * mk_build_info() {
         return s.c_str();
     });
 }
+
+// QWEN38_MK_API_VERSION of qwen38_mk_c.h as this library was built (the server refuses another one)
+int mk_api_version() { return QWEN38_MK_API_VERSION; }
 
 } // extern "C"

@@ -79,7 +79,9 @@ def best(vals, better):
 
 PARALLEL = [  # (key, metric, unit, better, test, field)
     ("short", "short prompts, total decode", "tok/s", "up", "short_total", "tps"),
+    ("short_span", "short prompts, tokens over the concurrent span", "tok/s", "up", "short_total", "span_tps"),
     ("ctx", "23k-token contexts, total decode", "tok/s", "up", "ctx_total", "tps"),
+    ("ctx_span", "23k-token contexts, tokens over the concurrent span", "tok/s", "up", "ctx_total", "span_tps"),
     ("ctx_ttft", "23k-token contexts, slowest first token", "s", "down", "ctx_total", "ttft_max_s"),
     ("stagger_ttft", "stagger: the 20k-token prompt's first token", "s", "down", "stagger", "ttft_s"),
     ("stagger_other", "stagger: the other request meanwhile", "tok/s", "up", "stagger", "other_tps"),

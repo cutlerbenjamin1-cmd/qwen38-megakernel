@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""GPU checks of the C API: engine errors and their roll-backs, penalties, policies, the state digest after a reuse
-(scripts/gate.sh runs them).
+"""GPU checks of the C API: engine errors and their roll-backs, penalties, policies, the state digest after a reuse, the
+API's own reports (scripts/gate.sh runs them).
 usage: capi_checks.py <libqwen38mk.so | qwen38mk.dll> <model.gguf> <draft_vocab> [case ...]
 
 It runs the given cases (default: every case), each in its own process, and prints one verdict each: PASS, FAIL, or
@@ -28,7 +28,7 @@ import time
 
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom", "policy",
-         "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step", "api_guards", "cancel")
+         "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step", "api_guards", "cancel", "api")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -804,6 +804,79 @@ def case_api_guards(L):
     ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "prefill + 3 steps after the refusals", L)
     L.mk_free(None)
     ok &= check(True, "mk_free(NULL) returned")
+    L.mk_free(h)
+    return ok
+
+
+def case_api(L):
+    """The C API's own reports: mk_api_version is qwen38_mk_c.h's QWEN38_MK_API_VERSION, mk_build_info's maxd the build's
+    MAXD; mk_stats2 gives mk_stats' counters and the page-locked host memory, which moves by exactly the host store's
+    chunks as they are allocated and freed and grows with the slots' checkpoints; a lone slot's steps count into that
+    slot's counters only, not the engine's own."""
+    import json
+    import re
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "qwen38_mk_c.h"), encoding="utf-8") as f:
+        want = int(re.search(r"^#define QWEN38_MK_API_VERSION (\d+)$", f.read(), re.M).group(1))
+    lp, llp = ctypes.POINTER(ctypes.c_long), ctypes.POINTER(ctypes.c_longlong)
+    L.mk_api_version.restype, L.mk_api_version.argtypes = ctypes.c_int, []
+    L.mk_build_info.restype, L.mk_build_info.argtypes = ctypes.c_char_p, []
+    L.mk_stats2.argtypes = [vp, llp, ctypes.c_int]
+    L.mk_stats.argtypes = [vp, lp, lp, lp]
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_store_reserve.argtypes = [vp, ctypes.c_longlong]
+    L.mk_store_info.argtypes = [vp, llp, ctypes.c_int]
+    L.mk_slot_stats.argtypes = [vp, ctypes.c_int, lp, lp, lp]
+    v = L.mk_api_version()
+    ok = check(v == want, f"mk_api_version {v}: qwen38_mk_c.h's {want}")
+    b = json.loads(L.mk_build_info().decode())
+    maxd = 16 if re.search(r"-D\s*MK_MAXD=(16|0[xX]10|020)(?![\w.])", b.get("flags", "")) else 8
+    ok &= check(b.get("maxd") == maxd, f"mk_build_info maxd {b.get('maxd')}: {maxd} for the flags {b.get('flags')!r}")
+    h = new(L)
+    if not check(bool(h), "engine", L):
+        return False
+
+    def stats2():
+        out = (ctypes.c_longlong * 7)()
+        return list(out[:L.mk_stats2(h, out, 7)])
+
+    def stats():
+        c = [ctypes.c_long() for _ in range(3)]
+        L.mk_stats(h, *[ctypes.byref(x) for x in c])
+        return [x.value for x in c]
+
+    def allocated():  # (the host store's chunks: mk_store_info's out[1])
+        out = (ctypes.c_longlong * 10)()
+        return out[1] if L.mk_store_info(h, out, 10) >= 2 else -1
+
+    s0 = stats2()
+    if not check(len(s0) == 7, f"mk_stats2: {len(s0)} values (7)", L):
+        L.mk_free(h)
+        return False
+    ok &= check(s0[6] > 0, f"{s0[6] / MiB:.1f} MiB pinned after the load")
+    toks, n = ids(L, h)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "prefill + 3 steps", L)
+    s1 = stats2()
+    ok &= check(s1[:3] == stats() and s1[0] - s0[0] == 3 and 1 <= s1[3] <= 16,
+                f"mk_stats2's counters {s1[:3]} are mk_stats', 3 more cycles, the last step's T {s1[3]}")
+    p0, a0 = stats2()[6], allocated()
+    ok &= check(L.mk_store_budget(h, 256 * MiB) == 0 and L.mk_store_reserve(h, 128 * MiB) == 0,
+                "host store: budget 256 MiB, 128 MiB reserved", L)
+    p1, a1 = stats2()[6], allocated()
+    ok &= check(a1 - a0 >= 128 * MiB and p1 - p0 == a1 - a0,
+                f"pinned +{(p1 - p0) / MiB:.1f} MiB: the store's chunks, +{(a1 - a0) / MiB:.1f} MiB")
+    ok &= check(L.mk_store_budget(h, 0) == 0, "host store: budget 0", L)
+    p2, a2 = stats2()[6], allocated()
+    ok &= check(a2 == a0 and p2 == p0, f"the chunks freed: pinned back at {p2 / MiB:.1f} MiB ({p0 / MiB:.1f})")
+    ok &= check(L.mk_slots_open2(h, 2, 4096, 0) > 0, "slots_open 2 x 4096", L)
+    pre = stats2()
+    ok &= check(pre[6] > p2, f"the slots' checkpoints pinned: +{(pre[6] - p2) / MiB:.1f} MiB")
+    ok &= check(begin(L, h, 0, toks, n) and slot_steps(L, h, [0], 4), "slot 0 alone: begin + prefill, 4 step calls", L)
+    c = [ctypes.c_long() for _ in range(3)]
+    ok &= check(L.mk_slot_stats(h, 0, *[ctypes.byref(x) for x in c]) == 0, "mk_slot_stats", L)
+    post = stats2()
+    ok &= check(c[0].value == 3 and post[:3] == pre[:3],
+                f"the lone slot's 3 cycles (the first call: its prefill's token) are the slot's ({c[0].value}), the "
+                f"engine's own counters unchanged ({post[:3]} after {pre[:3]})")
     L.mk_free(h)
     return ok
 

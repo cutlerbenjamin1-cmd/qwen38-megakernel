@@ -1,12 +1,12 @@
 // Correctness + throughput of the prefill attention kernel pk_attn9 (prefill_attn.cuh) on a random KV cache in the engine's
 // layouts (one attention slot, view 0). Per config, each of these that fails counts:
 // - its run-time-format instances (KB = VB = 0: the K expansion and V conversion in each tile's tail, the reference variant)
-//   against the compile-time-format ones the engine runs for q8, D and F (inside the P V loop), bit for bit. Vl, any<k><v>
-//   and QROW have run-time-format instances only: there both variants are the same kernel (a run-to-run check);
+//   against the compile-time-format ones the engine runs for q8, D and F (inside the P V loop), bit for bit. Vl and
+//   any<k><v> have run-time-format instances only: there both variants are the same kernel (a run-to-run check);
 // - every output element written and none NaN (SPECIAL=1: NaN allowed): before each launch y2 is filled with 0xffffffff, a
 //   NaN no arithmetic writes, including A2_Q guard rows past the chunk that must stay so;
 // - a host fp64 attention (REF, below) over the cache's stored bytes, decoded here (no code shared with the kernels; the q8
-//   ring for positions >= the window start), with Q rounded per (row, 32-dim block; QROW: per row) as the kernel defines
+//   ring for positions >= the window start), with Q rounded per (row, 32-dim block) as the kernel defines
 //   its int8 Q, on 3 rows of every query tile x every head of the reference variant's output, within a bound built from the
 //   kernel's arithmetic relative to sum w |v| (w the softmax weights): P and V rounded to fp16 (2^-11 each), the tile's
 //   fp16-accumulated P V (two m16n8k16 steps of <= 2^-9 alignment + 2^-10 rounding), the fp32 scores, exponentials and
@@ -28,10 +28,10 @@
 // any<k><v> (run-time KB / VB, ring), e.g. any45, f16 (the fp16 cache: K and V rows of fp16 values, pk_attn2 only). Per config: ms
 // per launch (min, median of reps, the variants alternating), and the number of output floats that differ from the reference.
 // env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn9 with run-time formats,
-// 1 pk_attn9 as the engine instantiates it for fmt; default "01"), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn8_combx),
+// 1 pk_attn9 as the engine instantiates it for fmt; default "01"), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn9_combx),
 // EXA=3 (split, the split items' partial slots in two buffers, the first half in one, as ex_plan's plans with nA < the split
-// items: MKEngine's ex_part), A2=1 (pk_attn2: no EXA / QROW form),
-// QROW=1 (QROW form, q8 / low-bit generic), QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
+// items: MKEngine's ex_part), A2=1 (pk_attn2: no EXA form),
+// QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
 // K scales; no fp64 reference), SEED, WARM_MS (default 4000: clocks), NCU_N=<launches> (the first variant of AB_VARS only, for ncu),
 // OUT_REPS (repeat the new kernels' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8),
 // BETWEEN=<n> (n launches of v0 before each compared launch), REF (the fp64 reference: 1 on, 0 off; default on when no config
@@ -240,57 +240,49 @@ struct Plan {
     float *part, *part2;
 };
 #define L_(K, ...) K<__VA_ARGS__><<<p.grid, A2_NT, A8_SMEM>>>(p.T, p.n0, 0, p.nfull, p.S, p.part, p.r0, p.segt, p.exh, p.part2, p.exa)
-// one launch of variant v of form f (qrow: QROW; exa: EXA)
-template <int V> void launch1(Form f, bool klow, bool qrow, bool exa, const Plan & p);
+// one launch of variant v of form f (exa: EXA)
+template <int V> void launch1(Form f, bool klow, bool exa, const Plan & p);
 #define LAUNCH_BODY(K)                                                                           \
     if (exa) {                                                                                   \
-        if (f == F_D) L_(K, false, true, true, 6, 5);                                             \
-        else if (f == F_F) L_(K, false, true, true, 5, 5);                                        \
-        else if (klow) L_(K, false, true, true);                                                 \
+        if (f == F_D) L_(K, true, true, 6, 5);                                                   \
+        else if (f == F_F) L_(K, true, true, 5, 5);                                              \
+        else if (klow) L_(K, true, true);                                                        \
         else if (f == F_Q8) Q8EXA;                                                               \
-        else L_(K, false, false, true);                                                          \
-    } else if (qrow) {                                                                           \
-        if (klow) L_(K, true, true);                                                             \
-        else L_(K, true, false);                                                                 \
+        else L_(K, false, true);                                                                 \
     } else {                                                                                     \
-        if (f == F_D) L_(K, false, true, false, 6, 5);                                            \
-        else if (f == F_F) L_(K, false, true, false, 5, 5);                                       \
-        else if (klow) L_(K, false, true);                                                       \
+        if (f == F_D) L_(K, true, false, 6, 5);                                                  \
+        else if (f == F_F) L_(K, true, false, 5, 5);                                             \
+        else if (klow) L_(K, true);                                                              \
         else if (f == F_Q8) Q8PLN;                                                               \
-        else L_(K, false, false);                                                                \
+        else L_(K, false);                                                                       \
     }
-template <> void launch1<0>(Form f, bool klow, bool qrow, bool exa, const Plan & p) { // (run-time formats: KB = VB = 0)
+template <> void launch1<0>(Form f, bool klow, bool exa, const Plan & p) { // (run-time formats: KB = VB = 0)
     (void) f;
     if (exa) {
-        if (klow) L_(pk_attn9, false, true, true);
-        else L_(pk_attn9, false, false, true);
-    } else if (qrow) {
         if (klow) L_(pk_attn9, true, true);
-        else L_(pk_attn9, true, false);
+        else L_(pk_attn9, false, true);
     } else {
-        if (klow) L_(pk_attn9, false, true);
-        else L_(pk_attn9, false, false);
+        if (klow) L_(pk_attn9, true);
+        else L_(pk_attn9, false);
     }
 }
-template <> void launch1<1>(Form f, bool klow, bool qrow, bool exa, const Plan & p) {
-#define Q8EXA L_(pk_attn9, false, false, true, 0, 8)
-#define Q8PLN L_(pk_attn9, false, false, false, 0, 8)
+template <> void launch1<1>(Form f, bool klow, bool exa, const Plan & p) {
+#define Q8EXA L_(pk_attn9, false, true, 0, 8)
+#define Q8PLN L_(pk_attn9, false, false, 0, 8)
     LAUNCH_BODY(pk_attn9)
 #undef Q8EXA
 #undef Q8PLN
 }
 #define ATTR1(K, ...) CK(cudaFuncSetAttribute(K<__VA_ARGS__>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM))
 #define ATTR_ALL(K)                  \
-    ATTR1(K, false, true, true, 6, 5); \
-    ATTR1(K, false, true, true, 5, 5); \
-    ATTR1(K, false, true, true);       \
-    ATTR1(K, false, false, true);      \
-    ATTR1(K, true, true);              \
-    ATTR1(K, true, false);             \
-    ATTR1(K, false, true, false, 6, 5); \
-    ATTR1(K, false, true, false, 5, 5); \
-    ATTR1(K, false, true);             \
-    ATTR1(K, false, false)
+    ATTR1(K, true, true, 6, 5);  \
+    ATTR1(K, true, true, 5, 5);  \
+    ATTR1(K, true, true);        \
+    ATTR1(K, false, true);       \
+    ATTR1(K, true, false, 6, 5); \
+    ATTR1(K, true, false, 5, 5); \
+    ATTR1(K, true);              \
+    ATTR1(K, false)
 
 constexpr int NROWS_RAND = 8192;
 // one value row -> the engine's storage: bits 8: int8 (HD bytes), else kv_store_qn's layout (HD * bits / 8 bytes); fp16 scale per 32 values;
@@ -441,7 +433,7 @@ struct RefIn {
     const RefKV *km, *vm, *kr, *vr; // main buffers; the q8 rings (nullptr: none), row = position % kvrc (kv_store)
     int kvrc, win;
     const __half * q; // [rows][NH][HD]
-    bool qrow, exa;
+    bool exa;
     bool a2, kf16; // pk_attn2: Q K^T in fp16 (Q as stored); kf16: the K tiles converted to fp16 (the q8 cache's formats)
 };
 struct RefStat {
@@ -462,12 +454,11 @@ void ref_row(const RefIn & c, int T, int n0, int t, int h, const float * y, std:
     float qv[HD];
     double qd[HD];
     for (int i = 0; i < HD; i++) qv[i] = __half2float(c.q[((size_t) t * NH + h) * HD + i]);
-    const int bl = c.qrow ? HD : 32;
-    for (int b = 0; b < HD; b += bl) {
+    for (int b = 0; b < HD; b += 32) {
         float am = 0.f;
-        for (int i = b; i < b + bl; i++) am = std::max(am, std::fabs(qv[i]));
+        for (int i = b; i < b + 32; i++) am = std::max(am, std::fabs(qv[i]));
         const float inv = am > 0.f ? 127.f / am : 0.f;
-        for (int i = b; i < b + bl; i++) qd[i] = c.a2 ? (double) qv[i] : std::nearbyint((double) qv[i] * inv) * ((double) am / 127.0);
+        for (int i = b; i < b + 32; i++) qd[i] = c.a2 ? (double) qv[i] : std::nearbyint((double) qv[i] * inv) * ((double) am / 127.0);
     }
     double qa = 0; // sum |q|: K's fp16 subnormals (kf16), 2^-25 absolute each
     for (int i = 0; i < HD; i++) qa += std::fabs(qd[i]);
@@ -624,9 +615,9 @@ int main(int argc, char ** argv) {
     const int ctx = atoi(argv[2]), reps = atoi(argv[3]);
     const bool klow = kb != 8;
     const int exa_mode = getenv("EXA") ? atoi(getenv("EXA")) : 0;
-    const bool exa = exa_mode > 0, qrow = getenv("QROW") && atoi(getenv("QROW")) != 0;
+    const bool exa = exa_mode > 0;
     const bool f16 = kb == 16, a2 = f16 || (getenv("A2") && atoi(getenv("A2")) != 0); // pk_attn2<!f16>
-    if (a2 && (exa || qrow)) { fprintf(stderr, "A2 / f16: pk_attn2 has no EXA or QROW form\n"); return 1; }
+    if (a2 && exa) { fprintf(stderr, "A2 / f16: pk_attn2 has no EXA form\n"); return 1; }
     const float qscale = getenv("QSCALE") ? (float) atof(getenv("QSCALE")) : 1.f;
     const bool special = getenv("SPECIAL") && atoi(getenv("SPECIAL")) != 0;
     const int warm_ms = getenv("WARM_MS") ? atoi(getenv("WARM_MS")) : 4000;
@@ -646,17 +637,17 @@ int main(int argc, char ** argv) {
     const int ref_env = getenv("REF") ? atoi(getenv("REF")) : -1;
     const bool f64 = !special && !sustain && ncu_n <= 0 && (ref_env > 0 || (ref_env < 0 && maxL <= 32768));
     ATTR_ALL(pk_attn9);
-    ATTR1(pk_attn9, false, false, false, 0, 8);
-    ATTR1(pk_attn9, false, false, true, 0, 8);
+    ATTR1(pk_attn9, false, false, 0, 8);
+    ATTR1(pk_attn9, false, true, 0, 8);
     CK(cudaFuncSetAttribute(pk_attn2<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
     CK(cudaFuncSetAttribute(pk_attn2<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
     int nsm = 0, occ = 0;
     CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0));
     if (a2) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pk_attn2<true>, A2_NT, A2_SMEM)); // (the engine's a2_slots)
-    else CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pk_attn9<false, false>, A2_NT, A8_SMEM));
+    else CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pk_attn9<false>, A2_NT, A8_SMEM));
     const int slots = nsm * occ;
-    printf("fmt %s (K %d V %d win %d) ctx %d SMs %d CTAs/SM %d smem %d exa %d qrow %d qscale %g special %d a2 %d fp64 reference %s\n", fs.c_str(), kb,
-           vb, win, ctx, nsm, occ, a2 ? A2_SMEM : A8_SMEM, exa_mode, qrow, qscale, special, a2, f64 ? "on" : "off");
+    printf("fmt %s (K %d V %d win %d) ctx %d SMs %d CTAs/SM %d smem %d exa %d qscale %g special %d a2 %d fp64 reference %s\n", fs.c_str(), kb,
+           vb, win, ctx, nsm, occ, a2 ? A2_SMEM : A8_SMEM, exa_mode, qscale, special, a2, f64 ? "on" : "off");
     fflush(stdout);
 
     std::mt19937 rng(getenv("SEED") ? atoi(getenv("SEED")) : 1234);
@@ -708,7 +699,7 @@ int main(int argc, char ** argv) {
         CK(cudaMemcpy(qh, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
         CK(cudaMalloc(&y2, (size_t) (maxT + A2_Q) * VD * 4));
     }
-    const RefIn rin{&rkm, &rvm, srk.q ? &rkr : nullptr, srv.q ? &rvr : nullptr, b.kvrc, win, hq.data(), qrow, exa, a2, a2 && !f16};
+    const RefIn rin{&rkm, &rvm, srk.q ? &rkr : nullptr, srv.q ? &rvr : nullptr, b.kvrc, win, hq.data(), exa, a2, a2 && !f16};
     const size_t part_floats = (size_t) std::max(maxT * 17408, 64 * 64 * A2_PART);
     float * part, * part2 = nullptr; // part2: EXA=3's second partial buffer
     CK(cudaMalloc(&part, part_floats * 4));
@@ -732,11 +723,11 @@ int main(int argc, char ** argv) {
         if (a2) { // (either variant: the one kernel)
             if (f16) pk_attn2<false><<<pl.grid, A2_NT, A2_SMEM>>>(pl.T, pl.n0, 0, pl.nfull, pl.S, pl.part, pl.r0);
             else pk_attn2<true><<<pl.grid, A2_NT, A2_SMEM>>>(pl.T, pl.n0, 0, pl.nfull, pl.S, pl.part, pl.r0);
-        } else if (v == 0) launch1<0>(f, klow, qrow, exa, pl);
-        else launch1<1>(f, klow, qrow, exa, pl);
+        } else if (v == 0) launch1<0>(f, klow, exa, pl);
+        else launch1<1>(f, klow, exa, pl);
         const int N = (pl.T + A2_Q - 1) / A2_Q * NKV;
         if (N > pl.nfull) {
-            if (exa) pk_attn8_combx<<<N - pl.nfull, 256>>>(pl.T, pl.n0, pl.nfull, pl.S, pl.segt, pl.exh, pl.r0, pl.part, pl.part2, pl.exa);
+            if (exa) pk_attn9_combx<<<N - pl.nfull, 256>>>(pl.T, pl.n0, pl.nfull, pl.S, pl.segt, pl.exh, pl.r0, pl.part, pl.part2, pl.exa);
             else pk_attn2_comb<<<dim3(N - pl.nfull, 6 * A2_Q / 8), 256>>>(pl.T, pl.nfull, pl.S, pl.part); // (as the engine)
         }
     };
@@ -884,7 +875,7 @@ int main(int argc, char ** argv) {
             }
             fflush(stdout);
         }
-        printf("HASH %s%s exa %d qrow %d T %d n0 %d v%d: %016llx\n", a2 ? "a2:" : "", fs.c_str(), exa_mode, qrow, T, n0, vs[0],
+        printf("HASH %s%s exa %d T %d n0 %d v%d: %016llx\n", a2 ? "a2:" : "", fs.c_str(), exa_mode, T, n0, vs[0],
                (unsigned long long) fnv1a(ref.data(), ny * 4));
         if (f64) {
             const auto t1 = std::chrono::steady_clock::now();

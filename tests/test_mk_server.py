@@ -254,7 +254,7 @@ class MegakernelSamplingTests(unittest.TestCase):
 class _FakeVisionEngine(_FakeEngine):
     """_FakeEngine with mk_prefill_img's images argument and a character tokenizer"""
 
-    def tokenize(self, text):
+    def tokenize(self, text, special=True, add_special=False, most=None):
         return [ord(c) for c in text]
 
     def prefill(self, toks, ck_at=-1, cks=(), images=()):
@@ -400,7 +400,7 @@ class _ScriptEngine(_FakeEngine):
         self.pieces, self.eog, self.delay, self.fail_at = [p.encode() for p in pieces], eog, delay, fail_at
         self.i = self.cycles = 0
 
-    def tokenize(self, text):
+    def tokenize(self, text, special=True, add_special=False, most=None):  # (one pass: most has nothing to stop)
         return [ord(c) for c in text]
 
     def set_penalty(self, *a):
@@ -1107,15 +1107,17 @@ class ReportingTests(_HttpCase):
         srv.args.model, srv.args.mtp = "/home/someone/models/test.gguf", r"C:\Users\someone\mtp.gguf"
         env = {"MK_KV": "q8", "MK_MODEL": "/home/someone/models/test.gguf", "MK_MMPROJ": r"C:\Users\someone\mm.gguf",
                "MK_FFMPEG": "/opt/someone/bin/", "MK_STATE_WARM_MS": "0", "MK_API_KEY": "k3y-k3y",
-               "MK_HF_TOKEN": "hf_t0ken", "MK_OTHER_TOOL_DIR": "/home/someone/x"}
+               "MK_HF_TOKEN": "hf_t0ken", "MK_OTHER_TOOL_DIR": "/home/someone/x", "MK_HOST": "192.168.1.20",
+               "MK_ALLOW_HOSTS": "desk.lan,nas.lan", "MK_CORS_ORIGINS": "http://desk.lan:3000"}
         with mock.patch.dict(os.environ, env):
             data = self._get(http_, "/props")[1]
         p = json.loads(data)
         self.assertEqual({k: v for k, v in p["engine"]["env"].items() if k in env},
                          {"MK_KV": "q8", "MK_MODEL": "test.gguf", "MK_MMPROJ": "mm.gguf", "MK_FFMPEG": "bin",
-                          "MK_STATE_WARM_MS": "0", "MK_API_KEY": "(set)"})
+                          "MK_STATE_WARM_MS": "0", "MK_API_KEY": "(set)", "MK_HOST": "192.168.1.20",
+                          "MK_ALLOW_HOSTS": "(set)", "MK_CORS_ORIGINS": "(set)"})
         self.assertEqual((p["model_path"], p["engine"]["mtp_file"]), ("test.gguf", "mtp.gguf"))
-        for secret in (b"someone", b"hf_t0ken", b"k3y-k3y", b"MK_OTHER_TOOL_DIR"):
+        for secret in (b"someone", b"hf_t0ken", b"k3y-k3y", b"MK_OTHER_TOOL_DIR", b"desk.lan", b"nas.lan"):
             self.assertNotIn(secret, data)
 
     def test_the_props_environment_list_has_every_variable_the_sources_read(self) -> None:
@@ -1242,7 +1244,18 @@ class RequestParamTests(_HttpCase):
         self.assertEqual(r({"reasoning_effort": "none"}), "-|False")
         self.assertEqual(r({"reasoning_effort": "minimal"}), "low|-")
         self.assertEqual(r({"reasoning_effort": "high"}), "high|-")
-        self.assertEqual(r({"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "medium"}}), "medium|-")
+        # (the top-level level wins over chat_template_kwargs', as in llama-server v1.0.0; none leaves their thinking)
+        self.assertEqual(r({"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "medium"}}), "high|-")
+        self.assertEqual(r({"reasoning_effort": "minimal", "chat_template_kwargs": {"reasoning_effort": "medium"}}),
+                         "low|-")
+        self.assertEqual(r({"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": True}}), "-|True")
+        srv.args.chat_template_kwargs = {"reasoning_effort": "medium"}  # (the server's default: under both)
+        self.assertEqual(r({"reasoning_effort": "low"}), "low|-")
+        self.assertEqual(r({"chat_template_kwargs": {"reasoning_effort": "xhigh"}}), "xhigh|-")
+        # (Anthropic's output_config.effort is the top-level field of its chat request: it wins too)
+        anth = {"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "enabled"},
+                "output_config": {"effort": "low"}, "chat_template_kwargs": {"reasoning_effort": "medium"}}
+        self.assertEqual(srv.render(self.mk.anthropic_to_chat(anth))[0], "low|True")
 
 
 # === api: Anthropic Messages ===
@@ -1526,6 +1539,138 @@ class ReplyReserveTests(_HttpCase):
         self.assertEqual(CO(4078, 4096).anthropic, "prompt is too long: 4078 tokens > 4076 maximum")
 
 
+class _PassEngine(_ScriptEngine):
+    """_ScriptEngine whose tokenize is mk.Engine.tokenize over a library that gives one id per UTF-8 byte (its first
+    pass the count when the buffer is short, as llama_tokenize), its calls in passes (the byte length of each)"""
+
+    def __init__(self, mk, pieces):
+        super().__init__(pieces)
+        self.mk, self.passes, self.h, self.tok_flags = mk, [], 1, False
+
+        def mk_tokenize(h, b, nb, out, cap):
+            self.passes.append(nb)
+            if cap < nb:
+                return -nb
+            out[:nb] = b
+            return nb
+        self.L = types.SimpleNamespace(mk_tokenize=mk_tokenize)
+
+    def tokenize(self, text, special=True, add_special=False, most=None):
+        return self.mk.Engine.tokenize(self, text, special, add_special, **({} if most is None else {"most": most}))
+
+
+class PromptPastContextTests(_HttpCase):
+    """a generation request whose prompt cannot fit the context is refused before its text is tokenized when its UTF-8
+    bytes say so (more than ctx times the vocabulary's longest token piece), and after the tokenizer's first pass when
+    that already counts more than ctx tokens (no second pass, no token list), as the same 400; the count routes count
+    it whole, and a prompt that fits is tokenized as before. (The first pass holds 1 Mi ids: the contexts here are
+    larger, so a prompt that fits can take two passes.)"""
+
+    BIG = (1 << 20) + 4096
+
+    def post(self, http_, path, content, **extra):
+        """(status, JSON reply) of a request with one user message"""
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=60)
+        c.request("POST", path, json.dumps({"messages": [{"role": "user", "content": content}], **extra}),
+                  {"Content-Type": "application/json"})
+        r = c.getresponse()
+        out = r.status, json.loads(r.read())
+        c.close()
+        return out
+
+    def test_the_first_pass_count_ends_a_prompt_past_the_context(self) -> None:
+        eng, big = _PassEngine(self.mk, ["ok"]), self.BIG
+        srv, http_ = self.serve(eng, ctx=big)
+        over = len(srv.render({"messages": [{"role": "user", "content": ""}]})[0])
+        past = "x" * (big + 1 - over)  # (a prompt of ctx + 1 tokens: one id a byte)
+        for stream in (False, True):
+            eng.passes.clear()
+            status, o = self.post(http_, "/v1/chat/completions", past, stream=stream)
+            self.assertEqual((status, o), (400, {"error": {
+                "code": 400, "type": "exceed_context_size_error", "n_prompt_tokens": big + 1, "n_ctx": big,
+                "message": f"request ({big + 1} tokens) exceeds the available context size ({big} tokens), try "
+                           "increasing it"}}))
+            self.assertEqual(eng.passes, [big + 1])  # (the first pass, which counts: not a second for the ids)
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/messages", past, max_tokens=5)
+        n_a = len(srv.render(self.mk.anthropic_to_chat({"messages": [{"role": "user", "content": past}]}))[0])
+        self.assertEqual((status, o["error"]["message"], eng.passes),
+                         (400, f"prompt is too long: {n_a} tokens > {big - 17} maximum", [n_a]))
+        # the count routes count it whole (two passes); a prompt that fits is prefilled as before, and one in the reply's
+        # room at the context's end is refused after its two passes as before
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions/input_tokens", past)
+        self.assertEqual((status, o["input_tokens"], eng.passes), (200, big + 1, [big + 1] * 2))
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions", "x" * (big - 17 - over), max_tokens=2)
+        self.assertEqual((status, eng.passes), (200, [big - 17] * 2), o)
+        self.assertEqual([c[2] for c in eng.calls if c[0] == "prefill"], [big - 17])
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions", "x" * (big - over))
+        self.assertEqual((status, o["error"]["n_prompt_tokens"], eng.passes), (400, big, [big] * 2))
+
+    def test_a_text_of_more_bytes_than_the_context_can_hold_is_not_tokenized(self) -> None:
+        eng = _PassEngine(self.mk, ["ok"])
+        srv, http_ = self.serve(eng, ctx=100)
+        srv.token_bytes = 4  # (the vocabulary's longest token piece: 4 bytes; 400 bytes cannot fit 100 tokens)
+        over = len(srv.render({"messages": [{"role": "user", "content": ""}]})[0])
+        for content in ("x" * (401 - over), "é" * 200):  # (401 bytes of text; 200 characters, over 400 bytes)
+            n_bytes = len(srv.render({"messages": [{"role": "user", "content": content}]})[0].encode())
+            eng.passes.clear()
+            status, o = self.post(http_, "/v1/chat/completions", content)
+            self.assertEqual((status, o["error"]["type"], o["error"]["n_prompt_tokens"], eng.passes),
+                             (400, "exceed_context_size_error", -(-n_bytes // 4), []))
+            self.assertIn("(at least ", o["error"]["message"])
+            status, o = self.post(http_, "/v1/chat/completions/input_tokens", content)  # (counted)
+            self.assertEqual((status, o["input_tokens"]), (200, n_bytes))
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions", "x" * (400 - over))  # (400 bytes: tokenized, then refused)
+        self.assertEqual((status, o["error"]["n_prompt_tokens"], len(eng.passes)), (400, 400, 1))
+
+    def test_a_piece_past_the_context_after_an_image(self) -> None:
+        srv = object.__new__(self.mk.Server)
+        srv.eng, srv.args = _PassEngine(self.mk, []), types.SimpleNamespace(ctx=100)
+        srv.vis_start, srv.vis_end, srv.img_pad = 1001, 1002, 1003
+        srv.vision = mock.Mock()
+        srv.vision.image.side_effect = lambda data: _FakeImage("k", 2, 2)
+        m, n = self.mk.MEDIA_MARKER, self.BIG
+        with self.assertRaises(self.mk.ContextOverflow) as cm:  # (counted to the piece: the text, the image, the piece)
+            srv.tokenize_prompt(f"ab{m}" + "x" * n, [b"png"])
+        want = f"request (at least {2 + 6 + n} tokens) exceeds the available context size (100 tokens), try increasing it"
+        self.assertEqual((cm.exception.n_prompt, str(cm.exception)), (2 + 6 + n, want))
+        srv.vision.release.assert_called_once()
+        self.assertEqual(srv.eng.passes, [2, n])
+        self.assertEqual(len(srv.tokenize_prompt(f"ab{m}" + "x" * n, [b"png"], count=True)[0]), 2 + 6 + n)
+        # the text bound leaves the media markers out (each image is tokens of its own) and decodes no image
+        srv.token_bytes = 1
+        srv.vision.image.reset_mock()
+        self.assertEqual(len(srv.tokenize_prompt("x" * 40 + m + "y" * 30, [b"png"])[0]), 40 + 6 + 30)
+        with self.assertRaises(self.mk.ContextOverflow) as cm:
+            srv.tokenize_prompt("x" * 71 + m + "y" * 30, [b"png"])
+        self.assertEqual(cm.exception.n_prompt, 101)
+        srv.vision.image.assert_called_once()
+
+    def test_the_longest_piece_is_read_at_load(self) -> None:
+        lengths = {0: 3, 1: 128, 2: 300, 3: None, 4: 12}  # (300: longer than the first buffer; None: the library's error)
+
+        def mk_piece(h, tok, buf, cap):
+            n = lengths[tok]
+            return -2 ** 31 if n is None else -n if n > cap else n
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng.n_vocab, eng._pieces = 1, len(lengths), {}
+        eng.L = types.SimpleNamespace(mk_piece=mk_piece)
+        self.assertEqual((eng.longest_piece(), eng._pieces), (300, {}))  # (no piece kept)
+
+        class Gguf(_GgufEngine):
+            def longest_piece(self):
+                return 256
+        args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=100, draft=4, draft_vocab=None, kv="q8",
+                                     no_mtp=False, mtp=None, mmproj=None, ck_every=0, ck_msgs=0, chat_template_src=None)
+        for eng, want in ((Gguf(TEMPLATE), 256), (_GgufEngine(TEMPLATE), 0)):
+            with mock.patch.object(self.mk, "Engine", lambda *a: eng):
+                self.assertEqual(self.mk.Server(args).token_bytes, want)
+
+
 class EngineMarshalTests(unittest.TestCase):
     """token arrays cross ctypes through array('i'): the C ints ctypes' own constructor makes, read back as the same list;
     Engine's calls pass and return them so (a fake library in place of libqwen38mk)"""
@@ -1691,9 +1836,11 @@ class ChatTemplateOptionTests(_HttpCase):
                          "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n")
 
     def test_requests_the_original_template_refuses_render_under_unsloths(self) -> None:
-        """a fine-tune shipping Qwen's original template: 400s for a second system message, a turn with no user query,
-        reasoning_effort high; with --chat-template-file of unsloth's template the same requests render. A developer
-        message is a system message under either (llama-server's mapping for templates without <|channel|>)"""
+        """a fine-tune shipping Qwen's original template: 400s for a second system message and a turn with no user query;
+        a request's reasoning_effort high, which that template refuses, is taken as xhigh, its highest (its
+        chat_template_kwargs' high is the template's 400); with --chat-template-file of unsloth's template the same
+        requests render. A developer message is a system message under either (llama-server's mapping for templates
+        without <|channel|>)"""
         user = {"role": "user", "content": "hi"}
         dev = {"messages": [{"role": "developer", "content": "Be brief."}, user]}
         bodies = {
@@ -1703,13 +1850,26 @@ class ChatTemplateOptionTests(_HttpCase):
                                                  {"role": "assistant", "content": "", "tool_calls": [self.CALL]},
                                                  {"role": "tool", "tool_call_id": "c1", "content": "host"}],
                                     "tools": TOOLS},
-            "Unexpected reasoning effort high": {"messages": [user], "reasoning_effort": "high"},
         }
-        _, http_ = self._server(self.ORIGINAL)
+        high = {"messages": [user], "reasoning_effort": "high"}
+        srv, http_ = self._server(self.ORIGINAL)
         for why, body in bodies.items():
             status, o = self._post(http_, "/v1/chat/completions", {**body, "max_tokens": 5})
             self.assertEqual(status, 400, why)
             self.assertIn(why, o["error"]["message"])
+        status, o = self._post(http_, "/apply-template", high)
+        self.assertEqual(status, 200, o)
+        self.assertIn("Reasoning effort is set to xhigh", o["prompt"])
+        self.assertEqual(o, self._post(http_, "/apply-template", {**high, "reasoning_effort": "xhigh"})[1])
+        self.assertEqual(srv.effort_high, "xhigh")
+        self.assertEqual(self._post(http_, "/v1/chat/completions", {**high, "max_tokens": 5})[0], 200)
+        resp = {"model": "m", "input": "hi", "reasoning": {"effort": "high"}, "max_output_tokens": 5}
+        self.assertEqual(self._post(http_, "/v1/responses", resp)[0], 200)
+        status, o = self._post(http_, "/apply-template", {"messages": [user],
+                                                           "chat_template_kwargs": {"reasoning_effort": "high"}})
+        self.assertEqual(status, 400, o)
+        self.assertIn("Unexpected reasoning effort high", o["error"]["message"])
+        bodies["reasoning_effort high"] = high
         status, o = self._post(http_, "/v1/chat/completions", {**dev, "max_tokens": 5})
         self.assertEqual(status, 200, o)
         as_system = {"messages": [{"role": "system", "content": "Be brief."}, user]}
@@ -1723,10 +1883,13 @@ class ChatTemplateOptionTests(_HttpCase):
             self.assertTrue(o["prompt"].endswith("<|im_start|>assistant\n<think>\n"), why)
         p = self._post(http_, "/apply-template", dev)[1]["prompt"]
         self.assertTrue(p.startswith("<|im_start|>system\n") and "Be brief.<|im_end|>" in p, p)  # (developer = system)
-        p = self._post(http_, "/apply-template", bodies["Unexpected reasoning effort high"])[1]["prompt"]
+        p = self._post(http_, "/apply-template", high)[1]["prompt"]
         self.assertIn("Reasoning effort is set to xhigh", p)  # (unsloth's template maps high to xhigh)
+        self.assertEqual(srv.effort_high, "high")  # (so the server hands it high)
         status, o = self._post(http_, "/v1/chat/completions", {**bodies["No user query found"], "max_tokens": 5})
         self.assertEqual(status, 200, o)
+        _, http_ = self._server("{% for m in messages %}{{ m.content }}{% endfor %}[{{ reasoning_effort }}]")
+        self.assertEqual(self._post(http_, "/apply-template", high)[1]["prompt"], "hi[high]")  # (a template with high)
         # (a template with GPT-OSS's channels has a developer role of its own: the message keeps it, as in llama-server)
         _, http_ = self._server("{# <|channel|> #}{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}")
         self.assertEqual(self._post(http_, "/apply-template", dev)[1]["prompt"], "<|developer|>Be brief.<|user|>hi")
@@ -1738,6 +1901,44 @@ class ChatTemplateOptionTests(_HttpCase):
                                                                 "tools": TOOLS, "max_tokens": 5})
         self.assertEqual(status, 400, o)
         self.assertIn("chat template: TypeError", o["error"]["message"])
+
+    def test_enable_thinking_is_true_false_or_null(self) -> None:
+        """chat_template_kwargs' enable_thinking of another type ("false", 0, ...: Qwen3.8's template would think without
+        the effort's instruction) is a 400 naming the field on every route that renders, and in --chat-template-kwargs /
+        MK_CHAT_TEMPLATE_KWARGS a startup error; null reaches the template as it is, as in llama-server v1.0.0"""
+        srv, http_ = self._server(self.UNSLOTH)
+        user = [{"role": "user", "content": "hi"}]
+        for v in ("false", "true", 0, 1, 0.5, [], {}):
+            kw = {"chat_template_kwargs": {"enable_thinking": v}}
+            for path, body in (("/v1/chat/completions", {"messages": user, "max_tokens": 5, **kw}),
+                               ("/apply-template", {"messages": user, **kw}),
+                               ("/v1/chat/completions/input_tokens", {"messages": user, **kw}),
+                               ("/v1/messages", {"model": "m", "max_tokens": 5, "messages": user, **kw}),
+                               ("/v1/messages/count_tokens", {"model": "m", "messages": user, **kw}),
+                               ("/v1/responses", {"model": "m", "input": "hi", **kw})):
+                status, o = self._post(http_, path, body)
+                self.assertEqual(status, 400, (path, v, o))
+                self.assertIn("chat_template_kwargs.enable_thinking must be true or false, not a", o["error"]["message"],
+                              (path, v))
+        def prompt(kw):
+            return self._post(http_, "/apply-template", {"messages": user, "chat_template_kwargs": kw})
+        for v, think in ((True, True), (False, False)):
+            status, o = prompt({"enable_thinking": v})
+            self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, think), v)
+        status, o = prompt({"enable_thinking": None})
+        self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, True))
+        self.assertNotIn("Reasoning effort is set to", o["prompt"])  # (the template's own reading of null)
+        status, o = self._post(http_, "/v1/chat/completions", {"messages": user, "max_tokens": 5,
+                                                                "chat_template_kwargs": {"enable_thinking": None}})
+        self.assertEqual(status, 200, o)
+        for v in ('"false"', "0", "[]"):
+            code, err, _ = self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)
+            self.assertEqual(code, 2, v)
+            self.assertIn("--chat-template-kwargs: enable_thinking must be true or false, not a", err)
+            with mock.patch.dict(os.environ, {"MK_CHAT_TEMPLATE_KWARGS": '{"enable_thinking": %s}' % v}):
+                self.assertEqual(self._main()[0], 2, v)
+        for v in ("false", "null"):
+            self.assertEqual(self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)[0], None, v)
 
     def test_the_gguf_template_as_a_file_renders_byte_identical_prompts(self) -> None:
         """the GGUF's own template given as a file (written with CRLF line ends, as an extraction on Windows writes it):

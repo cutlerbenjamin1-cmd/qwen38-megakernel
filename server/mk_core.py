@@ -18,7 +18,7 @@ from mk_srv_cache import CacheMixin, SIDE_STORE_MIB
 from mk_srv_gen import GenerateMixin
 from mk_srv_info import InfoMixin
 from mk_srv_prompt import MISS_MIN, PromptMixin
-from mk_template import CHATML_TEMPLATE, TEMPLATE_EXAMPLE, LiteralTemplate, make_template
+from mk_template import CHATML_TEMPLATE, TEMPLATE_EXAMPLE, LiteralTemplate, effort_high, make_template
 
 
 class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
@@ -90,6 +90,9 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             log(f"warning: the chat template fails on a short conversation (system, user, assistant, user)"
                 f"{' with --chat-template-kwargs' if kw else ''}: {type(e).__name__}: {one_line(e)}: requests like it get "
                 "a 400 (--chat-template-file gives another template)")
+        self.effort_high = effort_high(self.template)  # (a request's reasoning_effort high: render)
+        # (fits_text: a token stands for at most this many bytes of a prompt's text; the tests' fake engines: no check)
+        self.token_bytes = self.eng.longest_piece() if hasattr(self.eng, "longest_piece") else 0
         self.setup_specials(args)
         im = self.eng.tokenize("<|im_start|>")
         self.im_start = im[0] if len(im) == 1 else None  # checkpoint at the start of the generation prompt
@@ -103,7 +106,8 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             if not self.eng.images:
                 raise RuntimeError(f"{args.lib} has no image input (mk_prefill_img): rebuild it")
             self.vision = Vision(args.vision_lib, args.mmproj, args.model, args.vision_threads, args.image_min_tokens,
-                                 args.image_max_tokens, args.image_cache, args.vision_backend, args.video_cache)
+                                 args.image_max_tokens, args.image_cache, args.vision_backend, args.video_cache,
+                                 cache_mb=args.image_cache_mb, video_cache_mb=args.video_cache_mb)
             if self.vision.n_embd != self.eng.L.mk_n_embd():
                 raise RuntimeError(f"mmproj rows of {self.vision.n_embd} for a model of {self.eng.L.mk_n_embd()}")
             ids = [self.eng.tokenize(t) for t in ("<|vision_start|>", "<|vision_end|>", "<|image_pad|>")]
@@ -117,6 +121,10 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
         self.lock = FifoLock()
         self.warned = set()
         self.setup_slots(args)
+        pin = getattr(self.eng, "pinned_mib", lambda: None)()  # (page-locked host memory; None: an older library)
+        if pin is not None:
+            more = f"; the host cache pins up to {self.store_mib:,} MiB more as it fills" if self.parked is not None else ""
+            log(f"pinned host memory: {pin:,.1f} MiB{more}")
         drafts = f"{args.draft} drafts" if self.eng.has_mtp else "no drafts (no MTP layer)"
         exact = ", exact reuse" if self.eng.exact else ""
         self.t_start = time.time()
@@ -209,7 +217,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
                 if not (args.ffmpeg or os.environ.get("MK_FFMPEG")) else
                 f"video input off: ffmpeg not found at {args.ffmpeg or os.environ.get('MK_FFMPEG')}")
             return
-        dec = VideoDecoder(exe)
+        dec = VideoDecoder(exe, getattr(args, "video_codecs", None))
         try:
             dec.check()
         except RuntimeError as e:
