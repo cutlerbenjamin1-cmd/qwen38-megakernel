@@ -14,7 +14,7 @@ char * MKEngine::Impl::hs_take() { // a chunk: from the free list, else a new on
 char * MKEngine::Impl::hs_new() {
     if (hs_alloc + hs_chunk > hs_budget) return nullptr;
     char * c = nullptr;
-    if (cudaHostAlloc(reinterpret_cast<void **>(&c), hs_chunk, cudaHostAllocDefault) != cudaSuccess) {
+    if (mk_host_alloc(reinterpret_cast<void **>(&c), hs_chunk, cudaHostAllocDefault) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
     }
@@ -30,7 +30,7 @@ void MKEngine::Impl::hs_release(Blob & b) {
 
 void MKEngine::Impl::hs_trim() { // (free chunks above the budget: after a budget cut)
     while (hs_alloc > hs_budget && !hs_free.empty()) {
-        cudaFreeHost(hs_free.back());
+        mk_host_free(hs_free.back());
         hs_free.pop_back();
         hs_alloc -= hs_chunk;
     }
