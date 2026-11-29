@@ -489,7 +489,7 @@ warns at load when one is set.
 | `MK_ATTN` | `0` | `1`: the original prefill attention kernel (q8_0 only, no `MK_KV`); the served kernels are 41.6% faster at 101.6k | changes |
 | `MK_ATTN_SPLIT` | `1` | `0`: no tail split of long rows in the prefill attention (the last wave of equal items mostly idle; exact mode never splits) | changes |
 | `MK_ATTN_PV16` | `1` | `0`: the prefill attention's P V accumulated in fp32 instead of fp16 per tile (fp16 runs the tensor cores at full rate; no measurable KLD change) | changes |
-| `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0). `pk_attn9`'s launchers keep the old name (`mkl::pk_attn8`, `pk_attn8_combx`, ... in `mk_launch.h`) | same |
+| `MK_PFX` bit `64` | clear | `pk_attn8` instead of `pk_attn9` for the prefill attention on the q8 cache: the same values with more instructions per tile (prefill 2.3-10.3% shorter with `pk_attn9` at 40k-258k on F, D and q8_0) | same |
 | `MK_PFX` bit `256` | clear | `pk_attn2_comb` (the prefill attention's split merge) with 12 rows per warp instead of one row per warp: 45.8 vs 8.6 us per attention layer | same |
 
 ## Compile-time flags

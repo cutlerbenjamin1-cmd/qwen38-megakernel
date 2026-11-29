@@ -28,7 +28,7 @@
 // any<k><v> (run-time KB / VB, ring), e.g. any45, f16 (the fp16 cache: K and V rows of fp16 values, pk_attn2 only). Per config: ms
 // per launch (min, median of reps, the variants alternating), and the number of output floats that differ from the reference.
 // env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn9 with run-time formats,
-// 1 pk_attn9 as the engine instantiates it for fmt; default "01"), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn8_combx),
+// 1 pk_attn9 as the engine instantiates it for fmt; default "01"), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn9_combx),
 // EXA=3 (split, the split items' partial slots in two buffers, the first half in one, as ex_plan's plans with nA < the split
 // items: MKEngine's ex_part), A2=1 (pk_attn2: no EXA / QROW form),
 // QROW=1 (QROW form, q8 / low-bit generic), QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
@@ -736,7 +736,7 @@ int main(int argc, char ** argv) {
         else launch1<1>(f, klow, qrow, exa, pl);
         const int N = (pl.T + A2_Q - 1) / A2_Q * NKV;
         if (N > pl.nfull) {
-            if (exa) pk_attn8_combx<<<N - pl.nfull, 256>>>(pl.T, pl.n0, pl.nfull, pl.S, pl.segt, pl.exh, pl.r0, pl.part, pl.part2, pl.exa);
+            if (exa) pk_attn9_combx<<<N - pl.nfull, 256>>>(pl.T, pl.n0, pl.nfull, pl.S, pl.segt, pl.exh, pl.r0, pl.part, pl.part2, pl.exa);
             else pk_attn2_comb<<<dim3(N - pl.nfull, 6 * A2_Q / 8), 256>>>(pl.T, pl.nfull, pl.S, pl.part); // (as the engine)
         }
     };

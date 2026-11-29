@@ -484,7 +484,7 @@ constexpr float A8_L2E = 1.4426950408889634f;
 // is cut into absolute segments of segt tiles (segment k = tiles k segt ..), each computed from a fresh online softmax,
 // and folded in order: R <- ex_fold(R, s_k) (ex_ab / ex_f; max in log2 units). A unit computes either a whole item
 // (folding in registers + R in y2), the head of a split item (segments 0 .. nsg - Q - 1, R -> its partial slot) or
-// one tail segment (-> its slot); pk_attn8_combx folds the tails into the head's R in segment order.
+// one tail segment (-> its slot); pk_attn9_combx folds the tails into the head's R in segment order.
 __device__ __forceinline__ void ex_ab(float M, float m, float & Mn, float & a, float & b) {
     Mn = fmaxf(M, m);
     a = M == -INFINITY ? 0.f : exp2f(M - Mn);
@@ -496,7 +496,7 @@ __device__ __forceinline__ float ex_f(float a, float R, float b, float s) { retu
 // (slot q = segment sh + q - 1) in segment order, with pk_attn9's own ex_ab / ex_f arithmetic, then normalised -> y2 (rows
 // r0 + ..). Block = split item; S slots per item (in part for the first exa items, then in part2); exh >= 1 = the head
 // unit's segments (an item may have fewer).
-__global__ void __launch_bounds__(256) pk_attn8_combx(int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * __restrict__ part,
+__global__ void __launch_bounds__(256) pk_attn9_combx(int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * __restrict__ part,
                                                       const float * __restrict__ part2, int exa) { MK_VIEW_INIT();
     const int item = nfull + blockIdx.x, nqt = (T + A2_Q - 1) / A2_Q, qt = item % nqt, g = item / nqt;
     const int t0 = qt * A2_Q, nq = min(A2_Q, T - t0);
