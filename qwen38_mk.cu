@@ -5201,8 +5201,9 @@ __device__ __forceinline__ void sample_targets(const Launch & P, int T, int tl, 
             float r[TOPK_MAX], rs = 0.f;
             for (int j = 0; j < K; j++) rs += (r[j] = fmaxf(0.f, p[j] - dq_prob(q, __float_as_int(cd[j].y))));
             const float u = urand(P.seed, 2 * (n + i) + 1);
-            if (!(rs > 0.f)) { // rounding only; the row must not return the rejected d
+            if (!(rs > 0.f)) { // rounding only; the row must not return the rejected d unless d is its only candidate
                 tg[i] = cand_draw(cd, p, K, d, u);
+                if (tg[i] == d) continue; // (p(d) = 1, rejected by rounding alone: accepted, the next row is verified)
                 return;
             }
             float x = u * rs;
