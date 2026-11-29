@@ -54,6 +54,7 @@ llama.cpp tree) and `scripts\package_release.ps1` (after `build.ps1 -Release`; i
 Visual Studio 2022's redistributable folder and makes the same checks, with `dumpbin` for the DLLs' imports). Both
 refuse a build that is not a release build and text files that are not the commit's. Each writes its package's line
 into `SHA256SUMS.txt` in the output folder (both into the same file when they share it); upload it with the packages.
+A release packages the build it gated (the release build under [Linux and WSL2](#linux-and-wsl2)).
 
 ## Requirements
 
@@ -119,10 +120,12 @@ Build settings:
   (`-DMK_ATT_I8=1`), alone or together: [EXPERIMENTAL.md](EXPERIMENTAL.md).
 - **Architecture:** `make` asks `nvidia-smi` for the first GPU's compute capability (sm_86 if it is missing); override
   it with `ARCH=sm_89` (or `ARCH=89`) or similar.
-- **Release build:** `make RELEASE=1` (the packages') builds the engine's machine code only. The default build also
-  embeds the device code as PTX (63 MB, which the driver never compiles: the engine refuses a GPU its machine code
-  cannot run on) and `-lineinfo`'s line tables for profiling; both name this tree's files. The machine code is the
-  default build's (`cuobjdump -sass` of the two).
+- **Release build:** `make RELEASE=1` builds the engine's machine code only, and a release gates the build it ships:
+  `make RELEASE=1 all`, `scripts/gate.sh` on that tree (or `make gate RELEASE=1`), then `scripts/package_release.sh`
+  on the same tree (Windows: `build.ps1 -Release`, then `scripts\package_release.ps1`). The default build, for
+  development and profiling, also embeds the device code as PTX (63 MB, which the driver never compiles: the engine
+  refuses a GPU its machine code cannot run on) and `-lineinfo`'s line tables; both name this tree's files. The two
+  builds' machine code is the same (`cuobjdump -sass`), worth checking again after a CUDA toolkit change.
 - **Huge pages:** the Makefile sets `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, which lets ptxas's heap use transparent
   huge pages and runs it ~20% faster with the same machine code (glibc 2.35+; it needs THP in `madvise` or `always`
   mode, `/sys/kernel/mm/transparent_hugepage/enabled`; nothing changes where THP is off).

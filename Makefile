@@ -12,7 +12,8 @@ MKFLAGS ?=
 # RELEASE=1: the packages' build (scripts/package_release.sh refuses any other), machine code for ARCH only. The default
 # build also holds the device code as PTX, which the driver would compile for a GPU without machine code (the loader
 # refuses such a GPU first), and -lineinfo's line tables for profiling (ncu's source view); both name the build tree's
-# files. A release build's machine code must equal the default build's (cuobjdump -sass of both).
+# files. A release gates and packages this build; its machine code is the default build's (cuobjdump -sass of the two,
+# worth checking again after a CUDA toolkit change).
 ifeq ($(RELEASE),1)
 NVARCH = -gencode arch=compute_$(patsubst sm_%,%,$(ARCH)),code=$(ARCH)
 LINKARCH = $(NVARCH)
@@ -185,6 +186,7 @@ check: bench/wvgemm_bench bench/kvattn_tinv bench/mmq_bench bench/attn_bench
 
 # every GPU check of a build in one run (scripts/gate.sh; the GPU to itself, ~85 min on an RTX 3090):
 #   make gate MK_MODEL=<gguf> GATE_ARGS="--record DIR"   (a reference)   or   GATE_ARGS="--ref DIR"
+# (a release build: make gate RELEASE=1 ..., else its prerequisites are rebuilt as a default build)
 gate: qwen38_mk libqwen38mk.so
 	scripts/gate.sh $(if $(MK_MODEL),-m $(MK_MODEL)) $(GATE_ARGS)
 
