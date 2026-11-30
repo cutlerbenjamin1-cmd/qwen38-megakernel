@@ -18,6 +18,13 @@ and caching never change the answer ([how](#exact-output)).
 Built on the megakernel from Louis Forster's [open-jet](https://github.com/L-Forster/open-jet), which ships
 this engine as its own ([credits](#credits-and-license)).
 
+![The server's console decoding at 101.6k tokens of context](docs/screens/console_q8.png)
+
+![The server's console with --agents 4 at ~23k tokens of context per slot](docs/screens/console_agents.png)
+
+The server's console during the 2026-11-29 benchmark run: one request decoding at 101.6k tokens of context (top), and
+`--agents 4` with ~23k tokens of context in each slot (bottom).
+
 ## Speed
 
 Against llama.cpp's `llama-server` (b12845, tuned, q8_0 KV cache, at 4 MTP drafts), same session, same client, prompts
