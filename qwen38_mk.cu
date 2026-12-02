@@ -1844,19 +1844,27 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
         float * dst = (isk ? s_k : s_q) + (np + t) * QS + (lane >> 3) * 36 + (lane & 7) * 4;
         *reinterpret_cast<float4 *>(dst) = make_float4(v.x * sc, v.y * sc, v.z * sc, v.w * sc);
     }
-    for (int i = tid; i < T * 128; i += NT) s_v[(np + (i >> 7)) * 128 + (i & 127)] = s_raw[(i >> 7) * 384 + 256 + (i & 127)];
+    if constexpr (!K5) // (K5: the event loop and the ring save read the new tokens' v from s_raw, this copy's source)
+        for (int i = tid; i < T * 128; i += NT)
+            s_v[(np + (i >> 7)) * 128 + (i & 127)] = s_raw[(i >> 7) * 384 + 256 + (i & 127)];
     __syncthreads();
 
-    // save the new tokens' (k, v, g, beta) for a possible replay next cycle
-    for (int i = tid; i < T * 128; i += NT) {
-        const int t = i >> 7, c = i & 127;
+    // save the new tokens' (k, v, g, beta) for a possible replay next cycle: float4 copies (16-byte aligned: KVGB and
+    // its offsets are multiples of 4 floats), as this one-shot code runs from a cold instruction cache
+    for (int i = tid; i < T * 32; i += NT) {
+        const int t = i >> 5, c4 = (i & 31) * 4;
         float * slot = ring + (size_t) ((n + t) % KV_RING) * KVGB;
-        if (h < NKH) slot[h * 128 + c] = s_k[(np + t) * QS + (c >> 5) * 36 + (c & 31)];
-        slot[KVGB_V + h * 128 + c] = s_v[(np + t) * 128 + c];
-        if (c == 0) {
-            slot[KVGB_G + h] = s_gb[2 * (np + t)];
-            slot[KVGB_B + h] = s_gb[2 * (np + t) + 1];
-        }
+        if (h < NKH)
+            *reinterpret_cast<float4 *>(slot + h * 128 + c4) =
+                *reinterpret_cast<const float4 *>(s_k + (np + t) * QS + (c4 >> 5) * 36 + (c4 & 31));
+        *reinterpret_cast<float4 *>(slot + KVGB_V + h * 128 + c4) =
+            K5 ? *reinterpret_cast<const float4 *>(s_raw + t * 384 + 256 + c4)
+               : *reinterpret_cast<const float4 *>(s_v + (np + t) * 128 + c4);
+    }
+    if (tid < T) {
+        float * slot = ring + (size_t) ((n + tid) % KV_RING) * KVGB;
+        slot[KVGB_G + h] = s_gb[2 * (np + tid)];
+        slot[KVGB_B + h] = s_gb[2 * (np + tid) + 1];
     }
 
     const float sn = W.snorm[(warp & 3) * 32 + lane]; // the gated rms-norm weight of this warp's output tasks (below)
@@ -1877,7 +1885,7 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
             dn_kv2(S, kn, kv0, kv1);
             g = s_gb[2 * np];
             beta = s_gb[2 * np + 1];
-            v = *reinterpret_cast<const float2 *>(s_v + np * 128 + c0);
+            v = *reinterpret_cast<const float2 *>(s_raw + 256 + c0); // (event np = new token 0)
         }
         int e = np;
     #pragma unroll 1
@@ -1892,7 +1900,7 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
                 const float4 * kq = reinterpret_cast<const float4 *>(s_k + en * QS + r * 36 + 16 * hf);
                 g = s_gb[2 * en];
                 beta = s_gb[2 * en + 1];
-                v = *reinterpret_cast<const float2 *>(s_v + en * 128 + c0);
+                v = *reinterpret_cast<const float2 *>(s_raw + (en - np) * 384 + 256 + c0);
                 float d[4][4], y[4]; // o_e of both columns, then the next kv of both
     #pragma unroll
                 for (int i = 0; i < 4; i++) {
