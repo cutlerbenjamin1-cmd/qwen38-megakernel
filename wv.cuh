@@ -952,6 +952,9 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
     // deals them round-robin to its warps with one tile fewer than the others (warps 0 .. NW - 1 - nb % NW, nb = the block's
     // tiles: at 82 blocks the 3-4 warps without a tile, <= 2 items each). Each item computes the same row / K-chunk as
     // with upstream's dealing: bit-exact.
+    // The items load x through L1 (__ldca): a block's items of one K-chunk read the same x lines (40 KB at T8), so L2
+    // serves them about once per block. Nothing writes x in this phase, and the grid barrier before it (its acquire
+    // poll is LDG.STRONG.GPU + CCTL.IVALL, then bar.sync) leaves no line of an older x in L1.
     int ab0 = gwarp(), ab1 = n_ab, astep = nwarps();
     if (W.qkv.fm && W.gate.fm) {
         constexpr int NTL = QKV / 16 + VD / 16; // (the tile space below when both are FM)
@@ -980,7 +983,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
                 w.w = ((float) (int8_t) (qw >> 24) * d) * fn.w;
 #pragma unroll
                 for (int t = 0; t < T; t++) {
-                    const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
+                    const float4 xv = __ldca(reinterpret_cast<const float4 *>(cB.x + t * D + k));
                     acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
                 }
             }
@@ -990,7 +993,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
                 const float4 w = ldw4f(wr + k);
 #pragma unroll
                 for (int t = 0; t < T; t++) {
-                    const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
+                    const float4 xv = __ldca(reinterpret_cast<const float4 *>(cB.x + t * D + k));
                     acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
                 }
             }
