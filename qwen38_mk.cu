@@ -4643,6 +4643,8 @@ static_assert(MAXT * 16 * 32 * 12 <= SM_CAND && SM_LSE + MK_MAX_GRID * 8 <= SM_M
 // misc() slots ([LM_WLSE, +2 * NW): per-warp lse), above the argmax lists [16, 16 + 2 NW MAXT) and s_last (LM_LAST)
 constexpr int LM_WLSE = 16 + 2 * NW * MAXT, LM_LSE = LM_WLSE + 32, LM_BEST = LM_LSE + 1;
 constexpr int LM_LAST = LM_BEST + 1;
+constexpr int LM_DCH = LM_LAST + 1; // the draft head's last block: ctl->dchain for mtp_pass's control section
+static_assert(LM_DCH < 400, "LM_DCH below s_tok");
 constexpr int LM_XT = 448; // lm_head<16>: the pen drafts tok[1 .. MAXD - 1] (misc slots above s_tok's 400 .. 415)
 static_assert(LM_XT >= 416 && LM_XT + MAXD <= 2048 / 4, "lm_head<16> pen drafts in misc()");
 static_assert(LM_LAST < 400 && (MAXT == 5 || LM_WLSE >= 16 + 2 * NW * MAXT), "lm_head misc slots (s_tok at 400)");
@@ -4734,7 +4736,23 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             for (int i = 0; i < MAXD - 1; i++) xt[i] = ((volatile Ctl *) cB.ctl)->tok[1 + i];
         }
     }
-    for (int r = 2 * gwarp(); r < head.N; r += 2 * nwarps()) {
+    // DYN (the greedy head: argmax only): each warp streams its first ks row pairs (pair gwarp + k nwarps), the last
+    // ~LMD_K per warp come from a shared counter (cB.cnt[1], one pair per claim, the claim for the next pair issued at
+    // the start of this one): blocks that stream faster take more, so the phase ends near the mean block's finish, not
+    // the slowest one's (a static share leaves the second-last block 8-14 us behind the mean at T3-T8). Every pair
+    // exactly once (static [0, ks nwarps), claimed [ks nwarps, N / 2) in counter order), and each warp visits its rows
+    // in increasing order (its claims increase and exceed its static pairs): its strict > keeps the smallest row of a
+    // tie, and the block / grid reductions' total order (larger value, then smaller row) picks the same row whichever
+    // warp held it. Not for the top-k lists (their merge keys depend on which list holds a row) or the LSE sums (their
+    // order depends on the rows a block holds).
+    constexpr bool DYN = !TOPK && !FULL && !LSE && !H16;
+    constexpr int LMD_K = 6;
+    const int ks = DYN ? max(1, head.N / 2 / nwarps() - LMD_K) : 0;
+    int lk = 0, nxt = 0;
+    (void) ks, (void) lk, (void) nxt;
+    for (int r = 2 * gwarp(); r < head.N;) {
+        if constexpr (DYN)
+            if (lk + 1 >= ks && lane == 0) nxt = (int) atomicAdd(cB.cnt + 1, 1u); // (the pair after this one)
         float a[2][TL];
         zero_acc<TL, 2>(a);
         int p0, p1; // token ids of the rows
@@ -4851,6 +4869,12 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
                 }
             }
         }
+        if constexpr (DYN) {
+            lk++;
+            r = lk < ks ? r + 2 * nwarps() : 2 * (ks * nwarps() + __shfl_sync(0xffffffffu, nxt, 0));
+        } else {
+            r += 2 * nwarps();
+        }
     }
     if constexpr (H16 && TOPK) { // second pass over the warp's lines: the same topk_insert sequence per row as the
         // in-stream inserts of !H16 (ascending r, vocab row r before r + 1; the rows' lists are independent), so the lists,
@@ -4954,14 +4978,16 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             cB.blk_lse[blockIdx.x] = make_float2(M, S);
         }
     }
-    // the ticket in the PTX model's terms: the block's stores -> bar.sync -> thread 0's fence + ticket is a release
-    // pattern for every thread's stores (causality); thread 0's ticket + fence -> bar.sync an acquire for every reading lane
+    // the ticket in the PTX model's terms: the block's stores -> bar.sync -> thread 0's acquire-release ticket is a
+    // release pattern for every thread's stores (causality); the ticket -> bar.sync an acquire for every reading lane.
+    // One atom.acq_rel (PTX 8.8: a release operation and an acquire operation), no fence.sc (MEMBAR.SC) on the last
+    // block's serial path
     __syncthreads();
     int * s_last = reinterpret_cast<int *>(m + LM_LAST);
     if (tid == 0) {
-        __threadfence();
-        const bool last = atomicAdd(cB.cnt, 1u) == gridDim.x - 1;
-        if (last) __threadfence();
+        unsigned old;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(cB.cnt) : "memory");
+        const bool last = old == gridDim.x - 1;
         s_last[0] = last;
     }
     __syncthreads();
@@ -4976,6 +5002,9 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
         if (warp == NW - 1) {
             float2 * const sl = reinterpret_cast<float2 *>(sm + SM_LSE);
             const int G = gridDim.x;
+            // the draft step's control input from ctl (mtp_pass: the chain so far), issued with the blocks' loads: its
+            // round trip runs under the merge, off the control section's serial path (draft head calls only: LSE)
+            const float dch = __ldcg(&cB.ctl->dchain);
             for (int k = lane; k < G; k += 32) sl[k] = __ldcg(&cB.blk_lse[k]);
             __syncwarp();
             float M = -INFINITY;
@@ -4991,6 +5020,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             __syncwarp();
             for (int q = lane; q < G; q += 32) sl[q].x = __expf(sl[q].x - M); // (block q's exp, in place)
             __syncwarp();
+            if (lane == 0) m[LM_DCH] = dch;
             if (lane == 31) {
                 float S = 0.f;
                 for (int q = 0; q < G; q++) S = __fmaf_rn(sl[q].y, sl[q].x, S); // (S += e.y * __expf(e.x - M))
@@ -5049,6 +5079,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
         }
     }
     if (tid == 0) *cB.cnt = 0;
+    if (DYN && tid == 0) cB.cnt[1] = 0; // (every block's claims ended before its ticket)
     __syncthreads();
 #if MK_PROFILE
     sub_stamp(1);
@@ -5275,17 +5306,32 @@ __device__ __forceinline__ void attn_idle_pf(const Mat & m, int ib, int nib) {
 
 __device__ void main_control(int mode, int last, int T, const int * tgt, bool pen, bool mtp) {
     Ctl * c = cB.ctl;
-    const int n = c->n;
-    int a, bonus = -1;
-    // pen: count the emitted tokens (the response so far) for the presence / frequency penalty
+    // The fields read here (n, tok[0 .. MAXD), mtp_valid) come in one batch of independent loads and every decision
+    // from the copies: reading tok[a + 1] per step of the accept loop and tok[p - n] per catch-up row would put one
+    // dependent L2 round trip per step (~16 at T8) on the serial path the whole grid waits on. No other thread writes
+    // ctl here.
+    int tk[MAXD];
+#pragma unroll
+    for (int i = 0; i < MAXD; i++) tk[i] = c->tok[i];
+    const int n = c->n, m = c->mtp_valid;
+    int a, bonus = -1, nout = 0;
+    bool neg = false; // an emitted id < 0 among out[0 .. n_out) (err[0])
     if (mode == MODE_DECODE) {
-        a = 0;
-        while (a < T - 1 && tgt[a] == c->tok[a + 1]) a++;
-        for (int i = 0; i < a; i++) c->out[i] = c->tok[i + 1];
-        c->out[a] = tgt[a];
-        c->n_out = a + 1;
-        c->n_acc = a;
+        a = 0; // (the first i < T - 1 with tgt[i] != tok[i + 1], else T - 1; static indices into tk)
+#pragma unroll
+        for (int i = 0; i < MAXD - 1; i++)
+            if (a == i && i < T - 1 && tgt[i] == tk[i + 1]) a = i + 1;
+#pragma unroll
+        for (int i = 0; i < MAXD - 1; i++)
+            if (i < a) {
+                c->out[i] = tk[i + 1];
+                neg |= tk[i + 1] < 0;
+            }
         bonus = tgt[a];
+        c->out[a] = bonus;
+        neg |= bonus < 0;
+        nout = a + 1;
+        c->n_acc = a;
         c->dn_c = n + 1;
     } else {
         a = T - 1;
@@ -5294,20 +5340,22 @@ __device__ void main_control(int mode, int last, int T, const int * tgt, bool pe
         if (last) {
             bonus = tgt[0];
             c->out[0] = bonus;
-            c->n_out = 1;
-        } else {
-            c->n_out = 0;
+            neg = bonus < 0;
+            nout = 1;
         }
     }
-    for (int i = 0; i < c->n_out; i++)
-        if (c->out[i] < 0) cB.err[0] = 1;
-    const int m = c->mtp_valid;
+    c->n_out = nout;
+    if (neg) cB.err[0] = 1;
     const int P = bonus >= 0 ? n + a + 1 : n + T - 1;
     if (mtp && (m < n || P - m >= MAXD + 3)) cB.err[1] = 1; // the loop below only knows tokens >= n and holds MAXD + 3 rows
     int R = 0;
     for (int p = m; p <= P && R < MAXD + 3; p++, R++) {
+        int v = bonus; // tok[p - n] for p in [n, n + a] (a < MAXD)
+#pragma unroll
+        for (int j = 0; j < MAXD; j++)
+            if (j <= a && p - n == j) v = tk[j];
         c->mtp_pos[R] = p;
-        c->mtp_tok[R] = (p >= n && p <= n + a) ? c->tok[p - n] : bonus;
+        c->mtp_tok[R] = v;
     }
     c->mtp_R = R;
     c->mtp_P = P;
@@ -5317,11 +5365,15 @@ __device__ void main_control(int mode, int last, int T, const int * tgt, bool pe
         c->n = P;
         c->tok[0] = bonus;
     }
-    if (pen)
-        for (int i = 0; i < c->n_out; i++) {
-            const int v = c->out[i];
-            if (cB.pcnt[v] < 0xffff) cB.pcnt[v]++;
-        }
+    // pen: count the emitted tokens (the response so far) for the presence / frequency penalty
+    if (pen) {
+#pragma unroll
+        for (int i = 0; i < MAXD; i++)
+            if (i < nout) {
+                const int v = mode == MODE_DECODE && i < a ? tk[i + 1 < MAXD ? i + 1 : 0] : bonus; // out[i]
+                if (cB.pcnt[v] < 0xffff) cB.pcnt[v]++;
+            }
+    }
 }
 
 // The main loops' layer state lives in shared memory and is re-read after every phase call (ml_*): a value held in a
@@ -5367,6 +5419,70 @@ __device__ __forceinline__ void ml_next_dl() {
     const int d = ml_dl();
     __syncwarp();
     s_mlw[threadIdx.x >> 5][1] = d + 1;
+}
+
+// The launch fields of run_wide's lm_head section in shared memory, copied by mk_cycle from its parameter (constant
+// bank operands) before run_wide. In run_wide P is the parameter buffer behind a generic pointer: each field read after
+// the layer loop would be an L2 round trip (three dependent ones before lm_head starts on every block, greedy), and
+// values held across lm_head would be spilled and reloaded in the serial section. Read at each use: nothing held across
+// a call.
+enum { MLP_MODE, MLP_T, MLP_LAST, MLP_SCORE, MLP_TEMP, MLP_PRES, MLP_FREQ, MLP_N };
+__shared__ volatile int s_mlp[MLP_N];
+static_assert(SM_TOTAL + 192 + 4 * MLP_N <= 99 * 1024, "mk_cycle's dynamic + static shared memory (+ s_mlp)");
+__device__ __forceinline__ void mlp_put(const Launch & P) {
+    if (threadIdx.x == 0) {
+        s_mlp[MLP_MODE] = P.mode;
+        s_mlp[MLP_T] = P.T;
+        s_mlp[MLP_LAST] = P.last;
+        s_mlp[MLP_SCORE] = P.score;
+        s_mlp[MLP_TEMP] = __float_as_int(P.temp);
+        s_mlp[MLP_PRES] = __float_as_int(P.pres);
+        s_mlp[MLP_FREQ] = __float_as_int(P.freq);
+    }
+}
+__device__ __forceinline__ float mlp_f(int k) { return __int_as_float(s_mlp[k]); }
+// main_forward's sampling / pen from the copies
+__device__ __forceinline__ bool mlp_sampling() { return mlp_f(MLP_TEMP) > 0.0f && !s_mlp[MLP_SCORE]; }
+__device__ __forceinline__ bool mlp_pen() { return (mlp_f(MLP_PRES) != 0.f || mlp_f(MLP_FREQ) != 0.f) && !s_mlp[MLP_SCORE]; }
+// main_forward<MAXT>'s lm_head section with the launch fields from s_mlp (T = MAXT > 5: decode / scoring rows, no FULL
+// head; the T <= 5 passes, inlined into mk_cycle, read P as constant-bank operands)
+template <int T>
+__device__ __forceinline__ void main_lm_lp(const Launch & P, uint8_t * sm, unsigned & epoch) {
+    static_assert(T == MAXT && T > 5, "run_wide's pass only");
+    int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
+    bool am_last;
+    int tl = 0;
+    if (s_mlp[MLP_MODE] == MODE_DECODE || s_mlp[MLP_SCORE]) {
+        if (mlp_sampling())
+            am_last = lm_head<T, true>(0, false, sm, s_tok, nullptr, mlp_pen(), mlp_f(MLP_PRES), mlp_f(MLP_FREQ), 0);
+        else if (s_mlp[MLP_SCORE] == 2) am_last = false;
+        else am_last = lm_head<T>(0, false, sm, s_tok, nullptr, mlp_pen(), mlp_f(MLP_PRES), mlp_f(MLP_FREQ), 0);
+        tl = s_mlp[MLP_T]; // (Tr)
+    } else if (s_mlp[MLP_LAST]) {
+        am_last = mlp_sampling() ? lm_head<1, true>(T - 1, false, sm, s_tok) : lm_head<1>(T - 1, false, sm, s_tok);
+        tl = 1;
+    } else {
+        am_last = blockIdx.x == 0;
+    }
+    if (am_last && threadIdx.x == 0) {
+        const int mode = s_mlp[MLP_MODE], Tr = s_mlp[MLP_T], score = s_mlp[MLP_SCORE];
+        const bool sampling = mlp_sampling(), pen = mlp_pen();
+        int tg[MAXT];
+        for (int i = 0; i < tl; i++) tg[i] = s_tok[i];
+        if (sampling) // lm_head left the candidates at SM_CAND and the drafts' q' at SM_DQ
+            sample_targets_ol(mode, P.top_k, mlp_f(MLP_TEMP), P.top_p, P.min_p, P.seed, Tr, tl, tg,
+                              reinterpret_cast<const float2 *>(sm + SM_CAND), reinterpret_cast<const float2 *>(sm + SM_DQ));
+#if MK_PROFILE
+        sub_stamp(2);
+#endif
+        for (int i = 0; i < tl; i++) cB.ctl->tgt[i] = tg[i];
+        main_control(mode, s_mlp[MLP_LAST], Tr, score ? s_tok + T - 1 : tg, pen, !score);
+        // (no fence: thread 0's red.release arrival at the barrier below publishes these stores to all readers)
+#if MK_PROFILE
+        sub_stamp(3);
+#endif
+    }
+    gsync(epoch, PH_LMHEAD);
 }
 
 template <int T>
@@ -5446,6 +5562,10 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         gsync(epoch, PH_FFN_DOWN);
     }
     write_h_rows<T>(cB.x, cB.qn, cW.onorm, cB.h_hist, ml_n(), true, sm);
+    if constexpr (T == MAXT && T > 5) { // (run_wide: the section below with the launch fields from s_mlp)
+        main_lm_lp<T>(P, sm, epoch);
+        return;
+    }
 
     int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
     bool am_last;
@@ -5482,7 +5602,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
 #endif
         for (int i = 0; i < tl; i++) cB.ctl->tgt[i] = tg[i];
         main_control(P.mode, P.last, Tr, P.score ? s_tok + T - 1 : tg, pen, !P.score);
-        __threadfence();
+        // (no fence: thread 0's red.release arrival at the barrier below publishes these stores to all readers)
 #if MK_PROFILE
         sub_stamp(3);
 #endif
@@ -5696,10 +5816,20 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
 // __syncthreads / grid barrier publishes.
 // mtp_tail, per call: MS_LI .. MS_I (MS_ND: the draft passes' end, 0 without logits) and s_mtp_pl; mtp_pass, per pass
 // (written before its first barrier, the previous pass's last reads are before its last one): MS_POS0, MS_K, MS_LG.
-enum { MS_LI, MS_ND, MS_SMP, MS_PRES, MS_FREQ, MS_P, MS_I, MS_POS0, MS_K, MS_LG, MS_N };
+enum {
+    MS_LI, MS_ND, MS_SMP, MS_PRES, MS_FREQ, MS_P, MS_I, MS_POS0, MS_K, MS_LG,
+    MS_GCH, // the launch's gate_chain (mtp_tail)
+    MS_RT, MS_DONE, MS_WANT, // mtp_tail's catch-up rows, those done, the last catch-up pass's logits
+    MS_N
+};
 __shared__ volatile int s_mtp[MS_N];
 __shared__ const Launch * volatile s_mtp_pl;
 static_assert(SM_TOTAL + 192 + 4 * MS_N + 8 <= 99 * 1024, "mk_cycle's dynamic + static shared memory (+ s_mtp, s_mtp_pl)");
+// The draft steps' gates (gate_drop[k], gate_stop[k]; mtp_tail, per call): mtp_pass's control section reads them, the
+// gate_chain and spec_smp (s_mtp) and the chain so far (LM_DCH) from shared memory: read from the launch's parameter
+// buffer and ctl after lm_head returns, they would add an L2 round trip to the serial path of every draft step
+__shared__ volatile float s_mtpg[2][MAXD - 1];
+static_assert(SM_TOTAL + 192 + 4 * MS_N + 8 + 8 * (MAXD - 1) <= 99 * 1024, "mk_cycle's shared memory (+ s_mtpg)");
 
 // one MTP pass over R consecutive positions; rows read from ctl (catch-up: row0) or a draft row (draft_idx; dtok: its
 // token, read by mtp_tail, on the M0 blocks). The launch the drafts are for: s_mtp (mtp_tail).
@@ -5778,18 +5908,23 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
             int dt = 0, prod = 0, stop = 0, smp = 0;
             float conf = 0.f, chain = 0.f;
             if (threadIdx.x == 0) {
-                // the launch the drafts are for (a lane's: lane_launch; fixed fields only, so the copy lives in registers)
-                const Launch & PL = *s_mtp_pl;
-                const int li = s_mtp[MS_LI];
-                const Launch P = li < 0 ? PL : lane_launch(PL, li);
+                // the inputs from shared memory (s_mtp, s_mtpg: mtp_tail; LM_DCH: lm_head's last block); the launch the
+                // drafts are for (a lane's: lane_launch) only for a sampled draft's fields
                 Ctl * c = cB.ctl;
                 const float * mm = misc(sm);
                 conf = __expf(mm[LM_BEST] - mm[LM_LSE]);
+                smp = s_mtp[MS_SMP]; // (P.spec_smp: lane_launch's)
                 // (draft_sample reads lm_head's shared-memory copy of tl: the same values, without the L2 round trips)
-                dt = P.spec_smp ? draft_sample_ol(P.top_k, P.temp, P.top_p, P.min_p, P.seed,
-                                                  reinterpret_cast<const float2 *>(sm + SM_CAND),
-                                                  cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
-                                : s_tok[0];
+                if (smp) {
+                    const Launch & PL = *s_mtp_pl;
+                    const int li = s_mtp[MS_LI];
+                    const Launch P = li < 0 ? PL : lane_launch(PL, li);
+                    dt = draft_sample_ol(P.top_k, P.temp, P.top_p, P.min_p, P.seed,
+                                         reinterpret_cast<const float2 *>(sm + SM_CAND), cB.dq + k * TOPK_MAX,
+                                         (unsigned long long) c->mtp_P + 1 + k);
+                } else {
+                    dt = s_tok[0];
+                }
 #if MK_SPEC_LOG
                 dt = max(dt, 0); // (the logged list's best is -1 without a finite logit: token 0, as the argmax's)
 #endif
@@ -5798,13 +5933,12 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
 #endif
                 // gate_chain 2 (policy chain=2) with sampled drafts: the chain runs over the drafted token's own probability
                 // under q' (the distribution it was drawn from) instead of the draft head's top-1 probability
-                chain = (k == 0 ? 1.f : c->dchain) * (P.gate_chain == 2 && P.spec_smp ? dq_prob(cB.dq + k * TOPK_MAX, dt) : conf);
-                const float f = P.gate_chain ? chain : conf;
-                smp = P.spec_smp;
-                // (the gates are the launch's, lane_launch keeps them: read from PL, as a dynamic index into P would keep
-                // the whole copy in local memory)
-                prod = f < PL.gate_drop[k] ? k : k + 1;
-                stop = f < PL.gate_stop[k] || f < PL.gate_drop[k];
+                const int gch = s_mtp[MS_GCH];
+                chain = (k == 0 ? 1.f : mm[LM_DCH]) * (gch == 2 && smp ? dq_prob(cB.dq + k * TOPK_MAX, dt) : conf);
+                const float f = gch ? chain : conf;
+                const float gd = s_mtpg[0][k], gs = s_mtpg[1][k];
+                prod = f < gd ? k : k + 1;
+                stop = f < gs || f < gd;
                 s_tok[1] = dt;
             }
             __syncthreads();
@@ -5820,7 +5954,7 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
                 c->dchain = chain;
                 c->nd_prod = prod;
                 c->nd_stop = stop;
-                __threadfence();
+                // (no fence: thread 0's red.release arrival at the barrier below publishes these stores to all readers)
 #if MK_PROFILE
                 sub_stamp(3);
 #endif
@@ -5906,36 +6040,57 @@ __device__ __noinline__ void run_wide(const Launch & P, unsigned & epoch) { main
 // 320 B of local memory, under every MTP pass in the stack frame.)
 __device__ __noinline__ void mtp_tail(const Launch & PL, int li, unsigned & epoch) {
     volatile Ctl * vc = cB.ctl;
-    const int ndraft = li < 0 ? PL.ndraft : PL.ln[li].nd; // (lane_launch's ndraft)
-    const int Rtot = vc->mtp_R;
-    const bool lg = vc->mtp_logits;
-    if (threadIdx.x == 0) { // the passes' launch state (s_mtp; the callers' barrier / set_view ended the previous lane's reads)
+    // The passes' launch state (s_mtp; the callers' barrier / set_view ended the previous lane's reads). Thread 0
+    // issues every load of the setup before its first store (one round trip: a load placed before each volatile store
+    // waits for the store before it), and the catch-up loops keep their state in s_mtp: state held in registers across
+    // the passes is spilled and reloaded from local memory after each pass's barriers, on every block's path.
+    if (threadIdx.x == 0) {
+        const int rt = vc->mtp_R, lgv = vc->mtp_logits, mp = vc->mtp_P;
+        const int nd = li < 0 ? PL.ndraft : PL.ln[li].nd;       // (lane_launch's ndraft)
+        const int smp = li < 0 ? PL.spec_smp : PL.ln[li].spec_smp; // (lane_launch's spec_smp)
+        const int pres = __float_as_int(PL.pres), freq = __float_as_int(PL.freq);
+        const int gch = PL.gate_chain; // (the gates: the launch's, lane_launch keeps them)
+        float gd[MAXD - 1], gs[MAXD - 1];
+#pragma unroll
+        for (int k = 0; k < MAXD - 1; k++) {
+            gd[k] = PL.gate_drop[k];
+            gs[k] = PL.gate_stop[k];
+        }
         s_mtp[MS_LI] = li;
-        s_mtp[MS_ND] = lg ? ndraft : 0;
-        s_mtp[MS_SMP] = li < 0 ? PL.spec_smp : PL.ln[li].spec_smp; // (lane_launch's spec_smp)
-        s_mtp[MS_PRES] = __float_as_int(PL.pres);
-        s_mtp[MS_FREQ] = __float_as_int(PL.freq);
-        s_mtp[MS_P] = vc->mtp_P;
+        s_mtp[MS_ND] = lgv ? nd : 0;
+        s_mtp[MS_SMP] = smp;
+        s_mtp[MS_PRES] = pres;
+        s_mtp[MS_FREQ] = freq;
+        s_mtp[MS_P] = mp;
         s_mtp[MS_I] = 1;
+        s_mtp[MS_RT] = rt;
+        s_mtp[MS_DONE] = 0;
+        s_mtp[MS_WANT] = lgv && nd > 0; // (the last catch-up pass computes the draft head's logits)
         s_mtp_pl = &PL;
+        s_mtp[MS_GCH] = gch;
+#pragma unroll
+        for (int k = 0; k < MAXD - 1; k++) {
+            s_mtpg[0][k] = gd[k];
+            s_mtpg[1][k] = gs[k];
+        }
     }
     __syncthreads();
-    int done = 0;
+    // (each pass's arguments from s_mtp; thread 0 advances done after the pass, whose barriers ended every read of it)
 #if MTP_KVC
-    while (cB.mtp_kvc && Rtot - done > 5) { // all but the last 5 rows: K / V only (at most 3 rows per pass)
-        const int R = min(3, Rtot - done - 5);
+    while (cB.mtp_kvc && s_mtp[MS_RT] - s_mtp[MS_DONE] > 5) { // all but the last 5 rows: K / V-only passes (<= 3 rows)
+        const int done = s_mtp[MS_DONE], R = min(3, s_mtp[MS_RT] - done - 5);
         switch (R) {
             case 1: mtp_kv_pass<1>(done, epoch); break;
             case 2: mtp_kv_pass<2>(done, epoch); break;
             default: mtp_kv_pass<3>(done, epoch); break;
         }
-        done += R;
+        if (threadIdx.x == 0) s_mtp[MS_DONE] = s_mtp[MS_DONE] + min(3, s_mtp[MS_RT] - s_mtp[MS_DONE] - 5);
+        __syncthreads();
     }
 #endif
-    while (done < Rtot) {
-        const int R = min(5, Rtot - done); // (the MTP block's dp4a ffn_down holds at most 5 rows)
-        const bool last_pass = done + R == Rtot;
-        const bool want = lg && last_pass && ndraft > 0;
+    while (s_mtp[MS_DONE] < s_mtp[MS_RT]) {
+        const int done = s_mtp[MS_DONE], R = min(5, s_mtp[MS_RT] - done); // (the dp4a ffn_down holds at most 5 rows)
+        const bool want = s_mtp[MS_WANT] && done + R == s_mtp[MS_RT];
         switch (R) {
             case 1: mtp_pass<1>(done, 0, false, 0, want, epoch); break;
             case 2: mtp_pass<2>(done, 0, false, 0, want, epoch); break;
@@ -5943,7 +6098,8 @@ __device__ __noinline__ void mtp_tail(const Launch & PL, int li, unsigned & epoc
             case 4: mtp_pass<4>(done, 0, false, 0, want, epoch); break;
             case 5: mtp_pass<5>(done, 0, false, 0, want, epoch); break;
         }
-        done += R;
+        if (threadIdx.x == 0) s_mtp[MS_DONE] = s_mtp[MS_DONE] + min(5, s_mtp[MS_RT] - s_mtp[MS_DONE]);
+        __syncthreads();
     }
     // the draft passes i = 1 .. ndraft - 1 (none without logits), the loop's state in s_mtp (nothing held across the pass).
     // nd_stop is written before the PH_MTP_LMHEAD barrier, so every block takes the same exit. The M0 blocks read the
@@ -6663,6 +6819,7 @@ __global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch
                 break;
             }
 #endif
+            if constexpr (MAXT > 5) mlp_put(P); // (constant-bank operands here; run_wide's lm_head section reads them)
             run_wide(P, epoch); // T = 6 .. MAXT
             break;
     }
