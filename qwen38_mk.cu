@@ -5358,7 +5358,9 @@ __device__ void main_control(int mode, int last, int T, const int * tgt, bool pe
     if (mtp && (m < n || P - m >= MAXD + 3)) cB.err[1] = 1; // the loop below only knows tokens >= n and holds MAXD + 3 rows
     int R = 0;
     for (int p = m; p <= P && R < MAXD + 3; p++, R++) {
-        int v = bonus; // tok[p - n] for p in [n, n + a] (a < MAXD)
+        // tok[p - n] for p in [n, n + a] (a < MAXD), the bonus at n + a + 1; a row below n (err[1]) or a failed bonus
+        // (err[0]) gets token 0, a valid embedding row for the MTP pass that reads it
+        int v = max(bonus, 0);
 #pragma unroll
         for (int j = 0; j < MAXD; j++)
             if (j <= a && p - n == j) v = tk[j];
@@ -5379,7 +5381,7 @@ __device__ void main_control(int mode, int last, int T, const int * tgt, bool pe
         for (int i = 0; i < MAXD; i++)
             if (i < nout) {
                 const int v = mode == MODE_DECODE && i < a ? tk[i + 1 < MAXD ? i + 1 : 0] : bonus; // out[i]
-                if (cB.pcnt[v] < 0xffff) cB.pcnt[v]++;
+                if ((unsigned) v < (unsigned) VOCAB && cB.pcnt[v] < 0xffff) cB.pcnt[v]++; // (v < 0: err[0])
             }
     }
 }
