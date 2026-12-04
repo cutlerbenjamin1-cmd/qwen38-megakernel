@@ -258,6 +258,53 @@ __device__ __forceinline__ void k5_wait() {
     __syncthreads();
 }
 
+// gsync with a dry pass (main_forward, at the barriers before the wv phases): the same arrival (stamp, release-add) and
+// wait (acquire poll, block 0's stamp, closing barrier), and in between, in the first R blocks to arrive (rank from the
+// add, an atom here; never block 0, whose wake-up time is the phase boundary in the stamps) while the barrier is still
+// open, dry() = the next phase's prologue + fill without its prefetches and global stores (its code is then cached when
+// the phase starts). The first poll load is issued right behind the atom, as gsync's behind its red, so the last
+// arriver waits no longer; the decision is broadcast by bar.red.or. The dry pass arrives nowhere (as k5_arrive /
+// k5_wait: one arrival per wait). R per site from the arrival spread (the early arrivers' slack must cover a dry fill,
+// ~2-4 us): 16 blocks, twice that at dn_core (its blocks without a head arrive ~13 us early), 1.5 x at ffn_down.
+// Thread 0 keeps nothing across the dry pass's calls (one %ctaid read for both uses, the dry path polls afresh): a
+// value merged across them goes to a stack slot, and its reload would sit on the barrier's release path.
+template <class F>
+__device__ __forceinline__ void gsync_dry(int tag, unsigned R, F && dry) {
+    __syncthreads();
+    unsigned v = 0;
+    int go = 0;
+    if (threadIdx.x == 0) {
+        const unsigned b = ctaid_x(), k = s_bar_k + 1;
+        s_bar_k = k;
+        unsigned long long * const prof = cB.prof;
+        if (prof && k < 1024) prof[4096 + k * 128 + b] = gtimer();
+        unsigned * const bar = cB.bar;
+        const unsigned e = MK_EPOCH(k * gridDim.x);
+        unsigned old;
+        asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(bar) : "memory");
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(bar) : "memory");
+        go = MK_BAR_LT(v, e) && old - (e - gridDim.x) < R && b != 0;
+    }
+    if (__syncthreads_or(go)) {
+        dry();
+        if (threadIdx.x == 0) {
+            const unsigned e = MK_EPOCH(s_bar_k * gridDim.x);
+            const unsigned * const bar = cB.bar;
+            unsigned w;
+            do {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(w) : "l"(bar) : "memory");
+            } while (MK_BAR_LT(w, e));
+        }
+    } else if (threadIdx.x == 0) { // (block 0 always comes here: its wake-up stamp)
+        const unsigned k = s_bar_k, e = MK_EPOCH(k * gridDim.x);
+        const unsigned * const bar = cB.bar;
+        while (MK_BAR_LT(v, e)) asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(bar) : "memory");
+        unsigned long long * const prof = cB.prof;
+        if (prof && k < 2048 && ctaid_x() == 0) prof[k] = (gtimer() << 8) | (unsigned long long) tag;
+    }
+    __syncthreads();
+}
+
 // profiling: timestamp the end of a phase's activation fill (block 0)
 __device__ __forceinline__ void mark_fill() {
     if (cB.prof && blockIdx.x == 0 && threadIdx.x == 0 && s_bar_k + 1 < 2048) cB.prof[2048 + s_bar_k + 1] = gtimer();
@@ -5495,6 +5542,24 @@ __device__ __forceinline__ void main_lm_lp(const Launch & P, uint8_t * sm, unsig
     gsync(epoch, PH_LMHEAD);
 }
 
+// main_forward's dry passes (gsync_dry): the wrapper and layer of the real call after the barrier, dry (prologue +
+// fill). dry_proj_top: layer L's attention / delta-net input projections (none: L = NL)
+template <int T>
+__device__ __forceinline__ void dry_proj_top(int L) {
+    if (L >= NL) return;
+    const LayerW & W = cW.L[L];
+    if (W.attn) {
+        if (T > 5 || W.q.fm || W.k.fm || W.v.fm) attn_proj_wv<T>(L, L / 4, ml_n(), true, true);
+    } else if (T > 5 || W.qkv.fm || W.gate.fm) {
+        dn_proj_wv<T>(L, ml_dl(), ml_n(), ml_dnc(), RowTab{}, true);
+    }
+}
+template <int T>
+__device__ __forceinline__ void dry_ffn_top() { // this layer's gate / up
+    const LayerW & W = ml_W();
+    if (T > 5 || W.fg.fm || W.fu.fm) ffn_gu_wv<T>(W, true, true);
+}
+
 template <int T>
 __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoch) {
     uint8_t * const sm = smem;
@@ -5518,13 +5583,16 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
             attn_core<T>(ml_W(), ml_L() / 4, ml_n(), sm);
             gsync(epoch, PH_ATTN_CORE);
             attn_combine<T>(ml_n(), 0, ml_L() / 4);
-            gsync(epoch, PH_ATTN_COMB);
+            gsync_dry(PH_ATTN_COMB, 16, [&] {
+                const LayerW & W = ml_W();
+                if (W.o.fm) resid_out_wv<T>(W.o, W.post_norm, true);
+            });
             {
                 const LayerW & W = ml_W();
                 if (W.o.fm) resid_out_wv<T>(W.o, W.post_norm);
                 else resid_dp<T, 6>(W.o, cB.qo, cB.x, true, W.post_norm, sm);
             }
-            gsync(epoch, PH_RESID_O);
+            gsync_dry(PH_RESID_O, 16, [&] { dry_ffn_top<T>(); });
         } else {
             {
                 const LayerW & W = ml_W();
@@ -5534,13 +5602,16 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
             }
             k5_arrive(epoch, PH_DN_PROJ); // split barrier: dn_core waits after its replay (k5_wait)
             dn_core<T>(ml_W(), ml_dl(), ml_n(), ml_dnc(), ml_ncommit(), sm);
-            gsync(epoch, PH_DN_CORE);
+            gsync_dry(PH_DN_CORE, 2 * 16, [&] { // (dn_core: the blocks without a head arrive ~13 us early)
+                const LayerW & W = ml_W();
+                if (W.sout.fm) resid_out_wv<T>(W.sout, W.post_norm, true);
+            });
             {
                 const LayerW & W = ml_W();
                 if (W.sout.fm) resid_out_wv<T>(W.sout, W.post_norm);
                 else resid_dp<T, 6>(W.sout, cB.qo, cB.x, true, W.post_norm, sm);
             }
-            gsync(epoch, PH_RESID_SOUT);
+            gsync_dry(PH_RESID_SOUT, 16, [&] { dry_ffn_top<T>(); });
             ml_next_dl();
         }
         // C1: no grid barrier between gate / up and ffn_down: each ffn_down chunk waits for its own gate / up tiles
@@ -5553,7 +5624,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         if (c1) {
             ffn_gu_wv<T>(ml_W(), true);
             resid_wv<T, true, FF>(ml_W().fd, cB.qa, ml_wnext(), 3);
-            gsync(epoch, PH_FFN_DOWN);
+            gsync_dry(PH_FFN_DOWN, 3 * 16 / 2, [&] { dry_proj_top<T>(ml_L() + 1); });
             continue;
         }
         {
@@ -5569,7 +5640,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
             else if (W.fd.fm) resid_wv<T, true, FF>(W.fd, cB.qa, ml_wnext(), 1);
             else resid_any<T, 17>(W.fd, cB.qa, cB.x, true, ml_wnext(), sm);
         }
-        gsync(epoch, PH_FFN_DOWN);
+        gsync_dry(PH_FFN_DOWN, 3 * 16 / 2, [&] { dry_proj_top<T>(ml_L() + 1); });
     }
     write_h_rows<T>(cB.x, cB.qn, cW.onorm, cB.h_hist, ml_n(), true, sm);
     if constexpr (T == MAXT && T > 5) { // (run_wide: the section below with the launch fields from s_mlp)

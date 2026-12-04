@@ -439,12 +439,56 @@ struct WvDeal {
 __constant__ WvDeal cDeal[MK_MAX_GRID];
 __device__ int g_deal_bad; // (k_deal_check: blocks whose entry differs)
 
+// wv_fill's mx4 table of a q6 fill (an FM Q6_K matrix in the phase), out of line: the other fills' straight path holds
+// no jump over it (each 256-B code block on that path is one fetch miss when the block's warps run it in step). Same
+// pointers as wv_fill's, the same items per thread and values (padding tokens t >= T read row T - 1 and select 0)
+template <int T, int US>
+__device__ __noinline__ void wv_fill_mx4() {
+    using C = WvCfg<T, false>;
+    constexpr int LDU = US + 2;
+    uint8_t * const sm = smem;
+    int4 * xa = reinterpret_cast<int4 *>(sm);
+    int4 * xb = xa + C::NTOKP * LDU;
+    uint2 * xm = reinterpret_cast<uint2 *>(xb + C::NTOKP * LDU);
+    float4 * md = reinterpret_cast<float4 *>(xm + T * LDU);
+    float2 * mx = reinterpret_cast<float2 *>(md + US * C::NG * 4);
+    float4 * const mx4 = reinterpret_cast<float4 *>(mx + US * C::NG * 4);
+#pragma unroll 1
+    for (int i = threadIdx.x; i < US * C::NG * 4; i += NT) { // tokens 8 n + 2 tq + {0, 1}, chunks 0 / 1
+        const int j = i / (C::NG * 4), n = (i / 4) % C::NG, tq = i & 3;
+        const int ub = j - (j & 7) + 2 * ((j & 7) >> 1), part = j & 1;
+        int qv[2][2];
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int t = 8 * n + 2 * tq + k;
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                const short qr = reinterpret_cast<const short *>(&xm[(t < T ? t : T - 1) * LDU + ub + c].y)[part];
+                qv[k][c] = t < T ? qr : 0;
+            }
+        }
+        mx4[i] = make_float4(__int_as_float(WV_MAGIC - 32 * qv[0][0]), __int_as_float(WV_MAGIC - 32 * qv[1][0]),
+                             __int_as_float(WV_MAGIC - 32 * qv[0][1]), __int_as_float(WV_MAGIC - 32 * qv[1][1]));
+    }
+}
+// block 0's fill stamp (mark_fill), out of line: its prof load and store leave the fills' path
+__device__ __noinline__ void mark_fill_ool() { mark_fill(); }
+// cp_async16 with PTX's ignore-src operand: ign = the source is not read and zeros land at smem_dst (a dry fill's
+// copies); ign false is the plain copy
+__device__ __forceinline__ void cp_async16_ign(void * smem_dst, const void * gsrc, bool ign) {
+    const unsigned d = (unsigned) __cvta_generic_to_shared(smem_dst);
+    asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %2, 0;\n\tcp.async.cg.shared.global [%0], [%1], 16, p;\n\t}" ::"r"(d), "l"(gsrc),
+                 "r"((int) ign)
+                 : "memory");
+}
 // Fill units [u0, u0 + US) of T activation rows. norm: s_rs[t] = the RMS-norm scale of row t (as fill_xs).
 // (The dp4a view of the same units, token stride US + 2 for rows_* with XP = 2: wv_sx.)
 // min2: mx = the MIN 2 accumulator inputs (bits of MAGIC - 32 qsum) instead of dx qsum (the matrix is an offset type)
 // q6 (q32 fills): also the per-chunk qsum table mx4 of the FM Q6_K tiles' m16n8k16 form
+// dry (the wrappers' dry passes, gsync_dry): the copies read nothing and land zeros, which the real fill overwrites;
+// the ssq loads stay (a zero sum would send the norm's division to its slow path)
 template <int T, bool X16, int US>
-__device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool min2 = false, bool q6 = false) {
+__device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool min2 = false, bool q6 = false, bool dry = false) {
     using C = WvCfg<T, X16>;
     constexpr int LDU = US + 2;
     static_assert(wv_smem<US, T, X16>() <= SM_MISC, "wv activations");
@@ -466,7 +510,7 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
 #pragma unroll 1
     for (int i = tid; i < T * US / 2; i += NT) {
         const int t = 2 * i / US, u = 2 * i - t * US;
-        cp_async16(xm + t * LDU + u, q.meta + (t * q.U + u0 + u));
+        cp_async16_ign(xm + t * LDU + u, q.meta + (t * q.U + u0 + u), dry);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     // (int unit index, widened once per address: a size_t sum keeps a sign word live that resid_wv spills at its register
@@ -474,8 +518,8 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
 #pragma unroll 1
     for (int i = tid; i < T * US; i += NT) {
         const int t = i / US, u = i - t * US, gi = t * q.U + u0 + u;
-        cp_async16(xa + t * LDU + u, q.xa + (size_t) gi * 16);
-        cp_async16(xb + t * LDU + u, q.xb + (size_t) gi * 16);
+        cp_async16_ign(xa + t * LDU + u, q.xa + (size_t) gi * 16, dry);
+        cp_async16_ign(xb + t * LDU + u, q.xb + (size_t) gi * 16, dry);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     float * s_rs = misc(sm);
@@ -493,6 +537,9 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
     asm volatile("cp.async.wait_group 1;" ::: "memory"); // (the meta group; xa / xb are not read before the wait_all below)
     __syncthreads();
     // md / mx from the staged meta (no second global round trip)
+    // (unroll 1: 1-3 items per thread, so an unrolled body would never run, yet it would sit between the loop and its
+    // exit, which every warp would then reach by a jump to a cold line)
+#pragma unroll 1
     for (int i = tid; i < US * C::NG * 4; i += NT) {
         const int j = i / (C::NG * 4), n = (i / 4) % C::NG, tq = i & 3;
         const int ub = j - (j & 7) + 2 * ((j & 7) >> 1), part = j & 1; // chunk-local unit of the 64-group (hh = 0)
@@ -507,16 +554,15 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
             } else {
                 t = 8 * n + 2 * tq + k;
             }
-            float dx = 0.f;
-            int qs = 0;
-            if (t < T) {
-                const uint2 m0 = xm[t * LDU + ub + (hh < 0 ? 0 : hh)];
-                const uint2 m1 = xm[t * LDU + ub + 1];
-                const int sh = 16 * part; // (shifts: a runtime index into &m0 / &m1 would put them in local memory)
-                dx = __half2float(__ushort_as_half((unsigned short) (m0.x >> sh)));
-                const int q0 = (short) (m0.y >> sh), q1 = (short) (m1.y >> sh);
-                qs = hh < 0 ? q0 + q1 : q0;
-            }
+            // (padding tokens t >= T read row T - 1's meta and select 0: no divergent region in the loop body)
+            const int tr = t < T ? t : T - 1;
+            const uint2 m0 = xm[tr * LDU + ub + (hh < 0 ? 0 : hh)];
+            const uint2 m1 = xm[tr * LDU + ub + 1];
+            const int sh = 16 * part; // (shifts: a runtime index into &m0 / &m1 would put them in local memory)
+            const float dr = __half2float(__ushort_as_half((unsigned short) (m0.x >> sh)));
+            const int q0 = (short) (m0.y >> sh), q1 = (short) (m1.y >> sh);
+            const float dx = t < T ? dr : 0.f;
+            const int qs = t < T ? (hh < 0 ? q0 + q1 : q0) : 0;
             v[2 * k] = dx;
             v[2 * k + 1] = -WV_FMAGIC * dx;
             (k ? x2.y : x2.x) = min2 ? __int_as_float(WV_MAGIC - 32 * qs) : dx * (float) qs;
@@ -525,23 +571,12 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
         mx[i] = x2;
     }
     float4 * const mx4 = reinterpret_cast<float4 *>(mx + US * C::NG * 4);
-    if (!X16 && q6)
-        for (int i = tid; i < US * C::NG * 4; i += NT) { // tokens 8 n + 2 tq + {0, 1} (the non-split md's), chunks 0 / 1
-            const int j = i / (C::NG * 4), n = (i / 4) % C::NG, tq = i & 3;
-            const int ub = j - (j & 7) + 2 * ((j & 7) >> 1), part = j & 1;
-            int qv[2][2];
-#pragma unroll
-            for (int k = 0; k < 2; k++) {
-                const int t = 8 * n + 2 * tq + k;
-#pragma unroll
-                for (int c = 0; c < 2; c++) qv[k][c] = t < T ? reinterpret_cast<const short *>(&xm[t * LDU + ub + c].y)[part] : 0;
-            }
-            mx4[i] = make_float4(__int_as_float(WV_MAGIC - 32 * qv[0][0]), __int_as_float(WV_MAGIC - 32 * qv[1][0]),
-                                 __int_as_float(WV_MAGIC - 32 * qv[0][1]), __int_as_float(WV_MAGIC - 32 * qv[1][1]));
-        }
+    // the q6 fills' mx4 table, out of line (published with md / mx by the barrier below)
+    if constexpr (!X16)
+        if (q6) wv_fill_mx4<T, US>();
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
-    mark_fill();
+    if (tid == 0 && blockIdx.x == 0) mark_fill_ool(); // (block 0's fill stamp, out of line)
     return WvXS{reinterpret_cast<const int8_t *>(xa), reinterpret_cast<const int8_t *>(xb), LDU * 16, md, mx, mx4};
 }
 
@@ -802,22 +837,34 @@ __host__ __device__ constexpr int wv_ubytes(int t) {
                       : 16 * (t == T_Q5K ? 176 : t == T_IQ4X ? 136 : t == T_Q8_0 ? 256 : t == T_Q3K || t == T_IQ3S ? Q3_BLK : 144);
 }
 __device__ __forceinline__ void pf_l2n(const void * p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
+#if !MK_L2_TUNE
+// wv_ubytes(t) for every type id t < 32 (one LDC at the phase tops instead of a compare-and-branch tree)
+static_assert(T_IQ4X < 32 && T_Q6K < 32 && T_IQ3S < 32, "c_wv_ub: type ids");
+__constant__ int c_wv_ub[32] = {
+    wv_ubytes(0),  wv_ubytes(1),  wv_ubytes(2),  wv_ubytes(3),  wv_ubytes(4),  wv_ubytes(5),  wv_ubytes(6),  wv_ubytes(7),
+    wv_ubytes(8),  wv_ubytes(9),  wv_ubytes(10), wv_ubytes(11), wv_ubytes(12), wv_ubytes(13), wv_ubytes(14), wv_ubytes(15),
+    wv_ubytes(16), wv_ubytes(17), wv_ubytes(18), wv_ubytes(19), wv_ubytes(20), wv_ubytes(21), wv_ubytes(22), wv_ubytes(23),
+    wv_ubytes(24), wv_ubytes(25), wv_ubytes(26), wv_ubytes(27), wv_ubytes(28), wv_ubytes(29), wv_ubytes(30), wv_ubytes(31)};
+#endif
 // Phase top: the warp's first weight unit (tile, sb) of m to L2, one 128-B line per lane (the whole unit, <= 32 lines),
 // issued before the activation fill, which reads only L2-resident activations: else DRAM idles through it (~2.5-7 us at
 // T8, ~12 us at T16) and the weight stream starts cold after it. ~3-4 MB per phase (one unit per warp; normal priority:
 // the weight loads' evict_first lines go first). part / nparts: that share of the unit only (attn_kv_rh's row halves).
 // Addresses stay inside the tile's own units. MK_L2_TUNE builds: cL2.top units at every top instead.
 __device__ __forceinline__ void wv_pf_unit(const Mat & m, int tile, int sb, int part = 0, int nparts = 1) {
+#if MK_L2_TUNE
     const int lane = threadIdx.x & 31, ub = wv_ubytes(m.type), pb = ub / nparts;
     if (128 * lane >= pb) return;
     const size_t nsb = (size_t) (m.K >> 8), off = ((size_t) tile * nsb + sb) * ub + part * pb + 128 * lane;
-#if MK_L2_TUNE
     for (int u = 0; u < cL2.top; u++) { // (u > 0: the units after it; the tile's own)
         const size_t o = off + (size_t) u * ub;
         if (o < ((size_t) tile + 1) * nsb * ub) pf_l2n(m.w + o);
     }
 #else
-    if (off < ((size_t) tile + 1) * nsb * ub) pf_l2n(m.w + off);
+    // (every lane computes the address; one predicated prefetch, so no divergent region at the phase top)
+    const int lane = threadIdx.x & 31, ub = c_wv_ub[m.type & 31], pb = ub / nparts;
+    const size_t nsb = (size_t) (m.K >> 8), off = ((size_t) tile * nsb + sb) * ub + part * pb + 128 * lane;
+    if ((128 * lane < pb) & (off < ((size_t) tile + 1) * nsb * ub)) pf_l2n(m.w + off);
 #endif
 }
 
@@ -908,6 +955,9 @@ __device__ __forceinline__ bool dn_tile(int p, int nt_q, int & lt) {
 // n / dn_c) across their tile calls and rebuild W, the dealing range (cDeal) and the derived counts after each call, so
 // ptxas has no loop state to park in stack slots (exact: integer bookkeeping only). Callers pass L (W == cW.L[L] at
 // every call site)
+// dry (dn_proj_wv / attn_proj_wv / ffn_gu_wv, resid_wv's role bit 2): main_forward's dry passes (gsync_dry), the
+// prologue and the fill only: no prefetch, no global store; the fill writes only this block's shared memory, which the
+// real call's fill rewrites before its barriers publish it
 
 // delta-net input projections: alpha / beta (fp32 path, as dn_proj), qkv -> conv ring and z (wv tiles, or dp4a pairs
 // for a hybrid-type matrix)
@@ -915,13 +965,13 @@ __device__ __forceinline__ bool dn_tile(int p, int nt_q, int & lt) {
 // each row its lane, the conv-ring rows are looked up at the start (s_cvp); orphan rows (past the lanes) are not stored.
 // No L2 warm-up of dn_core's inputs (they are per lane). Every matrix of the phase must be in the wv layout (host check).
 template <int T, bool BAT = false>
-__device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab rt = RowTab{}) {
+__device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab rt = RowTab{}, bool dry = false) {
     const LayerW & W = cW.L[li];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nt_q = W.qkv.fm && W.gate.fm ? -1 : W.qkv.fm ? QKV / 16 : 0; // (dn_tile)
     const int ntile = (W.qkv.fm ? QKV / 16 : 0) + (W.gate.fm ? VD / 16 : 0);
     const int t0 = ntile * blockIdx.x / gridDim.x, t1 = ntile * (blockIdx.x + 1) / gridDim.x;
-    if (t0 + (NW - 1 - warp) < t1) { // (the warp's first tile, below)
+    if (!dry && t0 + (NW - 1 - warp) < t1) { // (the warp's first tile, below; a dry pass prefetches nothing)
         int lt;
         const bool isq = dn_tile(t0 + (NW - 1 - warp), nt_q, lt);
         wv_pf_unit(isq ? W.qkv : W.gate, lt, 0);
@@ -942,7 +992,8 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
         }
         // (published by wv_fill's barrier)
     }
-    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.qkv.type == T_Q6K || W.gate.type == T_Q6K);
+    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.qkv.type == T_Q6K || W.gate.type == T_Q6K, dry);
+    if (dry) return; // (a dry pass ends here: its fill wrote only shared memory, which the real fill rewrites)
     const float * s_rs = misc(nullptr);
     float * conv = cB.conv + (size_t) dl * CONV_RING * QKV;
     const int n_ab = AB_SPLIT * 2 * NVH;
@@ -1002,10 +1053,12 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
         for (int t = 0; t < T; t++) acc[t] = wsum(acc[t]) * s_rs[t];
         store_lane_t<T>(cB.ab + ch * RMAX * 2 * NVH, 2 * NVH, row, acc);
     }
+    if (!W.qkv.fm || !W.gate.fm) { // (one jump over both hybrid calls in the all-wv layers)
     if (!W.qkv.fm) gemv_pairs_dp<T, 5>(W.qkv, n_ab, n_ab + QKV / 2, PairOut{conv, QKV, n});
     if (!W.gate.fm) { // (lo from W, not carried across the call above: that costs a spill store per warp and layer)
         const int lo = n_ab + (W.qkv.fm ? 0 : QKV / 2);
         gemv_pairs_dp<T, 5>(W.gate, lo, lo + VD / 2, PairOut{cB.z, VD, -1});
+    }
     }
     // (the lane read afresh after the tile call, tid_x: its ring rows / offsets hoisted before the loop have no register
     // to live in across the tile functions and spill)
@@ -1106,7 +1159,7 @@ __device__ __noinline__ void attn_kv_rh(const Mat m, int w, int lt, int rh, cons
 // attention q / k / v projections (wv tiles of the wv-layout matrices, dp4a pairs of the hybrid's)
 // pf false (batched launches): no L2 warm-up of attn_core's inputs (they are per lane)
 template <int T>
-__device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = true) {
+__device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = true, bool dry = false) {
     const LayerW & W = cW.L[li];
     const int warp = threadIdx.x >> 5;
     const int nq = W.q.fm ? QG / 16 : 0, nk = W.k.fm ? KVD / 16 : 0, nv = W.v.fm ? KVD / 16 : 0;
@@ -1117,14 +1170,17 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
     const int sk = W.k.type == T_Q8_0 ? ks : 1, sv = W.v.type == T_Q8_0 ? ks : 1;
     const int nkk = nk * sk, ni = nq + nkk + nv * sv;
     const int i0 = blockIdx.x + gridDim.x * (NW - 1 - warp), i1 = ni;
-    if (i0 < i1) { // (the warp's first item, below)
+    if (!dry && i0 < i1) { // (the warp's first item, below; a dry pass prefetches nothing)
         const int w = i0 < nq ? 0 : i0 < nq + nkk ? 1 : 2;
         const int j = i0 - (w == 0 ? 0 : w == 1 ? nq : nq + nkk), ns = w == 0 ? 1 : w == 1 ? sk : sv;
         wv_pf_unit(w == 0 ? W.q : w == 1 ? W.k : W.v, j / ns, 0, j - j / ns * ns, ns);
     }
-    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.q.type == T_Q6K || W.k.type == T_Q6K || W.v.type == T_Q6K);
+    const WvXS xs =
+        wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.q.type == T_Q6K || W.k.type == T_Q6K || W.v.type == T_Q6K, dry);
+    if (dry) return; // (as dn_proj_wv's)
     const float * s_rs = misc(nullptr);
     int lo = 0;
+    if (!W.q.fm || !W.k.fm || !W.v.fm) { // (one jump over the three hybrid calls in the all-wv layers)
     if (!W.q.fm) {
         gemv_pairs_dp<T, 5>(W.q, lo, lo + QG / 2, PairOut{cB.qbuf, QG, -1});
         lo += QG / 2;
@@ -1134,6 +1190,7 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
         lo += KVD / 2;
     }
     if (!W.v.fm) gemv_pairs_dp<T, 5>(W.v, lo, lo + KVD / 2, PairOut{cB.vbuf, KVD, -1});
+    }
     // Across the tile calls only the loop word lw = it | layer << 12 | slot << 19 | pf << 24 (and n); W and the item
     // counts are rebuilt from it after each call (as dn_proj_wv)
     static_assert(QG / 16 + 4 * (KVD / 16) + MK_MAX_GRID * NW <= 4096 && NLA <= 128 && N_ATT_SLOTS <= 32, "attn_proj_wv's loop word");
@@ -1278,20 +1335,23 @@ __device__ __forceinline__ void c1_arrive_mine() {
 // Registers: the tile functions (wv_tile, rows16) leave few registers untouched, so the loop
 // keeps just j, t1, W and the flags across its calls; the lane and the chunk are read afresh after them (tid_x, c1_arrive_mine)
 template <int T>
-__device__ __noinline__ void ffn_gu_wv(const LayerW & W, bool c1 = false) {
+__device__ __noinline__ void ffn_gu_wv(const LayerW & W, bool c1 = false, bool dry = false) {
     const int warp = threadIdx.x >> 5;
     constexpr int NJ = FF / 16;
     const unsigned dw = c1 ? cDeal[blockIdx.x].c1 : cDeal[blockIdx.x].ff;
     const int t0 = dw & 0xffffu, t1 = dw >> 16;
     const bool gw = W.fg.fm, uw = W.fu.fm;
-    if (t0 + (NW - 1 - warp) < t1 && (gw || uw)) wv_pf_unit(gw ? W.fg : W.fu, t0 + (NW - 1 - warp), 0); // (its first pair)
-    // the loop's state in one word, j | t1 << 12 | gw << 24 | uw << 25 | c1 << 26, made opaque here: W and st are all that
-    // crosses the fill (its norm's division call) and the tile calls (unpacked, W.fg.fm and t1 go to stack slots)
+    // (its first pair; a dry pass prefetches nothing)
+    if (!dry && t0 + (NW - 1 - warp) < t1 && (gw || uw)) wv_pf_unit(gw ? W.fg : W.fu, t0 + (NW - 1 - warp), 0);
+    // the loop's state in one word, j | t1 << 12 | gw << 24 | uw << 25 | c1 << 26 | dry << 27, made opaque here: W and
+    // st are all that crosses the fill (its norm's division call) and the tile calls (unpacked, W.fg.fm and t1 go to
+    // stack slots); dry rides in st, not as one more live value across the fill
     static_assert(NJ + NW < 4096, "ffn_gu_wv's loop word");
     unsigned st = (unsigned) (t0 + (NW - 1 - warp)) | (unsigned) t1 << 12 | (unsigned) gw << 24 | (unsigned) uw << 25 |
-                  (unsigned) c1 << 26;
+                  (unsigned) c1 << 26 | (unsigned) dry << 27;
     asm volatile("" : "+r"(st));
-    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.fg.type == T_Q6K || W.fu.type == T_Q6K);
+    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.fg.type == T_Q6K || W.fu.type == T_Q6K, st >> 27 & 1u);
+    if (st >> 27 & 1u) return; // (as dn_proj_wv's)
     const float * s_rs = misc(nullptr);
     for (; (int) (st & 0xfffu) < (int) (st >> 12 & 0xfffu); st += NW) {
         const int j = st & 0xfffu;
@@ -1390,13 +1450,16 @@ __device__ __noinline__ void resid_wv(const Mat & Wm, const QBuf & in, const flo
     static_assert(NSB % WV_S == 0, "split-K chunks of whole super-blocks");
     using C = WvCfg<T, X16>;
     const int warp = threadIdx.x >> 5;
-    if (threadIdx.x < 4 && blockIdx.x + threadIdx.x * gridDim.x < D / 32) pf_l2(wnext + 32 * (blockIdx.x + threadIdx.x * gridDim.x));
+    // (role bit 2: a dry pass, fill only: no prefetch, no C1 wait, nothing after the fill)
+    if (!(role & 4) && threadIdx.x < 4 && blockIdx.x + threadIdx.x * gridDim.x < D / 32)
+        pf_l2(wnext + 32 * (blockIdx.x + threadIdx.x * gridDim.x));
     const int kc = cDeal[blockIdx.x].kc;
     const unsigned dw = cDeal[blockIdx.x].rt;
     const int t0 = dw & 0xffffu, t1 = dw >> 16;
-    if (t0 + (NW - 1 - warp) < t1) wv_pf_unit(Wm, t0 + (NW - 1 - warp), CH * kc); // (its first tile; during the C1 wait)
+    if (!(role & 4) && t0 + (NW - 1 - warp) < t1) wv_pf_unit(Wm, t0 + (NW - 1 - warp), CH * kc); // (its first tile)
     if (role & 2) c1_wait(kc); // (C1: ffn_down after ffn_gu_wv's c1 dealing, no grid barrier: this chunk's tiles of in)
-    const WvXS xs = wv_fill<T, X16, US>(in, US * kc, false, X16 && wv_min2(Wm.type), !X16 && Wm.type == T_Q6K);
+    const WvXS xs = wv_fill<T, X16, US>(in, US * kc, false, X16 && wv_min2(Wm.type), !X16 && Wm.type == T_Q6K, role & 4);
+    if (role & 4) return; // (as dn_proj_wv's)
     unsigned * cnt = cB.wvcnt + (role & 1) * (D / 32); // (role bit 1: the C1 wait above)
     float * x = cB.x;
     for (int tile = t0 + (NW - 1 - warp); tile < t1; tile += NW) {
@@ -1434,10 +1497,10 @@ __device__ __noinline__ void resid_wv(const Mat & Wm, const QBuf & in, const flo
 }
 
 // out / ssm_out (K = VD) in the wv layout, residual add into x, re-quantised for the next normed consumer (role 0).
-// (The offset types' out / ssm_out stay on dp4a resid32.)
+// (The offset types' out / ssm_out stay on dp4a resid32.) dry: resid_wv's dry pass (role bit 2)
 template <int T>
-__device__ __forceinline__ void resid_out_wv(const Mat & Wm, const float * wnext) {
-    resid_wv<T, false, VD>(Wm, cB.qo, wnext, 0);
+__device__ __forceinline__ void resid_out_wv(const Mat & Wm, const float * wnext, bool dry = false) {
+    resid_wv<T, false, VD>(Wm, cB.qo, wnext, dry ? 4 : 0);
 }
 
 #if MK_PAR_WIDE
