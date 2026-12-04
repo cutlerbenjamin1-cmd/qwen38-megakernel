@@ -1054,11 +1054,12 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
         store_lane_t<T>(cB.ab + ch * RMAX * 2 * NVH, 2 * NVH, row, acc);
     }
     if (!W.qkv.fm || !W.gate.fm) { // (one jump over both hybrid calls in the all-wv layers)
-    if (!W.qkv.fm) gemv_pairs_dp<T, 5>(W.qkv, n_ab, n_ab + QKV / 2, PairOut{conv, QKV, n});
-    if (!W.gate.fm) { // (lo from W, not carried across the call above: that costs a spill store per warp and layer)
-        const int lo = n_ab + (W.qkv.fm ? 0 : QKV / 2);
-        gemv_pairs_dp<T, 5>(W.gate, lo, lo + VD / 2, PairOut{cB.z, VD, -1});
-    }
+        if (!W.qkv.fm) gemv_pairs_dp<T, 5>(W.qkv, n_ab, n_ab + QKV / 2, PairOut{conv, QKV, n});
+        // (lo from W, not carried across the call above: that costs a spill store per warp and layer)
+        if (!W.gate.fm) {
+            const int lo = n_ab + (W.qkv.fm ? 0 : QKV / 2);
+            gemv_pairs_dp<T, 5>(W.gate, lo, lo + VD / 2, PairOut{cB.z, VD, -1});
+        }
     }
     // (the lane read afresh after the tile call, tid_x: its ring rows / offsets hoisted before the loop have no register
     // to live in across the tile functions and spill)
@@ -1181,15 +1182,15 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
     const float * s_rs = misc(nullptr);
     int lo = 0;
     if (!W.q.fm || !W.k.fm || !W.v.fm) { // (one jump over the three hybrid calls in the all-wv layers)
-    if (!W.q.fm) {
-        gemv_pairs_dp<T, 5>(W.q, lo, lo + QG / 2, PairOut{cB.qbuf, QG, -1});
-        lo += QG / 2;
-    }
-    if (!W.k.fm) {
-        gemv_pairs_dp<T, 5>(W.k, lo, lo + KVD / 2, PairOut{cB.kbuf, KVD, -1});
-        lo += KVD / 2;
-    }
-    if (!W.v.fm) gemv_pairs_dp<T, 5>(W.v, lo, lo + KVD / 2, PairOut{cB.vbuf, KVD, -1});
+        if (!W.q.fm) {
+            gemv_pairs_dp<T, 5>(W.q, lo, lo + QG / 2, PairOut{cB.qbuf, QG, -1});
+            lo += QG / 2;
+        }
+        if (!W.k.fm) {
+            gemv_pairs_dp<T, 5>(W.k, lo, lo + KVD / 2, PairOut{cB.kbuf, KVD, -1});
+            lo += KVD / 2;
+        }
+        if (!W.v.fm) gemv_pairs_dp<T, 5>(W.v, lo, lo + KVD / 2, PairOut{cB.vbuf, KVD, -1});
     }
     // Across the tile calls only the loop word lw = it | layer << 12 | slot << 19 | pf << 24 (and n); W and the item
     // counts are rebuilt from it after each call (as dn_proj_wv)
