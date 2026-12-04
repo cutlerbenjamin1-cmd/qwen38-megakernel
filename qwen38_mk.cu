@@ -1846,6 +1846,9 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
             s_gb[2 * e] = __ldcg(slot + KVGB_G + h);
             s_gb[2 * e + 1] = __ldcg(slot + KVGB_B + h);
         }
+        // (np 128 <= 896: at most 2 iterations per thread, an unrolled body would never run; the same for the two loops
+        // below, and every warp would jump over it to a cold line)
+#pragma unroll 1
         for (int i = tid; i < np * 128; i += NT) { // replayed k / v
             const int e = i >> 7, c = i & 127;
             const float * slot = ring + (size_t) ((dn_c + e) % KV_RING) * KVGB;
@@ -1882,6 +1885,7 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
     }
 
     // l2-normalise q and k of the new tokens (warp 2t: q of token t, warp 2t+1: k), copy v
+#pragma unroll 1
     for (int w = warp; w < 2 * T; w += NW) {
         const int t = w >> 1, isk = w & 1;
         const float4 v = *reinterpret_cast<const float4 *>(s_raw + t * 384 + isk * 128 + lane * 4);
@@ -1898,6 +1902,7 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
 
     // save the new tokens' (k, v, g, beta) for a possible replay next cycle: float4 copies (16-byte aligned: KVGB and
     // its offsets are multiples of 4 floats), as this one-shot code runs from a cold instruction cache
+#pragma unroll 1
     for (int i = tid; i < T * 32; i += NT) {
         const int t = i >> 5, c4 = (i & 31) * 4;
         float * slot = ring + (size_t) ((n + t) % KV_RING) * KVGB;
@@ -3873,6 +3878,8 @@ __device__ __noinline__ void attn_core_ti(const LayerW & W, int slot, int n, int
 // attn_core_q8_t's and attn_core_t's for every format.
 constexpr int SM_ATTN_W48 = 48 * (256 + 8) * 2 + 6 * AQ_STG + 2 * 48 * AQ_LDS * 4 + 2 * 48 * (ATP + 8) * 2;
 static_assert(SM_ATTN_W48 + NW * 16 * 4 <= SM_TOTAL, "attn_core_w48 shared memory (+ the per-warp call scalars)");
+template <int T>
+__device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0 = 0);
 template <int T, bool MIX, bool I8 = false>
 __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n, int nw = -1, int b0 = 0) { // nw: first K / V row written; b0: att_rank
     uint8_t * const sm = smem;
@@ -3909,6 +3916,9 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
         const int rk = att_rank(b0), ni = NKV * nch;
         if (rk >= ni) {
             attn_idle_pf(W.o, rk - ni, (int) gridDim.x - ni);
+            // (attn_combine's items start at rank ni here: a block with some runs them dry while the attention runs, so
+            // their code is warm after the barrier)
+            if ((rk - ni) * 4 < NH * T) attn_combine<T>(n, 0, -1 - slot, b0);
             return;
         }
     }
@@ -4459,12 +4469,62 @@ __device__ __noinline__ void attn_core(const LayerW & W, int slot, int n, uint8_
     }
 }
 
+// attn_combine's rotated-V step (MK_KV "r" on V: the head's output rotated back, WHT, before the gate), out of line:
+// the other formats' warps step over a call instead of jumping over its ~170 instructions to a line nobody fetched
+__device__ __noinline__ float2 attn_comb_unrot(float * so, int grp, int wq, int d0, int d1, float2 y) {
+    const int lane = threadIdx.x & 31;
+    so[d0] = y.x;
+    so[d1] = y.y;
+    asm volatile("bar.sync %0, 128;" ::"r"(1 + grp) : "memory");
+    if (wq == 0) {
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) v[k] = so[8 * lane + k];
+        fwht256(v);
+#pragma unroll
+        for (int k = 0; k < 8; k++) so[8 * lane + k] = v[k];
+    }
+    asm volatile("bar.sync %0, 128;" ::"r"(1 + grp) : "memory");
+    return make_float2(so[d0], so[d1]);
+}
+// q32_store(q, t, j, v, 0.f, false) with its two stores under st (attn_combine's dry items: the same instructions)
+__device__ __forceinline__ void q32_store_if(const QBuf & q, int t, int j, float v, bool st) {
+    const int lane = threadIdx.x & 31;
+    const float amax = wmax(fabsf(v));
+    const float d = amax / 127.0f;
+    const int qi = amax == 0.0f ? 0 : (int) roundf(v / d);
+    const int b = j >> 3, p = (j >> 1) & 3, part = j & 1, hh = lane >> 4, byte = lane & 15;
+    const int gi = t * q.U + 8 * b + 2 * p + hh;
+    if (st) (part ? q.xb : q.xa)[gi * 16 + byte] = (int8_t) qi;
+    int qs = qi;
+    qs += __shfl_xor_sync(0xffffffffu, qs, 8);
+    qs += __shfl_xor_sync(0xffffffffu, qs, 4);
+    qs += __shfl_xor_sync(0xffffffffu, qs, 2);
+    qs += __shfl_xor_sync(0xffffffffu, qs, 1);
+    if (st && byte == 0) {
+        reinterpret_cast<__half *>(q.meta + gi)[part] = __float2half_rn(d);
+        reinterpret_cast<short *>(q.meta + gi)[2 + part] = (short) qs;
+    }
+}
+
 // combine split-K partials, apply sigmoid output gate, quantise for o_proj
 template <int T>
-__device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0 = 0) { // ws: the slot's window start (attn_core's partition); b0: att_rank
+__device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0) { // ws: the slot's window start (attn_core's partition); b0: att_rank
+    // T > 5: slot < 0 marks attn_core_w48's dry call (an idle block, before the barrier): the items' loads, shared
+    // memory staging and arithmetic without the global stores; the call after the barrier redoes all of it
+    bool dry = false;
+    if constexpr (T > 5)
+        if (slot < 0) {
+            dry = true;
+            slot = -1 - slot;
+        }
     const int L_ctx = n + T;
     int nch, CS;
     attn_dims_w(L_ctx, ws, nch, CS);
+    // T > 5 at attn_core_w48's idle-block contexts: the items go to the blocks after the attention's NKV nch items (a
+    // rotation of the grid as any b0: every item once, the same per-item arithmetic), the ones that ran them dry
+    if constexpr (T > 5)
+        if (slot < N_ATT_SLOTS - 1 && L_ctx <= MK_ATT_PF_CTX) b0 += NKV * nch;
     // Four items per block and round: group q = tid / 128 (warps 4 q .. 4 q + 3) runs items 4 rank + q, + 4 gridDim.x, ..,
     // its warp wq = warp % 4 the dims d0 = 32 wq + lane and d1 = d0 + 128 (units 8 h + wq, 8 h + wq + 4). NH T = 192 items
     // at T 8 fit one round of 82 blocks (two per block take a second round on 14 blocks: 9.2 us vs 6.1 at 40k, T8).
@@ -4496,6 +4556,7 @@ __device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0 = 0) {
         const float * const ppa = cB.apart + ((size_t) g * nch * AR + r) * 256 + 32 * wq; // chunk c: ppa[c AR 256]
         const float2 ml = lane < nch ? __ldcg(pml + (size_t) lane * AR) : make_float2(-INFINITY, 0.f);
         __syncwarp(); // (this warp's reads of the previous item's partials are done)
+#pragma unroll 1
         for (int j = lane; j < 16 * nch; j += 32) { // chunk j / 16, dims 32 wq + 128 (j / 8 % 2) + 4 (j % 8) .. + 3
             const int e = 128 * ((j >> 3) & 1) + 4 * (j & 7);
             cp_async16(sp + (j >> 4) * 256 + 32 * wq + e, ppa + (size_t) (j >> 4) * AR * 256 + e);
@@ -4514,24 +4575,13 @@ __device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0 = 0) {
         }
         float y0 = num0 / den, y1 = num1 / den;
         if (rotv) {
-            so[d0] = y0;
-            so[d1] = y1;
-            asm volatile("bar.sync %0, 128;" ::"r"(1 + grp) : "memory");
-            if (wq == 0) {
-                float v[8];
-#pragma unroll
-                for (int k = 0; k < 8; k++) v[k] = so[8 * lane + k];
-                fwht256(v);
-#pragma unroll
-                for (int k = 0; k < 8; k++) so[8 * lane + k] = v[k];
-            }
-            asm volatile("bar.sync %0, 128;" ::"r"(1 + grp) : "memory");
-            y0 = so[d0];
-            y1 = so[d1];
+            const float2 yr = attn_comb_unrot(so, grp, wq, d0, d1, make_float2(y0, y1));
+            y0 = yr.x;
+            y1 = yr.y;
         }
         const float o0 = y0 / (1.0f + expf(-gate0)), o1 = y1 / (1.0f + expf(-gate1));
-        q32_store(cB.qo, t, 8 * h + wq, o0, 0.f, false);
-        q32_store(cB.qo, t, 8 * h + wq + 4, o1, 0.f, false);
+        q32_store_if(cB.qo, t, 8 * h + wq, o0, !dry);
+        q32_store_if(cB.qo, t, 8 * h + wq + 4, o1, !dry);
     }
 }
 
@@ -5873,7 +5923,8 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
         embed_row_other(tok, se, erow);
     }
     float ae = 0.f;
-#pragma unroll
+    // (run once per pass from a cold instruction cache: one dequant body instead of D / NT copies)
+#pragma unroll 1
     for (int k = 0; k < D / NT; k++) { // (element e = tid + k NT, k ascending)
         const int e = tid + k * NT;
         const float v = eq4 ? dequant_q4k(erow, e) : se[e];
@@ -5962,6 +6013,8 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
     if (lgt) mtp_pf_head();
     gsync(epoch, PH_MTP_FFN_DOWN);
     if (lgt) {
+        // (it returns at once on every block but 0: the others skip the call into its cold entry)
+        if (ctaid_x() == 0)
         write_h_rows<R>(cB.xm, cB.qn, cW.shnorm, cB.hm, 0, false, sm);
         int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
         bool lastb;
