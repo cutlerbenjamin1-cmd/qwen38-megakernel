@@ -473,14 +473,6 @@ __device__ __noinline__ void wv_fill_mx4() {
 }
 // block 0's fill stamp (mark_fill), out of line: its prof load and store leave the fills' path
 __device__ __noinline__ void mark_fill_ool() { mark_fill(); }
-// cp_async16 with PTX's ignore-src operand: ign = the source is not read and zeros land at smem_dst (a dry fill's
-// copies); ign false is the plain copy
-__device__ __forceinline__ void cp_async16_ign(void * smem_dst, const void * gsrc, bool ign) {
-    const unsigned d = (unsigned) __cvta_generic_to_shared(smem_dst);
-    asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %2, 0;\n\tcp.async.cg.shared.global [%0], [%1], 16, p;\n\t}" ::"r"(d), "l"(gsrc),
-                 "r"((int) ign)
-                 : "memory");
-}
 // Fill units [u0, u0 + US) of T activation rows. norm: s_rs[t] = the RMS-norm scale of row t (as fill_xs).
 // (The dp4a view of the same units, token stride US + 2 for rows_* with XP = 2: wv_sx.)
 // min2: mx = the MIN 2 accumulator inputs (bits of MAGIC - 32 qsum) instead of dx qsum (the matrix is an offset type)
@@ -510,7 +502,7 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
 #pragma unroll 1
     for (int i = tid; i < T * US / 2; i += NT) {
         const int t = 2 * i / US, u = 2 * i - t * US;
-        cp_async16_ign(xm + t * LDU + u, q.meta + (t * q.U + u0 + u), dry);
+        cp_async16_z(xm + t * LDU + u, q.meta + (t * q.U + u0 + u), dry);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     // (int unit index, widened once per address: a size_t sum keeps a sign word live that resid_wv spills at its register
@@ -518,8 +510,8 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
 #pragma unroll 1
     for (int i = tid; i < T * US; i += NT) {
         const int t = i / US, u = i - t * US, gi = t * q.U + u0 + u;
-        cp_async16_ign(xa + t * LDU + u, q.xa + (size_t) gi * 16, dry);
-        cp_async16_ign(xb + t * LDU + u, q.xb + (size_t) gi * 16, dry);
+        cp_async16_z(xa + t * LDU + u, q.xa + (size_t) gi * 16, dry);
+        cp_async16_z(xb + t * LDU + u, q.xb + (size_t) gi * 16, dry);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     float * s_rs = misc(sm);
@@ -576,7 +568,7 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
         if (q6) wv_fill_mx4<T, US>();
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
-    if (tid == 0 && blockIdx.x == 0) mark_fill_ool(); // (block 0's fill stamp, out of line)
+    if (tid == 0 && blockIdx.x == 0) mark_fill_ool();
     return WvXS{reinterpret_cast<const int8_t *>(xa), reinterpret_cast<const int8_t *>(xb), LDU * 16, md, mx, mx4};
 }
 

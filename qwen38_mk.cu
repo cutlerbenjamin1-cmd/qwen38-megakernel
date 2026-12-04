@@ -463,22 +463,30 @@ __device__ __forceinline__ void cp_async16(void * smem_dst, const void * gsrc) {
     const unsigned d = (unsigned) __cvta_generic_to_shared(smem_dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d), "l"(gsrc) : "memory");
 }
+// cp_async16 with PTX's ignore-src operand: z = the source is not read and zeros land at smem_dst (a dry call's fill)
+__device__ __forceinline__ void cp_async16_z(void * smem_dst, const void * gsrc, bool z) {
+    const unsigned d = (unsigned) __cvta_generic_to_shared(smem_dst);
+    asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %2, 0;\n\t"
+                 "cp.async.cg.shared.global [%0], [%1], 16, p;\n\t}" ::"r"(d), "l"(gsrc), "r"((int) z)
+                 : "memory");
+}
 
 // Load T rows (starting at row t0) of a quantised activation buffer into shared memory with
 // async copies.  norm: s_rs[t] receives the RMS-norm scale of row t (from the producer's
 // per-block sums of squares); consumers apply it to their dot products, otherwise s_rs = 1.
+// z: the copies read nothing and land zeros (the MTP pass's dry calls)
 template <int T>
-__device__ void fill_xs(const QBuf & q, int t0, bool norm, const SX & s, float * s_rs) {
+__device__ void fill_xs(const QBuf & q, int t0, bool norm, const SX & s, float * s_rs, bool z = false) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int U = q.U;
     const int8_t * ga = q.xa + (size_t) t0 * U * 16;
     const int8_t * gb = q.xb + (size_t) t0 * U * 16;
     const uint2 * gm = q.meta + (size_t) t0 * U;
     for (int i = tid; i < T * U; i += NT) {
-        cp_async16(s.xa + i, ga + (size_t) i * 16);
-        cp_async16(s.xb + i, gb + (size_t) i * 16);
+        cp_async16_z(s.xa + i, ga + (size_t) i * 16, z);
+        cp_async16_z(s.xb + i, gb + (size_t) i * 16, z);
     }
-    for (int i = tid; i < T * U / 2; i += NT) cp_async16(s.xm + 2 * i, gm + 2 * i);
+    for (int i = tid; i < T * U / 2; i += NT) cp_async16_z(s.xm + 2 * i, gm + 2 * i, z);
     asm volatile("cp.async.commit_group;" ::: "memory");
     if (norm) { // normed consumers always read the K = D residual stream (U_D = 160 partial sums)
         if (warp < T) {
@@ -1333,7 +1341,12 @@ __device__ __noinline__ void resid32(const Mat W, const QBuf in, float * x, bool
         }
     } else {
         const SX sx = make_sx(sm, in.U);
-        fill_xs<T>(in, 0, false, sx, s_rs);
+        fill_xs<T>(in, 0, false, sx, s_rs, TYPE == T_Q4K && x == nullptr);
+        // (the MTP pass's dry call, mdry_resid: prologue + fill only. The test is a vote: a return on a plain argument
+        // test is not warp-uniform to ptxas, which then guards every later shuffle (BRA.DIV) and reconverges after each
+        // call site)
+        if constexpr (TYPE == T_Q4K)
+            if (__all_sync(0xffffffffu, x == nullptr)) return;
         for (int j = blockIdx.x; j < D / 32; j += gridDim.x) {
             PairT<T> p;
             float (&a)[2][T] = p.a;
@@ -2618,7 +2631,8 @@ __device__ __noinline__ void attn_proj(const LayerW & W, int slot, int n, uint8_
     const int lane = threadIdx.x & 31;
     (void) lane;
     const SX sx = make_sx(sm, U_D);
-    fill_xs<T>(cB.qn, 0, true, sx, misc(sm));
+    fill_xs<T>(cB.qn, 0, true, sx, misc(sm), slot < 0);
+    if (__all_sync(0xffffffffu, slot < 0)) return; // (the MTP pass's dry call: prologue + fill; a vote, as resid32's)
     const int nq = QG / 2, nk = KVD / 2;
     gemv_pairs_any<T, 5>(W.q, 0, nq, PairOut{cB.qbuf, QG, -1});
     gemv_pairs_any<T, 5>(W.k, nq, nq + nk, PairOut{cB.kbuf, KVD, -1});
@@ -4801,7 +4815,9 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     const int * ids = draft ? cW.draft_ids : nullptr;
     const SXH sxh = make_sxh();
     if constexpr (H16) fill_xs16(cB.qn, t0, sxh, m);
-    else fill_xs<TL>(cB.qn, t0, true, sx, m);
+    else fill_xs<TL>(cB.qn, t0, true, sx, m, LSE && s_tok == nullptr);
+    if constexpr (LSE) // (the MTP pass's dry call of the draft head: prologue + fill only; a vote, as resid32's)
+        if (__all_sync(0xffffffffu, s_tok == nullptr)) return false;
     float bv[TL];
     int bi[TL];
     if constexpr (!(H16 && TOPK)) { // (H16 TOPK: set up before its second pass; the lists are not live across the stream)
@@ -5965,6 +5981,37 @@ static_assert(SM_TOTAL + 192 + 4 * MS_N + 8 + 8 * (MAXD - 1) <= 99 * 1024, "mk_c
 
 // one MTP pass over R consecutive positions; rows read from ctl (catch-up: row0) or a draft row (draft_idx; dtok: its
 // token, read by mtp_tail, on the M0 blocks). The launch the drafts are for: s_mtp (mtp_tail).
+// mtp_pass's dry calls (gsync_dry's dry(): the first blocks to arrive at the barrier before an MTP GEMV run its
+// prologue + fill and return before its rows: no weight row, no global store, no global read for the copies; its
+// code is then cached when the phase starts). The arguments that make a call dry come from asm: a literal would let
+// the compiler specialise the callee.
+__device__ __forceinline__ int mdry_neg() {
+    int v = -1;
+    asm volatile("mov.b32 %0, %0;" : "+r"(v));
+    return v;
+}
+template <class P>
+__device__ __forceinline__ P * mdry_null() {
+    unsigned long long v = 0;
+    asm volatile("mov.b64 %0, %0;" : "+l"(v));
+    return reinterpret_cast<P *>(v);
+}
+// resid32 dry (x == nullptr): the Q4_K instance, the MTP block's type (another type: no dry pass)
+template <int R, int IT>
+__device__ __forceinline__ void mdry_resid(const Mat & W, const QBuf & in, bool add, const float * wnext) {
+    static_assert(R * 32 * IT <= SM_XU, "a dry resid32 returns after fill_xs (not in the K-half fills)");
+    if (W.type == T_Q4K) resid32<R, IT, T_Q4K>(W, in, mdry_null<float>(), add, wnext, smem);
+}
+// the draft head dry (s_tok == nullptr), the instance the pass calls (write_h_rows: block 0 only, which never runs dry)
+template <int R>
+__device__ __forceinline__ void mdry_head() {
+#if MK_SPEC_LOG
+    lm_head<1, true, false, true>(R - 1, true, smem, mdry_null<int>());
+#else
+    if (s_mtp[MS_SMP]) lm_head<1, true, false, true>(R - 1, true, smem, mdry_null<int>());
+    else lm_head<1, false, false, true>(R - 1, true, smem, mdry_null<int>());
+#endif
+}
 template <int R>
 __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int draft_idx, bool logits, unsigned & epoch) {
     uint8_t * const sm = smem;
@@ -5986,11 +6033,13 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
         const float * hsrc = draft_row ? cB.hm : (pos >= 1 ? cB.h_hist + (size_t) ((pos - 1) % H_RING) * D : nullptr);
         mtp_m0_block(r, s, tok, hsrc);
     }
-    gsync(epoch, PH_MTP_M0);
+    // (dry passes in the first 16 blocks to arrive where most blocks wait >= 4 us, here the 72 without an M0 unit; at
+    // eh's and ffn_down's barriers only the 4 blocks with one row item instead of two arrive early)
+    gsync_dry(PH_MTP_M0, 16, [&] { mdry_resid<R, 10>(cW.eh, cB.qe, false, cW.L[NL].attn_norm); });
     const LayerW & W = cW.L[NL];
     resid_any<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
     mtp_pf_q(W);
-    gsync(epoch, PH_MTP_EH);
+    gsync_dry(PH_MTP_EH, 4, [&] { attn_proj<R>(W, mdry_neg(), 0, sm); });
     attn_proj<R>(W, 16, s_mtp[MS_POS0], sm);
     gsync(epoch, PH_MTP_ATTN_PROJ);
     attn_core<R>(W, 16, s_mtp[MS_POS0], sm);
@@ -6000,103 +6049,108 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
         const int p0 = s_mtp[MS_POS0];
         attn_combine<R>(p0, mtp_ws(N_ATT_SLOTS - 1, p0), N_ATT_SLOTS - 1);
     }
-    gsync(epoch, PH_MTP_ATTN_COMB);
+    gsync_dry(PH_MTP_ATTN_COMB, 16, [&] { mdry_resid<R, 6>(W.o, cB.qo, true, W.post_norm); });
     resid_any<R, 6>(W.o, cB.qo, cB.xm, true, W.post_norm, sm);
     mtp_pf_gu(W);
     gsync(epoch, PH_MTP_RESID_O);
     ffn_gu<R>(W, sm);
     mtp_pf_resid(W.fd, 12);
-    gsync(epoch, PH_MTP_FFN_GU);
+    if constexpr (R * 32 * 17 <= SM_XU) // (R = 5's ffn_down fills K in halves: no dry pass)
+        gsync_dry(PH_MTP_FFN_GU, 16, [&] { mdry_resid<R, 17>(W.fd, cB.qa, true, cW.shnorm); });
+    else
+        gsync(epoch, PH_MTP_FFN_GU);
     resid_any<R, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
     // (read before the barrier: without logits this barrier ends the pass, and the next pass's thread 0 rewrites MS_LG)
     const bool lgt = s_mtp[MS_LG];
     if (lgt) mtp_pf_head();
-    gsync(epoch, PH_MTP_FFN_DOWN);
-    if (lgt) {
-        // (it returns at once on every block but 0: the others skip the call into its cold entry)
-        if (ctaid_x() == 0)
-        write_h_rows<R>(cB.xm, cB.qn, cW.shnorm, cB.hm, 0, false, sm);
-        int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
-        bool lastb;
-        { // (the call's arguments from shared memory; the tail below re-reads what it needs: nothing held across the call)
-            const int k = s_mtp[MS_K]; // this pass produces draft k + 1 (tok[k + 1])
-            // sampled drafts need the draft head's top logits (TOPK path); argmax drafts only the reduction
-#if MK_SPEC_LOG
-            float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
-            const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]); // (the penalty as below)
-            lastb = lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pres != 0.f || freq != 0.f, pres, freq, k);
-#else
-            float2 * const tl = cB.dq + k * TOPK_MAX;
-            // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context (the
-            // launch's pres / freq: lane_launch keeps them)
-            const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]);
-            const bool pen = pres != 0.f || freq != 0.f;
-            lastb = s_mtp[MS_SMP] ? lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pen, pres, freq, k)
-                                  : lm_head<1, false, false, true>(R - 1, true, sm, s_tok, nullptr, pen, pres, freq, k);
-#endif
-        }
-        if (lastb) {
-            // thread 0 decides the drafted token and the gates, the block barrier hands the token over (s_tok[1]), then
-            // thread 0 writes the control words while warp 1 prefetches the next draft's token_embd row
-            const int k = s_mtp[MS_K];
-            int dt = 0, prod = 0, stop = 0, smp = 0;
-            float conf = 0.f, chain = 0.f;
-            if (threadIdx.x == 0) {
-                // the inputs from shared memory (s_mtp, s_mtpg: mtp_tail; LM_DCH: lm_head's last block); the launch the
-                // drafts are for (a lane's: lane_launch) only for a sampled draft's fields
-                Ctl * c = cB.ctl;
-                const float * mm = misc(sm);
-                conf = __expf(mm[LM_BEST] - mm[LM_LSE]);
-                smp = s_mtp[MS_SMP]; // (P.spec_smp: lane_launch's)
-                // (draft_sample reads lm_head's shared-memory copy of tl: the same values, without the L2 round trips)
-                if (smp) {
-                    const Launch & PL = *s_mtp_pl;
-                    const int li = s_mtp[MS_LI];
-                    const Launch P = li < 0 ? PL : lane_launch(PL, li);
-                    dt = draft_sample_ol(P.top_k, P.temp, P.top_p, P.min_p, P.seed,
-                                         reinterpret_cast<const float2 *>(sm + SM_CAND), cB.dq + k * TOPK_MAX,
-                                         (unsigned long long) c->mtp_P + 1 + k);
-                } else {
-                    dt = s_tok[0];
-                }
-#if MK_SPEC_LOG
-                dt = max(dt, 0); // (the logged list's best is -1 without a finite logit: token 0, as the argmax's)
-#endif
-#if MK_PROFILE
-                sub_stamp(2);
-#endif
-                // gate_chain 2 (policy chain=2) with sampled drafts: the chain runs over the drafted token's own probability
-                // under q' (the distribution it was drawn from) instead of the draft head's top-1 probability
-                const int gch = s_mtp[MS_GCH];
-                chain = (k == 0 ? 1.f : mm[LM_DCH]) * (gch == 2 && smp ? dq_prob(cB.dq + k * TOPK_MAX, dt) : conf);
-                const float f = gch ? chain : conf;
-                const float gd = s_mtpg[0][k], gs = s_mtpg[1][k];
-                prod = f < gd ? k : k + 1;
-                stop = f < gs || f < gd;
-                s_tok[1] = dt;
-            }
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                Ctl * c = cB.ctl;
-#if MK_SPEC_LOG
-                const float * mm = misc(sm);
-                cB.dlog[k * (TOPK_MAX + 1) + TOPK_MAX] = make_float2(mm[LM_LSE], mm[LM_BEST]);
-#endif
-                c->tok[1 + k] = dt;
-                c->dsmp = smp;
-                c->dconf[k] = conf;
-                c->dchain = chain;
-                c->nd_prod = prod;
-                c->nd_stop = stop;
-                // (no fence: thread 0's red.release arrival at the barrier below publishes these stores to all readers)
-#if MK_PROFILE
-                sub_stamp(3);
-#endif
-            }
-            if (threadIdx.x >> 5 == 1) mtp_pf_embd(s_tok[1]); // (the next draft's token_embd row to L2)
-        }
-        gsync(epoch, PH_MTP_LMHEAD);
+    if (!lgt) { // (without logits the pass ends here: a return, so no test after the dry call keeps lgt live across it)
+        gsync(epoch, PH_MTP_FFN_DOWN);
+        return;
     }
+    gsync_dry(PH_MTP_FFN_DOWN, 4, [&] { mdry_head<R>(); });
+    // (it returns at once on every block but 0: the others skip the call into its cold entry)
+    if (ctaid_x() == 0)
+        write_h_rows<R>(cB.xm, cB.qn, cW.shnorm, cB.hm, 0, false, sm);
+    int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
+    bool lastb;
+    { // (the call's arguments from shared memory; the tail below re-reads what it needs: nothing held across the call)
+        const int k = s_mtp[MS_K]; // this pass produces draft k + 1 (tok[k + 1])
+        // sampled drafts need the draft head's top logits (TOPK path); argmax drafts only the reduction
+#if MK_SPEC_LOG
+        float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
+        const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]); // (the penalty as below)
+        lastb = lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pres != 0.f || freq != 0.f, pres, freq, k);
+#else
+        float2 * const tl = cB.dq + k * TOPK_MAX;
+        // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context (the
+        // launch's pres / freq: lane_launch keeps them)
+        const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]);
+        const bool pen = pres != 0.f || freq != 0.f;
+        lastb = s_mtp[MS_SMP] ? lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pen, pres, freq, k)
+                              : lm_head<1, false, false, true>(R - 1, true, sm, s_tok, nullptr, pen, pres, freq, k);
+#endif
+    }
+    if (lastb) {
+        // thread 0 decides the drafted token and the gates, the block barrier hands the token over (s_tok[1]), then
+        // thread 0 writes the control words while warp 1 prefetches the next draft's token_embd row
+        const int k = s_mtp[MS_K];
+        int dt = 0, prod = 0, stop = 0, smp = 0;
+        float conf = 0.f, chain = 0.f;
+        if (threadIdx.x == 0) {
+            // the inputs from shared memory (s_mtp, s_mtpg: mtp_tail; LM_DCH: lm_head's last block); the launch the
+            // drafts are for (a lane's: lane_launch) only for a sampled draft's fields
+            Ctl * c = cB.ctl;
+            const float * mm = misc(sm);
+            conf = __expf(mm[LM_BEST] - mm[LM_LSE]);
+            smp = s_mtp[MS_SMP]; // (P.spec_smp: lane_launch's)
+            // (draft_sample reads lm_head's shared-memory copy of tl: the same values, without the L2 round trips)
+            if (smp) {
+                const Launch & PL = *s_mtp_pl;
+                const int li = s_mtp[MS_LI];
+                const Launch P = li < 0 ? PL : lane_launch(PL, li);
+                dt = draft_sample_ol(P.top_k, P.temp, P.top_p, P.min_p, P.seed,
+                                     reinterpret_cast<const float2 *>(sm + SM_CAND), cB.dq + k * TOPK_MAX,
+                                     (unsigned long long) c->mtp_P + 1 + k);
+            } else {
+                dt = s_tok[0];
+            }
+#if MK_SPEC_LOG
+            dt = max(dt, 0); // (the logged list's best is -1 without a finite logit: token 0, as the argmax's)
+#endif
+#if MK_PROFILE
+            sub_stamp(2);
+#endif
+            // gate_chain 2 (policy chain=2) with sampled drafts: the chain runs over the drafted token's own probability
+            // under q' (the distribution it was drawn from) instead of the draft head's top-1 probability
+            const int gch = s_mtp[MS_GCH];
+            chain = (k == 0 ? 1.f : mm[LM_DCH]) * (gch == 2 && smp ? dq_prob(cB.dq + k * TOPK_MAX, dt) : conf);
+            const float f = gch ? chain : conf;
+            const float gd = s_mtpg[0][k], gs = s_mtpg[1][k];
+            prod = f < gd ? k : k + 1;
+            stop = f < gs || f < gd;
+            s_tok[1] = dt;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            Ctl * c = cB.ctl;
+#if MK_SPEC_LOG
+            const float * mm = misc(sm);
+            cB.dlog[k * (TOPK_MAX + 1) + TOPK_MAX] = make_float2(mm[LM_LSE], mm[LM_BEST]);
+#endif
+            c->tok[1 + k] = dt;
+            c->dsmp = smp;
+            c->dconf[k] = conf;
+            c->dchain = chain;
+            c->nd_prod = prod;
+            c->nd_stop = stop;
+            // (no fence: thread 0's red.release arrival at the barrier below publishes these stores to all readers)
+#if MK_PROFILE
+            sub_stamp(3);
+#endif
+        }
+        if (threadIdx.x >> 5 == 1) mtp_pf_embd(s_tok[1]); // (the next draft's token_embd row to L2)
+    }
+    gsync(epoch, PH_MTP_LMHEAD);
 }
 
 #define MTP_KVC (!MK_KV_EMU)
