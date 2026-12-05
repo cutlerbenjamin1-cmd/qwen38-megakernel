@@ -584,6 +584,18 @@ __device__ __forceinline__ void a9_cv(const uint8_t * st, __half * sV, int k, in
 __device__ __forceinline__ void a9_st64p(unsigned on, unsigned addr, unsigned a, unsigned b) {
     asm volatile("{\n.reg .pred p;\nsetp.ne.u32 p, %0, 0;\n@p st.shared.v2.b32 [%1], {%2, %3};\n}" ::"r"(on), "r"(addr), "r"(a), "r"(b) : "memory");
 }
+// four 4 + HB-bit values n (low nibbles w, high fields h as kv_spread4<HB>'s x) -> int8 bytes n - 2^(HB + 3): the bits below
+// the top one plus the top bit's complement times the sign fill (0x10 * 15 = 0xf0, 0x20 * 7 = 0xe0; no carry leaves a byte)
+template <int HB>
+__device__ __forceinline__ unsigned a9_kq(unsigned w, unsigned h) {
+    static_assert(HB == 1 || HB == 2, "a9_kq HB");
+    if constexpr (HB == 1) {
+        return (~((h & 0xfu) * 0x02040810u) & 0x10101010u) * 15u + w;
+    } else {
+        const unsigned t = (((h & 0xffu) * 0x10010u) & 0x00f000f0u) * 0x41u; // kv_spread4<2> before its mask
+        return (w | (t & 0x10101010u)) + (~t & 0x20202020u) * 7u;
+    }
+}
 // NR rows r0, r0 + 12, .. of a staged low-bit K tile -> int8 in place (kv_rows_expand<BITS> with every row present); on = 0: no store
 template <int BITS, int NR>
 __device__ __forceinline__ void a9_k_rows(uint8_t * st, int r0, unsigned on) {
@@ -600,17 +612,25 @@ __device__ __forceinline__ void a9_k_rows(uint8_t * st, int r0, unsigned on) {
         if constexpr (HB == 3) hi[k] = (unsigned) row[128 + 3 * lane] | ((unsigned) row[129 + 3 * lane] << 8) | ((unsigned) row[130 + 3 * lane] << 16);
     }
     __syncwarp();
+    if constexpr (HB == 1 || HB == 2) {
 #pragma unroll
-    for (int k = 0; k < NR; k++) {
-        unsigned lo = wd[k] & 0x0f0f0f0fu, hv = (wd[k] >> 4) & 0x0f0f0f0fu;
-        if constexpr (HB > 0) {
-            lo |= kv_spread4<HB>(hi[k]);
-            hv |= kv_spread4<HB>(hi[k] >> (4 * HB));
+        for (int k = 0; k < NR; k++) {
+            const unsigned lo = a9_kq<HB>(wd[k] & 0x0f0f0f0fu, hi[k]), hv = a9_kq<HB>((wd[k] >> 4) & 0x0f0f0f0fu, hi[k] >> (4 * HB));
+            a9_st64p(on, (unsigned) __cvta_generic_to_shared(st + (r0 + 12 * k) * A8_KLD + 8 * lane), lo, hv);
         }
-        constexpr unsigned bias = (1u << (BITS - 1)) * 0x01010101u;
-        lo = ((lo | 0x80808080u) - bias) ^ 0x80808080u;
-        hv = ((hv | 0x80808080u) - bias) ^ 0x80808080u;
-        a9_st64p(on, (unsigned) __cvta_generic_to_shared(st + (r0 + 12 * k) * A8_KLD + 8 * lane), lo, hv);
+    } else {
+#pragma unroll
+        for (int k = 0; k < NR; k++) {
+            unsigned lo = wd[k] & 0x0f0f0f0fu, hv = (wd[k] >> 4) & 0x0f0f0f0fu;
+            if constexpr (HB > 0) {
+                lo |= kv_spread4<HB>(hi[k]);
+                hv |= kv_spread4<HB>(hi[k] >> (4 * HB));
+            }
+            constexpr unsigned bias = (1u << (BITS - 1)) * 0x01010101u;
+            lo = ((lo | 0x80808080u) - bias) ^ 0x80808080u;
+            hv = ((hv | 0x80808080u) - bias) ^ 0x80808080u;
+            a9_st64p(on, (unsigned) __cvta_generic_to_shared(st + (r0 + 12 * k) * A8_KLD + 8 * lane), lo, hv);
+        }
     }
 }
 
