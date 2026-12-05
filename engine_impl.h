@@ -865,9 +865,10 @@ struct MKEngine::Impl {
     void hs_quiesce();
     // Side request (MKEngine::side_begin): the kept sequence's rows main_top = sw_top and its window ring; sw_hi rows and
     // sw_rhi ring slots are in sw_blob. Every launch / prefill that writes rows < X calls sw_need(X) first (rings_all:
-    // every ring slot, for side_unpark). The checkpoint pool serves the side request: the kept sequence's checkpoints are
-    // hidden (sw_ck: position, ctl, rings flag), and a slot holding one has its block (and rings) copied into sw_blob
-    // before the side request writes it (sw_ck_take); side_end copies them back with the rows.
+    // every ring slot, for side_unpark, a state file's load and a restore of a checkpoint's rings). The checkpoint pool
+    // serves the side request: the kept sequence's checkpoints are hidden (sw_ck: position, ctl, rings flag), and a slot
+    // holding one has its block (and rings) copied into sw_blob before the side request writes it (sw_ck_take); side_end
+    // copies them back with the rows.
     static constexpr int SW_BLK = 1024; // rows per copy-out step
     bool sw_on = false, sw_broken = false;
     int sw_top = 0, sw_hi = 0, sw_rhi = 0;

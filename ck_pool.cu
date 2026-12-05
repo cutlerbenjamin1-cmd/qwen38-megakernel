@@ -192,6 +192,7 @@ void MKEngine::Impl::ck_issue_restore() {
     const CkSlot & s = ck[ck_rs_slot];
     ck_rs_src = ck_rs_slot;
     ck_rs_slot = -1;
+    if (s.ring_ok) sw_need(0, true); // (side request: the copies below write every window ring slot, and no rows)
     // stream 0's earlier work on the state (and on the slot's h ring) is complete before ck_st overwrites the
     // state, and so are the slot's save copies and a direct save still reading the state (all normally long done)
     ring_snap_guard(); // (ring copies of an earlier save still reading the rings)

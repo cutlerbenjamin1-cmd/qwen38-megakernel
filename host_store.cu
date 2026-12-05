@@ -185,7 +185,7 @@ void MKEngine::Impl::hs_quiesce() {
 
 void MKEngine::Impl::sw_need(int X, bool rings_all) {
     if (!sw_on || sw_broken) return;
-    const int up = (X + MAXD + SW_BLK - 1) / SW_BLK * SW_BLK;
+    const int up = X > 0 ? (X + MAXD + SW_BLK - 1) / SW_BLK * SW_BLK : 0; // (X 0: a writer of ring slots only)
     const int want = std::max(sw_hi, std::min(sw_top, up)),
               rwant = hb.kvwin > 0 ? std::max(sw_rhi, rings_all ? hb.kvrc : std::min(hb.kvrc, up)) : 0;
     if (want <= sw_hi && rwant <= sw_rhi) return;
