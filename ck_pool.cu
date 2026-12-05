@@ -4,8 +4,7 @@
 #include "engine_impl.h"
 
 void MKEngine::Impl::ck_alloc() {
-    const char * cd = getenv("MK_CK_DEVICE");
-    ck_dev = cd && cd[0] == '1';
+    ck_dev = mkenv::env_int("MK_CK_DEVICE", 0) != 0;
     int nslots = 8;
     if (const auto e = mkenv::opt_int("MK_CK_SLOTS")) nslots = std::max(1, std::min(64, *e));
     const size_t nf = CK_NS + CK_NC + CK_NH;

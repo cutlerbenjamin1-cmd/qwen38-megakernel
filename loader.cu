@@ -1382,10 +1382,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                                      : (size_t) kv_slots * NKV * HD * 4) + 32 * sizeof(float2);
             fit_b = (q8 ? vbytes[0] + vbytes[1] + (size_t) 2 * rows * (HD / 32) * 2 + 64 : rows * HD * 4 + 32) + ring_b;
             const bool ex = mkenv::env_int("MK_EXACT", exact) != 0;
-            const char * cd = getenv("MK_CK_DEVICE");
+            const bool ckd = mkenv::env_int("MK_CK_DEVICE", 0) != 0;
             // (exact checkpoints keep the rings when there are any: ck_pool's ring_bytes_ck > 0, which pf_init's cap reads)
             const size_t scr = pf_scratch_bytes(pf_cap_eff(ex && ring_b > 0, (int) rc), ex);
-            const size_t post = scr + (cd && cd[0] == '1' ? ck_block_bytes() + 16 : 0);
+            const size_t post = scr + (ckd ? ck_block_bytes() + 16 : 0);
             size_t fr = 0, tt = 0;
             CK(cudaDeviceSynchronize());
             CK(cudaMemGetInfo(&fr, &tt));
