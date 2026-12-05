@@ -140,6 +140,7 @@ struct MKEngine::Impl {
     static constexpr int ck_gb[CK_NG + 1] = {0, 1, 4, 12, 24, 48}; // restore group g: DeltaNet layers [ck_gb[g], ck_gb[g + 1])
     struct CkSlot {
         void * mem = nullptr;                                       // pinned host block (device memory: MK_CK_DEVICE)
+        bool dmem = false;                                          // mem is device memory (ck_alloc; a lane's: never)
         float *dstate = nullptr, *conv = nullptr, *hhist = nullptr; // in it
         float * hdev = nullptr;                                     // hhist as kernels address it
         Ctl ctl{};
@@ -153,7 +154,6 @@ struct MKEngine::Impl {
     };
     struct Snap { int pos, slot; };
     std::vector<CkSlot> ck;
-    bool ck_dev = false;
     // MK_EXACT=1 (exact reuse): every result of a prefill row is independent of how the sequence was cut into prefill
     // calls and chunks, so a prefill continued from a checkpoint computes bit for bit what a prefill from 0 computes:
     // - the prefill attention takes no chunk-relative split: pk_attn9's EXA form cuts a row's keys into absolute segments

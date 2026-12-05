@@ -107,7 +107,7 @@ void MKEngine::Impl::slots_ok(const std::vector<int> & slots) {
 void MKEngine::Impl::ck_slots_free(std::vector<CkSlot> & v) noexcept {
     for (CkSlot & s : v) {
         if (s.ev) cudaEventDestroy(s.ev);
-        if (s.mem) mk_host_free(s.mem);
+        if (s.mem && !s.dmem) mk_host_free(s.mem); // (release: a live lane leaves the engine's own slots here)
         if (s.ring) mk_host_free(s.ring);
     }
     v.clear();
