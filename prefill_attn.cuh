@@ -655,6 +655,8 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     __half * sV0 = reinterpret_cast<__half *>(asm_ + A8_NS * A8_STG); // [2][32][A2_LD] fp16 V(it) / V(it + 1)
     float2 * xmax = reinterpret_cast<float2 *>(sV0 + 2 * A2_K * A2_LD); // [6][2][32] row maxima (finally: l)
     uint4 * xp = reinterpret_cast<uint4 *>(xmax + 6 * 2 * 32);       // [6][2][32] P fragments
+    float * exml = reinterpret_cast<float *>(xp + 6 * 2 * 32);       // [2][2][6][A2_Q] EXA: R's M / L (A2_XCH's free tail)
+    static_assert((6 * 2 * 32) * (8 + 16) + 2 * 2 * 6 * A2_Q * 4 <= A2_XCH, "pk_attn9: EXA M / L past the exchange area");
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3;
     const int hq = warp >> 1, hf = warp & 1;
     const int nqt = (T + A2_Q - 1) / A2_Q;
@@ -876,45 +878,63 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     // the partner does not read)
     float2 * mx_own = xmax + tid;
     const float2 * mx_oth = xmax + (tid ^ 32);
-    // EXA: the fold R of the finished segments: M / L (L: half 1) in registers, R.o in global memory at this thread's own
-    // elements (whole item: its y2 rows; head of a split item: its partial slot)
-    float M0 = -INFINITY, M1 = -INFINITY, L0 = 0.f, L1 = 0.f;
-    bool have_r = false, rv0 = true, rv1 = true;
-    float *rb0 = nullptr, *rb1 = nullptr;
-    if (EXA) {
+    // EXA: the fold R of the finished segments: R.o in global memory at this thread's own elements (whole item: its y2 rows;
+    // head of a split item: its partial slot), M / L (L: half 1's) per row in exml. R <- fold(R, this segment); reset: store
+    // R.o and start the next segment, else (the last one) R stays in o / m / l. kr: the segments R holds (0: none). The fold
+    // forms the R.o pointers and row masks itself, so the tile loop does not carry them (tid through asm volatile: from
+    // threadIdx.x the compiler hoists them out of the segment loop)
+    auto ex_fold = [&](bool reset, int kr) {
+        const bool have_r = kr > 0;
+        unsigned ln;
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(ln));
+        const int fg8 = (ln & 31) >> 2, ft4 = ln & 3, fhq = ln >> 6, fhf = (ln >> 5) & 1;
+        // M / L read from buffer kr & 1, stored into buffer (kr + 1) & 1 by the row's half-1 lane t4 = 0: one fold reads one
+        // buffer and writes the other, and consecutive folds are a segment's tile __syncthreads apart
+        float * const ml = exml + fhq * A2_Q + fg8;
+        float M0 = -INFINITY, M1 = -INFINITY, L0 = 0.f, L1 = 0.f;
+        if (have_r) {
+            const float * e = ml + (kr & 1) * 2 * 6 * A2_Q;
+            M0 = e[0], M1 = e[8], L0 = e[6 * A2_Q], L1 = e[6 * A2_Q + 8];
+        }
+        float *rb0, *rb1;
+        bool rv0 = true, rv1 = true;
         if (ex_role == 0) {
-            rb0 = cP.y2 + (size_t) (r0 + t0 + g8) * VD + (g * 6 + hq) * HD + 128 * hf + 2 * t4;
+            rb0 = cP.y2 + (size_t) (r0 + t0 + fg8) * VD + (g * 6 + fhq) * HD + 128 * fhf + 2 * ft4;
             rb1 = rb0 + (size_t) 8 * VD;
-            rv0 = g8 < nq;
-            rv1 = g8 + 8 < nq;
+            rv0 = fg8 < nq;
+            rv1 = fg8 + 8 < nq;
         } else {
-            rb0 = ex_base + (size_t) (hq * A2_Q + g8) * HD + 128 * hf + 2 * t4; // (slot 0)
+            rb0 = ex_base + (size_t) (fhq * A2_Q + fg8) * HD + 128 * fhf + 2 * ft4; // (slot 0)
             rb1 = rb0 + (size_t) 8 * HD;
         }
-    }
-    // R <- fold(R, this segment); reset: store R.o and start the next segment, else (the last one) R stays in o / m / l
-    auto ex_fold = [&](bool reset) {
         float Mn0, a0, b0, Mn1, a1, b1;
         ex_ab(M0, m0, Mn0, a0, b0);
         ex_ab(M1, m1, Mn1, a1, b1);
+        // R.o loaded four j-steps ahead of the stores (in j order each load waits for the earlier stores: the rows are not
+        // provably apart); the same values: a thread's p0[j] / p1[j] are disjoint (8 floats per j, rows 8 VD / 8 HD apart)
 #pragma unroll
-        for (int j = 0; j < 16; j++) {
-            float2 *p0 = reinterpret_cast<float2 *>(rb0 + 8 * j), *p1 = reinterpret_cast<float2 *>(rb1 + 8 * j);
-            float2 v0 = make_float2(o[j][0], o[j][1]), v1 = make_float2(o[j][2], o[j][3]);
-            if (have_r && rv0) {
-                const float2 r = *p0;
-                v0 = make_float2(ex_f(a0, r.x, b0, v0.x), ex_f(a0, r.y, b0, v0.y));
+        for (int j0 = 0; j0 < 16; j0 += 4) {
+            float2 ro0[4], ro1[4];
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                ro0[k] = ro1[k] = make_float2(0.f, 0.f); // (read only where loaded; left undefined, they stay live kernel-wide)
+                if (have_r && rv0) ro0[k] = *reinterpret_cast<const float2 *>(rb0 + 8 * (j0 + k));
+                if (have_r && rv1) ro1[k] = *reinterpret_cast<const float2 *>(rb1 + 8 * (j0 + k));
             }
-            if (have_r && rv1) {
-                const float2 r = *p1;
-                v1 = make_float2(ex_f(a1, r.x, b1, v1.x), ex_f(a1, r.y, b1, v1.y));
-            }
-            if (reset) {
-                if (rv0) *p0 = v0;
-                if (rv1) *p1 = v1;
-                o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
-            } else {
-                o[j][0] = v0.x, o[j][1] = v0.y, o[j][2] = v1.x, o[j][3] = v1.y;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int j = j0 + k;
+                float2 *p0 = reinterpret_cast<float2 *>(rb0 + 8 * j), *p1 = reinterpret_cast<float2 *>(rb1 + 8 * j);
+                float2 v0 = make_float2(o[j][0], o[j][1]), v1 = make_float2(o[j][2], o[j][3]);
+                if (have_r && rv0) v0 = make_float2(ex_f(a0, ro0[k].x, b0, v0.x), ex_f(a0, ro0[k].y, b0, v0.y));
+                if (have_r && rv1) v1 = make_float2(ex_f(a1, ro1[k].x, b1, v1.x), ex_f(a1, ro1[k].y, b1, v1.y));
+                if (reset) {
+                    if (rv0) *p0 = v0;
+                    if (rv1) *p1 = v1;
+                    o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+                } else {
+                    o[j][0] = v0.x, o[j][1] = v0.y, o[j][2] = v1.x, o[j][3] = v1.y;
+                }
             }
         }
         if (have_r) {
@@ -922,7 +942,10 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
         } else {
             L0 = l0, L1 = l1, M0 = m0, M1 = m1;
         }
-        have_r = true;
+        if (reset && fhf && ft4 == 0) {
+            float * e = ml + ((kr + 1) & 1) * 2 * 6 * A2_Q;
+            e[0] = M0, e[8] = M1, e[6 * A2_Q] = L0, e[6 * A2_Q + 8] = L1;
+        }
         if (reset) m0 = m1 = -INFINITY, l0 = l1 = 0.f, mnf = 0;
         else m0 = M0, m1 = M1, l0 = L0, l1 = L1;
     };
@@ -934,7 +957,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
         se = EXA ? min(it1, sb + segt) : it1;
         if (EXA && sb > it0) { // a segment boundary: tiles < sb are done
             if (ex_role != 2) {
-                ex_fold(true);
+                ex_fold(true, (sb - it0) / segt - 1); // (R: the segments before the one ending at sb)
             } else { // segment sb / segt - 1 -> its slot, then a fresh online softmax
                 float * q = ex_base + (size_t) (1 + sb / segt - 1 - ex_h) * A2_PART;
 #pragma unroll
@@ -1174,7 +1197,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     }
     }
     pf::cpa_wait<0>();
-    if (EXA && ex_role != 2) ex_fold(false); // R of all segments of this unit -> o / m / l
+    if (EXA && ex_role != 2) ex_fold(false, (it1 - it0 - 1) / segt); // R of all segments of this unit -> o / m / l
     // row sums: half 1 -> half 0 (the maxima slot is no longer read)
     if (hf) *mx_own = make_float2(l0, l1);
     a2_pair_sync(hq);
