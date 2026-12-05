@@ -55,6 +55,7 @@ __shared__ int s_args[4]; // the call's scalars through shared memory, as in the
 
 namespace kold {
 __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
+template <int T> __device__ __forceinline__ void attn_combine(int, int, int, int = 0) {} // (idle blocks' dry pass: writes nothing)
 // a base revision whose kernels still test these switches: their served values (mk_shared.cuh has no defaults)
 #undef MK_W48X
 #define MK_W48X 1
@@ -74,6 +75,7 @@ template <int T, bool Q8> __device__ __noinline__ void kvb_core_t(const LayerW &
 
 namespace knew {
 __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
+template <int T> __device__ __forceinline__ void attn_combine(int, int, int, int = 0) {} // (idle blocks' dry pass: writes nothing)
 #include "kvattn_new.inc"
 template <int T, bool Q8> __device__ __noinline__ void kvb_core_t(const LayerW & W, int slot, int n, int b0) { attn_core_t<T, Q8>(W, slot, n, b0); }
 } // namespace knew
