@@ -156,7 +156,9 @@ struct MKEngine::Impl {
     bool ck_dev = false;
     // MK_EXACT=1 (exact reuse): every result of a prefill row is independent of how the sequence was cut into prefill
     // calls and chunks, so a prefill continued from a checkpoint computes bit for bit what a prefill from 0 computes:
-    // - the prefill attention runs unsplit (no a2_plan tail split: one online softmax per row over absolute tiles),
+    // - the prefill attention takes no chunk-relative split: pk_attn9's EXA form cuts a row's keys into absolute segments
+    //   (MK_EXACT_SEG) folded in segment order, however its work is split (ex_plan); pk_attn2 runs one online softmax per
+    //   row over absolute tiles (no a2_plan tail split),
     // - the MK_KV_WIN ring / main split is taken per query tile (PBufs::wsrow), as decode takes it per row,
     // - checkpoints sit on the absolute 32-token scan grid (ck_exact is snapped like the others; callers restore only
     //   checkpoints of a prefill that started on the grid, which every restore and a prefill from 0 do) and are only
@@ -613,7 +615,7 @@ struct MKEngine::Impl {
     // pk_attn9's compile-time-format instantiations
     bool kv_k6v5(int slot) const { return hb.kvb[0][slot] == 6 && hb.kvb[1][slot] == 5; }
     bool kv_k5v5(int slot) const { return hb.kvb[0][slot] == 5 && hb.kvb[1][slot] == 5; }
-    bool attn_split = true; // a2_plan's tail split (MK_EXACT: off, the attention runs unsplit)
+    bool attn_split = true; // a2_plan's tail split (MK_EXACT: off; the EXA form splits by absolute segments, ex_plan)
     int attn_s8 = 1;
     // MK_EXACT: key tiles per absolute attention segment (pk_attn9 EXA). 4096 positions (long-context prefills, fresh or
     // after a restore, are faster than with 8192 or 16384)

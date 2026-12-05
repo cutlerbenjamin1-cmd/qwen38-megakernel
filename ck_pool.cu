@@ -67,7 +67,8 @@ void MKEngine::Impl::ck_alloc() {
             fprintf(stderr, "[mk] MK_EXACT: checkpoints keep the KV window rings (%.1f MiB each, pinned host)\n", ring_bytes_ck / 1048576.0);
     }
     if (exact && mk_verbose())
-        fprintf(stderr, "[mk] MK_EXACT=1: prefill rows independent of the chunking (attention unsplit, per-tile window, grid checkpoints)\n");
+        fprintf(stderr, "[mk] MK_EXACT=1: prefill rows independent of the chunking (attention over absolute key segments "
+                        "folded in order, per-tile window, grid checkpoints)\n");
     mem_mark(ck_dev ? "DeltaNet checkpoint" : "DeltaNet checkpoints (host)");
 }
 
