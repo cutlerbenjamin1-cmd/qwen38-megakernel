@@ -795,6 +795,10 @@ void MKEngine::Impl::reset() {
     ck_rs_slot = -1;   // (a restore not issued yet is moot)
     ck_wait_restore(); // (an issued one still writes the state)
     ck_guard_state();
+    // (a prefill cut short by an error leaves staged checkpoint copies reading hp.xm and ring snapshots reading the KV
+    // window rings on ck_sv, which an end save's scratch copies and a state file's load do not wait for)
+    stg_drain();
+    ring_snap_guard();
     kv_top = 0; // (MK_KV_WIN: every position is rewritten before it is read; the ring needs nothing)
     CK(cudaMemset(hb.dstate, 0, sizeof(float) * (size_t) 48 * NVH * 128 * 128));
     CK(cudaMemset(hb.h_hist, 0, sizeof(float) * (size_t) H_RING * D));
