@@ -134,9 +134,9 @@ void MKEngine::Impl::pf_init() {
     mkl::pk_attn2_occupancy(&occ);
     a2_slots = nsm * occ;
     // MK_ATTN_S8 (q8 cache): 1 = int8 Q K^T, Q scales per 32-dim block (pk_attn9); 0 = off (pk_attn2)
-    if (const char * e = getenv("MK_ATTN_S8")) {
-        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error("MK_ATTN_S8: 0 or 1");
-        attn_s8 = atoi(e);
+    if (const auto e = mkenv::opt_int("MK_ATTN_S8")) {
+        if (*e != 0 && *e != 1) throw std::runtime_error("MK_ATTN_S8: 0 or 1");
+        attn_s8 = *e;
     }
     if (attn_s8) {
         int occ8 = 0;

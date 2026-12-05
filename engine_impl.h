@@ -140,6 +140,7 @@ struct MKEngine::Impl {
     static constexpr int ck_gb[CK_NG + 1] = {0, 1, 4, 12, 24, 48}; // restore group g: DeltaNet layers [ck_gb[g], ck_gb[g + 1])
     struct CkSlot {
         void * mem = nullptr;                                       // pinned host block (device memory: MK_CK_DEVICE)
+        bool dmem = false;                                          // mem is device memory (ck_alloc; a lane's: never)
         float *dstate = nullptr, *conv = nullptr, *hhist = nullptr; // in it
         float * hdev = nullptr;                                     // hhist as kernels address it
         Ctl ctl{};
@@ -153,10 +154,11 @@ struct MKEngine::Impl {
     };
     struct Snap { int pos, slot; };
     std::vector<CkSlot> ck;
-    bool ck_dev = false;
     // MK_EXACT=1 (exact reuse): every result of a prefill row is independent of how the sequence was cut into prefill
     // calls and chunks, so a prefill continued from a checkpoint computes bit for bit what a prefill from 0 computes:
-    // - the prefill attention runs unsplit (no a2_plan tail split: one online softmax per row over absolute tiles),
+    // - the prefill attention takes no chunk-relative split: pk_attn9's EXA form cuts a row's keys into absolute segments
+    //   (MK_EXACT_SEG) folded in segment order, however its work is split (ex_plan); pk_attn2 runs one online softmax per
+    //   row over absolute tiles (no a2_plan tail split),
     // - the MK_KV_WIN ring / main split is taken per query tile (PBufs::wsrow), as decode takes it per row,
     // - checkpoints sit on the absolute 32-token scan grid (ck_exact is snapped like the others; callers restore only
     //   checkpoints of a prefill that started on the grid, which every restore and a prefill from 0 do) and are only
@@ -613,7 +615,7 @@ struct MKEngine::Impl {
     // pk_attn9's compile-time-format instantiations
     bool kv_k6v5(int slot) const { return hb.kvb[0][slot] == 6 && hb.kvb[1][slot] == 5; }
     bool kv_k5v5(int slot) const { return hb.kvb[0][slot] == 5 && hb.kvb[1][slot] == 5; }
-    bool attn_split = true; // a2_plan's tail split (MK_EXACT: off, the attention runs unsplit)
+    bool attn_split = true; // a2_plan's tail split (MK_EXACT: off; the EXA form splits by absolute segments, ex_plan)
     int attn_s8 = 1;
     // MK_EXACT: key tiles per absolute attention segment (pk_attn9 EXA). 4096 positions (long-context prefills, fresh or
     // after a restore, are faster than with 8192 or 16384)
@@ -863,9 +865,10 @@ struct MKEngine::Impl {
     void hs_quiesce();
     // Side request (MKEngine::side_begin): the kept sequence's rows main_top = sw_top and its window ring; sw_hi rows and
     // sw_rhi ring slots are in sw_blob. Every launch / prefill that writes rows < X calls sw_need(X) first (rings_all:
-    // every ring slot, for side_unpark). The checkpoint pool serves the side request: the kept sequence's checkpoints are
-    // hidden (sw_ck: position, ctl, rings flag), and a slot holding one has its block (and rings) copied into sw_blob
-    // before the side request writes it (sw_ck_take); side_end copies them back with the rows.
+    // every ring slot, for side_unpark, a state file's load and a restore of a checkpoint's rings). The checkpoint pool
+    // serves the side request: the kept sequence's checkpoints are hidden (sw_ck: position, ctl, rings flag), and a slot
+    // holding one has its block (and rings) copied into sw_blob before the side request writes it (sw_ck_take); side_end
+    // copies them back with the rows.
     static constexpr int SW_BLK = 1024; // rows per copy-out step
     bool sw_on = false, sw_broken = false;
     int sw_top = 0, sw_hi = 0, sw_rhi = 0;

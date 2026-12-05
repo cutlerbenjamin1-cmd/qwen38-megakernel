@@ -185,7 +185,7 @@ void MKEngine::Impl::hs_quiesce() {
 
 void MKEngine::Impl::sw_need(int X, bool rings_all) {
     if (!sw_on || sw_broken) return;
-    const int up = (X + MAXD + SW_BLK - 1) / SW_BLK * SW_BLK;
+    const int up = X > 0 ? (X + MAXD + SW_BLK - 1) / SW_BLK * SW_BLK : 0; // (X 0: a writer of ring slots only)
     const int want = std::max(sw_hi, std::min(sw_top, up)),
               rwant = hb.kvwin > 0 ? std::max(sw_rhi, rings_all ? hb.kvrc : std::min(hb.kvrc, up)) : 0;
     if (want <= sw_hi && rwant <= sw_rhi) return;
@@ -210,9 +210,9 @@ bool MKEngine::Impl::sw_ck_take(int i) {
     if (!sw_ck_held(i)) return true;
     const auto t0 = std::chrono::steady_clock::now();
     const size_t items = sw_blob.items.size(), used = sw_blob.used;
-    const bool ok = blob_put(sw_blob, ck[i].mem, ck_block_bytes(), !ck_dev) &&
+    const bool ok = blob_put(sw_blob, ck[i].mem, ck_block_bytes(), !ck[i].dmem) &&
                     (!sw_ck[i].ring_ok || blob_put(sw_blob, ck[i].ring, ring_bytes_ck, true));
-    if (ck_dev) wait_device("side request copies", wd_long()); // (device block: copies on stream 0)
+    if (ck[i].dmem) wait_device("side request copies", wd_long()); // (device block: copies on stream 0)
     sw_ms_out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!ok) { // (the partial item goes; its chunks stay with the blob)
         sw_blob.items.resize(items);
@@ -260,7 +260,7 @@ int MKEngine::Impl::park_entry(int max_cks) {
     for (int si : park_cks(max_cks)) {
         if (!ok) break;
         const CkSlot & s = ck[si];
-        ok = blob_put(e.blob, s.mem, ck_block_bytes(), !ck_dev) && (!s.ring_ok || blob_put(e.blob, s.ring, ring_bytes_ck, true));
+        ok = blob_put(e.blob, s.mem, ck_block_bytes(), !s.dmem) && (!s.ring_ok || blob_put(e.blob, s.ring, ring_bytes_ck, true));
         e.cks.push_back({si, s.pos, s.ctl, s.ring_ok, s.pin, s.pin_t});
     }
     wait_device("park copies", wd_long());

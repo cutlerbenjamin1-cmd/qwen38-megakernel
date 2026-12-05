@@ -4,8 +4,7 @@
 #include "engine_impl.h"
 
 void MKEngine::Impl::ck_alloc() {
-    const char * cd = getenv("MK_CK_DEVICE");
-    ck_dev = cd && cd[0] == '1';
+    bool ck_dev = mkenv::env_int("MK_CK_DEVICE", 0) != 0;
     int nslots = 8;
     if (const auto e = mkenv::opt_int("MK_CK_SLOTS")) nslots = std::max(1, std::min(64, *e));
     const size_t nf = CK_NS + CK_NC + CK_NH;
@@ -22,6 +21,7 @@ void MKEngine::Impl::ck_alloc() {
             ck_dev = true;
         }
         if (ck_dev) s.mem = dalloc<float>(nf, false);
+        s.dmem = ck_dev;
         s.dstate = static_cast<float *>(s.mem);
         s.conv = s.dstate + CK_NS;
         s.hhist = s.conv + CK_NC;
@@ -68,7 +68,8 @@ void MKEngine::Impl::ck_alloc() {
             fprintf(stderr, "[mk] MK_EXACT: checkpoints keep the KV window rings (%.1f MiB each, pinned host)\n", ring_bytes_ck / 1048576.0);
     }
     if (exact && mk_verbose())
-        fprintf(stderr, "[mk] MK_EXACT=1: prefill rows independent of the chunking (attention unsplit, per-tile window, grid checkpoints)\n");
+        fprintf(stderr, "[mk] MK_EXACT=1: prefill rows independent of the chunking (attention over absolute key segments "
+                        "folded in order, per-tile window, grid checkpoints)\n");
     mem_mark(ck_dev ? "DeltaNet checkpoint" : "DeltaNet checkpoints (host)");
 }
 
@@ -77,7 +78,7 @@ void MKEngine::Impl::ck_free() {
     if (ck_sv) cudaStreamSynchronize(ck_sv);
     for (auto & s : ck) {
         if (s.ev) cudaEventDestroy(s.ev);
-        if (s.mem && !ck_dev) mk_host_free(s.mem);
+        if (s.mem && !s.dmem) mk_host_free(s.mem);
         if (s.ring) mk_host_free(s.ring);
     }
     for (cudaEvent_t e : rs_ev)
@@ -97,7 +98,7 @@ void MKEngine::Impl::ck_free() {
 void MKEngine::Impl::ck_make_plan() {
     ck_plan.clear();
     stg_n = (int) std::min<size_t>(STG_MAX, (size_t) hp.cap * D / STG_F);
-    if (ck_dev) return; // (device checkpoint: the end save copies on stream 0)
+    if (std::all_of(ck.begin(), ck.end(), [](const CkSlot & s) { return s.dmem; })) return; // (device: copies on stream 0)
     const size_t cap = hp.cap;
     const std::pair<void *, size_t> scr[] = {
         {hp.y0, y0_floats * 4}, {hp.y1, y1_floats * 4}, {hp.xh2, cap * FF * 2}, {hp.y2, cap * VD * 4}, {hp.x, cap * D * 4},
@@ -191,6 +192,7 @@ void MKEngine::Impl::ck_issue_restore() {
     const CkSlot & s = ck[ck_rs_slot];
     ck_rs_src = ck_rs_slot;
     ck_rs_slot = -1;
+    if (s.ring_ok) sw_need(0, true); // (side request: the copies below write every window ring slot, and no rows)
     // stream 0's earlier work on the state (and on the slot's h ring) is complete before ck_st overwrites the
     // state, and so are the slot's save copies and a direct save still reading the state (all normally long done)
     ring_snap_guard(); // (ring copies of an earlier save still reading the rings)
@@ -201,7 +203,7 @@ void MKEngine::Impl::ck_issue_restore() {
         CK(cudaStreamWaitEvent(ck_st, ck[ck_direct].ev, 0));
         ck_direct = -1;
     }
-    const cudaMemcpyKind k = ck_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+    const cudaMemcpyKind k = s.dmem ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
     CK(cudaMemcpyAsync(hb.h_hist, s.hhist, CK_NH * 4, k, ck_st)); // group 0
     for (int g = 0; g < CK_NG; g++) {
         const size_t l0 = ck_gb[g], nl = ck_gb[g + 1] - ck_gb[g];
@@ -234,7 +236,7 @@ void MKEngine::Impl::ck_save_end(int si) {
     ck_wait_restore();
     CkSlot & s = ck[si];
     const auto t0 = std::chrono::steady_clock::now();
-    if (ck_dev) { // device checkpoint: stream-ordered device copies
+    if (s.dmem) { // device checkpoint: stream-ordered device copies
         CK(cudaMemcpyAsync(s.dstate, hb.dstate, CK_NS * 4, cudaMemcpyDeviceToDevice, 0));
         CK(cudaMemcpyAsync(s.conv, hb.conv, CK_NC * 4, cudaMemcpyDeviceToDevice, 0));
         CK(cudaMemcpyAsync(s.hhist, hb.h_hist, CK_NH * 4, cudaMemcpyDeviceToDevice, 0));
@@ -264,7 +266,7 @@ void MKEngine::Impl::ck_save_end(int si) {
     ck_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (memlog)
         fprintf(stderr, "[mk-mem] checkpoint save at %d enqueued in %.2f ms (%s)\n", s.pos, ck_ms,
-                ck_dev ? "device" : ck_plan.empty() ? "host, direct" : "host, via the prefill scratch");
+                s.dmem ? "device" : ck_plan.empty() ? "host, direct" : "host, via the prefill scratch");
 }
 
 void MKEngine::Impl::ck_restore(int si) {
@@ -401,9 +403,9 @@ int MKEngine::Impl::stg_take() {
 void MKEngine::Impl::stg_flush(int dl, int sn, const int * sg, const int * ss) {
     CK(cudaEventRecord(ck_ev_sv, 0));
     CK(cudaStreamWaitEvent(ck_sv, ck_ev_sv, 0));
-    const cudaMemcpyKind k = ck_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
     for (int j = 0; j < sn; j++) {
         CkSlot & s = ck[ss[j]];
+        const cudaMemcpyKind k = s.dmem ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
         if (ss[j] == ck_rs_src) CK(cudaStreamWaitEvent(ck_sv, ck_ev_grp[CK_NG - 1], 0)); // (still being restored from)
         CK(cudaMemcpyAsync(s.dstate + (size_t) dl * CK_SL, stg_state(sg[j]), CK_SL * 4, k, ck_sv));
         CK(cudaMemcpyAsync(s.conv + (size_t) dl * CK_CL, stg_conv(sg[j]), CK_CL * 4, k, ck_sv));
