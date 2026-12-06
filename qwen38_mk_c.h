@@ -170,8 +170,10 @@ void mk_stats(void * hp, long * cycles, long * drafted, long * accepted);
 /* 64-bit values: out[0] decode cycles, [1] drafted tokens, [2] accepted drafts (the engine's own sequence, since the
  * load or its last reset), [3] the last step's tokens verified, [4] its drafts for the next step, [5] its accepted
  * drafts, [6] the page-locked host memory the process holds through the library, bytes (the token table, the checkpoint
- * pool, the host store's chunks, the slots' checkpoints, ...). Writes up to cap values (a later version may append
- * more): the count written (-1: error). Host values only (no GPU work, no wait): callable from any thread */
+ * pool, the host store's chunks, the slots' checkpoints, ...), [7] lookup (copy) cycles, [8] their drafts, [9] those
+ * accepted (counted in [0] to [2] too), [10] cycles that verified more than 8 tokens (the deep pass). Writes up to cap
+ * values (a later version may append more): the count written (-1: error). Host values only (no GPU work, no wait):
+ * callable from any thread */
 int mk_stats2(void * hp, long long * out, int cap);
 
 #ifdef __cplusplus

@@ -6,6 +6,7 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(ctx, l.ctx);
     std::swap(hb, l.hb);
     std::swap(seq, l.seq);
+    std::swap(cix, l.cix);
     std::swap(hctl, l.hctl);
     std::swap(kv_top, l.kv_top);
     std::swap(nd_avail, l.nd_avail);
@@ -363,6 +364,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         ck_make_plan();
         reset();
         seq.clear();
+        cix.clear();
         lane_out();
 #if MK_TEST_SLOTS_FAIL
         if (const auto f = mkenv::opt_int("MK_TEST_SLOTS_FAIL_AT"); f && *f == k) {

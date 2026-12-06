@@ -857,14 +857,16 @@ void mk_stats(void * hp, long * cycles, long * drafted, long * accepted) {
     });
 }
 
-// out[0..6]: the engine's own sequence's decode cycles, drafted tokens, accepted drafts, the last step's tokens verified,
-// its drafts for the next step, its accepted drafts, then the page-locked host bytes of the process (mk_host_pinned);
-// returns the count written (up to cap). Host values only, no GPU work and no wait: callable from any thread (the server's
-// /props reads it from an HTTP thread), the counters then as a step running meanwhile has them
+// out[0..10]: the engine's own sequence's decode cycles, drafted tokens, accepted drafts, the last step's tokens verified,
+// its drafts for the next step, its accepted drafts, the page-locked host bytes of the process (mk_host_pinned), the
+// lookup cycles, their drafts, those accepted, the cycles that verified more than 8 tokens; returns the count written (up
+// to cap). Host values only, no GPU work and no wait: callable from any thread (the server's /props reads it from an
+// HTTP thread), the counters then as a step running meanwhile has them
 int mk_stats2(void * hp, long long * out, int cap) {
     return caught(-1, [&] {
         const MKStats & s = static_cast<Handle *>(hp)->eng->stats;
-        const long long v[] = {s.cycles, s.drafted, s.accepted, s.last_T, s.last_nd, s.last_acc, (long long) mk_host_pinned()};
+        const long long v[] = {s.cycles, s.drafted, s.accepted, s.last_T, s.last_nd, s.last_acc, (long long) mk_host_pinned(),
+                               s.cp_cycles, s.cp_drafted, s.cp_accepted, s.wide};
         const int n = out ? std::max(0, std::min(cap, (int) (sizeof v / sizeof v[0]))) : 0;
         for (int i = 0; i < n; i++) out[i] = v[i];
         return n;

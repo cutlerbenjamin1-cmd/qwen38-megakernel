@@ -145,6 +145,7 @@ auto MKEngine::Impl::book_get() const -> Book {
 
 void MKEngine::Impl::book_set(const Book & k) {
     seq = k.seq;
+    cix.clear(); // (rebuilt from seq when a lookup next needs it)
     dv_set(k.dv);
     dv_n = k.dv_n;
     hctl = k.ctl;

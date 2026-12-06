@@ -189,11 +189,15 @@ a fresh sequence, and every document is cut from `prompts/pf38k.txt`, so no down
 ```sh
 python3 -I bench/suite/copy_client.py <gguf> --label d7 --out copy.jsonl --draft 7 --record oracle.txt
 python3 -I bench/suite/copy_client.py <gguf> --label d7_copy --out copy.jsonl --draft 7 --policy copy=1
+MK_COPY_ORACLE=oracle.txt python3 -I bench/suite/copy_client.py <gguf> --label d7_oracle --out copy.jsonl --policy copy=1
 python3 -I bench/suite/copy_client.py --table copy.jsonl
 ```
 
-The first run also records each request's whole sequence (`--record`: prompt and reply ids, one line each). A deep-pass
-build (`-DMK_MAXD=16`) runs with `--draft 15`; `tier=0` in `--policy` lets every MTP cycle take the 16-row pass.
+The first run also records each request's whole sequence (`--record`: prompt and reply ids, one line each). With
+`MK_COPY_ORACLE` set to that file and `copy=1`, the lookup proposes each reply's own greedy continuation: the ceiling of
+a perfect lookup, every draft accepted (`ctail=N` in `--policy` keeps N MTP drafts at the tail of such a cycle, for the
+cost of the cycle after a copy ends). A deep-pass build (`-DMK_MAXD=16`) runs with `--draft 15`; `tier=0` in `--policy`
+lets every MTP cycle take the 16-row pass.
 `--table` prints per label and test the token-weighted tok/s, tokens per cycle, ms per cycle, draft acceptance, the
 share of cycles that verified more than 8 tokens and of lookup cycles, then checks that every label gave each request
 the same token ids (it exits with status 1 when one differs). Compare labels of one session, in A-B-A order, as for the

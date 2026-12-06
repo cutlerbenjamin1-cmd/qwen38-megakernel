@@ -278,6 +278,7 @@ void MKEngine::Impl::ck_restore(int si) {
     hctl.mtp_valid = std::min(hctl.mtp_valid, s.pos);
     CK(cudaMemcpy(hb.ctl, &hctl, sizeof(Ctl), cudaMemcpyHostToDevice));
     seq.resize(s.pos);
+    cix.cut(s.pos);
     for (auto & o : ck) // later checkpoints belong to the abandoned continuation
         if (o.pos > s.pos) o.pos = -1;
     if (s.ring_ok) kv_top = std::min(kv_top, s.pos); // MK_EXACT: the restore copies the rings as of s.pos
