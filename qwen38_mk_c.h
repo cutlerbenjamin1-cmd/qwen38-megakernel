@@ -86,7 +86,8 @@ int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks
 int mk_cancel(void * hp, int on);
 /* the running prefill's progress: *done of the *total positions of its batched part (any thread) */
 void mk_prefill_progress(void * hp, int * done, int * total);
-/* one decode cycle: writes 1 .. n_draft + 1 tokens, returns the count (negative: error) */
+/* one decode cycle: writes 1 .. n_draft + 1 tokens, returns the count (negative: error; a cap below n_draft + 1 is
+ * refused before the step runs) */
 int mk_step(void * hp, int * out, int cap);
 void mk_reset(void * hp);
 /* drops emitted tokens beyond len positions */

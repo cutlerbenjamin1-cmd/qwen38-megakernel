@@ -637,9 +637,12 @@ void mk_prefill_progress(void * hp, int * done, int * total) {
     });
 }
 
-// one decode cycle; writes 1..n_draft+1 tokens; returns the count (negative on error)
+// one decode cycle; writes 1..n_draft+1 tokens; returns the count (negative on error; a smaller cap: before the step runs)
 int mk_step(void * hp, int * out, int cap) {
     return guarded(hp, [&](MKEngine * e) {
+        if (cap < e->n_draft() + 1)
+            throw std::runtime_error("mk_step: the buffer holds " + std::to_string(cap) + " tokens, a step writes up to n_draft + 1 = " +
+                                     std::to_string(e->n_draft() + 1));
         std::vector<int> v;
         e->step(v);
         if ((int) v.size() > cap) throw std::runtime_error("mk_step: " + std::to_string(v.size()) + " tokens, the buffer holds " + std::to_string(cap));
