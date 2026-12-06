@@ -413,7 +413,10 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `chain` | `1` | what the gates compare: `1` the running product of the top-1 probabilities, `0` each draft's own top-1 probability, `2` with sampled drafts the product of the drafted tokens' own probabilities (drop gates off) |
 | `h1` | `1` | when sampling, draft by sampling the MTP head (`0`: its top-1 token) |
 | `dq4` | - | with the draft head's Q4_K copy (`MK_DRAFT_Q4`, on by default): `1` the copy, `0` lm_head (from the next launch) |
-| `copy` | `0` | `1`: lookup drafts, tokens copied from the sequence's own text verified in place of the MTP's (the engine's own sequence, not parallel slots; [EXPERIMENTAL.md](EXPERIMENTAL.md#lookup-drafts)). Their source here is `MK_COPY_ORACLE`'s file |
+| `copy` | `0` | `1`: lookup drafts. When the sequence's last `cmin` tokens occurred earlier in it, the tokens that followed the newest such occurrence are verified in place of the MTP's drafts: up to 15 in the 16-row pass of a deep-pass build, else 7 (the engine's own sequence, not parallel slots; [EXPERIMENTAL.md](EXPERIMENTAL.md#lookup-drafts)) |
+| `cmin` | `12` | the tokens the end of the sequence must match before a copy is proposed, 4 to 64 |
+| `cmiss` | `4` | a lookup cycle that accepts fewer drafts than this doubles the required match (12, 24, 36 with the defaults); one that accepts all of them steps it back down |
+| `cmax` | `36` | the longest match the backoff asks for, 4 to 256 (at or below `cmin`: no backoff) |
 | `ctail` | `0` | MTP drafts kept at the tail of a lookup cycle whose source goes on (`0`: none, the MTP's catch-up rows still run); up to 7, 15 in a deep-pass build |
 | `cwide` | `1` | `0`: lookup cycles verify at most 8 tokens, also in a deep-pass build (A/B against the 16-row pass) |
 

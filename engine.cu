@@ -881,7 +881,7 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
 // g7=0|1 (the depth > 5 gates, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
-// lookup drafts: copy=0|1, ctail=N (0 .. MAXD - 1), cwide=0|1;
+// lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
     Impl::Policy pol;
@@ -933,6 +933,9 @@ void MKEngine::set_policy(const std::string & spec) {
         else if (k == "mtpq") throw std::runtime_error("policy mtpq was removed: the MTP block is always re-quantised to Q4_K");
         else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // MK_DRAFT_Q4=1 only; from the next launch
         else if (k == "copy") pol.copy = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "cmin") pol.cmin = pol_int(k, v, 4, 64, "an integer from 4 to 64");
+        else if (k == "cmiss") pol.cmiss = pol_int(k, v, 0, 16, "an integer from 0 to 16");
+        else if (k == "cmax") pol.cmax = pol_int(k, v, 4, 256, "an integer from 4 to 256");
         else if (k == "ctail")
             pol.ctail = pol_int(k, v, 0, MAXD - 1, MAXD > MAXT ? "an integer from 0 to 15" : "an integer from 0 to 7");
         else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
@@ -1543,6 +1546,7 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     dv_n = -1;
     all_acc = c.n_acc == T - 1;
     last_acc = c.n_acc;
+    if (cp_k > 0) cix.backoff(cp_k, c.n_acc, pol.cmin, pol.cmiss, pol.cmax);
     return T;
 }
 
@@ -1559,7 +1563,8 @@ CopyPlan MKEngine::Impl::cp_plan(int n, int * d) {
     const int kmax = cp_kmax(n);
     if (kmax <= 0) return {};
     if (!cp_orc.empty()) return cix.oracle(cp_orc, seq, kmax, d);
-    return {};
+    cix.sync(seq, spans, pol.cmin, ctx);
+    return cix.plan(cix.need(pol.cmin, pol.cmax), kmax, d);
 }
 
 void MKEngine::Impl::cp_put(const int * d, int k) {
