@@ -200,8 +200,10 @@ cost of the cycle after a copy ends). A deep-pass build (`-DMK_MAXD=16`) runs wi
 lets every MTP cycle take the 16-row pass.
 `--table` prints per label and test the token-weighted tok/s, tokens per cycle, ms per cycle, draft acceptance, the
 share of cycles that verified more than 8 tokens and of lookup cycles, then checks that every label gave each request
-the same token ids (it exits with status 1 when one differs). Compare labels of one session, in A-B-A order, as for the
-other tables.
+the same token ids (it exits with status 1 when one differs). With `--digest` (slow: an exactness run, not a timed one)
+each request also records a digest per attention slot of the KV rows of its prompt and its reply's first 128 positions,
+the MTP layer's slot included, and `--table` checks those too. Compare labels of one session, in A-B-A order, as for
+the other tables.
 
 The accuracy against llama.cpp's own distributions (KL divergence) is measured with the CLI, not the server: see
 [BENCHMARKS.md](../../docs/BENCHMARKS.md#reproducing). The engine's parallel slots can also be checked and timed without

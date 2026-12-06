@@ -2,6 +2,7 @@
 request parameters they send and the numbers they derive, on canned engine output and stub servers."""
 import contextlib
 import ctypes
+import hashlib
 import importlib.util
 import io
 import json
@@ -278,6 +279,12 @@ class FakeCopyLib:
             out[j] = self.st[j]
         return n
 
+    def mk_state_digest(self, h, out, cap):  # (self.dg: the words)
+        if out:
+            for j in range(min(cap, len(self.dg))):
+                out[j] = self.dg[j]
+        return len(self.dg)
+
 
 class CopyClientTests(unittest.TestCase):
     @classmethod
@@ -320,6 +327,19 @@ class CopyClientTests(unittest.TestCase):
         self.assertIn("\n".join(m), w[4][2])
         self.assertIn("\n".join(diff), w[4][2])
 
+    def test_the_kv_row_digest_takes_each_slots_rows_before_the_cut(self) -> None:
+        e = self.eng([])
+        n, slots, heads = 6, 3, 2  # (row hash of slot s, side b, head g, position p: 1000 s + 100 b + 10 g + p)
+        rows = [1000 * s + 100 * b + 10 * g + p for s in range(slots) for b in range(2) for g in range(heads) for p in range(n)]
+        e.L.dg = [0x4d4b444701, n, 0, 0, n, slots, heads, 16] + rows
+        got = e.kv_rows(4)
+        self.assertEqual(len(got), slots)
+        for s in range(slots):
+            want = hashlib.sha256(b"".join(
+                (1000 * s + 100 * b + 10 * g + p).to_bytes(8, "little") for b in range(2) for g in range(heads) for p in range(4)))
+            self.assertEqual(got[s], want.hexdigest())
+        self.assertIsNone(e.kv_rows(7))  # (not committed that far)
+
     def test_the_table_flags_a_reply_that_differs(self) -> None:
         base = dict(test="verbatim", item=0, rep=0, n=1000, dec_s=2.0, cycles=100, drafted=700, accepted=650, wide=10)
         recs = [dict(base, label="off", cp_cycles=None, cp_drafted=None, cp_accepted=None, ids_sha="a"),
@@ -337,6 +357,11 @@ class CopyClientTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(self.cc.table([p]), 1)
             self.assertIn("DIFFER: verbatim 0 rep 0: bad against off", out.getvalue())
+            with open(p, "w", encoding="utf-8") as f:  # (the same ids, another MTP slot row digest)
+                f.write("".join(json.dumps(dict(r, kv_sha=["a", "m" + r["label"]])) + "\n" for r in recs))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(self.cc.table([p]), 1)
+            self.assertIn("KV ROWS DIFFER: verbatim 0 rep 0: on against off, slots [1]", out.getvalue())
 
 
 if __name__ == "__main__":

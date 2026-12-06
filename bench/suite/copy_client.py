@@ -1,7 +1,7 @@
 """Copy suite: decode on replies that copy their prompt (the workload of lookup drafts), over the C API.
 usage: python -I bench/suite/copy_client.py MODEL --label L --out copy.jsonl [--lib LIB] [--draft 7] [--ctx 49152]
                                             [--policy SPEC] [--tests verbatim,edit,quote,revert,short,long] [--reps 1]
-                                            [--record FILE] [--draft-vocab FILE] [--gpu N|none]
+                                            [--record FILE] [--digest] [--draft-vocab FILE] [--gpu N|none]
        python -I bench/suite/copy_client.py --table copy.jsonl [more.jsonl ...]
 Requests (greedy, thinking off, each on a fresh sequence: mk_reset, mk_prefill, then mk_step until an end-of-generation
 token or the request's token limit), the documents cut from prompts/pf38k.txt (hash-checked against items.json):
@@ -18,9 +18,12 @@ a -DMK_MAXD=16 build), the lookup cycles with their drafts and accepted drafts (
 7-9), and the sha256 of the reply's token ids. --policy goes to mk_set_policy (MK_POLICY keys, e.g. copy=1,ctail=0).
 --record FILE appends each request's whole sequence (prompt and reply ids, spaces between) as one line: the file
 MK_COPY_ORACLE reads, run with MK_COPY_ORACLE=FILE and copy=1 on the same tests for the ceiling of a perfect lookup.
+--digest (slow, for exactness runs): after each request, a hash per attention slot (the MTP layer's last) of the KV rows
+of the prompt and the reply's first DIGEST_ROWS positions (mk_state_digest's row hashes).
 --table: per label and test the token-weighted tok/s (all decode tokens over all decode seconds), tokens per cycle, ms per
 cycle, draft acceptance, the share of wide cycles and of lookup cycles with their acceptance; then whether every label
-gave each request the same token ids (greedy: the lookup changes which drafts are verified, never the output).
+gave each request the same token ids and, with --digest, the same KV rows (greedy: the lookup changes which drafts are
+verified, never the output or the state).
 Needs libqwen38mk.so (or qwen38mk.dll) built from this tree, and a context of at least 40,000 tokens for long."""
 import argparse
 import ctypes
@@ -39,6 +42,7 @@ from speed_client import PROMPTS  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(C.HERE))
 TESTS = ["verbatim", "edit", "quote", "revert", "short", "long"]
 WIDE_T = 8  # cycles verifying more tokens than this ran the deep pass
+DIGEST_ROWS = 128  # --digest: the reply's positions whose KV rows are compared (fewer than every test's reply has)
 
 
 def wrap(t):  # one user turn, thinking off (the chat template's shape)
@@ -122,6 +126,7 @@ class Eng:
             "mk_sequence": (i32, [vp, ip, i32]),
             "mk_is_eog": (i32, [vp, i32]),
             "mk_stats2": (i32, [vp, ctypes.POINTER(ctypes.c_longlong), i32]),
+            "mk_state_digest": (i32, [vp, ctypes.POINTER(ctypes.c_ulonglong), i32]),
             "mk_free": (None, [vp]),
         }
         for name, (res, args) in sig.items():
@@ -162,6 +167,25 @@ class Eng:
         out = (ctypes.c_int * max(n, 1))()
         return list(out[:self.check(self.L.mk_sequence(self.h, out, n), "mk_sequence")])
 
+    def kv_rows(self, upto):
+        """per attention slot (the MTP layer's last), the sha256 of its K / V row hashes at positions < upto (None: the
+        sequence has not committed that far). mk_state_digest: 8 header words ([1] committed n, [5] slots, [6] kv heads),
+        then n row hashes per (slot, K / V, kv head)"""
+        m = self.check(self.L.mk_state_digest(self.h, None, 0), "mk_state_digest")
+        w = (ctypes.c_ulonglong * m)()
+        self.check(self.L.mk_state_digest(self.h, w, m), "mk_state_digest")
+        n, slots, heads = w[1], w[5], w[6]
+        if n < upto:
+            return None
+        out = []
+        for s in range(slots):
+            h = hashlib.sha256()
+            for b in range(2 * heads):
+                at = 8 + (s * 2 * heads + b) * n
+                h.update(b"".join(x.to_bytes(8, "little") for x in w[at:at + upto]))
+            out.append(h.hexdigest())
+        return out
+
     def run(self, toks, limit):
         """one request on a fresh sequence: (reply ids, prefill s, decode s, cycles, wide cycles, stats before, after)"""
         self.L.mk_reset(self.h)
@@ -189,7 +213,7 @@ class Eng:
 
 class Client:
     def __init__(self, a):
-        self.label, self.gpu, self.policy = a.label, C.Gpu(a.gpu), a.policy
+        self.label, self.gpu, self.policy, self.digest = a.label, C.Gpu(a.gpu), a.policy, a.digest
         self.out = open(a.out, "a", encoding="utf-8")
         self.rec = open(a.record, "a", encoding="utf-8") if a.record else None
         self.e = Eng(a.lib, a.model, a.ctx, a.draft, a.draft_vocab or None)
@@ -221,6 +245,8 @@ class Client:
                "n": n, "dec_s": round(dec, 5), "cycles": cyc, "drafted": d[1], "accepted": d[2], "wide": wide,
                "cp_cycles": cp[0], "cp_drafted": cp[1], "cp_accepted": cp[2], "finish": finish,
                "ids_sha": hashlib.sha256(" ".join(map(str, out)).encode()).hexdigest(), **self.meta}
+        if self.digest:
+            rec["kv_sha"] = self.e.kv_rows(len(toks) + DIGEST_ROWS)
         if record:
             self.write(rec)
             if self.rec:
@@ -255,15 +281,24 @@ def table(paths):
             pct = lambda x, y: f"{100 * x / y:5.1f}%" if x is not None and y else "     -"  # noqa: E731
             print(f"{lab:12s} {t:8s} {n / s if s else 0:8.1f} {n / cyc if cyc else 0:8.2f} {1e3 * s / cyc if cyc else 0:7.2f} "
                   f"{pct(ac, dr):>6s} {pct(wd, cyc):>6s} {pct(cc, cyc):>7s} {pct(ca, cd):>7s} {len(rs):4d}")
-    # greedy: every label's reply to a request must be the same ids
-    first, bad = {}, 0
+    # greedy: every label's reply to a request must be the same ids, and its KV rows (--digest) the same rows
+    first, kv, bad, kvn = {}, {}, 0, 0
     for r in recs:
         k = (r["test"], r["item"], r.get("rep", 0))
         first.setdefault(k, (r["label"], r["ids_sha"]))
         if r["ids_sha"] != first[k][1]:
             bad += 1
             print(f"DIFFER: {r['test']} {r['item']} rep {r.get('rep', 0)}: {r['label']} against {first[k][0]}")
-    print(f"replies: {len(first)} requests, {'every label gave the same ids' if not bad else f'{bad} replies differ'}")
+        if r.get("kv_sha"):
+            kvn += 1
+            kv.setdefault(k, (r["label"], r["kv_sha"]))
+            slots = [s for s, (a, b) in enumerate(zip(r["kv_sha"], kv[k][1])) if a != b]
+            if slots:
+                bad += 1
+                print(f"KV ROWS DIFFER: {r['test']} {r['item']} rep {r.get('rep', 0)}: {r['label']} against {kv[k][0]}, "
+                      f"slots {slots} (the last: the MTP layer's)")
+    print(f"replies: {len(first)} requests, {kvn} with KV row digests, "
+          f"{'every label gave the same ids and rows' if not bad else f'{bad} differ'}")
     return 1 if bad else 0
 
 
@@ -281,6 +316,7 @@ def main():
     ap.add_argument("--tests", default=",".join(TESTS), help="comma-separated, from " + ",".join(TESTS))
     ap.add_argument("--reps", type=int, default=1, help="runs of each request")
     ap.add_argument("--record", help="append each request's whole sequence (ids) to this file: MK_COPY_ORACLE's input")
+    ap.add_argument("--digest", action="store_true", help="record a digest of each request's KV rows (slow; exactness runs)")
     ap.add_argument("--gpu", default="0", help="nvidia-smi GPU index for clock / power records, or none (default 0)")
     a = ap.parse_args()
     if a.table:
