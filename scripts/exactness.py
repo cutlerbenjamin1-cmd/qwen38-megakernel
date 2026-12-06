@@ -29,7 +29,8 @@ POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"),
             ("tight gates", "stop=0.9,drop=0.9"), ("loose gates", "stop=0.05,drop=0.05"),
             ("adaptive depth from 3", "depth=2,dmin=3"), ("4 drafts from position 600", "dctx=600"),
             ("no depth > 5 gates, deepest dropped below 0.9", "g7=0,droplast=0.9"), ("per-draft gates", "stop2=0.6,drop4=0.5"),
-            ("own top-1 gates", "chain=0"), ("lm_head drafts", "dq4=0"))
+            ("own top-1 gates", "chain=0"), ("lookup drafts", "copy=1,cmin=4"),
+            ("lookup drafts at 8 rows, 2 MTP drafts after them", "copy=1,cmin=4,cwide=0,ctail=2"), ("lm_head drafts", "dq4=0"))
 ESSAY = "Write a detailed essay of at least 2,000 words on how lighthouses were built, lit and kept, from antiquity to automation."
 GREEDY, SAMPLED_REQ = {"temperature": 0}, {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "seed": 7}
 PROMPTS = {"code": "Write a C++ function that parses a GGUF header.",
