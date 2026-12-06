@@ -559,7 +559,8 @@ void MKEngine::Impl::print_profile() {
         if (arr_n[i])
             fprintf(stderr, "  %-16s %8.2f %8.2f %8.2f\n", names[i], arr_first[i] / arr_n[i] / 1e3, arr_med[i] / arr_n[i] / 1e3,
                     arr_last[i] / arr_n[i] / 1e3);
-    for (int B = 0; B < (int) best_ns.size(); B++) { // (T = 0: batched launches; B > MAXD: lookup cycles of T = B - MAXD - 1)
+    // (T = 0: batched launches; B > MAXD: lookup cycles of T = B - MAXD - 1)
+    for (int B = 0; B < (int) best_ns.size(); B++) {
         if (best_ns[B].empty()) continue;
         const int T = B % (MAXD + 1);
         const char * lk = B > MAXD ? " lookup" : "";
@@ -1573,7 +1574,8 @@ void MKEngine::Impl::cp_put(const int * d, int k) {
     std::copy(d, d + k, hctl.tok + 1);
     // (stream 0, before the launch; the host waits for that launch before it writes cp_pin again)
     char * const dc = reinterpret_cast<char *>(hb.ctl);
-    CK(cudaMemcpyAsync(dc + offsetof(Ctl, tok) + sizeof(int), cp_pin, (size_t) k * sizeof(int), cudaMemcpyHostToDevice, 0));
+    const size_t nb = (size_t) k * sizeof(int);
+    CK(cudaMemcpyAsync(dc + offsetof(Ctl, tok) + sizeof(int), cp_pin, nb, cudaMemcpyHostToDevice, 0));
     if (hctl.dsmp) { // (the MTP's drafts were sampled: these are point masses)
         hctl.dsmp = cp_pin[MAXD] = 0;
         CK(cudaMemcpyAsync(dc + offsetof(Ctl, dsmp), cp_pin + MAXD, sizeof(int), cudaMemcpyHostToDevice, 0));
