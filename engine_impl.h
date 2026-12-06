@@ -1009,8 +1009,9 @@ struct MKEngine::Impl {
     float2 * aml_hi = nullptr;
     void set_view_hi();
     // one batched decode launch of lanes ks (>= 2, none live, every one past its prefill): returns each lane's tokens
-    // (empty: its context is full). Rows: lane i verifies T_i <= Tcap = MAXT / nl tokens (its drafts beyond are dropped,
-    // as att_cap_T drops them) and drafts up to Tcap - 1 for the next launch.
+    // (empty: its context is full). Rows: lane i verifies T_i <= Tcap tokens (MAXT / 2 for two lanes; else MAXT if the
+    // pass's rows / nl allow it, else at most 5; its drafts beyond are dropped, as att_cap_T drops them) and drafts
+    // up to Tcap - 1 for the next launch.
     std::vector<std::vector<int>> lanes_step(const std::vector<int> & ks);
     // one solo decode step of the live sequence (MKEngine::step's body): appends the emitted tokens to out
     int step_live(std::vector<int> & out);

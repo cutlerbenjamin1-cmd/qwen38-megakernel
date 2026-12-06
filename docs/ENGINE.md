@@ -316,7 +316,7 @@ error that names the cache's size, the free memory and what fits. `--agents`' sl
 
 Each layer's cache and the RoPE table hold 2 x MAXD rows (`KV_PAD`: 16, ~0.6 MB in all; 32 in the deep-pass build)
 past the context: with more than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to
-4 positions past it.
+4 positions past it (the deep-pass build: with more than 9 drafts, up to 12).
 
 In the per-layer scans made for the low-bit formats, K was ~2.3x as sensitive as V, and no setting that saved 0.5 GB
 or more stayed within the KL-divergence noise of the q8_0 cache, so the presets are opt-in.
