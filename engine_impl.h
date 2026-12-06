@@ -89,15 +89,17 @@ struct MKEngine::Impl {
     CopyIndex cix;
     std::vector<std::vector<int>> cp_orc;
     int cp_k = 0;
-    int * cp_pin = nullptr; // cp_put's pinned staging: [0, k) the drafts, [MAXD] 0 (dsmp)
-    // the most lookup drafts a cycle at position n verifies: 15 (the 16-row pass: a -DMK_MAXD=16 engine built with -d 8
-    // or more, so deep_why held at its load; cwide), else 7 (an engine built with -d 5 or more: the q8 cache and the grid
-    // the 8-row pass needs), else 4; each only where all of its rows lie in one attention partition
+    int * cp_pin = nullptr; // cp_put's pinned staging: [0, MAXD - 1) tok[1 ..], [MAXD] 0 (dsmp)
+    // the most lookup drafts a cycle at position n verifies: the current depth (depth_top: n_draft, 4 from dctx on), and
+    // more than 7 (the 16-row pass) only when the engine was also built with -d 8 or more (deep_why held at its load, the
+    // partials exist; cwide), more than 4 only when the depth is (the q8 cache and the grid were checked at load); each
+    // only where all of its rows lie in one attention partition
     int cp_kmax(int n) const;
     // the cycle's lookup drafts into d (k 0: none, the cycle verifies the MTP's). The choice reads committed tokens and
     // the accept counts of finished cycles only, never a probability, so a sampled request keeps its distribution
     CopyPlan cp_plan(int n, int * d);
-    // d[0, k) become tok[1 .. k] of the next launch (the device's ctl on stream 0, and hctl), verified as point masses
+    // d[0, k) become tok[1 .. k] of the next launch, the padding rows' slots after them the last draft (every slot a padded
+    // pass reads holds a valid id), dsmp 0 (point masses): the device's ctl on stream 0, and hctl
     void cp_put(const int * d, int k);
     // Images (MKEngine::MKImage): spans of positions whose input is an embedding row, with M-RoPE positions. llama.cpp's
     // layout for Qwen-VL (mtmd, IMROPE): the span's rope base r is the position after the text before it; raster row q

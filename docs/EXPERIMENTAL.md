@@ -71,10 +71,13 @@ is off by default in every build.
   wide the cycle is depend only on committed tokens and on the accept counts of finished cycles, never on a
   probability (`tests/spec_rng_sim.py` checks this on a replica of the sampled decode loop, with cycles that mix both
   sources).
-- **Width:** up to 15 drafts in the 16-row pass when it may run (a deep-pass build loaded with `-d` 8 or more, so its
-  conditions above held at load; the 16 positions in one attention partition; key `cwide=1`), else up to 7 (an engine
-  loaded with `-d` 5 or more), else 4. The `tier` rule does not apply: it reads MTP probabilities that a copied draft
-  does not have.
+- **Width:** as many drafts as the draft depth (`-d`, or the lower depth the caller set since; at most 4 from `dctx`
+  on; none at depth 0), so a step still returns at most `-d` + 1 tokens. More than 7 take the 16-row pass, which a
+  deep-pass build runs for them only when it was loaded with `-d` 8 or more (its conditions above held at load) and the
+  16 positions lie in one attention partition (key `cwide=0`: never); else at most 7, and at most 4 where 8 rows would
+  cross a partition. Any 9 to 16 rows run the whole 16-row pass. The `tier` rule does not apply: it reads MTP
+  probabilities that a copied draft does not have, so in a deep-pass build loaded with `-d` 15 an MTP cycle takes 16
+  rows when `tier` expects them to pay, a lookup cycle whenever its source fills them.
 - **The MTP tail:** a lookup cycle whose source goes on is likely followed by another, so it keeps `ctail` MTP drafts at
   its tail (default 0). With none the launch still runs the MTP layer's catch-up rows, so its KV rows are those of a
   run without lookup. When a copy ends after such a cycle, the next cycle has no drafts and verifies one token;

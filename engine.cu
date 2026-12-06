@@ -1539,6 +1539,8 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     launch(MODE_DECODE, T, 0, 0, cp_k > 0 && nd == 0 && top > 0);
     ctl_fetch(c);
     stale_replay = false; // (this launch wrote the replay rows and q' the next one reads)
+    // (after a launch without a draft pass, mtp_only included, ctl's tok[1 ..], nd_prod, dconf, dchain, nd_stop and
+    // dsmp are the previous tail's: nd_avail 0 keeps the next T, the tier rule and the spec log off them)
     nd_avail = nd > 0 ? std::min(nd, c.nd_prod) : 0;
 #if MK_SPEC_LOG
     slog_cycle(n0, T, drafts, c);
@@ -1554,34 +1556,42 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
 }
 
 int MKEngine::Impl::cp_kmax(int n) const {
+    const int dmax = depth_top(n); // (the current depth: a step emits at most n_draft + 1 tokens, mk_step's buffer)
 #if MK_MAXD > 8
-    if (pol.cwide && n_draft_cap > MAXT - 1 && att_cap_T(n, MAXD) == MAXD) return MAXD - 1;
+    if (pol.cwide && dmax > MAXT - 1 && n_draft_cap > MAXT - 1 && att_cap_T(n, MAXD) == MAXD) return dmax;
 #endif
-    if (n_draft_cap > 4 && att_cap_T(n, MAXT) == MAXT) return MAXT - 1;
-    return att_cap_T(n, 5) - 1;
+    if (dmax > 4 && att_cap_T(n, MAXT) == MAXT) return std::min(dmax, MAXT - 1);
+    return std::min(dmax, att_cap_T(n, 5) - 1);
 }
 
 CopyPlan MKEngine::Impl::cp_plan(int n, int * d) {
     if (!pol.copy || live >= 0) return {};
     const int kmax = cp_kmax(n);
     if (kmax <= 0) return {};
-    if (!cp_orc.empty()) return cix.oracle(cp_orc, seq, kmax, d);
-    cix.sync(seq, spans, pol.cmin, ctx);
-    return cix.plan(cix.need(pol.cmin, pol.cmax), kmax, d);
+    CopyPlan p;
+    if (!cp_orc.empty()) {
+        p = cix.oracle(cp_orc, seq, kmax, d);
+    } else {
+        cix.sync(seq, spans, pol.cmin, ctx);
+        p = cix.plan(cix.need(pol.cmin, pol.cmax), kmax, d);
+    }
+    for (int i = 0; i < p.k; i++) // (an id outside the vocabulary ends the drafts: they index embedding and lm_head rows)
+        if (d[i] < 0 || d[i] >= VOCAB) p.k = i, p.cont = false;
+    return p;
 }
 
 void MKEngine::Impl::cp_put(const int * d, int k) {
     if (!cp_pin) CK(mk_host_alloc(&cp_pin, (size_t) (MAXD + 1) * sizeof(int), cudaHostAllocDefault));
-    std::copy(d, d + k, cp_pin);
-    std::copy(d, d + k, hctl.tok + 1);
+    for (int i = 0; i < MAXD - 1; i++) cp_pin[i] = d[std::min(i, k - 1)]; // (the padding rows' slots: the last draft)
+    cp_pin[MAXD] = 0;
+    std::copy(cp_pin, cp_pin + MAXD - 1, hctl.tok + 1);
+    hctl.dsmp = 0;
     // (stream 0, before the launch; the host waits for that launch before it writes cp_pin again)
     char * const dc = reinterpret_cast<char *>(hb.ctl);
-    const size_t nb = (size_t) k * sizeof(int);
+    const size_t nb = (size_t) (MAXD - 1) * sizeof(int);
     CK(cudaMemcpyAsync(dc + offsetof(Ctl, tok) + sizeof(int), cp_pin, nb, cudaMemcpyHostToDevice, 0));
-    if (hctl.dsmp) { // (the MTP's drafts were sampled: these are point masses)
-        hctl.dsmp = cp_pin[MAXD] = 0;
-        CK(cudaMemcpyAsync(dc + offsetof(Ctl, dsmp), cp_pin + MAXD, sizeof(int), cudaMemcpyHostToDevice, 0));
-    }
+    // (dsmp 0 on every lookup cycle: sample_targets verifies the drafts as point masses, not by the last tail's q')
+    CK(cudaMemcpyAsync(dc + offsetof(Ctl, dsmp), cp_pin + MAXD, sizeof(int), cudaMemcpyHostToDevice, 0));
 }
 
 std::vector<float> MKEngine::last_hidden() {
