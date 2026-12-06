@@ -5,11 +5,12 @@ per step) and int8 decode attention. A third, the L2 prefetch budgets, is a tool
 the regular release packages; each builds from source with one flag ([BUILDING.md](BUILDING.md) has the rest of the
 build), and the L2 budgets also have a [Windows pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune)
 (the code of 2026-11-04, on llama.cpp b10246).
-The default build stays the served one: 7 drafts, every KV preset, the full 262,144-token context.
+The default build stays the served one: 7 drafts, every KV preset, the full 262,144-token context. Lookup drafts, drafts
+copied from the conversation's own text, are an opt-in `MK_POLICY` setting of every build, made for the deep pass.
 
-Contents: [the deep pass](#the-deep-pass) - [int8 decode attention](#int8-decode-attention) - [both
-together](#both-together) - [speed](#speed) - [how it was measured](#how-it-was-measured) - [L2 prefetch
-budgets](#l2-prefetch-budgets).
+Contents: [the deep pass](#the-deep-pass) - [lookup drafts](#lookup-drafts) - [int8 decode
+attention](#int8-decode-attention) - [both together](#both-together) - [speed](#speed) - [how it was
+measured](#how-it-was-measured) - [L2 prefetch budgets](#l2-prefetch-budgets).
 
 ## The deep pass
 
@@ -51,6 +52,51 @@ build, and its support for the low-bit KV presets is on the list.
 - **Speed:** [below](#speed).
 - **On the list:** the low-bit KV presets with drafts 8-15, and int8 attention in the 16-row pass ([both
   together](#both-together)).
+
+## Lookup drafts
+
+A reply that copies its prompt (a file returned with an edit, a quote, lines reproduced verbatim) already gets about
+7.5 of 8 tokens per cycle from the MTP drafts at 7 drafts: what limits it is the rows a cycle verifies and the MTP draft
+steps each cycle spends. With `MK_POLICY` key `copy=1` ([its keys](CONFIGURATION.md#mk_policy-keys)) the host proposes
+drafts copied from the sequence itself, which cost no MTP step and can fill the 16-row pass of the deep-pass build. It
+is off by default in every build.
+
+- **The rule:** before each decode cycle the host looks for the sequence's last `cmin` tokens (12) earlier in the
+  sequence; when they occur, the tokens that followed their newest occurrence become the cycle's drafts in place of
+  the MTP's. A match may overlap its own end (a repeating run is proposed with its period), and image rows end a match.
+  Without a match the cycle verifies the MTP's drafts as before.
+- **Output:** lookup drafts are verified like the MTP's. Greedy output is the same token ids, and a sampled request
+  verifies them as point masses (accepted with the model's probability of the copied token, a rejection drawn from
+  the rest of the distribution), so its output keeps its distribution. Which drafts are proposed, how many, and how
+  wide the cycle is depend only on committed tokens and on the accept counts of finished cycles, never on a
+  probability (`tests/spec_rng_sim.py` checks this on a replica of the sampled decode loop, with cycles that mix both
+  sources).
+- **Width:** as many drafts as the draft depth (`-d`, or the lower depth the caller set since; at most 4 from `dctx`
+  on; none at depth 0), so a step still returns at most `-d` + 1 tokens. More than 7 take the 16-row pass, which a
+  deep-pass build runs for them only when it was loaded with `-d` 8 or more (its conditions above held at load) and the
+  16 positions lie in one attention partition (key `cwide=0`: never); else at most 7, and at most 4 where 8 rows would
+  cross a partition. Any 9 to 16 rows run the whole 16-row pass. The `tier` rule does not apply: it reads MTP
+  probabilities that a copied draft does not have, so in a deep-pass build loaded with `-d` 15 an MTP cycle takes 16
+  rows when `tier` expects them to pay, a lookup cycle whenever its source fills them.
+- **The MTP tail:** a lookup cycle whose source goes on is likely followed by another, so it keeps `ctail` MTP drafts at
+  its tail (default 0). With none the launch still runs the MTP layer's catch-up rows, so its KV rows are those of a
+  run without lookup. When a copy ends after such a cycle, the next cycle has no drafts and verifies one token;
+  `ctail` trades that cycle against the MTP steps of every copying one.
+- **Backoff:** reverting a diff offers near-identical text on both sides. A lookup cycle that accepts fewer than
+  `cmiss` (4) of its drafts doubles the required match up to `cmax` (12, 24, 36), and one that accepts all of them steps
+  it back down.
+- **The index:** one per sequence on the host, every `cmin`-gram's position in a hash chain; a lookup checks the whole
+  match against the tokens. Its cost per cycle does not grow with the context; it takes ~3 MB at 262,144 positions. It
+  follows truncation, rewinds, checkpoints, parked conversations and side requests (rebuilt from the sequence when it
+  comes back).
+- **Scope:** the engine's own sequence. Parallel slots never propose lookup drafts; their batched passes run as before.
+- **Measuring:** `bench/suite/copy_client.py` ([the copy suite](../bench/suite/README.md#the-copy-suite)) runs four
+  copying replies and the regression prompts over the C API and reports tokens and ms per cycle, acceptance and the
+  share of wide and lookup cycles; `MK_COPY_ORACLE` replays recorded greedy runs as the lookup's source, the ceiling of
+  a perfect lookup. `mk_stats2` counts lookup cycles, their drafts and the cycles that took the 16-row pass, and
+  `MK_PROFILE` keeps lookup cycles in tables of their own.
+- **Status:** not yet measured on a GPU. The defaults of `cmin`, `cmiss` and `ctail` are the starting points of the
+  copy suite's sweeps, not tuned values.
 
 ## Int8 decode attention
 

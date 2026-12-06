@@ -34,6 +34,8 @@ struct MKStats {
     long long drafted = 0;
     long long accepted = 0;
     int last_T = 0, last_nd = 0, last_acc = 0; // the last step: tokens verified, drafts produced, accepted
+    long long wide = 0;                        // cycles that verified more than 8 tokens (the deep pass)
+    long long cp_cycles = 0, cp_drafted = 0, cp_accepted = 0; // lookup (copy) cycles, their drafts, those accepted
 };
 
 // MK_VERBOSE (set, and not 0): the load's details and the engine's other notes on stderr; otherwise its warnings, errors

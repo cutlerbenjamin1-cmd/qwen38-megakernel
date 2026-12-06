@@ -7,6 +7,7 @@
 #include "mk_shared.cuh"
 #include "mk_launch.h"
 #include "host_pin.h" // (every pinned host allocation: mk_host_alloc / mk_host_free)
+#include "copy_index.h"
 
 using namespace mk;
 
@@ -68,6 +69,11 @@ struct MKEngine::Impl {
         float dstop = 0.5f, tier = 3.0f; // deep chain: g7's stop past draft 7; drafts 8.. verified if their chain sum >= tier
         int gate_chain = 1;
         int h1 = 1; // sampling: sampled drafts (Launch::spec_smp)
+        // lookup (copy) drafts (step_live, cp_plan): copy 1 proposes the tokens that followed the newest earlier occurrence
+        // of the sequence's last cmin tokens (a lookup cycle accepting fewer than cmiss of them doubles that length, up to
+        // cmax; one accepting all steps it back down); ctail: the MTP drafts kept at the tail of a lookup cycle whose
+        // source goes on; cwide 0: lookup cycles verify at most 8 rows
+        int copy = 0, cmin = 12, cmiss = 4, cmax = 36, ctail = 0, cwide = 1;
     } pol;
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
@@ -77,6 +83,24 @@ struct MKEngine::Impl {
     void slog_drafts();
 #endif
     std::vector<int> seq; // the sequence so far: prompt(s) and emitted tokens (position = index)
+    // Lookup (copy) drafts (Policy::copy; the engine's own sequence only, never a parallel slot). cix: seq's lookup state,
+    // cut or cleared wherever seq shrinks or is replaced, swapped with a lane's; cp_orc: MK_COPY_ORACLE's sequences (the
+    // source instead of seq's own text); cp_k: the lookup drafts the last decode step verified (0: the MTP's)
+    CopyIndex cix;
+    std::vector<std::vector<int>> cp_orc;
+    int cp_k = 0;
+    int * cp_pin = nullptr; // cp_put's pinned staging: [0, MAXD - 1) tok[1 ..], [MAXD] 0 (dsmp)
+    // the most lookup drafts a cycle at position n verifies: the current depth (depth_top: n_draft, 4 from dctx on), and
+    // more than 7 (the 16-row pass) only when the engine was also built with -d 8 or more (deep_why held at its load, the
+    // partials exist; cwide), more than 4 only when the depth is (the q8 cache and the grid were checked at load); each
+    // only where all of its rows lie in one attention partition
+    int cp_kmax(int n) const;
+    // the cycle's lookup drafts into d (k 0: none, the cycle verifies the MTP's). The choice reads committed tokens and
+    // the accept counts of finished cycles only, never a probability, so a sampled request keeps its distribution
+    CopyPlan cp_plan(int n, int * d);
+    // d[0, k) become tok[1 .. k] of the next launch, the padding rows' slots after them the last draft (every slot a padded
+    // pass reads holds a valid id), dsmp 0 (point masses): the device's ctl on stream 0, and hctl
+    void cp_put(const int * d, int k);
     // Images (MKEngine::MKImage): spans of positions whose input is an embedding row, with M-RoPE positions. llama.cpp's
     // layout for Qwen-VL (mtmd, IMROPE): the span's rope base r is the position after the text before it; raster row q
     // has (t, h, w) = (r, r + q / nx, r + q % nx), RoPE frequency i takes t, h, w for i % 3 = 0, 1, 2 (sections 11 / 11 /
@@ -328,10 +352,11 @@ struct MKEngine::Impl {
     std::vector<long> ph_n = std::vector<long>(PH_COUNT, 0);
     double launch_ns = 0;
     long launches = 0;
-    // min over launches of each barrier-to-barrier interval, keyed by (T, barrier index)
-    std::vector<std::vector<double>> best_ns = std::vector<std::vector<double>>(MAXD + 1);
-    std::vector<std::vector<int>> best_tag = std::vector<std::vector<int>>(MAXD + 1);
-    std::vector<std::vector<double>> best_fill = std::vector<std::vector<double>>(MAXD + 1);
+    // min over launches of each barrier-to-barrier interval, keyed by (T, barrier index); lookup cycles (cp_k) at T + MAXD + 1
+    // (their MTP tail differs, so a barrier index is another phase there)
+    std::vector<std::vector<double>> best_ns = std::vector<std::vector<double>>(2 * (MAXD + 1));
+    std::vector<std::vector<int>> best_tag = std::vector<std::vector<int>>(2 * (MAXD + 1));
+    std::vector<std::vector<double>> best_fill = std::vector<std::vector<double>>(2 * (MAXD + 1));
     std::vector<double> arr_first = std::vector<double>(PH_COUNT, 0.0), arr_med = std::vector<double>(PH_COUNT, 0.0),
                         arr_last = std::vector<double>(PH_COUNT, 0.0);
     std::vector<long> arr_n = std::vector<long>(PH_COUNT, 0);
@@ -569,7 +594,8 @@ struct MKEngine::Impl {
     // emb_host holding at least `floats` (grown: pinned, mapped; cP.emb follows it)
     void emb_reserve(size_t floats);
 
-    void launch(int mode, int T, int last, int score = 0);
+    // mtp_only (decode, ndraft 0): Launch::ndraft -1, the MTP catch-up rows without a draft (a lookup cycle's tail)
+    void launch(int mode, int T, int last, int score = 0, bool mtp_only = false);
 
     // MK_PROFILE: one decode launch's barrier stamps (T: its rows; 0 = a batched launch)
     void prof_collect(int T);
@@ -926,6 +952,7 @@ struct MKEngine::Impl {
         int ctx = 0;
         Bufs hb{};
         std::vector<int> seq;
+        CopyIndex cix; // (swapped with seq; a lane never proposes lookup drafts)
         Ctl hctl{};
         int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0, dv_n = 0;
         bool all_acc = true;

@@ -413,6 +413,12 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `chain` | `1` | what the gates compare: `1` the running product of the top-1 probabilities, `0` each draft's own top-1 probability, `2` with sampled drafts the product of the drafted tokens' own probabilities (drop gates off) |
 | `h1` | `1` | when sampling, draft by sampling the MTP head (`0`: its top-1 token) |
 | `dq4` | - | with the draft head's Q4_K copy (`MK_DRAFT_Q4`, on by default): `1` the copy, `0` lm_head (from the next launch) |
+| `copy` | `0` | `1`: lookup drafts. When the sequence's last `cmin` tokens occurred earlier in it, the tokens that followed the newest such occurrence are verified in place of the MTP's drafts, as many as the draft depth (`-d`, 4 from `dctx` on; none at 0): more than 7 only in the 16-row pass of a deep-pass build loaded with `-d` 8 or more (the engine's own sequence, not parallel slots; [EXPERIMENTAL.md](EXPERIMENTAL.md#lookup-drafts)) |
+| `cmin` | `12` | the tokens the end of the sequence must match before a copy is proposed, 4 to 64 |
+| `cmiss` | `4` | a lookup cycle that accepts fewer drafts than this doubles the required match (12, 24, 36 with the defaults); one that accepts all of them steps it back down |
+| `cmax` | `36` | the longest match the backoff asks for, 4 to 256 (at or below `cmin`: no backoff) |
+| `ctail` | `0` | MTP drafts kept at the tail of a lookup cycle whose source goes on (`0`: none, the MTP's catch-up rows still run); up to 7, 15 in a deep-pass build |
+| `cwide` | `1` | `0`: lookup cycles verify at most 8 tokens, also in a deep-pass build (A/B against the 16-row pass) |
 
 No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; the deepest draft is still dropped below
 `droplast`, 0.4), the A/B baseline for the defaults.
@@ -663,10 +669,10 @@ A `--state-dir` file is keyed by the binary, the GPU (name, compute capability, 
 the KV formats, the prompt, and every `MK_*` variable in the environment except those that only change decode,
 logging, timing or the load path: names starting with `MK_STATE`, `MK_POLICY`, `MK_PROFILE`, `MK_SPEC_LOG`,
 `MK_MEMLOG`, `MK_LOADLOG`, `MK_LOAD_`, `MK_WDIGEST`, `MK_WATCHDOG`, `MK_CK_SLOTS`, `MK_STACK_LIMIT`,
-`MK_RESERVE_EARLY`, `MK_VRAM_`, `MK_GSB`, `MK_PF_PROFILE`, `MK_PF_GAPS`, `MK_PF_SYNC`, `MK_CK_DEVICE`, `MK_STORE_`,
-`MK_SLOT_RESERVE`, `MK_CUDAMALLOC`, `MK_VERBOSE`, `MK_AGENTS`, and the former `MK_K1`, `MK_K2`, `MK_K6`, `MK_DATTN`,
-`MK_PF_GLU_MIX`, `MK_K8_NT`, `MK_ATTN`, `MK_ATTN_SPLIT`, `MK_ATTN_PV16`, `MK_REENC3`, `MK_IQ4NL_Q8`, `MK_AB_F32`; nor any
-variable whose name marks a secret
+`MK_RESERVE_EARLY`, `MK_VRAM_`, `MK_GSB`, `MK_COPY_ORACLE`, `MK_PF_PROFILE`, `MK_PF_GAPS`, `MK_PF_SYNC`, `MK_CK_DEVICE`,
+`MK_STORE_`, `MK_SLOT_RESERVE`, `MK_CUDAMALLOC`, `MK_VERBOSE`, `MK_AGENTS`, and the former `MK_K1`, `MK_K2`, `MK_K6`,
+`MK_DATTN`, `MK_PF_GLU_MIX`, `MK_K8_NT`, `MK_ATTN`, `MK_ATTN_SPLIT`, `MK_ATTN_PV16`, `MK_REENC3`, `MK_IQ4NL_Q8`,
+`MK_AB_F32`; nor any variable whose name marks a secret
 (`KEY`, `TOKEN`, `SECRET`, `PASS` or `PASSWORD` as one of the `_`-separated words of its name, as `MK_API_KEY` and
 `MK_CLIENT_KEY`: the key is stored in the file in clear text). Any other change saves a new file instead of restoring a
 stale one. A file is on the disk before it takes its name (on Linux readable by its owner only: `0600`, a new directory
@@ -744,6 +750,7 @@ a value acts when it is set to anything.
 | `MK_KV_WIN_ALL=1` | with `MK_KV_WIN`: rings for the q8_0 sides too; their rows are the same q8_0 rows, so the output must stay byte-identical (a test of the ring paths) |
 | `MK_GSB=N` | CLI `--bench-phases`: the grid-barrier benchmark on N blocks instead, every form: `0` upstream's (the engine's), `1`-`3` flag-broadcast and relaxed-polling variants (measured slower: 0.61-0.94 us against 0.51-0.55 us per barrier) |
 | `MK_GSB_REPS` | repeats of the barrier benchmark (at least 3, default 15) |
+| `MK_COPY_ORACLE=path` | with `MK_POLICY` key `copy=1`: the lookup drafts come from this file instead of the sequence's text. It holds token sequences, one per line, ids separated by blanks or commas (`bench/suite/copy_client.py --record` writes each request's); while the sequence is a prefix of one of them, the lookup proposes the rest of it: replayed greedy runs measure what a perfect lookup gains |
 
 ## Not settings
 

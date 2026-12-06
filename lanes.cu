@@ -6,6 +6,7 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(ctx, l.ctx);
     std::swap(hb, l.hb);
     std::swap(seq, l.seq);
+    std::swap(cix, l.cix);
     std::swap(hctl, l.hctl);
     std::swap(kv_top, l.kv_top);
     std::swap(nd_avail, l.nd_avail);
@@ -363,6 +364,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         ck_make_plan();
         reset();
         seq.clear();
+        cix.clear();
         lane_out();
 #if MK_TEST_SLOTS_FAIL
         if (const auto f = mkenv::opt_int("MK_TEST_SLOTS_FAIL_AT"); f && *f == k) {
@@ -523,7 +525,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     for (int i = 0; i < nl; i++) {
         if (li[i] < 0) continue;
         Lane & l = lanes[ks[i]];
-        l.kv_top = std::max(l.kv_top, l.hctl.n + Ti[i] + nd[i]);
+        l.kv_top = std::max(l.kv_top, l.hctl.n + std::max(lane_slot(Ti[i]), Ti[i] + nd[i])); // (padding rows too: launch's)
         const Bufs v = lane_main_view(l, L.ln[li[i]].r0);
         CK(mkl::set_cBs_async(&v, sizeof(Bufs), view_main(ks[i]) * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
         if (L.mtpb) { // (the lane's MTP view: its buffers as they are now, rows at row ks[i])

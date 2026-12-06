@@ -20,6 +20,7 @@ No dataset is part of this repository. `fetch.py` downloads them on your machine
 | `scratch_client.py` | the ~101.6k-token prompt read from scratch |
 | `maxctx_client.py` | speed and accuracy at the largest context (262,144 tokens with preset D or F) |
 | `parallel_client.py` | several agents at once: decode per request, first token on long contexts, a long prompt arriving while another request decodes (a port of open-jet's `bench/parallel_bench.py`) |
+| `copy_client.py` | the copy suite: replies that copy their prompt (verbatim lines, a file with one edit, quote and explain, revert a diff), over the C API: tokens per cycle, ms per cycle, acceptance, wide and lookup cycles ([below](#the-copy-suite)) |
 | `score.py` | scores the answers offline (HumanEval only with `--exec-humaneval`) |
 | `summarize.py` | the tables |
 | `prompts/pf38k.txt` | the 38k-token prompt: the first 100,000 bytes of an earlier version of this engine's `qwen38_mk.cu` |
@@ -167,6 +168,42 @@ the question totals and the full-context table, and writes them as JSON with `--
   counts its streamed chunks while the long prompt is processed, as open-jet's script does: one chunk per token on
   servers that stream token by token. Each request's header carries the run's start time, so nothing is reused across
   runs.
+
+## The copy suite
+
+`copy_client.py` measures decode on replies that copy their prompt, the workload of lookup drafts (`MK_POLICY` key
+`copy`, [EXPERIMENTAL.md](../../docs/EXPERIMENTAL.md#lookup-drafts)). It drives the engine through the C API
+(`libqwen38mk.so` or `qwen38mk.dll` built from this tree), not a server: it needs the cycles, the deep-pass cycles and the
+lookup counters, which a reply's timings do not carry, and the token ids. Every request is greedy with thinking off, on
+a fresh sequence, and every document is cut from `prompts/pf38k.txt`, so no download is needed.
+
+| Test | Request | Out |
+|---|---|---|
+| `verbatim` | the file's first ~25k tokens, then "reproduce the first 60 lines" | ~1,080 tokens |
+| `edit` | two files of ~1,024 tokens, each returned in full with one line inserted | ~1,030 tokens each |
+| `quote` | a ~7.5k-token file, then "quote `main_control` verbatim, then explain it" | up to 1,536 tokens |
+| `revert` | a ~1,024-token file after a three-hunk change, the change as a unified diff, then "return the file as it was" | ~1,024 tokens |
+| `short` | the speed client's four short prompts (no copying: the regression rows) | 512 tokens each |
+| `long` | the whole of `pf38k.txt` (~38k tokens) and the speed client's question | 256 tokens |
+
+```sh
+python3 -I bench/suite/copy_client.py <gguf> --label d7 --out copy.jsonl --draft 7 --record oracle.txt
+python3 -I bench/suite/copy_client.py <gguf> --label d7_copy --out copy.jsonl --draft 7 --policy copy=1
+MK_COPY_ORACLE=oracle.txt python3 -I bench/suite/copy_client.py <gguf> --label d7_oracle --out copy.jsonl --policy copy=1
+python3 -I bench/suite/copy_client.py --table copy.jsonl
+```
+
+The first run also records each request's whole sequence (`--record`: prompt and reply ids, one line each). With
+`MK_COPY_ORACLE` set to that file and `copy=1`, the lookup proposes each reply's own greedy continuation: the ceiling of
+a perfect lookup, every draft accepted (`ctail=N` in `--policy` keeps N MTP drafts at the tail of such a cycle, for the
+cost of the cycle after a copy ends). A deep-pass build (`-DMK_MAXD=16`) runs with `--draft 15`; `tier=0` in `--policy`
+lets every MTP cycle take the 16-row pass.
+`--table` prints per label and test the token-weighted tok/s, tokens per cycle, ms per cycle, draft acceptance, the
+share of cycles that verified more than 8 tokens and of lookup cycles, then checks that every label gave each request
+the same token ids (it exits with status 1 when one differs). With `--digest` (slow: an exactness run, not a timed one)
+each request also records a digest per attention slot of the KV rows of its prompt and its reply's first 128 positions,
+the MTP layer's slot included, and `--table` checks those too. Compare labels of one session, in A-B-A order, as for
+the other tables.
 
 The accuracy against llama.cpp's own distributions (KL divergence) is measured with the CLI, not the server: see
 [BENCHMARKS.md](../../docs/BENCHMARKS.md#reproducing). The engine's parallel slots can also be checked and timed without

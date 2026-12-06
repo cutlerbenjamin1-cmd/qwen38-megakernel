@@ -22,6 +22,18 @@ blk=1 with position keys is biased (blk_pos_ng, no gates: p = 4e-10; with the de
 tok_chain2_d1: total variation up to 0.07) and fits without drop gates.
 The blk configurations are the record of this analysis.
 
+Lookup (copy) drafts, MK_POLICY copy=1 (the cp configurations): before each launch tests/copy_ref.py's index of the
+committed tokens proposes up to 7 drafts in place of the MTP chain's (here cmin 2, cmax 4, cmiss 2, so that matches are
+frequent at V = 8), verified as point masses: accepted with p(d), a rejection drawn from p without d (sample_targets'
+rule for dsmp = 0). The backoff follows each lookup cycle's accept count, and a lookup cycle whose source goes on keeps
+ctail MTP drafts at its tail, so a position the MTP chain drafted can be re-drafted by the lookup and the other way
+round (the re-draft class holds both). cp_peek is the negative control: it keeps a lookup only when the acceptance
+number of its first draft would accept it, a rule that reads a random number, which the law test must reject.
+Results on 2026-12-06 (200k seeds per configuration): cp_t0 and cp_t2 fit (law: min p 0.020 and 0.052 over the 12
+positions, 0.24 and 0.62 after Bonferroni; the re-draft class, 867k and 950k positions, p = 0.70 and 1.00; about a
+fifth of the launches were lookup cycles); cp_peek is rejected from t6 on (p = 0 in double precision, total variation
+up to 0.055), so the test sees a proposal rule that reads the random numbers.
+
 Not modelled (the engine has them; each of its gate inputs and row caps is fixed before the draft number of the
 position it acts on is drawn, the property the position keys rely on):
   - the gates' confidence: here the top-1 probability of the proposal q' the draft is drawn from (filtered, tempered);
@@ -30,8 +42,8 @@ position it acts on is drawn, the property the position keys rely on):
   - verifying fewer drafts than the chain made: here every launch verifies all of them; the engine caps the rows at
     an attention-partition edge (att_cap_T), at 5 when 6-8 rows would cross one, by the policy's draft count
     (nd_avail) and in deep builds by the tier rule, so a position can be drafted, left unverified and drafted again;
-  - penalties, parallel slots (lanes), the tier gate, h1 = 0 (point-mass drafts) and a token twice in the draft
-    vocabulary (dq_prob sums its entries);
+  - penalties, parallel slots (lanes), the tier gate, h1 = 0 (top-1 MTP drafts; the lookup's point masses are
+    modelled) and a token twice in the draft vocabulary (dq_prob sums its entries);
   - the first token's key: here 2 * 0 + 1 (one prefill launch at n = 0); in the engine 2 n0 + 1, n0 the start of the
     last prefill launch.
 usage: spec_rng_sim.py [--seeds N] [--configs a,b,..] [--L 12] [--V 8]   (needs scipy; ~20 s per 100k seeds and configuration)"""
@@ -40,6 +52,8 @@ import random
 import sys
 
 from scipy.stats import chi2 as chi2d
+
+import copy_ref
 
 M64 = (1 << 64) - 1
 DKEY = 0xD1B54A32D192ED03
@@ -112,15 +126,18 @@ def run_one(seed, cfg, P, Q, L, x0, nd_max=7):
     cls.append((0, 0))
     n = 1
     tok = [seq[1]]
-    dq = []      # dq[i]: proposal of draft tok[i + 1]
+    dq = []      # dq[i]: proposal of draft tok[i + 1] (None: a lookup draft, a point mass)
     dflag = []   # redraft flag of draft tok[i + 1]
+    cp = cfg.get("cp", 0)
+    cix = copy_ref.CopyIndex() if cp else None
+    CMIN, CMAX, CMISS, KMAX = 2, 4, 2, 7
 
-    def chain(Pc, bonus):
+    def chain(Pc, bonus, nd):
         nonlocal tok, dq, dflag
         tok, dq, dflag = [bonus], [], []
         ch = 1.0
         nd_prod = 0
-        for k in range(nd_max):
+        for k in range(nd):
             q = Q[(tok[k], min(k, 7))]
             conf = max(q)
             pos = Pc + 1 + k
@@ -138,8 +155,18 @@ def run_one(seed, cfg, P, Q, L, x0, nd_max=7):
                 break
         tok, dq, dflag = tok[:nd_prod + 1], dq[:nd_prod], dflag[:nd_prod]
 
-    chain(n, tok[0])
+    chain(n, tok[0], nd_max)
     while len(seq) <= L:
+        lk, cont = 0, False
+        if cp:  # (the lookup reads the committed tokens and the backoff, nothing else; cp_peek also reads a number)
+            cix.sync(seq, [], CMIN, 1024)
+            k, cont, d = cix.plan(cix.need(CMIN, CMAX), KMAX)
+            if k and cfg.get("peek") and not urand(seed, 2 * n) < P[tok[0]][d[0]]:
+                k = 0
+            if k:
+                lk = k
+                tok, dq, dflag = [tok[0]] + d, [None] * k, [n + 1 + j in drafted for j in range(k)]
+                drafted.update(n + 1 + j for j in range(k))
         T = len(tok)
         rows_p = [P[tok[i]] for i in range(T)]
         tg = [None] * T
@@ -180,6 +207,13 @@ def run_one(seed, cfg, P, Q, L, x0, nd_max=7):
         else:
             for i in range(T):
                 p = rows_p[i]
+                if i < T - 1 and dq[i] is None:  # (a point mass: accepted with p(d), else drawn from p without d)
+                    d = tok[i + 1]
+                    if urand(ekey, 2 * (n + i)) < p[d]:
+                        tg[i] = d
+                        continue
+                    tg[i] = draw(p, urand(seed, 2 * (n + i) + 1), d)
+                    break
                 if i < T - 1:
                     d, q = tok[i + 1], dq[i]
                     if urand(ekey, 2 * (n + i)) * q[d] < p[d]:
@@ -197,6 +231,11 @@ def run_one(seed, cfg, P, Q, L, x0, nd_max=7):
         STATS["launch"] = STATS.get("launch", 0) + 1
         STATS["T"] = STATS.get("T", 0) + T
         STATS["acc"] = STATS.get("acc", 0) + a
+        if lk:
+            STATS["cp"] = STATS.get("cp", 0) + 1
+            STATS["cp_d"] = STATS.get("cp_d", 0) + lk
+            STATS["cp_acc"] = STATS.get("cp_acc", 0) + a
+            cix.backoff(lk, a, CMIN, CMISS, CMAX)
         for i in range(a + 1):
             seq.append(tg[i])
             if i < T - 1:
@@ -204,7 +243,7 @@ def run_one(seed, cfg, P, Q, L, x0, nd_max=7):
             else:
                 cls.append((0, 0))  # bonus row: no draft
         n = n + a + 1
-        chain(n, tg[a])
+        chain(n, tg[a], min(nd_max, cfg.get("ctail", 0)) if lk and cont else nd_max)
     return seq[:L + 1], cls[:L + 1]
 
 
@@ -250,6 +289,9 @@ CONFIGS = {
     "tok_chain2_fix": dict(blk=0, fix=0, chain2=1, gates=3),  # chain=2 with the drop gates off (the engine's policy)
     "tok_d1": dict(blk=0, fix=0, chain2=0, gates=2),      # no stops, drop draft 1 below 0.5 (chain=1: top-1 q')
     "tok_chain2_d1": dict(blk=0, fix=0, chain2=1, gates=2),  # the same with chain=2 (the draft's own q')
+    "cp_t0": dict(blk=0, fix=0, chain2=0, gates=1, cp=1, ctail=0),  # lookup drafts, no MTP draft after a going copy
+    "cp_t2": dict(blk=0, fix=0, chain2=0, gates=1, cp=1, ctail=2),  # lookup drafts, 2 MTP drafts after a going copy
+    "cp_peek": dict(blk=0, fix=0, chain2=0, gates=1, cp=1, ctail=0, peek=1),  # (negative control: must fail)
 }
 
 
@@ -304,7 +346,9 @@ def main():
             tot_c += c2
             tot_d += df
         print(f"== {name} {cfg}: {STATS['launch']} launches, mean T {STATS['T'] / max(1, STATS['launch']):.2f}, "
-              f"accepted {STATS['acc']} / drafted {STATS['T'] - STATS['launch']}")
+              f"accepted {STATS['acc']} / drafted {STATS['T'] - STATS['launch']}" +
+              (f"; lookup cycles {STATS.get('cp', 0)}, accepted {STATS.get('cp_acc', 0)} / {STATS.get('cp_d', 0)} of their drafts"
+               if cfg.get("cp") else ""))
         print("   law per position: " + " ".join(line))
         print(f"   law: min p {worst[0]:.2e} at t{worst[1]} (Bonferroni x{L}: {min(1.0, worst[0] * L):.2e}); "
               f"pooled chi2 {tot_c:.1f} / dof {tot_d} (sum over positions, indicative only)")

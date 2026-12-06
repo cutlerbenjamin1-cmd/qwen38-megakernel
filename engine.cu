@@ -237,7 +237,8 @@ void MKEngine::Impl::slog_cycle(int n0, int T, const int * drafts, const Ctl & c
         CK(cudaMemcpy(cand.data(), hb.cand, cand.size() * sizeof(float2), cudaMemcpyDeviceToHost));
     }
     auto id_of = [](float y) { int v; memcpy(&v, &y, 4); return v; };
-    fprintf(slog, "{\"n\":%d,\"T\":%d,\"a\":%d,\"nd\":%d,\"d\":[", n0, T, c.n_acc, nd_avail);
+    // (cp > 0: the cycle verified lookup drafts, and its q entries are the MTP's, not theirs)
+    fprintf(slog, "{\"n\":%d,\"T\":%d,\"a\":%d,\"nd\":%d,\"cp\":%d,\"d\":[", n0, T, c.n_acc, nd_avail, cp_k);
     for (int i = 1; i < T; i++) fprintf(slog, "%s%d", i > 1 ? "," : "", drafts[i]);
     fprintf(slog, "],\"tg\":[");
     for (int i = 0; i < T; i++) fprintf(slog, "%s%d", i ? "," : "", c.tgt[i]);
@@ -320,6 +321,7 @@ void MKEngine::Impl::release() noexcept {
     if (err_host) mk_host_free(const_cast<int *>(err_host));
     if (ctl_eg_host) mk_host_free(const_cast<Ctl *>(ctl_eg_host));
     if (dv_pin) mk_host_free(dv_pin);
+    if (cp_pin) mk_host_free(cp_pin);
 }
 
 void MKEngine::Impl::pool_trim() noexcept {
@@ -349,10 +351,13 @@ void MKEngine::Impl::emb_reserve(size_t floats) {
     CK(mkl::set_cP(&hp, sizeof(PBufs)));
 }
 
-void MKEngine::Impl::launch(int mode, int T, int last, int score) {
-    sw_need(hctl.n + T + ndraft); // (side request: the kept sequence's rows there go to the host store first)
-    kv_top = std::max(kv_top, hctl.n + T + ndraft); // rows hctl.n .. + T - 1, the MTP's draft rows after them (ring_rewind)
-    Launch L{mode, T, last, ndraft, score, smp_temp, smp_top_p, smp_min_p, smp_top_k, smp_seed};
+void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only) {
+    // the rows this launch writes, from hctl.n: the verify rows with a padded pass's padding rows (T 6 / 7 run MAXT rows,
+    // T > MAXT run MAXD), and the MTP's rows past the verify rows (its draft rows; catch-up only: the bonus position's)
+    const int rows = T > MAXT ? MAXD : T > 5 ? MAXT : T, wrote = hctl.n + std::max(rows, T + (mtp_only ? 1 : ndraft));
+    sw_need(wrote); // (side request: the kept sequence's rows there go to the host store first)
+    kv_top = std::max(kv_top, wrote); // (ring_rewind: the window rows these rows' ring slots held)
+    Launch L{mode, T, last, mtp_only ? -1 : ndraft, score, smp_temp, smp_top_p, smp_min_p, smp_top_k, smp_seed};
     for (int k = 0; k < MAXD - 1; k++) {
         L.gate_drop[k] = pol.gate_drop[k];
         L.gate_stop[k] = pol.gate_stop[k];
@@ -481,9 +486,10 @@ void MKEngine::Impl::prof_collect(int T) {
     if (dump_at > 0 && launches_seen >= dump_at && launches_seen < dump_at + dump_n)
         prof_dump(pr, launches_seen, T, nsm, dump_n > 1);
     unsigned long long prev = pr[0] >> 8;
-    auto & bn = best_ns[T];
-    auto & bt = best_tag[T];
-    auto & bf = best_fill[T];
+    const int B = T > 0 && cp_k > 0 ? T + MAXD + 1 : T; // (a lookup cycle's tables)
+    auto & bn = best_ns[B];
+    auto & bt = best_tag[B];
+    auto & bf = best_fill[B];
     for (int k = 1; k < 4096 && pr[k]; k++) {
         const unsigned long long t = pr[k] >> 8;
         const int tag = (int) (pr[k] & 0xff);
@@ -555,28 +561,31 @@ void MKEngine::Impl::print_profile() {
         if (arr_n[i])
             fprintf(stderr, "  %-16s %8.2f %8.2f %8.2f\n", names[i], arr_first[i] / arr_n[i] / 1e3, arr_med[i] / arr_n[i] / 1e3,
                     arr_last[i] / arr_n[i] / 1e3);
-    for (int T = 0; T <= MAXD; T++) { // (T = 0: batched launches)
-        if (best_ns[T].empty()) continue;
+    // (T = 0: batched launches; B > MAXD: lookup cycles of T = B - MAXD - 1)
+    for (int B = 0; B < (int) best_ns.size(); B++) {
+        if (best_ns[B].empty()) continue;
+        const int T = B % (MAXD + 1);
+        const char * lk = B > MAXD ? " lookup" : "";
         std::vector<double> tot(PH_COUNT, 0.0), fil(PH_COUNT, 0.0);
         std::vector<int> cnt(PH_COUNT, 0);
         double all = 0;
-        for (size_t k = 0; k < best_ns[T].size(); k++) {
-            if (best_tag[T][k] < 0) continue;
-            tot[best_tag[T][k]] += best_ns[T][k];
-            fil[best_tag[T][k]] += best_fill[T][k];
-            cnt[best_tag[T][k]]++;
-            all += best_ns[T][k];
+        for (size_t k = 0; k < best_ns[B].size(); k++) {
+            if (best_tag[B][k] < 0) continue;
+            tot[best_tag[B][k]] += best_ns[B][k];
+            fil[best_tag[B][k]] += best_fill[B][k];
+            cnt[best_tag[B][k]]++;
+            all += best_ns[B][k];
         }
-        fprintf(stderr, "[mk-profile] T=%d min-composed launch %.3f ms (interference-free estimate)\n", T, all / 1e6);
+        fprintf(stderr, "[mk-profile] T=%d%s min-composed launch %.3f ms (interference-free estimate)\n", T, lk, all / 1e6);
         for (int i = 0; i < PH_COUNT; i++)
             if (cnt[i])
                 fprintf(stderr, "  %-16s %8.3f ms  %8.2f us/call (fill %5.2f us)  x%d\n", names[i], tot[i] / 1e6,
                         tot[i] / cnt[i] / 1e3, fil[i] / cnt[i] / 1e3, cnt[i]);
         if (getenv("MK_PROFILE_SEQ")) // every barrier position: its phase and min time (per-layer phase costs)
-            for (size_t k = 0; k < best_ns[T].size(); k++)
-                if (best_tag[T][k] >= 0)
-                    fprintf(stderr, "[mk-seq] T=%d k=%zu %s %.2f fill %.2f\n", T, k, names[best_tag[T][k]],
-                            best_ns[T][k] / 1e3, best_fill[T][k] / 1e3);
+            for (size_t k = 0; k < best_ns[B].size(); k++)
+                if (best_tag[B][k] >= 0)
+                    fprintf(stderr, "[mk-seq] T=%d%s k=%zu %s %.2f fill %.2f\n", T, lk, k, names[best_tag[B][k]],
+                            best_ns[B][k] / 1e3, best_fill[B][k] / 1e3);
     }
 }
 
@@ -838,6 +847,7 @@ MKEngine::MKEngine(const std::string & path, int ctx, int n_draft, const std::st
     if (n_draft > 4 && !p_->hb.kvq8) throw std::runtime_error("n_draft > 4 needs the q8 KV cache (--kv q8)");
     reset();
     if (const char * pol = getenv("MK_POLICY")) set_policy(pol);
+    if (const char * f = getenv("MK_COPY_ORACLE"); f && *f) p_->cp_orc = copy_oracle_load(f, VOCAB);
 #if MK_SPEC_LOG
     if (const char * f = getenv("MK_SPEC_LOG_FILE")) p_->slog = fopen(f, "a");
 #endif
@@ -874,6 +884,7 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
 // g7=0|1 (the depth > 5 gates, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
+// lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
     Impl::Policy pol;
@@ -924,6 +935,13 @@ void MKEngine::set_policy(const std::string & spec) {
         }
         else if (k == "mtpq") throw std::runtime_error("policy mtpq was removed: the MTP block is always re-quantised to Q4_K");
         else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // MK_DRAFT_Q4=1 only; from the next launch
+        else if (k == "copy") pol.copy = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "cmin") pol.cmin = pol_int(k, v, 4, 64, "an integer from 4 to 64");
+        else if (k == "cmiss") pol.cmiss = pol_int(k, v, 0, 16, "an integer from 0 to 16");
+        else if (k == "cmax") pol.cmax = pol_int(k, v, 4, 256, "an integer from 4 to 256");
+        else if (k == "ctail")
+            pol.ctail = pol_int(k, v, 0, MAXD - 1, MAXD > MAXT ? "an integer from 0 to 15" : "an integer from 0 to 7");
+        else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
         else throw std::runtime_error("policy: unknown key " + k);
     }
     for (int j = 0; j < MAXD - 1; j++) {
@@ -947,6 +965,7 @@ void MKEngine::reset() {
     p_->reset();
     p_->demoted = 0;
     p_->seq.clear();
+    p_->cix.clear();
     p_->spans_cut(0);
     for (auto & k : p_->ck) k.pos = -1;
     p_->dv_reset();
@@ -1332,6 +1351,7 @@ void MKEngine::truncate(int len) {
         throw std::runtime_error("truncate: can only drop tokens emitted after the committed position");
     p_->ring_rewind(len); // MK_KV_WIN: the dropped positions' ring slots held window rows
     seq.resize(len);
+    p_->cix.cut(len);
     p_->spans_cut(len);
     p_->dv_rebuild(len, p_->spans);
 }
@@ -1444,6 +1464,12 @@ int MKEngine::step(std::vector<int> & out) {
     stats.cycles++;
     stats.drafted += T - 1;
     stats.accepted += c.n_acc;
+    stats.wide += T > MAXT;
+    if (p_->cp_k > 0) {
+        stats.cp_cycles++;
+        stats.cp_drafted += p_->cp_k;
+        stats.cp_accepted += c.n_acc;
+    }
     stats.last_T = T;
     stats.last_nd = p_->nd_avail;
     stats.last_acc = c.n_acc;
@@ -1467,9 +1493,12 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     // verify the previous launch's drafts, minus any that would put this launch's rows across an
     // attention-partition boundary (once per ATT_BUCKET positions; keeps greedy output depth-independent)
     // T >= 6 runs as one MAXT-row pass (padding rows): the whole n + 1 .. n + MAXT must lie in one partition, else at most 5
-    int T = att_cap_T(c.n, 1 + nd_avail);
+    // (lookup drafts, cp_plan, replace them when there are any)
+    int lkd[MAXD];
+    const CopyPlan lk = cp_plan(c.n, lkd);
+    int T = att_cap_T(c.n, 1 + (lk.k > 0 ? lk.k : nd_avail));
 #if MK_MAXD > 8
-    if (T > MAXT && pol.tier > 0.f) { // the deep pass only when drafts MAXT.. are worth it (Policy::tier)
+    if (T > MAXT && pol.tier > 0.f && lk.k == 0) { // the deep pass only when MTP drafts MAXT.. are worth it (Policy::tier)
         float cp = 1.f, e = 0.f;
         if (c.dsmp && smp_temp > 0.f) {
             // sampled drafts, sampled verify: dconf[k >= MAXT] (pass k is fed draft k) and the draft count follow
@@ -1496,15 +1525,22 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     int nd = top;
     if (pol.depth == 0) nd = (!all_acc && top > 3) ? top - 1 : top;
     else if (pol.depth == 2) nd = std::min(top, std::max(std::min(pol.dmin, top), 1 + last_acc));
+    // A lookup cycle whose source goes on is likely followed by another: at most ctail MTP drafts at its tail. With none
+    // the launch still runs the MTP's catch-up rows (mtp_only), so its KV rows stay those of a run without lookup.
+    cp_k = lk.k > 0 ? T - 1 : 0;
+    if (cp_k > 0 && lk.cont) nd = std::min(nd, pol.ctail);
+    if (cp_k > 0) cp_put(lkd, cp_k);
     ndraft = nd;
 #if MK_SPEC_LOG
     const int n0 = c.n;
     int drafts[MAXD];
     for (int i = 1; i < T; i++) drafts[i] = c.tok[i];
 #endif
-    launch(MODE_DECODE, T, 0);
+    launch(MODE_DECODE, T, 0, 0, cp_k > 0 && nd == 0 && top > 0);
     ctl_fetch(c);
     stale_replay = false; // (this launch wrote the replay rows and q' the next one reads)
+    // (after a launch without a draft pass, mtp_only included, ctl's tok[1 ..], nd_prod, dconf, dchain, nd_stop and
+    // dsmp are the previous tail's: nd_avail 0 keeps the next T, the tier rule and the spec log off them)
     nd_avail = nd > 0 ? std::min(nd, c.nd_prod) : 0;
 #if MK_SPEC_LOG
     slog_cycle(n0, T, drafts, c);
@@ -1515,7 +1551,47 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     dv_n = -1;
     all_acc = c.n_acc == T - 1;
     last_acc = c.n_acc;
+    if (cp_k > 0) cix.backoff(cp_k, c.n_acc, pol.cmin, pol.cmiss, pol.cmax);
     return T;
+}
+
+int MKEngine::Impl::cp_kmax(int n) const {
+    const int dmax = depth_top(n); // (the current depth: a step emits at most n_draft + 1 tokens, mk_step's buffer)
+#if MK_MAXD > 8
+    if (pol.cwide && dmax > MAXT - 1 && n_draft_cap > MAXT - 1 && att_cap_T(n, MAXD) == MAXD) return dmax;
+#endif
+    if (dmax > 4 && att_cap_T(n, MAXT) == MAXT) return std::min(dmax, MAXT - 1);
+    return std::min(dmax, att_cap_T(n, 5) - 1);
+}
+
+CopyPlan MKEngine::Impl::cp_plan(int n, int * d) {
+    if (!pol.copy || live >= 0) return {};
+    const int kmax = cp_kmax(n);
+    if (kmax <= 0) return {};
+    CopyPlan p;
+    if (!cp_orc.empty()) {
+        p = cix.oracle(cp_orc, seq, kmax, d);
+    } else {
+        cix.sync(seq, spans, pol.cmin, ctx);
+        p = cix.plan(cix.need(pol.cmin, pol.cmax), kmax, d);
+    }
+    for (int i = 0; i < p.k; i++) // (an id outside the vocabulary ends the drafts: they index embedding and lm_head rows)
+        if (d[i] < 0 || d[i] >= VOCAB) p.k = i, p.cont = false;
+    return p;
+}
+
+void MKEngine::Impl::cp_put(const int * d, int k) {
+    if (!cp_pin) CK(mk_host_alloc(&cp_pin, (size_t) (MAXD + 1) * sizeof(int), cudaHostAllocDefault));
+    for (int i = 0; i < MAXD - 1; i++) cp_pin[i] = d[std::min(i, k - 1)]; // (the padding rows' slots: the last draft)
+    cp_pin[MAXD] = 0;
+    std::copy(cp_pin, cp_pin + MAXD - 1, hctl.tok + 1);
+    hctl.dsmp = 0;
+    // (stream 0, before the launch; the host waits for that launch before it writes cp_pin again)
+    char * const dc = reinterpret_cast<char *>(hb.ctl);
+    const size_t nb = (size_t) (MAXD - 1) * sizeof(int);
+    CK(cudaMemcpyAsync(dc + offsetof(Ctl, tok) + sizeof(int), cp_pin, nb, cudaMemcpyHostToDevice, 0));
+    // (dsmp 0 on every lookup cycle: sample_targets verifies the drafts as point masses, not by the last tail's q')
+    CK(cudaMemcpyAsync(dc + offsetof(Ctl, dsmp), cp_pin + MAXD, sizeof(int), cudaMemcpyHostToDevice, 0));
 }
 
 std::vector<float> MKEngine::last_hidden() {

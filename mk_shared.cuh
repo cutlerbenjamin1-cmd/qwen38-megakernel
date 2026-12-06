@@ -438,7 +438,7 @@ __host__ __device__ constexpr int view_full(int k) { return 1 + NSEQ + k; }
 __host__ __device__ constexpr int view_mtp(int k) { return 1 + 2 * NSEQ + k; } // (lane k's full view, row buffers at row k)
 
 struct Launch {
-    int mode, T, last, ndraft;
+    int mode, T, last, ndraft; // ndraft < 0: mtp_tail runs only the MTP catch-up rows, no draft (lookup cycles)
     int score; // prefill only: greedy argmax for every row (teacher-forced evaluation), no MTP; 2: also their logits
     // sampling (temp > 0; greedy otherwise), applied in llama.cpp's order: top_k, top_p, min_p, temperature
     float temp, top_p, min_p;

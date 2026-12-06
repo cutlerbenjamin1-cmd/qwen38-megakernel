@@ -278,7 +278,8 @@ and `tests/test_engine_capi.py` checks the ctypes declarations of the server, `s
   server with `hasattr`). The server refuses a library of another version before the model loads; a library older than
   `mk_api_version` is served with what its exports offer.
 - **Counters:** `mk_stats2` gives the engine's decode counters as 64-bit integers (`mk_stats`' `long` is 32 bits on
-  Windows) and the page-locked host memory the process holds through the library: the token table, the checkpoint pool,
+  Windows), among them the lookup cycles with their drafts and the cycles that took the 16-row deep pass, and the
+  page-locked host memory the process holds through the library: the token table, the checkpoint pool,
   the host store's chunks as they are allocated, the slots' checkpoints and a few small buffers (every pinned
   allocation of the engine and the C API goes through `host_pin.h`, which counts it). The server prints it at startup
   and shows it in `/props` (`engine.pinned_host_mib`).
