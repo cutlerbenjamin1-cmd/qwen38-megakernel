@@ -1,6 +1,7 @@
 """Tests of the benchmark scripts (bench/*.py, bench/suite/*.py) without a GPU, a model or a server of the engine: the
 request parameters they send and the numbers they derive, on canned engine output and stub servers."""
 import contextlib
+import ctypes
 import importlib.util
 import io
 import json
@@ -237,6 +238,105 @@ class SuiteQuestionTests(unittest.TestCase):
         self.assertEqual(got, {"gsm8k": (768, False), "mmlu_pro": (4096, False), "arc_c": (8, False), "math500": (1536, False),
                                "humaneval": (768, False), "niah": (64, False), "longbench_v2": (128, False),
                                "math500_think": (8192, True)})
+
+
+class FakeCopyLib:
+    """the C API calls copy_client.Eng.run makes, on a scripted reply: (tokens emitted, T verified) per step, end of
+    generation = token 2; mk_stats2: cycles, drafted, accepted, last T, 0, 0, 0, lookup cycles / drafts / accepted"""
+
+    def __init__(self, steps):
+        self.steps, self.i, self.st = steps, 0, [0] * 11
+
+    def mk_reset(self, h):
+        self.i = 0
+
+    def mk_prefill(self, h, arr, n):
+        return 100
+
+    def mk_is_eog(self, h, tok):
+        return int(tok == 2)
+
+    def mk_step(self, h, buf, cap):
+        toks, T = self.steps[self.i]
+        self.i += 1
+        for j, t in enumerate(toks):
+            buf[j] = t
+        acc = len(toks) - 1
+        self.st[0] += 1
+        self.st[1] += T - 1
+        self.st[2] += acc
+        self.st[3] = T
+        if T > 8:  # (a lookup cycle in this script)
+            self.st[7] += 1
+            self.st[8] += T - 1
+            self.st[9] += acc
+        return len(toks)
+
+    def mk_stats2(self, h, out, cap):
+        n = min(cap, len(self.st))
+        for j in range(n):
+            out[j] = self.st[j]
+        return n
+
+
+class CopyClientTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cc = load("bench/suite/copy_client.py", "copy_client")
+        cls.src = cls.cc.C.load_prompt(cls.cc.C.DATA, "pf38k")
+
+    def eng(self, steps):
+        e = object.__new__(self.cc.Eng)
+        e.L, e.h, e.buf = FakeCopyLib(steps), 1, (ctypes.c_int * 64)()
+        return e
+
+    def test_a_request_counts_its_cycles_and_stops_at_the_end_of_generation(self) -> None:
+        e = self.eng([([5, 6, 7], 8), ([8] * 15 + [9], 16), ([10, 2, 11], 16), ([12], 1)])
+        out, _, dec, cyc, wide, s0, s1 = e.run([1, 2, 3], 1000)
+        self.assertEqual(out, [100, 5, 6, 7] + [8] * 15 + [9, 10, 2])  # (the token after the end is not part of the reply)
+        self.assertEqual((cyc, wide), (3, 2))
+        self.assertEqual([b - a for a, b in zip(s0, s1)][7:10], [2, 30, 17])
+        out, *_ = e.run([1, 2, 3], 6)  # (the token limit counts the prefill's token)
+        self.assertEqual(out, [100, 5, 6, 7, 8, 8])
+
+    def test_the_workloads_are_what_the_docstring_says(self) -> None:
+        w = self.cc.workloads(self.src, self.cc.TESTS)
+        self.assertEqual([(t, i) for t, i, _, _ in w], [("verbatim", 0), ("edit", 0), ("edit", 1), ("quote", 0), ("revert", 0)] +
+                         [("short", i) for i in range(4)] + [("long", 0)])
+        lines = self.src.split("\n")
+        verbatim = w[0][2]
+        self.assertIn("\n".join(lines[:60]), verbatim)
+        self.assertAlmostEqual(len(verbatim) / 2.63, 25000, delta=500)  # (~25k tokens)
+        for _, _, text, _ in w[1:3]:  # (the line to insert before occurs once in its file)
+            target = text.split("directly before the line `")[1].split("`. Reply")[0]
+            body = text.split("```cpp\n")[1].split("\n```")[0].split("\n")
+            self.assertEqual([ln.strip() for ln in body].count(target), 1)
+            self.assertAlmostEqual(len("\n".join(body)) / 2.63, 1024, delta=60)
+        self.assertIn("__device__ void main_control(", w[3][2])
+        r = self.cc.line_slice(lines, 1336, 2700)
+        m, diff = self.cc.revert_case(r)
+        self.assertEqual(sum(ln.startswith("@@") for ln in diff), 3)
+        self.assertEqual((len(m), sum(a != b for a, b in zip(r, m)) > 0), (len(r), True))
+        self.assertIn("\n".join(m), w[4][2])
+        self.assertIn("\n".join(diff), w[4][2])
+
+    def test_the_table_flags_a_reply_that_differs(self) -> None:
+        base = dict(test="verbatim", item=0, rep=0, n=1000, dec_s=2.0, cycles=100, drafted=700, accepted=650, wide=10)
+        recs = [dict(base, label="off", cp_cycles=None, cp_drafted=None, cp_accepted=None, ids_sha="a"),
+                dict(base, label="on", cp_cycles=80, cp_drafted=1000, cp_accepted=950, ids_sha="a")]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "copy.jsonl")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in recs))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(self.cc.table([p]), 0)
+            self.assertRegex(out.getvalue(), r"on +verbatim +500\.0 +10\.00 +20\.00 +92\.9% +10\.0% +80\.0% +95\.0% +1")
+            self.assertIn("every label gave the same ids", out.getvalue())
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(dict(recs[1], label="bad", ids_sha="b")) + "\n")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(self.cc.table([p]), 1)
+            self.assertIn("DIFFER: verbatim 0 rep 0: bad against off", out.getvalue())
 
 
 if __name__ == "__main__":
