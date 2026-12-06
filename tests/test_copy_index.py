@@ -137,14 +137,14 @@ class CopyRefTests(unittest.TestCase):
         self.assertEqual(len(built([1], cap=262145).head), 524288)
 
     def test_the_probe_cap_bounds_a_lookup(self) -> None:
-        """a gram repeated more often than PROBES, never followed by the longer required match: the walk stops"""
+        """a gram repeated more often than MAX_PROBES, never followed by the longer required match: the walk stops"""
         base = [1, 2, 3, 4]
         old = [9] + base  # (the only occurrence of 9 1 2 3 4, oldest)
-        seq = old + [7] + sum(([5] + base + [6] for _ in range(R.PROBES + 10)), []) + [9] + base
+        seq = old + [7] + sum(([5] + base + [6] for _ in range(R.MAX_PROBES + 10)), []) + [9] + base
         x = built(seq)
         self.assertEqual(R.brute_find(seq, 5), 4)
-        self.assertEqual(x.find(5), -1)  # (older than PROBES entries)
-        seq = old + [7] + sum(([5] + base + [6] for _ in range(R.PROBES - 10)), []) + [9] + base
+        self.assertEqual(x.find(5), -1)  # (older than MAX_PROBES entries)
+        seq = old + [7] + sum(([5] + base + [6] for _ in range(R.MAX_PROBES - 10)), []) + [9] + base
         self.assertEqual(built(seq).find(5), 4)
 
     def test_the_backoff_ladder(self) -> None:
@@ -331,7 +331,7 @@ class CopyIndexCxxTests(unittest.TestCase):
 
     def test_the_probe_cap_is_the_replicas(self) -> None:
         base = [1, 2, 3, 4]
-        for reps in (R.PROBES - 1, R.PROBES, R.PROBES + 1):
+        for reps in (R.MAX_PROBES - 1, R.MAX_PROBES, R.MAX_PROBES + 1):
             seq = [9] + base + [7] + sum(([5] + base + [6] for _ in range(reps)), []) + [9] + base
             self.L.mkt_clear()
             self.sync(seq, [], 4, 1024)

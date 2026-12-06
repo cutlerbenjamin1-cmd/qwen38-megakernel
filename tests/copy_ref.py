@@ -4,8 +4,8 @@ drafts). tests/test_copy_index.py checks it against brute force and the header, 
 tests/spec_rng_sim.py proposes its lookup drafts with it."""
 
 M64 = (1 << 64) - 1
-PROBES = 256
-NONE, OUT = -1, -2
+MAX_PROBES = 256
+CHAIN_END, NO_GRAM = -1, -2
 
 
 class CopyIndex:
@@ -24,7 +24,7 @@ class CopyIndex:
         n = max(n, 0)
         self.orc_ok = min(self.orc_ok, n)
         for p in range(self.size() - 1, n - 1, -1):
-            if self.prev[p] != OUT:
+            if self.prev[p] != NO_GRAM:
                 self.head[self.bucket(p)] = self.prev[p]
         del self.tok[n:], self.prev[n:]
 
@@ -34,7 +34,7 @@ class CopyIndex:
             nb = 1024
             while nb < max(cap, 0) and nb < (1 << 22):
                 nb <<= 1
-            self.head, self.mask, self.tok, self.prev, self.g = [NONE] * nb, nb - 1, [], [], gw
+            self.head, self.mask, self.tok, self.prev, self.g = [CHAIN_END] * nb, nb - 1, [], [], gw
         n, m = len(seq), self.size()
         if m > n or (m > 0 and self.tok[m - 1] >= 0 and self.tok[m - 1] != seq[m - 1]):
             self.cut(0)
@@ -68,12 +68,12 @@ class CopyIndex:
 
     def find(self, L):
         last = self.size() - 1
-        if L < self.g or last < L or self.prev[last] == OUT:
+        if L < self.g or last < L or self.prev[last] == NO_GRAM:
             return -1
         if any(self.tok[last - i] < 0 for i in range(self.g, L)):
             return -1
         e, probes = self.prev[last], 0
-        while e >= L - 1 and probes < PROBES:
+        while e >= L - 1 and probes < MAX_PROBES:
             i = 0
             while i < L and self.tok[e - i] == self.tok[last - i]:
                 i += 1
@@ -105,7 +105,7 @@ class CopyIndex:
     def push(self, t):
         p = self.size()
         self.tok.append(t)
-        pv = OUT
+        pv = NO_GRAM
         if self.gram(p):
             b = self.bucket(p)
             pv, self.head[b] = self.head[b], p

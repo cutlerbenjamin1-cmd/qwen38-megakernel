@@ -60,15 +60,17 @@ inline std::vector<std::vector<int>> copy_oracle_load(const char * path, int voc
 // The index: a hash chain over every g-gram (g = cmin), head[bucket] the newest position whose gram ends there, prev[p]
 // the next older one in p's bucket. A lookup walks the chain of the sequence's own last gram, newest first, and checks
 // the whole required match against the tokens, so a hash collision costs one probe and nothing else. Per cycle: sync
-// hashes the cycle's few new tokens (O(g) each), the walk stops after PROBES entries and compares at most L tokens per
-// entry, the drafts copy at most 2 kmax: nothing depends on the length of the sequence. Memory: 8 bytes per position
-// and 4 per bucket (one bucket per position of the context, at least 1024): ~3 MB at 262,144.
+// hashes the cycle's few new tokens (O(g) each), the walk stops after MAX_PROBES entries and compares at most L tokens
+// per entry, the drafts copy at most 2 kmax: nothing depends on the length of the sequence. Memory: 8 bytes per
+// position and 4 per bucket (one bucket per position of the context, at least 1024): ~3 MB at 262,144. (The constants'
+// names avoid IN / OUT, which windows.h defines as macros.)
 struct CopyIndex {
-    static constexpr int PROBES = 256;        // chain entries a lookup checks at most (a gram repeated thousands of times)
-    static constexpr int NONE = -1, OUT = -2; // prev[p]: no older entry in p's bucket / p ends no indexed gram
-    int g = 0;                                // the gram length the index is built for (0: none built)
-    unsigned mask = 0;                        // buckets - 1
-    std::vector<int> tok;                     // the tokens indexed (-1: an image row, which no match crosses)
+    static constexpr int MAX_PROBES = 256; // chain entries a lookup checks at most (a gram repeated thousands of times)
+    static constexpr int CHAIN_END = -1;   // prev[p]: no older entry in p's bucket
+    static constexpr int NO_GRAM = -2;     // prev[p]: p ends no indexed gram
+    int g = 0;                             // the gram length the index is built for (0: none built)
+    unsigned mask = 0;                     // buckets - 1
+    std::vector<int> tok;                  // the tokens indexed (-1: an image row, which no match crosses)
     std::vector<int> prev;
     std::vector<int> head;
     int lvl = 0;              // backoff: the required match is cmin << lvl (need)
@@ -89,7 +91,7 @@ struct CopyIndex {
         len = std::max(len, 0);
         orc_ok = std::min(orc_ok, len);
         for (int p = size() - 1; p >= len; p--)
-            if (prev[(size_t) p] != OUT) head[bucket(p)] = prev[(size_t) p];
+            if (prev[(size_t) p] != NO_GRAM) head[bucket(p)] = prev[(size_t) p];
         if (len < size()) {
             tok.resize((size_t) len);
             prev.resize((size_t) len);
@@ -101,7 +103,7 @@ struct CopyIndex {
         if (g != gw || head.empty()) {
             unsigned nb = 1024;
             while (nb < (unsigned) std::max(cap, 0) && nb < (1u << 22)) nb <<= 1;
-            head.assign(nb, NONE);
+            head.assign(nb, CHAIN_END);
             mask = nb - 1;
             tok.clear();
             prev.clear();
@@ -143,11 +145,11 @@ struct CopyIndex {
     // the end e < size() - 1 of the newest earlier occurrence of the last L >= g tokens (it may overlap them), -1: none
     int find(int L) const {
         const int last = size() - 1;
-        if (L < g || last < L || prev[(size_t) last] == OUT) return -1;
+        if (L < g || last < L || prev[(size_t) last] == NO_GRAM) return -1;
         for (int i = g; i < L; i++)
             if (tok[(size_t) (last - i)] < 0) return -1; // (an image row among them)
         int probes = 0;
-        for (int e = prev[(size_t) last]; e >= L - 1 && probes < PROBES; e = prev[(size_t) e], probes++) {
+        for (int e = prev[(size_t) last]; e >= L - 1 && probes < MAX_PROBES; e = prev[(size_t) e], probes++) {
             int i = 0;
             while (i < L && tok[(size_t) (e - i)] == tok[(size_t) (last - i)]) i++;
             if (i == L) return e;
@@ -180,7 +182,7 @@ struct CopyIndex {
     void push(int t) {
         const int p = size();
         tok.push_back(t);
-        int pv = OUT;
+        int pv = NO_GRAM;
         if (gram(p)) {
             const unsigned b = bucket(p);
             pv = head[b];
