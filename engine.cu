@@ -352,9 +352,11 @@ void MKEngine::Impl::emb_reserve(size_t floats) {
 }
 
 void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only) {
-    const int nr = mtp_only ? 1 : ndraft; // the MTP's rows past the verify rows (catch-up only: the bonus position's)
-    sw_need(hctl.n + T + nr); // (side request: the kept sequence's rows there go to the host store first)
-    kv_top = std::max(kv_top, hctl.n + T + nr); // rows hctl.n .. + T - 1, the MTP's draft rows after them (ring_rewind)
+    // the rows this launch writes, from hctl.n: the verify rows with a padded pass's padding rows (T 6 / 7 run MAXT rows,
+    // T > MAXT run MAXD), and the MTP's rows past the verify rows (its draft rows; catch-up only: the bonus position's)
+    const int rows = T > MAXT ? MAXD : T > 5 ? MAXT : T, wrote = hctl.n + std::max(rows, T + (mtp_only ? 1 : ndraft));
+    sw_need(wrote); // (side request: the kept sequence's rows there go to the host store first)
+    kv_top = std::max(kv_top, wrote); // (ring_rewind: the window rows these rows' ring slots held)
     Launch L{mode, T, last, mtp_only ? -1 : ndraft, score, smp_temp, smp_top_p, smp_min_p, smp_top_k, smp_seed};
     for (int k = 0; k < MAXD - 1; k++) {
         L.gate_drop[k] = pol.gate_drop[k];

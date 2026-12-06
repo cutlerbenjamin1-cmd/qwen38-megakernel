@@ -525,7 +525,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     for (int i = 0; i < nl; i++) {
         if (li[i] < 0) continue;
         Lane & l = lanes[ks[i]];
-        l.kv_top = std::max(l.kv_top, l.hctl.n + Ti[i] + nd[i]);
+        l.kv_top = std::max(l.kv_top, l.hctl.n + std::max(lane_slot(Ti[i]), Ti[i] + nd[i])); // (padding rows too: launch's)
         const Bufs v = lane_main_view(l, L.ln[li[i]].r0);
         CK(mkl::set_cBs_async(&v, sizeof(Bufs), view_main(ks[i]) * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
         if (L.mtpb) { // (the lane's MTP view: its buffers as they are now, rows at row ks[i])
