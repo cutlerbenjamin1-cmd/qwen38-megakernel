@@ -1859,8 +1859,8 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
             s_gb[2 * e] = __ldcg(slot + KVGB_G + h);
             s_gb[2 * e + 1] = __ldcg(slot + KVGB_B + h);
         }
-        // (np 128 <= 896: at most 2 iterations per thread, an unrolled body would never run; the same for the two loops
-        // below, and every warp would jump over it to a cold line)
+        // (np 128 <= 896, 1,920 at MAXD 16: at most 2 / 4 iterations per thread, an unrolled body would never run; the
+        // same for the two loops below, and every warp would jump over it to a cold line)
 #pragma unroll 1
         for (int i = tid; i < np * 128; i += NT) { // replayed k / v
             const int e = i >> 7, c = i & 127;
@@ -5471,8 +5471,8 @@ __device__ void main_control(int mode, int last, int T, const int * tgt, bool pe
     if (mtp && (m < n || P - m >= MAXD + 3)) cB.err[1] = 1; // the loop below only knows tokens >= n and holds MAXD + 3 rows
     int R = 0;
     for (int p = m; p <= P && R < MAXD + 3; p++, R++) {
-        // tok[p - n] for p in [n, n + a] (a < MAXD), the bonus at n + a + 1; a row below n (err[1]) or a failed bonus
-        // (err[0]) gets token 0, a valid embedding row for the MTP pass that reads it
+        // tok[p - n] for p in [n, n + a] (a < MAXD), the bonus at n + a + 1; a row below n (err[1]) gets the bonus, a
+        // failed bonus (err[0]) token 0: a valid embedding row for the MTP pass that reads it
         int v = max(bonus, 0);
 #pragma unroll
         for (int j = 0; j < MAXD; j++)

@@ -30,6 +30,9 @@ POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"),
             ("adaptive depth from 3", "depth=2,dmin=3"), ("4 drafts from position 600", "dctx=600"),
             ("no depth > 5 gates, deepest dropped below 0.9", "g7=0,droplast=0.9"), ("per-draft gates", "stop2=0.6,drop4=0.5"),
             ("own top-1 gates", "chain=0"), ("lm_head drafts", "dq4=0"))
+# the deep pass's keys (a -DMK_MAXD=16 build at --depths above 7), placed before dq4
+DEEP_POLICIES = (("16-row pass every cycle", "stop=0,drop=0,droplast=0,tier=0"), ("16-row pass from a chain sum of 1", "tier=1"),
+                 ("stop after draft 7 below 0.3", "dstop=0.3"))
 ESSAY = "Write a detailed essay of at least 2,000 words on how lighthouses were built, lit and kept, from antiquity to automation."
 GREEDY, SAMPLED_REQ = {"temperature": 0}, {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "seed": 7}
 PROMPTS = {"code": "Write a C++ function that parses a GGUF header.",
@@ -69,7 +72,7 @@ Checks the exactness claims of README.md ("Exact output") on this build:
   long    the same at no drafts and the deepest over --long-tokens of output: a near-tie can take 1,000 tokens to come up
           (each cache; a run shorter than --long-min fails: it would prove nothing)
   policy  greedy ids under every draft policy of POLICIES equal the long check's without drafts (MK_POLICY empty: the
-          first is the engine's defaults whatever the caller set)
+          first is the engine's defaults whatever the caller set); at --depths above 7 also DEEP_POLICIES
   chunks  with exact reuse (MK_EXACT=1) the state digest and greedy ids after a ~5k-token prompt do not depend on the
           prefill chunk size (MK_PF_CAP, which the engine's MK_VERBOSE line must show it runs; each cache)
   server  with --exact-reuse, a follow-up turn, an edited turn and a sampled follow-up (fixed seed) on a warm server
@@ -78,7 +81,7 @@ Checks the exactness claims of README.md ("Exact output") on this build:
           server (the log must show the park and the side request; each cache)
   resume  new sessions resumed at the pinned system-prompt checkpoint, live and after a park, answer like a fresh server
   deep    the server check at ~--deep-tokens of context, as the launchers run it: 120k, MK_PF_CAP 1024, plus an edit inside
-          the prompt (each cache)
+          the prompt (each cache). Long context, not the deep pass: a -DMK_MAXD=16 build reaches it at --depths above 7
   full    a follow-up at ~--full-tokens on preset F at 262,144, serve.bat's default up there
   agents  with --agents 1 (MK_EXACT), the chunks prompt fed in slot prefill chunks of 100 tokens (MK_PF_SOLO, which the
           server's -v line must show it runs) gets the greedy reply it gets fed whole (q8_0, and preset F past its window)
@@ -578,10 +581,11 @@ class Check:
     def policy(self):
         # (MK_POLICY empty: the default job, which sets no --policy, runs the engine's defaults whatever the caller set)
         top = max(self.a.depths)
-        jobs = [(f"policy_{i}", ["-p", ESSAY, "-d", str(top)] + (["--policy", spec] if spec else [])) for i, (_, spec) in enumerate(POLICIES)]
+        pols = POLICIES[:-1] + DEEP_POLICIES + POLICIES[-1:] if top > 7 else POLICIES
+        jobs = [(f"policy_{i}", ["-p", ESSAY, "-d", str(top)] + (["--policy", spec] if spec else [])) for i, (_, spec) in enumerate(pols)]
         self.batch("policy", jobs, n=self.a.long_tokens, ctx=16384, env={"MK_POLICY": ""})
         got = {"no drafts": self.rec.get("long/q8/essay/d0")}
-        for i, (label, _) in enumerate(POLICIES):
+        for i, (label, _) in enumerate(pols):
             got[label] = self.rec[f"policy/{label}"] = self.ids(f"policy_{i}")
         what = "policy: greedy ids under every draft policy equal no drafts"
         if not self.drafted("policy_0"):
@@ -907,6 +911,8 @@ def main():
         ap.error(f"--presets: some of {', '.join(PRESETS)}")
     if "policy" in a.legs and "q8" not in a.presets:
         ap.error("--legs: policy compares on q8_0, so --presets needs q8")
+    if max(a.depths) > 7 and a.presets != ["q8"]:
+        ap.error("--depths above 7 (the deep pass) run on the q8_0 cache only: --presets q8")
     a.legs = [x for x in LEGS if x in a.legs]
     chk = Check(a)
     t0 = time.monotonic()

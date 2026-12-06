@@ -802,6 +802,10 @@ def case_api_guards(L):
     for spec in (b"depth=2,dmin=3", b"stop=0.9,drop=0.9", b"g7=0,droplast=0.9", b"stop2=0.6,drop4=0.5", b"dctx=600", b""):
         ok &= check(L.mk_set_policy(h, spec) == 0, f"policy {spec.decode() or '(defaults)'}: taken", L)
     ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "prefill + 3 steps after the refusals", L)
+    s = seq()
+    ok &= check(L.mk_step(h, out, 1) < 0 and "the buffer holds 1" in err(L) and seq() == s,
+                "mk_step with a 1-token buffer at n_draft 7: refused before the step, the sequence unchanged", L)
+    ok &= check(main_steps(L, h, 1), "the next step with a full buffer", L)
     L.mk_free(None)
     ok &= check(True, "mk_free(NULL) returned")
     L.mk_free(h)
