@@ -62,6 +62,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LIB_MK, LIB_VISION = ("qwen38mk.dll", "qwen38vision.dll") if os.name == "nt" else ("libqwen38mk.so", "libqwen38vision.so")
 
 
+def lookup_policy(policy):
+    """MK_POLICY with lookup drafts on: copy=1 ahead of the given keys, which still apply (a later copy=0 too)"""
+    return "copy=1" + ("," + policy if policy.strip() else "")
+
+
 def gguf_text_limits(path):
     """(the GGUF's <arch>.context_length, the byte length of its longest token string), None where unreadable"""
     sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}  # (GGUF scalar value types)
@@ -140,6 +145,11 @@ def main():
     ap.add_argument("--mtp", default=None,
                     help="the MTP draft layer from another GGUF of the same model (default: the model file's; env MK_MTP)")
     ap.add_argument("--no-mtp", action="store_true", help="no MTP layer: plain decoding, depth 0 (env MK_NO_MTP=1)")
+    ap.add_argument("--lookup", action="store_true", default=env_int("MK_LOOKUP", 0, 0) > 0,
+                    help="lookup (copy) drafts: where the conversation's last tokens occurred earlier in it, the tokens "
+                         "that followed are verified in place of the MTP's drafts (MK_POLICY copy=1, ahead of MK_POLICY's "
+                         "own keys; the engine's own sequence, not --agents slots; off by default: it pays on replies "
+                         "that copy their prompt, see docs/EXPERIMENTAL.md#lookup-drafts) (env MK_LOOKUP=1)")
     ap.add_argument("--lib", default=os.path.join(os.path.dirname(HERE), LIB_MK))
     ap.add_argument("--kv", choices=["auto", "f16", "q8"], default="auto",
                     help="KV cache format (auto: q8_0 only when the fp16 cache does not fit; with --agents: q8_0)")
@@ -361,6 +371,10 @@ def main():
         mk_limits.IMAGE_MAX_PIXELS = env_int("MK_IMAGE_MAX_PIXELS", mk_limits.IMAGE_MAX_PIXELS)
     if args.exact_reuse:
         os.environ["MK_EXACT"] = "1"  # read by the engine at construction
+    if args.lookup:  # (the engine reads MK_POLICY at construction)
+        os.environ["MK_POLICY"] = lookup_policy(os.environ.get("MK_POLICY", ""))
+        log(f"lookup drafts on (MK_POLICY {os.environ['MK_POLICY']})"
+            + (": the engine's own sequence only, the --agents slots verify the MTP's drafts" if args.agents else ""))
     # the port opens first (a busy port fails before the model loads); until the load is done every request gets a 503
     # (llama-server's "Loading model"), then the handler is swapped for the real one (new connections take it)
     httpd = listen(args.host, args.port, make_loading_handler())

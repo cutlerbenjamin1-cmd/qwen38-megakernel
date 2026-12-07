@@ -15,6 +15,7 @@ REM   MK_CORS_ORIGINS     web origins whose pages may call the server (comma-sep
 REM   MK_API_KEY          require this key on every request but a GET or HEAD of /health (/v1/health) and an OPTIONS
 REM                       (CORS preflight); clients send it as their API key; default none
 REM   MK_DRAFT            MTP drafts per cycle (default 7)
+REM   MK_LOOKUP=1         lookup (copy) drafts, the server's --lookup (default off; see scripts/serve.sh)
 REM   MK_EXACT_REUSE=0    turn exact reuse off (see scripts/serve.sh)
 REM   MK_SIDE_MAX         side requests up to this many prompt tokens (default 8192; 0 = off; see scripts/serve.sh)
 REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB; 0 = off; see scripts/serve.sh)

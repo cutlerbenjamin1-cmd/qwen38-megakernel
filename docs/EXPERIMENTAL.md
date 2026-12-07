@@ -48,8 +48,12 @@ build, and its support for the low-bit KV presets is on the list.
   build's at 7 drafts on short prompts and on a 40.5k-token prompt (512 tokens), also with every cycle forced through
   the 16-row pass (2026-11-03). `MK_POLICY=stop=0,drop=0,droplast=0,tier=0 scripts/exactness.py -m <gguf> --depths
   0,7,15 --presets q8` runs the [exactness checks](BUILDING.md#checking-a-build) that way: every cycle at 15 drafts
-  then takes the 16-row pass (q8_0 only: the presets' legs would run at 15 drafts too, which a preset refuses).
+  then takes the 16-row pass (q8_0 only: the presets' legs would run at 15 drafts too, which a preset refuses); every
+  check passed that way again on 2026-12-07.
 - **Speed:** [below](#speed).
+- **With lookup drafts:** the build that [lookup drafts](#lookup-drafts) pay in: `--lookup` at `-d` 15 fills the
+  16-row pass with copied tokens on replies that copy their prompt, and with `ctail=2` leaves agent turns as they were
+  (the numbers are in that section). Both stay opt-in: the release packages are the default build, lookup off.
 - **On the list:** the low-bit KV presets with drafts 8-15, and int8 attention in the 16-row pass ([both
   together](#both-together)).
 
@@ -59,7 +63,7 @@ A reply that copies its prompt (a file returned with an edit, a quote, lines rep
 7.5 of 8 tokens per cycle from the MTP drafts at 7 drafts: what limits it is the rows a cycle verifies and the MTP draft
 steps each cycle spends. With `MK_POLICY` key `copy=1` ([its keys](CONFIGURATION.md#mk_policy-keys)) the host proposes
 drafts copied from the sequence itself, which cost no MTP step and can fill the 16-row pass of the deep-pass build. It
-is off by default in every build.
+is off by default in every build: `--lookup` turns it on (the server and the CLI; `MK_LOOKUP=1` for the launchers).
 
 - **The rule:** before each decode cycle the host looks for the sequence's last `cmin` tokens (16) earlier in the
   sequence; when they occur, the tokens that followed their newest occurrence become the cycle's drafts in place of
@@ -95,14 +99,39 @@ is off by default in every build.
   share of wide and lookup cycles; `MK_COPY_ORACLE` replays recorded greedy runs as the lookup's source, the ceiling of
   a perfect lookup. `mk_stats2` counts lookup cycles, their drafts and the cycles that took the 16-row pass, and
   `MK_PROFILE` keeps lookup cycles in tables of their own.
-- **Status:** measured on an RTX 3090 with the copy suite (greedy, one A-B-A session, 2026-12-07). On the four copying
-  replies (geometric mean) a deep-pass build at 15 drafts gives 524 tok/s with lookup, 386 with MTP drafts alone and
-  297 for a default build at 7 drafts (2 to 15% below the oracle per reply); lookup in a default build gives +10%. The
-  regression prompts and the long reply are unchanged: an idle lookup costs nothing measurable. `cmin` 16 was best of
-  8 / 12 / 16 / 64 (24 was higher on one reply only), `ctail` 0 best of 0 / 1 / 2 / 4 (oracle and index), `cmiss`
-  2 / 4 / 6 within noise. Greedy ids are the same across every configuration, and the KV rows too (`--digest`);
-  `scripts/exactness.py` passes with lookup on (policy, reuse and image checks on q8 / D / F; depth and long at 0 / 7 /
-  15 drafts in a deep-pass build). Agent traffic is not yet measured.
+- **Which build:** a deep-pass build loaded with `-d` 15, with `--lookup`, and with `ctail=2` (`MK_POLICY=ctail=2`)
+  when it also serves coding agents. In a default build lookup is only worth it for work that copies its prompt: it
+  slows agent turns there. The measurements below are why.
+- **Measured** (RTX 3090, 2026-12-07, decode tok/s, greedy). The copy suite's four replies are synthetic, chosen to
+  copy their prompt (code): a best case, not a workload. The oracle replays the known output as the lookup's source, a
+  ceiling no lookup reaches.
+
+  | Build, drafts | Lookup | verbatim | edit 0 | edit 1 | revert | regression prompts / 38k reply |
+  |---|---|---|---|---|---|---|
+  | default, 7 | off | 272 | 304 | 295 | 300 | 97-249 / 126 |
+  | default, 7 | on (`cmin` 16) | 324 | 335 | 338 | 313 | 98-254 / 126 |
+  | deep-pass, 15 | off | 324 | 431 | 377 | 421 | 98-266 / 126 |
+  | deep-pass, 15 | on (`cmin` 16) | 520 | 520 | 562 | 496 | 98-266 / 126 |
+  | deep-pass, 15 | oracle (ceiling) | 533 | 588 | 588 | 581 | 601-607 / 509 |
+
+  A replay of 12 coding-agent tasks (open-jet's tools in sandbox copies of this repository, one session each; the
+  greedy sessions are the same tokens in every configuration, the sampled thinking ones differ between them):
+
+  | Build, drafts | Lookup | greedy agent turns | thinking agent turns |
+  |---|---|---|---|
+  | default, 7 | off | 194 | 173 |
+  | default, 7 | on (`cmin` 16) | 189 (-2.7%) | 161 |
+  | deep-pass, 15 | off | 209 (+7.4%) | 173 |
+  | deep-pass, 15 | on (`cmin` 16) | 208 (-0.6% against off) | 178 |
+  | deep-pass, 15 | on (`cmin` 16, `ctail` 2) | 210 (+0.4% against off) | 177 |
+
+  An agent copies an old string into an edit and then writes a new one, so a lookup cycle's drafts run out early; an
+  MTP tail after each lookup cycle (`ctail` 2) takes that cost back, for 1 to 2.5% of the copy suite's speed. The
+  agent sessions spent 79% of their time in prefill: no decode setting moved them by more than 1.5% end to end.
+  `cmin` 16 was best of 8 / 12 / 16 / 64 on the copy suite (24 higher on one reply only), `cmiss` 2 / 4 / 6 within
+  noise, and an idle lookup costs nothing measurable. Greedy ids are the same across every configuration, and the KV
+  rows too (`--digest`); `scripts/exactness.py` passes with lookup on (policy, reuse and image checks on q8 / D / F;
+  depth and long at 0 / 7 / 15 drafts in a deep-pass build).
 
 ## Int8 decode attention
 

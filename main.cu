@@ -48,6 +48,8 @@ static void usage() {
             "                 [--digest]   (print a hash of the sequence state after the first prefill: test runs)\n"
             "                 [--policy spec]   (MKEngine::set_policy \"key=value,...\" before the job, e.g. dq4=0: the\n"
             "                     draft head without its Q4_K copy; default: MK_POLICY; a batch job's setting stays for the jobs after it)\n"
+            "                 [--lookup]   (lookup (copy) drafts: copy=1 ahead of --policy's keys, or MK_POLICY's; as --policy, it\n"
+            "                     stays for a batch's later jobs; docs/EXPERIMENTAL.md#lookup-drafts)\n"
             "                 [--batch jobs.txt]   (batch mode: one job per line, its arguments as on this command line\n"
             "                     (the generation options above) plus -o <prefix>: stdout to <prefix>.out, stderr to\n"
             "                     <prefix>.err; the model, -c, --kv and --draft-vocab are this command line's; one model\n"
@@ -60,7 +62,7 @@ static void usage() {
 struct Job {
     std::string prompt = "Write a Python function that checks whether a number is prime.";
     int n_predict = 256, n_draft = 2;
-    bool raw = false, print_ids = false, quiet = false, digest = false;
+    bool raw = false, print_ids = false, quiet = false, digest = false, lookup = false;
     std::string turn2, prompt_ids_file, think, out, state_dir, policy;
     float temp = 0.f, top_p = 1.f, min_p = 0.f, pres = 0.f, freq = 0.f;
     int top_k = 32;
@@ -125,6 +127,7 @@ static bool job_arg(Job & j, const std::vector<std::string> & av, size_t & i) {
     else if (a == "--frequency-penalty") j.freq = atof(next().c_str());
     else if (a == "--state-dir") j.state_dir = next();
     else if (a == "--policy") j.policy = next();
+    else if (a == "--lookup") j.lookup = true;
     else if (a == "-o") j.out = next();
     else return false;
     return true;
@@ -493,7 +496,12 @@ static int run(int argc, char ** argv) {
 
     // one job: prompt (+ an optional second turn), output to stdout, stats to stderr
     auto run_job = [&](const Job & J) {
-        if (!J.policy.empty()) eng.set_policy(J.policy);
+        // (set_policy replaces the whole policy: --lookup's copy=1, then --policy's keys or else MK_POLICY's)
+        if (J.lookup || !J.policy.empty()) {
+            const char * env = getenv("MK_POLICY");
+            const std::string keys = !J.policy.empty() ? J.policy : env ? env : "";
+            eng.set_policy(!J.lookup ? keys : keys.empty() ? std::string("copy=1") : "copy=1," + keys);
+        }
         eng.set_n_draft(J.n_draft);
         eng.set_sampling(J.temp, J.top_p, J.top_k, J.min_p, J.seed);
         eng.set_penalty(J.pres, J.freq);

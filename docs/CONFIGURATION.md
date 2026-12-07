@@ -64,6 +64,7 @@ on when the vision projector is found. These are the settings worth knowing:
 | Port, context | 1st and 2nd argument | `--port`, `-c` | 8080, 120000 | context up to 262,144 tokens with preset D or F (`serve.bat` picks F above 240k) |
 | KV cache preset | `MK_KV`, `MK_KV_WIN` | (engine) | q8_0 | [preset D](#kv-cache-presets) frees ~1.1 GB at 120k and fits the full 262,144-token context; near-lossless, not bit-identical. Above 240k `serve.bat` uses preset F unless `MK_KV` is set |
 | Drafts per cycle | `MK_DRAFT` | `-d` | 7 | 0 turns speculation off; 8-15 only with the opt-in [deep-pass build](EXPERIMENTAL.md#the-deep-pass) and no `MK_KV` preset (so not above 240k with `serve.bat`, which picks preset F there) |
+| Lookup (copy) drafts | `MK_LOOKUP=1` | `--lookup` | off | replies that copy their prompt (a file returned with an edit, quoted lines); in the default build it slows agent turns, so it is meant for the opt-in [deep-pass build](EXPERIMENTAL.md#lookup-drafts) |
 | Listen address | `MK_HOST` | `--host` | 127.0.0.1 | `0.0.0.0` for other machines on the LAN (then also `MK_ALLOW_HOSTS`) |
 | Host names, web pages | `MK_ALLOW_HOSTS`, `MK_CORS_ORIGINS` | `--allow-host`, `--cors-origin` | none | a LAN name or a reverse proxy; a browser UI on another origin |
 | API key | `MK_API_KEY` | `--api-key` | none | other machines on the LAN: clients then send it as their API key (listening beyond this machine without one: a warning at startup) |
@@ -250,9 +251,9 @@ launcher: `MK_KV`, `MK_KV_WIN`, `MK_KEEP_WARM_S`, `MK_DRAFT_Q4`, `MK_MTP`, `MK_N
 `MK_ALLOW_HOSTS`, `MK_CORS_ORIGINS`, `MK_API_KEY`, `MK_CHAT_TEMPLATE_KWARGS`, `MK_CONTENT_SPECIALS`,
 `MK_REASONING_FORMAT`, `MK_TIMEOUT_S`, `MK_REQUEST_TIMEOUT_S`, `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`,
 `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_VIDEO_CODECS`,
-`MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`, `MK_PF_MIX`, `MK_PF_CHUNK`, `MK_PF_SOLO`, `MK_CK_EVERY`,
-`MK_VERBOSE`, `MK_PLAIN`, `MK_CONSOLE_LOG` (most of them also described at the top of `scripts/serve.sh`) and every
-engine variable below.
+`MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`, `MK_LOOKUP`, `MK_PF_MIX`, `MK_PF_CHUNK`, `MK_PF_SOLO`,
+`MK_CK_EVERY`, `MK_VERBOSE`, `MK_PLAIN`, `MK_CONSOLE_LOG` (most of them also described at the top of
+`scripts/serve.sh`) and every engine variable below.
 
 The launchers do not pass `--park-min`, `--park-cks`, `--ck-every`, `--ck-msgs`, `--ck-pin`, `--image-min-tokens`,
 `--image-cache`, `--video-cache`, `--vision-threads`, `--vision-backend`, `--chat-template`, `--lib`, `--vision-lib`
@@ -279,6 +280,7 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--draft-vocab` | - | `draft_vocab_32k.bin` in the repo | the draft head's vocabulary (the 32k most frequent tokens; tokens of the current conversation are added) | drafts only |
 | `--mtp FILE` | `MK_MTP` (engine) | the model file's MTP layer | the MTP draft layer from another GGUF of the same model (checked against it) | drafts only |
 | `--no-mtp` | `MK_NO_MTP=1` (engine) | off | no MTP layer: plain decoding at depth 0, no MTP weights or KV slot | drafts only |
+| `--lookup` | `MK_LOOKUP=1` | off | lookup (copy) drafts: `copy=1` ahead of `MK_POLICY`'s keys (which still apply), for the engine's own sequence, not `--agents` slots ([lookup drafts](EXPERIMENTAL.md#lookup-drafts): which build, measurements) | drafts only |
 | `--lib` | - | `libqwen38mk.so` / `qwen38mk.dll` in the repo root | the engine library | - |
 | `--kv` | - | `auto` (launchers `q8`) | KV cache format: `f16`, `q8` (q8_0), `auto` (q8_0 when fp16 does not fit next to ~1.5 GB of working memory, or when `MK_KV` is set; with `--agents` q8_0, which the slots need) | changes (f16 vs q8_0) |
 | `--agents N` | `MK_AGENTS` | `0`: one request at a time | up to N requests (1-4) at once, each in a parallel slot of the engine with its own context (`-c`, at most the model's context length, 262,144), decoded together in one batched launch per cycle; images, video and the presence / frequency penalties get a 400, side requests, parking and pinned checkpoints are off ([SERVER.md](SERVER.md#several-agents-at-once---agents)) | greedy: the reply alone, bit for bit (a prompt fed in chunks beside other slots: see `MK_PF_MIX`; beside a sampled request, rarely not: two logits one float step apart can tie after the norm scale, [SERVER.md](SERVER.md#several-agents-at-once---agents)); sampled: the same distribution, not the same tokens beside other requests |
@@ -413,7 +415,7 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `chain` | `1` | what the gates compare: `1` the running product of the top-1 probabilities, `0` each draft's own top-1 probability, `2` with sampled drafts the product of the drafted tokens' own probabilities (drop gates off) |
 | `h1` | `1` | when sampling, draft by sampling the MTP head (`0`: its top-1 token) |
 | `dq4` | - | with the draft head's Q4_K copy (`MK_DRAFT_Q4`, on by default): `1` the copy, `0` lm_head (from the next launch) |
-| `copy` | `0` | `1`: lookup drafts. When the sequence's last `cmin` tokens occurred earlier in it, the tokens that followed the newest such occurrence are verified in place of the MTP's drafts, as many as the draft depth (`-d`, 4 from `dctx` on; none at 0): more than 7 only in the 16-row pass of a deep-pass build loaded with `-d` 8 or more (the engine's own sequence, not parallel slots; [EXPERIMENTAL.md](EXPERIMENTAL.md#lookup-drafts)) |
+| `copy` | `0` | `1` (the server's and the CLI's `--lookup`, `MK_LOOKUP=1`): lookup drafts. When the sequence's last `cmin` tokens occurred earlier in it, the tokens that followed the newest such occurrence are verified in place of the MTP's drafts, as many as the draft depth (`-d`, 4 from `dctx` on; none at 0): more than 7 only in the 16-row pass of a deep-pass build loaded with `-d` 8 or more (the engine's own sequence, not parallel slots; [EXPERIMENTAL.md](EXPERIMENTAL.md#lookup-drafts)) |
 | `cmin` | `16` | the tokens the end of the sequence must match before a copy is proposed, 4 to 64 |
 | `cmiss` | `4` | a lookup cycle that accepts fewer drafts than this doubles the required match (16, 32, 36 with the defaults); one that accepts all of them steps it back down |
 | `cmax` | `36` | the longest match the backoff asks for, 4 to 256 (at or below `cmin`: no backoff) |
@@ -644,6 +646,7 @@ Generation job (the command line's job, and the defaults of every `--batch` line
 | `--temp T`, `--top-p P`, `--top-k K`, `--min-p P`, `--seed S` | `0` (greedy), `1`, `32`, `0`, `1` | sampling; top-k at most 32 |
 | `--presence-penalty P`, `--frequency-penalty F` | `0` | penalties on the generated tokens (vLLM's semantics; exact under speculation) |
 | `--policy SPEC` | `MK_POLICY` | the draft policy for this job ([keys](#mk_policy-keys)); in a batch it stays for the jobs after it |
+| `--lookup` | off | [lookup drafts](EXPERIMENTAL.md#lookup-drafts): `copy=1` ahead of `--policy`'s keys, or else `MK_POLICY`'s; in a batch it stays for the jobs after it |
 | `--state-dir DIR` | - | post-prefill state files: the first prompt's prefill is restored from DIR when a file of the same prompt, binary, GPU, model and settings is there, else saved there (`MK_STATE_WARM_MS` warms the GPU after a restore) |
 | `--digest` | off | print a hash of the sequence state after the first prefill (tests) |
 | `--ids` | off | print the prompt's and the generated token ids |

@@ -19,6 +19,8 @@
 #   MK_API_KEY          require this key on every request but a GET or HEAD of /health (/v1/health) and an OPTIONS (CORS
 #                       preflight); clients send it as their API key; default none
 #   MK_DRAFT            MTP drafts per cycle (default 7)
+#   MK_LOOKUP=1         lookup (copy) drafts, the server's --lookup (default off): faster replies that copy their prompt
+#                       (a file returned with an edit, quoted lines); see docs/EXPERIMENTAL.md#lookup-drafts
 #   MK_EXACT_REUSE=0    turn exact reuse off: a reused prompt then appends the previous reply instead of re-prefilling it
 #                       (faster follow-up turns, but not bit-identical to the same request sent fresh)
 #   MK_SIDE_MAX         side requests: a first-turn prompt of at most this many tokens (default 8192; 0 = off) that would
