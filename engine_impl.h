@@ -73,7 +73,7 @@ struct MKEngine::Impl {
         // of the sequence's last cmin tokens (a lookup cycle accepting fewer than cmiss of them doubles that length, up to
         // cmax; one accepting all steps it back down); ctail: the MTP drafts kept at the tail of a lookup cycle whose
         // source goes on; cwide 0: lookup cycles verify at most 8 rows
-        int copy = 0, cmin = 12, cmiss = 4, cmax = 36, ctail = 0, cwide = 1;
+        int copy = 0, cmin = 16, cmiss = 4, cmax = 36, ctail = 0, cwide = 1;
     } pol;
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }

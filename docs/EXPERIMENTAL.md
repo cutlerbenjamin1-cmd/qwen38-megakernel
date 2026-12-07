@@ -61,7 +61,7 @@ steps each cycle spends. With `MK_POLICY` key `copy=1` ([its keys](CONFIGURATION
 drafts copied from the sequence itself, which cost no MTP step and can fill the 16-row pass of the deep-pass build. It
 is off by default in every build.
 
-- **The rule:** before each decode cycle the host looks for the sequence's last `cmin` tokens (12) earlier in the
+- **The rule:** before each decode cycle the host looks for the sequence's last `cmin` tokens (16) earlier in the
   sequence; when they occur, the tokens that followed their newest occurrence become the cycle's drafts in place of
   the MTP's. A match may overlap its own end (a repeating run is proposed with its period), and image rows end a match.
   Without a match the cycle verifies the MTP's drafts as before.
@@ -83,7 +83,7 @@ is off by default in every build.
   run without lookup. When a copy ends after such a cycle, the next cycle has no drafts and verifies one token;
   `ctail` trades that cycle against the MTP steps of every copying one.
 - **Backoff:** reverting a diff offers near-identical text on both sides. A lookup cycle that accepts fewer than
-  `cmiss` (4) of its drafts doubles the required match up to `cmax` (12, 24, 36), and one that accepts all of them steps
+  `cmiss` (4) of its drafts doubles the required match up to `cmax` (16, 32, 36), and one that accepts all of them steps
   it back down.
 - **The index:** one per sequence on the host, every `cmin`-gram's position in a hash chain; a lookup checks the whole
   match against the tokens. Its cost per cycle does not grow with the context; it takes ~3 MB at 262,144 positions. It
@@ -95,8 +95,14 @@ is off by default in every build.
   share of wide and lookup cycles; `MK_COPY_ORACLE` replays recorded greedy runs as the lookup's source, the ceiling of
   a perfect lookup. `mk_stats2` counts lookup cycles, their drafts and the cycles that took the 16-row pass, and
   `MK_PROFILE` keeps lookup cycles in tables of their own.
-- **Status:** not yet measured on a GPU. The defaults of `cmin`, `cmiss` and `ctail` are the starting points of the
-  copy suite's sweeps, not tuned values.
+- **Status:** measured on an RTX 3090 with the copy suite (greedy, one A-B-A session, 2026-12-07). On the four copying
+  replies (geometric mean) a deep-pass build at 15 drafts gives 524 tok/s with lookup, 386 with MTP drafts alone and
+  297 for a default build at 7 drafts (2 to 15% below the oracle per reply); lookup in a default build gives +10%. The
+  regression prompts and the long reply are unchanged: an idle lookup costs nothing measurable. `cmin` 16 was best of
+  8 / 12 / 16 / 64 (24 was higher on one reply only), `ctail` 0 best of 0 / 1 / 2 / 4 (oracle and index), `cmiss`
+  2 / 4 / 6 within noise. Greedy ids are the same across every configuration, and the KV rows too (`--digest`);
+  `scripts/exactness.py` passes with lookup on (policy, reuse and image checks on q8 / D / F; depth and long at 0 / 7 /
+  15 drafts in a deep-pass build). Agent traffic is not yet measured.
 
 ## Int8 decode attention
 
