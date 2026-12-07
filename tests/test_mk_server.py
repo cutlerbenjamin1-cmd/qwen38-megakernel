@@ -2184,6 +2184,19 @@ class ChatTemplateOptionTests(_HttpCase):
             self.assertEqual(self._main("--chat-template", "chatml")[0], None)  # (it starts)
             self.assertIn("Hi", self.mk.make_template(TEMPLATE).render(messages=[{"role": "user", "content": "Hi"}]))
 
+    def test_lookup_puts_copy_1_ahead_of_mk_policy(self) -> None:
+        """--lookup / MK_LOOKUP=1: the engine reads MK_POLICY at construction; copy=1 goes first, so the user's own keys
+        (ctail, cmin, even copy=0) still apply; without it MK_POLICY is left as it was"""
+        clean = {k: v for k, v in os.environ.items() if k not in ("MK_POLICY", "MK_LOOKUP")}
+        for env, argv, want in (({}, (), None), ({}, ("--lookup",), "copy=1"),
+                                ({"MK_POLICY": "ctail=2"}, ("--lookup",), "copy=1,ctail=2"),
+                                ({"MK_LOOKUP": "1", "MK_POLICY": "dq4=0"}, (), "copy=1,dq4=0"),
+                                ({"MK_LOOKUP": "0", "MK_POLICY": "ctail=2"}, (), "ctail=2")):
+            with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+                code, err, _ = self._main(*argv)
+                self.assertEqual((code, os.environ.get("MK_POLICY")), (None, want), (env, argv, err))
+                self.assertEqual("lookup drafts on" in err, want is not None and "copy=1" in want, (env, argv))
+
     def test_a_context_of_0_without_agents_is_refused_before_the_port_opens(self) -> None:
         clean = {k: v for k, v in os.environ.items() if k not in ("MK_AGENTS", "MK_CK_SLOTS", "MK_PF_CAP", "MK_EXACT")}
         with mock.patch.dict(os.environ, clean, clear=True):  # (main() sets --agents' variables)
