@@ -200,6 +200,7 @@ struct Span { // (Impl::Span's members sync reads)
 static CopyIndex X;
 static std::vector<std::vector<int>> O;
 
+EXPORT void mkt_reset() { X = CopyIndex(); }
 EXPORT void mkt_clear() { X.clear(); }
 EXPORT void mkt_cut(int len) { X.cut(len); }
 EXPORT void mkt_sync(const int * seq, int n, const int * sp, int ns, int g, int cap) {
@@ -298,7 +299,7 @@ class CopyIndexCxxTests(unittest.TestCase):
         for trial in range(120):
             g, V, cap = rng.choice((4, 6, 12)), rng.choice((2, 3, 7, 248320)), rng.choice((100, 1024, 5000))
             x, seq, spans = R.CopyIndex(), [], []
-            self.L.mkt_clear()
+            self.L.mkt_reset()  # (a fresh index, as x: clear keeps the table, which the next sync rebuilds)
             for step in range(rng.randint(1, 25)):
                 r = rng.random()
                 if seq and r < 0.25:
