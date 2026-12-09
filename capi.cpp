@@ -585,7 +585,7 @@ int mk_set_sampling(void * hp, float temp, float top_p, int top_k, float min_p, 
 // presence / frequency penalty (MKEngine::set_penalty: the engine's own sequence, never the slots); returns 0, or -1
 int mk_set_penalty(void * hp, float presence, float frequency) {
     try {
-        gpu_engine(hp)->set_penalty(presence, frequency); // (the first non-zero penalty allocates its counts)
+        gpu_engine(hp)->set_penalty(presence, frequency); // (its counts are allocated at load)
         return 0;
     } catch (...) {
         g_err = exc_what();

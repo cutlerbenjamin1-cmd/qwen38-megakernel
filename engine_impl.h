@@ -833,11 +833,13 @@ struct MKEngine::Impl {
     std::vector<int> ck_positions(const std::vector<int> & cks, int exact, int n0, int hend, const std::vector<int> & pins = {},
                                   std::vector<char> * vpin = nullptr);
 
-    // cB.logits ([MAXT][VOCAB] fp32, 5 MB): only scoring launches (Launch::score == 2) write it
+    // cB.logits ([MAXT][VOCAB] fp32, LOGITS_BYTES): only scoring launches (Launch::score == 2) write it; allocated by the
+    // first one, counted by the KV fit check
+    static constexpr size_t LOGITS_BYTES = (size_t) MAXT * VOCAB * sizeof(float);
     void logits_alloc();
 
-    // presence / frequency penalty (Launch::pres / freq): the response's token counts (cB.pcnt), zeroed by the next
-    // prefill once a penalised launch has counted into them
+    // presence / frequency penalty (Launch::pres / freq): the response's token counts (cB.pcnt, allocated at load), zeroed
+    // by the next prefill once a penalised launch has counted into them
     float pen_pres = 0.f, pen_freq = 0.f;
     bool pcnt_dirty = false;
     // MK_KV_EMU_SPEC / set_kv_emu (MK_KV_EMU builds): comma-separated <K|V|*><slot>=<bits>[flags] and sink=N. slot

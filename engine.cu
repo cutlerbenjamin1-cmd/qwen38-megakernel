@@ -813,7 +813,7 @@ void MKEngine::Impl::set_penalty(float pres, float freq) {
     // (|value| <= 1e30: freq times a token's count, up to 65535, stays a finite fp32 shift of its logit)
     if (!(std::fabs(pres) <= 1e30f) || !(std::fabs(freq) <= 1e30f))
         throw std::runtime_error("penalties must be finite numbers of at most 1e30");
-    if ((pres != 0.f || freq != 0.f) && !hb.pcnt) {
+    if ((pres != 0.f || freq != 0.f) && !hb.pcnt) { // (a sequence without counts: the load allocates the engine's own)
         // (hb.pcnt only after the kernels' copy: a failed copy leaves both unset, and the next call retries)
         decltype(hb.pcnt) pc = dalloc<unsigned short>(VOCAB, DA_INIT0); // (the first response's counts: these zeros)
         CK(mkl::set_cBs(&pc, sizeof(pc), live_view * sizeof(Bufs) + offsetof(Bufs, pcnt)));

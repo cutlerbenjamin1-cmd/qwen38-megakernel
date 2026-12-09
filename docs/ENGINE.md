@@ -308,12 +308,12 @@ D', E and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accura
 [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
 Before the cache is allocated, the engine checks it against the free device memory: its bytes, the window rings, the
-prefill scratch and `MK_VRAM_MARGIN` must fit, else the load stops with an
-error naming the `-c` that fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1`
-the load goes on with a warning: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the
-rest in system memory, read over PCIe and much slower, and without the fallback (Linux) the allocation fails with an
-error that names the cache's size, the free memory and what fits. `--agents`' slots have their own check
-(`MK_SLOT_SPILL`).
+prefill scratch, the scoring launches' logits (7.6 MiB) and `MK_VRAM_MARGIN` must fit, else the load stops with an
+error naming the `-c` that fits (the presence / frequency penalty's counts are allocated before the check). A smaller
+`-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1` the load goes on with a warning: a driver with
+the CUDA sysmem fallback (Windows, WSL2) puts the rest in system memory, read over PCIe and much slower, and without
+the fallback (Linux) the allocation fails with an error that names the cache's size, the free memory and what fits.
+`--agents`' slots have their own check (`MK_SLOT_SPILL`).
 
 Each layer's cache and the RoPE table hold 2 x MAXD rows (`KV_PAD`: 16, ~0.6 MB in all; 32 in the deep-pass build)
 past the context: with more than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to

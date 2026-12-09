@@ -27,8 +27,8 @@ import tempfile
 import time
 
 LIB, MODEL, DV = sys.argv[1:4]
-CASES = ("penalty", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom", "policy",
-         "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step", "api_guards", "cancel", "api")
+CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
+         "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step", "api_guards", "cancel", "api")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -252,6 +252,44 @@ def case_penalty(L):
     ok &= check(begin(L, h, 1, toks, n) and slot_steps(L, h, [0, 1], 3), "slots 0 + 1: 3 batched steps", L)
     ok &= check(main_steps(L, h, 2), "own sequence after the slot calls: 2 penalised steps", L)
     L.mk_free(h)
+    return ok
+
+
+def pool_bytes(D, pool, attr):
+    v = ctypes.c_uint64()
+    D.cu.cuMemPoolGetAttribute(pool, attr, ctypes.byref(v))
+    return v.value
+
+
+def case_pen_alloc(L):
+    # a penalised request allocates no device memory: the load allocates the penalty counts before the KV fit check reads
+    # the free memory (at a -c at the fit's edge an allocation after the cache fails without the CUDA sysmem fallback,
+    # Linux, and lands in system memory with it). After the load and a warm-up a fresh pool is the device's current one,
+    # the engine's cudaMallocAsync source: the penalised request may take nothing from it.
+    D = Drv()
+    h = new(L)
+    if not check(bool(h), "engine", L):
+        return False
+    toks, n = ids(L, h)
+    if pool_bytes(D, D.dflt, 7) == 0:  # (CU_MEMPOOL_ATTR_USED_MEM_CURRENT)
+        skip("the engine's buffers are not in the default memory pool (no cudaMallocAsync): nothing to measure")
+        L.mk_free(h)
+        return None
+    ok = check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 2), "own sequence: prefill + 2 steps, no penalty", L)
+    pool = D._pool(1 << 30)
+    if not pool:
+        skip("cuMemPoolCreate failed")
+        L.mk_free(h)
+        return None
+    D.cu.cuDeviceSetMemPool(D.dev, pool)
+    D.pool = pool
+    ok &= check(L.mk_set_penalty(h, 0.5, 0.2) == 0, "set_penalty 0.5 / 0.2", L)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "prefill + 3 penalised steps", L)
+    D.cu.cuCtxSynchronize()
+    used = pool_bytes(D, pool, 8)  # (CU_MEMPOOL_ATTR_USED_MEM_HIGH)
+    ok &= check(used == 0, f"the penalised request allocated no device memory ({used} B)")
+    L.mk_free(h)
+    D.uncap()
     return ok
 
 
