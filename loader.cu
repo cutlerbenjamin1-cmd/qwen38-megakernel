@@ -210,7 +210,18 @@ void MKEngine::Impl::requant_q4k(const gguf::Tensor & t, uint8_t * out) {
     });
 }
 
-void MKEngine::Impl::rq_start() {
+void MKEngine::Impl::dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out) {
+    const size_t rs_from = ggml_row_size((ggml_type) t.type, D), rs_to = ggml_row_size(GGML_TYPE_Q4_K, D);
+    const auto * tr = ggml_get_type_traits((ggml_type) t.type);
+    parallel_rows((int64_t) ids.size(), [&](int64_t r) {
+        thread_local std::vector<float> f;
+        f.resize((size_t) D);
+        tr->to_float(t.data + (size_t) ids[r] * rs_from, f.data(), D);
+        ggml_quantize_chunk(GGML_TYPE_Q4_K, f.data(), out + (size_t) r * rs_to, 0, 1, D, nullptr); // lossy by design
+    });
+}
+
+void MKEngine::Impl::rq_start(const std::vector<int> & dq4_ids) {
     rq_bg = has_mtp;
     if (!rq_bg) return;
     std::vector<const gguf::Tensor *> ts;
@@ -220,8 +231,15 @@ void MKEngine::Impl::rq_start() {
         const auto it = mf.tensors.find("blk." + std::to_string(NL) + "." + r);
         if (it != mf.tensors.end() && requant_type(it->second.type)) ts.push_back(&it->second);
     }
-    rq_th.t = std::thread([this, ts] {
-        const auto t0 = lclk::now();
+    // the draft head's copy reads the model file's lm_head (another shape, or a type without a dequantisation: the load
+    // refuses it at the head, which up_mat checks)
+    const auto ht = file.tensors.find("output.weight");
+    const gguf::Tensor * head = ht != file.tensors.end() && shape2(ht->second.ne, D, VOCAB) &&
+                                        ggml_get_type_traits((ggml_type) ht->second.type)->to_float
+                                    ? &ht->second : nullptr;
+    rq_dq4_ids = head ? dq4_ids : std::vector<int>();
+    rq_th.t = std::thread([this, ts, head] {
+        auto t0 = lclk::now();
         try {
             for (const gguf::Tensor * t : ts) {
                 int64_t rows = 1;
@@ -233,6 +251,21 @@ void MKEngine::Impl::rq_start() {
         } catch (...) { // (want() requantizes a tensor with no result here itself)
         }
         rq_s = lsec(t0);
+        {
+            std::lock_guard<std::mutex> lk(rq_m);
+            rq_mtp_done = true;
+        }
+        rq_cv.notify_all();
+        if (rq_dq4_ids.empty()) return;
+        t0 = lclk::now();
+        try { // (after the MTP block's, which the load needs first)
+            std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_Q4_K, D) * rq_dq4_ids.size());
+            dq4_make(*head, rq_dq4_ids, q.data());
+            rq_dq4 = std::move(q);
+        } catch (...) { // (the load makes the copy itself)
+            rq_dq4.clear();
+        }
+        rq_dq4_s = lsec(t0);
     });
 }
 
@@ -256,9 +289,10 @@ auto MKEngine::Impl::want(const std::string & name, int to) -> Src {
     const size_t rs_from = ggml_row_size(from, K), rs_to = ggml_row_size(dst, K);
     const auto t0 = std::chrono::steady_clock::now();
     if (to_q4 && rq_bg) { // the background thread's result (rq_start)
-        if (rq_th.t.joinable()) {
+        {
             auto _ = lc.scope("MTP Q4_K requant (wait for the background thread)");
-            rq_th.t.join();
+            std::unique_lock<std::mutex> lk(rq_m); // (its MTP part: the draft head's copy may run on after it)
+            rq_cv.wait(lk, [&] { return rq_mtp_done; });
         }
         const auto it = rq_res.find(name);
         if (it != rq_res.end()) s.own = std::move(it->second);
@@ -892,7 +926,14 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         draft_q4 = e[0] == '1';
         draft_q4_env = true;
     }
-    rq_start();
+    {
+        std::vector<int> dq4_ids; // (MK_DRAFT_Q4: the draft head's rows, padded as at the draft head below)
+        if (draft_q4 && !dv_file.empty()) {
+            dq4_ids = dv_file;
+            if (dq4_ids.size() & 1) dq4_ids.push_back(dq4_ids.back());
+        }
+        rq_start(dq4_ids);
+    }
     wrec_on = true; // (MK_WDIGEST: the weight allocations from here to token_embd, without the draft ids)
     for (int i = 0; i < (has_mtp ? NLA : NL); i++) { // (no MTP block: hw.L[NL] stays empty)
         LayerW & L = hw.L[i];
@@ -1081,24 +1122,26 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         // every type the head check above accepts, as want()'s re-encodes to Q8_0 / Q6_K are exact)
         if (draft_q4) {
             auto _ = lc.scope("draft head Q4_K copy (MK_DRAFT_Q4)");
-            const auto t0 = lclk::now();
             const auto & t = tget("output.weight");
-            const size_t rs_from = ggml_row_size((ggml_type) t.type, D), rs_to = ggml_row_size(GGML_TYPE_Q4_K, D);
+            const size_t rs_to = ggml_row_size(GGML_TYPE_Q4_K, D);
             if (rs_to != (size_t) DQ4_RB) throw std::runtime_error("MK_DRAFT_Q4: unexpected lm_head");
-            std::vector<uint8_t> q(rs_to * ids.size());
-            const auto * tr = ggml_get_type_traits((ggml_type) t.type);
-            parallel_rows((int64_t) ids.size(), [&](int64_t r) {
-                thread_local std::vector<float> f;
-                f.resize((size_t) D);
-                tr->to_float(t.data + (size_t) ids[r] * rs_from, f.data(), D);
-                ggml_quantize_chunk(GGML_TYPE_Q4_K, f.data(), q.data() + (size_t) r * rs_to, 0, 1, D, nullptr); // lossy by design
-            });
+            if (rq_th.t.joinable()) rq_th.t.join(); // (rq_start's thread made the copy after the MTP block's)
+            std::vector<uint8_t> q;
+            double s = rq_dq4_s; // (the copy's own time)
+            if (rq_dq4_ids == ids && rq_dq4.size() == rs_to * ids.size()) {
+                q = std::move(rq_dq4);
+            } else { // (none from the thread: made here)
+                const auto t0 = lclk::now();
+                q.assign(rs_to * ids.size(), 0);
+                dq4_make(t, ids, q.data());
+                s = lsec(t0);
+            }
             hw.dq4 = dput<uint8_t>(q.data(), q.size());
             own_keep.push_back(std::move(q)); // (until its upload is done)
             hw.dq4_n = dq4_rows = (int) ids.size();
             if (mk_verbose())
                 fprintf(stderr, "[mk] draft head: %d rows re-quantised to Q4_K in %.2f s (%.1f MiB; drafts only, MK_DRAFT_Q4=0: off)\n",
-                        dq4_rows, lsec(t0), (double) rs_to * dq4_rows / 1048576.0);
+                        dq4_rows, s, (double) rs_to * dq4_rows / 1048576.0);
         }
     } else if (draft_q4 && draft_q4_env) {
         fprintf(stderr, "[mk] MK_DRAFT_Q4 ignored: it needs a draft vocabulary (--draft-vocab)\n");

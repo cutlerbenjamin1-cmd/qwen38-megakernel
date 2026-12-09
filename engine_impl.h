@@ -490,8 +490,16 @@ struct MKEngine::Impl {
     }
     // The MTP block's re-quantisation (~2.5 s of CPU on UD-Q4_K_XL) runs on a background thread from early in the load
     // (rq_start); want() takes its results (a tensor without one it re-quantises itself). Same rows, same calls, same bytes.
+    // Then the same thread makes MK_DRAFT_Q4's copy of rq_dq4_ids (rq_start's dq4_ids: the padded draft vocabulary; empty:
+    // none) into rq_dq4, which the load takes at the draft head (without it, it makes the copy itself: dq4_make either way).
     std::map<std::string, std::vector<uint8_t>> rq_res;
-    double rq_s = 0; // the background thread's own time
+    double rq_s = 0; // the background thread's own time (the MTP block's part)
+    std::mutex rq_m; // rq_mtp_done: the MTP block's part is over (want() waits for it, not for the thread's end)
+    std::condition_variable rq_cv;
+    bool rq_mtp_done = false;
+    std::vector<int> rq_dq4_ids;
+    std::vector<uint8_t> rq_dq4;
+    double rq_dq4_s = 0;
     struct Joiner {
         std::thread t;
         ~Joiner() {
@@ -499,7 +507,10 @@ struct MKEngine::Impl {
         }
     } rq_th;
     bool rq_bg = false;
-    void rq_start();
+    void rq_start(const std::vector<int> & dq4_ids);
+    // MK_DRAFT_Q4's copy: row r = row ids[r] of the lm_head tensor t, dequantised and re-quantised to Q4_K (DQ4_RB bytes
+    // per row into out)
+    static void dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out);
 
     Src want(const std::string & name, int to = -1);
 
