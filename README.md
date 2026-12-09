@@ -163,7 +163,7 @@ Not bit-identical, by design:
   distributions (13,299 positions of code and prose), this engine picks the same top token at 98.74% of positions with
   a mean KL divergence of 0.00119 nats. llama.cpp's own batched mode scores 98.49% / 0.00166 against the same reference.
 - **The low-bit KV presets** ([below](#the-full-262k-context-on-24-gb)): near-lossless and opt-in, except that
-  `scripts\serve.bat` uses preset F above 240k context unless `MK_KV` is set.
+  the launchers use preset F above 176k context unless `MK_KV` is set.
 - **`MK_EXACT_REUSE=0`**, which makes follow-up turns faster by appending to the previous reply instead of reading it
   again.
 - **Sampled replies beside other requests with `--agents`**: they keep their distribution but not their tokens. Greedy
@@ -182,7 +182,7 @@ weight and where low-bit storage costs accuracy.
 |---|---|---|---|
 | K / V bits (newest 2.5k-3.2k positions at 8) | 8 / 8 | 6 / 5 | 5, rotated / 5 |
 | VRAM, idle server at 120k context (a 2026-11-06 session; the speed table's is of 2026-11-29) | 21.2 GiB | 20.1 GiB | 19.8 GiB |
-| full 262,144-token context on 24 GB | no | yes | yes |
+| full 262,144-token context on 24 GB | no: ~181k beside a 0.65 GB desktop | on a card without a desktop; ~250k beside one | yes |
 | KL against llama.cpp at 32k / 100k context | 0.00219 / 0.00217 | 0.00236 / 0.00226 | 0.00242 / 0.00218 |
 | 282 benchmark questions (2026-11-06, MMLU-Pro answers capped at 1,024 tokens) | 230 right | 230 right | 229 right |
 | read a 101.6k-token prompt (2026-11-06) | 68.5 s | 71.1 s | 70.7 s |
@@ -192,13 +192,15 @@ and 4 of 4 needle-in-a-haystack questions came back right. A conversation shorte
 preset D's output there is q8_0's.
 
 ```sh
-MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 262144     # preset D, the full context
+scripts/serve.sh 8080 262144                                      # the full context (preset F above 176k)
+MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 240000     # preset D
 ```
 
 **Recommendation:** for long-context work, or to free a gigabyte for something else, turn D on. The measured cost is
-small; it stays opt-in only because it isn't bit-identical to q8_0. On native Windows with the desktop on the same card,
-D at the full context goes past what the driver keeps resident, so `scripts\serve.bat` switches to F above 240k. Every
-preset, the window and rotation sweeps, and KL at 160k: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#kv-cache-presets).
+small; it stays opt-in only because it isn't bit-identical to q8_0. With a desktop on the same 24 GB card (0.65 GB of
+it, native Windows) q8_0 fits about 181,000 tokens and D about 250,000 (the engine refuses more), so the launchers
+switch to F above 176k. Every preset, the window and rotation sweeps, and KL at 160k:
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#kv-cache-presets).
 
 ## Picks up where you left off
 

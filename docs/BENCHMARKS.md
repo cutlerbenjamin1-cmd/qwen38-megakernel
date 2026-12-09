@@ -530,7 +530,8 @@ shares the card):
   just past what the Windows driver keeps resident at this length, and the engine pages: a 442-token reply decoded at
   16 tok/s against 82.5 under WSL2 (the same tokens and drafts). A 512-token chunk with the draft head on lm_head
   (0.17 GB less, the same output) keeps it resident: the same reply at 81.6 tok/s, and the last column. Preset F stays
-  resident with the defaults, so `scripts\serve.bat` uses F above 240k unless `MK_KV` is set.
+  resident with the defaults, so the launchers use F at long context (above 176k, where q8_0 stops fitting) unless
+  `MK_KV` is set.
 - **Against 2026-11-12** (ed0d237, the same client): F read the prompt in 273 s and decoded at 79.0 tok/s, with a 1.05 s
   follow-up; the same answers to all 10 questions. The card read 23,669 against 23,819 MiB; the desktop held 760 against
   886 MiB of it.

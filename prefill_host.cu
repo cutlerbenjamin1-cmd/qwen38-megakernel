@@ -38,10 +38,10 @@ inline void attn_prep_rows(int T, int n0, int slot, const float * qn, const floa
 } // namespace
 
 // MK_PF_CAP: tokens per prefill chunk (multiple of 128); scratch 0.25 MB per token (MK_EXACT, every gate / up pair fused)
-// to 0.32 MB (a pair not fused): pf_scratch_bytes
+// to 0.32 MB (a pair not fused): pf_scratch_bytes. Unset: pf_cap_def (2048, or the KV fit check's pf_cap_fit)
 int MKEngine::Impl::pf_cap_req() const {
     const std::optional<int> e = mkenv::opt_int("MK_PF_CAP");
-    return e ? std::max(128, std::min(2048, *e / 128 * 128)) : 2048;
+    return e ? std::max(128, std::min(2048, *e / 128 * 128)) : pf_cap_def;
 }
 
 // the chunk pf_init allocates for: pf_cap_req, but no longer than the KV window rings (kvrc rows) when MK_EXACT checkpoints

@@ -33,10 +33,13 @@
 #                       for another conversation parks the cached one, and it comes back bit for bit with its next request
 #   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off): denser ones re-read less
 #                       after an edit of a long prompt (the pool holds MK_CK_SLOTS of them, default 8)
-#   MK_PF_CAP           prefill chunk tokens (default 2048; 1024 above 96k context: ~0.26 GB less VRAM, prefill ~0.2-0.45% slower)
-#   MK_KV, MK_KV_WIN    low-bit KV cache (opt-in), preset D: MK_KV='K*=6,V*=5' MK_KV_WIN=2048 (6-bit K, 5-bit V, the
-#                       recent window at 8 bits: ~1.1 GB less VRAM at 120k, up to 262,144 tokens on 24 GB; near-lossless,
-#                       see README; the other presets: docs/CONFIGURATION.md)
+#   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024: ~0.26 GB less VRAM, prefill ~0.2-0.45%
+#                       slower; there with an MK_KV_WIN window and exact reuse the engine picks it: 1280 when it fits
+#                       beside the cache, ~2.4% faster prefill at 258k, else 1024 or 512)
+#   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: MK_KV='K*=6,V*=5' MK_KV_WIN=2048 (6-bit K, 5-bit V, the recent window
+#                       at 8 bits: ~1.1 GB less VRAM at 120k; near-lossless, see README; the other presets:
+#                       docs/CONFIGURATION.md). Above 176k context, unless set: preset F (MK_KV='K*=5r,V*=5' MK_KV_WIN=2048),
+#                       which fits the full 262,144 tokens on 24 GB (q8_0 fits ~181k beside a 0.65 GB desktop)
 #   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
 #   MK_WATCHDOG_SPIN=0  the engine's waits for the GPU sleep instead of spinning: frees the CPU core they hold at 100%
 #                       while it generates (6-8% of one core instead, decode ~0.2% slower; docs/CONFIGURATION.md)
@@ -73,7 +76,20 @@ case "$PORT$CTX${MK_DRAFT:-7}" in
 esac
 [ -f "$HERE/libqwen38mk.so" ] || { echo "missing $HERE/libqwen38mk.so: run make (see README)" >&2; exit 1; }
 [ -f "$MODEL" ] || { echo "missing model $MODEL (set MK_MODEL)" >&2; exit 1; }
-if [ "$CTX" -gt 96000 ]; then export MK_PF_CAP="${MK_PF_CAP:-1024}"; fi
+# above 176k, q8_0's KV cache does not fit a 24 GB card beside a desktop (the engine refuses a cache that does not fit):
+# preset F unless MK_KV is set
+KVS=
+if [ "$CTX" -gt 176000 ] && [ -z "${MK_KV:-}" ]; then
+    export MK_KV='K*=5r,V*=5' MK_KV_WIN="${MK_KV_WIN:-2048}"
+    KVS=" (preset F)"
+fi
+# the prefill chunk above 96k: 1024, unless the engine picks it (an MK_KV_WIN window with exact reuse: 1280 when it fits
+# beside the cache, else 1024 or 512)
+PFA=
+[ -n "${MK_KV:-}" ] && [ -n "${MK_KV_WIN:-}" ] && [ "$MK_KV_WIN" != 0 ] && [ "${MK_EXACT_REUSE:-1}" != 0 ] && PFA=1
+if [ "$CTX" -gt 96000 ] && [ -z "$PFA" ]; then export MK_PF_CAP="${MK_PF_CAP:-1024}"; fi
+PFC="${MK_PF_CAP:-2048}"
+[ -z "${MK_PF_CAP:-}" ] && [ -n "$PFA" ] && [ "$CTX" -gt 96000 ] && PFC="1280 if it fits"
 XR=(--exact-reuse) XS=on
 [ "${MK_EXACT_REUSE:-1}" = 0 ] && XR=() XS=off
 CT=()
@@ -93,8 +109,8 @@ if [ -n "$MMPROJ" ] && [ -f "$MMPROJ" ] && [ -f "$HERE/libqwen38vision.so" ]; th
         ${MK_VIDEO_FPS:+--video-fps "$MK_VIDEO_FPS"} ${MK_VIDEO_MAX_TOKENS:+--video-max-tokens "$MK_VIDEO_MAX_TOKENS"})
     VS="on the CPU ($(basename "$MMPROJ"))"
 fi
-echo "megakernel: $MODEL, ctx $CTX, KV q8_0${MK_KV:+ + MK_KV=$MK_KV (window ${MK_KV_WIN:-off})}, ${MK_DRAFT:-7} MTP drafts," \
-     "prefill chunk ${MK_PF_CAP:-2048}, exact reuse $XS, images $VS${MK_CHAT_TEMPLATE_FILE:+, chat template $MK_CHAT_TEMPLATE_FILE}," \
+echo "megakernel: $MODEL, ctx $CTX, KV q8_0${MK_KV:+ + MK_KV=$MK_KV (window ${MK_KV_WIN:-off})}$KVS, ${MK_DRAFT:-7} MTP drafts," \
+     "prefill chunk $PFC, exact reuse $XS, images $VS${MK_CHAT_TEMPLATE_FILE:+, chat template $MK_CHAT_TEMPLATE_FILE}," \
      "http://${MK_HOST:-127.0.0.1}:$PORT"
 exec "$PY" "$HERE/server/mk_server.py" -m "$MODEL" --host "${MK_HOST:-127.0.0.1}" --port "$PORT" -c "$CTX" --kv q8 \
     -d "${MK_DRAFT:-7}" "${XR[@]}" "${VA[@]}" "${CT[@]}" "${SA[@]}"
