@@ -666,13 +666,13 @@ struct MKEngine::Impl {
     int pf_cap_req() const;                   // tokens per prefill chunk as requested (MK_PF_CAP), before pf_init's ring clamp
     int pf_cap_eff(bool ring_ck, int kvrc) const; // after it: what pf_init allocates for (and the fit check counts)
     int pf_cap_def = 2048; // pf_cap_req without MK_PF_CAP: what the KV fit check sets (pf_cap_fit)
-    // the chunk without MK_PF_CAP (set: MK_PF_CAP is, and pf_cap_req ignores this): 2048, or for an MK_KV cache with an
-    // MK_KV_WIN window (win), MK_EXACT (ex) and more than 96k positions (where the launchers give q8_0 1024) the first of
-    // 1280 (with rings) / 1024 whose scratch fits(c) beside the cache, else 512, with which a cache that fits only beside
-    // the smaller scratch still loads (the fit check refuses when 512 does not fit either). MK_EXACT runs a ring cache's
-    // prefill attention in pieces that end at multiples of ATT_BUCKET: 1280 = 2 ATT_BUCKET reads a prompt from a bucket's
-    // start in whole ones (~2.4% faster prefill at 258k than 1024). MK_EXACT's rows do not depend on the chunk: no output
-    // changes with it
+    // pf_cap_def as the KV fit check picks it (fits(c): c tokens' scratch leaves the margin beside the cache): 2048, but
+    // with MK_PF_CAP unset (!set; set, pf_cap_req reads it instead), an MK_KV_WIN window (win), MK_EXACT (ex) and more
+    // than 96k positions (where the launchers give q8_0 1024) 1280 when there are rings and it fits, else 1024 when it
+    // fits, else 512, so that a cache that fits only beside the smallest scratch still loads (the check refuses when 512
+    // does not fit either). MK_EXACT runs a ring cache's prefill attention in pieces that end at multiples of ATT_BUCKET:
+    // 1280 = 2 ATT_BUCKET reads a prompt from a bucket's start in whole ones (~2.4% faster prefill at 258k than 1024).
+    // MK_EXACT's rows do not depend on the chunk: no output changes with it
     template <class Fits> static int pf_cap_fit(bool set, int ctx, bool win, bool ex, bool rings, Fits fits) {
         if (set || !win || !ex || ctx <= 96000) return 2048;
         if (rings && fits(1280)) return 1280;
