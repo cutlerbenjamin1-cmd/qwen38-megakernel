@@ -732,10 +732,14 @@ file, 2026-10-16:
 | decode (38k context, chat prompts) and prefill (38k tokens) | within 1.5% |
 | image encode, 196 / 300 / 1,024 tokens | 0.59 / 0.81 / 3.56 s vs 0.50 / 0.80 / 3.95 s |
 
-Each later release is checked the same way natively, with the side-request and parked-conversation scenarios under
-q8_0 and preset D and the title scenario under preset D (v2026.10.30: all identical to the Linux build). These
-comparisons are made by hand, a run on each build (`scripts/exactness.py --compare`,
-[checking a build](BUILDING.md#checking-a-build)); `scripts/gate.sh` runs on Linux / WSL2 only.
+Releases are checked natively too: v2026.10.30 the same way, with the side-request and parked-conversation scenarios
+under q8_0 and preset D and the title scenario under preset D (all identical to the Linux build); v2026.12.05 by its
+greedy ids at 7 and 0 drafts and its `--kld` report (identical) and a server reply. The machine code of v2026.12.05's
+two builds, compared function by function (`scripts/cubin_cmp.py`), is byte-identical in 149 of its 150 device
+functions; in the decode kernel `mk_cycle` ptxas allocates registers differently in one MTP pass (the Linux build
+spills one value there), which the ptxas report above, of entry functions only, does not show. These comparisons are
+made by hand, a run on each build (`scripts/exactness.py --compare`, [checking a build](BUILDING.md#checking-a-build));
+`scripts/gate.sh` runs on Linux / WSL2 only.
 
 The image encoder's attention computes e^x with its own code, not the C library's (glibc's and Microsoft's `expf`
 differ in the last bit on 193,924 of the 2^32 inputs), so the Windows rows equal the Linux rows bit for bit (57 images:

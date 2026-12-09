@@ -1,14 +1,16 @@
 """Tests of the build and launch scripts without a GPU or a compiler: the Makefile's engine command lines (make -n, no
 nvidia-smi: ARCH is given or a stub answers), scripts/gate.sh's KL parse and --out guard (a stub tree, no leg that runs
 anything), scripts/serve.sh's number check (refused before any file is looked at), scripts/package_release.sh on a stub
-tree (stub toolchain, empty binaries)."""
+tree (stub toolchain, empty binaries), scripts/cubin_cmp.py on cubins made here."""
 import datetime
 import hashlib
 import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -318,6 +320,71 @@ class PackageScript(unittest.TestCase):
         # the same commit and build packed again: the same bytes
         with open(self.package(""), "rb") as f:
             self.assertEqual(hashlib.sha256(f.read()).hexdigest(), first)
+
+
+def cubin(secs):
+    """a minimal ELF64 cubin holding the sections {name: bytes} (PROGBITS) and its section-name table"""
+    names = list(secs) + [".shstrtab"]
+    strtab, offs = b"\0", {}
+    for n in names:
+        offs[n] = len(strtab)
+        strtab += n.encode() + b"\0"
+    hdrs, blobs, cur = [bytes(64)], [], 64
+    for n, b in list(secs.items()) + [(".shstrtab", strtab)]:
+        hdrs.append(struct.pack("<IIQQQQIIQQ", offs[n], 3 if n == ".shstrtab" else 1, 0, 0, cur, len(b), 0, 0, 1, 0))
+        blobs.append(b)
+        cur += len(b)
+    ehdr = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 2, 190, 1, 0, 0, cur, 0, 64, 0, 0, 64,
+                                                                   len(hdrs), len(hdrs) - 1)
+    return ehdr + b"".join(blobs) + b"".join(hdrs)
+
+
+class CubinCompare(unittest.TestCase):
+    """scripts/cubin_cmp.py on cubins made here: the device code of two builds, function by function"""
+    ANON = "_ZN45_GLOBAL__N__{}_12_qwen38_mk_cu_f2ddb0198mk_cycleENS_6LaunchE"
+    I64 = "_ZN45_GLOBAL__N__{}_12_qwen38_mk_cu_f2ddb0199wv_tm_devEPKjPj{}iix"
+
+    def run_cmp(self, a, b):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for side, files in (("a", a), ("b", b)):
+                os.makedirs(os.path.join(d, side))
+                for k, secs in enumerate(files, 1):
+                    with open(os.path.join(d, side, f"lib.{k}.sm_86.cubin"), "wb") as f:
+                        f.write(secs if isinstance(secs, bytes) else cubin(secs))
+                paths.append(os.path.join(d, side))
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "cubin_cmp.py"), *paths], capture_output=True,
+                               text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_builds_of_one_source_on_two_paths_and_compilers_compare_identical(self):
+        code = bytes(range(64))
+        # (the anonymous namespace's hash differs per path; an int64_t parameter is l under g++, x under MSVC)
+        a = [{".text." + self.ANON.format("1a2b3c4d"): code, ".text." + self.I64.format("1a2b3c4d", "l"): code[:32],
+              ".nv.info": b"x"}, {".text.small": b"\1" * 16}]
+        b = [{".text." + self.ANON.format("9f8e7d6c"): code, ".text." + self.I64.format("9f8e7d6c", "x"): code[:32],
+              ".nv.info": b"y"}, {".text.small": b"\1" * 16}]
+        rc, out = self.run_cmp(a, b)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("IDENTICAL: 3 of 3 functions byte-identical", out)
+        self.assertIn("long / long long", out)
+
+    def test_one_instruction_or_one_function_more_is_a_difference(self):
+        code = bytes(range(64))
+        other = code[:16] + b"\xff" * 16 + code[32:]
+        rc, out = self.run_cmp([{".text.f": code, ".text.g": code}], [{".text.f": other, ".text.g": code, ".text.h": code}])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFFERS   f: 64 bytes, 1 of 4 instructions, the first at +0x10", out)
+        self.assertIn("ONLY IN B h (64 bytes)", out)
+        self.assertIn("DIFFERENT: 1 of 3 functions byte-identical", out)
+        rc, out = self.run_cmp([{".text.f": code}], [{".text.f": code + code}])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFFERS   f: 64 / 128 bytes", out)
+
+    def test_a_file_that_is_no_cubin_is_refused(self):
+        rc, out = self.run_cmp([b"not an ELF file"], [{".text.f": b""}])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("not a 64-bit little-endian ELF file", out)
 
 
 @unittest.skipUnless(BASH, "needs a POSIX shell (not native Windows)")

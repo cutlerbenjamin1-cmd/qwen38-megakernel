@@ -340,8 +340,11 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   kernel microbenchmarks.
 - **Windows against Linux:** run the exactness checks on both builds of the same commit, the second with
   `--compare <the first's output directory>`: every token id, state digest and server reply must be identical, and so
-  should the `--kld` report. Release packages include the script, so a downloaded package can be checked the same way,
-  also against the previous release.
+  should the `--kld` report. `python3 scripts/cubin_cmp.py libqwen38mk.so qwen38mk.dll` (CPU only; cuobjdump on PATH, or
+  the directories of cubins `cuobjdump -xelf all` writes) compares the two builds' machine code function by function,
+  byte for byte; `ptxas.log` lists registers and spills of the entry functions only, so it cannot show a difference
+  inside a callee. Release packages include `scripts/exactness.py`, so a downloaded package can be checked the same
+  way, also against the previous release.
 
 ## Files
 
