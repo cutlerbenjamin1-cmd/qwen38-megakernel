@@ -214,11 +214,15 @@ bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, 
     const int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     struct stat st{};
-    fstat(fd, &st);
-    const size_t fsz = (size_t) st.st_size;
+    const size_t fsz = fstat(fd, &st) == 0 ? (size_t) st.st_size : 0; // (fstat failing: a miss, as an empty file)
     void * mp = fsz ? mmap(nullptr, fsz, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
     if (mp == MAP_FAILED) return false;
+    struct Unmap { // (also when a copy below throws)
+        void * p;
+        size_t n;
+        ~Unmap() { munmap(p, n); }
+    } unmap{mp, fsz};
     const uint8_t * b = static_cast<const uint8_t *>(mp);
     size_t pos = 0;
     auto r64 = [&](uint64_t & v) {
@@ -238,7 +242,6 @@ bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, 
     for (size_t i = 0; ok && i < R.size(); i++) ok = r64(v) && v == R[i].second, tot += R[i].second;
     ok = ok && pos + tot + 8 == fsz; // (the payload, then its checksum)
     if (!ok) {
-        munmap(mp, fsz);
         fprintf(stderr, "[mk] state file %s does not match (rewriting it)\n", path.c_str());
         return false;
     }
@@ -266,7 +269,6 @@ bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, 
         uint64_t sum = 0;
         memcpy(&sum, b + o, 8);
         if (wd_hash(reinterpret_cast<const uint8_t *>(ph.data()), ph.size() * sizeof(unsigned long long)) != sum) {
-            munmap(mp, fsz);
             fprintf(stderr, "[mk] state file %s is damaged: its checksum does not match (rewriting it)\n", path.c_str());
             return false;
         }
@@ -276,7 +278,6 @@ bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, 
         CK(cudaMemcpy(r.first, b + pos, r.second, cudaMemcpyHostToDevice));
         pos += r.second;
     }
-    munmap(mp, fsz);
     kv_top = std::max(kv_top, hend); // (as pf_run of 0 .. hend - 1)
     if (wms > 0) {
         mkl::st_warm(nsm * 4, (unsigned long long) (std::min(wms, 1e12) * 1e6)); // (ns; 1e12 ms: in range, never reached)
