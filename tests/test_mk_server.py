@@ -682,6 +682,7 @@ class ImagePinTests(_HttpCase):
         v = object.__new__(self.mk.Vision)
         v.L, v.ctx, v.cache, v.cache_max = lib, 1, {}, cache
         srv.vision, srv.vis_start, srv.vis_end, srv.img_pad = v, 1001, 1002, 1003
+        self.srv = srv
         return v, lib, http_
 
     def _images(self, datas):
@@ -712,6 +713,24 @@ class ImagePinTests(_HttpCase):
         self.assertIn(b"cannot decode the image", data)
         self.assertEqual((len(v.cache), lib.freed, lib.misuse), (2, [b"a"], []))
         self.assertTrue(all(im.pins == 0 for im in v.cache.values()))
+
+    def test_a_client_that_leaves_gets_no_more_images_decoded(self) -> None:
+        v, lib, http_ = self.serve_vision()
+        self.assertEqual(http_.post(self._images([b"seen"]))[0], 200)  # (in the cache now: no decode)
+        loaded, load, calls = [], lib.mkv_image_load, len(self.srv.eng.calls)
+        lib.mkv_image_load = lambda ctx, data, n: loaded.append(data) or load(ctx, data, n)
+        asked = []
+
+        def gone():  # (the client leaves once two images are decoded)
+            asked.append(len(loaded))
+            return len(loaded) == 2
+        with self.assertRaises(self.mk.ClientGone):
+            self.srv.generate(self._images([b"a", b"seen", b"b", b"c", b"d"]), lambda kind, text: True, gone)
+        self.assertEqual((loaded, asked), ([b"a", b"b"], [0, 1, 2]))  # (asked before each decode, not for the cached)
+        self.assertEqual((lib.misuse, sorted(im.pins for im in v.cache.values())), ([], [0, 0, 0]))  # (all released)
+        self.assertEqual(self.srv.eng.calls[calls:], [])  # (no prefill)
+        self.assertEqual(http_.post(self._images([b"a", b"seen", b"b", b"c", b"d"]))[0], 200)  # (a client that stays)
+        self.assertEqual(loaded, [b"a", b"b", b"c", b"d"])
 
     def test_too_many_images_is_a_400(self) -> None:
         v, lib, http_ = self.serve_vision()
