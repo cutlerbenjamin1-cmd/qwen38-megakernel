@@ -132,8 +132,8 @@ or in PowerShell:
 ```
 
 The launchers take the port and the context size as arguments (`scripts/serve.sh 8080 64000`) and everything else from
-environment variables (`MK_HOST=0.0.0.0` for the LAN, `MK_KV` / `MK_KV_WIN` for preset D, ...). Building in detail:
-[docs/BUILDING.md](docs/BUILDING.md). Every setting: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+environment variables (`MK_HOST=0.0.0.0` with `MK_API_KEY` for the LAN, `MK_KV` / `MK_KV_WIN` for preset D, ...).
+Building in detail: [docs/BUILDING.md](docs/BUILDING.md). Every setting: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## Exact output
 

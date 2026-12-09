@@ -480,7 +480,9 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
   stream through a cp.async ring and V is converted for the next tile while the current one computes
   (84 TFLOPS-equivalent against the fp16 form's 59 in the microbenchmark at 100K; attention of a 101.6K-token prompt
   25.8 s against 38.2 s, no measurable KLD change). With `MK_EXACT=1` the attention works on absolute key segments, so
-  a row does not depend on where its chunk starts.
+  a row does not depend on where its chunk starts; on a slot with a KV window ring (presets D, F) it also runs a chunk
+  in pieces that end at multiples of 640 positions, as decode launches end, so that the ring still holds the window of
+  each piece's first rows when they read it (about 2.4 attention launches per 1,024-token chunk).
 
 ## Limitations
 
