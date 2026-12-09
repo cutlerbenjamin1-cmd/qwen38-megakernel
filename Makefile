@@ -64,6 +64,13 @@ libqwen38vision.so: vision/mk_vision.cpp vision/mk_vision.h $(VIT_OBJ)
 tools/mkv_cli: vision/mkv_cli.cpp vision/mk_vision.h libqwen38vision.so
 	g++ -O2 -std=c++17 -Ivision $< -L. -lqwen38vision -Wl,-rpath,'$$ORIGIN/..' $(VISION_LIBS) -o $@
 
+# test: the vision library's C API on the CPU (vision/mkv_test.cpp: sizes refused before a decode, frames, rows the same
+# at any thread count), with a tiny tower it writes itself, no model files; `tools/mkv_test [scratch dir]`, exit 0 when
+# every check passed (scripts/gate.sh's benches leg runs it when the vision library is built)
+tools/mkv_test: vision/mkv_test.cpp vision/mk_vision.h libqwen38vision.so
+	g++ -O2 -std=c++17 -Ivision -I$(LLAMA)/ggml/include $< -L. -lqwen38vision -Wl,-rpath,'$$ORIGIN/..' -L$(LLAMA)/build/bin \
+		-lggml-base -Wl,-rpath,$(abspath $(LLAMA)/build/bin) -o $@
+
 # test: vit_cpu against libmtmd (pixels, rows, time) on images; uses libmtmd's internal headers (its model loader,
 # encoder and preprocessor: mtmd-model.h, mtmd-subcontext.h, mtmd-image.h; not shipped)
 tools/vit_check: vision/vit_check.cpp vision/vit_cpu.o
@@ -191,7 +198,7 @@ gate: qwen38_mk libqwen38mk.so
 	scripts/gate.sh $(if $(MK_MODEL),-m $(MK_MODEL)) $(GATE_ARGS)
 
 clean:
-	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o $(HOST_OBJ) qwen38_mk.o.d $(HOST_OBJ:=.d) ptxas.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check vision/vit_cpu.o tests/gguf_fuzz \
+	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o $(HOST_OBJ) qwen38_mk.o.d $(HOST_OBJ:=.d) ptxas.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check tools/mkv_test vision/vit_cpu.o tests/gguf_fuzz \
 		bench/wvgemm_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/wv_ref.cuh.tmp
 	rm -rf build/kvattn
 

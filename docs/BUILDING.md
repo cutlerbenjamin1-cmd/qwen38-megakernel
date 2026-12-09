@@ -253,7 +253,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Every GPU check in one run:** `scripts/gate.sh -m <gguf> --record <dir>` on a build you trust keeps its outputs in
   `<dir>` as a reference; `scripts/gate.sh -m <gguf> --ref <dir>` on the next build runs the same checks and requires
   every output to equal the reference's (`make gate MK_MODEL=<gguf> GATE_ARGS="--ref <dir>"` builds first). It runs
-  `make check`, the exactness checks below, MK_EXACT=1 with a prefill cap below two staging slots on q8_0, D and F (D
+  `make check` (and `tools/mkv_test` when the vision library is built), the exactness checks below, MK_EXACT=1 with a
+  prefill cap below two staging slots on q8_0, D and F (D
   and F also past their 8-bit window: the engine's window line and the prompt's length must show it), sampled CLI runs at
   0 and 7 drafts (with a presence penalty and a draft-chain policy), the four bench prompts' greedy ids at 0, 4 and 7
   drafts (the drafted runs must draft; with `--model2` on it too), parallel slots against solo runs
@@ -335,7 +336,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Accuracy against llama.cpp:** `tools/llama_ref` writes a reference file, and
   `./qwen38_mk -m <gguf> --kld <ref> --score-path mixed --kv q8` scores the engine against it
   ([BENCHMARKS.md](BENCHMARKS.md#against-llamacpp) has the full recipe and the expected numbers).
-- **Images:** `tools/mkv_cli` encodes images and writes their rows. `tools/vision_ref` writes llama.cpp's reference for
+- **Images:** `make tools/mkv_test && tools/mkv_test` checks the vision library's C API on the CPU with a tiny tower it
+  writes itself (no model files): sizes refused before a decode, frames, rows the same at any thread count.
+  `tools/mkv_cli` encodes images and writes their rows. `tools/vision_ref` writes llama.cpp's reference for
   an image prompt plus the rows it fed, and `qwen38_mk --kld <ref> --kld-images <rows>` scores it.
 - **Speed:** `python3 bench/bench.py mk --draft 4 -n 512 --draft-vocab draft_vocab_32k.bin --model <gguf>` (4 chat
   prompts through one CLI process after a warm-up prompt, on the q8_0 KV cache, so up to 7 drafts). `bench/*.cu` are

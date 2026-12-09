@@ -72,6 +72,13 @@ class MakefileFlags(unittest.TestCase):
             for l in self.make_n(path=d + os.pathsep + os.environ.get("PATH", "")):
                 self.assertIn(" -arch=sm_86 ", l)
 
+    def test_the_vision_library_test_has_a_target(self):
+        # (vision/mkv_test.cpp, which the gate's benches leg runs: built against the tree's library, not a stale copy)
+        r = subprocess.run([MAKE, "-n", "-B", "ARCH=sm_86", "tools/mkv_test"], cwd=ROOT, env=clean_env(), capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout.replace("\\\n", " "), r"(?m)^g\+\+ .* vision/mkv_test\.cpp -L\. -lqwen38vision .*-o tools/mkv_test$")
+
     def test_the_library_link_takes_the_version_script(self):
         for target, script in (("libqwen38mk.so", True), ("qwen38_mk", False)):
             r = subprocess.run([MAKE, "-n", "-B", "ARCH=sm_86", target], cwd=ROOT, env=clean_env(), capture_output=True,

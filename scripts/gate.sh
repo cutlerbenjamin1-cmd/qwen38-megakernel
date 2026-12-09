@@ -156,6 +156,11 @@ leg_benches() {
     grep '^HASH ' "$O/benches/make_check.log" > "$O/benches/attn_hash.txt"
     if [ $rc = 0 ] && [ -s "$O/benches/attn_hash.txt" ]; then ref "benches attn_bench outputs ($(wc -l < "$O/benches/attn_hash.txt") configs)" "$O/benches/attn_hash.txt"
     elif [ $rc = 0 ]; then fail "benches: no attn_bench HASH line in benches/make_check.log"; fi
+    # the vision library's C API on the CPU (tools/mkv_test, the Makefile's note), when the build has the library
+    if [ ! -f "$REPO/libqwen38vision.so" ]; then skip "benches: tools/mkv_test: no libqwen38vision.so (make vision)"
+    elif make -C "$REPO" tools/mkv_test > "$O/benches/mkv_test.log" 2>&1 && run "$REPO/tools/mkv_test" "$O/benches" >> "$O/benches/mkv_test.log" 2>&1; then
+        ok "benches: the vision library's checks (tools/mkv_test: $(grep -c '^ok' "$O/benches/mkv_test.log") ok)"
+    else fail "benches: tools/mkv_test (benches/mkv_test.log)"; fi
 }
 
 # README's exact-output claims (scripts/exactness.py), and with --ref every result equal to the reference's run

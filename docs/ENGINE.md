@@ -518,6 +518,9 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
 - `loader.cuh` - the host side of the model load (read-ahead, reusable buffers); `gguf.h` - minimal mmap GGUF reader
 - `capi.cpp` - C API (engine + libllama tokenizer + keep-warm) for `libqwen38mk.so`; `qwen38_mk_c.h` - its public
   header ([The C API](#the-c-api)); `host_pin.h` - every pinned host allocation, counted
+- `env_num.h` - the one reader of the numeric `MK_*` settings (whole parses, blanks taken, anything else refused);
+  `load_checks.h` - the load's checks of what a model file declares besides tensor shapes; `copy_index.h` - lookup
+  drafts' index of the sequence's tokens ([EXPERIMENTAL.md](EXPERIMENTAL.md))
 - `server/mk_server.py` - the HTTP server's entry point: options and startup ([SERVER.md](SERVER.md));
   `scripts/serve.sh` / `scripts/serve.bat` - the launchers
 - `server/mk_core.py` - `Server` (setup and state) and `SlotServer`; `mk_srv_cache.py`, `mk_srv_info.py`,
@@ -538,8 +541,12 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
   frame pairs, backends
 - `vision/vit_cpu.{h,cpp}` - the vision tower in fp32 with AVX2 / FMA kernels (the `cpu` backend)
 - `vision/mkv_cli.cpp` - encodes images from the command line (grid, time, rows)
+- `vision/mkv_test.cpp` - test: the C API on the CPU with a tower it writes itself (sizes refused before a decode,
+  frames, rows the same at any thread count; `make tools/mkv_test`, the gate's benches leg)
 - `vision/vit_check.cpp` - test: vit_cpu against libmtmd (pixels, rows, times; `--pair`: video frame pairs);
   `vision/vit_ref.py` - the fp64 reference; `vision/hf_ref.py` - Hugging Face transformers' tower and M-RoPE positions
   (orientation and layout)
 - `tools/vision_ref.cpp` - llama.cpp's distributions for an image prompt + the image rows it fed (`--kld-images`)
-- `bench/` - benchmarks ([BENCHMARKS.md](BENCHMARKS.md#reproducing)); `tests/` - server tests (no GPU needed)
+- `bench/` - benchmarks ([BENCHMARKS.md](BENCHMARKS.md#reproducing)); `tests/` - the CPU tests (no GPU needed): the
+  server on fake engines, engine host code cut out of the sources into small libraries, the GGUF parser's fuzzer, the
+  launchers and build scripts

@@ -11,6 +11,7 @@ ptxas*.log
 tools/vocab_freq
 tools/llama_ref
 tools/mkv_cli
+tools/mkv_test
 tools/vision_ref
 tests/gguf_fuzz
 # microbenchmark binaries (bench/*.cu) and benchmark scratch output
