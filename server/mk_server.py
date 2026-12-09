@@ -47,7 +47,7 @@ import mk_log
 import mk_screen
 from mk_chat import REASONING_FORMATS, TEMPLATE_KWARGS
 from mk_core import Server, SlotServer
-from mk_gate import Gate, GatedHandler, exposure_warning
+from mk_gate import Gate, GatedHandler, any_host_warning, exposure_warning
 from mk_http import listen, make_handler, make_loading_handler
 from mk_limits import TIMEOUT_S, env_int
 from mk_log import CON, log
@@ -403,6 +403,9 @@ def main():
         exposed = exposure_warning(args.host, gate.api_key)
         if exposed:
             log("warning:", exposed)
+        rebinding = any_host_warning(gate)
+        if rebinding:
+            log("warning:", rebinding)
         old_jinja = jinja2_too_old()
         if old_jinja:
             log("warning:", old_jinja)

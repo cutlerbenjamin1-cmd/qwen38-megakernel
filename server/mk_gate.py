@@ -166,6 +166,16 @@ def exposure_warning(host, api_key):
             "replies. Set --api-key / MK_API_KEY, or listen on 127.0.0.1 only")
 
 
+def any_host_warning(gate):
+    """the startup warning for --allow-host '*' with no API key (the Host check is off, and nothing else stops a web
+    page that rebinds its own name to this machine); None when it is not that"""
+    if not gate.any_host or gate.api_key:
+        return None
+    return ("--allow-host '*' with no API key: any web page open in a browser that reaches this port can point its own "
+            "name at it (DNS rebinding), then use the model and read its replies as a page of the server's own. Set "
+            "--api-key / MK_API_KEY too, or list the host names to accept instead of '*'")
+
+
 class BodyBudget:
     """the bytes of request bodies in memory, over all connections (MK_MAX_INFLIGHT_MB): a body counts as it arrives, not
     by the size it declares, until its request ends, and so does the reasoning a Responses request's encrypted_content

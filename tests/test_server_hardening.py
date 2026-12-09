@@ -1121,6 +1121,16 @@ class RequestLimitTests(_GateCase):
         self.assertEqual(err.getvalue().count("a connection got no thread (RuntimeError(\"can't start new thread\"))"), 1)
         self.assertEqual(http_.post(self.OK)[0], 200)
 
+    def test_any_host_without_a_key_is_warned_about(self) -> None:
+        # (the Host check is off: a web page that rebinds its own name to this machine is the server's own origin)
+        for hosts, key, warned in ((["*"], None, True), (["box", "*"], "", True), (["*"], "k", False), (["box"], None, False),
+                                   ([], None, False)):
+            why = self.mk.any_host_warning(self.mk.Gate("127.0.0.1", hosts, (), key))
+            self.assertEqual(why is not None, warned, (hosts, key))
+            if warned:
+                self.assertIn("DNS rebinding", why)
+                self.assertIn("MK_API_KEY", why)
+
     def test_a_network_listener_without_a_key_is_warned_about(self) -> None:
         for host in ("127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST.", "::1", "[::1]"):
             self.assertIsNone(self.mk.exposure_warning(host, None), host)
@@ -2111,8 +2121,8 @@ class StartedServerTests(unittest.TestCase):
     def started(self, *argv, env=None):
         """main() with these options (and of the variables in ENV only `env`'s) in a thread on 127.0.0.1:<free port>,
         stopped at the end; yields the run: .port, .load() (lets the engine's load finish, waits for the real handler),
-        .engines (the engines built)"""
-        run = types.SimpleNamespace(httpd=None, engines=[], exit=None)
+        .engines (the engines built), .err (its console)"""
+        run = types.SimpleNamespace(httpd=None, engines=[], exit=None, err=io.StringIO())
         release = threading.Event()
         listen = self.mk.listen
 
@@ -2146,7 +2156,7 @@ class StartedServerTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
                 mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", "--plain", "--port", "0", *argv]), \
                 mock.patch.object(self.mk, "Engine", engine), mock.patch.object(self.mk, "listen", listening), \
-                contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stderr(run.err):
             t = threading.Thread(target=main, daemon=True)
             t.start()
             try:
@@ -2234,6 +2244,16 @@ class StartedServerTests(unittest.TestCase):
                 self.mk.main()
             self.assertEqual(cm.exception.code, 2, (argv, env))  # (argparse's error: the usage and the message)
             self.assertIn("MK_API_KEY: the key has a character that is not ASCII", err.getvalue(), (argv, env))
+
+    def test_any_host_without_a_key_is_a_startup_warning(self) -> None:
+        for argv, env, warned in ((("--allow-host", "*"), {}, True), ((), {"MK_ALLOW_HOSTS": "box,*"}, True),
+                                  (("--allow-host", "*"), {"MK_API_KEY": "k"}, False), (("--allow-host", "box"), {}, False)):
+            with self.started(*argv, env=env) as run:
+                pass
+            lines = [ln for ln in run.err.getvalue().splitlines() if "DNS rebinding" in ln]
+            self.assertEqual(len(lines), int(warned), (argv, env, run.err.getvalue()[-800:]))
+            if warned:
+                self.assertIn("warning: --allow-host '*' with no API key", lines[0])
 
     def test_exact_reuse_is_mk_exact_for_the_engine(self) -> None:
         for argv, want in (((), None), (("--exact-reuse",), "1")):
