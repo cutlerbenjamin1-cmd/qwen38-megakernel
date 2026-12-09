@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -85,7 +86,8 @@ Checks the exactness claims of README.md ("Exact output") on this build:
           the prompt (each cache). Long context, not the deep pass: a -DMK_MAXD=16 build reaches it at --depths above 7
   full    a follow-up at ~--full-tokens on preset F at 262,144, serve.bat's default up there
   agents  with --agents 1 (MK_EXACT), the chunks prompt fed in slot prefill chunks of 100 tokens (MK_PF_SOLO, which the
-          server's -v line must show it runs) gets the greedy reply it gets fed whole (q8_0, and preset F past its window)
+          server's -v line must show it runs) gets the greedy reply it gets fed whole; with --agents 2, two conversations
+          sent at once (decoded together) get the greedy replies each then gets alone (q8_0, and preset F past its window)
   thinking with thinking on, a follow-up over /v1/messages (as Claude Code sends one: the reply's thinking and text
           blocks back) and over /v1/responses (as Codex does: its reasoning and message items back) on a warm server
           equals the same request on a fresh server (q8_0; the first turn must have thought)
@@ -747,6 +749,35 @@ class Check:
             a, b = SOLO
             self.verdict(got[a] == got[b], f"agents{label}: the chunks prompt fed in slot prefill chunks of {a} (MK_PF_SOLO) "
                                            "gets the greedy reply it gets fed whole", f"chunks of {a}: {got[a]!r}\nwhole: {got[b]!r}")
+            # two conversations decoded together by --agents 2 (batched launches of both slots), then each alone on the
+            # same server (its slot's exact reuse, a lone slot's steps): the greedy replies must match
+            pair = {"A": [SYS, user(U1)], "B": [SYS, user(U3)]}
+            with Server(self, f"agents_{pre}pair", ["--agents", "2"], PRESETS[preset]) as s:
+                together = self.concurrently(s, pair)
+                alone = {k: s.chat(m, GREEDY)[0] for k, m in pair.items()}
+            for k in pair:
+                self.rec[self.tag(preset, f"agents/pair {k}")] = together[k]
+            self.verdict(together == alone, f"agents{label}: two conversations decoded together (--agents 2) get the greedy "
+                                            "replies each gets alone", f"together: {together!r}\nalone:    {alone!r}")
+
+    @staticmethod
+    def concurrently(s, convs):
+        """each conversation's greedy reply from server s, every request in flight at once (a thread each)"""
+        got, errs = {}, []
+
+        def ask(k, m):
+            try:
+                got[k] = s.chat(m, GREEDY)[0]
+            except BaseException as e:  # (raised again below, on the leg's thread)
+                errs.append(e)
+        ts = [threading.Thread(target=ask, args=kv) for kv in convs.items()]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        if errs:
+            raise errs[0]
+        return got
 
     def thinking(self):
         if "q8" not in self.a.presets:

@@ -77,7 +77,7 @@ else:
 # changes the replies of a server started with MK_PF_SOLO=n, STUB_BREAK=nolog logs no park or side request; /v1/messages
 # and /v1/responses answer with thinking (STUB_BREAK=nothink: without); a request with an image to a server started
 # without --mmproj is refused; with --agents and -v the slot prefill chunk line (STUB_BREAK=slotchunk: 0 whatever
-# MK_PF_SOLO asks; noslotline: none)
+# MK_PF_SOLO asks; noslotline: none); STUB_BREAK=pair changes the first two replies of an --agents 2 server
 STUB_SERVER = r'''
 import hashlib, json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -112,6 +112,8 @@ class H(BaseHTTPRequestHandler):
         text = hashlib.sha256(key.encode()).hexdigest()[:24]
         if os.environ.get("STUB_BREAK") == "warm" and served[0] > 1: text += "!"
         if os.environ.get("STUB_BREAK") == "solo" + os.environ.get("MK_PF_SOLO", "-"): text += "?"
+        agents = sys.argv[sys.argv.index("--agents") + 1] if "--agents" in sys.argv else ""
+        if os.environ.get("STUB_BREAK") == "pair" and agents == "2" and served[0] <= 2: text += "&"
         cached = 0 if served[0] == 1 or os.environ.get("STUB_BREAK") == "nocache" else 2000
         think = [] if os.environ.get("STUB_BREAK") == "nothink" else ["t" + text]
         if b"image_url" in body and "--mmproj" not in sys.argv:
@@ -179,11 +181,11 @@ class ExactnessScriptTests(unittest.TestCase):
         passes = [ln for ln in out.splitlines() if ln.startswith("PASS ")]
         self.assertEqual(len(passes), len(set(passes)), out)  # (no check twice)
         # depth 2 + D, F; mtp 2 + D, F; long q8 2 + D, F; policy 1 + F; chunks 2 per cache; server 3 per cache; per cache: park
-        # 3 + side 2, resume 3, deep 4; full 1; agents 1 + F; thinking 2 (image: skipped, no --mmproj)
+        # 3 + side 2, resume 3, deep 4; full 1; agents 2 + F; thinking 2 (image: skipped, no --mmproj)
         self.assertEqual(collections.Counter(re.match(r"PASS (\w+)", ln)[1] for ln in passes),
                          {"depth": 4, "mtp": 4, "long": 4, "policy": 2, "chunks": 6, "server": 9, "park": 15, "resume": 9,
-                          "deep": 12, "full": 1, "agents": 2, "thinking": 2}, out)
-        self.assertIn("70 passed, 0 failed", out)
+                          "deep": 12, "full": 1, "agents": 4, "thinking": 2}, out)
+        self.assertIn("72 passed, 0 failed", out)
         self.assertIn("SKIP image: no vision projector", out)
 
     def test_a_depth_that_changes_the_ids_fails(self) -> None:
@@ -227,6 +229,13 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL agents_solo100: no '[mk] slot prefill chunk' line in its log (MK_VERBOSE), so MK_PF_SOLO=100 "
                       "is not shown to have taken effect", out)
+
+    def test_two_conversations_together_that_answer_differently_fail(self) -> None:
+        rc, out = self.run_script("pair", "--legs", "agents", "--presets", "q8,F", STUB_BREAK="pair")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL agents: two conversations decoded together (--agents 2) get the greedy replies each gets alone", out)
+        self.assertIn("FAIL agents F: two conversations decoded together (--agents 2)", out)
+        self.assertIn("PASS agents: the chunks prompt fed in slot prefill chunks of 100", out)
 
     def test_a_warm_server_that_answers_differently_fails(self) -> None:
         rc, out = self.run_script("warm", "--legs", "server", STUB_BREAK="warm")
