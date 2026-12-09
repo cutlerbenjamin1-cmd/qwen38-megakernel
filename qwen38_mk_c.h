@@ -27,7 +27,8 @@ extern "C" {
 
 /* QWEN38_MK_API_VERSION of the library's build */
 int mk_api_version(void);
-/* why the last failed call of this thread failed */
+/* why the last failed call of this thread failed (valid until this thread's next failing call; a -1 that means "none
+ * there", as from mk_rewind_to or mk_park_drop, sets no message, so the text is then an earlier failure's) */
 const char * mk_last_error(void);
 
 /* ---- the engine ---- */
