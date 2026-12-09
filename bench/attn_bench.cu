@@ -30,7 +30,8 @@
 // env: AB_VARS (digits, the first is the reference for the output comparison and the timing: 0 pk_attn9 with run-time formats,
 // 1 pk_attn9 as the engine instantiates it for fmt; default "01"), EXA=1 (MK_EXACT form, unsplit), EXA=2 (split, + pk_attn9_combx),
 // EXA=3 (split, the split items' partial slots in two buffers, the first half in one, as ex_plan's plans with nA < the split
-// items: MKEngine's ex_part), A2=1 (pk_attn2: no EXA form),
+// items: MKEngine's ex_part), EXA_H / EXA_NS / EXA_NA (EXA 2 / 3: the plan's head segments, rem + slots split items when
+// EXA_NS=1, split items in the first buffer: ex_plan's plan space; make_plan), A2=1 (pk_attn2: no EXA form),
 // QSCALE (Q multiplier, default 1), SPECIAL=1 (Inf / NaN / zero rows in Q and the
 // K scales; no fp64 reference), SEED, WARM_MS (default 4000: clocks), NCU_N=<launches> (the first variant of AB_VARS only, for ncu),
 // OUT_REPS (repeat the other variants' output comparison), DIFF_HIST=1 (where outputs differ: per head, row of a query tile, dim / 8),
@@ -741,10 +742,15 @@ int main(int argc, char ** argv) {
         if (mode) {
             pl.segt = 4096 / A2_K;
             if (mode == 2 || mode == 3) {
-                const int rem = N % slots > 0 ? N % slots : std::min(N, slots), ntm = (n0 + T - 1) / A2_K + 1, mx = (ntm + pl.segt - 1) / pl.segt, h = std::max(1, mx / 2);
-                S = 1 + mx - h, nfull = N - rem;
-                if (mx < 2 || (size_t) rem * S * A2_PART > part_floats) S = 1, nfull = N; // no split
-                else pl.exh = h, pl.exa = mode == 3 ? rem / 2 : rem, pl.part2 = mode == 3 ? part2 : nullptr;
+                const int rem = N % slots > 0 ? N % slots : std::min(N, slots), ntm = (n0 + T - 1) / A2_K + 1, mx = (ntm + pl.segt - 1) / pl.segt;
+                // ex_plan's plan space: EXA_H head segments (1 .. mx - 1; default mx / 2), EXA_NS=1 rem + slots split items
+                // (default rem), EXA=3: EXA_NA of them in part (default half), the others in part2
+                const int ns = getenv("EXA_NS") && atoi(getenv("EXA_NS")) == 1 ? std::min(N, rem + slots) : rem;
+                const int h = getenv("EXA_H") ? std::max(1, std::min(mx - 1, atoi(getenv("EXA_H")))) : std::max(1, mx / 2);
+                const int na = mode == 3 ? (getenv("EXA_NA") ? std::max(0, std::min(ns, atoi(getenv("EXA_NA")))) : ns / 2) : ns;
+                S = 1 + mx - h, nfull = N - ns;
+                if (mx < 2 || (size_t) ns * S * A2_PART > part_floats) S = 1, nfull = N; // no split
+                else pl.exh = h, pl.exa = na, pl.part2 = mode == 3 ? part2 : nullptr;
             }
         } else {
             a2_plan(T, n0, slots, part_floats, nfull, S);

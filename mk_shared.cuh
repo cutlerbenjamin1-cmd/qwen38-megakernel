@@ -415,10 +415,10 @@ struct Bufs {
                  // exact across depths / lanes, KLD-gated), 0 off (default; always 0 unless built with -DMK_ATT_I8=1)
     int mtp_win; // MK_MTP_WIN > 0: the MTP block's decode attention sees the last mtp_win positions only (drafts only)
     int mtp_kvc; // K / V-only MTP catch-up rows (mtp_kv_pass) on (default), 0 with env MK_MTP_KVC=0
-    float * wvpart;  // wv split-K partial sums [WV_S][MAXT][D] (resid_wv)
+    float * wvpart;  // wv split-K partial sums [WV_S][RMAX][D] (resid_wv)
     unsigned * wvcnt; // [2][D / 32] arrivals per 32-row group (out, ffn_down); the last arrival resets it to 0
-    int * err; // mapped host words, set only on failure: [0] no finite main logit (a sampled row: a best logit that is not
-               // finite) / invalid token, [1] MTP catch-up out of range
+    int * err; // mapped host words, set only on failure: [0] no finite main logit (tested on the best logit; greedy without
+               // penalties: the best row sum before the norm scale) / invalid token, [1] MTP catch-up out of range
     Ctl * ctl_eg; // mapped host copy of ctl, written by block 0 at the end of every launch (mk_egress)
 };
 

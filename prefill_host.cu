@@ -26,6 +26,15 @@ inline void a2_plan(int T, int n0, int slots, size_t part_floats, int & nfull, i
     if (S > 1) nfull = N - rem;
 }
 
+// pk_attn_prep for chunk rows 0 .. T - 1 at n0, in launches of at most kvrc rows when the slots have MK_KV_WIN rings
+// (kvrc > 0): within one launch, rows t and t + kvrc would store their q8 copies to the same ring row with nothing ordering
+// the two blocks, and the ring must end up holding the later row. (A chunk is longer than the ring only with MK_EXACT=0
+// and a small window: MK_EXACT lowers the cap to kvrc, pf_cap_eff.)
+inline void attn_prep_rows(int T, int n0, int slot, const float * qn, const float * kn, int do_q, int kvrc) {
+    const int step = kvrc > 0 ? kvrc : T;
+    for (int a = 0; a < T; a += step) mkl::pk_attn_prep(std::min(step, T - a), n0, slot, qn, kn, do_q, a);
+}
+
 } // namespace
 
 // MK_PF_CAP: tokens per prefill chunk (multiple of 128); scratch 0.25 MB per token (MK_EXACT, every gate / up pair fused)
@@ -597,7 +606,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                         a = b;
                     }
                 } else {
-                    pf_time("attn_prep", [&] { mkl::pk_attn_prep(T, n, sl, W.qn, W.kn, 1); });
+                    pf_time("attn_prep", [&] { attn_prep_rows(T, n, sl, W.qn, W.kn, 1, hb.kvrc); });
                     pf_time("attn", [&] { attn(T, n, sl); });
                 }
                 if (rsnap) ring_snap_rows(sl, n, sn, sp, ss);
@@ -750,7 +759,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             gemm(M.k, T, hp.y1, 2 * KVD, pf::OUT_STORE);
             gemm(M.v, T, hp.y1 + KVD, 2 * KVD, pf::OUT_STORE);
             if (rsnap) CK(cudaStreamWaitEvent(0, rs_ev[N_ATT_SLOTS - 1], 0));
-            mkl::pk_attn_prep(T, n, 16, M.qn, M.kn, 0);
+            attn_prep_rows(T, n, 16, M.qn, M.kn, 0, hb.kvrc);
             if (rsnap) ring_snap_rows(N_ATT_SLOTS - 1, n, sn, sp, ss);
         });
         CK(cudaMemcpyAsync(hp.h, hp.h + (size_t) T * D, D * sizeof(float), cudaMemcpyDeviceToDevice));
