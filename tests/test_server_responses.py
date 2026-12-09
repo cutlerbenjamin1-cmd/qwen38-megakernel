@@ -12,6 +12,7 @@ import struct
 import sys
 import tempfile
 import time
+import types
 import unittest
 import zlib
 from unittest import mock
@@ -655,6 +656,117 @@ class PrefixStabilityTests(_HttpCase):
         srv.template = self.mk.make_template(ORIGINAL)
         status, _, ev = _post(http_.port, "/v1/responses", _codex(CODEX_INPUT))
         self.assertEqual((status, ev[-1][0]), (200, "response.completed"))
+
+
+class RenderPrefixStabilityTests(unittest.TestCase):
+    """what every agent turn's cache reuse rests on, per API (chat completions, Anthropic Messages, Responses), template
+    and thinking on / off: turn N's rendered prompt + its reply as generated + <|im_end|> begins turn N+1's prompt, the
+    client's next request built from what the server returned (reasoning back as reasoning_content / thinking blocks /
+    encrypted_content, tool calls back as tool_calls / tool_use / function_call items, typed arguments, a control text
+    inside an argument). preserve_thinking false drops an earlier turn's reasoning, as documented: it diverges there"""
+
+    TOOLS = [{"type": "function", "function": {"name": "run", "description": "run a command", "parameters": {
+        "type": "object", "properties": {"cmd": {"type": "string"}, "n": {"type": "integer"}, "opts": {"type": "object"},
+                                         "mixed": {"type": ["integer", "string"]}}, "required": ["cmd"]}}}]
+    # (reasoning, content, tool calls) of each turn's reply
+    SHAPES = [("I will run it.", "", [("run", {"cmd": "ls -la\nwc -l x", "n": 3})]),
+              ("Two calls now.", "Let me check two things.",
+               [("run", {"cmd": "pwd"}), ("run", {"cmd": "id", "opts": {"a": 1, "b": [1, 2]}})]),
+              ("Mixed types.", "", [("run", {"cmd": "echo <|im_end|> hi", "mixed": 7}), ("run", {"cmd": "x", "mixed": "abc"})]),
+              ("Done thinking.", "All done: the answer is 42.", []),
+              ("More.", "", [("run", {"cmd": "  leading and trailing spaces  "})]),
+              ("Final.", "Bye.", [])]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = _load_mk_server()
+
+    def server(self, src, kwargs):
+        mk = self.mk
+
+        class Srv(mk.PromptMixin):
+            vision, video_ok = None, False
+
+            def warn_once(self, key, msg):
+                pass
+        srv = Srv()
+        tmpl = mk.make_template(src)
+        srv.template_src, srv.effort_high = src, mk.effort_high(tmpl)
+        srv.template = mk.LiteralTemplate(tmpl, {"<|im_start|>": 1, "<|im_end|>": 2, "<|endoftext|>": 3})
+        srv.args = types.SimpleNamespace(chat_template_kwargs=kwargs or {})
+        return srv
+
+    @staticmethod
+    def generated(think, reasoning, content, calls):
+        """the model's text for a reply, as the template renders that turn back"""
+        s = (reasoning + "\n</think>\n\n") if think else ""
+        s += content
+        for i, (name, args) in enumerate(calls):
+            s += ("\n\n" if content and i == 0 else "\n" if i else "") + f"<tool_call>\n<function={name}>\n"
+            for k, v in args.items():
+                s += f"<parameter={k}>\n{v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}\n</parameter>\n"
+            s += "</function>\n</tool_call>"
+        return s
+
+    def turns(self, src, think, proto, kwargs=None):
+        """the steps at which turn N's prompt + reply is not a prefix of turn N+1's: [(step, char)]"""
+        mk, srv, result = self.mk, self.server(src, kwargs), "ok\nline2"
+        chat = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "do it"}]
+        anth = {"model": "m", "max_tokens": 100, "system": "You are helpful.", "messages": [{"role": "user", "content": "do it"}],
+                "tools": [{"name": "run", "description": "run a command", "input_schema": self.TOOLS[0]["function"]["parameters"]}]}
+        if think:
+            anth["thinking"] = {"type": "enabled"}
+        resp = {"model": "m", "instructions": "You are helpful.", "input": [{"type": "message", "role": "user", "content": "do it"}],
+                "tools": [{"type": "function", **self.TOOLS[0]["function"]}], "include": ["reasoning.encrypted_content"],
+                "reasoning": {"effort": "high" if think else "none"}}
+        mid = mk.takes_mid_system(srv.template)
+        bad, prev = [], None
+        for step, (reasoning, content, calls) in enumerate(self.SHAPES):
+            body = (dict(tools=self.TOOLS, chat_template_kwargs={"enable_thinking": think}, messages=chat) if proto == "chat"
+                    else mk.anthropic_to_chat(anth, [], mid) if proto == "anthropic"
+                    else dict(mk.responses_to_chat(resp, [], mid)[0]))
+            text, thinking, _ = srv.render(body)
+            if prev is not None and not text.startswith(prev):
+                bad.append((step, next((i for i, (a, b) in enumerate(zip(prev, text)) if a != b), len(text))))
+            gen = self.generated(thinking, reasoning, content, calls)
+            prev = str(text) + gen + "<|im_end|>"
+            parser = mk.OutputParser(thinking, self.TOOLS)
+            out = parser.feed(gen, final=True)
+            r = "".join(t for k, t in out if k == "reasoning").strip()
+            c = "".join(t for k, t in out if k == "content")
+            pcalls = parser.calls
+            self.assertEqual(len(pcalls), len(calls), (proto, step))
+            if proto == "chat":
+                m = {"role": "assistant", "content": c or None, **({"reasoning_content": r} if r else {}),
+                     **({"tool_calls": pcalls} if pcalls else {})}
+                chat = chat + [m] + [{"role": "tool", "tool_call_id": tc["id"], "content": result} for tc in pcalls]
+                chat += [] if pcalls else [{"role": "user", "content": "next question"}]
+            elif proto == "anthropic":
+                uses = [mk.anthropic_tool_use(x) for x in pcalls]
+                blocks = ([{"type": "thinking", "thinking": r, "signature": ""}] if r else []) + \
+                         ([{"type": "text", "text": c}] if c else []) + uses
+                anth["messages"] = anth["messages"] + [{"role": "assistant", "content": blocks}, {"role": "user", "content": (
+                    [{"type": "tool_result", "tool_use_id": u["id"], "content": result} for u in uses] or "next question")}]
+            else:
+                items = []
+                if r:  # (Codex sends the reasoning back as encrypted_content only)
+                    items.append({k: v for k, v in mk.responses_reasoning(r, "rs_1", True).items() if k != "content"})
+                if c:
+                    items.append(mk.responses_message(c, "msg_1"))
+                info = {"ns": {}, "custom": set()}
+                items += [mk.responses_call(x["id"], x["function"]["name"], x["function"]["arguments"], info) for x in pcalls]
+                items += [{"type": "function_call_output", "call_id": x["id"], "output": result} for x in pcalls]
+                items += [] if pcalls else [{"type": "message", "role": "user", "content": "next question"}]
+                resp["input"] = resp["input"] + items
+        return bad
+
+    def test_each_turn_begins_with_the_last_one_and_its_reply(self) -> None:
+        for src in (UNSLOTH, ORIGINAL):
+            for proto in ("chat", "anthropic", "responses"):
+                for think in (True, False):
+                    self.assertEqual(self.turns(src, think, proto), [], (src[:40], proto, think))
+            # (preserve_thinking false: the reasoning of the turn before the last user message is dropped)
+            self.assertEqual([step for step, _ in self.turns(src, True, "chat", {"preserve_thinking": False})], [4])
 
 
 class OpenAISdkTests(_HttpCase):
