@@ -2280,7 +2280,6 @@ class StartedServerTests(unittest.TestCase):
         stopped at the end; yields the run: .port, .load() (lets the engine's load finish, waits for the real handler),
         .engines (the engines built), .err (its console)"""
         run = types.SimpleNamespace(httpd=None, engines=[], exit=None, err=io.StringIO())
-        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())  # (main() sets the process's)
         release = threading.Event()
         listen = self.mk.listen
 
@@ -2412,22 +2411,6 @@ class StartedServerTests(unittest.TestCase):
             self.assertEqual(len(lines), int(warned), (argv, env, run.err.getvalue()[-800:]))
             if warned:
                 self.assertIn("warning: --allow-host '*' with no API key", lines[0])
-
-    def test_a_thread_waiting_for_the_gil_gets_it_within_1_ms(self) -> None:
-        # (the decode thread, after each engine call, while a request's thread runs Python: host timing only)
-        with self.started():
-            self.assertEqual(sys.getswitchinterval(), 0.001)
-        winmm = mock.Mock()
-        with mock.patch.object(sys, "setswitchinterval") as si, mock.patch("os.name", "nt"), \
-                mock.patch("ctypes.WinDLL", create=True, return_value=winmm) as dll:
-            self.mk.quick_gil_handoff()  # (Windows: and a 1 ms timer, which that wait is timed on)
-        si.assert_called_once_with(0.001)
-        dll.assert_called_once_with("winmm")
-        winmm.timeBeginPeriod.assert_called_once_with(1)
-        with mock.patch.object(sys, "setswitchinterval") as si, mock.patch("os.name", "nt"), \
-                mock.patch("ctypes.WinDLL", create=True, side_effect=OSError("no winmm (test)")):
-            self.mk.quick_gil_handoff()  # (without winmm: the default timer, no error)
-        si.assert_called_once_with(0.001)
 
     def test_exact_reuse_is_mk_exact_for_the_engine(self) -> None:
         for argv, want in (((), None), (("--exact-reuse",), "1")):

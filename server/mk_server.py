@@ -35,7 +35,6 @@ connection the server closes while the client is still sending (an early 4xx for
 and drained first (bounded), so the client reads the answer instead of a connection reset.
 """
 import argparse
-import ctypes
 import json
 import os
 import struct
@@ -66,20 +65,6 @@ LIB_MK, LIB_VISION = ("qwen38mk.dll", "qwen38vision.dll") if os.name == "nt" els
 def lookup_policy(policy):
     """MK_POLICY with lookup drafts on: copy=1 ahead of the given keys, which still apply (a later copy=0 too)"""
     return "copy=1" + ("," + policy if policy.strip() else "")
-
-
-def quick_gil_handoff():
-    """a thread waiting for the GIL gets it within 1 ms, not CPython's 5 (sys.setswitchinterval): the decode thread waits
-    for it after every engine call (ctypes lets it go for the call) while another thread runs Python (a request's
-    template or body conversion, a token count). Windows times that wait in whole milliseconds on its timer tick (15.6
-    ms by default), so the process asks for a 1 ms timer too; under 1 ms the waiting thread would poll a core there.
-    Host timing only: nothing the engine computes changes"""
-    sys.setswitchinterval(0.001)
-    if os.name == "nt":
-        try:
-            ctypes.WinDLL("winmm").timeBeginPeriod(1)
-        except (OSError, AttributeError):  # (no winmm: the default timer)
-            pass
 
 
 def gguf_text_limits(path):
@@ -390,7 +375,6 @@ def main():
         os.environ["MK_POLICY"] = lookup_policy(os.environ.get("MK_POLICY", ""))
         log(f"lookup drafts on (MK_POLICY {os.environ['MK_POLICY']})"
             + (": the engine's own sequence only, the --agents slots verify the MTP's drafts" if args.agents else ""))
-    quick_gil_handoff()
     # the port opens first (a busy port fails before the model loads); until the load is done every request gets a 503
     # (llama-server's "Loading model"), then the handler is swapped for the real one (new connections take it)
     httpd = listen(args.host, args.port, make_loading_handler())
