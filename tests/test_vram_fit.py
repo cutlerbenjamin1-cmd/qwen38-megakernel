@@ -2,7 +2,10 @@
 edge: the load's own statement for the counts (loader.cu) and engine.cu's set_penalty, cut out of the sources into a small
 library (a C++ compiler on PATH) whose device allocations fail once the KV cache has taken the memory (a driver without
 the CUDA sysmem fallback, Linux): the request allocates nothing, so it succeeds. And the fit check counts the scoring
-launches' logits buffer, the one the first scoring launch allocates (logits_alloc), before reading the free memory."""
+launches' logits buffer, the one the first scoring launch allocates (logits_alloc), before reading the free memory.
+The prefill chunk the fit check picks without MK_PF_CAP (engine_impl.h's pf_cap_fit, prefill_host.cu's pf_cap_req and
+pf_cap_eff, cut out the same way): 1280 for an MK_EXACT window cache above 96k when it fits, else 1024, else 512; 2048
+elsewhere; MK_PF_CAP as set whatever fits, and the ring clamp after either."""
 import ctypes
 import os
 import re
@@ -135,6 +138,128 @@ class PenaltyCounts(unittest.TestCase):
         self.assertEqual(self.L.mkt_request(0.0, 0.0), 0)
 
 
+CAP_TU = EXPORT + r'''
+#include <algorithm>
+#include <cstdlib>
+@ENV@
+struct MKEngine { struct Impl {
+    int pf_cap_req() const;
+    int pf_cap_eff(bool ring_ck, int kvrc) const;
+@DEF@
+@FIT@
+}; };
+@REQ@
+@EFF@
+static int asked = 0; // (fits' calls: a bit per chunk asked, 1280 / 1024 / 512 / other)
+EXPORT int mkt_setenv(const char * name, const char * value) { // (the library's own environment: a static runtime has one)
+#ifdef _WIN32
+    return _putenv_s(name, value ? value : "");
+#else
+    return value ? setenv(name, value, 1) : unsetenv(name);
+#endif
+}
+EXPORT int mkt_asked() { return asked; }
+// the fit check's steps (loader.cu): pf_cap_def from pf_cap_fit, whose fits(c) holds for chunks up to `room` tokens of
+// scratch, then the chunk pf_init allocates for (pf_cap_eff); -1: an error (an MK_PF_CAP that is not a number)
+EXPORT int mkt_chunk(int ctx, int win, int ex, int rings, int room, int kvrc) {
+    asked = 0;
+    try {
+        MKEngine::Impl I;
+        I.pf_cap_def = MKEngine::Impl::pf_cap_fit(mkenv::opt_int("MK_PF_CAP").has_value(), ctx, win != 0, ex != 0, rings != 0,
+                                                  [&](int c) {
+                                                      asked |= c == 1280 ? 1 : c == 1024 ? 2 : c == 512 ? 4 : 8;
+                                                      return c <= room;
+                                                  });
+        return I.pf_cap_eff(ex && rings, kvrc);
+    } catch (const std::exception &) {
+        return -1;
+    }
+}
+'''
+
+
+def _cap_tu():
+    defs = re.findall(r"^[ \t]*int pf_cap_def = [^;]*;", _src("engine_impl.h"), re.M)
+    if len(defs) != 1:
+        raise LookupError(f"engine_impl.h: {len(defs)} declarations of pf_cap_def: update tests/test_vram_fit.py")
+    return (CAP_TU.replace("@ENV@", _src("env_num.h").replace("#pragma once", ""))
+            .replace("@DEF@", defs[0])
+            .replace("@FIT@", _cut("engine_impl.h", "    template <class Fits> static int pf_cap_fit("))
+            .replace("@REQ@", _cut("prefill_host.cu", "int MKEngine::Impl::pf_cap_req() const {"))
+            .replace("@EFF@", _cut("prefill_host.cu", "int MKEngine::Impl::pf_cap_eff(bool ring_ck, int kvrc) const {")))
+
+
+F262K = dict(ctx=262144, win=1, ex=1, rings=1, kvrc=3232)  # (preset F / D at the full context: window 2048, 3232 ring rows)
+
+
+class PfCapChoice(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dir = tempfile.mkdtemp(prefix="mk-pfcap-")
+        try:
+            cmd = compiler(cls.dir)
+            if cmd is None:
+                raise unittest.SkipTest(NO_CXX)
+            src = Path(cls.dir, "pfcap.cpp")
+            src.write_text(_cap_tu(), encoding="utf-8")
+            lib = Path(cls.dir, "pfcap.dll" if os.name == "nt" else "pfcap.so")
+            r = subprocess.run(cmd(src.name, lib.name), cwd=cls.dir, capture_output=True, text=True, timeout=300)
+            if r.returncode:
+                raise RuntimeError(f"{' '.join(cmd(src.name, lib.name))} failed:\n{r.stdout}{r.stderr}")
+            cls.L = ctypes.CDLL(str(lib))
+            cls.L.mkt_setenv.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        except BaseException:
+            shutil.rmtree(cls.dir, ignore_errors=True)
+            raise
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        unload(cls.L)
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def chunk(self, cap=None, room=2048, **kw):
+        """(the chunk, the chunks fits was asked about) with MK_PF_CAP = cap (None: unset) and scratch room for `room`"""
+        a = {**F262K, **kw}
+        self.assertEqual(self.L.mkt_setenv(b"MK_PF_CAP", None if cap is None else cap.encode()), 0)
+        try:
+            return self.L.mkt_chunk(a["ctx"], a["win"], a["ex"], a["rings"], room, a["kvrc"]), self.L.mkt_asked()
+        finally:
+            self.L.mkt_setenv(b"MK_PF_CAP", None)
+
+    def test_1280_when_it_fits(self):
+        for room in (2048, 1280):
+            self.assertEqual(self.chunk(room=room), (1280, 1), room)
+        self.assertEqual(self.chunk(ctx=96001), (1280, 1))
+        self.assertEqual(self.chunk(cap=""), (1280, 1))  # (empty: unset, as the launchers and env_num.h read it)
+
+    def test_else_1024_else_512(self):
+        self.assertEqual(self.chunk(room=1279), (1024, 3))
+        self.assertEqual(self.chunk(room=1024), (1024, 3))
+        self.assertEqual(self.chunk(room=1023), (512, 3))
+        self.assertEqual(self.chunk(room=0), (512, 3))  # (nothing fits: the check refuses at 512, the -c hint is 512's)
+        # a window but no ring (every side q8_0): no pieces to keep whole, so 1024 first
+        self.assertEqual(self.chunk(rings=0), (1024, 2))
+        self.assertEqual(self.chunk(rings=0, room=600), (512, 2))
+
+    def test_2048_elsewhere(self):
+        # q8_0 or no window, MK_EXACT off (rows that depend on the chunk), up to 96k positions: today's default, nothing asked
+        for kw in (dict(win=0, rings=0), dict(ex=0), dict(ctx=96000), dict(ctx=4096)):
+            self.assertEqual(self.chunk(room=0, **kw), (2048, 0), kw)
+
+    def test_an_explicit_cap_keeps_its_meaning(self):
+        for cap, want in (("1024", 1024), ("2048", 2048), ("640", 640), ("1300", 1280), ("64", 128), ("4096", 2048)):
+            for room in (2048, 0):
+                self.assertEqual(self.chunk(cap=cap, room=room), (want, 0), (cap, room))
+        self.assertEqual(self.chunk(cap="abc"), (-1, 0))  # (env_num.h's error, as before)
+
+    def test_the_ring_clamp_applies_after(self):
+        # a window of up to 640 positions: rings of 1312 rows, which an MK_EXACT chunk must not pass (pf_cap_eff)
+        self.assertEqual(self.chunk(cap="2048", kvrc=1312), (1280, 0))
+        self.assertEqual(self.chunk(ctx=32768, kvrc=1312), (1280, 0))  # (the default 2048, clamped as before)
+        self.assertEqual(self.chunk(kvrc=1312), (1280, 1))
+        self.assertEqual(self.chunk(cap="2048", kvrc=1312, ex=0), (2048, 0))
+
+
 class FitCheck(unittest.TestCase):
     def test_counts_before_the_free_memory_is_read(self):
         src = _src("loader.cu")
@@ -142,10 +267,25 @@ class FitCheck(unittest.TestCase):
         self.assertGreaterEqual(j, 0, "loader.cu: the KV fit check's cudaMemGetInfo not found")
         self.assertLess(i, j, "loader.cu: the penalty counts are allocated after the KV fit check reads the free memory")
 
+    def test_the_chunk_is_picked_from_the_free_memory(self):
+        # (the free memory read, then pf_cap_def from pf_cap_fit by what leaves the margin, then the chunk pf_init takes,
+        # whose scratch the check counts)
+        src = _src("loader.cu")
+        at = [src.find(s) for s in (
+            "CK(cudaMemGetInfo(&fr, &tt));",
+            'pf_cap_def = pf_cap_fit(mkenv::opt_int("MK_PF_CAP").has_value(), ctx, kv_win > 0, ex, ring_b > 0,',
+            "[&](int c) { return avail - (long long) (fit_b + post_at(c)) >= margin; });",
+            "const int chunk = pf_cap_eff(ex && ring_b > 0, (int) rc);",
+            "const size_t post = post_at(chunk);",
+            "const long long left = avail - (long long) (fit_b + post);")]
+        self.assertTrue(all(i >= 0 for i in at), f"loader.cu: a step of the fit check's chunk not found: {at}")
+        self.assertEqual(at, sorted(at), "loader.cu: the fit check's chunk steps are out of order")
+
     def test_fit_counts_the_logits(self):
-        post = re.search(r"const size_t post = ([^;]*);", _src("loader.cu"))
-        self.assertIsNotNone(post, "loader.cu: the fit check's post not found")
+        post = re.search(r"const auto post_at = \[&\]\(int c\) \{\s*return ([^;]*);", _src("loader.cu"))
+        self.assertIsNotNone(post, "loader.cu: the fit check's post_at not found")
         self.assertIn("LOGITS_BYTES", post.group(1))
+        self.assertIn("pf_scratch_bytes(c, ex)", post.group(1))
         m = re.search(r"static constexpr size_t LOGITS_BYTES = ([^;]*);", _src("engine_impl.h"))
         self.assertIsNotNone(m, "engine_impl.h: LOGITS_BYTES not found")
         self.assertEqual(m.group(1), "(size_t) MAXT * VOCAB * sizeof(float)")
