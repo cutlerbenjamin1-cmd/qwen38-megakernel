@@ -2,9 +2,10 @@
 // itself (no model files, no GPU; the cpu backend, so x86-64 with AVX2 + FMA): images and frames refused from their
 // size before any decode (MK_IMAGE_MAX_PIXELS, an aspect ratio over 200), sizes at the limits accepted, files past the
 // decoder's limits refused (decode_limits.h: a JPEG of too many scans, a GIF whose LZW data expands past its frame, a
-// PNG that inflates past its header's size) beside valid ones, a lone video frame encoded as the still image of its
-// pixels, frame pairs, rows independent of the thread count, the default thread count from the CPUs the process may run
-// on (Linux). Prints one line per check and a hash of each encode's rows.
+// PNG that inflates past its header's size) beside valid ones, an mmproj whose tensors lie past its end refused before
+// they are allocated, a lone video frame encoded as the still image of its pixels, frame pairs, rows independent of the
+// thread count, the default thread count from the CPUs the process may run on (Linux). Prints one line per check and a
+// hash of each encode's rows.
 // Build (after `make vision`, with the same llama.cpp), from the repo root, as one line:
 //   g++ -O2 -std=c++17 -Ivision -I$LLAMA/ggml/include vision/mkv_test.cpp -L. -lqwen38vision -Wl,-rpath,'$ORIGIN/..'
 //       -L$LLAMA/build/bin -lggml-base -Wl,-rpath,$LLAMA/build/bin -o tools/mkv_test
@@ -42,10 +43,12 @@ float urand() { // (-1, 1)
 }
 
 // the tiny tower: 2 heads of 72 (D 144), 2 blocks, FF 96, a 4 x 4 position grid, rows of 32; F32 tensors, random.
-// odd: "deepstack" adds a deepstack layer's tensor (without the key that names it), "audio" an audio encoder's key
+// odd: "deepstack" adds a deepstack layer's tensor (without the key that names it), "audio" an audio encoder's key,
+// "huge" writes the header alone (no tensor data), with a v.patch_embd.weight of 512 MiB
 bool write_tower(const std::string & path, const std::string & odd = "") {
     const int D = 144, FF = 96, nL = 2, out = 32, S = 4;
-    ggml_init_params ip = {64u << 20, nullptr, false};
+    const bool meta = odd == "huge";
+    ggml_init_params ip = {meta ? 1u << 20 : 64u << 20, nullptr, meta};
     ggml_context * ctx = ggml_init(ip);
     if (!ctx) return false;
     gguf_context * g = gguf_init_empty();
@@ -68,10 +71,10 @@ bool write_tower(const std::string & path, const std::string & odd = "") {
         ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
         ggml_set_name(t, name.c_str());
         float * v = static_cast<float *>(t->data);
-        for (int64_t i = 0; i < n; i++) v[i] = offset + scale * urand();
+        for (int64_t i = 0; !meta && i < n; i++) v[i] = offset + scale * urand();
         gguf_add_tensor(g, t);
     };
-    add("v.patch_embd.weight", (int64_t) D * 768, 0.03f);
+    add("v.patch_embd.weight", meta ? (int64_t) 1 << 27 : (int64_t) D * 768, 0.03f);
     add("v.patch_embd.weight.1", (int64_t) D * 768, 0.03f);
     add("v.patch_embd.bias", D, 0.1f);
     add("v.position_embd.weight", (int64_t) S * S * D, 0.5f);
@@ -88,7 +91,7 @@ bool write_tower(const std::string & path, const std::string & odd = "") {
     add("mm.0.weight", (int64_t) 4 * D * 4 * D, 0.04f), add("mm.0.bias", 4 * D, 0.1f);
     add("mm.2.weight", (int64_t) out * 4 * D, 0.05f), add("mm.2.bias", out, 0.1f);
     if (odd == "deepstack") add("v.deepstack.0.fc1.weight", (int64_t) 4 * D * 4 * D, 0.04f);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = gguf_write_to_file(g, path.c_str(), meta);
     gguf_free(g);
     ggml_free(ctx);
     return ok;
@@ -311,6 +314,14 @@ int main(int argc, char ** argv) {
         const std::string t2 = tower + "." + odd;
         mkv_ctx * c2 = write_tower(t2, odd) ? mkv_new(t2.c_str(), "", p) : nullptr;
         check(!c2 && strstr(mkv_last_error(), odd), std::string("a tower with ") + odd + " is refused (" + mkv_last_error() + ")");
+        mkv_free(c2);
+        remove(t2.c_str());
+    }
+    { // (a header declaring tensors the file does not hold: refused before they are allocated)
+        const std::string t2 = tower + ".huge";
+        mkv_ctx * c2 = write_tower(t2, "huge") ? mkv_new(t2.c_str(), "", p) : nullptr;
+        check(!c2 && strstr(mkv_last_error(), "past the end of the file"),
+              std::string("an mmproj declaring 512 MiB it does not hold is refused (") + mkv_last_error() + ")");
         mkv_free(c2);
         remove(t2.c_str());
     }
