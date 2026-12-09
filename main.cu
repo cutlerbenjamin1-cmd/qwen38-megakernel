@@ -530,6 +530,12 @@ static int run(int argc, char ** argv) {
             std::vector<int> out = {first};
             bool eog = llama_vocab_is_eog(vocab, first);
             while (!eog && (int) out.size() < J.n_predict) {
+                // no room for another step (the engine's "context full"): the reply ends here, as the server ends one at
+                // its context
+                if (eng.position() + MKEngine::maxd() + 2 >= ctx) {
+                    fprintf(stderr, "[mk] the context (-c %d) is full: the reply ends after %zu tokens\n", ctx, out.size());
+                    break;
+                }
                 size_t before = out.size();
                 eng.step(out);
                 for (size_t i = before; i < out.size(); i++) {
