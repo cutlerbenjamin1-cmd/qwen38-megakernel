@@ -164,9 +164,11 @@ auto MKEngine::Impl::ck_new_slots(int n) -> std::vector<CkSlot> {
             throw;
         }
         if (ring_bytes_ck > 0 && mk_host_alloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
-            cudaGetLastError();
-            s.ring = nullptr; // (as ck_alloc's: restores of this checkpoint refill the rings, not exact)
-            fprintf(stderr, "[mk] warning: no pinned host memory for a slot checkpoint's KV window rings: its restores refill them (not exact)\n");
+            cudaGetLastError(); // (as ck_alloc's: a checkpoint without its rings would not restore exactly, so it goes)
+            fprintf(stderr, "[mk] warning: no pinned host memory for slot checkpoint %d's KV window rings: keeping %d\n", i + 1, i);
+            cudaEventDestroy(s.ev);
+            mk_host_free(s.mem);
+            break;
         }
         v.push_back(s);
     }
