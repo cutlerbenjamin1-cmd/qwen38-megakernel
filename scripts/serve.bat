@@ -20,9 +20,11 @@ REM   MK_EXACT_REUSE=0    turn exact reuse off (see scripts/serve.sh)
 REM   MK_SIDE_MAX         side requests up to this many prompt tokens (default 8192; 0 = off; see scripts/serve.sh)
 REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB; 0 = off; see scripts/serve.sh)
 REM   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off; see scripts/serve.sh)
-REM   MK_PF_CAP           prefill chunk tokens (default 2048; 1024 above 96k context; 512 above 240k with your own MK_KV)
+REM   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024, or with an MK_KV_WIN window and exact
+REM                       reuse the engine's pick: 1280 when it fits beside the cache, else 1024 or 512; 512 above 240k
+REM                       with your own MK_KV and no window)
 REM   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: set MK_KV=K*=6,V*=5 and MK_KV_WIN=2048 (docs/CONFIGURATION.md: the
-REM                       others); above 240k context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
+REM                       others); above 176k context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
 REM   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
 REM   MK_WATCHDOG_SPIN=0  the engine's waits for the GPU sleep instead of spinning: frees the CPU core they hold at
 REM                       100% while it generates, for ~1% fewer tok/s on Windows (docs/CONFIGURATION.md)
@@ -98,20 +100,24 @@ if not exist "%MK_MODEL%" (
     echo missing model "%MK_MODEL%" ^(set MK_MODEL^)
     exit /b 1
 )
-REM above 240k, preset D's KV cache plus Windows' own share of the card (the desktop) passes what the driver keeps
-REM resident and the engine pages (decode ~5x slower). Unless MK_KV is set: preset F (0.58 GB less at 262k). With your
-REM own MK_KV: a 512-token chunk and the draft head on lm_head (~0.17 GB less, the same output)
+REM above 176k, q8_0's KV cache does not fit a 24 GB card beside the desktop (~181k beside a 0.65 GB one; the engine
+REM refuses a cache that does not fit). Unless MK_KV is set: preset F, which fits the full 262,144. With your own MK_KV
+REM above 240k: the draft head on lm_head (90 MiB less, the same output), and without MK_KV_WIN a 512-token chunk
 set "KVF="
 set "KVS="
-if %CTX% GTR 240000 if not defined MK_KV (
+if %CTX% GTR 176000 if not defined MK_KV (
     set "MK_KV=K*=5r,V*=5"
     if not defined MK_KV_WIN set "MK_KV_WIN=2048"
     set "KVF=1"
     set "KVS= (preset F)"
 )
-if %CTX% GTR 240000 if not defined KVF if not defined MK_PF_CAP set "MK_PF_CAP=512"
+REM the prefill chunk above 96k: 1024, unless the engine picks it (an MK_KV_WIN window with exact reuse: 1280 when it
+REM fits beside the cache, else 1024 or 512)
+set "PFA="
+if defined MK_KV if defined MK_KV_WIN if not "%MK_KV_WIN%"=="0" if not "%MK_EXACT_REUSE%"=="0" set "PFA=1"
+if %CTX% GTR 240000 if not defined KVF if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=512"
 if %CTX% GTR 240000 if not defined KVF if not defined MK_DRAFT_Q4 set "MK_DRAFT_Q4=0"
-if %CTX% GTR 96000 if not defined MK_PF_CAP set "MK_PF_CAP=1024"
+if %CTX% GTR 96000 if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=1024"
 set "XR=--exact-reuse"
 set "XS=on"
 if "%MK_EXACT_REUSE%"=="0" (
@@ -129,6 +135,7 @@ if defined VA if defined MK_IMAGE_MAX_TOKENS set VA=%VA% --image-max-tokens "%MK
 if defined VA if defined MK_VIDEO_FPS set VA=%VA% --video-fps "%MK_VIDEO_FPS%"
 if defined VA if defined MK_VIDEO_MAX_TOKENS set VA=%VA% --video-max-tokens "%MK_VIDEO_MAX_TOKENS%"
 if not defined MK_PF_CAP (set "PFC=2048") else (set "PFC=%MK_PF_CAP%")
+if not defined MK_PF_CAP if defined PFA if %CTX% GTR 96000 set "PFC=1280 if it fits"
 set "CT="
 set "CTS="
 if defined MK_CHAT_TEMPLATE_FILE set CT=--chat-template-file "%MK_CHAT_TEMPLATE_FILE%"
