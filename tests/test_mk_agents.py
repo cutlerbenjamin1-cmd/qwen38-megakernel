@@ -335,6 +335,9 @@ class AgentsTests(unittest.TestCase):
         srv = _slot_server(self.mk, eng, n, ctx)
         http_ = _Http(self.mk, srv)
         self.addCleanup(http_.close)
+        # (every slot call from the scheduler's thread, failures and disconnects included: one from a request thread
+        # would race the scheduler's)
+        self.addCleanup(lambda: self.assertLessEqual(eng.threads, {"mk-slots"}))
         return srv, http_
 
     def run_all(self, http_, reqs):
@@ -666,6 +669,25 @@ class AgentsTests(unittest.TestCase):
         self.assertIn(("abandon", 0), eng.calls)
         self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", 0, 0)])  # (b never reached the engine)
         self.assertEqual(sched.seq[0], list(range(100, 300))[:200 - a.left])  # (what the slot keeps)
+
+    def test_two_waiting_prompts_the_oldest_is_fed_first_to_its_end(self) -> None:
+        """the order waiting prompts are fed in (one chunk a cycle, the oldest admitted first and to its end); under
+        MK_EXACT another order would change no row, so this is the policy, not a constraint"""
+        eng = _SlotEngine(prefill_delay=0.002)
+        srv = _slot_server(self.mk, eng, n=3)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        sched.solo = 8
+        with sched.cv:  # (both admitted in one pass)
+            b = sched.submit(list(range(100, 300)), sp, 4, 1)
+            c = sched.submit(list(range(600, 640)), sp, 4, 2)
+        for job in (b, c):
+            self.assertIsNotNone(job.prompt(lambda: False))
+        feeds = [x[1] for x in eng.calls if x[0] == "prefill"]
+        # (b's 200 tokens 8 a cycle while nothing decodes, then c's 40 beside b's decoding: one MK_PF_MIX chunk)
+        self.assertEqual(feeds, [b.slot] * 25 + [c.slot])
+        for job in (b, c):
+            job.close()
+        self.idle(srv)
 
     def test_a_closed_prompt_behind_another_frees_its_slot_at_once(self) -> None:
         """a prompt whose client left while it waited behind another prompt being fed is abandoned at the next cycle, not
