@@ -52,8 +52,8 @@ folder, `cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF
 folder, and refuses a package in which a file, or the engine's device code, names your home folder, this tree or the
 llama.cpp tree) and `scripts\package_release.ps1` (after `build.ps1 -Release`, against a llama.cpp built as below; it
 bundles the Visual C++ runtime from Visual Studio 2022's redistributable folder, makes the same checks, with `dumpbin`
-for the DLLs' imports, and refuses llama.cpp DLLs that are not its build's or a build whose `build\CMakeCache.txt` has
-`GGML_NATIVE` on). Both refuse a build that is not a release build and text files that are not the commit's.
+for the DLLs' imports, and refuses llama.cpp DLLs that are not its build's). Both refuse a build that is not a release
+build, text files that are not the commit's and a llama.cpp whose `build/CMakeCache.txt` has `GGML_NATIVE` on.
 `BUILD_INFO.txt`'s `built` time and every entry of the tarball or zip are the commit's time, so that a package of the
 same commit and build is the same bytes. `scripts/l2_sweep.py` is in a package only when its build's `MKFLAGS` has
 `-DMK_L2_TUNE=1` ([L2 prefetch budgets](EXPERIMENTAL.md#l2-prefetch-budgets)). Each writes its package's line into
