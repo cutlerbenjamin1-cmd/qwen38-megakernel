@@ -436,6 +436,11 @@ __host__ __device__ constexpr int view_hi() { return 1 + 3 * NSEQ; } // (MAXD > 
 __host__ __device__ constexpr int view_main(int k) { return 1 + k; }
 __host__ __device__ constexpr int view_full(int k) { return 1 + NSEQ + k; }
 __host__ __device__ constexpr int view_mtp(int k) { return 1 + 2 * NSEQ + k; } // (lane k's full view, row buffers at row k)
+// A lane's draft vocabulary sits in its Ctl's allocation, LANE_DV_OFF bytes on: the row count, then the rows' token ids
+// (the base list, then the lane's own tokens; MKEngine::slots_open). A batched launch's draft head of the lane reads it
+// there (mtp_pass_b: lm_head<.., LV>); a solo launch's reads cW.draft_ids / cW.head_d.N, which the host points at the
+// live sequence's list (Impl::dv_point)
+constexpr size_t LANE_DV_OFF = (sizeof(Ctl) + 255) / 256 * 256;
 
 struct Launch {
     int mode, T, last, ndraft; // ndraft < 0: mtp_tail runs only the MTP catch-up rows, no draft (lookup cycles)

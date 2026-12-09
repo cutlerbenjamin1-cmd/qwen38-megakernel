@@ -14,6 +14,11 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(last_acc, l.last_acc);
     std::swap(demoted, l.demoted);
     std::swap(dv_n, l.dv_n);
+    std::swap(dv_ids, l.dv_ids); // (each sequence's draft vocabulary: dv_point points cW at the live one's)
+    std::swap(dv_in, l.dv_in);
+    std::swap(dv_dev, l.dv_dev);
+    std::swap(dv_nw, l.dv_nw);
+    std::swap(dv_pin, l.dv_pin);
     std::swap(all_acc, l.all_acc);
     std::swap(stale_replay, l.stale_replay);
     std::swap(stale_pcnt, l.stale_pcnt);
@@ -31,6 +36,23 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(ck, l.ck);
     std::swap(ck_plan, l.ck_plan);
     std::swap(rsides, l.rsides);
+}
+
+void MKEngine::Impl::dv_lane_add(Lane & l, const int * toks, size_t n) {
+    struct In { // (lane l's lists in the Impl's members for the call, as lane_swap puts them, and back, a throw too)
+        Impl * p;
+        Lane & l;
+        void swap() {
+            std::swap(p->dv_ids, l.dv_ids);
+            std::swap(p->dv_in, l.dv_in);
+            std::swap(p->dv_dev, l.dv_dev);
+            std::swap(p->dv_nw, l.dv_nw);
+            std::swap(p->dv_pin, l.dv_pin);
+        }
+        ~In() { swap(); }
+    } in{this, l};
+    in.swap();
+    dv_add(toks, n);
 }
 
 void MKEngine::Impl::set_cview(int v) {
@@ -130,6 +152,7 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
     for (Lane & l : lanes) {
         ck_slots_free(l.ck);
         if (l.ctl_eg_host) mk_host_free(const_cast<Ctl *>(l.ctl_eg_host));
+        if (l.dv_pin) mk_host_free(l.dv_pin);
     }
     lanes.clear();
     for (size_t i = na; i < allocs.size(); i++) use_pool ? cudaFreeAsync(allocs[i], 0) : cudaFree(allocs[i]);
@@ -189,7 +212,7 @@ size_t MKEngine::Impl::lane_kv_bytes(int lctx) const { // (+ dalloc's 16 B per b
 size_t MKEngine::Impl::lane_bytes(int lctx) const { // (slots_open's device buffers of a lane, + 16 B each)
     return lane_kv_bytes(lctx) + sizeof(float) * ((size_t) 48 * CONV_RING * QKV + (size_t) 48 * KV_RING * KVGB +
            (size_t) 48 * NVH * 128 * 128 + (size_t) NKV * MAX_CH * AR * 256 + (size_t) NKV * MAX_CH * AR * 2 +
-           (size_t) H_RING * D + D) + sizeof(float2) * (size_t) MAXD * (2 * TOPK_MAX + 1) + sizeof(Ctl) + 10 * 16;
+           (size_t) H_RING * D + D) + sizeof(float2) * (size_t) MAXD * (2 * TOPK_MAX + 1) + lane_ctl_bytes() + 10 * 16;
 }
 
 int MKEngine::Impl::slots_open(int n, int lctx) {
@@ -349,7 +372,26 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         b.hm = dalloc<float>(D);
         b.dlog = dalloc<float2>((size_t) MAXD * (TOPK_MAX + 1));
         b.dq = dalloc<float2>((size_t) MAXD * TOPK_MAX);
-        b.ctl = dalloc<Ctl>(1);
+        {
+            // the Ctl, then from LANE_DV_OFF on the slot's draft vocabulary (its row count, then its ids): the base list
+            // (the engine's own list's first dv_base rows), then its own conversation's tokens (dv_add on its lists)
+            char * const cb = dalloc<char>(lane_ctl_bytes());
+            b.ctl = reinterpret_cast<Ctl *>(cb);
+            if (!dv_in.empty()) {
+                l.dv_nw = reinterpret_cast<int *>(cb + LANE_DV_OFF);
+                l.dv_dev = l.dv_nw + 1;
+                l.dv_ids.assign(dv_ids.begin(), dv_ids.begin() + dv_base);
+                l.dv_in.assign(VOCAB, 0);
+                for (int t : l.dv_ids) l.dv_in[t] = 1;
+                CK(cudaMemcpy(l.dv_dev, dv_dev, (size_t) dv_base * sizeof(int), cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(l.dv_nw, &dv_base, sizeof(int), cudaMemcpyHostToDevice));
+                if (mk_host_alloc(reinterpret_cast<void **>(&l.dv_pin), ((size_t) dv_base + DV_EXTRA + 1) * sizeof(int),
+                                  cudaHostAllocDefault) != cudaSuccess) {
+                    cudaGetLastError();
+                    l.dv_pin = nullptr; // (synchronous copies, as the engine's own list without pinned staging)
+                }
+            }
+        }
         b.pcnt = nullptr;
         b.logits = nullptr;
         b.rope = rope;
@@ -381,8 +423,6 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         }
 #endif
     }
-    dv_reset();
-    dv_frozen = true;
     undo.done = true;
     int ck_rings = 0;
     for (const CkSlot & c : lanes[0].ck) ck_rings += c.ring != nullptr;
@@ -469,6 +509,15 @@ Bufs MKEngine::Impl::rows_view(const Bufs & b, int r0) {
     return v;
 }
 
+void MKEngine::Impl::lanes_gates(Launch & L, int nl, int top) const {
+    const bool on = nl != 2;
+    for (int k = 0; k < MAXD - 1; k++) {
+        L.gate_drop[k] = on ? pol.gate_drop[k] : 0.f;
+        L.gate_stop[k] = on ? pol.gate_stop[k] : 0.f;
+    }
+    if (on && top >= 1) L.gate_drop[top - 1] = std::max(L.gate_drop[top - 1], pol.drop_last);
+}
+
 std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> & ks) {
     lane_out();
     const int nl = (int) ks.size();
@@ -527,13 +576,16 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         return out;
     }
     L.T = rows <= 5 ? rows : rows <= MAXT ? MAXT : RMAX;
-    L.mtpb = hb.mtp_win <= 0; // (MK_MTP_WIN: the window start follows the pass's first row)
-    L.ndraft = top;
-    for (int k = 0; k < MAXD - 1; k++) {
-        L.gate_drop[k] = pol.gate_drop[k];
-        L.gate_stop[k] = pol.gate_stop[k];
+    // (MK_MTP_WIN: the window start follows the pass's first row; an MK_KV_EMU build has no batched MTP pass, mtp_batch)
+    L.mtpb = hb.mtp_win <= 0 && !MK_KV_EMU;
+    // (without mtpb the lanes' MTP passes run one after the other through the solo draft head, which reads cW's list: its
+    // first dv_base rows, the base list every slot's list starts with; the next solo launch's dv_point restores it)
+    if (!L.mtpb && !dv_in.empty() && hw.head_d.N != dv_base) {
+        hw.head_d.N = dv_base;
+        CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     }
-    if (top >= 1) L.gate_drop[top - 1] = std::max(L.gate_drop[top - 1], pol.drop_last);
+    L.ndraft = top;
+    lanes_gates(L, nl, top);
     L.gate_chain = pol.gate_chain;
     L.spec_smp = 0;
     for (int i = 0; i < L.nl; i++) L.spec_smp |= L.ln[i].spec_smp;
@@ -572,6 +624,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         l.ndraft = nd[i];
         out[i].assign(c.out, c.out + c.n_out);
         l.seq.insert(l.seq.end(), c.out, c.out + c.n_out);
+        dv_lane_add(l, c.out, (size_t) c.n_out); // (its draft vocabulary takes its tokens, as step_live's dv_add)
         l.dv_n = -1;
         l.all_acc = c.n_acc == Ti[i] - 1;
         l.last_acc = c.n_acc;

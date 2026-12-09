@@ -277,7 +277,7 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--api-key KEY` | `MK_API_KEY` | none | every request but a `GET` or `HEAD` of `/health` (`/v1/health`) and an `OPTIONS` (CORS preflight) must carry the key (`Authorization: Bearer KEY` or `x-api-key: KEY`); others get a 401. ASCII only: a key with another character ends the server at startup. With a key (or listening past loopback without one), a 500 (or a stream's error event) tells the client `internal error, see the server's console` instead of the exception's text | - |
 | `-c`, `--ctx` | - | `32768` (launchers 120000); with `--agents` `0` (with `--parallel` 32768) | context in tokens, at least 1 and at most the model's full context of 262,144 (else the engine refuses to start; a KV cache that does not fit in the free device memory stops the load with an error naming what fits; `MK_VRAM_OVERCOMMIT=1`, with `--agents` `MK_SLOT_SPILL=1`, loads it anyway: [ENGINE.md](ENGINE.md#kv-cache)); with `--agents` each slot's, 0 = the most that fits | - |
 | `-d`, `--draft` | - | `4` (launchers 7) | MTP drafts per cycle: 0-7, or 0-15 in a [deep-pass build](EXPERIMENTAL.md#the-deep-pass); more than 4 needs the q8_0 cache, more than 7 also no `MK_KV` | drafts only (8-15: [deep-pass build](EXPERIMENTAL.md#the-deep-pass)) |
-| `--draft-vocab` | - | `draft_vocab_32k.bin` in the repo | the draft head's vocabulary (the 32k most frequent tokens; tokens of the current conversation are added, except with `--agents`, whose slots all draft from the base list) | drafts only |
+| `--draft-vocab` | - | `draft_vocab_32k.bin` in the repo | the draft head's vocabulary (the 32k most frequent tokens; tokens of the current conversation are added, with `--agents` each slot's own conversation's to its own list) | drafts only |
 | `--mtp FILE` | `MK_MTP` (engine) | the model file's MTP layer | the MTP draft layer from another GGUF of the same model (checked against it) | drafts only |
 | `--no-mtp` | `MK_NO_MTP=1` (engine) | off | no MTP layer: plain decoding at depth 0, no MTP weights or KV slot | drafts only |
 | `--lookup` | `MK_LOOKUP=1` | off | lookup (copy) drafts: `copy=1` ahead of `MK_POLICY`'s keys (which still apply), for the engine's own sequence, not `--agents` slots ([lookup drafts](EXPERIMENTAL.md#lookup-drafts): which build, measurements) | drafts only |
@@ -425,6 +425,9 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; the deepest draft is still dropped below
 `droplast`, 0.4), the A/B baseline for the defaults.
 
+Parallel slots (`--agents`): a launch that decodes exactly two slots together runs without the `stop` / `drop` /
+`droplast` gates (their up to 3 drafts each take the 8-row pass, gated or not); three or four slots use them.
+
 ### Prefill
 
 | Variable | Default | What it does | Output | Status |
@@ -453,7 +456,7 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 |---|---|---|---|---|
 | `MK_STORE_CHUNK_MIB` | `32` | chunk size of the host store that holds parked conversations and side requests: pinned chunks allocated on first use and reused | - | option |
 | `MK_STACK_LIMIT` | `0` | a CUDA per-thread stack limit in bytes above the megakernel's frame. For a nearly full GPU the engine sets the limit to the larger of the two right after the CUDA context is made (before the weights) and keeps it, and loads the kernels' code (loaded on first use) before the KV cache, so neither is placed last. The driver reserves local memory for every thread slot (1,536 per SM) by the larger of the limit and the kernels' own frames: on an RTX 3090 the megakernel's 720-byte frame (736 in the deep-pass build) reserves ~86 MiB, the driver's 1 KB default would reserve ~123 MiB | - | option |
-| `MK_VRAM_MARGIN` | `384` | MiB that the KV fit check keeps free past what it counts. Before the KV cache is allocated it is checked against the free device memory: its bytes plus the RoPE table, the prefill scratch and this margin must fit, else the load stops with the `-c` that fits; at load end and after the first launch a full device is reported (the CUDA sysmem fallback of Windows / WSL2 then keeps part of the process in system memory: slower decode that varies per process). The margin covers the memory pool's overshoot (~100 MiB at a full cache) and the free figure's movement with the desktop's own use (up to ~150 MiB between processes on WSL2) | same | option |
+| `MK_VRAM_MARGIN` | `384` | MiB that the KV fit check keeps free past what it counts. Before the KV cache is allocated it is checked against the free device memory: its bytes plus the RoPE table, the prefill scratch, the scoring launches' logits and this margin must fit, else the load stops with the `-c` that fits; at load end and after the first launch a full device is reported (the CUDA sysmem fallback of Windows / WSL2 then keeps part of the process in system memory: slower decode that varies per process). The margin covers the memory pool's overshoot (~100 MiB at a full cache) and the free figure's movement with the desktop's own use (up to ~150 MiB between processes on WSL2) | same | option |
 | `MK_VRAM_OVERCOMMIT` | `0` | `1`: the KV fit check warns instead of stopping the load | same | option |
 | `MK_EMBD_DEVICE` | `0` | `1`: token_embd in device memory (+0.72 GB of VRAM) instead of mapped pinned host memory, whose rows the kernels fetch over PCIe (no measurable time difference) | not checked (the same rows) | debug |
 

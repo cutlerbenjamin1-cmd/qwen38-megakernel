@@ -222,7 +222,8 @@ class MKEngine {
 
     // Parallel slots (open-jet's slot API): n persistent sequences (lanes) of ctx positions each (0: the most that fit),
     // decoded together by batched launches; returns ctx. Needs the plain q8 KV cache and a model whose
-    // delta-net projections are all in the wv layout (plain Q4_K_M). The draft vocabulary is the base list from then on.
+    // delta-net projections are all in the wv layout (plain Q4_K_M). Each slot drafts from a vocabulary of its own: the
+    // base list, then its own conversation's tokens (as the engine's own sequence does).
     // slot_begin: the slot takes the prompt (sampling as set_sampling), reusing the longest prefix it can (a truncate of
     // emitted tokens, else its newest checkpoint before the divergence); returns the reused tokens, slot_prefill feeds
     // up to budget of the rest per call and returns how many remain (0: ready; budget 0: abandon the rest). The prompt's

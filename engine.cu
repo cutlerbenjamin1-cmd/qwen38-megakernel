@@ -86,7 +86,6 @@ void MKEngine::Impl::spans_cut(int len) {
 }
 
 void MKEngine::Impl::dv_add(const int * toks, size_t n) {
-    if (dv_frozen) return; // (parallel slots: the base list for every sequence)
     if (dv_in.empty()) return; // full-vocabulary draft head
     const int n0 = (int) dv_ids.size();
     for (size_t i = 0; i < n && (int) dv_ids.size() < dv_base + DV_EXTRA - 1; i++)
@@ -97,24 +96,43 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
     if ((int) dv_ids.size() == n0) return;
     if (dv_ids.size() & 1) dv_ids.push_back(dv_ids.back()); // the draft lm_head takes rows in pairs
     const int k = (int) dv_ids.size() - n0;
+    // the ids to this list's device copy; its row count to cW's head_d.N while cW's draft list is this one (cur: the
+    // solo draft head reads it), and to its count word (dv_nw: a parallel slot's, which its batched launches read)
+    const bool cur = hw.draft_ids == dv_dev;
     Mat & m = hw.head_d;
     if (dv_pin) {
         // asynchronous on the launch stream (ordered before the next launch). The staged ids [n0, n0 + k) are not
         // rewritten before a later synchronisation: appends go past them, and dv_truncate's synchronous row-count copy
-        // waits for every copy queued before it (the next dv_add after it may restage the same ids). The staged row
+        // waits for every copy queued before it (the next dv_add after it may restage the same ids; a truncate of a list
+        // with no copy to make, neither cW's nor a slot's, lets an earlier copy read restaged ids: rows the later copy,
+        // queued after it, writes the same, or rows past the list's count). The staged row
         // count (dv_pin[dv_base + DV_EXTRA]) is rewritten by every dv_add: a host wait separates any two (the launch's
         // wait_device after a step's or a prefill's dv_add, dv_truncate's copy in dv_rebuild)
-        m.N = (int) dv_ids.size();
+        if (cur) m.N = (int) dv_ids.size();
         memcpy(dv_pin + n0, dv_ids.data() + n0, k * 4);
-        dv_pin[dv_base + DV_EXTRA] = m.N;
-        CK(cudaMemcpyAsync(const_cast<int *>(hw.draft_ids) + n0, dv_pin + n0, k * 4, cudaMemcpyHostToDevice, 0));
-        CK(mkl::set_cW_async(dv_pin + dv_base + DV_EXTRA, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N),
-                             cudaMemcpyHostToDevice, 0));
+        dv_pin[dv_base + DV_EXTRA] = (int) dv_ids.size();
+        CK(cudaMemcpyAsync(dv_dev + n0, dv_pin + n0, k * 4, cudaMemcpyHostToDevice, 0));
+        if (cur)
+            CK(mkl::set_cW_async(dv_pin + dv_base + DV_EXTRA, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N),
+                                 cudaMemcpyHostToDevice, 0));
+        if (dv_nw) CK(cudaMemcpyAsync(dv_nw, dv_pin + dv_base + DV_EXTRA, sizeof(int), cudaMemcpyHostToDevice, 0));
         return;
     }
-    CK(cudaMemcpy(const_cast<int *>(hw.draft_ids) + n0, dv_ids.data() + n0, k * 4, cudaMemcpyHostToDevice));
-    m.N = (int) dv_ids.size();
-    CK(mkl::set_cW(&m.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    CK(cudaMemcpy(dv_dev + n0, dv_ids.data() + n0, k * 4, cudaMemcpyHostToDevice));
+    const int rows = (int) dv_ids.size();
+    if (dv_nw) CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
+    if (cur) {
+        m.N = rows;
+        CK(mkl::set_cW(&m.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    }
+}
+
+void MKEngine::Impl::dv_point() {
+    if (dv_in.empty() || (hw.draft_ids == dv_dev && hw.head_d.N == (int) dv_ids.size())) return;
+    hw.draft_ids = dv_dev;
+    hw.head_d.N = (int) dv_ids.size();
+    CK(mkl::set_cW(&hw.draft_ids, sizeof(hw.draft_ids), offsetof(ModelW, draft_ids)));
+    CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
 }
 
 void MKEngine::Impl::dv_reset() {
@@ -123,7 +141,6 @@ void MKEngine::Impl::dv_reset() {
 }
 
 void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp) {
-    if (dv_frozen) return; // (parallel slots: the base list for every sequence)
     dv_reset();
     dv_n = n;
     if (dv_in.empty()) return;
@@ -138,13 +155,18 @@ void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp) {
 }
 
 void MKEngine::Impl::dv_truncate(size_t n) {
-    if (dv_frozen) return; // (parallel slots: the base list for every sequence)
     if (dv_in.empty() || dv_ids.size() <= n) return;
     for (size_t i = n; i < dv_ids.size(); i++) dv_in[dv_ids[i]] = 0;
     for (size_t i = 0; i < n; i++) dv_in[dv_ids[i]] = 1; // a padding duplicate may have been cleared
     dv_ids.resize(n);
-    hw.head_d.N = (int) n;
-    CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    if (dv_nw) {
+        const int rows = (int) n;
+        CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
+    }
+    if (hw.draft_ids == dv_dev) { // (cW's list: as dv_add)
+        hw.head_d.N = (int) n;
+        CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    }
 }
 
 void MKEngine::Impl::wait_device(const char * what, double limit) {
@@ -295,6 +317,7 @@ void MKEngine::Impl::release() noexcept {
     for (auto & l : lanes) { // (a live lane's resources are in Impl's members, the engine's own ones in its Lane)
         ck_slots_free(l.ck);
         if (l.ctl_eg_host) mk_host_free(const_cast<Ctl *>(l.ctl_eg_host));
+        if (l.dv_pin) mk_host_free(l.dv_pin);
     }
     for (auto & p : parked)
         for (char * c : p.second.blob.chunks) mk_host_free(c);
@@ -386,6 +409,7 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only)
 #if MK_MAXD > 8
     if (mode == MODE_DECODE && T > MAXT) set_view_hi();
 #endif
+    dv_point(); // (the draft head drafts from the live sequence's vocabulary: a host compare unless parallel slots switch it)
     void * args[] = {&L};
     ck_wait_restore(); // (cheap no-ops unless a checkpoint copy is pending on ck_st)
     ck_guard_state();
@@ -789,7 +813,7 @@ void MKEngine::Impl::set_penalty(float pres, float freq) {
     // (|value| <= 1e30: freq times a token's count, up to 65535, stays a finite fp32 shift of its logit)
     if (!(std::fabs(pres) <= 1e30f) || !(std::fabs(freq) <= 1e30f))
         throw std::runtime_error("penalties must be finite numbers of at most 1e30");
-    if ((pres != 0.f || freq != 0.f) && !hb.pcnt) {
+    if ((pres != 0.f || freq != 0.f) && !hb.pcnt) { // (a sequence without counts: the load allocates the engine's own)
         // (hb.pcnt only after the kernels' copy: a failed copy leaves both unset, and the next call retries)
         decltype(hb.pcnt) pc = dalloc<unsigned short>(VOCAB, DA_INIT0); // (the first response's counts: these zeros)
         CK(mkl::set_cBs(&pc, sizeof(pc), live_view * sizeof(Bufs) + offsetof(Bufs, pcnt)));
@@ -1614,6 +1638,7 @@ std::vector<float> MKEngine::last_hidden() {
 bool MKEngine::exact() const { return p_->exact; }
 
 std::vector<int> MKEngine::draft_vocab() {
+    p_->dv_point(); // (cW's list: the live sequence's, as its next launch drafts from it)
     const Impl & I = *p_;
     if (I.dv_in.empty()) return {};
     int n = 0;

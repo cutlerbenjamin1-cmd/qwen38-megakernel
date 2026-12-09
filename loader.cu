@@ -1122,6 +1122,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         m.N = (int) ids.size();
         hw.head_d = m;
         hw.draft_ids = did;
+        dv_dev = did; // (the engine's own sequence's list; a parallel slot's has its own, slots_open)
         dv_ids = ids;
         dv_base = (int) ids.size();
         if (const cudaError_t e = mk_host_alloc(reinterpret_cast<void **>(&dv_pin), ((size_t) cap + 1) * 4, cudaHostAllocDefault);
@@ -1299,8 +1300,11 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.dlog = dalloc<float2>((size_t) MAXD * (TOPK_MAX + 1));
         hb.dq = dalloc<float2>((size_t) MAXD * TOPK_MAX);
         hb.cand = dalloc<float2>((size_t) RMAX * TOPK_MAX);
-        hb.logits = nullptr; // 5 MB used by scoring launches only (score_logits): logits_alloc()
-        hb.pcnt = nullptr;   // 0.5 MB for the presence / frequency penalty, allocated by the first set_penalty
+        hb.logits = nullptr; // scoring launches only (score_logits): logits_alloc(); the KV fit check counts it
+        // the presence / frequency penalty's counts (0.5 MB), allocated before the KV fit check reads the free memory: a
+        // penalised request then allocates nothing (one allocated after the cache took the memory fails on a driver
+        // without the CUDA sysmem fallback, Linux, and is read over PCIe with it)
+        hb.pcnt = dalloc<unsigned short>(VOCAB, DA_INIT0);
         hb.bar = dalloc<unsigned>(C1_WORDS); // count word | go word | C1's per-chunk counters, each on its own line
         hb.cnt = dalloc<unsigned>(4);
         hb.ctl = dalloc<Ctl>(1);
@@ -1420,7 +1424,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         size_t fit_b = 0; // (the cache's device bytes, rings included, as its fit check counts them)
         {
             // the fit check: the cache, its MK_KV_WIN rings and what is allocated after them (the prefill scratch, a device
-            // checkpoint) plus MK_VRAM_MARGIN MiB for what loads later (kernels at the first prefill / launch, the driver)
+            // checkpoint, the scoring launches' logits) plus MK_VRAM_MARGIN MiB for what loads later (kernels at the first
+            // prefill / launch, the driver)
             // against the device memory left now: under it, refuse with the -c that fits (MK_VRAM_OVERCOMMIT=1: warn, load)
             size_t ring_b = 0, rc = 0;
             if (kv_win > 0) {
@@ -1439,7 +1444,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             const bool ckd = mkenv::env_int("MK_CK_DEVICE", 0) != 0;
             // (exact checkpoints keep the rings when there are any: ck_pool's ring_bytes_ck > 0, which pf_init's cap reads)
             const size_t scr = pf_scratch_bytes(pf_cap_eff(ex && ring_b > 0, (int) rc), ex);
-            const size_t post = scr + (ckd ? ck_block_bytes() + 16 : 0);
+            const size_t post = scr + (ckd ? ck_block_bytes() + 16 : 0) + LOGITS_BYTES + 16;
             size_t fr = 0, tt = 0;
             CK(cudaDeviceSynchronize());
             CK(cudaMemGetInfo(&fr, &tt));
@@ -1469,7 +1474,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 const std::string fits = cf >= 1024 ? "-c " + std::to_string(cf) + " fits" : "no context fits next to the weights";
                 char msg[1024];
                 snprintf(msg, sizeof msg,
-                         "%.0f MiB of device memory are free for the KV cache of %d positions (%.0f MiB) and the prefill scratch (%.0f MiB): "
+                         "%.0f MiB of device memory are free for the KV cache of %d positions (%.0f MiB) and the prefill scratch and "
+                         "logits (%.0f MiB): "
                          "%.0f MiB short of the %.0f MiB margin for what loads later (MK_VRAM_MARGIN). The CUDA sysmem fallback (Windows, "
                          "WSL2) would put the overflow in system memory (slower decode, varying per process); other drivers fail later. "
                          "%s (MK_VRAM_OVERCOMMIT=1: load anyway)",

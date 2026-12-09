@@ -308,12 +308,12 @@ D', E and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accura
 [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
 Before the cache is allocated, the engine checks it against the free device memory: its bytes, the window rings, the
-prefill scratch and `MK_VRAM_MARGIN` must fit, else the load stops with an
-error naming the `-c` that fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1`
-the load goes on with a warning: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the
-rest in system memory, read over PCIe and much slower, and without the fallback (Linux) the allocation fails with an
-error that names the cache's size, the free memory and what fits. `--agents`' slots have their own check
-(`MK_SLOT_SPILL`).
+prefill scratch, the scoring launches' logits (7.6 MiB) and `MK_VRAM_MARGIN` must fit, else the load stops with an
+error naming the `-c` that fits (the presence / frequency penalty's counts are allocated before the check). A smaller
+`-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1` the load goes on with a warning: a driver with
+the CUDA sysmem fallback (Windows, WSL2) puts the rest in system memory, read over PCIe and much slower, and without
+the fallback (Linux) the allocation fails with an error that names the cache's size, the free memory and what fits.
+`--agents`' slots have their own check (`MK_SLOT_SPILL`).
 
 Each layer's cache and the RoPE table hold 2 x MAXD rows (`KV_PAD`: 16, ~0.6 MB in all; 32 in the deep-pass build)
 past the context: with more than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to
@@ -429,7 +429,8 @@ engine each frame or frame pair is an image (the same M-RoPE positions, so the e
   (`draft_vocab_32k.bin`, open-jet's file, built by `tools/vocab_freq` from local code + docs whose list is not
   recorded; 79-96% of the tokens models emit in measured traffic: 92% on coding-agent replies, 79% on prose), plus the
   tokens of the current sequence that are missing from it, added on the fly (identifiers of pasted code; up to 4,096 rows
-  of them, after which new ones are not added; not with `--agents`, whose parallel slots all draft from the base list).
+  of them, after which new ones are not added; with `--agents` each parallel slot keeps a list of its own, the base list
+  then its own conversation's tokens).
   Verification always uses the full vocabulary, so this affects only the acceptance rate, never the output.
 - **Sampling** keeps the 32 best logits of each verified row; a sampled draft is accepted with probability
   min(1, p / q') and a rejected position resampled from max(0, p - q') ([Correctness](#correctness)), which keeps the
