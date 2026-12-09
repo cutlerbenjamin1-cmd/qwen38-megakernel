@@ -1,8 +1,9 @@
 """Engine host paths that only an error, a side request or a non-default setting reaches, cut out of the sources into a
 small library (a C++ compiler on PATH) with recording stubs for the CUDA calls: ck_pool.cu's ck_alloc (the checkpoint
 slots' memory kind, MK_CK_DEVICE / MK_CK_SLOTS through env_num.h) and ck_issue_restore up to its first copy, host_store.cu's
-sw_need (the side request's copies of the kept sequence), engine.cu's reset (after a prefill cut short) and prefill_host.cu's
-MK_ATTN_S8 reader."""
+sw_need (the side request's copies of the kept sequence) and its store of pinned chunks (blob_put / blob_get, a put the
+budget stops, chunks returned and trimmed), engine.cu's reset (after a prefill cut short) and prefill_host.cu's MK_ATTN_S8
+reader."""
 import ctypes
 import os
 import re
@@ -46,7 +47,8 @@ static std::string LOG;
 static void note(const std::string & s) { LOG += s + " "; }
 typedef int cudaError_t;
 typedef void * cudaEvent_t;
-enum { cudaSuccess = 0, cudaErrorMemoryAllocation = 2, cudaHostAllocMapped = 2, cudaEventDisableTiming = 2, cudaMemcpyHostToDevice = 1 };
+enum { cudaSuccess = 0, cudaErrorMemoryAllocation = 2, cudaHostAllocDefault = 0, cudaHostAllocMapped = 2, cudaEventDisableTiming = 2,
+       cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2 };
 #define CK(x) (void) (x)
 static int host_left = INT_MAX; // (pinned allocations that succeed before one fails)
 static cudaError_t mk_host_alloc(void ** p, size_t n, unsigned) {
@@ -71,6 +73,16 @@ static cudaError_t cudaMemcpy(void *, const void *, size_t, int) {
     note("memcpy");
     return cudaSuccess;
 }
+// ("device" memory is host memory here: an async copy is a memcpy, noted with its direction and size)
+static cudaError_t cudaMemcpyAsync(void * d, const void * s, size_t n, int kind, int) {
+    memcpy(d, s, n);
+    note((kind == cudaMemcpyDeviceToHost ? "d2h " : "h2d ") + std::to_string(n));
+    return cudaSuccess;
+}
+static cudaError_t mk_host_free(void * p) noexcept {
+    free(p);
+    return cudaSuccess;
+}
 constexpr int MAXD = 8, D = 64, H_RING = 16, NVH = 2;
 struct Ctl { int n, tok[MAXD]; };
 struct MKEngine { struct Impl {
@@ -82,7 +94,15 @@ struct MKEngine { struct Impl {
         cudaEvent_t ev = nullptr;
         bool ring_ok = false;
     };
-    struct Blob { size_t used = 0; };
+@BLOB@
+    size_t hs_chunk = 64, hs_budget = 0, hs_alloc = 0;
+    std::vector<char *> hs_free;
+    char * hs_take();
+    char * hs_new();
+    void hs_release(Blob & b);
+    void hs_trim();
+    bool blob_put(Blob & b, const void * src, size_t n, bool host);
+    void blob_get(const Blob & b);
     static constexpr size_t CK_NS = 64, CK_NC = 16, CK_NH = 8;
     static constexpr int SW_BLK = 1024;
     std::vector<CkSlot> ck;
@@ -120,8 +140,8 @@ struct MKEngine { struct Impl {
 }; };
 @ALLOC@
 @RESTORE@
-@SWNEED@
 @RESET@
+@STORE@
 void MKEngine::Impl::s8_read() {
 @S8@
 }
@@ -171,6 +191,27 @@ EXPORT void mkt_reset() {
     I.reset();
 }
 EXPORT int mkt_after_reset() { return I.kv_top == 0 && I.ck_rs_slot == -1; }
+// a host store of chunks of `chunk` bytes, `budget` of them at most, and an empty blob
+static MKEngine::Impl::Blob B;
+EXPORT void mkt_store(int chunk, int budget) {
+    I = MKEngine::Impl{};
+    I.hs_chunk = (size_t) chunk, I.hs_budget = (size_t) chunk * budget;
+    host_left = INT_MAX;
+    B = MKEngine::Impl::Blob{};
+    LOG.clear();
+}
+EXPORT int mkt_put(const void * src, int n, int host) { return I.blob_put(B, src, (size_t) n, host != 0); }
+EXPORT void mkt_get() { I.blob_get(B); }
+EXPORT void mkt_release() { I.hs_release(B); }
+EXPORT void mkt_budget(int chunks) {
+    I.hs_budget = I.hs_chunk * chunks;
+    I.hs_trim();
+}
+// chunks and items of the blob, its bytes, the store's allocated bytes and free chunks
+EXPORT void mkt_blob(long long * out) {
+    out[0] = (long long) B.chunks.size(), out[1] = (long long) B.items.size(), out[2] = (long long) B.used;
+    out[3] = (long long) I.hs_alloc, out[4] = (long long) I.hs_free.size();
+}
 // prefill_host.cu's MK_ATTN_S8 reader: the value taken (-1: refused, the message in err)
 EXPORT int mkt_s8(char * err, int cap) {
     I = MKEngine::Impl{};
@@ -209,12 +250,21 @@ def _tu():
     store = (ROOT / "host_store.cu").read_text(encoding="utf-8")
     eng = (ROOT / "engine.cu").read_text(encoding="utf-8")
     pre = (ROOT / "prefill_host.cu").read_text(encoding="utf-8")
+    impl = (ROOT / "engine_impl.h").read_text(encoding="utf-8")
+    blob = re.search(r"^( *)struct Blob \{\n.*?^\1\};", impl, re.M | re.S)
+    if blob is None:
+        raise LookupError("engine_impl.h: no struct Blob: the source changed, update tests/test_engine_host.py")
+    store = "\n".join(_cut(store, head, "host_store.cu") for head in (
+        "char * MKEngine::Impl::hs_take() {", "char * MKEngine::Impl::hs_new() {", "void MKEngine::Impl::hs_release(Blob & b) {",
+        "void MKEngine::Impl::hs_trim() {", "bool MKEngine::Impl::blob_put(Blob & b, const void * src, size_t n, bool host) {",
+        "void MKEngine::Impl::blob_get(const Blob & b) {", "void MKEngine::Impl::sw_need(int X, bool rings_all) {"))
     alloc = _cut(pool, "void MKEngine::Impl::ck_alloc() {", "ck_pool.cu", upto="    pin_max = ")
     alloc = alloc[:alloc.rindex("\n    pin_max = ")] + "\n}"  # (the slots: the loop and what comes before it)
     return (TU.replace("@ENVNUM@", (ROOT / "env_num.h").read_text(encoding="utf-8"))
+            .replace("@BLOB@", blob.group(0))
             .replace("@ALLOC@", alloc)
             .replace("@RESTORE@", _cut(pool, "void MKEngine::Impl::ck_issue_restore() {", "ck_pool.cu", upto="    ring_snap_guard();"))
-            .replace("@SWNEED@", _cut(store, "void MKEngine::Impl::sw_need(int X, bool rings_all) {", "host_store.cu"))
+            .replace("@STORE@", store)
             .replace("@RESET@", _cut(eng, "void MKEngine::Impl::reset() {", "engine.cu"))
             .replace("@S8@", _cut(pre, '    if (const auto e = mkenv::opt_int("MK_ATTN_S8")) {', "prefill_host.cu")))
 
@@ -318,6 +368,48 @@ class EngineHost(unittest.TestCase):
         self.L.mkt_side(1, 5000, 2048, 0, 0)
         self.L.mkt_restore(0)  # (a slot without rings: nothing to save)
         self.assertEqual(self.log(), ["ring_snap_guard"])
+
+    # ---- the host store ----
+    def blob(self):
+        out = (ctypes.c_longlong * 5)()
+        self.L.mkt_blob(out)
+        return dict(zip(("chunks", "items", "used", "alloc", "free"), list(out)))
+
+    def test_a_blob_gives_back_every_item_across_chunk_boundaries(self):
+        # device and host items of sizes around the 64-byte chunk, put in order and read back after their sources changed
+        self.L.mkt_store(64, 100)
+        sizes, hosts = (10, 100, 64, 1, 200, 63, 65), (0, 1, 0, 1, 0, 0, 1)
+        bufs = [(ctypes.c_ubyte * n)(*[(7 * i + n) & 0xff for i in range(n)]) for n in sizes]
+        want = [bytes(b) for b in bufs]
+        for b, n, h in zip(bufs, sizes, hosts):
+            self.assertEqual(self.L.mkt_put(b, n, h), 1)
+        st = self.blob()
+        self.assertEqual((st["items"], st["used"], st["chunks"]), (7, sum(sizes), -(-sum(sizes) // 64)))
+        self.assertEqual(sum(int(x) for x in self.log()[1::2]), sum(n for n, h in zip(sizes, hosts) if not h))  # (d2h bytes)
+        for b in bufs:
+            ctypes.memset(b, 0, len(b))
+        self.L.mkt_get()
+        self.assertEqual([bytes(b) for b in bufs], want)
+        # (the device items come back by async copies on stream 0, one per chunk piece)
+        calls = self.log()
+        self.assertEqual(set(calls[0::2]), {"h2d"})
+        self.assertEqual(sum(int(x) for x in calls[1::2]), sum(n for n, h in zip(sizes, hosts) if not h))
+
+    def test_a_put_the_budget_stops_keeps_its_chunks_with_the_blob(self):
+        # 3 chunks of 64 bytes: a 100-byte item fits, the second stops in the third chunk; its partial item and the chunks
+        # stay with the blob (sw_ck_take rolls the item back; hs_release returns the chunks)
+        self.L.mkt_store(64, 3)
+        a, b = (ctypes.c_ubyte * 100)(), (ctypes.c_ubyte * 100)()
+        self.assertEqual(self.L.mkt_put(a, 100, 1), 1)
+        self.assertEqual(self.L.mkt_put(b, 100, 1), 0)
+        self.assertEqual(self.blob(), {"chunks": 3, "items": 2, "used": 192, "alloc": 192, "free": 0})
+        self.L.mkt_release()
+        self.assertEqual(self.blob(), {"chunks": 0, "items": 0, "used": 0, "alloc": 192, "free": 3})
+        self.assertEqual(self.L.mkt_put(a, 100, 1), 1)  # (the free chunks first: nothing allocated)
+        self.assertEqual(self.blob()["alloc"], 192)
+        self.L.mkt_release()
+        self.L.mkt_budget(1)  # (a budget cut frees the chunks above it)
+        self.assertEqual(self.blob()["alloc"], 64)
 
     # ---- reset ----
     def test_reset_waits_for_a_failed_prefills_copies_before_it_clears_the_state(self):
