@@ -52,14 +52,17 @@ std::string exc_what() {
 }
 
 // libllama's log during mk_new's vocabulary load: warnings and errors as they come; the rest (the GGUF's keys and token
-// lists, ~110 lines) with MK_VERBOSE only, or after a failed load
+// lists, ~110 lines) with MK_VERBOSE only, or after a failed load (the load runs on a thread of its own: m orders it
+// against any ggml log line of the engine's load meanwhile)
 struct VocabLog {
+    std::mutex m;
     std::string held;
     ggml_log_level last = GGML_LOG_LEVEL_INFO;
 };
 
 void vocab_log(ggml_log_level level, const char * text, void * ud) {
     VocabLog & v = *static_cast<VocabLog *>(ud);
+    std::lock_guard<std::mutex> lk(v.m);
     if (level == GGML_LOG_LEVEL_CONT) level = v.last;
     else v.last = level;
     if (level >= GGML_LOG_LEVEL_WARN || mk_verbose()) {
@@ -320,20 +323,36 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
     Handle * h = nullptr;
     VocabLog vlog; // (outside the try: a load that throws shows what it logged too)
     try {
+        h = new Handle;
         {
             struct Restore {
                 ~Restore() { llama_log_set(nullptr, nullptr); } // (libllama's default logger after the load)
             } restore;
+            // the tokenizer (libllama, vocab only) loads on a thread next to the engine, as the CLI's (MK_VOCAB_SERIAL=1:
+            // before it); the thread ends before the logger goes back or the engine's error leaves (vj before restore)
+            struct VJoin {
+                std::thread t;
+                ~VJoin() {
+                    if (t.joinable()) t.join();
+                }
+            } vj;
             llama_log_set(vocab_log, &vlog);
-            llama_backend_init();
-            llama_model_params mp = llama_model_default_params();
-            mp.vocab_only = true;
-            h = new Handle;
-            h->lm = llama_model_load_from_file(model, mp);
+            auto load_vocab = [h, model] {
+                llama_backend_init();
+                llama_model_params mp = llama_model_default_params();
+                mp.vocab_only = true;
+                h->lm = llama_model_load_from_file(model, mp);
+            };
+            if (mkenv::env_int("MK_VOCAB_SERIAL", 0) != 0) {
+                load_vocab();
+                if (!h->lm) throw std::runtime_error("failed to load the vocabulary");
+            } else {
+                vj.t = std::thread(load_vocab);
+            }
+            h->eng = new MKEngine(model, ctx, n_draft, draft_vocab ? draft_vocab : "", kv_mode, mtp ? mtp : "");
         }
         if (!h->lm) throw std::runtime_error("failed to load the vocabulary");
         h->vocab = llama_model_get_vocab(h->lm);
-        h->eng = new MKEngine(model, ctx, n_draft, draft_vocab ? draft_vocab : "", kv_mode, mtp ? mtp : "");
         // keep-warm (MK_KEEP_WARM_S seconds, default 120; 0 = off): armed by mk_keep_warm only
         const char * ks = getenv("MK_KEEP_WARM_S");
         const double sec = mkenv::env_num("MK_KEEP_WARM_S", 120.0);

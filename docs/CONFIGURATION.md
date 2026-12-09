@@ -469,7 +469,7 @@ without).
 |---|---|---|---|---|
 | `MK_LOAD_IO` | `8` | read-ahead threads over the GGUF, at most 3 GiB ahead (`0`: off) | same | served |
 | `MK_LOAD_PINBG` | `1` | `0`: token_embd's pinned host table allocated in turn instead of on a helper thread (the helper's pin may hold up the loading thread's device allocations) | same | earlier path |
-| `MK_VOCAB_SERIAL` | `0` | CLI: `1` loads the tokenizer before the engine instead of next to it | - | debug |
+| `MK_VOCAB_SERIAL` | `0` | CLI and server (C API `mk_new`): `1` loads the tokenizer before the engine instead of next to it | - | debug |
 | `MK_VERBOSE` | unset (the CLI: on) | set, and not `0`: the load's details on stderr (its steps and times, the weight layouts, the KV fit, libllama's vocabulary log) and the other engine notes; otherwise its warnings, errors, the KV cache line and a load summary (`[mk] loaded in 5.3 s: weights 16.82 GB on the GPU, 82 SMs`). The server's `-v` sets it | - | option |
 | `MK_STATE_WARM_MS` | `1000` | CLI `--state-dir`: GPU warm-up in ms before decoding from a restored state file (`0`: off). Decode right after a 38k restore: 117 / 166 tok/s without, 168 / 168 with | same | served |
 
