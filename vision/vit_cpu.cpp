@@ -37,6 +37,7 @@
 // 64-bit file offsets (the CRT's off_t is 32-bit); after every include, so no header sees these
 #define off_t long long
 #define fseeko _fseeki64
+#define ftello _ftelli64
 #endif
 
 namespace mkv {
@@ -552,7 +553,7 @@ namespace {
 struct GG {
     gguf_context * g = nullptr;
     FILE * f = nullptr;
-    size_t data = 0;
+    size_t data = 0, size = 0; // (the data section's offset, the file's size)
     ~GG() {
         if (g) gguf_free(g);
         if (f) fclose(f);
@@ -587,9 +588,13 @@ struct GG {
         const ggml_type type = gguf_get_tensor_type(g, t);
         const size_t nbytes = gguf_get_tensor_size(g, t);
         const size_t bs = ggml_blck_size(type), ts = ggml_type_size(type);
-        const size_t n = nbytes / ts * bs;
+        const size_t n = nbytes / ts * bs, off = gguf_get_tensor_offset(g, t);
+        // (its extent in the file first: ggml's reader does not check it, and a size the file does not hold is not
+        // allocated)
+        if (data > size || off > size - data || nbytes > size - data - off)
+            throw std::runtime_error("mmproj: tensor " + name + " lies past the end of the file");
         std::vector<uint8_t> raw(nbytes);
-        if (fseeko(f, (off_t) (data + gguf_get_tensor_offset(g, t)), SEEK_SET) != 0 || fread(raw.data(), 1, nbytes, f) != nbytes)
+        if (fseeko(f, (off_t) (data + off), SEEK_SET) != 0 || fread(raw.data(), 1, nbytes, f) != nbytes)
             throw std::runtime_error("mmproj: cannot read " + name);
         std::vector<float> v(n);
         if (type == GGML_TYPE_F32) memcpy(v.data(), raw.data(), n * sizeof(float));
@@ -620,6 +625,9 @@ Vit::Vit(const std::string & mmproj, const Params & prm) {
     gg.f = ggml_fopen(mmproj.c_str(), "rb"); // (a UTF-8 path on Windows too, as gguf_init_from_file reads it)
     if (!gg.f) throw std::runtime_error("vit: cannot open " + mmproj);
     gg.data = gguf_get_data_offset(gg.g);
+    const off_t end = fseeko(gg.f, 0, SEEK_END) == 0 ? ftello(gg.f) : -1;
+    if (end < 0) throw std::runtime_error("vit: cannot read " + mmproj);
+    gg.size = (size_t) end;
     {
         const int64_t k = gg.typed("clip.projector_type", GGUF_TYPE_STRING);
         if (k < 0 || std::string(gguf_get_val_str(gg.g, k)) != "qwen3vl_merger")

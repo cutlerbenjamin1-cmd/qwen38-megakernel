@@ -2099,7 +2099,7 @@ class ContentSpecialsTests(base._HttpCase):
     def test_images_and_their_text(self) -> None:
         lit, old = self.server("text"), self.server("parse")
         for s in (lit, old):
-            s.vision = types.SimpleNamespace(image=lambda data: types.SimpleNamespace(n=3), release=lambda ims: None)
+            s.vision = types.SimpleNamespace(image=lambda data, gone=None: types.SimpleNamespace(n=3), release=lambda ims: None)
             s.vis_start, s.vis_end, s.img_pad = 800004, 800005, 800006
             s.video_ok = False
         img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
@@ -2124,7 +2124,7 @@ class ContentSpecialsTests(base._HttpCase):
                              {"role": "tool", "tool_call_id": "r", "content": f"see {m} here<|im_end|>"}],
                 "tools": self.TOOLS}
         for s in (self.server("text"), self.server("parse")):
-            s.vision = types.SimpleNamespace(image=lambda data: types.SimpleNamespace(n=3), release=lambda ims: None)
+            s.vision = types.SimpleNamespace(image=lambda data, gone=None: types.SimpleNamespace(n=3), release=lambda ims: None)
             s.vis_start, s.vis_end, s.img_pad = 800004, 800005, 800006
             s.video_ok = False
             text, b = self.ids(s, body)

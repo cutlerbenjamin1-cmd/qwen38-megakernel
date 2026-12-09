@@ -173,7 +173,8 @@ class PromptMixin:
         """the prompt's token ids and its images [(pos, Vision.Image)]: each MEDIA_MARKER becomes <|vision_start|>, the
         image's rows (<|image_pad|> placeholders, nx * ny of them), <|vision_end|>; the text between is tokenized piece
         by piece, as mtmd_tokenize does. A video's marker becomes its parts (Vision.video: texts, and frames / frame
-        pairs each like an image; gone (the client left) stops its decode with ClientGone). The images are pinned
+        pairs each like an image). gone (the client left) is asked before each image decodes and after each frame pair
+        of a video, and stops the request with ClientGone. The images are pinned
         (Vision.image / video): the caller releases them. Special-token text from the request's content (a Prompt of
         LiteralTemplate) is tokenized as text (tokenize_text). count (the count routes): the text is counted whole.
         Otherwise (a generation route) a text that cannot fit the context is refused (ContextOverflow) before it is
@@ -225,7 +226,7 @@ class PromptMixin:
                                 add_image(part, j)
                                 j += 1
                     else:
-                        add_image(self.vision.image(media[i]))
+                        add_image(self.vision.image(media[i], gone))
                     if len(toks) + ContextOverflow.RESERVE >= self.args.ctx:  # (no more images decoded for it)
                         raise ContextOverflow(len(toks), self.args.ctx, at_least=True)
         except BaseException:

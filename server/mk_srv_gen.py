@@ -109,8 +109,8 @@ class GenerateMixin:
         text, thinking, media = self.render(body)
         try:
             toks, images = self.tokenize_prompt(text, media, gone)
-        except ClientGone:  # (Vision.video: between its frame pairs)
-            log(f"#{self.rid} the client disconnected during the video decode")
+        except ClientGone:  # (Vision.image before a decode, Vision.video between its frame pairs)
+            log(f"#{self.rid} the client disconnected while its images / video decoded")
             raise
         replied = False
         try:

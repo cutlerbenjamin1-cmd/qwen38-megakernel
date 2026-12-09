@@ -58,7 +58,7 @@ endif
 vision/vit_cpu.o: vision/vit_cpu.cpp vision/vit_cpu.h
 	g++ -O3 -std=c++17 -fPIC -march=x86-64-v3 -mtune=znver3 -ffp-contract=off -pthread $(VISION_INC) -c $< -o $@
 
-libqwen38vision.so: vision/mk_vision.cpp vision/mk_vision.h $(VIT_OBJ)
+libqwen38vision.so: vision/mk_vision.cpp vision/mk_vision.h vision/decode_limits.h $(VIT_OBJ)
 	g++ -O2 -std=c++17 -shared -fPIC -pthread $(VIT_DEF) $(VISION_INC) vision/mk_vision.cpp $(VIT_OBJ) $(VISION_LIBS) -o $@
 
 tools/mkv_cli: vision/mkv_cli.cpp vision/mk_vision.h libqwen38vision.so

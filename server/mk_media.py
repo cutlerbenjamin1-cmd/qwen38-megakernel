@@ -111,12 +111,15 @@ class Vision:
         self.video_cache_max = max(0, video_cache)
         self.cache_bytes, self.video_cache_bytes = max(0, cache_mb) << 20, max(0, video_cache_mb) << 20
 
-    def image(self, data):
+    def image(self, data, gone=None):
         """the Image of these file bytes (decoded and preprocessed; encoded lazily by rows()), pinned: the caller
-        releases it (release) when its request is done"""
+        releases it (release) when its request is done. gone (() -> bool: the client left) is asked before a decode,
+        and stops it with ClientGone"""
         key = hashlib.sha256(data).hexdigest()
         im = self.cache.pop(key, None)
         if im is None:
+            if gone is not None and gone():
+                raise ClientGone()
             h = self.L.mkv_image_load(self.ctx, data, len(data))
             if not h:
                 raise BadRequest(f"image: {self.L.mkv_last_error().decode(errors='replace')}")
@@ -469,7 +472,7 @@ class VideoDecoder:
                 th.join(5)
                 if not th.is_alive():
                     p.stderr.close()
-            if killed.is_set():
+            if killed.is_set() and p.returncode != 0:  # (exit code 0: ffmpeg had ended as the timer fired)
                 raise BadRequest(f"video: decoding took over {timeout} s")
             big = re.search(r"Picture size (\d+)x(\d+) exceeds specified max pixel count", err.decode(errors="replace"))
             if big:  # (-max_pixels: ffmpeg did not decode a frame, also after others of a smaller size)

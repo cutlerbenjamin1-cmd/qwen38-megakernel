@@ -1,8 +1,11 @@
 // Checks of the vision library's C API (mk_vision.h) on the CPU, with a tiny qwen3vl_merger tower that the test writes
 // itself (no model files, no GPU; the cpu backend, so x86-64 with AVX2 + FMA): images and frames refused from their
-// size before any decode (MK_IMAGE_MAX_PIXELS, an aspect ratio over 200), sizes at the limits accepted, a lone video
-// frame encoded as the still image of its pixels, frame pairs, rows independent of the thread count, the default thread
-// count from the CPUs the process may run on (Linux). Prints one line per check and a hash of each encode's rows.
+// size before any decode (MK_IMAGE_MAX_PIXELS, an aspect ratio over 200), sizes at the limits accepted, files past the
+// decoder's limits refused (decode_limits.h: a JPEG of too many scans, a GIF whose LZW data expands past its frame, a
+// PNG that inflates past its header's size) beside valid ones, an mmproj whose tensors lie past its end refused before
+// they are allocated, a lone video frame encoded as the still image of its pixels, frame pairs, rows independent of the
+// thread count, the default thread count from the CPUs the process may run on (Linux). Prints one line per check and a
+// hash of each encode's rows.
 // Build (after `make vision`, with the same llama.cpp), from the repo root, as one line:
 //   g++ -O2 -std=c++17 -Ivision -I$LLAMA/ggml/include vision/mkv_test.cpp -L. -lqwen38vision -Wl,-rpath,'$ORIGIN/..'
 //       -L$LLAMA/build/bin -lggml-base -Wl,-rpath,$LLAMA/build/bin -o tools/mkv_test
@@ -40,10 +43,12 @@ float urand() { // (-1, 1)
 }
 
 // the tiny tower: 2 heads of 72 (D 144), 2 blocks, FF 96, a 4 x 4 position grid, rows of 32; F32 tensors, random.
-// odd: "deepstack" adds a deepstack layer's tensor (without the key that names it), "audio" an audio encoder's key
+// odd: "deepstack" adds a deepstack layer's tensor (without the key that names it), "audio" an audio encoder's key,
+// "huge" writes the header alone (no tensor data), with a v.patch_embd.weight of 512 MiB
 bool write_tower(const std::string & path, const std::string & odd = "") {
     const int D = 144, FF = 96, nL = 2, out = 32, S = 4;
-    ggml_init_params ip = {64u << 20, nullptr, false};
+    const bool meta = odd == "huge";
+    ggml_init_params ip = {meta ? 1u << 20 : 64u << 20, nullptr, meta};
     ggml_context * ctx = ggml_init(ip);
     if (!ctx) return false;
     gguf_context * g = gguf_init_empty();
@@ -66,10 +71,10 @@ bool write_tower(const std::string & path, const std::string & odd = "") {
         ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
         ggml_set_name(t, name.c_str());
         float * v = static_cast<float *>(t->data);
-        for (int64_t i = 0; i < n; i++) v[i] = offset + scale * urand();
+        for (int64_t i = 0; !meta && i < n; i++) v[i] = offset + scale * urand();
         gguf_add_tensor(g, t);
     };
-    add("v.patch_embd.weight", (int64_t) D * 768, 0.03f);
+    add("v.patch_embd.weight", meta ? (int64_t) 1 << 27 : (int64_t) D * 768, 0.03f);
     add("v.patch_embd.weight.1", (int64_t) D * 768, 0.03f);
     add("v.patch_embd.bias", D, 0.1f);
     add("v.position_embd.weight", (int64_t) S * S * D, 0.5f);
@@ -86,7 +91,7 @@ bool write_tower(const std::string & path, const std::string & odd = "") {
     add("mm.0.weight", (int64_t) 4 * D * 4 * D, 0.04f), add("mm.0.bias", 4 * D, 0.1f);
     add("mm.2.weight", (int64_t) out * 4 * D, 0.05f), add("mm.2.bias", out, 0.1f);
     if (odd == "deepstack") add("v.deepstack.0.fc1.weight", (int64_t) 4 * D * 4 * D, 0.04f);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = gguf_write_to_file(g, path.c_str(), meta);
     gguf_free(g);
     ggml_free(ctx);
     return ok;
@@ -128,6 +133,134 @@ std::vector<unsigned char> bmp(int w, int h, const std::vector<unsigned char> & 
 }
 
 std::string size_str(int w, int h) { return std::to_string(w) + " x " + std::to_string(h); }
+
+void be16(std::vector<unsigned char> & b, int v) {
+    b.push_back((unsigned char) (v >> 8));
+    b.push_back((unsigned char) v);
+}
+
+// a progressive JPEG of w x h pixels and comps components whose scans (DC first, every component) carry no data
+std::vector<unsigned char> jpeg_scans(int w, int h, int comps, int scans) {
+    std::vector<unsigned char> b = {0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0};
+    b.insert(b.end(), 64, 1);
+    b.insert(b.end(), {0xFF, 0xC2});
+    be16(b, 8 + 3 * comps);
+    b.push_back(8);
+    be16(b, h);
+    be16(b, w);
+    b.push_back((unsigned char) comps);
+    for (int c = 0; c < comps; c++) b.insert(b.end(), {(unsigned char) (c + 1), 0x11, 0});
+    b.insert(b.end(), {0xFF, 0xC4, 0, 38}); // (DC and AC table 0: one code of one bit, for symbol 0)
+    for (int t : {0x00, 0x10}) {
+        b.insert(b.end(), {(unsigned char) t, 1});
+        b.insert(b.end(), 15, 0);
+        b.push_back(0);
+    }
+    for (int s = 0; s < scans; s++) {
+        b.insert(b.end(), {0xFF, 0xDA});
+        be16(b, 6 + 2 * comps);
+        b.push_back((unsigned char) comps);
+        for (int c = 0; c < comps; c++) b.insert(b.end(), {(unsigned char) (c + 1), 0});
+        b.insert(b.end(), {0, 0, 0});
+    }
+    b.insert(b.end(), {0xFF, 0xD9});
+    return b;
+}
+
+// bits least significant first (GIF's LZW codes, deflate's fields); huff: a Huffman code, most significant bit first
+struct Bits {
+    std::vector<unsigned char> b;
+    uint32_t acc = 0;
+    int n = 0;
+    void put(uint32_t v, int k) {
+        acc |= v << n;
+        for (n += k; n >= 8; n -= 8, acc >>= 8) b.push_back((unsigned char) acc);
+    }
+    void huff(uint32_t code, int k) {
+        for (int i = k - 1; i >= 0; i--) put((code >> i) & 1, 1);
+    }
+    std::vector<unsigned char> done() {
+        if (n) b.push_back((unsigned char) acc);
+        return b;
+    }
+};
+
+// a GIF of w x h pixels, 4 colours, LZW of minimum code size 2. bomb: after each clear code, every code is the string
+// the decoder makes next (2, 3, ... pixels), then the longest one until the table is full (each code costs its whole
+// string), for at least `bytes` of data; else the pixels (x + y) % 4, a clear code before every two (a valid stream)
+std::vector<unsigned char> gif(int w, int h, bool bomb, size_t bytes = 0) {
+    Bits d;
+    int size = 3;
+    if (bomb) {
+        while (d.b.size() < bytes) {
+            d.put(4, size);
+            size = 3;
+            d.put(0, size);
+            for (int avail = 6; avail < 8192;) {
+                d.put((uint32_t) std::min(avail, 4095), size);
+                if ((++avail & ((1 << size) - 1)) == 0 && avail <= 0x0FFF) size++;
+            }
+        }
+    } else {
+        for (int i = 0; i < w * h; i++) {
+            if (i % 2 == 0) d.put(4, 3);
+            d.put((uint32_t) ((i % w + i / w) % 4), 3);
+        }
+    }
+    d.put(5, size);
+    const std::vector<unsigned char> lzw = d.done();
+    std::vector<unsigned char> b = {'G', 'I', 'F', '8', '9', 'a', (unsigned char) w, (unsigned char) (w >> 8), (unsigned char) h,
+                                    (unsigned char) (h >> 8), 0x81, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 255, 0};
+    b.insert(b.end(), {0x2C, 0, 0, 0, 0, (unsigned char) w, (unsigned char) (w >> 8), (unsigned char) h, (unsigned char) (h >> 8), 0, 2});
+    for (size_t i = 0; i < lzw.size(); i += 255) {
+        const size_t k = std::min<size_t>(255, lzw.size() - i);
+        b.push_back((unsigned char) k);
+        b.insert(b.end(), lzw.begin() + (long) i, lzw.begin() + (long) (i + k));
+    }
+    b.insert(b.end(), {0, 0x3B});
+    return b;
+}
+
+// an RGB8 PNG of w x h pixels; zeros > 0: its zlib stream inflates to that many zero bytes (one fixed-Huffman block:
+// a literal 0, then copies of 258 bytes at distance 1), whatever the header's size; else the pixels in a stored block
+std::vector<unsigned char> png(int w, int h, size_t zeros = 0) {
+    std::vector<unsigned char> z = {0x78, 0x01};
+    if (zeros) {
+        Bits d;
+        d.put(1, 1);
+        d.put(1, 2);
+        d.huff(0x30, 8);
+        for (size_t k = 1; k < zeros; k += 258) d.huff(0xC5, 8), d.huff(0, 5);
+        d.huff(0, 7);
+        const std::vector<unsigned char> s = d.done();
+        z.insert(z.end(), s.begin(), s.end());
+    } else {
+        const std::vector<unsigned char> px = pixels(w, h, 3);
+        std::vector<unsigned char> raw;
+        for (int y = 0; y < h; y++) {
+            raw.push_back(0);
+            raw.insert(raw.end(), px.begin() + (long) y * w * 3, px.begin() + (long) (y + 1) * w * 3);
+        }
+        const size_t n = raw.size(); // (under 65,536 bytes: one stored block)
+        z.insert(z.end(), {1, (unsigned char) n, (unsigned char) (n >> 8), (unsigned char) ~n, (unsigned char) (~n >> 8)});
+        z.insert(z.end(), raw.begin(), raw.end());
+    }
+    std::vector<unsigned char> b = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    auto chunk = [&](const char * t, const std::vector<unsigned char> & d) { // (stb_image does not check the CRCs)
+        for (int s : {24, 16, 8, 0}) b.push_back((unsigned char) (d.size() >> s));
+        b.insert(b.end(), t, t + 4);
+        b.insert(b.end(), d.begin(), d.end());
+        b.insert(b.end(), 4, 0);
+    };
+    std::vector<unsigned char> ihdr;
+    for (int v : {w, h})
+        for (int s : {24, 16, 8, 0}) ihdr.push_back((unsigned char) (v >> s));
+    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
+    chunk("IHDR", ihdr);
+    chunk("IDAT", z);
+    chunk("IEND", {});
+    return b;
+}
 
 uint64_t fnv(const float * p, size_t n) {
     uint64_t h = 1469598103934665603ull;
@@ -184,6 +317,14 @@ int main(int argc, char ** argv) {
         mkv_free(c2);
         remove(t2.c_str());
     }
+    { // (a header declaring tensors the file does not hold: refused before they are allocated)
+        const std::string t2 = tower + ".huge";
+        mkv_ctx * c2 = write_tower(t2, "huge") ? mkv_new(t2.c_str(), "", p) : nullptr;
+        check(!c2 && strstr(mkv_last_error(), "past the end of the file"),
+              std::string("an mmproj declaring 512 MiB it does not hold is refused (") + mkv_last_error() + ")");
+        mkv_free(c2);
+        remove(t2.c_str());
+    }
 
     // refused from the header alone (no pixel data in these files): over 200:1, either side
     for (auto wh : {std::pair<int, int>{1, 201}, {201, 1}, {3, 601}, {1, 100000}, {100000, 7}}) {
@@ -193,6 +334,24 @@ int main(int argc, char ** argv) {
     {
         const std::vector<unsigned char> b = bmp(20000, 20000, {});
         check(refused(mkv_image_load(c, b.data(), b.size()), "MK_IMAGE_MAX_PIXELS"), "image 20000 x 20000 refused (MK_IMAGE_MAX_PIXELS)");
+    }
+    // the decoder's limits: files whose decode costs more than their size allows are refused, before or while they
+    // decode (each in milliseconds); valid files beside them decode
+    {
+        std::vector<unsigned char> b = jpeg_scans(8192, 8192, 3, 101);
+        check(refused(mkv_image_load(c, b.data(), b.size()), "more than 100 scans"), "JPEG 8192 x 8192 of 101 empty scans refused");
+        b = jpeg_scans(256, 256, 3, 100);
+        check(rows_of(c, mkv_image_load(c, b.data(), b.size())).size() == 64 * 32, "JPEG 256 x 256 of 100 scans decoded");
+        b = gif(16, 16, true, 11000);
+        check(refused(mkv_image_load(c, b.data(), b.size()), "LZW data"), "GIF 16 x 16 whose LZW codes expand to ~25M pixels refused (" +
+                                                                          std::to_string(b.size()) + " bytes)");
+        b = gif(37, 23, false);
+        check(rows_of(c, mkv_image_load(c, b.data(), b.size())).size() > 0, "GIF 37 x 23 decoded");
+        b = png(1, 1, 24u << 20);
+        check(refused(mkv_image_load(c, b.data(), b.size()), "expands past"),
+              "PNG 1 x 1 inflating to 24 MiB refused (" + std::to_string(b.size()) + " bytes)");
+        b = png(37, 23);
+        check(rows_of(c, mkv_image_load(c, b.data(), b.size())).size() > 0, "PNG 37 x 23 decoded");
     }
     // at the limit: decoded and encoded
     for (auto wh : {std::pair<int, int>{1, 200}, {200, 1}, {3, 600}, {600, 3}}) {

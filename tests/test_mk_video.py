@@ -257,6 +257,21 @@ class VideoDecoderTests(unittest.TestCase):
         self.assertEqual((out, proc.killed), ({"error": "video: decoding took over 0.2 s"}, True))
         self.assertFalse(os.path.exists(os.path.dirname(cmds[0][cmds[0].index("-i") + 1])))  # (the clip's copy is gone)
 
+    def test_a_decode_that_ends_as_its_time_limit_fires_is_no_timeout(self) -> None:
+        class FiresAtOnce:  # (the timer fires as ffmpeg ends: its kill finds the process gone, whose exit code stays 0)
+            def __init__(self, interval, fn):
+                self.fn = fn
+
+            def start(self):
+                self.fn()
+
+            def cancel(self):
+                pass
+        proc = _FakeProc(_ppm(4, 2, 1) + _ppm(4, 2, 2))
+        with mock.patch("threading.Timer", FiresAtOnce):
+            out, _ = self._frames(proc)
+        self.assertEqual(([(w, h, d[0]) for w, h, d in out], proc.killed), ([(4, 2, 1), (4, 2, 2)], True))
+
     def test_ffmpegs_errors_name_no_server_path(self) -> None:
         mk = self.mk
 
