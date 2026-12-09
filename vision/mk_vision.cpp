@@ -39,9 +39,9 @@
 // channels) with PNG, JPEG, GIF and BMP only; its TGA / HDR / PIC loaders have unfixed bugs (GHSL-2023-147 / -149).
 // GIF: the first frame only (stbi_load_from_memory: no previous frames to dispose of; animated GIFs are videos, which
 // ffmpeg decodes), never stbi_load_gif_from_memory, the multi-frame path of CVE-2026-5185 (stb_image 2.30, still the
-// vendored version in llama.cpp v1.0.0). The header checks refuse a side longer than MK_IMAGE_MAX_PIXELS' default (no
-// image within that pixel cap has one; stb's own default, 2^24, would refuse some it allows). Its allocations go
-// through decode_limits' (the memory budget of a decode)
+// vendored version in llama.cpp v1.0.0). stb's own limit of a side (2^24 pixels) applies; at the default pixel cap the
+// header checks (the cap, an aspect ratio of at most 200) refuse any side over ~141,000 pixels before it. Its
+// allocations go through decode_limits' (the memory budget of a decode)
 #define MKV_MAX_PIXELS_DEFAULT 100000000
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
@@ -49,7 +49,6 @@
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_GIF
 #define STBI_ONLY_BMP
-#define STBI_MAX_DIMENSIONS MKV_MAX_PIXELS_DEFAULT
 #define STBI_MALLOC(sz) decode_limits::alloc(sz)
 #define STBI_REALLOC(p, newsz) decode_limits::grow(p, newsz)
 #define STBI_FREE(p) decode_limits::release(p)
@@ -332,6 +331,10 @@ mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_param
         g_err = e.what();
         mkv_free(c);
         return nullptr;
+    } catch (...) {
+        g_err = "unknown error";
+        mkv_free(c);
+        return nullptr;
     }
 } catch (const std::exception & e) {
     g_err = e.what();
@@ -384,6 +387,11 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
             c->vit->resize(rgb, nx, ny, im->f0, im->tw, im->th); // (Vit::preprocess's resize; its normalize at encode)
         } catch (const std::exception & e) {
             g_err = e.what();
+            stbi_image_free(rgb);
+            delete im;
+            return nullptr;
+        } catch (...) {
+            g_err = "unknown error";
             stbi_image_free(rgb);
             delete im;
             return nullptr;
@@ -507,6 +515,10 @@ mkv_image * mkv_frames_load(mkv_ctx * c, const unsigned char * rgb0, const unsig
             if (rgb1) c->vit->resize(rgb1, nx, ny, im->f1, tw1, th1, max_tokens);
         } catch (const std::exception & e) {
             g_err = e.what();
+            delete im;
+            return nullptr;
+        } catch (...) {
+            g_err = "unknown error";
             delete im;
             return nullptr;
         }
