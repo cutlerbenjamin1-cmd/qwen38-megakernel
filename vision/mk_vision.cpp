@@ -24,6 +24,7 @@
 #include "mtmd-helper.h"
 #include "mtmd.h"
 
+#include "decode_limits.h"
 #ifndef MKV_NO_VIT
 #include "vit_cpu.h"
 #endif
@@ -39,7 +40,8 @@
 // GIF: the first frame only (stbi_load_from_memory: no previous frames to dispose of; animated GIFs are videos, which
 // ffmpeg decodes), never stbi_load_gif_from_memory, the multi-frame path of CVE-2026-5185 (stb_image 2.30, still the
 // vendored version in llama.cpp v1.0.0). The header checks refuse a side longer than MK_IMAGE_MAX_PIXELS' default (no
-// image within that pixel cap has one; stb's own default, 2^24, would refuse some it allows)
+// image within that pixel cap has one; stb's own default, 2^24, would refuse some it allows). Its allocations go
+// through decode_limits' (the memory budget of a decode)
 #define MKV_MAX_PIXELS_DEFAULT 100000000
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
@@ -48,6 +50,9 @@
 #define STBI_ONLY_GIF
 #define STBI_ONLY_BMP
 #define STBI_MAX_DIMENSIONS MKV_MAX_PIXELS_DEFAULT
+#define STBI_MALLOC(sz) decode_limits::alloc(sz)
+#define STBI_REALLOC(p, newsz) decode_limits::grow(p, newsz)
+#define STBI_FREE(p) decode_limits::release(p)
 #include "stb/stb_image.h"
 
 namespace {
@@ -122,6 +127,37 @@ std::string aspect_error(const char * what, int w, int h) {
     snprintf(ratio, sizeof ratio, "%.10g", (double) hi / lo);
     return std::string(what) + " of " + std::to_string(w) + " x " + std::to_string(h) + " pixels: aspect ratio " + ratio +
            ", over the limit of 200 (as Hugging Face's Qwen-VL processor)";
+}
+
+// both backends' check of an image file against the decoder's limits of work (decode_limits.h), before it decodes (an
+// empty string: fine): a JPEG of more than MAX_JPEG_SCANS scans, a GIF whose first frame's data expands to more pixels
+// than its size allows
+std::string decode_limit_error(const unsigned char * data, size_t len) {
+    if (data[0] == 0xFF) { // (a JPEG: no other format read here starts with it)
+        const long long most = decode_limits::MAX_JPEG_SCANS;
+        if (decode_limits::jpeg_scans(data, len, most) > most)
+            return "JPEG image of more than " + std::to_string(most) + " scans: over the decoder's limit of " + std::to_string(most) +
+                   " (encoders write at most about 20; each scan decodes the whole image again)";
+    } else if (len >= 4 && memcmp(data, "GIF8", 4) == 0) {
+        long long px = 0;
+        const long long steps = decode_limits::gif_lzw_steps(data, len, &px), most = decode_limits::gif_steps_limit(px);
+        if (steps > most)
+            return "GIF image whose first frame of " + std::to_string(px) + " pixels expands to more than " + std::to_string(most) +
+                   " (its LZW data is corrupt or hostile: a valid frame's expands to its pixels)";
+    }
+    return "";
+}
+
+// stb_image's decode (3 channels) of a file whose header passed the checks (w x h pixels), within the memory a valid
+// image of that size needs (decode_limits::budget_bytes); NULL when it fails, with g_err set if over that budget
+unsigned char * decode_rgb(const unsigned char * data, size_t len, int w, int h, int & nx, int & ny) {
+    decode_limits::Budget budget(decode_limits::budget_bytes((long long) w * h, len));
+    int nc = 0;
+    unsigned char * rgb = stbi_load_from_memory(data, (int) len, &nx, &ny, &nc, 3);
+    if (!rgb && budget.hit)
+        g_err = "cannot decode the image: its data expands past the " + std::to_string(budget.most >> 20) + " MiB that an image of " +
+                std::to_string(w) + " x " + std::to_string(h) + " pixels needs at most (corrupt or hostile data)";
+    return rgb;
 }
 
 // the mtmd backend's check of an image or frame size (an empty string: fine)
@@ -332,13 +368,15 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
     }
     g_err = aspect_error("image", w, h);
     if (!g_err.empty()) return nullptr;
+    g_err = decode_limit_error(data, len);
+    if (!g_err.empty()) return nullptr;
 #ifndef MKV_NO_VIT
     if (c->backend == MKV_BACKEND_CPU) {
-        int nx = 0, ny = 0, nc = 0;
-        unsigned char * rgb = stbi_load_from_memory(data, (int) len, &nx, &ny, &nc, 3);
+        int nx = 0, ny = 0;
+        unsigned char * rgb = decode_rgb(data, len, w, h, nx, ny);
         if (!rgb || nx <= 0 || ny <= 0 || (long long) nx * ny > c->max_pixels) {
             if (rgb) stbi_image_free(rgb);
-            g_err = "cannot decode the image";
+            if (g_err.empty()) g_err = "cannot decode the image";
             return nullptr;
         }
         auto * im = new mkv_image;
@@ -360,11 +398,11 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
     g_err = mtmd_size_error("image", w, h, c->min_px, c->max_px);
     if (!g_err.empty()) return nullptr;
     // (not mtmd_helper_bitmap_init_from_buf: its stb has every loader, and a failed decode goes to an ffmpeg on PATH)
-    int nx = 0, ny = 0, nc = 0;
-    unsigned char * rgb = stbi_load_from_memory(data, (int) len, &nx, &ny, &nc, 3);
+    int nx = 0, ny = 0;
+    unsigned char * rgb = decode_rgb(data, len, w, h, nx, ny);
     if (!rgb || nx <= 0 || ny <= 0 || (long long) nx * ny > c->max_pixels) {
         if (rgb) stbi_image_free(rgb);
-        g_err = "cannot decode the image";
+        if (g_err.empty()) g_err = "cannot decode the image";
         return nullptr;
     }
     mtmd_bitmap * bm = mtmd_bitmap_init((uint32_t) nx, (uint32_t) ny, rgb);
