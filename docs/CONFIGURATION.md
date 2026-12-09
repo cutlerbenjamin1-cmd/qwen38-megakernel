@@ -425,6 +425,9 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; the deepest draft is still dropped below
 `droplast`, 0.4), the A/B baseline for the defaults.
 
+Parallel slots (`--agents`): a launch that decodes exactly two slots together runs without the `stop` / `drop` /
+`droplast` gates (their up to 3 drafts each take the 8-row pass, gated or not); three or four slots use them.
+
 ### Prefill
 
 | Variable | Default | What it does | Output | Status |

@@ -509,6 +509,15 @@ Bufs MKEngine::Impl::rows_view(const Bufs & b, int r0) {
     return v;
 }
 
+void MKEngine::Impl::lanes_gates(Launch & L, int nl, int top) const {
+    const bool on = nl != 2;
+    for (int k = 0; k < MAXD - 1; k++) {
+        L.gate_drop[k] = on ? pol.gate_drop[k] : 0.f;
+        L.gate_stop[k] = on ? pol.gate_stop[k] : 0.f;
+    }
+    if (on && top >= 1) L.gate_drop[top - 1] = std::max(L.gate_drop[top - 1], pol.drop_last);
+}
+
 std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> & ks) {
     lane_out();
     const int nl = (int) ks.size();
@@ -576,11 +585,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     }
     L.ndraft = top;
-    for (int k = 0; k < MAXD - 1; k++) {
-        L.gate_drop[k] = pol.gate_drop[k];
-        L.gate_stop[k] = pol.gate_stop[k];
-    }
-    if (top >= 1) L.gate_drop[top - 1] = std::max(L.gate_drop[top - 1], pol.drop_last);
+    lanes_gates(L, nl, top);
     L.gate_chain = pol.gate_chain;
     L.spec_smp = 0;
     for (int i = 0; i < L.nl; i++) L.spec_smp |= L.ln[i].spec_smp;

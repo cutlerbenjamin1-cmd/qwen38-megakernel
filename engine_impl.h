@@ -1096,6 +1096,10 @@ struct MKEngine::Impl {
     // pass's rows / nl allow it, else at most 5; its drafts beyond are dropped, as att_cap_T drops them) and drafts
     // up to Tcap - 1 for the next launch.
     std::vector<std::vector<int>> lanes_step(const std::vector<int> & ks);
+    // its draft gates for nl lanes (pol's stop / drop, droplast on draft top - 1): none for two lanes, whose slots (up to
+    // 3 drafts each) take the 8-row pass as soon as they hold 6 rows, which the default gates' 2 drafts a lane already
+    // make: a gate there only removes drafts the pass verifies for nothing
+    void lanes_gates(Launch & L, int nl, int top) const;
     // one solo decode step of the live sequence (MKEngine::step's body): appends the emitted tokens to out
     int step_live(std::vector<int> & out);
 
