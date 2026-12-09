@@ -1122,6 +1122,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         m.N = (int) ids.size();
         hw.head_d = m;
         hw.draft_ids = did;
+        dv_dev = did; // (the engine's own sequence's list; a parallel slot's has its own, slots_open)
         dv_ids = ids;
         dv_base = (int) ids.size();
         if (const cudaError_t e = mk_host_alloc(reinterpret_cast<void **>(&dv_pin), ((size_t) cap + 1) * 4, cudaHostAllocDefault);

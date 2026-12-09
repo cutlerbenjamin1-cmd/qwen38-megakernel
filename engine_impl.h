@@ -311,9 +311,18 @@ struct MKEngine::Impl {
     // the whole new sequence, so a reused prefix drafts (and samples) exactly as the same prompt sent fresh.
     int dv_n = 0;
     int * dv_pin = nullptr; // dv_add's pinned staging: the ids (dv_base + DV_EXTRA), then [dv_base + DV_EXTRA] the row count
+    // Every sequence has a draft vocabulary of its own (a parallel slot's: the base list, then its own conversation's
+    // tokens; dv_ids, dv_in, dv_dev, dv_nw and dv_pin go with lane_swap): dv_dev its ids on the device (the engine's own
+    // sequence's: the load's draft id buffer), dv_nw the device word a batched launch reads its row count from (a slot's:
+    // LANE_DV_OFF past its Ctl; the own sequence's: none). hw.draft_ids / hw.head_d.N mirror cW's, the list a solo
+    // launch drafts from: dv_point makes it the live sequence's.
+    int * dv_dev = nullptr;
+    int * dv_nw = nullptr;
 
     // Adds the tokens not yet in the draft head's vocabulary (appends their ids).
     void dv_add(const int * toks, size_t n);
+    // before a solo launch: cW's draft list is the live sequence's (its ids, its row count); nothing to do while it is
+    void dv_point();
     void dv_reset();
     // dv as a fresh prefill of seq[0, n) with image spans sp builds it (positions inside an image hold placeholder ids:
     // skipped, as prefill skips them)
@@ -996,6 +1005,9 @@ struct MKEngine::Impl {
         std::vector<RingSide> rsides[N_ATT_SLOTS]; // MK_EXACT + MK_KV_WIN: its window rings as its checkpoints copy them
         std::vector<int> prompt; // slot_begin's prompt (a cancelled chunk queues the rest again from it)
         std::vector<int> pend;   // prompt tokens slot_begin queued, not prefilled yet
+        std::vector<int> dv_ids; // its draft vocabulary (swapped with Impl's dv_* by lane_swap, as hb)
+        std::vector<uint8_t> dv_in;
+        int * dv_dev = nullptr, * dv_nw = nullptr, * dv_pin = nullptr;
         int first = -1;          // the first token of the finished prefill: emitted by the next slots_step
         bool dead = false;       // a slot call on it failed (MKCudaError): state undefined until slot_begin resets it
         std::string dead_why;    // (that error, in the refusals)
@@ -1004,12 +1016,13 @@ struct MKEngine::Impl {
     std::vector<Lane> lanes;
     int live = -1;          // the lane whose state the Impl's members hold (-1: the engine's own sequence)
     int live_view = 0;      // cView: view_full(live), or 0
-    bool dv_frozen = false; // lanes open: the draft vocabulary stays the base list (shared by every sequence)
     bool par_wide = false;  // batched passes up to RMAX rows (MK_PAR_WIDE build, the model's matrices and the GPU allow them)
     // slot_prefill's chunks before the prompt's last: every row in the batched prefill (no megakernel row, no output
     // token, no checkpoint at the chunk's end), so in MK_EXACT mode the rows are those of the whole prompt's prefill
     bool pf_mid = false;
     void lane_swap(Lane & l);
+    // dv_add on lane l's draft vocabulary while another sequence is live (a batched launch's tokens)
+    void dv_lane_add(Lane & l, const int * toks, size_t n);
     void set_cview(int v);
     void lane_in(int k);
     void lane_out();
@@ -1055,6 +1068,11 @@ struct MKEngine::Impl {
     std::string kv_label() const;
     // device bytes of one lane of ctx positions (KV cache; state, rings, partials, ctl)
     size_t lane_bytes(int lctx) const;
+    // a lane's Ctl allocation: the Ctl, then from LANE_DV_OFF on its draft vocabulary (the row count, then up to dv_base +
+    // DV_EXTRA ids); the Ctl alone without a draft vocabulary
+    size_t lane_ctl_bytes() const {
+        return dv_in.empty() ? sizeof(Ctl) : LANE_DV_OFF + ((size_t) dv_base + DV_EXTRA + 1) * sizeof(int);
+    }
     // MKEngine::slots_open: n lanes of lctx positions each (0: the most that fit, leaving MK_SLOT_RESERVE_MIB, default
     // 1536, for the prefill and the runtime); returns lctx
     int slots_open(int n, int lctx);

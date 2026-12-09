@@ -4796,10 +4796,14 @@ __device__ __forceinline__ void wsum_rows16(float (&a)[R][16]) {
 }
 // output.weight is Q6_K, or Q8_0 in some fine-tunes: one function per variant reads either, the type switch around the
 // row reader only (the two readers are exclusive branches: the loop needs the registers of one, not of both).
-template <int TL, bool TOPK = false, bool FULL = false, bool LSE = false>
-__device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int * s_tok, float2 * cand = nullptr,
+// LV (the draft head of a parallel slot in a batched launch, mtp_pass_b): its rows are the slot's own draft vocabulary, lv
+// (LANE_DV_OFF past the slot's Ctl: the row count, then the token ids), instead of cW.draft_ids / cW.head_d.N (the
+// argument is unused otherwise)
+template <int TL, bool TOPK = false, bool FULL = false, bool LSE = false, bool LV = false>
+__device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_tok, float2 * cand = nullptr,
                                      bool pen = false, float pres = 0.f, float freq = 0.f, int nx0 = 0) {
     static_assert(!LSE || TL == 1, "LSE: one row");
+    static_assert(!LV || LSE, "LV: the draft head");
     // H16 (TL = 16 > MAXT: the deep and the 16-row batched passes): the activations in the SXH layout, the block / grid
     // merges in two halves of TLL = 8 rows, cB.blk_best at BS = LM_RB rows per block, candidates only in cand (these
     // callers read cB.cand and cB.dq: no SM_CAND / SM_DQ copies)
@@ -4813,6 +4817,12 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     float * m = misc(sm);
     // the draft head reads lm_head rows through cW.draft_ids (row r of head_d is lm_head row draft_ids[r])
     const int * ids = draft ? cW.draft_ids : nullptr;
+    int lv_rows = 0; // LV: the slot's row count (0: the full vocabulary, as cW's: no draft vocabulary)
+    if constexpr (LV)
+        if (ids) {
+            ids = reinterpret_cast<const int *>(lv) + 1;
+            lv_rows = __ldg(reinterpret_cast<const int *>(lv));
+        }
     const SXH sxh = make_sxh();
     if constexpr (H16) fill_xs16(cB.qn, t0, sxh, m);
     else fill_xs<TL>(cB.qn, t0, true, sx, m, LSE && s_tok == nullptr);
@@ -4871,7 +4881,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     const int ks = DYN ? max(1, head.N / 2 / nwarps() - LMD_K) : 0;
     int lk = 0, nxt = 0;
     (void) ks, (void) lk, (void) nxt;
-    for (int r = 2 * gwarp(); r < head.N;) {
+    for (int r = 2 * gwarp(); r < (LV && lv_rows ? lv_rows : head.N);) {
         if constexpr (DYN)
             if (lk + 1 >= ks && lane == 0) nxt = (int) atomicAdd(cB.cnt + 1, 1u); // (the pair after this one)
         float a[2][TL];
@@ -5165,7 +5175,11 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
                 const int row = TLL * h + warp;
                 const float v = tkv[warp * 512 + lane];
                 int id = tki[warp * 512 + lane];
-                if (draft && cW.draft_ids && id >= 0) id = cW.draft_ids[id];
+                if constexpr (LV) {
+                    if (draft && ids && id >= 0) id = ids[id]; // (the slot's list: cW's is another sequence's)
+                } else {
+                    if (draft && cW.draft_ids && id >= 0) id = cW.draft_ids[id];
+                }
                 (cand ? cand : cB.cand)[row * TOPK_MAX + lane] = make_float2(v, __int_as_float(id));
                 if (!H16) reinterpret_cast<float2 *>(sm + SM_CAND)[warp * TOPK_MAX + lane] = make_float2(v, __int_as_float(id));
                 const int best = __shfl_sync(0xffffffffu, id, 0);
@@ -5194,7 +5208,8 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             if (ob > b || (ob == b && oi < ix)) { b = ob; ix = oi; }
         }
         if (lane == 0) {
-            s_tok[warp] = (draft && cW.draft_ids) ? cW.draft_ids[ix] : ix;
+            if constexpr (LV) s_tok[warp] = (draft && ids) ? ids[ix] : ix; // (the slot's list)
+            else s_tok[warp] = (draft && cW.draft_ids) ? cW.draft_ids[ix] : ix;
             if (LSE) m[LM_BEST] = pen ? b : b * m[0];
             if (!draft && !(fabsf(b) < INFINITY)) cB.err[0] = 1; // (no finite logit, or +inf: an overflow)
         }
@@ -6776,16 +6791,17 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
         const Launch Q = lane_launch(P, li[i]);
         {
             int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
+            uint8_t * const lv = reinterpret_cast<uint8_t *>(cB.ctl) + LANE_DV_OFF; // (the lane's draft vocabulary)
             // sampled drafts need the draft head's top logits (TOPK path); argmax drafts only the reduction
     #if MK_SPEC_LOG
             float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
-            const bool lastb = lm_head<1, true, false, true>(0, true, sm, s_tok, tl, Q.pres != 0.f || Q.freq != 0.f, Q.pres, Q.freq, k);
+            const bool lastb = lm_head<1, true, false, true, true>(0, true, lv, s_tok, tl, Q.pres != 0.f || Q.freq != 0.f, Q.pres, Q.freq, k);
     #else
             float2 * const tl = cB.dq + k * TOPK_MAX;
             // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context
             const bool pen = Q.pres != 0.f || Q.freq != 0.f;
-            const bool lastb = Q.spec_smp ? lm_head<1, true, false, true>(0, true, sm, s_tok, tl, pen, Q.pres, Q.freq, k)
-                                          : lm_head<1, false, false, true>(0, true, sm, s_tok, nullptr, pen, Q.pres, Q.freq, k);
+            const bool lastb = Q.spec_smp ? lm_head<1, true, false, true, true>(0, true, lv, s_tok, tl, pen, Q.pres, Q.freq, k)
+                                          : lm_head<1, false, false, true, true>(0, true, lv, s_tok, nullptr, pen, Q.pres, Q.freq, k);
     #endif
             if (lastb && threadIdx.x == 0) {
                 Ctl * c = cB.ctl;

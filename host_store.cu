@@ -162,16 +162,20 @@ void MKEngine::Impl::book_set(const Book & k) {
 }
 
 void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
-    if (dv_in.empty() || dv_frozen) return; // (parallel slots: the base list for every sequence, as in dv_add)
+    if (dv_in.empty()) return;
     dv_truncate(dv_base);
     for (size_t i = dv_base; i < ids.size(); i++) {
         dv_in[ids[i]] = 1;
         dv_ids.push_back(ids[i]);
     }
     const int k = (int) dv_ids.size() - dv_base;
-    if (k > 0) CK(cudaMemcpy(const_cast<int *>(hw.draft_ids) + dv_base, dv_ids.data() + dv_base, k * 4, cudaMemcpyHostToDevice));
-    hw.head_d.N = (int) dv_ids.size();
-    CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    if (k > 0) CK(cudaMemcpy(dv_dev + dv_base, dv_ids.data() + dv_base, k * 4, cudaMemcpyHostToDevice));
+    const int rows = (int) dv_ids.size();
+    if (dv_nw) CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
+    if (hw.draft_ids == dv_dev) { // (cW's list: as dv_add)
+        hw.head_d.N = rows;
+        CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    }
 }
 
 void MKEngine::Impl::hs_quiesce() {
