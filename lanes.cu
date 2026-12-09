@@ -567,7 +567,8 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         return out;
     }
     L.T = rows <= 5 ? rows : rows <= MAXT ? MAXT : RMAX;
-    L.mtpb = hb.mtp_win <= 0; // (MK_MTP_WIN: the window start follows the pass's first row)
+    // (MK_MTP_WIN: the window start follows the pass's first row; an MK_KV_EMU build has no batched MTP pass, mtp_batch)
+    L.mtpb = hb.mtp_win <= 0 && !MK_KV_EMU;
     // (without mtpb the lanes' MTP passes run one after the other through the solo draft head, which reads cW's list: its
     // first dv_base rows, the base list every slot's list starts with; the next solo launch's dv_point restores it)
     if (!L.mtpb && !dv_in.empty() && hw.head_d.N != dv_base) {
