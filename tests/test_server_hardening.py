@@ -322,6 +322,20 @@ class GateHttpTests(_GateCase):
                 else:
                     self.assertIn(secret, out, (path, body))
 
+    def test_a_listener_past_loopback_without_a_key_tells_no_exception_text_either(self) -> None:
+        # (the LAN reaches it as it does a keyed one: --host 0.0.0.0 or an address of the machine, warned at startup)
+        e = OSError(2, "No such file or directory", "/home/someone/models/secret.gguf")
+        for addr, key, hidden in ((("0.0.0.0", 8080), None, True), (("192.168.1.5", 8080), None, True),
+                                  (("127.0.0.1", 8080), None, False), (("127.0.0.1", 8080), "k", True),
+                                  (("0.0.0.0", 8080), "k", True), (None, None, False)):
+            server = types.SimpleNamespace(gate=self.mk.Gate(api_key=key))
+            if addr:
+                server.server_address = addr
+            self.assertEqual(self.mk.failure_text(server, e) == self.mk.INTERNAL_ERROR, hidden, (addr, key))
+        self.assertIn("secret.gguf", self.mk.failure_text(types.SimpleNamespace(server_address=("127.0.0.1", 1)), e))
+        self.assertEqual(self.mk.failure_text(types.SimpleNamespace(server_address=("0.0.0.0", 1)), e),
+                         self.mk.INTERNAL_ERROR)  # (no gate)
+
     def test_an_expect_100_request_is_refused_before_its_body(self) -> None:
         _, http_ = self.gated()
         with socket.create_connection(("127.0.0.1", http_.port), timeout=10) as s:

@@ -1087,9 +1087,10 @@ the rest:
   serving. In a stream that has started (status 200 sent), the error is the last event, OpenAI style: `data: {"error":
   {"message": ..., "type": "server_error", "code": 500}}`, then `data: [DONE]` (Anthropic: an `error` event; Responses:
   `response.failed`). Errors carry llama-server's `code` (the HTTP status) next to `message` and `type`. The message
-  of such a failure is the exception's text, as llama-server's; with an API key set (a server other machines reach) it
-  is `internal error, see the server's console` instead (an exception's text can name a local path), and the console
-  line has the text. 4xx messages and the server's own 503 texts are the same either way.
+  of such a failure is the exception's text, as llama-server's; on a server other machines reach (an API key set, or
+  listening past loopback without one) it is `internal error, see the server's console` instead (an exception's text
+  can name a local path), and the console line has the text. 4xx messages and the server's own 503 texts are the same
+  either way.
 - **A prompt longer than the context** (the reply needs 16 tokens of it) is a 400 in llama-server's machine-readable
   shape, `{"error": {"code": 400, "type": "exceed_context_size_error", "message": "request (N tokens) exceeds the
   available context size (C tokens), try increasing it", "n_prompt_tokens": N, "n_ctx": C}}`: clients that compact or

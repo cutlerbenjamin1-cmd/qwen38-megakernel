@@ -20,7 +20,7 @@ from mk_anthropic import (
 )
 from mk_chat import check_params, json_loads, replace_surrogates
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS, Overloaded
-from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, RefusalLines, error_object
+from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, RefusalLines, error_object, exposure_warning
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
 from mk_log import CON, log, one_line, plural, rlog
 from mk_responses import (
@@ -68,10 +68,12 @@ INTERNAL_ERROR = "internal error, see the server's console"  # (failure_text wit
 
 def failure_text(server, e):
     """what a client is told of an unexpected failure (a 500, or a stream's error event once it has started): the
-    exception's text, or with an API key set (a server other machines reach) INTERNAL_ERROR, as an exception's text can
-    name a local path. The console line has it in full (with_trace)"""
-    gate = getattr(server, "gate", None)
-    return INTERNAL_ERROR if gate is not None and gate.api_key else str(e)
+    exception's text, or on a server other machines reach (an API key set, or a listener past loopback without one)
+    INTERNAL_ERROR, as an exception's text can name a local path. The console line has it in full (with_trace)"""
+    gate, addr = getattr(server, "gate", None), getattr(server, "server_address", None)
+    if gate is not None and gate.api_key or addr and exposure_warning(str(addr[0]), None):
+        return INTERNAL_ERROR
+    return str(e)
 
 
 def fix_surrogates(raw, body):
