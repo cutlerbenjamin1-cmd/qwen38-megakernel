@@ -307,8 +307,11 @@ class SlotScheduler:
         else:
             job.state = "decode"
             if self.stats is not None:
-                job.st0 = self.stats(slot)
-                job.spent = (0, 0, 0)
+                try:  # (the counters are the reply line's only: a failed read leaves them unknown, the reply goes on)
+                    job.st0 = self.stats(slot)
+                    job.spent = (0, 0, 0)
+                except Exception as e:
+                    log(f"slot {slot}: draft counters: {e!r}")
             self.active[slot] = job
 
     def run(self):
@@ -369,8 +372,9 @@ class SlotScheduler:
         for slot in [s for s, j in self.active.items() if j.closed]:
             self._finish(slot)
         slots = None  # (the slots this cycle steps)
-        if self.filling:  # one chunk of the oldest admitted prompt
-            slot = next(iter(self.filling))
+        if self.filling:  # one chunk of the oldest admitted prompt; first a closed one's slot is freed, oldest or not
+            slot = next((s for s, j in self.filling.items() if j.closed), None)
+            slot = next(iter(self.filling)) if slot is None else slot
             job = self.filling[slot]
             try:
                 if job.closed:  # (the slot keeps what was fed)
@@ -411,7 +415,11 @@ class SlotScheduler:
             self.seq[s] += toks
             job.n += len(toks)
             if job.st0 is not None:
-                job.spent = tuple(b - a for a, b in zip(job.st0, self.stats(s)))
+                try:  # (as in _prefilled: the reply keeps its counts so far)
+                    job.spent = tuple(b - a for a, b in zip(job.st0, self.stats(s)))
+                except Exception as e:
+                    job.st0 = None
+                    log(f"slot {s}: draft counters: {e!r}")
             job.q.put((toks, job.spent))
             if job.n >= job.max_new or any(eng.is_eog(t) for t in toks):
                 self._finish(s)

@@ -20,7 +20,7 @@ from mk_anthropic import (
 )
 from mk_chat import check_params, json_loads, replace_surrogates
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS, Overloaded
-from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, RefusalLines, error_object
+from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, RefusalLines, error_object, exposure_warning
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
 from mk_log import CON, log, one_line, plural, rlog
 from mk_responses import (
@@ -38,13 +38,18 @@ UNSUPPORTED = {"/completion", "/completions", "/v1/completions", "/v1/responses/
                "/infill", "/embedding", "/embeddings", "/v1/embeddings", "/rerank", "/reranking",
                "/v1/rerank", "/v1/reranking", "/v1/audio/transcriptions", "/audio/transcriptions", "/lora-adapters",
                "/v1/chat/completions/control", "/models", "/v1/streams/lookup", "/tools", "/cors-proxy"}
-# a surrogate in a request body: its JSON escape, or its UTF-8 form (json.loads takes both)
-SURROGATE_RAW = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
+# a surrogate in a request body: its JSON escape, or its UTF-8 form (json.loads takes both). Two patterns, each looked
+# for only where its first bytes occur at all (fix_surrogates): one pattern with both branches has no literal prefix,
+# and the regex engine steps through every byte of the body, ~6 ms per MiB with the GIL held
+SURROGATE_ESC, SURROGATE_UTF8 = re.compile(rb"\\u[dD][89a-fA-F]"), re.compile(rb"\xed[\xa0-\xbf]")
 # a byte a chunk extension may not hold (RFC 9112 7.1.1: tokens and quoted strings): a control character other than tab
 CHUNK_EXT_BAD = re.compile(rb"[^\t\x20-\x7e\x80-\xff]")
 # client_gone looks for input with poll (POSIX): select() refuses a descriptor >= 1024 (FD_SETSIZE) on Linux, which a
 # process with ~1000 files open hands out. Windows has no poll; its select takes any socket
 POLL = hasattr(select, "poll")
+# poll's events that mean the client closed or reset its side even while bytes it sent are still unread (Linux has
+# POLLRDHUP: the end of the stream behind them; elsewhere only the peek below sees a close, once nothing is unread)
+POLL_CLOSED = (getattr(select, "POLLRDHUP", 0) | select.POLLHUP | select.POLLERR) if POLL else 0
 
 
 def api_shape(path):
@@ -63,10 +68,12 @@ INTERNAL_ERROR = "internal error, see the server's console"  # (failure_text wit
 
 def failure_text(server, e):
     """what a client is told of an unexpected failure (a 500, or a stream's error event once it has started): the
-    exception's text, or with an API key set (a server other machines reach) INTERNAL_ERROR, as an exception's text can
-    name a local path. The console line has it in full (with_trace)"""
-    gate = getattr(server, "gate", None)
-    return INTERNAL_ERROR if gate is not None and gate.api_key else str(e)
+    exception's text, or on a server other machines reach (an API key set, or a listener past loopback without one)
+    INTERNAL_ERROR, as an exception's text can name a local path. The console line has it in full (with_trace)"""
+    gate, addr = getattr(server, "gate", None), getattr(server, "server_address", None)
+    if gate is not None and gate.api_key or addr and exposure_warning(str(addr[0]), None):
+        return INTERNAL_ERROR
+    return str(e)
 
 
 def fix_surrogates(raw, body):
@@ -75,7 +82,7 @@ def fix_surrogates(raw, body):
     text without a UTF-8 form fails the tokenizer and the stream events. raw (the body's bytes) is looked at first;
     the body is changed in place (replace_surrogates): a second copy of it would be memory MK_MAX_INFLIGHT_MB does not
     count"""
-    if not SURROGATE_RAW.search(raw):
+    if not (b"\\u" in raw and SURROGATE_ESC.search(raw) or b"\xed" in raw and SURROGATE_UTF8.search(raw)):
         return body, 0
     return replace_surrogates(body)
 
@@ -83,18 +90,23 @@ def fix_surrogates(raw, body):
 def make_handler(srv):
     class H(GatedHandler):
         def client_gone(self):
-            """True once the client has closed its connection (end of file or reset), or a write of a reply to it timed
-            out (_timed_write). The request was read in full, so anything readable is the next request of a keep-alive
-            client (still connected) or the close. (A poll object per call: CPython refuses two threads in one object's
-            poll(), and --agents asks from two.)"""
+            """True once the client has closed its connection (end of file or reset), or a write of a reply to it failed
+            (_timed_write). The request was read in full, so anything readable is the next request of a keep-alive
+            client (still connected) or the close. Bytes the client sent behind the request (a pipelined request, a
+            stray CRLF) hide a later close from the peek: Linux's POLLRDHUP still sees it; elsewhere the reply's next
+            failed write does. (A poll object per call: CPython refuses two threads in one object's poll(), and
+            --agents asks from two.)"""
             if self.dead:
                 return True
             try:
                 if POLL:
                     p = select.poll()
-                    p.register(self.connection, select.POLLIN)
-                    if not p.poll(0):
+                    p.register(self.connection, select.POLLIN | POLL_CLOSED)
+                    ready = p.poll(0)
+                    if not ready:
                         return False
+                    if ready[0][1] & POLL_CLOSED:
+                        return True
                 elif not select.select([self.connection], [], [], 0)[0]:
                     return False
                 return self.connection.recv(1, socket.MSG_PEEK) == b""
@@ -280,7 +292,7 @@ def make_handler(srv):
 
         head_sent = False  # the running POST's status line and headers are out (a stream's: its body follows)
         waited = 0.0  # seconds the running request's reply has waited for its client to read (_timed_write)
-        dead = False  # a write of a reply timed out (_timed_write): the client is gone, the connection ends
+        dead = False  # a write of a reply failed or timed out (_timed_write): the client is gone, the connection ends
 
         def handle_one_request(self):
             self.waited = 0.0
@@ -372,15 +384,19 @@ def make_handler(srv):
                 bad = isinstance(e, BadRequest)
                 CON.event("arrive", rid, route=route, waiting=False)
                 srv.count(requests=1, **{"requests_bad" if bad else "requests_failed": 1})
-                if bad:
-                    self._bad(e, anth, rid)
-                else:
-                    log(f"#{rid} error:", with_trace(e))
-                    try:
-                        self._error(500, failure_text(self.server, e), anth)
-                    except Exception:
-                        pass
-                CON.event("end", rid, how="refused" if bad else "error")
+                try:  # (the "end" follows the "arrive" whatever the write does: a client gone first included)
+                    if bad:
+                        self._bad(e, anth, rid)
+                    else:
+                        log(f"#{rid} error:", with_trace(e))
+                        try:
+                            self._error(500, failure_text(self.server, e), anth)
+                        except Exception:
+                            pass
+                except DISCONNECTS:
+                    self.close_connection = True
+                finally:
+                    CON.event("end", rid, how="refused" if bad else "error")
                 return
             waits = srv.sched is None and srv.busy()
             if waits:
@@ -587,7 +603,7 @@ def make_handler(srv):
                             self.wfile.write(piece[sent:])
                         finally:
                             self.waited += time.monotonic() - t0
-            except TimeoutError:  # (for good: the sending side is shut, so no later write follows the part of a frame
+            except DISCONNECTS:  # (for good: the sending side is shut, so no later write follows the part of a frame
                 # that may be out, and client_gone says so to a prefill whose progress callbacks drop the error)
                 self.dead = self.close_connection = True
                 try:
@@ -1071,16 +1087,23 @@ class HTTPServer(ThreadingHTTPServer):
     def __init__(self, *a, **kw):
         self.bodies = BodyBudget(max(mk_limits.MAX_INFLIGHT_MB, mk_limits.MAX_BODY_MB) << 20)
         self.slots = threading.BoundedSemaphore(mk_limits.MAX_CONNECTIONS)
-        self.full_logged = 0.0
+        self.full_logged = self.thread_logged = 0.0
         self.refusals = RefusalLines()  # (GatedHandler.refused)
         super().__init__(*a, **kw)
 
     def process_request(self, request, client_address):
         """a thread for the connection, or past MK_MAX_CONNECTIONS a 503 without one (this is the accept loop: nothing
-        here may wait, so no lingering close)"""
+        here may wait, so no lingering close); a connection whose thread cannot start (out of threads or memory) is
+        closed here too, not by shutdown_request, which lingers"""
         if self.slots.acquire(blocking=False):
             try:
                 super().process_request(request, client_address)
+            except Exception as e:
+                self.slots.release()
+                if time.monotonic() - self.thread_logged >= 60:
+                    self.thread_logged = time.monotonic()
+                    log(f"a connection got no thread ({e!r}): closed (the next ones in a minute are not logged)")
+                self.close_request(request)
             except BaseException:
                 self.slots.release()
                 raise

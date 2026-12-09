@@ -335,6 +335,9 @@ class AgentsTests(unittest.TestCase):
         srv = _slot_server(self.mk, eng, n, ctx)
         http_ = _Http(self.mk, srv)
         self.addCleanup(http_.close)
+        # (every slot call from the scheduler's thread, failures and disconnects included: one from a request thread
+        # would race the scheduler's)
+        self.addCleanup(lambda: self.assertLessEqual(eng.threads, {"mk-slots"}))
         return srv, http_
 
     def run_all(self, http_, reqs):
@@ -667,6 +670,51 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", 0, 0)])  # (b never reached the engine)
         self.assertEqual(sched.seq[0], list(range(100, 300))[:200 - a.left])  # (what the slot keeps)
 
+    def test_two_waiting_prompts_the_oldest_is_fed_first_to_its_end(self) -> None:
+        """the order waiting prompts are fed in (one chunk a cycle, the oldest admitted first and to its end); under
+        MK_EXACT another order would change no row, so this is the policy, not a constraint"""
+        eng = _SlotEngine(prefill_delay=0.002)
+        srv = _slot_server(self.mk, eng, n=3)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        sched.solo = 8
+        with sched.cv:  # (both admitted in one pass)
+            b = sched.submit(list(range(100, 300)), sp, 4, 1)
+            c = sched.submit(list(range(600, 640)), sp, 4, 2)
+        for job in (b, c):
+            self.assertIsNotNone(job.prompt(lambda: False))
+        feeds = [x[1] for x in eng.calls if x[0] == "prefill"]
+        # (b's 200 tokens 8 a cycle while nothing decodes, then c's 40 beside b's decoding: one MK_PF_MIX chunk)
+        self.assertEqual(feeds, [b.slot] * 25 + [c.slot])
+        for job in (b, c):
+            job.close()
+        self.idle(srv)
+
+    def test_a_closed_prompt_behind_another_frees_its_slot_at_once(self) -> None:
+        """a prompt whose client left while it waited behind another prompt being fed is abandoned at the next cycle, not
+        when the prompt ahead of it is done: a request waiting for a slot gets that one meanwhile"""
+        eng = _SlotEngine(prefill_delay=0.01)
+        srv = _slot_server(self.mk, eng, n=2)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        sched.solo = 8  # (MK_PF_SOLO: the prompt ahead is fed 8 tokens a cycle, 50 cycles)
+        b = sched.submit(list(range(100, 500)), sp, 4, 1)
+        c = sched.submit(list(range(600, 640)), sp, 4, 2)
+        t0 = time.time()
+        while c.state != "prefill":
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.002)
+        c.close()
+        d = sched.submit(list(range(700, 740)), sp, 4, 3)
+        while d.state == "queued":
+            self.assertLess(time.time() - t0, 10)
+            time.sleep(0.002)
+        self.assertGreater(b.left, 100, "the request waited for the prompt ahead to be fed")
+        self.assertEqual(c.q.get(timeout=5), [])
+        self.assertEqual(d.slot, c.slot)
+        self.assertIn(("abandon", c.slot), eng.calls)
+        for job in (b, d):
+            job.close()
+        self.idle(srv)
+
     def test_a_client_leaving_stops_its_solo_prefill(self) -> None:
         """no slot decodes: a prompt goes to the engine in one call (MK_PF_SOLO=0); its client leaving stops that call at
         the engine's next chunk (mk_cancel from a watcher thread), so a request that waited meanwhile gets a slot at once"""
@@ -745,6 +793,41 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual((b.slot, reused), (a.slot, 299))
         self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", a.slot, 299)])
         self.idle(srv)
+
+    def test_a_failed_read_of_the_draft_counters_fails_no_request(self) -> None:
+        """the draft counters (mk_slot_stats) are the reply line's only: a read of them that fails, after a cycle or when a
+        slot starts decoding, leaves every reply and every slot's bookkeeping as it was"""
+        class Eng(_StatsSlotEngine):
+            arm = fail = 0
+
+            def _step(self, slots):
+                out = super()._step(slots)
+                if self.arm and len(slots) == 2:  # (both decode: each slot's counters are read after this cycle)
+                    self.arm, self.fail = 0, 1
+                return out
+
+            def slot_stats(self, slot):
+                if self.fail:
+                    self.fail -= 1
+                    raise RuntimeError("slot stats: no such slot (test)")
+                return super().slot_stats(slot)
+        eng = Eng()
+        srv, http_ = self.serve(eng, n=2)
+        reqs = [("/v1/chat/completions", _chat("a long first question")),
+                ("/v1/chat/completions", _chat("a long second question", stream=True))]
+        ref = self.alone(http_, reqs)
+        err = io.StringIO()
+        with unittest.mock.patch.object(sys, "stderr", err):
+            eng.arm = 1
+            self.assertEqual(self.run_all(http_, reqs), ref)
+            self.assertEqual((eng.arm, eng.fail), (0, 0))
+            eng.fail = 1  # (the next slot to start decoding)
+            self.assertEqual(self.alone(http_, reqs[:1]), ref[:1])
+            self.assertEqual(eng.fail, 0)
+        self.idle(srv)
+        self.assertEqual(err.getvalue().count("draft counters: RuntimeError('slot stats: no such slot (test)')"), 2)
+        self.assertNotIn("slot scheduler:", err.getvalue())  # (no fault of the scheduler's own)
+        self.assertTrue(all(srv.sched.seq))  # (each slot's sequence still known)
 
     def test_engine_error_reaches_its_requests(self) -> None:
         eng = _SlotEngine()

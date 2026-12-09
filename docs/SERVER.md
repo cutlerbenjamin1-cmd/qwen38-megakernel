@@ -702,7 +702,7 @@ Qwen3.8 thinks before it answers unless told not to. The controls, strongest fir
 | `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given (a top-level `reasoning_effort` level replaces theirs: below); `enable_thinking` is `true`, `false` or `null` (another value, such as `"false"` or `0`, is a 400 naming the field: llama-server refuses a string, and the template would read either as thinking on without the effort's instruction) |
 | Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled` or absent: off |
 | `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | a level wins over `chat_template_kwargs`' `reasoning_effort`, as in llama-server v1.0.0; `none` turns thinking off (unless `chat_template_kwargs` turn it on), as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; `high` = `xhigh` under a template that refuses `high` and takes `xhigh` (Qwen's original template; checked once at load), with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one ([Chat template](#chat-template)) |
-| Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. `/think` and `/no_think` count as a word of their own, at the text's start or after whitespace (`please /think` switches; a path or URL ending in `src/think`, `./no_think` or `http://x/think` does not), with only whitespace after them. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them |
+| Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. `/think` and `/no_think` count as a word of their own, at the text's start or after whitespace (`please /think` switches; a path or URL ending in `src/think`, `./no_think` or `http://x/think` does not), with only whitespace after them. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them. A switch changes the start of the rendered prompt (the effort line), so that request re-reads the whole conversation |
 | `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others, and an `enable_thinking` that is not `true` / `false` / `null`, are refused at startup) |
 | nothing | the template's default: Unsloth's Qwen3.8 template thinks, at `xhigh`, its highest effort (it knows `low`, `medium` and `xhigh`, and reads `high` as `xhigh`) |
 
@@ -1087,9 +1087,10 @@ the rest:
   serving. In a stream that has started (status 200 sent), the error is the last event, OpenAI style: `data: {"error":
   {"message": ..., "type": "server_error", "code": 500}}`, then `data: [DONE]` (Anthropic: an `error` event; Responses:
   `response.failed`). Errors carry llama-server's `code` (the HTTP status) next to `message` and `type`. The message
-  of such a failure is the exception's text, as llama-server's; with an API key set (a server other machines reach) it
-  is `internal error, see the server's console` instead (an exception's text can name a local path), and the console
-  line has the text. 4xx messages and the server's own 503 texts are the same either way.
+  of such a failure is the exception's text, as llama-server's; on a server other machines reach (an API key set, or
+  listening past loopback without one) it is `internal error, see the server's console` instead (an exception's text
+  can name a local path), and the console line has the text. 4xx messages and the server's own 503 texts are the same
+  either way.
 - **A prompt longer than the context** (the reply needs 16 tokens of it) is a 400 in llama-server's machine-readable
   shape, `{"error": {"code": 400, "type": "exceed_context_size_error", "message": "request (N tokens) exceeds the
   available context size (C tokens), try increasing it", "n_prompt_tokens": N, "n_ctx": C}}`: clients that compact or
@@ -1104,9 +1105,10 @@ the rest:
   M = C - 17) with the same two fields; on `/v1/responses`, OpenAI's `invalid_request_error` with code
   `context_length_exceeded` and the two fields. Streams get it as the status, before the stream starts.
 - **Disconnects:** before the prefill and before each decode cycle the server checks whether the client closed its
-  connection, and stops. A request waiting for the engine checks every 0.5 s: one whose client left gives its place in
-  the line up and frees its body at once. A client that stops reading its reply (streamed or not), or reads it only a
-  little now and
+  connection, and stops. (On Windows, bytes the client sent behind its request, a pipelined request or a stray CRLF,
+  hide its close from that check until a write of the reply fails; Linux sees the close behind them.) A request
+  waiting for the engine checks every 0.5 s: one whose client left gives its place in the line up and frees its body
+  at once. A client that stops reading its reply (streamed or not), or reads it only a little now and
   then, counts as a disconnect once the reply's writes have waited for it 60 s in all ([Limits](#limits)). During the
   prefill a watcher thread checks every 50 ms and asks the engine to stop at its next prefill chunk (a host flag read
   between chunks of `MK_PF_CAP` tokens, no device sync); the chunk running and the one queued behind it finish, so the
@@ -1147,8 +1149,9 @@ another client's, as with llama-server.
   `--allow-host` name (any port; repeatable or comma-separated, env `MK_ALLOW_HOSTS`) gets a 403 naming the option. A
   web page that points its own domain at this machine would otherwise be same-origin with the server and could read
   `/props`, `/metrics` and the replies. `--allow-host '*'` accepts any name (e.g. behind a reverse proxy) and turns this
-  check off. Reaching the server by its machine name from the LAN needs that name in `MK_ALLOW_HOSTS`. An HTTP/1.1
-  request without a `Host` header gets a 400 (RFC 9112 3.2, as llama-server's); an HTTP/1.0 one needs none.
+  check off: set an API key with it (without one, a warning at startup says so). Reaching the server by its machine
+  name from the LAN needs that name in `MK_ALLOW_HOSTS`. An HTTP/1.1 request without a `Host` header gets a 400 (RFC
+  9112 3.2, as llama-server's); an HTTP/1.0 one needs none.
 - **Origins (other sites' pages):** a request with an `Origin` header (browsers send one with every POST and every
   cross-origin request) is answered only when that origin is the server's own (Origin's host and port equal `Host`'s)
   or listed with `--cors-origin` (repeatable or comma-separated, env `MK_CORS_ORIGINS`; default none; `*` is refused:

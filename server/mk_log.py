@@ -9,8 +9,9 @@ import time
 # control characters in a log line (a request's path or fields reach the console): shown escaped, but for tab and newline
 LOG_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # what LOG_CONTROL lets through (a traceback's lines) that a client's text in a line must not have: it could start a
-# line of its own (a forged one); Unicode's line and paragraph separators too
-LOG_BREAKS = re.compile("[\t\n\u2028\u2029]")
+# line of its own (a forged one); Unicode's line and paragraph separators too; and the bidirectional controls, which
+# reorder how the rest of the line reads on a terminal or in a viewer that applies them
+LOG_BREAKS = re.compile("[\t\n\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 LOG_TEXT_MAX = 2000  # characters of a client's text (a 4xx message, a warning) in a log line
 
 

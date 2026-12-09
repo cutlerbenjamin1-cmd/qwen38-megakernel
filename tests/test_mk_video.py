@@ -452,6 +452,7 @@ class MediaOptionTests(unittest.TestCase):
             pass
         err, took, parse, parsed, parse_args = io.StringIO(), [], self.mk.video_codecs, [], argparse.ArgumentParser.parse_args
         envs = {"MK_VIDEO_CODECS": env, "MK_IMAGE_CACHE_MB": "", "MK_VIDEO_CACHE_MB": "", **envs}
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())  # (main() sets the process's)
         with mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", *argv]), \
                 mock.patch.object(self.mk, "HTTPServer", side_effect=Reached), \
                 mock.patch.object(self.mk, "video_codecs", lambda s: took.append(parse(s)) or took[-1]), \

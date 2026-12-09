@@ -166,6 +166,16 @@ def exposure_warning(host, api_key):
             "replies. Set --api-key / MK_API_KEY, or listen on 127.0.0.1 only")
 
 
+def any_host_warning(gate):
+    """the startup warning for --allow-host '*' with no API key (the Host check is off, and nothing else stops a web
+    page that rebinds its own name to this machine); None when it is not that"""
+    if not gate.any_host or gate.api_key:
+        return None
+    return ("--allow-host '*' with no API key: any web page open in a browser that reaches this port can point its own "
+            "name at it (DNS rebinding), then use the model and read its replies as a page of the server's own. Set "
+            "--api-key / MK_API_KEY too, or list the host names to accept instead of '*'")
+
+
 class BodyBudget:
     """the bytes of request bodies in memory, over all connections (MK_MAX_INFLIGHT_MB): a body counts as it arrives, not
     by the size it declares, until its request ends, and so does the reasoning a Responses request's encrypted_content
@@ -318,7 +328,12 @@ class GatedHandler(BaseHTTPRequestHandler):
     def send_error(self, code, message=None, explain=None):
         """the stdlib's own errors (a malformed request line 400, one over 64 KiB 414, a header line over 64 KiB or more
         than 100 of them 431, a method without a handler 501, HTTP/2 or later 505) as the server's other refusals:
-        JSON (refuse), not Python's HTML page"""
+        JSON (refuse), not Python's HTML page. A request line refused before its version was read (a bad or HTTP/2+
+        version, a malformed line) gets a status line and headers as on Python 3.13+: 3.12 still takes it for HTTP/0.9
+        then, whose answers have neither"""
+        # (parse_request sets command once the request line has passed its checks)
+        if getattr(self, "command", None) is None and getattr(self, "request_version", "") == "HTTP/0.9":
+            self.request_version = ""
         code, text = int(code), message or self.responses.get(code, ("error",))[0]  # (code: an HTTPStatus)
         self.refuse(code, f"{text}: {explain}" if explain else text,
                     "invalid_request_error" if code < 500 else "not_supported")

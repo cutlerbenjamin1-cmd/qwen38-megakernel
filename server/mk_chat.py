@@ -76,6 +76,21 @@ def nested_deeper(value, limit):
     return False
 
 
+def brackets_over(text, n):
+    """text (str, bytes or bytearray) holds more than n of '[' and '{' in all, counted up to n + 1 with find, which
+    jumps from one to the next (memchr): count() steps through every character, ~1 ms per MiB with the GIL held, also
+    on a base64 image body that has a handful"""
+    seen = 0
+    for c in (b"[", b"{") if isinstance(text, (bytes, bytearray)) else ("[", "{"):
+        i = text.find(c)
+        while i >= 0:
+            seen += 1
+            if seen > n:
+                return True
+            i = text.find(c, i + 1)
+    return False
+
+
 def json_loads(text, **kw):
     """json.loads with at most JSON_DEPTH levels of nesting on every Python: ValueError for text that is not JSON (or
     not UTF-8), holds an integer past the digit limit or is nested deeper"""
@@ -83,8 +98,7 @@ def json_loads(text, **kw):
         v = json.loads(text, **kw)
     except RecursionError:
         raise ValueError(f"JSON nested deeper than {JSON_DEPTH} levels") from None
-    opens = (b"[", b"{") if isinstance(text, (bytes, bytearray)) else ("[", "{")
-    if text.count(opens[0]) + text.count(opens[1]) > JSON_DEPTH and nested_deeper(v, JSON_DEPTH):
+    if brackets_over(text, JSON_DEPTH) and nested_deeper(v, JSON_DEPTH):  # (no more levels than brackets)
         raise ValueError(f"JSON nested deeper than {JSON_DEPTH} levels")
     return v
 

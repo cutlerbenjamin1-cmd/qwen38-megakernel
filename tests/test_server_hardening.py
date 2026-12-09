@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import random
 import re
 import select
 import shutil
@@ -320,6 +321,20 @@ class GateHttpTests(_GateCase):
                     self.assertIn(self.mk.INTERNAL_ERROR.encode(), out, (path, body))
                 else:
                     self.assertIn(secret, out, (path, body))
+
+    def test_a_listener_past_loopback_without_a_key_tells_no_exception_text_either(self) -> None:
+        # (the LAN reaches it as it does a keyed one: --host 0.0.0.0 or an address of the machine, warned at startup)
+        e = OSError(2, "No such file or directory", "/home/someone/models/secret.gguf")
+        for addr, key, hidden in ((("0.0.0.0", 8080), None, True), (("192.168.1.5", 8080), None, True),
+                                  (("127.0.0.1", 8080), None, False), (("127.0.0.1", 8080), "k", True),
+                                  (("0.0.0.0", 8080), "k", True), (None, None, False)):
+            server = types.SimpleNamespace(gate=self.mk.Gate(api_key=key))
+            if addr:
+                server.server_address = addr
+            self.assertEqual(self.mk.failure_text(server, e) == self.mk.INTERNAL_ERROR, hidden, (addr, key))
+        self.assertIn("secret.gguf", self.mk.failure_text(types.SimpleNamespace(server_address=("127.0.0.1", 1)), e))
+        self.assertEqual(self.mk.failure_text(types.SimpleNamespace(server_address=("0.0.0.0", 1)), e),
+                         self.mk.INTERNAL_ERROR)  # (no gate)
 
     def test_an_expect_100_request_is_refused_before_its_body(self) -> None:
         _, http_ = self.gated()
@@ -818,6 +833,22 @@ class SurrogateTests(_GateCase):
             node = node[0] if isinstance(node, list) else node["\ufffd"]
         self.assertEqual(node, "\ufffd")
 
+    def test_the_body_scans_decide_as_their_one_pass_forms(self) -> None:
+        # (fix_surrogates looks for each pattern only where its first bytes occur; json_loads counts brackets only up to
+        # its limit: their verdicts are those of one regex with both branches and of full counts, on bodies made of the
+        # bytes that matter)
+        ref = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
+        rng = random.Random(5)
+        alpha = [b"\\", b"u", b"d", b"D", b"8", b"a", b"F", b"g", b"\xed", b"\xa0", b"\xbf", b"\x9f", b"[", b"{", b"]", b"x"]
+        for _ in range(20000):
+            raw = bytearray(b"".join(rng.choice(alpha) for _ in range(rng.randrange(24))))
+            replaced = self.mk.fix_surrogates(raw, {"k": "\udcff"})[1]  # (the body is looked at, or not)
+            self.assertEqual(replaced == 1, bool(ref.search(raw)), raw)
+            for n in (0, 2):
+                self.assertEqual(self.mk.brackets_over(raw, n), raw.count(b"[") + raw.count(b"{") > n, raw)
+                s = raw.decode("latin-1") + "\U0001F600"  # (a str of 4-byte characters too)
+                self.assertEqual(self.mk.brackets_over(s, n), s.count("[") + s.count("{") > n, s)
+
     def test_a_body_in_utf_16_or_utf_32_is_a_400(self) -> None:
         # (json.loads decodes those, and fix_surrogates looks for the UTF-8 forms only: a lone surrogate would stay, and
         # the tokenizer's UTF-8 encode fail in a 500)
@@ -1096,13 +1127,40 @@ class RequestLimitTests(_GateCase):
             b.close()
             self.until(lambda: http_.httpd.slots._value == 2, "every slot back")
 
-    def test_a_failed_thread_start_returns_its_slot(self) -> None:
+    def test_a_failed_thread_start_returns_its_slot_and_closes_at_once(self) -> None:
+        # (in the accept loop: not the lingering close, which would hold every new connection up to 5-30 s)
         _, http_ = self.serve(base._ScriptEngine(["ok"]))
         http_.httpd.slots = threading.BoundedSemaphore(2)
-        with mock.patch.object(socketserver.ThreadingMixIn, "process_request", side_effect=RuntimeError("no thread")):
-            with self.assertRaises(RuntimeError):
-                http_.httpd.process_request(None, None)
+        err = io.StringIO()
+        with mock.patch.object(socketserver.ThreadingMixIn, "process_request",
+                               side_effect=RuntimeError("can't start new thread")), \
+                mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+            for _ in range(3):
+                a, b = TransportTests.tcp_pair()
+                self.addCleanup(b.close)
+                b.sendall(b"GET /health HTTP/1.1\r\n")  # (a client still sending: the lingering close would wait for it)
+                t0 = time.monotonic()
+                http_.httpd.process_request(a, b.getsockname())
+                self.assertLess(time.monotonic() - t0, 0.5)
+                self.assertEqual(a.fileno(), -1)  # (closed)
+                b.settimeout(5)
+                try:
+                    self.assertEqual(b.recv(100), b"")
+                except ConnectionResetError:  # (closed with the client's bytes unread)
+                    pass
         self.assertEqual(http_.httpd.slots._value, 2)
+        self.assertEqual(err.getvalue().count("a connection got no thread (RuntimeError(\"can't start new thread\"))"), 1)
+        self.assertEqual(http_.post(self.OK)[0], 200)
+
+    def test_any_host_without_a_key_is_warned_about(self) -> None:
+        # (the Host check is off: a web page that rebinds its own name to this machine is the server's own origin)
+        for hosts, key, warned in ((["*"], None, True), (["box", "*"], "", True), (["*"], "k", False), (["box"], None, False),
+                                   ([], None, False)):
+            why = self.mk.any_host_warning(self.mk.Gate("127.0.0.1", hosts, (), key))
+            self.assertEqual(why is not None, warned, (hosts, key))
+            if warned:
+                self.assertIn("DNS rebinding", why)
+                self.assertIn("MK_API_KEY", why)
 
     def test_a_network_listener_without_a_key_is_warned_about(self) -> None:
         for host in ("127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST.", "::1", "[::1]"):
@@ -1302,6 +1360,8 @@ class ConsoleInputTests(_GateCase):
         self.assertEqual(srv.eng.calls, [])
         self.assertEqual(self.mk.one_line("a\tb\n" + "c" * 3000, 10), "a\\x09b\\x0acccccc... (2,994 more characters)")
         self.assertEqual(self.mk.one_line("as it is \x1b[0m"), "as it is \x1b[0m")  # (Console.line escapes that)
+        # (bidirectional controls reorder how the rest of a line reads where a terminal or viewer applies them)
+        self.assertEqual(self.mk.one_line("a\u202eb\u2066c\u200fd\u061ce"), "a\\u202eb\\u2066c\\u200fd\\u061ce")
 
     def test_refusals_are_logged_up_to_a_rate_then_counted(self) -> None:
         # (a client looping keyless requests can write ~1,000 lines a second: the console, its log file, the view's log)
@@ -1511,6 +1571,80 @@ class TransportTests(_GateCase):
             with srv.lock:  # (the request is over: the engine is free)
                 pass
 
+    def test_a_failed_write_is_final_too(self) -> None:
+        # (a reset or broken pipe, as a timed-out write: client_gone says so to a prefill whose progress callbacks drop
+        # the error, even where unread bytes behind the request hide the close from the peek)
+        class Reset:
+            def __init__(self):
+                self.shut = 0
+
+            def gettimeout(self):
+                return 600.0
+
+            def settimeout(self, t):
+                pass
+
+            def send(self, data):
+                raise ConnectionResetError(104, "Connection reset by peer (test)")
+
+            def shutdown(self, how):
+                self.shut += 1
+                raise OSError(107, "not connected (test)")
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        h = self.handler_on(a)
+        h.connection, h.close_connection = Reset(), False
+        with self.assertRaises(ConnectionResetError):
+            h._stream_send(b"data: {}\n\n")
+        self.assertEqual((h.dead, h.close_connection, h.connection.shut), (True, True, 1))
+        self.assertTrue(h.client_gone())
+
+    @staticmethod
+    def tcp_pair():
+        """(server side, client side) of a loopback TCP connection"""
+        with socket.create_server(("127.0.0.1", 0)) as ls:
+            c = socket.create_connection(ls.getsockname())
+            s, _ = ls.accept()
+        return s, c
+
+    @unittest.skipUnless(hasattr(select, "POLLRDHUP"), "Linux: POLLRDHUP")
+    def test_client_gone_sees_a_close_behind_unread_bytes(self) -> None:
+        for how in ("close", "shutdown"):
+            s, c = self.tcp_pair()
+            self.addCleanup(s.close)
+            self.addCleanup(c.close)
+            h = self.handler_on(s)
+            c.sendall(b"\r\n")  # (a stray CRLF behind the request; a pipelined request alike)
+            time.sleep(0.05)
+            self.assertFalse(h.client_gone(), how)
+            if how == "close":
+                c.close()
+            else:  # (a half-close counts as gone, as with nothing unread)
+                c.shutdown(socket.SHUT_WR)
+            time.sleep(0.05)
+            self.assertTrue(h.client_gone(), how)
+
+    @unittest.skipUnless(hasattr(select, "POLLRDHUP"), "Linux: POLLRDHUP")
+    def test_a_prefill_stops_when_its_client_leaves_with_bytes_unread(self) -> None:
+        for stream in (False, True):
+            eng = base._ChunkedEngine(self.mk, ["a", "b"], n_chunks=40, chunk_s=0.1)
+            srv, http_ = self.serve(eng)
+            body = {"messages": [{"role": "user", "content": "long prompt"}], "max_tokens": 8, "stream": stream}
+            s = socket.create_connection(("127.0.0.1", http_.port))
+            self.addCleanup(s.close)
+            s.sendall(base._request(body))
+            time.sleep(0.2)  # (the request is read: the CRLF stays on the socket)
+            s.sendall(b"\r\n")
+            time.sleep(0.15)
+            s.close()
+            t0 = time.monotonic()
+            while not (eng.cancelled or eng.chunks_run == eng.n_chunks) and time.monotonic() - t0 < 10:
+                time.sleep(0.01)
+            self.assertEqual(eng.cancelled, 1, f"stream={stream}: the prefill ran on after the client left")
+            self.assertLess(eng.chunks_run, 15, stream)
+            self.assertEqual(eng.sequence(), [])
+
     def test_the_stdlibs_errors_are_json_and_no_version_is_shown(self) -> None:
         # (not Python's HTML error page, nor a Server header naming its exact version)
         srv, http_ = self.serve(base._ScriptEngine(["ok"]))
@@ -1530,18 +1664,22 @@ class TransportTests(_GateCase):
             self.assertIn(b"Connection: close", head)
             self.assertIn(b"\r\nServer: mk-server\r\n", head + b"\r\n")
             self.assertEqual(self.shape(path, body), kind, req[:40])
-        # a request line without a valid HTTP/1.x version: the stdlib answers HTTP/0.9's way, the body alone
-        # (3.10 - 3.12), or with a status line and headers before it (3.13.18, 3.14.10)
+        # a request line refused before its version was read: a status line and headers before the body, as Python
+        # 3.13+ answers (3.12's stdlib takes it for HTTP/0.9, whose answers have neither); an HTTP/2 client's preface too
         for req, code, kind in ((b"GET /health HTTP/9.9\r\n\r\n", 505, "not_supported"),
+                                (b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 505, "not_supported"),
                                 (b"GET /health HTTP/x\r\n\r\n", 400, "invalid_request_error"),
+                                (b"GET /health HTTP/1.\xb9\r\n\r\n", 400, "invalid_request_error"),
+                                (b"POST /v1/chat/completions\r\n\r\n", 400, "invalid_request_error"),
                                 (b"what\r\n\r\n", 400, "invalid_request_error")):
             out = http_.raw(req, timeout=10)
-            if out.startswith(b"HTTP/"):
-                head, _, out = out.partition(b"\r\n\r\n")
-                self.assertTrue(head.startswith(b"HTTP/1.1 %d " % code), (req, head[:200]))
-                self.assertIn(b"\r\nServer: mk-server\r\n", head + b"\r\n")
+            head, _, out = out.partition(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 %d " % code), (req, head[:200]))
+            self.assertIn(b"\r\nServer: mk-server\r\n", head + b"\r\n")
+            self.assertIn(b"\r\nConnection: close\r\n", head + b"\r\n")
             err = json.loads(out)["error"]
             self.assertEqual((err["code"], err["type"]), (code, kind), req)
+        self.assertEqual(http_.raw(b"GET /health\r\n\r\n", timeout=10), b'{"status": "ok"}')  # (HTTP/0.9 itself)
         out = http_.raw(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         self.assertIn(b"\r\nServer: mk-server\r\n", out)
         self.assertNotIn(b"Python", out)
@@ -1815,6 +1953,68 @@ class ContentSpecialsTests(base._HttpCase):
             # the fragment path itself (split at the template's control tokens) == tokenizing the whole text
             self.assertEqual(lit.tokenize_text(t2, (t2, {}, lit.template)), lit.eng.tokenize(t2))
 
+    class _Counting(_VocabEngine):
+        """the texts it tokenizes; most as Engine.tokenize: a text past TOKENIZE_IDS ids and most is ContextOverflow"""
+
+        def __init__(self, mk, *a, **kw):
+            super().__init__(*a, **kw)
+            self.mk = mk
+
+        def tokenize(self, text, special=True, add_special=False, most=None):
+            self.texts = getattr(self, "texts", []) + [text]
+            ids = super().tokenize(text, special, add_special)
+            if most is not None and len(ids) > self.mk.TOKENIZE_IDS and len(ids) > most:
+                raise self.mk.ContextOverflow(len(ids), most)
+            return ids
+
+    def test_a_conversations_next_turn_tokenizes_only_its_new_pieces(self) -> None:
+        # (its prompt split at the template's control tokens, the pieces' ids memoized: the same ids as the whole text)
+        eng = self._Counting(self.mk, ["ok"])
+        lit, old = self.server("text", eng), self.server("parse")
+        msgs = [{"role": "system", "content": "Rules. " * 500}, {"role": "user", "content": "read a.py"}]
+        for turn in range(4):
+            body = {"messages": msgs, "tools": self.TOOLS}
+            eng.texts = []
+            (t1, a), (t2, b) = self.ids(old, body), self.ids(lit, body)
+            self.assertEqual((t1, a), (t2, b), turn)
+            self.assertEqual(b, lit.eng.tokenize(t2))
+            seen = sum(map(len, eng.texts[:-1]))  # (the last: the check just above)
+            if turn == 0:  # (each piece once: the "\n" between two turns is one piece)
+                pieces = set(re.split("|".join(map(re.escape, _VocabEngine.CONTROL)), t2)) - {""}
+                self.assertEqual(sorted(eng.texts[:-1]), sorted(pieces))
+                self.assertGreater(seen, 3500)
+            else:  # (the turn's new messages and generation prompt only)
+                self.assertLess(seen, 200, (turn, eng.texts[:-1]))
+            msgs = msgs + [{"role": "assistant", "content": f"Answer {turn}."}, {"role": "user", "content": f"more {turn}"}]
+        memo = lit.token_memo
+        self.assertEqual(memo.used, sum(size for _, size in memo.d.values()))
+
+    def test_the_split_prompt_is_refused_as_the_whole_one(self) -> None:
+        # (a text past TOKENIZE_IDS ids that most refuses: the whole text's count, as without the split; without most
+        # the same ids)
+        eng = self._Counting(self.mk, ["ok"])
+        lit, old = self.server("text", eng), self.server("parse", self._Counting(self.mk, ["ok"]))
+        text = "<|im_start|>system\n" + "x" * 40 + "<|im_end|>\n<|im_start|>user\n" + "y" * 40 + "<|im_end|>\n"
+        with mock.patch.object(self.mk, "TOKENIZE_IDS", 64):
+            for most in (None, 4096, 50):
+                got = []
+                for srv in (old, lit):
+                    try:
+                        got.append(srv.tokenize_text(text, None, most))
+                    except self.mk.ContextOverflow as e:
+                        got.append((e.n_prompt, e.n_ctx, str(e)))
+                self.assertEqual(got[0], got[1], most)
+            self.assertEqual(got[0][:2], (len(eng.tokenize(text)), 50))  # (refused, with the whole count)
+        memo = self.mk.TokenMemo(cap=400)
+        for i in range(20):  # (least recently used out past its bound)
+            memo.put((f"piece {i}", True), [i] * 10)
+            self.assertEqual(memo.get(("piece 0", True)), [0] * 10)  # (kept: used each time)
+        self.assertLessEqual(memo.used, 400)
+        self.assertIsNone(memo.get(("piece 1", True)))
+        self.assertEqual(memo.get(("piece 19", True)), [19] * 10)
+        memo.put(("x" * 200, True), [1])  # (over a quarter of the bound: not kept)
+        self.assertIsNone(memo.get(("x" * 200, True)))
+
     def test_a_forged_turn_is_text(self) -> None:
         lit, old = self.server("text"), self.server("parse")
         C = _VocabEngine.CONTROL
@@ -2016,8 +2216,9 @@ class StartedServerTests(unittest.TestCase):
     def started(self, *argv, env=None):
         """main() with these options (and of the variables in ENV only `env`'s) in a thread on 127.0.0.1:<free port>,
         stopped at the end; yields the run: .port, .load() (lets the engine's load finish, waits for the real handler),
-        .engines (the engines built)"""
-        run = types.SimpleNamespace(httpd=None, engines=[], exit=None)
+        .engines (the engines built), .err (its console)"""
+        run = types.SimpleNamespace(httpd=None, engines=[], exit=None, err=io.StringIO())
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())  # (main() sets the process's)
         release = threading.Event()
         listen = self.mk.listen
 
@@ -2051,7 +2252,7 @@ class StartedServerTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
                 mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", "--plain", "--port", "0", *argv]), \
                 mock.patch.object(self.mk, "Engine", engine), mock.patch.object(self.mk, "listen", listening), \
-                contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stderr(run.err):
             t = threading.Thread(target=main, daemon=True)
             t.start()
             try:
@@ -2139,6 +2340,32 @@ class StartedServerTests(unittest.TestCase):
                 self.mk.main()
             self.assertEqual(cm.exception.code, 2, (argv, env))  # (argparse's error: the usage and the message)
             self.assertIn("MK_API_KEY: the key has a character that is not ASCII", err.getvalue(), (argv, env))
+
+    def test_any_host_without_a_key_is_a_startup_warning(self) -> None:
+        for argv, env, warned in ((("--allow-host", "*"), {}, True), ((), {"MK_ALLOW_HOSTS": "box,*"}, True),
+                                  (("--allow-host", "*"), {"MK_API_KEY": "k"}, False), (("--allow-host", "box"), {}, False)):
+            with self.started(*argv, env=env) as run:
+                pass
+            lines = [ln for ln in run.err.getvalue().splitlines() if "DNS rebinding" in ln]
+            self.assertEqual(len(lines), int(warned), (argv, env, run.err.getvalue()[-800:]))
+            if warned:
+                self.assertIn("warning: --allow-host '*' with no API key", lines[0])
+
+    def test_a_thread_waiting_for_the_gil_gets_it_within_1_ms(self) -> None:
+        # (the decode thread, after each engine call, while a request's thread runs Python: host timing only)
+        with self.started():
+            self.assertEqual(sys.getswitchinterval(), 0.001)
+        winmm = mock.Mock()
+        with mock.patch.object(sys, "setswitchinterval") as si, mock.patch("os.name", "nt"), \
+                mock.patch("ctypes.WinDLL", create=True, return_value=winmm) as dll:
+            self.mk.quick_gil_handoff()  # (Windows: and a 1 ms timer, which that wait is timed on)
+        si.assert_called_once_with(0.001)
+        dll.assert_called_once_with("winmm")
+        winmm.timeBeginPeriod.assert_called_once_with(1)
+        with mock.patch.object(sys, "setswitchinterval") as si, mock.patch("os.name", "nt"), \
+                mock.patch("ctypes.WinDLL", create=True, side_effect=OSError("no winmm (test)")):
+            self.mk.quick_gil_handoff()  # (without winmm: the default timer, no error)
+        si.assert_called_once_with(0.001)
 
     def test_exact_reuse_is_mk_exact_for_the_engine(self) -> None:
         for argv, want in (((), None), (("--exact-reuse",), "1")):
