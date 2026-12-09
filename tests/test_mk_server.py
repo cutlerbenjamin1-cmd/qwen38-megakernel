@@ -330,7 +330,7 @@ class MegakernelVisionTests(unittest.TestCase):
         srv.args = mock.Mock(ck_every=0, ck_msgs=1, ctx=4096)
         srv.vis_start, srv.vis_end, srv.img_pad = self.VS, self.VE, self.PAD
         srv.vision = mock.Mock()
-        srv.vision.image.side_effect = lambda data: images[data]
+        srv.vision.image.side_effect = lambda data, gone=None: images[data]
         return srv
 
     def test_each_image_becomes_its_rows_between_vision_start_and_end(self) -> None:
@@ -1807,7 +1807,7 @@ class PromptPastContextTests(_HttpCase):
         srv.eng, srv.args = _PassEngine(self.mk, []), types.SimpleNamespace(ctx=100)
         srv.vis_start, srv.vis_end, srv.img_pad = 1001, 1002, 1003
         srv.vision = mock.Mock()
-        srv.vision.image.side_effect = lambda data: _FakeImage("k", 2, 2)
+        srv.vision.image.side_effect = lambda data, gone=None: _FakeImage("k", 2, 2)
         m, n = self.mk.MEDIA_MARKER, self.BIG
         with self.assertRaises(self.mk.ContextOverflow) as cm:  # (counted to the piece: the text, the image, the piece)
             srv.tokenize_prompt(f"ab{m}" + "x" * n, [b"png"])
