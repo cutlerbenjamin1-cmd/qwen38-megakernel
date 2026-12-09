@@ -45,6 +45,9 @@ CHUNK_EXT_BAD = re.compile(rb"[^\t\x20-\x7e\x80-\xff]")
 # client_gone looks for input with poll (POSIX): select() refuses a descriptor >= 1024 (FD_SETSIZE) on Linux, which a
 # process with ~1000 files open hands out. Windows has no poll; its select takes any socket
 POLL = hasattr(select, "poll")
+# poll's events that mean the client closed or reset its side even while bytes it sent are still unread (Linux has
+# POLLRDHUP: the end of the stream behind them; elsewhere only the peek below sees a close, once nothing is unread)
+POLL_CLOSED = (getattr(select, "POLLRDHUP", 0) | select.POLLHUP | select.POLLERR) if POLL else 0
 
 
 def api_shape(path):
@@ -83,18 +86,23 @@ def fix_surrogates(raw, body):
 def make_handler(srv):
     class H(GatedHandler):
         def client_gone(self):
-            """True once the client has closed its connection (end of file or reset), or a write of a reply to it timed
-            out (_timed_write). The request was read in full, so anything readable is the next request of a keep-alive
-            client (still connected) or the close. (A poll object per call: CPython refuses two threads in one object's
-            poll(), and --agents asks from two.)"""
+            """True once the client has closed its connection (end of file or reset), or a write of a reply to it failed
+            (_timed_write). The request was read in full, so anything readable is the next request of a keep-alive
+            client (still connected) or the close. Bytes the client sent behind the request (a pipelined request, a
+            stray CRLF) hide a later close from the peek: Linux's POLLRDHUP still sees it; elsewhere the reply's next
+            failed write does. (A poll object per call: CPython refuses two threads in one object's poll(), and
+            --agents asks from two.)"""
             if self.dead:
                 return True
             try:
                 if POLL:
                     p = select.poll()
-                    p.register(self.connection, select.POLLIN)
-                    if not p.poll(0):
+                    p.register(self.connection, select.POLLIN | POLL_CLOSED)
+                    ready = p.poll(0)
+                    if not ready:
                         return False
+                    if ready[0][1] & POLL_CLOSED:
+                        return True
                 elif not select.select([self.connection], [], [], 0)[0]:
                     return False
                 return self.connection.recv(1, socket.MSG_PEEK) == b""
@@ -280,7 +288,7 @@ def make_handler(srv):
 
         head_sent = False  # the running POST's status line and headers are out (a stream's: its body follows)
         waited = 0.0  # seconds the running request's reply has waited for its client to read (_timed_write)
-        dead = False  # a write of a reply timed out (_timed_write): the client is gone, the connection ends
+        dead = False  # a write of a reply failed or timed out (_timed_write): the client is gone, the connection ends
 
         def handle_one_request(self):
             self.waited = 0.0
@@ -591,7 +599,7 @@ def make_handler(srv):
                             self.wfile.write(piece[sent:])
                         finally:
                             self.waited += time.monotonic() - t0
-            except TimeoutError:  # (for good: the sending side is shut, so no later write follows the part of a frame
+            except DISCONNECTS:  # (for good: the sending side is shut, so no later write follows the part of a frame
                 # that may be out, and client_gone says so to a prefill whose progress callbacks drop the error)
                 self.dead = self.close_connection = True
                 try:

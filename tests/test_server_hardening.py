@@ -1511,6 +1511,80 @@ class TransportTests(_GateCase):
             with srv.lock:  # (the request is over: the engine is free)
                 pass
 
+    def test_a_failed_write_is_final_too(self) -> None:
+        # (a reset or broken pipe, as a timed-out write: client_gone says so to a prefill whose progress callbacks drop
+        # the error, even where unread bytes behind the request hide the close from the peek)
+        class Reset:
+            def __init__(self):
+                self.shut = 0
+
+            def gettimeout(self):
+                return 600.0
+
+            def settimeout(self, t):
+                pass
+
+            def send(self, data):
+                raise ConnectionResetError(104, "Connection reset by peer (test)")
+
+            def shutdown(self, how):
+                self.shut += 1
+                raise OSError(107, "not connected (test)")
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        h = self.handler_on(a)
+        h.connection, h.close_connection = Reset(), False
+        with self.assertRaises(ConnectionResetError):
+            h._stream_send(b"data: {}\n\n")
+        self.assertEqual((h.dead, h.close_connection, h.connection.shut), (True, True, 1))
+        self.assertTrue(h.client_gone())
+
+    @staticmethod
+    def tcp_pair():
+        """(server side, client side) of a loopback TCP connection"""
+        with socket.create_server(("127.0.0.1", 0)) as ls:
+            c = socket.create_connection(ls.getsockname())
+            s, _ = ls.accept()
+        return s, c
+
+    @unittest.skipUnless(hasattr(select, "POLLRDHUP"), "Linux: POLLRDHUP")
+    def test_client_gone_sees_a_close_behind_unread_bytes(self) -> None:
+        for how in ("close", "shutdown"):
+            s, c = self.tcp_pair()
+            self.addCleanup(s.close)
+            self.addCleanup(c.close)
+            h = self.handler_on(s)
+            c.sendall(b"\r\n")  # (a stray CRLF behind the request; a pipelined request alike)
+            time.sleep(0.05)
+            self.assertFalse(h.client_gone(), how)
+            if how == "close":
+                c.close()
+            else:  # (a half-close counts as gone, as with nothing unread)
+                c.shutdown(socket.SHUT_WR)
+            time.sleep(0.05)
+            self.assertTrue(h.client_gone(), how)
+
+    @unittest.skipUnless(hasattr(select, "POLLRDHUP"), "Linux: POLLRDHUP")
+    def test_a_prefill_stops_when_its_client_leaves_with_bytes_unread(self) -> None:
+        for stream in (False, True):
+            eng = base._ChunkedEngine(self.mk, ["a", "b"], n_chunks=40, chunk_s=0.1)
+            srv, http_ = self.serve(eng)
+            body = {"messages": [{"role": "user", "content": "long prompt"}], "max_tokens": 8, "stream": stream}
+            s = socket.create_connection(("127.0.0.1", http_.port))
+            self.addCleanup(s.close)
+            s.sendall(base._request(body))
+            time.sleep(0.2)  # (the request is read: the CRLF stays on the socket)
+            s.sendall(b"\r\n")
+            time.sleep(0.15)
+            s.close()
+            t0 = time.monotonic()
+            while not (eng.cancelled or eng.chunks_run == eng.n_chunks) and time.monotonic() - t0 < 10:
+                time.sleep(0.01)
+            self.assertEqual(eng.cancelled, 1, f"stream={stream}: the prefill ran on after the client left")
+            self.assertLess(eng.chunks_run, 15, stream)
+            self.assertEqual(eng.sequence(), [])
+
     def test_the_stdlibs_errors_are_json_and_no_version_is_shown(self) -> None:
         # (not Python's HTML error page, nor a Server header naming its exact version)
         srv, http_ = self.serve(base._ScriptEngine(["ok"]))
