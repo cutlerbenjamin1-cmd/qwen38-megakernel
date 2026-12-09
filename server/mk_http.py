@@ -38,8 +38,10 @@ UNSUPPORTED = {"/completion", "/completions", "/v1/completions", "/v1/responses/
                "/infill", "/embedding", "/embeddings", "/v1/embeddings", "/rerank", "/reranking",
                "/v1/rerank", "/v1/reranking", "/v1/audio/transcriptions", "/audio/transcriptions", "/lora-adapters",
                "/v1/chat/completions/control", "/models", "/v1/streams/lookup", "/tools", "/cors-proxy"}
-# a surrogate in a request body: its JSON escape, or its UTF-8 form (json.loads takes both)
-SURROGATE_RAW = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
+# a surrogate in a request body: its JSON escape, or its UTF-8 form (json.loads takes both). Two patterns, each looked
+# for only where its first bytes occur at all (fix_surrogates): one pattern with both branches has no literal prefix,
+# and the regex engine steps through every byte of the body, ~6 ms per MiB with the GIL held
+SURROGATE_ESC, SURROGATE_UTF8 = re.compile(rb"\\u[dD][89a-fA-F]"), re.compile(rb"\xed[\xa0-\xbf]")
 # a byte a chunk extension may not hold (RFC 9112 7.1.1: tokens and quoted strings): a control character other than tab
 CHUNK_EXT_BAD = re.compile(rb"[^\t\x20-\x7e\x80-\xff]")
 # client_gone looks for input with poll (POSIX): select() refuses a descriptor >= 1024 (FD_SETSIZE) on Linux, which a
@@ -78,7 +80,7 @@ def fix_surrogates(raw, body):
     text without a UTF-8 form fails the tokenizer and the stream events. raw (the body's bytes) is looked at first;
     the body is changed in place (replace_surrogates): a second copy of it would be memory MK_MAX_INFLIGHT_MB does not
     count"""
-    if not SURROGATE_RAW.search(raw):
+    if not (b"\\u" in raw and SURROGATE_ESC.search(raw) or b"\xed" in raw and SURROGATE_UTF8.search(raw)):
         return body, 0
     return replace_surrogates(body)
 

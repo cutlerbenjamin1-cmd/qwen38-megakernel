@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import random
 import re
 import select
 import shutil
@@ -817,6 +818,22 @@ class SurrogateTests(_GateCase):
         while not isinstance(node, str):
             node = node[0] if isinstance(node, list) else node["\ufffd"]
         self.assertEqual(node, "\ufffd")
+
+    def test_the_body_scans_decide_as_their_one_pass_forms(self) -> None:
+        # (fix_surrogates looks for each pattern only where its first bytes occur; json_loads counts brackets only up to
+        # its limit: their verdicts are those of one regex with both branches and of full counts, on bodies made of the
+        # bytes that matter)
+        ref = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
+        rng = random.Random(5)
+        alpha = [b"\\", b"u", b"d", b"D", b"8", b"a", b"F", b"g", b"\xed", b"\xa0", b"\xbf", b"\x9f", b"[", b"{", b"]", b"x"]
+        for _ in range(20000):
+            raw = bytearray(b"".join(rng.choice(alpha) for _ in range(rng.randrange(24))))
+            replaced = self.mk.fix_surrogates(raw, {"k": "\udcff"})[1]  # (the body is looked at, or not)
+            self.assertEqual(replaced == 1, bool(ref.search(raw)), raw)
+            for n in (0, 2):
+                self.assertEqual(self.mk.brackets_over(raw, n), raw.count(b"[") + raw.count(b"{") > n, raw)
+                s = raw.decode("latin-1") + "\U0001F600"  # (a str of 4-byte characters too)
+                self.assertEqual(self.mk.brackets_over(s, n), s.count("[") + s.count("{") > n, s)
 
     def test_a_body_in_utf_16_or_utf_32_is_a_400(self) -> None:
         # (json.loads decodes those, and fix_surrogates looks for the UTF-8 forms only: a lone surrogate would stay, and
