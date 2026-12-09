@@ -2470,6 +2470,177 @@ class StartedServerTests(unittest.TestCase):
                 self.assertEqual((lim.MAX_INFLIGHT_MB, run.httpd.bodies.cap), (want, want << 20), env)
 
 
+# (SignalStopTests' server: mk_server.py run as the program on a fake engine whose call of PHASE does not end while the
+# test runs: a C call, the GIL released, as a real engine call; the fake library's exit-time cleanup waits for that
+# call, as a C library's static destructors or the CUDA runtime's exit handlers may. It tells the parent on descriptor FD
+# its port, then the phase when that call is in flight.)
+SIGNAL_CHILD = """\
+import atexit, ctypes, os, runpy, signal, sys, threading
+tests, phase, tty, fd = sys.argv[1], sys.argv[2], sys.argv[3] == "tty", int(sys.argv[4])
+sys.path.insert(0, tests)
+signal.signal(signal.SIGINT, signal.default_int_handler)  # (as a shell's foreground job, whatever the parent ignores)
+if tty:
+    import fcntl, termios
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)  # (the pty becomes its controlling terminal, its process group the foreground)
+import test_server_hardening as th
+th.base._load_mk_server()
+import mk_core, mk_http
+libc, busy = ctypes.CDLL(None), threading.Lock()
+atexit.register(busy.acquire)
+
+def tell(what):
+    os.write(fd, what.encode() + b"\\n")
+
+def call(what):
+    with busy:
+        tell(what)
+        left = 600
+        while left:  # (a signal that lands on this thread ends sleep early)
+            left = libc.sleep(left)
+
+def request():  # (not the load's warm-up)
+    return threading.current_thread().name != "mk-load"
+
+class Engine(th._LoadedEngine):
+    def prefill(self, toks, ck_at=-1, cks=(), images=()):
+        if phase == "prefill" and request():
+            call(phase)
+        return super().prefill(toks, ck_at, cks, images)
+
+    def step(self):
+        if phase == "decode" and request():
+            call(phase)
+        return super().step()
+
+def engine(*a):
+    if phase == "load":
+        call(phase)
+    return Engine(["ok"])
+
+listen = mk_http.listen
+def listening(*a):
+    httpd = listen(*a)
+    tell("port %d" % httpd.server_address[1])
+    return httpd
+
+mk_core.Engine, mk_http.listen = engine, listening
+sys.argv = ["mk_server.py", "-m", "test.gguf", "--host", "127.0.0.1", "--port", "0"]
+runpy.run_path(str(th.base.ROOT / "server" / "mk_server.py"), run_name="__main__")
+"""
+
+
+@unittest.skipUnless(os.name == "posix" and hasattr(os, "openpty"), "POSIX signals and a pseudo-terminal")
+class SignalStopTests(unittest.TestCase):
+    """mk_server.py as the program, stopped by a signal while an engine call that cannot be interrupted is in flight (the
+    model load, a prefill, a decode cycle): Ctrl+C on its terminal (the full-screen view) or SIGINT ends it with exit
+    code 0, SIGTERM with the view with 143, at once and without the exit-time cleanup that would wait for that call;
+    SIGTERM without the view is the default action (killed by the signal)"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = base._load_mk_server()
+
+    def stop(self, phase, how):
+        """(exit code or None if it did not end within 15 s, seconds from the signal to the end, its terminal's output)
+        of SIGNAL_CHILD's server for PHASE, stopped by `how`: ctrlc (a ^C on its terminal), term-tty (SIGTERM, on a
+        terminal), int / term (SIGINT / SIGTERM, without a terminal)"""
+        import signal
+        tty = how in ("ctrlc", "term-tty")
+        out, p, closing = bytearray(), None, []
+        r, w = os.pipe()
+        master, slave = os.openpty() if tty else (None, None)
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "TERM": "xterm", "MK_CONSOLE_LOG": os.path.join(d, "console.log"),
+                   "PYTHONDONTWRITEBYTECODE": "1"}
+            env.pop("MK_PLAIN", None)
+            std = {"stdin": slave, "stdout": slave, "stderr": slave} if tty else \
+                {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            try:  # (subprocess: no Python runs between its fork and exec; a session of its own, as test_mk_screen's)
+                p = subprocess.Popen([sys.executable, "-c", SIGNAL_CHILD, str(base.ROOT / "tests"), phase,
+                                      "tty" if tty else "plain", str(w)], pass_fds=(w,), env=env,
+                                     start_new_session=True, **std)
+            finally:
+                os.close(w)
+                if slave is not None:
+                    os.close(slave)
+            told = os.fdopen(r, "rb", buffering=0)
+
+            def pump():  # (the view's frames: a terminal nobody reads would stop its writes)
+                while not closing:
+                    try:
+                        data = os.read(master, 65536)
+                    except OSError:  # (EIO: the child closed the terminal)
+                        return
+                    if not data:
+                        return
+                    out.extend(data)
+            if tty:
+                threading.Thread(target=pump, daemon=True).start()
+
+            def expect(prefix):
+                line, end = b"", time.monotonic() + 30
+                while time.monotonic() < end and p.poll() is None:
+                    if select.select([told], [], [], 0.1)[0]:
+                        line += told.read(1)
+                        if line.endswith(b"\n"):
+                            if line.startswith(prefix.encode()):
+                                return line.decode().split()[-1]
+                            line = b""
+                self.fail(f"{phase} / {how}: no {prefix!r} from the server (exit {p.poll()}): {bytes(out)[-2000:]!r}")
+
+            def ask(port, method, path, body=None, timeout=5):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+                try:
+                    c.request(method, path, body, {"Content-Type": "application/json"} if body else {})
+                    return c.getresponse().status
+                finally:
+                    c.close()
+
+            def chat(port):  # (its connection ends with the server)
+                try:
+                    ask(port, "POST", "/v1/chat/completions", StartedServerTests.CHAT, timeout=60)
+                except OSError:
+                    pass
+            try:
+                port = int(expect("port"))
+                if phase != "load":
+                    end = time.monotonic() + 30
+                    while ask(port, "GET", "/health") != 200:
+                        self.assertLess(time.monotonic(), end, f"{phase} / {how}: the model did not load")
+                        time.sleep(0.05)
+                    threading.Thread(target=chat, args=(port,), daemon=True).start()
+                expect(phase)
+                t0 = time.monotonic()
+                if how == "ctrlc":
+                    os.write(master, b"\x03")
+                else:
+                    p.send_signal(signal.SIGINT if how == "int" else signal.SIGTERM)
+                try:
+                    code = p.wait(15)
+                except subprocess.TimeoutExpired:
+                    code = None
+                return code, time.monotonic() - t0, bytes(out).decode("utf-8", "replace")
+            finally:
+                closing.append(True)
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                told.close()
+                if master is not None:
+                    os.close(master)
+
+    def test_a_signal_ends_the_server_at_once_with_an_engine_call_in_flight(self) -> None:
+        import signal
+        cases = ((("load", "ctrlc"), 0), (("prefill", "ctrlc"), 0), (("decode", "ctrlc"), 0), (("decode", "term-tty"), 143),
+                 (("prefill", "int"), 0), (("decode", "term"), -signal.SIGTERM))
+        for (phase, how), want in cases:
+            code, secs, out = self.stop(phase, how)
+            self.assertEqual(code, want, f"{phase} / {how} ({secs:.1f} s): {out[-2000:]}")
+            self.assertLess(secs, 10, (phase, how))
+            if how in ("ctrlc", "term-tty"):  # (the terminal given back, the log lines on it)
+                self.assertIn("listening on http://127.0.0.1:", out[out.rindex(self.mk.Screen.LEAVE):], (phase, how))
+
+
 class EngineTokenizeTests(unittest.TestCase):
     """Engine.tokenize / controls over a fake library: the default path is mk_tokenize, flags take
     mk_tokenize2, a library without mk_tokenize2 refuses the flags"""

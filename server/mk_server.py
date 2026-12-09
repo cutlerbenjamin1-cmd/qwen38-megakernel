@@ -385,7 +385,7 @@ def main():
         {"model": os.path.basename(args.model), "url": f"http://{args.host}:{args.port}", "ctx": args.ctx, "slots": args.agents})
     with CON.lock:
         CON.view = screen
-    box = {}
+    box, stopped = {}, None  # (stopped: the exit code once a signal has ended the server)
     try:  # (whatever ends main() from here on, the terminal is given back: close() last)
         log(f"listening on http://{args.host}:{args.port} (503 until the model is loaded)")
         if gate.any_host or gate.hosts != {"localhost"}:
@@ -428,8 +428,12 @@ def main():
             if "srv" in box:
                 box["srv"].eng.keep_warm(False)
             httpd.server_close()
-    except KeyboardInterrupt:
-        pass
+    except KeyboardInterrupt:  # (Ctrl+C, SIGINT)
+        stopped = 0
+    except SystemExit as e:  # (SIGTERM with the full-screen view: its handler's sys.exit(143))
+        if not isinstance(e.code, int):
+            raise
+        stopped = e.code
     finally:
         if screen is not None:
             with CON.lock:
@@ -437,7 +441,19 @@ def main():
             screen.close()
     if "error" in box:
         sys.exit(f"[mk-server] startup failed: {box['error']}")
+    return stopped
 
 
 if __name__ == "__main__":
-    main()
+    code = main()
+    if code is not None:
+        # a signal ended the server, maybe with an engine call in flight on another thread (the model load, a prefill, a
+        # decode cycle) that cannot be interrupted: the process ends here, its output flushed, without Python's
+        # finalization and the C runtime's exit handlers (the engine library's and the CUDA runtime's teardown), which
+        # on Linux run while that thread is still inside the library (Windows ends the other threads first)
+        for f in (sys.stdout, sys.stderr):
+            try:
+                f.flush()
+            except (AttributeError, OSError, ValueError):  # (no stream, a closed or broken one)
+                pass
+        os._exit(code)
