@@ -487,14 +487,14 @@ void MKEngine::Impl::prof_collect(int T) {
         prof_dump(pr, launches_seen, T, nsm, dump_n > 1);
     unsigned long long prev = pr[0] >> 8;
     const int B = T > 0 && cp_k > 0 ? T + MAXD + 1 : T; // (a lookup cycle's tables)
-    int nbar = 0;
-    while (nbar + 1 < 4096 && pr[nbar + 1]) nbar++;
+    int nbar = 0; // (stamps in pr[0, 2048), each one's fill mark 2048 further on: prof_dump's layout)
+    while (nbar + 1 < 2048 && pr[nbar + 1]) nbar++;
     ProfMin & pm = best_min[{B, nbar}];
     pm.n++;
     auto & bn = pm.ns;
     auto & bt = pm.tag;
     auto & bf = pm.fill;
-    for (int k = 1; k < 4096 && pr[k]; k++) {
+    for (int k = 1; k <= nbar; k++) {
         const unsigned long long t = pr[k] >> 8;
         const int tag = (int) (pr[k] & 0xff);
         if (tag >= PH_COUNT) { // (a stamp no phase wrote: prof_dump prints it as ?)

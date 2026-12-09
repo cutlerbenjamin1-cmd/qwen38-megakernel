@@ -41,8 +41,8 @@ struct MKEngine::Impl {
     bool stale_replay = false, stale_pcnt = false;
     // draft-depth policy (MKEngine::set_policy). Default: up to n_draft drafts, the on-device gate on the running
     // product c_k of the MTP's own top-1 probabilities stops drafting after draft k >= 2 when c_k < 0.4 and drops
-    // the 4th draft (the T = 5 verify row) when c_4 < 0.4 (thresholds tuned on replayed decode logs); sampled drafts
-    // when sampling.
+    // the deepest draft when its c_k < 0.4 (at depth 4: the 4th, the T = 5 verify row; thresholds tuned on replayed
+    // decode logs); above depth 5 g7's gates (below) replace these; sampled drafts when sampling.
     // "depth=0,drop=0,stop=0,chain=0,h1=0": depth rule 0, no stop gates, top-1 drafts when sampling; the
     // one gate left drops the deepest draft when its own probability (chain=0, not the product) is below droplast 0.4.
     struct Policy {
