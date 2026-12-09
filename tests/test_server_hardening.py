@@ -1360,6 +1360,8 @@ class ConsoleInputTests(_GateCase):
         self.assertEqual(srv.eng.calls, [])
         self.assertEqual(self.mk.one_line("a\tb\n" + "c" * 3000, 10), "a\\x09b\\x0acccccc... (2,994 more characters)")
         self.assertEqual(self.mk.one_line("as it is \x1b[0m"), "as it is \x1b[0m")  # (Console.line escapes that)
+        # (bidirectional controls reorder how the rest of a line reads where a terminal or viewer applies them)
+        self.assertEqual(self.mk.one_line("a\u202eb\u2066c\u200fd\u061ce"), "a\\u202eb\\u2066c\\u200fd\\u061ce")
 
     def test_refusals_are_logged_up_to_a_rate_then_counted(self) -> None:
         # (a client looping keyless requests can write ~1,000 lines a second: the console, its log file, the view's log)
