@@ -456,8 +456,8 @@ __device__ __forceinline__ void a8_issue(uint8_t * st, const int8_t * Kq, const 
 }
 // K scales of tile rows kb ..: thread t = tid - 256 (warps 8 - 11, which have no third a9_cv / V chunk) loads the fp16
 // pair of position t >> 2, blocks 2 (t & 3) and 2 (t & 3) + 1 as raw bits (rows of 16 B: 4-B aligned); a8_st_ks converts
-// them and stores them transposed as fp32. The conversion sits at the store, a tile later: converting right after the
-// load stalls warps 0 - 7 on the load's latency before the S MMAs of every tile (and warps 8 - 11 at the next barrier).
+// them and stores them transposed as fp32. pk_attn9 stores them right after the load (a8_st_ks(st, issue_tile(..))): warps
+// 8 - 11 wait on the load's latency at that store.
 constexpr int A8_KST = A2_NT - 4 * A2_K; // first thread of the K-scale loads
 __device__ __forceinline__ unsigned a8_ld_ks(const __half * Ks, int kb, int np) {
     const int t = (int) threadIdx.x - A8_KST, p = t >> 2;
@@ -483,7 +483,7 @@ constexpr float A8_L2E = 1.4426950408889634f;
 // EXA (MK_EXACT): a row's result is a function of its position only, whatever the chunk / launch / split: its key range
 // is cut into absolute segments of segt tiles (segment k = tiles k segt ..), each computed from a fresh online softmax,
 // and folded in order: R <- ex_fold(R, s_k) (ex_ab / ex_f; max in log2 units). A unit computes either a whole item
-// (folding in registers + R in y2), the head of a split item (segments 0 .. nsg - Q - 1, R -> its partial slot) or
+// (folding in registers + R in y2), the head of a split item (segments 0 .. min(exh, nsg) - 1, R -> its partial slot) or
 // one tail segment (-> its slot); pk_attn9_combx folds the tails into the head's R in segment order.
 __device__ __forceinline__ void ex_ab(float M, float m, float & Mn, float & a, float & b) {
     Mn = fmaxf(M, m);
@@ -951,8 +951,8 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
     };
 
     unsigned st_a = (it0 % A8_NS) * A8_STG, st_b = ((it0 + 1) % A8_NS) * A8_STG, st_c = ((it0 + 2) % A8_NS) * A8_STG; // tiles it, it + 1, it + 2
-    // EXA: tiles in segments (it0 is a boundary: 0 or k0 segt), the fold between two segments' tile loops: it touches only
-    // this thread's registers and global memory, so it is the same as folding after tile sb's barrier
+    // EXA: tiles in segments (it0 is a boundary: 0 or k0 segt), the fold between two segments' tile loops: it touches this
+    // thread's registers, global memory and exml (ex_fold's two buffers), so it is the same as folding after tile sb's barrier
     for (int sb = it0, se; sb < it1; sb = se) {
         se = EXA ? min(it1, sb + segt) : it1;
         if (EXA && sb > it0) { // a segment boundary: tiles < sb are done
