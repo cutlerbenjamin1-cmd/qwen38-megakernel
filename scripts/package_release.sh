@@ -37,6 +37,15 @@ SRC=('server/*.py' scripts/serve.sh scripts/exactness.py "${L2[@]}" docs README.
      requirements.txt draft_vocab_32k.bin qwen38_mk_c.h)
 DIFF="$(git status --porcelain --untracked-files=all --ignored -- "${SRC[@]}")"
 [ -z "$DIFF" ] || { echo "files to package are not the commit's (git status):" >&2; echo "$DIFF" >&2; exit 1; }
+# llama.cpp's libraries run on other machines: a GGML_NATIVE build is compiled for this machine's CPU (docs/BUILDING.md,
+# "Prebuilt packages", has the portable configure line)
+NATIVE="$({ sed -n 's/^GGML_NATIVE:[A-Za-z]*=//p' "$LLAMA/build/CMakeCache.txt" 2> /dev/null || true; } | head -n1 | tr -d '[:space:]')"
+# (CMake's false constants, in any case; any other value is true)
+if [ -n "$NATIVE" ] && ! [[ ${NATIVE^^} =~ ^(0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|.*-NOTFOUND)$ ]]; then
+    echo "llama.cpp in $LLAMA is a GGML_NATIVE=$NATIVE build, compiled for this machine's CPU only: configure it portable" \
+         "and build it again (docs/BUILDING.md, Prebuilt packages)" >&2
+    exit 1
+fi
 
 # the GPU code the build holds (Makefile ARCH: the first GPU's, unless given)
 CUOBJDUMP="$(dirname "$NVCC")/cuobjdump"

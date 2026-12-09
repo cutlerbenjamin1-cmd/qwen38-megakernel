@@ -152,6 +152,28 @@ class CliManifest(unittest.TestCase):
         self.assertEqual(text.count("/MANIFESTINPUT:"), 1)
 
 
+class PowerShellReleaseGuards(unittest.TestCase):
+    """build.ps1 -Release and scripts/package_release.ps1, which no test runs (CI parses them on Windows): the lines that
+    keep a package machine code only, read as text"""
+
+    def read(self, rel):
+        with open(os.path.join(ROOT, *rel.split("/")), encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_release_build_compiles_machine_code_only(self):
+        m = re.search(r"^\$nvArch = if \(\$Release\) \{ (.*?) \} else \{ (.*?) \}\r?$", self.read("build.ps1"), re.M)
+        self.assertIsNotNone(m, "build.ps1: no $nvArch line")
+        self.assertEqual(m[1], '@("-gencode", "arch=compute_$($Arch -replace \'^sm_\', \'\'),code=$Arch")')
+        self.assertIn('"-arch=$Arch", "-lineinfo"', m[2])
+        self.assertRegex(self.read("build.ps1"), r"(?m)^\$linkArch = if \(\$Release\) \{ \$nvArch \}")
+
+    def test_the_windows_package_refuses_a_build_with_ptx(self):
+        text = self.read("scripts/package_release.ps1")
+        m = re.search(r'foreach \(\$f in "qwen38mk\.dll", "qwen38_mk\.exe"\) \{\s*if \(@\(& \$cuobjdump --list-ptx \$f \| '
+                      r'Where-Object \{ \$_ -match "\^PTX file" \}\)\.Count\) \{\s*throw "\$f holds PTX', text)
+        self.assertIsNotNone(m, "package_release.ps1: the PTX refusal for qwen38mk.dll and qwen38_mk.exe is not there")
+
+
 @unittest.skipUnless(BASH and shutil.which("sed"), "needs a POSIX shell and sed (not native Windows)")
 class GateScript(unittest.TestCase):
     GATE = os.path.join(ROOT, "scripts", "gate.sh")
@@ -167,23 +189,23 @@ class GateScript(unittest.TestCase):
             r = subprocess.run(["sed", "-n", m.group(1)], input=line, capture_output=True, text=True, timeout=10)
             self.assertEqual(r.stdout.strip(), mean)
 
-    def run_gate(self, out, cuobjdump=None):
+    def run_gate(self, out, cuobjdump=None, cli="#!/bin/sh\nexit 0\n", args=(), **env):
         """gate.sh copied into a stub tree (empty engine files, a stub nvidia-smi and, given its script, cuobjdump), only
-        the kld leg, which skips without --kld-ref"""
+        the kld leg, which skips without --kld-ref (args: more options; env: more environment for the stubs)"""
         tree = os.path.join(self.tmp, "repo")
         os.makedirs(os.path.join(tree, "scripts"), exist_ok=True)
         shutil.copy(self.GATE, os.path.join(tree, "scripts", "gate.sh"))
         for f in ("libqwen38mk.so", "draft_vocab_32k.bin", "scripts/capi_checks.py", "model.gguf"):
             open(os.path.join(tree, f), "w").close()
-        stub(os.path.join(tree, "qwen38_mk"), "#!/bin/sh\nexit 0\n")
+        stub(os.path.join(tree, "qwen38_mk"), cli)
         bin_dir = os.path.join(self.tmp, "bin")
         os.makedirs(bin_dir, exist_ok=True)
         stub(os.path.join(bin_dir, "nvidia-smi"), "#!/bin/sh\nexit 0\n")
         if cuobjdump:
             stub(os.path.join(bin_dir, "cuobjdump"), cuobjdump)
-        env = clean_env(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""))
+        env = clean_env(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""), **env)
         return subprocess.run([BASH, os.path.join(tree, "scripts", "gate.sh"), "-m", os.path.join(tree, "model.gguf"),
-                               "--out", out, "--legs", "kld"], env=env, capture_output=True, text=True, timeout=120)
+                               "--out", out, "--legs", "kld", *args], env=env, capture_output=True, text=True, timeout=120)
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -227,6 +249,45 @@ class GateScript(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             with open(os.path.join(out, "MANIFEST.run")) as f:
                 self.assertIn(f"build kind: {kind}\n", f.read())
+
+    # qwen38_mk --kld for the kld leg: logit_stats' two report lines (STUB_TOP / STUB_KL), past a 640-position window (D640,
+    # F640) the window's line and a report of its own
+    KLD_CLI = r'''#!/bin/sh
+echo "top token agrees at 13127 of 13299 positions (${STUB_TOP:-98.70}%)"
+echo "KL(ref || this)    mean ${STUB_KL:-0.00115}  median 0.000221  p99 0.0213  max 1.5 nats"
+if [ "$MK_KV_WIN" = 640 ]; then
+    echo "[mk] KV recent window: the last 641..1280 positions of 32 low-bit sides stay q8" >&2
+    echo "low-bit rows: $MK_KV"
+fi
+'''
+
+    def test_the_kld_leg_holds_both_bounds(self):
+        ref = os.path.join(self.tmp, "ref.bin")
+        open(ref, "w").close()
+        r = self.run_gate(os.path.join(self.tmp, "ok"), cli=self.KLD_CLI, args=("--kld-ref", ref))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("ok   kld: top token agrees 98.70% / mean KL 0.00115 (bounds >= 98.0% / <= 0.002)", r.stdout)
+        self.assertIn("ok   kld F640: past the window", r.stdout)
+        for n, top, kl in (("kl", "99.50", "0.0031"), ("top", "97.90", "0.0011")):
+            r = self.run_gate(os.path.join(self.tmp, n), cli=self.KLD_CLI, args=("--kld-ref", ref), STUB_TOP=top, STUB_KL=kl)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn(f"FAIL kld: top token agrees {top}% / mean KL {kl}: outside >= 98.0% / <= 0.002", r.stdout)
+
+    def test_the_gate_runs_every_leg_and_every_bench_check(self):
+        # (a leg or a bench run dropped in an edit would leave the gate passing with fewer checks: an edit that means it
+        # changes this list too)
+        with open(self.GATE) as f:
+            self.assertIn('\nLEGS_ALL="benches exactness pfcap cli tinv slots capi kld"\n', f.read())
+        with open(os.path.join(ROOT, "Makefile")) as f:
+            m = re.search(r"^check: (.*)\n((?:\t.*\n)+)", f.read(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(m[1].split(), ["bench/wvgemm_bench", "bench/kvattn_tinv", "bench/mmq_bench", "bench/attn_bench"])
+        self.assertEqual([ln.strip() for ln in m[2].splitlines()], [
+            "bench/wvgemm_bench check", "bench/mmq_bench check", "bench/kvattn_tinv tinv",
+            "for f in F D q8 Vl any45; do bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done",
+            "EXA=1 bench/attn_bench F 16384 0 1024:6000", "EXA=2 bench/attn_bench D 16384 0 1024:6000",
+            "EXA=3 bench/attn_bench F 16384 0 1024:6000", "EXA=3 bench/attn_bench F 65536 0 1024:40000",
+            "for f in f16 q8 F; do A2=1 bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done"])
 
 
 @unittest.skipUnless(BASH and all(shutil.which(t) for t in ("git", "tar", "gzip", "sha256sum", "sed")),
@@ -289,16 +350,38 @@ class PackageScript(unittest.TestCase):
         for n, text in self.STUBS.items():
             stub(os.path.join(self.bin, n), "#!/bin/sh\n" + text)
 
-    def package(self, flags):
-        """the tarball of a build with MKFLAGS flags (the script must succeed)"""
+    def run_package(self, flags=""):
         self.put(os.path.join(self.tree, "build", "mk_build_info.h"),
                  f'#define MK_BUILD_COMMIT "{self.commit}"\n#define MK_BUILD_FLAGS "{flags}"\n')
         env = clean_env(PATH=self.bin + os.pathsep + os.environ.get("PATH", ""), NVCC=os.path.join(self.bin, "nvcc"),
                         HOME=self.home, GIT_CONFIG_NOSYSTEM="1")
-        r = subprocess.run([BASH, os.path.join(self.tree, "scripts", "package_release.sh"), "--version", "vtest", "--llama",
-                            self.llama, "--out", self.out], env=env, capture_output=True, text=True, timeout=120)
+        return subprocess.run([BASH, os.path.join(self.tree, "scripts", "package_release.sh"), "--version", "vtest", "--llama",
+                               self.llama, "--out", self.out], env=env, capture_output=True, text=True, timeout=120)
+
+    def package(self, flags):
+        """the tarball of a build with MKFLAGS flags (the script must succeed)"""
+        r = self.run_package(flags)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return os.path.join(self.out, self.NAME + ".tar.gz")
+
+    def test_a_default_build_with_ptx_is_refused(self):
+        stub(os.path.join(self.bin, "cuobjdump"), "#!/bin/sh\n" + self.STUBS["cuobjdump"].replace(
+            "--list-ptx) ;;", '--list-ptx) echo "PTX file    1: x.sm_86.ptx" ;;'))
+        r = self.run_package()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("holds PTX (a default build): package a make RELEASE=1 build", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.out, self.NAME + ".tar.gz")))
+
+    def test_a_native_llama_cpp_is_refused(self):
+        cache = os.path.join(self.llama, "build", "CMakeCache.txt")
+        for v, refused in (("ON", True), ("on", True), ("1", True), ("OFF", False), ("false", False), ("", False)):
+            self.put(cache, f"GGML_CUDA:BOOL=OFF\nGGML_NATIVE:BOOL={v}\n")
+            r = self.run_package()
+            self.assertEqual(r.returncode, 1 if refused else 0, f"GGML_NATIVE={v}: " + r.stdout + r.stderr)
+            if refused:
+                self.assertIn(f"is a GGML_NATIVE={v} build, compiled for this machine's CPU only", r.stderr)
+        os.remove(cache)  # (no CMake cache: nothing to check, as package_release.ps1)
+        self.assertEqual(self.run_package().returncode, 0)
 
     def test_l2_sweep_only_in_an_l2_tuning_package(self):
         for flags, l2 in (("", False), ("-DMK_SPEC_LOG=1", False), ("-DMK_L2_TUNE=1", True),
