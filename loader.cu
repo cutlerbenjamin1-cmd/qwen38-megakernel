@@ -820,9 +820,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         const uint32_t et = file.get("token_embd.weight").type;
         if (et != gguf::Q4_K && et != gguf::Q6_K && et != gguf::Q8_0)
             throw std::runtime_error("token_embd.weight is " + tname((int) et) + ", the engine reads Q4_K, Q6_K or Q8_0 (see README: the GGUF)");
-        // (types want() never re-encodes; Q4_0, IQ4_NL, Q3_K and IQ3_S can become Q8_0 / Q6_K there)
+        // (the head is Q6_K or Q8_0 after its upload: want() re-encodes Q4_0 to Q8_0, every other type stays what it is)
         const uint32_t ht = file.get("output.weight").type;
-        if (ht == gguf::F32 || ht == gguf::F16 || ht == gguf::Q4_K || ht == gguf::Q5_K || ht == gguf::IQ4_XS)
+        if (ht != gguf::Q6_K && ht != gguf::Q8_0 && ht != gguf::Q4_0)
             throw std::runtime_error("output.weight is " + tname((int) ht) + ", the kernel needs Q6_K or Q8_0 (see README: the GGUF)");
     }
     // read-ahead of the tensor data from here on (loader.cuh Prefetch; MK_LOAD_IO threads, 0: off), 3 GiB ahead at most

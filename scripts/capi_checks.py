@@ -446,6 +446,27 @@ def case_model_values(L):
             ok &= check(not h and key.decode() in err(L), f"{key.decode()} = {val:g}: refused ({err(L)})")
             if h:
                 L.mk_free(h)
+        # an lm_head of a type no re-encode makes Q6_K / Q8_0 is refused before the weights load (the tensor's info: name,
+        # dimension count, dimensions, type; IQ4_NL and Q3_K take fewer bytes than Q6_K / Q8_0, so the data stays in bounds)
+        name = b"output.weight"
+        at = head.find(struct.pack("<Q", len(name)) + name)
+        if check(at >= 0, "output.weight's tensor info is in the model's first 64 MiB"):
+            at += 8 + len(name)
+            tat = at + 4 + 8 * struct.unpack_from("<I", head, at)[0]
+            for typ, tn in ((20, "IQ4_NL"), (11, "Q3_K")):
+                changed = bytearray(head)
+                struct.pack_into("<I", changed, tat, typ)
+                with open(path, "r+b") as f:
+                    f.write(changed)
+                t0 = time.monotonic()
+                h = L.mk_new2(path.encode(), 8192, 7, DV.encode(), 1, 0)
+                s = time.monotonic() - t0
+                ok &= check(not h and f"output.weight is {tn}" in err(L) and s < 4.0,
+                            f"output.weight as {tn}: refused before the weights load, in {s:.1f} s (< 4) ({err(L)})")
+                if h:
+                    L.mk_free(h)
+        else:
+            ok = False
         dv = os.path.join(d, "dv3.bin")
         with open(dv, "wb") as f:
             f.write(b"\0\0\0")
