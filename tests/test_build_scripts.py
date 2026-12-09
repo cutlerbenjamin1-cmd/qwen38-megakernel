@@ -231,6 +231,22 @@ class GateScript(unittest.TestCase):
         self.assertIn("holds no gate run", r.stderr)
         self.assertTrue(os.path.exists(keep), "the gate deleted a folder of a directory it did not make")
 
+    def test_a_stale_vision_library_is_refused(self):
+        # (exactness's image leg and tools/mkv_test load it: a library older than its sources is not this tree's)
+        vision = os.path.join(self.tmp, "repo", "vision")
+        os.makedirs(vision)
+        for f in ("mk_vision.cpp", "mkv_test.cpp"):
+            open(os.path.join(vision, f), "w").close()
+        lib = os.path.join(self.tmp, "repo", "libqwen38vision.so")
+        open(lib, "w").close()
+        os.utime(os.path.join(vision, "mkv_test.cpp"), (2e9, 2e9))  # (a test's source: not the library's)
+        r = self.run_gate(os.path.join(self.tmp, "fresh"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        os.utime(os.path.join(vision, "mk_vision.cpp"), (2e9, 2e9))
+        r = self.run_gate(os.path.join(self.tmp, "stale"))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("libqwen38vision.so is older than mk_vision.cpp - run make vision", r.stderr)
+
     def test_out_takes_an_earlier_gate_run_and_a_new_directory(self):
         earlier = os.path.join(self.tmp, "gate-out")
         os.makedirs(os.path.join(earlier, "kld"))

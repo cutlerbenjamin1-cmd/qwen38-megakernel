@@ -58,6 +58,12 @@ BIN=$REPO/qwen38_mk; LIB=$REPO/libqwen38mk.so; DV=$REPO/draft_vocab_32k.bin
 [ -x "$BIN" ] && [ -f "$LIB" ] || die "build qwen38_mk and libqwen38mk.so first (make)"
 stale=$(find "$REPO" -maxdepth 1 \( -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' \) \( -newer "$BIN" -o -newer "$LIB" \) | head -3)
 [ -z "$stale" ] || die "the binaries are older than $(printf '%s\n' "$stale" | sed 's|.*/||' | tr '\n' ' ')- run make"
+# (the vision library, which exactness's image leg and tools/mkv_test load: against its own sources, when it is built)
+VLIB=$REPO/libqwen38vision.so
+if [ -f "$VLIB" ]; then
+    stale=$(find "$REPO/vision" -maxdepth 1 \( -name 'mk_vision.*' -o -name 'vit_cpu.*' \) -newer "$VLIB" | head -3)
+    [ -z "$stale" ] || die "libqwen38vision.so is older than $(printf '%s\n' "$stale" | sed 's|.*/||' | tr '\n' ' ')- run make vision"
+fi
 if [ -n "$REC" ]; then
     O=$REC
     [ ! -e "$O" ] || [ -z "$(ls -A "$O")" ] || die "$O is not empty: a reference is recorded into a new directory"
