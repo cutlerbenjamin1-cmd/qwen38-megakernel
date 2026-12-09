@@ -412,6 +412,68 @@ class GateHttpTests(_GateCase):
             ("Host", "localhost"), ("Origin", "http://localhost:5173"), ("Access-Control-Request-Method", "POST")])
         self.assertEqual((st, h["Access-Control-Allow-Methods"]), (200, "GET, POST, OPTIONS"))
 
+    def test_every_answer_is_for_the_servers_own_pages_to_embed_only(self) -> None:
+        # (Cross-Origin-Resource-Policy: a page of another origin cannot load an answer with <img> / <script> / a frame,
+        # nor read its status that way, e.g. /slots?fail_on_no_slot=1 for "busy"; nosniff: the Content-Type as given.
+        # CORS fetches of a listed origin, streams, preflights, refusals and the stdlib's errors alike)
+        want = {"Cross-Origin-Resource-Policy": "same-origin", "X-Content-Type-Options": "nosniff"}
+        page = "http://localhost:5173"
+        _, http_ = self.gated(cors_origins=[page], api_key="k")
+        host, key, origin = ("Host", f"127.0.0.1:{http_.port}"), ("x-api-key", "k"), ("Origin", page)
+        stream = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": True}).encode()
+        cases = [("GET", "/health", [host], None, 200), ("HEAD", "/health", [host], None, 200),
+                 ("GET", "/slots?fail_on_no_slot=1", [host, key], None, 200), ("GET", "/nope", [host, key], None, 404),
+                 ("POST", "/v1/chat/completions", [host, key, origin], self.CHAT, 200),
+                 ("POST", "/v1/chat/completions", [host, key, origin], stream, 200),
+                 ("OPTIONS", "/v1/chat/completions", [host, origin, ("Access-Control-Request-Method", "POST")], None, 200),
+                 ("POST", "/v1/chat/completions", [host, key, ("Origin", "http://attacker.example")], self.CHAT, 403),
+                 ("POST", "/v1/messages", [host], b"{}", 401), ("PUT", "/v1/models", [host, key], None, 501)]
+        for method, path, headers, body, status in cases:
+            st, h, out = self.ask(http_, method, path, headers, body)
+            self.assertEqual(st, status, (method, path, out[:200]))
+            self.assertEqual({k: h[k] for k in want}, want, (method, path, status))
+            if ("Origin", page) in headers:  # (the listed origin's CORS headers as before)
+                self.assertEqual(h["Access-Control-Allow-Origin"], page, (method, path))
+            if path == "/v1/chat/completions" and body == stream:
+                self.assertEqual(h["Content-Type"], "text/event-stream")
+                self.assertIn(b"data: [DONE]", out)
+        out = http_.raw(b"GET /health HTTP/x\r\n\r\n", timeout=10)  # (an error of the stdlib's own)
+        self.assertTrue(out.startswith(b"HTTP/1.1 400 "), out[:100])
+        for k, v in want.items():
+            self.assertIn(f"\r\n{k}: {v}\r\n".encode(), out)
+        # (a 100 Continue is no answer: as it was; the answer after it has both)
+        with socket.create_connection(("127.0.0.1", http_.port), timeout=10) as s:
+            s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: k\r\nConnection: close\r\n"
+                      b"Expect: 100-continue\r\nContent-Length: %d\r\n\r\n" % len(self.CHAT))
+            interim = b""
+            while not interim.endswith(b"\r\n\r\n"):
+                interim += s.recv(1)
+            self.assertEqual(interim, b"HTTP/1.1 100 Continue\r\n\r\n")
+            s.sendall(self.CHAT)
+            out = b""
+            while not out.endswith(b"}"):
+                out += s.recv(65536)
+            self.assertTrue(out.startswith(b"HTTP/1.1 200 "), out[:100])
+            for k, v in want.items():
+                self.assertIn(f"\r\n{k}: {v}\r\n".encode(), out)
+        loading = self.mk.HTTPServer(("127.0.0.1", 0), self.mk.make_loading_handler())  # (the model loads)
+        threading.Thread(target=loading.serve_forever, daemon=True).start()
+        self.addCleanup(loading.server_close)
+        self.addCleanup(loading.shutdown)
+        st, h, _ = self.ask(types.SimpleNamespace(port=loading.server_address[1]), "GET", "/health", [("Host", "localhost")])
+        self.assertEqual((st, {k: h[k] for k in want}), (503, want))
+        http_.httpd.slots = threading.BoundedSemaphore(1)  # (past MK_MAX_CONNECTIONS: the accept loop's own 503)
+        with socket.create_connection(("127.0.0.1", http_.port), timeout=10) as hold:
+            t0 = time.monotonic()
+            while http_.httpd.slots._value and time.monotonic() - t0 < 5:
+                time.sleep(0.01)
+            with socket.create_connection(("127.0.0.1", http_.port), timeout=10) as s:
+                out = s.recv(65536)
+            self.assertTrue(out.startswith(b"HTTP/1.1 503 "), out[:100])
+            for k, v in want.items():
+                self.assertIn(f"\r\n{k}: {v}\r\n".encode(), out)
+            hold.close()
+
     def test_no_gate_answers_everything(self) -> None:
         _, http_ = self.serve(base._ScriptEngine(["ok"]))  # (HTTPServer.gate None: every request is answered)
         st, _, _ = self.ask(http_, "GET", "/health", [("Host", "anything.example"), ("Origin", "http://x.example")])

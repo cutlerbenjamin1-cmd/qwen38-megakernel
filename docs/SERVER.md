@@ -469,12 +469,14 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 - **Scheduling:** requests wait for a free slot in arrival order. A request takes the free slot whose cached sequence
   shares the most with its prompt, less what that discards of the slot's last prompt: a conversation's next turn goes
   back to its own slot, and a new conversation takes an empty slot before it evicts another one for the few template
-  tokens they share. While slots decode, a waiting prompt (the oldest, when several wait) is fed 256 rows per cycle,
-  right before their step (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so
-  they keep decoding, slower, while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`:
-  tokens per call). A stop string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of
-  the next cycle; a client that leaves while its request waits is dropped from the queue, and one that leaves while its
-  prompt is fed stops it at the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot
+  tokens they share. While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
+  (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
+  while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`: tokens per call). When
+  several wait, the one with the fewest tokens left goes first (a short request does not wait for a long prompt's whole
+  feed), unless one was passed over for as many tokens as it has left: that one goes on to its end, so no prompt waits
+  longer than its own feed takes. The order changes no output (each slot's rows do not depend on what runs beside it).
+  A stop string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of the next cycle; a
+  client that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed stops it at the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot
   decoding), the engine's next 1,024-token chunk inside the call (`mk_cancel`), the slot back at the newest checkpoint
   the call neither saved nor evicted. A prompt fed whole holds the scheduler until it is read: requests that arrive
   meanwhile wait for it.
@@ -1163,7 +1165,10 @@ another client's, as with llama-server.
   llama-server reflects any origin, this server does not). Pages of other sites, of another port on this machine (any
   other local web app) and `file:` pages (`Origin: null`, unless `null` is listed) get a 403, also for the simple
   requests (a `text/plain` POST) a page may send without a preflight, so a page cannot start a long prefill, evict the
-  cached conversation or read anything. The 403 comes before the body is read and the connection closes.
+  cached conversation or read anything. The 403 comes before the body is read and the connection closes. Requests a
+  page sends without an Origin (an `<img>`, a `<script>`, a frame) are answered, but every response carries
+  `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, so the browser hands another
+  site's page neither the body nor the outcome of such a load (whether `/slots?fail_on_no_slot=1` says busy).
 - **CORS:** a listed origin gets `Access-Control-Allow-Origin` + `Vary: Origin` on every response (errors, streams and
   the 503 while loading too), and its preflights (`OPTIONS`) are answered 200 with `Access-Control-Allow-Methods: GET,
   POST, OPTIONS`, the headers it asked for and `Access-Control-Max-Age: 86400` (Chrome's

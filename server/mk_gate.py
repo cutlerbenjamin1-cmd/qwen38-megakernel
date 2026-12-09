@@ -21,6 +21,9 @@ ORIGIN_RE = re.compile(rf"([A-Za-z][A-Za-z0-9+.-]*)://({HOST_NAME})(?::([0-9]{{0
 DEFAULT_PORTS = {"http": 80, "https": 443}
 CORS_METHODS = "GET, POST, OPTIONS"
 CORS_MAX_AGE = 86400  # seconds a browser may keep a preflight's answer (every request is still checked)
+# on every answer: only the server's own pages may embed one (no-cors loads: <img>, <script>, frames), and the browser
+# takes its Content-Type as given
+NO_EMBED_HEADERS = (("Cross-Origin-Resource-Policy", "same-origin"), ("X-Content-Type-Options", "nosniff"))
 HEADER_LIST_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+(?:[ \t]*,[ \t]*[!#$%&'*+.^_`|~0-9A-Za-z-]+)*")
 
 
@@ -424,7 +427,19 @@ class GatedHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    sent_code = 0  # the status of the response being sent (send_response_only)
+
+    def send_response_only(self, code, message=None):
+        self.sent_code = int(code)
+        super().send_response_only(code, message)
+
     def end_headers(self):
+        # (a web page of another origin cannot load an answer as an image, a script or a frame, nor tell its status from
+        # such a load (is the model busy?); the listed origins' CORS fetches are not such loads. Not on a 100 Continue:
+        # the answer follows it)
+        if self.sent_code >= 200:
+            for k, v in NO_EMBED_HEADERS:
+                self.send_header(k, v)
         if self.cors:
             self.send_header("Access-Control-Allow-Origin", self.cors)
             self.send_header("Vary", "Origin")

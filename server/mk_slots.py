@@ -112,6 +112,7 @@ class SlotJob:
         self.sched, self.toks, self.sp, self.max_new, self.rid = sched, toks, sp, max_new, rid
         self.q = queue.Queue()
         self.state, self.slot, self.reused, self.left, self.n = "queued", None, 0, len(toks), 0
+        self.passed = 0  # prompt tokens fed to other slots while this prompt waited to be fed (SlotScheduler.cycle)
         self.match = self.held = 0  # the prompt's common prefix with its slot's sequence, that sequence's length
         # the slot's (cycles, drafted, accepted) when the job began decoding, the job's own since (None: unknown), and
         # those as of the last cycle the request took from q (they travel with each cycle's tokens: the scheduler may
@@ -193,7 +194,9 @@ class SlotScheduler:
     While slots decode, a waiting prompt is fed in chunks, one per cycle right before their step (a failed chunk fails
     only its own request: the step is a call of its own; MK_PF_MIX rows, default 256; MK_PF_MIX=0: MK_PF_CHUNK tokens
     between the cycles, default 512, 0: the whole prompt), so they keep decoding while a long prompt is read; while none decodes,
-    MK_PF_SOLO tokens per call (default 0: the whole prompt). With MK_EXACT the chunks change no row (the engine feeds
+    MK_PF_SOLO tokens per call (default 0: the whole prompt). Of several waiting prompts the one with the fewest tokens left
+    is fed first, unless another was passed over for as many tokens as it has left: that one goes on to its end, so none
+    waits longer than its own feed takes. With MK_EXACT the chunks change no row (the engine feeds
     every chunk but a prompt's last as batched rows, each ending on the 32-token scan grid: up to 31 tokens off the
     budget; a last chunk of 32 tokens or fewer joins the one before, so the prompt keeps its checkpoint), so a prompt that
     arrives while others decode gets the reply it gets alone. A closed job is dropped from the queue, its prefill abandoned at the next chunk, or its slot left out of the
@@ -372,9 +375,12 @@ class SlotScheduler:
         for slot in [s for s, j in self.active.items() if j.closed]:
             self._finish(slot)
         slots = None  # (the slots this cycle steps)
-        if self.filling:  # one chunk of the oldest admitted prompt; first a closed one's slot is freed, oldest or not
+        if self.filling:  # one chunk of a waiting prompt: a closed one's slot is freed first; then the prompt with the
+            # fewest tokens left (the oldest of those), unless one was passed over for as many tokens as it has left: the
+            # oldest such, to its end. So no prompt waits longer than its own feed takes (MK_EXACT: the order changes no row)
             slot = next((s for s, j in self.filling.items() if j.closed), None)
-            slot = next(iter(self.filling)) if slot is None else slot
+            slot = next((s for s, j in self.filling.items() if j.passed >= j.left), None) if slot is None else slot
+            slot = min(self.filling, key=lambda s: self.filling[s].left) if slot is None else slot
             job = self.filling[slot]
             try:
                 if job.closed:  # (the slot keeps what was fed)
@@ -386,9 +392,13 @@ class SlotScheduler:
                         slots = sorted(self.active)
                     # (a call of its own can hold the whole prompt: a watcher stops it once the job is closed; a mixed
                     # chunk of 256 rows is within one engine chunk, which a cancel does not split)
+                    left = job.left
                     with self.watch(lambda: job.closed) if self.watch and not mixed else contextlib.nullcontext():
                         job.left = eng.slot_prefill(slot, self.mix if mixed else (self.chunk if self.active else self.solo)
                                                     or 1 << 30)
+                    for other in self.filling.values():  # (the prompts this chunk went before)
+                        if other is not job:
+                            other.passed += left - job.left
                     if job.left == 0:
                         self._prefilled(slot, job)
             except PrefillCancelled:  # (its client left during the call: the engine went back to a checkpoint before it)
