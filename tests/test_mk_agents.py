@@ -667,6 +667,32 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", 0, 0)])  # (b never reached the engine)
         self.assertEqual(sched.seq[0], list(range(100, 300))[:200 - a.left])  # (what the slot keeps)
 
+    def test_a_closed_prompt_behind_another_frees_its_slot_at_once(self) -> None:
+        """a prompt whose client left while it waited behind another prompt being fed is abandoned at the next cycle, not
+        when the prompt ahead of it is done: a request waiting for a slot gets that one meanwhile"""
+        eng = _SlotEngine(prefill_delay=0.01)
+        srv = _slot_server(self.mk, eng, n=2)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        sched.solo = 8  # (MK_PF_SOLO: the prompt ahead is fed 8 tokens a cycle, 50 cycles)
+        b = sched.submit(list(range(100, 500)), sp, 4, 1)
+        c = sched.submit(list(range(600, 640)), sp, 4, 2)
+        t0 = time.time()
+        while c.state != "prefill":
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.002)
+        c.close()
+        d = sched.submit(list(range(700, 740)), sp, 4, 3)
+        while d.state == "queued":
+            self.assertLess(time.time() - t0, 10)
+            time.sleep(0.002)
+        self.assertGreater(b.left, 100, "the request waited for the prompt ahead to be fed")
+        self.assertEqual(c.q.get(timeout=5), [])
+        self.assertEqual(d.slot, c.slot)
+        self.assertIn(("abandon", c.slot), eng.calls)
+        for job in (b, d):
+            job.close()
+        self.idle(srv)
+
     def test_a_client_leaving_stops_its_solo_prefill(self) -> None:
         """no slot decodes: a prompt goes to the engine in one call (MK_PF_SOLO=0); its client leaving stops that call at
         the engine's next chunk (mk_cancel from a watcher thread), so a request that waited meanwhile gets a slot at once"""

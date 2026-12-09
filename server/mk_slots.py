@@ -369,8 +369,9 @@ class SlotScheduler:
         for slot in [s for s, j in self.active.items() if j.closed]:
             self._finish(slot)
         slots = None  # (the slots this cycle steps)
-        if self.filling:  # one chunk of the oldest admitted prompt
-            slot = next(iter(self.filling))
+        if self.filling:  # one chunk of the oldest admitted prompt; first a closed one's slot is freed, oldest or not
+            slot = next((s for s, j in self.filling.items() if j.closed), None)
+            slot = next(iter(self.filling)) if slot is None else slot
             job = self.filling[slot]
             try:
                 if job.closed:  # (the slot keeps what was fed)
