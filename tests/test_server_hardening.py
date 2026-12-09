@@ -1096,13 +1096,30 @@ class RequestLimitTests(_GateCase):
             b.close()
             self.until(lambda: http_.httpd.slots._value == 2, "every slot back")
 
-    def test_a_failed_thread_start_returns_its_slot(self) -> None:
+    def test_a_failed_thread_start_returns_its_slot_and_closes_at_once(self) -> None:
+        # (in the accept loop: not the lingering close, which would hold every new connection up to 5-30 s)
         _, http_ = self.serve(base._ScriptEngine(["ok"]))
         http_.httpd.slots = threading.BoundedSemaphore(2)
-        with mock.patch.object(socketserver.ThreadingMixIn, "process_request", side_effect=RuntimeError("no thread")):
-            with self.assertRaises(RuntimeError):
-                http_.httpd.process_request(None, None)
+        err = io.StringIO()
+        with mock.patch.object(socketserver.ThreadingMixIn, "process_request",
+                               side_effect=RuntimeError("can't start new thread")), \
+                mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+            for _ in range(3):
+                a, b = TransportTests.tcp_pair()
+                self.addCleanup(b.close)
+                b.sendall(b"GET /health HTTP/1.1\r\n")  # (a client still sending: the lingering close would wait for it)
+                t0 = time.monotonic()
+                http_.httpd.process_request(a, b.getsockname())
+                self.assertLess(time.monotonic() - t0, 0.5)
+                self.assertEqual(a.fileno(), -1)  # (closed)
+                b.settimeout(5)
+                try:
+                    self.assertEqual(b.recv(100), b"")
+                except ConnectionResetError:  # (closed with the client's bytes unread)
+                    pass
         self.assertEqual(http_.httpd.slots._value, 2)
+        self.assertEqual(err.getvalue().count("a connection got no thread (RuntimeError(\"can't start new thread\"))"), 1)
+        self.assertEqual(http_.post(self.OK)[0], 200)
 
     def test_a_network_listener_without_a_key_is_warned_about(self) -> None:
         for host in ("127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST.", "::1", "[::1]"):

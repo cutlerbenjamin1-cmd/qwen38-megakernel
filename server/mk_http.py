@@ -1083,16 +1083,23 @@ class HTTPServer(ThreadingHTTPServer):
     def __init__(self, *a, **kw):
         self.bodies = BodyBudget(max(mk_limits.MAX_INFLIGHT_MB, mk_limits.MAX_BODY_MB) << 20)
         self.slots = threading.BoundedSemaphore(mk_limits.MAX_CONNECTIONS)
-        self.full_logged = 0.0
+        self.full_logged = self.thread_logged = 0.0
         self.refusals = RefusalLines()  # (GatedHandler.refused)
         super().__init__(*a, **kw)
 
     def process_request(self, request, client_address):
         """a thread for the connection, or past MK_MAX_CONNECTIONS a 503 without one (this is the accept loop: nothing
-        here may wait, so no lingering close)"""
+        here may wait, so no lingering close); a connection whose thread cannot start (out of threads or memory) is
+        closed here too, not by shutdown_request, which lingers"""
         if self.slots.acquire(blocking=False):
             try:
                 super().process_request(request, client_address)
+            except Exception as e:
+                self.slots.release()
+                if time.monotonic() - self.thread_logged >= 60:
+                    self.thread_logged = time.monotonic()
+                    log(f"a connection got no thread ({e!r}): closed (the next ones in a minute are not logged)")
+                self.close_request(request)
             except BaseException:
                 self.slots.release()
                 raise
