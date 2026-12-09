@@ -472,7 +472,7 @@ class VideoDecoder:
                 th.join(5)
                 if not th.is_alive():
                     p.stderr.close()
-            if killed.is_set():
+            if killed.is_set() and p.returncode != 0:  # (exit code 0: ffmpeg had ended as the timer fired)
                 raise BadRequest(f"video: decoding took over {timeout} s")
             big = re.search(r"Picture size (\d+)x(\d+) exceeds specified max pixel count", err.decode(errors="replace"))
             if big:  # (-max_pixels: ffmpeg did not decode a frame, also after others of a smaller size)
