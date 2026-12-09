@@ -77,12 +77,15 @@ else:
 # changes the replies of a server started with MK_PF_SOLO=n, STUB_BREAK=nolog logs no park or side request; /v1/messages
 # and /v1/responses answer with thinking (STUB_BREAK=nothink: without); a request with an image to a server started
 # without --mmproj is refused; with --agents and -v the slot prefill chunk line (STUB_BREAK=slotchunk: 0 whatever
-# MK_PF_SOLO asks; noslotline: none)
+# MK_PF_SOLO asks; noslotline: none). With --agents 2 a chat request takes 0.4 s and GET /slots shows the requests in
+# flight as decoding (STUB_BREAK=serial: one at a time; beside: a reply that had another beside it changes)
 STUB_SERVER = r'''
-import hashlib, json, os, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import contextlib, hashlib, json, os, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port = int(sys.argv[sys.argv.index("--port") + 1])
 served = [0]
+AG2 = "--agents" in sys.argv and sys.argv[sys.argv.index("--agents") + 1] == "2"
+inflight, lock, serial = [0], threading.Lock(), threading.Lock()
 if os.environ.get("MK_KV_WIN") and os.environ.get("STUB_BREAK") != "nowindow":
     print("[mk] KV recent window", flush=True)
 if "--agents" in sys.argv and "-v" in sys.argv and os.environ.get("STUB_BREAK") != "noslotline":
@@ -99,12 +102,24 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def do_GET(self):
+        if self.path == "/slots":
+            self.send([{"id": i, "state": "decode" if i < inflight[0] else "idle"} for i in range(2)])
+            return
         self.send({"status": "ok"})
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/tokenize":
             self.send({"tokens": json.loads(body)["content"].split()})
             return
+        beside = False
+        if AG2:
+            with serial if os.environ.get("STUB_BREAK") == "serial" else contextlib.nullcontext():
+                with lock:
+                    inflight[0] += 1
+                time.sleep(0.4)
+                with lock:
+                    beside = inflight[0] > 1
+                    inflight[0] -= 1
         served[0] += 1
         if served[0] > 1 and os.environ.get("STUB_BREAK") != "nolog":
             print("#2 parked the cached conversation\n#2 side request done", flush=True)
@@ -112,6 +127,7 @@ class H(BaseHTTPRequestHandler):
         text = hashlib.sha256(key.encode()).hexdigest()[:24]
         if os.environ.get("STUB_BREAK") == "warm" and served[0] > 1: text += "!"
         if os.environ.get("STUB_BREAK") == "solo" + os.environ.get("MK_PF_SOLO", "-"): text += "?"
+        if os.environ.get("STUB_BREAK") == "beside" and beside: text += "~"
         cached = 0 if served[0] == 1 or os.environ.get("STUB_BREAK") == "nocache" else 2000
         think = [] if os.environ.get("STUB_BREAK") == "nothink" else ["t" + text]
         if b"image_url" in body and "--mmproj" not in sys.argv:
@@ -131,7 +147,7 @@ class H(BaseHTTPRequestHandler):
         self.send({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
                    "usage": {"completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": cached}}})
 
-HTTPServer(("127.0.0.1", port), H).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 '''
 
 
@@ -179,11 +195,11 @@ class ExactnessScriptTests(unittest.TestCase):
         passes = [ln for ln in out.splitlines() if ln.startswith("PASS ")]
         self.assertEqual(len(passes), len(set(passes)), out)  # (no check twice)
         # depth 2 + D, F; mtp 2 + D, F; long q8 2 + D, F; policy 1 + F; chunks 2 per cache; server 3 per cache; per cache: park
-        # 3 + side 2, resume 3, deep 4; full 1; agents 1 + F; thinking 2 (image: skipped, no --mmproj)
+        # 3 + side 2, resume 3, deep 4; full 1; agents 1 + F; agents2 2 + F; thinking 2 (image: skipped, no --mmproj)
         self.assertEqual(collections.Counter(re.match(r"PASS (\w+)", ln)[1] for ln in passes),
                          {"depth": 4, "mtp": 4, "long": 4, "policy": 2, "chunks": 6, "server": 9, "park": 15, "resume": 9,
-                          "deep": 12, "full": 1, "agents": 2, "thinking": 2}, out)
-        self.assertIn("70 passed, 0 failed", out)
+                          "deep": 12, "full": 1, "agents": 2, "agents2": 4, "thinking": 2}, out)
+        self.assertIn("74 passed, 0 failed", out)
         self.assertIn("SKIP image: no vision projector", out)
 
     def test_a_depth_that_changes_the_ids_fails(self) -> None:
@@ -319,6 +335,37 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL agents: the chunks prompt fed in slot prefill chunks of 100 (MK_PF_SOLO)", out)
 
+    def test_two_requests_at_once_that_answer_differently_from_alone_fail(self) -> None:
+        rc, out = self.run_script("ag2", "--legs", "agents2", "--presets", "q8,F")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("PASS agents2"), 4, out)
+        rc, out = self.run_script("ag2b", "--legs", "agents2", "--presets", "q8,F", STUB_BREAK="beside")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL agents2, essay: the greedy reply beside another request (--agents 2) equals the reply alone", out)
+        self.assertIn("FAIL agents2 F, essay: ", out)
+        with open(os.path.join(self.tmp.name, "ag2", "exactness.json"), encoding="utf-8") as f:
+            res = json.load(f)["results"]
+        self.assertEqual(sorted(k for k in res if "agents2/" in k),
+                         ["F/agents2/chunks prompt", "F/agents2/essay", "agents2/chunks prompt", "agents2/essay"])
+
+    def test_two_requests_that_never_decoded_at_once_fail(self) -> None:
+        rc, out = self.run_script("ag2s", "--legs", "agents2", "--presets", "q8", STUB_BREAK="serial")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("GET /slots never showed both requests decoding (at most 1 at once)"), 2, out)
+
+    def test_a_callers_kv_settings_do_not_reach_the_q8_checks(self) -> None:
+        # a shell that serves preset F (MK_KV, MK_KV_WIN): the q8 checks still run, and record, the q8_0 cache's results
+        legs = ("--legs", "depth,mtp,server", "--presets", "q8")
+        self.assertEqual(self.run_script("kv_clean", *legs)[0], 0)
+        rc, out = self.run_script("kv_left", *legs, MK_KV="K*=5r,V*=5", MK_KV_WIN="2048")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(this shell's MK_KV and MK_KV_WIN are not used: each check runs its own preset's cache)", out)
+        got = []
+        for run in ("kv_clean", "kv_left"):
+            with open(os.path.join(self.tmp.name, run, "exactness.json"), encoding="utf-8") as f:
+                got.append(json.load(f)["results"])
+        self.assertEqual(got[0], got[1])
+
     def test_a_failing_cli_is_reported_with_its_error(self) -> None:
         rc, out = self.run_script("fail", "--legs", "depth", STUB_FAIL="1")
         self.assertEqual(rc, 1, out)
@@ -432,6 +479,19 @@ def exactness():
     ex = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ex)
     return ex
+
+
+class OptionDocsTests(unittest.TestCase):
+    def test_the_configuration_row_names_every_leg_and_option(self) -> None:
+        with open(os.path.join(ROOT, "docs", "CONFIGURATION.md"), encoding="utf-8") as f:
+            row = next(ln for ln in f if ln.startswith("| `scripts/exactness.py`"))
+        m = re.search(r"`--legs LIST` \(default every leg: `([a-z0-9,]+)`\)", row)
+        self.assertIsNotNone(m, row)
+        self.assertEqual(m[1].split(","), list(exactness().LEGS))
+        with open(SCRIPT, encoding="utf-8") as f:
+            opts = re.findall(r'add_argument\((?:"(-\w)", )?"(--[\w-]+)"', f.read())
+        self.assertGreater(len(opts), 10)
+        self.assertEqual([long for short, long in opts if f"`{short or long} " not in row], [])
 
 
 class CompareRuleTests(unittest.TestCase):

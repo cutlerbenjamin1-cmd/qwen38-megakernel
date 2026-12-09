@@ -4,7 +4,7 @@ uses are plain functions here). Sampled drafts: a row whose only candidate is th
 accepted with probability min(1, p(d) / q'(d)) = 1; a q'(d) summed from duplicate entries can round above 1 and fail the
 test u q'(d) < p(d) for the largest u. The row then accepts d all the same and the next row is verified, as when the
 test passes: every row up to the first one that keeps a token other than its draft gets its own token (main_control
-reads them all)."""
+reads them all). main_control itself, cut out the same way: a launch whose target holds no token."""
 import ctypes
 import os
 import re
@@ -193,6 +193,99 @@ class SampledDraftRows(unittest.TestCase):
         self.assertGreaterEqual(seed, 0)
         got, err = self.sample(seed, n, tok, cand, [[(1.0, d1)], [(1.0, 11)]])
         self.assertEqual((got, err), ([3, UNSET, UNSET], 0))
+
+
+# main_control (the cycle's control step, single-thread device code) on the same terms: its Ctl and constants from
+# mk_shared.cuh, cB as a struct of the fields it uses, the penalty counts with a guard word on either side
+CTL_TU = EXPORT + r'''
+#include <cstring>
+#define __device__
+#define __forceinline__ inline
+static inline int max(int a, int b) { return a > b ? a : b; }
+@SHARED@
+@CTL@;
+static unsigned short PC[VOCAB + 2]; // (PC[0], PC[VOCAB + 1]: guards)
+static struct { Ctl * ctl; int err[2]; unsigned short * pcnt; } cB;
+@MAIN_CONTROL@
+EXPORT int mkt_maxd() { return MAXD; }
+// out: err[0], err[1], n_out, mtp_R, mtp_P, the guard words, then mtp_tok[0 .. mtp_R)
+EXPORT void mkt_control(int mode, int last, int T, const int * tgt, int pen, int mtp, int n, const int * tok, int mtp_valid,
+                        int * out) {
+    static Ctl c;
+    memset(&c, 0, sizeof(c));
+    memset(PC, 0, sizeof(PC));
+    c.n = n, c.mtp_valid = mtp_valid;
+    for (int i = 0; i < MAXD; i++) c.tok[i] = tok[i];
+    cB.ctl = &c, cB.err[0] = cB.err[1] = 0, cB.pcnt = PC + 1;
+    main_control(mode, last, T, tgt, pen != 0, mtp != 0);
+    out[0] = cB.err[0], out[1] = cB.err[1], out[2] = c.n_out, out[3] = c.mtp_R, out[4] = c.mtp_P;
+    out[5] = PC[0], out[6] = PC[VOCAB + 1];
+    for (int i = 0; i < c.mtp_R; i++) out[7 + i] = c.mtp_tok[i];
+}
+EXPORT int mkt_pcnt(int id) { return PC[id + 1]; }
+'''
+
+
+def _ctl_tu():
+    mk = (ROOT / "qwen38_mk.cu").read_text(encoding="utf-8")
+    shared = (ROOT / "mk_shared.cuh").read_text(encoding="utf-8")
+    heads = ("enum { MODE_PREFILL ", "constexpr int D = ", "#define MK_MAXD ", "constexpr int MAXD = ")
+    i = shared.find("\nstruct Ctl {")
+    if i < 0:
+        raise LookupError("mk_shared.cuh: no struct Ctl: update tests/test_sample_targets.py")
+    return (CTL_TU.replace("@SHARED@", "\n".join(_line(shared, h) for h in heads))
+            .replace("@CTL@", shared[i + 1:_close(shared, shared.index("{", i))])
+            .replace("@MAIN_CONTROL@", _fn(mk, "main_control")))
+
+
+class ControlStep(unittest.TestCase):
+    """a launch whose target row holds no token (an id < 0: a failed sampling or a NaN row, err[0]): the MTP catch-up
+    rows and the penalty counts main_control writes stay valid, so the next launch reads no row outside the vocabulary"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dir = tempfile.mkdtemp(prefix="mk-ctl-")
+        cls.addClassCleanup(shutil.rmtree, cls.dir, True)
+        cmd = compiler(cls.dir)
+        if cmd is None:
+            raise unittest.SkipTest(NO_CXX)
+        src = Path(cls.dir, "ctl.cpp")
+        src.write_text(_ctl_tu(), encoding="utf-8")
+        lib = Path(cls.dir, "ctl.dll" if os.name == "nt" else "ctl.so")
+        r = subprocess.run(cmd(src.name, lib.name), cwd=cls.dir, capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            raise RuntimeError(f"{' '.join(cmd(src.name, lib.name))} failed:\n{r.stdout}{r.stderr}")
+        cls.L = ctypes.CDLL(str(lib))
+        cls.addClassCleanup(unload, cls.L)
+        cls.maxd = cls.L.mkt_maxd()
+
+    def control(self, mode, T, tgt, n=50, tok=(), last=1, pen=1, mtp=1):
+        tok = list(tok) + [0] * (self.maxd - len(tok))
+        tgt = list(tgt) + [0] * (self.maxd - len(tgt))
+        out = (ctypes.c_int * (8 + self.maxd + 3))()
+        self.L.mkt_control(mode, last, T, (ctypes.c_int * self.maxd)(*tgt), pen, mtp, n, (ctypes.c_int * self.maxd)(*tok), n, out)
+        err0, err1, n_out, R, P, lo, hi = list(out)[:7]
+        return dict(err=(err0, err1), n_out=n_out, P=P, guards=(lo, hi), mtp_tok=list(out)[7:7 + R])
+
+    def test_a_failed_bonus_after_accepted_drafts(self) -> None:
+        # decode, T 4: drafts 101 and 102 accepted, the third row's target -1
+        r = self.control(1, 4, [101, 102, -1], tok=[100, 101, 102, 103])
+        self.assertEqual((r["err"], r["n_out"], r["P"]), ((1, 0), 3, 53))
+        self.assertEqual(r["mtp_tok"], [100, 101, 102, 0])  # (the row after the accepted ones: token 0, a valid embedding)
+        self.assertEqual(r["guards"], (0, 0), "a penalty count written outside the vocabulary")
+        self.assertEqual([self.L.mkt_pcnt(t) for t in (101, 102)], [1, 1])
+
+    def test_a_failed_prefill_end(self) -> None:
+        r = self.control(0, 3, [-1], tok=[7, 8, 9])
+        self.assertEqual(r["err"][0], 1)
+        self.assertTrue(all(0 <= t for t in r["mtp_tok"]), r)
+        self.assertEqual(r["guards"], (0, 0))
+
+    def test_a_good_launch_counts_its_tokens(self) -> None:
+        r = self.control(1, 3, [101, 102, 103], tok=[100, 101, 102])
+        self.assertEqual((r["err"], r["n_out"]), ((0, 0), 3))
+        self.assertEqual(r["mtp_tok"], [100, 101, 102, 103])
+        self.assertEqual([self.L.mkt_pcnt(t) for t in (101, 102, 103)], [1, 1, 1])
 
 
 if __name__ == "__main__":

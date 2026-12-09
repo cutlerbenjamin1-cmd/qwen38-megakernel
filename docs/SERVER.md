@@ -36,7 +36,7 @@ The launchers start the server with the recommended settings:
 scripts/serve.sh                     # Linux / WSL2: http://127.0.0.1:8080, 120,000-token context
 scripts/serve.sh 8080 64000          # port, context
 MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 262144   # preset D: the model's full context on 24 GB
-MK_HOST=0.0.0.0 scripts/serve.sh     # reachable from other machines on the LAN
+MK_HOST=0.0.0.0 MK_API_KEY=<a secret> scripts/serve.sh   # reachable from other machines on the LAN, with a key
 ```
 
 ```bat
@@ -469,14 +469,15 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 - **Scheduling:** requests wait for a free slot in arrival order. A request takes the free slot whose cached sequence
   shares the most with its prompt, less what that discards of the slot's last prompt: a conversation's next turn goes
   back to its own slot, and a new conversation takes an empty slot before it evicts another one for the few template
-  tokens they share. While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
-  (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
-  while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`: tokens per call). A stop
-  string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of the next cycle; a client
-  that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed stops it at
-  the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot decoding), the engine's next
-  1,024-token chunk inside the call (`mk_cancel`), the slot back at the newest checkpoint the call neither saved nor
-  evicted. A prompt fed whole holds the scheduler until it is read: requests that arrive meanwhile wait for it.
+  tokens they share. While slots decode, a waiting prompt (the oldest, when several wait) is fed 256 rows per cycle,
+  right before their step (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so
+  they keep decoding, slower, while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`:
+  tokens per call). A stop string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of
+  the next cycle; a client that leaves while its request waits is dropped from the queue, and one that leaves while its
+  prompt is fed stops it at the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot
+  decoding), the engine's next 1,024-token chunk inside the call (`mk_cancel`), the slot back at the newest checkpoint
+  the call neither saved nor evicted. A prompt fed whole holds the scheduler until it is read: requests that arrive
+  meanwhile wait for it.
 - **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
   (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
   The single-conversation cache features are off: side requests, parked conversations, pinned checkpoints and the

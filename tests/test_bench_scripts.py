@@ -7,9 +7,11 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -362,6 +364,139 @@ class CopyClientTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(self.cc.table([p]), 1)
             self.assertIn("KV ROWS DIFFER: verbatim 0 rep 0: on against off, slots [1]", out.getvalue())
+
+
+# The benches of `make check` compile engine code they do not hold whole: kvattn_bench.cu the attention kernels cut out of
+# qwen38_mk.cu (bench/kvattn_gen.py), wvgemm_bench.cu the dp4a GEMVs (bench/wv_extract.py), attn_bench.cu prefill_attn.cuh
+# after its copies of the engine's helpers (bench/attn_copies.py), mmq_bench.cu prefill_gemm.cuh. An engine function that
+# such code calls and the bench's compiled text does not define stops `make check` from compiling, which only nvcc would
+# show (it happened when attn_core began to call attn_combine): these checks find it without a compiler.
+ENGINE_SRC = ("qwen38_mk.cu", "mk_shared.cuh", "prefill.cuh", "prefill_gemm.cuh", "prefill_attn.cuh", "wv.cuh", "wv_dev.cuh")
+_TPL = r"template\s*<[^;{}()]*?>\s*"
+# the engine's device functions: defined or declared at column 0; what a bench defines: any function, or a macro with
+# arguments; a call: a name, template arguments maybe, then "("
+ENGINE_FN = re.compile(r"^(?:" + _TPL + r")?(?:static\s+)?__device__\b[^;{=]*?\b([A-Za-z_]\w*)\s*\(", re.M)
+ANY_FN = re.compile(r"^\s*(?:" + _TPL + r")?(?:(?:static|inline)\s+)*(?:__device__|__host__|__global__)\b[^;{=]*?"
+                    r"\b([A-Za-z_]\w*)\s*\(|^\s*#\s*define\s+([A-Za-z_]\w*)\(", re.M)
+CALL = re.compile(r"\b([A-Za-z_]\w*)\s*(?:<[^<>;(){}]*(?:<[^<>;(){}]*>[^<>;(){}]*)*>)?\s*\(")
+INT_MACRO = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)[ \t]+(-?\d+)\b", re.M)
+PP = re.compile(r"#\s*(if|ifdef|ifndef|elif|else|endif)\b\s*(.*)$")
+
+
+def read(rel):
+    with open(os.path.join(ROOT, *rel.split("/")), encoding="utf-8") as f:
+        return f.read()
+
+
+def code(t):
+    """C++ text without comments and string literals"""
+    t = re.sub(r"/\*.*?\*/", " ", t, flags=re.S)
+    t = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', t)
+    return "\n".join(ln.split("//")[0] for ln in t.split("\n"))
+
+
+def live(t, macros):
+    """t without the lines that `#if NAME`, `#if !NAME`, `#ifdef NAME` or `#ifndef NAME` switch off (macros: name -> value;
+    a name not there is undefined); under any other condition both branches stay"""
+    out, stack = [], []  # stack: [this branch on, the condition known]
+    for ln in t.split("\n"):
+        m = PP.match(ln.strip())
+        if not m:
+            if all(on for on, _ in stack):
+                out.append(ln)
+            continue
+        kw, rest = m.group(1), m.group(2).strip()
+        if kw in ("if", "ifdef", "ifndef"):
+            c = re.fullmatch(r"(!?)\s*([A-Za-z_]\w*)", rest)
+            val = None
+            if c and c.group(2) != "defined":
+                val = bool(macros.get(c.group(2), 0)) if kw == "if" else c.group(2) in macros
+                val = val ^ (kw == "ifndef") ^ (c.group(1) == "!")
+            stack.append([val is not False, val is not None])
+        elif kw == "elif" and stack:
+            stack[-1] = [True, False]
+        elif kw == "else" and stack and stack[-1][1]:
+            stack[-1][0] = not stack[-1][0]
+        elif kw == "endif" and stack:
+            stack.pop()
+    return "\n".join(out)
+
+
+def make_defines(target):
+    """the -D NAME=value flags of the Makefile's recipe for target"""
+    m = re.search("^" + re.escape(target) + r":.*\n\t(.*)", read("Makefile"), re.M)
+    return {k: int(v) for k, v in re.findall(r"-D(\w+)=(-?\d+)", m.group(1))} if m else {}
+
+
+def undefined_callees(copied, compiled, defines=None):
+    """the engine's device functions that the copied texts call (in the branches the bench builds) and no compiled text
+    defines"""
+    engine = set()
+    for f in ENGINE_SRC:
+        engine |= set(ENGINE_FN.findall(code(read(f))))
+    macros = {}
+    for t in compiled:
+        macros.update((k, int(v)) for k, v in INT_MACRO.findall(t))
+    macros.update(defines or {})
+    calls, have = set(), set()
+    for t in copied:
+        calls |= set(CALL.findall(live(code(t), macros)))
+    for t in compiled:
+        have |= {a or b for a, b in ANY_FN.findall(code(t))}
+    return sorted(calls & engine - have)
+
+
+def run_script(*argv):
+    r = subprocess.run([sys.executable, *argv], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    return r.returncode, r.stdout + r.stderr
+
+
+class BenchCutTests(unittest.TestCase):
+    def kvattn_cut(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "kvattn_new.inc")
+            rc, msg = run_script(os.path.join("bench", "kvattn_gen.py"), ".", "WORK", out)
+            self.assertEqual(rc, 0, msg)
+            with open(out, encoding="utf-8") as f:
+                return f.read()
+
+    def test_every_engine_function_the_attention_cut_calls_is_cut_or_stubbed(self) -> None:
+        cut = self.kvattn_cut()
+        self.assertEqual(undefined_callees([cut], [cut, read("bench/kvattn_bench.cu"), read("mk_shared.cuh")]), [])
+
+    def test_a_callee_the_bench_lacks_is_found(self) -> None:
+        cut, bench = self.kvattn_cut(), read("bench/kvattn_bench.cu")
+        self.assertIn("attn_combine<", cut)  # (attn_core's idle blocks: the bench stubs it, in both namespaces)
+        no_stub = "\n".join(ln for ln in bench.split("\n") if not re.search(r"\bvoid attn_combine\(", ln))
+        self.assertEqual(undefined_callees([cut], [cut, no_stub, read("mk_shared.cuh")]), ["attn_combine"])
+        # a call that only a switched-off branch makes is no callee (MK_KV_EMU: a debug build's)
+        emu = ("__device__ void kvx_t() {\n#if MK_KV_EMU\n    kv_store_emu(0, 0, 0, 0, 0);\n#else\n"
+               "    attn_combine<1>(0, 0, 0);\n#endif\n}\n")
+        self.assertEqual(undefined_callees([emu], [emu, bench, read("mk_shared.cuh")]), [])
+        self.assertEqual(undefined_callees([emu], [emu, no_stub, read("mk_shared.cuh")]), ["attn_combine"])
+
+    def test_every_engine_function_the_gemv_copy_calls_is_copied(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "wv_ref.cuh")
+            rc, msg = run_script(os.path.join("bench", "wv_extract.py"), "qwen38_mk.cu", out)
+            self.assertEqual(rc, 0, msg)
+            with open(out, encoding="utf-8") as f:
+                ref = f.read()
+        self.assertEqual(undefined_callees([ref], [ref, read("bench/wvgemm_bench.cu"), read("wv_host.cuh")],
+                                           make_defines("bench/wvgemm_bench")), [])
+
+    def test_the_prefill_benches_define_every_engine_function_their_headers_call(self) -> None:
+        rc, msg = run_script(os.path.join("bench", "attn_copies.py"))
+        self.assertEqual(rc, 0, msg)  # (its copies of the engine's helpers are the engine's text)
+        shared = read("mk_shared.cuh")
+        attn = read("prefill_attn.cuh")
+        self.assertEqual(undefined_callees([attn], [read("bench/attn_bench.cu"), shared, attn]), [])
+        gemm = read("prefill_gemm.cuh")
+        mmq = [read("bench/mmq_bench.cu"), shared, read("mk_launch.h"), read("wv_host.cuh"), gemm]
+        self.assertEqual(undefined_callees([gemm], mmq, make_defines("bench/mmq_bench")), [])
+        # (a call into qwen38_mk.cu that attn_bench has no copy of is found)
+        self.assertEqual(undefined_callees([attn + "\n__device__ void kvx_t() { attn_combine<1>(0, 0, 0); }\n"],
+                                           [read("bench/attn_bench.cu"), shared, attn]), ["attn_combine"])
 
 
 if __name__ == "__main__":

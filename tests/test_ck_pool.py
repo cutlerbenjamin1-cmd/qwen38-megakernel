@@ -53,6 +53,7 @@ EXPORT void mkt_pool(int n) {
 }
 EXPORT void mkt_set(int i, int pos, int pin) { I.ck[i].pos = pos, I.ck[i].pin = pin; }
 EXPORT int mkt_pos(int i) { return I.ck[i].pos; }
+EXPORT int mkt_find(int pos) { return I.ck_find(pos); }
 EXPORT int mkt_pin(int i) { return I.ck[i].pin; }
 EXPORT void mkt_rs(int src, int slot) { I.ck_rs_src = src, I.ck_rs_slot = slot; }
 EXPORT void mkt_side(const int * pos, const int * pin, int n) { // (a side request keeps checkpoints pos[i] in slot i)
@@ -118,7 +119,7 @@ def _build(d):
     if r.returncode:
         raise RuntimeError(f"{' '.join(cmd(src.name, lib.name))} failed:\n{r.stdout}{r.stderr}")
     L = ctypes.CDLL(str(lib))
-    L.mkt_pos.restype = L.mkt_pin.restype = L.mkt_taken.restype = L.mkt_positions.restype = ctypes.c_int
+    L.mkt_pos.restype = L.mkt_pin.restype = L.mkt_taken.restype = L.mkt_positions.restype = L.mkt_find.restype = ctypes.c_int
     return L
 
 
@@ -174,6 +175,12 @@ class CkPool(unittest.TestCase):
         vp = (ctypes.c_char * (len(cks) + len(pins) + 1))()
         k = self.L.mkt_positions(_ints(cks), len(cks), exact, n0, hend, _ints(pins), len(pins), cap, stg_n, out, vp)
         return list(out)[:k], [p for p, v in zip(list(out)[:k], vp.raw[:k]) if v]
+
+    # ---- ck_find ----
+    def test_find_takes_held_positions_only(self):
+        # a free slot's pos is -1: a search for -1 (no checkpoint) finds none, however many slots are free
+        self.pool(4, have=(100, 200))
+        self.assertEqual([self.L.mkt_find(p) for p in (100, 200, 300, -1)], [0, 1, -1, -1])
 
     # ---- ck_assign ----
     def test_free_slots_first_in_order_nothing_evicted(self):

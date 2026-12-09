@@ -52,8 +52,8 @@ folder, `cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF
 folder, and refuses a package in which a file, or the engine's device code, names your home folder, this tree or the
 llama.cpp tree) and `scripts\package_release.ps1` (after `build.ps1 -Release`, against a llama.cpp built as below; it
 bundles the Visual C++ runtime from Visual Studio 2022's redistributable folder, makes the same checks, with `dumpbin`
-for the DLLs' imports, and refuses llama.cpp DLLs that are not its build's or a build whose `build\CMakeCache.txt` has
-`GGML_NATIVE` on). Both refuse a build that is not a release build and text files that are not the commit's.
+for the DLLs' imports, and refuses llama.cpp DLLs that are not its build's). Both refuse a build that is not a release
+build, text files that are not the commit's and a llama.cpp whose `build/CMakeCache.txt` has `GGML_NATIVE` on.
 `BUILD_INFO.txt`'s `built` time and every entry of the tarball or zip are the commit's time, so that a package of the
 same commit and build is the same bytes. `scripts/l2_sweep.py` is in a package only when its build's `MKFLAGS` has
 `-DMK_L2_TUNE=1` ([L2 prefetch budgets](EXPERIMENTAL.md#l2-prefetch-budgets)). Each writes its package's line into
@@ -83,7 +83,8 @@ MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options o
   CUDA 13.2; it links the CUDA runtime statically, so at run time only the driver is needed.
 - **OS:** Linux, WSL2, or Windows 10 / 11 x64.
 - **RAM to compile:** most of the build is ptxas on the megakernel (`qwen38_mk.cu`, the device code), one thread with a
-  large heap. For the served configuration it peaks at 20.2 GiB on Linux / WSL2 (a 13.5-minute `make -j4`, 2026-11-11),
+  large heap. For the served configuration it peaks at 21.9 GiB on Linux / WSL2 (a 12.5-minute
+  `make -j6 RELEASE=1 all vision`, 2026-12-05),
   the [deep-pass build](EXPERIMENTAL.md#the-deep-pass) at 21.1 GiB, int8 decode attention
   ([`-DMK_ATT_I8=1`](EXPERIMENTAL.md#int8-decode-attention)) 26.1 GiB in 17 minutes of ptxas; natively on Windows
   expect about the same. A change to the host side alone (`engine.cu`, `engine_impl.h` and the other host files)
@@ -253,12 +254,15 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Every GPU check in one run:** `scripts/gate.sh -m <gguf> --record <dir>` on a build you trust keeps its outputs in
   `<dir>` as a reference; `scripts/gate.sh -m <gguf> --ref <dir>` on the next build runs the same checks and requires
   every output to equal the reference's (`make gate MK_MODEL=<gguf> GATE_ARGS="--ref <dir>"` builds first). It runs
-  `make check`, the exactness checks below, MK_EXACT=1 with a prefill cap below two staging slots on q8_0, D and F, sampled CLI runs at
+  `make check` (and `tools/mkv_test` when the vision library is built), the exactness checks below, MK_EXACT=1 with a
+  prefill cap below two staging slots on q8_0, D and F (D
+  and F also past their 8-bit window: the engine's window line and the prompt's length must show it), sampled CLI runs at
   0 and 7 drafts (with a presence penalty and a draft-chain policy), the four bench prompts' greedy ids at 0, 4 and 7
   drafts (the drafted runs must draft; with `--model2` on it too), parallel slots against solo runs
   (`bench/slots_bench.py`: 4 and 2 slots with a prefix reuse that must reuse, 4 slots as `--agents` runs them on
   3.8k-5.7k-token prompts with the MTP window engaged, a 5.7k-token prompt prefilled in 256-token chunks between the
-  others' steps, 2 slots on preset F with its window as `--agents 2` serves it) and their sampled outputs, the C API
+  others' steps on q8_0 and on preset F, 2 slots on preset F with its window as `--agents 2` serves it) and their
+  sampled outputs, the C API
   checks (`scripts/capi_checks.py`: errors, roll-backs, a prefill stopped by `mk_cancel` (the engine's own and a slot's)
   that, fed on, leaves the state of a fresh prefill,
   out-of-memory kept inside the free VRAM, the state after a resume, a branch, a park and a side request, bitwise
@@ -318,28 +322,35 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a warm server's
   follow-up, edited and sampled replies equal to a fresh server's, at 32k and at ~100k with the launchers' settings;
   parked conversations, a side request and resumed sessions equal to a fresh server's; a follow-up at ~255k on preset
-  F; and with `--agents 1` a prompt fed in slot prefill chunks of 100 tokens (the server's line must name them) getting
-  the greedy reply it gets fed whole. With thinking on, a warm server's follow-up over `/v1/messages` and
+  F; with `--agents 1` a prompt fed in slot prefill chunks of 100 tokens (the server's line must name them) getting
+  the greedy reply it gets fed whole; and with `--agents 2` two requests at once, one prefilled between the other's
+  steps and both then decoding in one batched pass (`GET /slots` must show both decoding), each getting the greedy reply
+  it gets alone. With thinking on, a warm server's follow-up over `/v1/messages` and
   over `/v1/responses` equal to a fresh server's; with a vision projector (`--mmproj`, found as `scripts/serve.sh` finds
   it; without one the check is a SKIP), an image turn's follow-up, an edit right after the image and the turn with
   another image equal to a fresh server's. Each per-cache check runs on q8_0 and on presets D and F (`--presets`; E by
-  hand), past their 8-bit window, and so do the MTP-layer check, the draft policies and the slot prefill chunks (the last
-  two on F). A check whose runs drafted nothing, reused nothing, stopped short of 1,000 tokens, never parked or never
+  hand), past their 8-bit window, and so do the MTP-layer check, the draft policies and both `--agents` checks (the last
+  three on F). A check whose runs drafted nothing, reused nothing, stopped short of 1,000 tokens, never parked or never
   thought fails: it would prove nothing. It needs the GPU to itself (about 65 minutes on an RTX 3090;
   `--legs` narrows it), prints PASS / FAIL per check, exits 1 on a failure and writes every result to
   `exactness-out/exactness.json`.
 - **Accuracy against llama.cpp:** `tools/llama_ref` writes a reference file, and
   `./qwen38_mk -m <gguf> --kld <ref> --score-path mixed --kv q8` scores the engine against it
   ([BENCHMARKS.md](BENCHMARKS.md#against-llamacpp) has the full recipe and the expected numbers).
-- **Images:** `tools/mkv_cli` encodes images and writes their rows. `tools/vision_ref` writes llama.cpp's reference for
+- **Images:** `make tools/mkv_test && tools/mkv_test` checks the vision library's C API on the CPU with a tiny tower it
+  writes itself (no model files): sizes refused before a decode, frames, rows the same at any thread count.
+  `tools/mkv_cli` encodes images and writes their rows. `tools/vision_ref` writes llama.cpp's reference for
   an image prompt plus the rows it fed, and `qwen38_mk --kld <ref> --kld-images <rows>` scores it.
 - **Speed:** `python3 bench/bench.py mk --draft 4 -n 512 --draft-vocab draft_vocab_32k.bin --model <gguf>` (4 chat
   prompts through one CLI process after a warm-up prompt, on the q8_0 KV cache, so up to 7 drafts). `bench/*.cu` are
   kernel microbenchmarks.
 - **Windows against Linux:** run the exactness checks on both builds of the same commit, the second with
   `--compare <the first's output directory>`: every token id, state digest and server reply must be identical, and so
-  should the `--kld` report. Release packages include the script, so a downloaded package can be checked the same way,
-  also against the previous release.
+  should the `--kld` report. `python3 scripts/cubin_cmp.py libqwen38mk.so qwen38mk.dll` (CPU only; cuobjdump on PATH, or
+  the directories of cubins `cuobjdump -xelf all` writes) compares the two builds' machine code function by function,
+  byte for byte; `ptxas.log` lists registers and spills of the entry functions only, so it cannot show a difference
+  inside a callee. Release packages include `scripts/exactness.py`, so a downloaded package can be checked the same
+  way, also against the previous release.
 
 ## Files
 

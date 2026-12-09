@@ -482,5 +482,125 @@ class PinnedCallsTests(unittest.TestCase):
         self.assertGreater(seen, 8)  # (the allocations are there, through the book)
 
 
+class _Recorder:
+    """the C API as recorded calls: each mk_* function returns ret[name] (a value, or a function of the call's arguments
+    that may fill its out arrays), 0 when unset"""
+
+    def __init__(self, **ret):
+        self.ret, self.calls = ret, []
+
+    def __getattr__(self, name):
+        if not name.startswith("mk_"):
+            raise AttributeError(name)
+
+        def call(*args):
+            self.calls.append((name, args))
+            r = self.ret.get(name, 0)
+            return r(*args) if callable(r) else r
+        return call
+
+
+class EngineReturnCodes(unittest.TestCase):
+    """mk_engine.Engine's methods against the return codes qwen38_mk_c.h documents, on a recorded C API: the rest of the
+    suite runs the server on fake Engine classes, so these bodies otherwise run only on a GPU"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = _load_mk_server()
+
+    def eng(self, pool=True, **ret):
+        e = object.__new__(self.mk.Engine)
+        e.L, e.h, e.pool = _Recorder(mk_last_error=b"engine said no", **ret), 7, pool
+        return e
+
+    def test_side_requests(self) -> None:
+        # mk_side_begin: 0 started, 1 no room (nothing changed), -1 error
+        self.assertEqual([self.eng(mk_side_begin=r).side_begin() for r in (0, 1)], [True, False])
+        # mk_side_end: 1 the kept sequence is back, 0 dropped (the store ran full), -1 error
+        self.assertEqual([self.eng(mk_side_end=r).side_end() for r in (1, 0)], [True, False])
+        # mk_side_unpark: 0, 1 (no room: nothing changed), -1 (no such entry)
+        self.assertEqual([self.eng(mk_side_unpark=r).side_unpark(3) for r in (0, 1)], [True, False])
+        self.assertEqual([self.eng(mk_side_active=r).side_active() for r in (1, 0)], [True, False])
+
+        def end_park(pid):
+            def f(h, max_cks, ref):
+                ref._obj.value = pid
+                return 1
+            return f
+        self.assertEqual(self.eng(mk_side_end_park=end_park(5)).side_end_park(2), (True, 5))
+        self.assertEqual(self.eng(mk_side_end_park=end_park(0)).side_end_park(2), (True, None))  # (0: not parked)
+        for call in ("side_begin", "side_end", "side_unpark"):
+            with self.assertRaisesRegex(RuntimeError, "^side request: engine said no$"):
+                getattr(self.eng(**{"mk_" + call: -1}), call)(*((3,) if call == "side_unpark" else ()))
+
+    def test_park(self) -> None:
+        # mk_park: its id (> 0), 0 (empty sequence), -3 (no room in the store), -1 error
+        self.assertEqual([self.eng(mk_park=r).park(2) for r in (9, 0, -3)], [9, None, None])
+        with self.assertRaisesRegex(RuntimeError, "^park: engine said no$"):
+            self.eng(mk_park=-1).park(2)
+        with self.assertRaisesRegex(RuntimeError, "^restore: "):
+            self.eng(mk_unpark=-1).unpark(9)
+
+    def test_prefill_and_step(self) -> None:
+        e = self.eng(mk_prefill_cks=4321, mk_prefill_ck=1234)
+        self.assertEqual(e.prefill([1, 2, 3], ck_at=2, cks=(64, 128)), 4321)  # (with the pool: the checkpoint list)
+        self.assertEqual(e.prefill([1, 2, 3]), 1234)
+        self.assertEqual([c[0] for c in e.L.calls], ["mk_prefill_cks", "mk_prefill_ck"])
+        self.assertEqual(e.L.calls[0][1][2:], (3, e.L.calls[0][1][3], 2, 2))  # (n, the positions, their count, ck_at)
+        self.assertEqual(list(e.L.calls[0][1][3]), [64, 128])
+        with self.assertRaises(self.mk.PrefillCancelled):  # (-2: mk_cancel stopped it)
+            self.eng(mk_prefill_ck=-2).prefill([1])
+        with self.assertRaisesRegex(RuntimeError, "^prefill: engine said no$"):
+            self.eng(mk_prefill_ck=-1).prefill([1])
+
+        def step(h, out, cap):
+            self.assertEqual(cap, 16)  # (1 + up to 15 drafts: the deep build's most)
+            out[0], out[1], out[2] = 11, 12, 13
+            return 3
+        self.assertEqual(self.eng(mk_step=step).step(), [11, 12, 13])
+        with self.assertRaisesRegex(RuntimeError, "^decode: "):
+            self.eng(mk_step=-1).step()
+
+    def test_checkpoints(self) -> None:
+        # mk_rewind_to: 0, or -1 (none there); without the pool, the one checkpoint and mk_rewind_to_checkpoint
+        self.assertEqual([self.eng(mk_rewind_to=r).rewind_to(64) for r in (0, -1)], [True, False])
+        self.assertTrue(self.eng(pool=False, mk_checkpoint_pos=64).rewind_to(64))
+        self.assertFalse(self.eng(pool=False, mk_checkpoint_pos=64).rewind_to(128))
+        self.assertFalse(self.eng(pool=False, mk_checkpoint_pos=64, mk_rewind_to_checkpoint=-1).rewind_to(64))
+        self.assertEqual(self.eng(pool=False, mk_checkpoint_pos=-1).checkpoints(), [])
+
+        def cks(h, out, cap):
+            if out is not None:
+                out[0], out[1] = 64, 128
+            return 2
+        self.assertEqual(self.eng(mk_checkpoints=cks).checkpoints(), [64, 128])
+
+    def test_store_info_keys(self) -> None:
+        # out[0..9]: budget, allocated, used, parked entries, the last side_end / park / unpark's bytes and microseconds,
+        # the side request's copy-out microseconds, bytes per KV token, the last side_end_park's bytes and microseconds
+        def info(h, out, cap):
+            self.assertEqual(cap, 10)
+            for i in range(10):
+                out[i] = 1000 * (i + 1)
+            return 10
+        self.assertEqual(self.eng(mk_store_info=info).store_info(), {
+            "budget": 1000, "allocated": 2000, "used": 3000, "parked": 4000, "last_bytes": 5000, "last_ms": 6.0,
+            "side_ms": 7.0, "kv_token_bytes": 8000, "side_park_bytes": 9000, "side_park_ms": 10.0})
+
+    def test_slots(self) -> None:
+        # mk_slot_prefill: how many remain (0: ready), -1 error, -2 mk_cancel stopped it
+        self.assertEqual(self.eng(mk_slot_prefill=37).slot_prefill(1, 256), 37)
+        with self.assertRaises(self.mk.PrefillCancelled):
+            self.eng(mk_slot_prefill=-2).slot_prefill(1, 256)
+
+        def step(h, sa, n, out, per, cnt):  # (slot 0: two tokens, slot 2: none, its context is full)
+            self.assertEqual((list(sa), n, per), ([0, 2], 2, 16))
+            out[0], out[1], cnt[0], cnt[1] = 5, 6, 2, 0
+            return 0
+        self.assertEqual(self.eng(mk_slots_step=step).slots_step([0, 2]), [[5, 6], []])
+        with self.assertRaisesRegex(RuntimeError, "^decode: "):
+            self.eng(mk_slots_step=-1).slots_step([0])
+
+
 if __name__ == "__main__":
     unittest.main()
