@@ -250,7 +250,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     if (lctx <= 0) {
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        const size_t reserve = (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536) << 20;
+        const size_t reserve = (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536, 0, 1 << 24) << 20; // (2^24 MiB: past any device)
         const size_t avail = free_b > reserve ? free_b - reserve : 0;
         int lo = 0, hi = lmax;
         while (lo < hi) {

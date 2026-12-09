@@ -880,7 +880,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     upl.start(cuda_dev);
     // token_embd's mapped pinned table (0.7 GB: ~0.8 s under WSL2) allocated by a helper thread while the weights load
     // (MK_LOAD_PINBG=0: at its turn). The thread selects the engine's device first: a new thread's current device is 0.
-    const bool embd_dev = getenv("MK_EMBD_DEVICE") && getenv("MK_EMBD_DEVICE")[0] == '1';
+    const bool embd_dev = mkenv::env_ll("MK_EMBD_DEVICE", 0, 0, 1) == 1;
     Joiner embd_th;
     cudaError_t embd_err = cudaSuccess;
     double embd_pin_s = 0;
@@ -934,13 +934,12 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     auto needq = [&](const std::string & name, int got) {
         need(name, got, {T_Q4K, T_Q5K, T_Q6K, T_Q8_0, T_IQ4X, T_IQ4NL, T_Q3K, T_IQ3S});
     };
-    if (const char * e = getenv("MK_MTP_Q4")) {
-        if (strcmp(e, "1"))
+    if (const char * e = getenv("MK_MTP_Q4")) { // (blanks around the value and an empty one: as env_num.h reads)
+        if (const std::string v = mkenv::trimmed(e); !v.empty() && v != "1")
             throw std::runtime_error(std::string("MK_MTP_Q4=") + e + " was removed: the MTP block is always re-quantised to Q4_K");
     }
-    if (const char * e = getenv("MK_DRAFT_Q4")) {
-        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error("MK_DRAFT_Q4: 0 or 1");
-        draft_q4 = e[0] == '1';
+    if (const auto e = mkenv::opt_ll("MK_DRAFT_Q4", 0, 1)) {
+        draft_q4 = *e == 1;
         draft_q4_env = true;
     }
     {
@@ -1454,7 +1453,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             const double MiB = 1048576.0;
             // (384: the pool reserves ~100 MiB over the cache's bytes, and the free figure moves by up to ~150 MiB between processes
             // with the desktop's use; at the -c a 256 MiB margin gives, free memory can drop below 5 MiB)
-            const long long margin = (long long) (std::max(0.0, mkenv::env_num("MK_VRAM_MARGIN", 384.0)) * MiB);
+            // (at most 2^24 MiB: past any device, and inside the cast's range)
+            const double margin_mib = std::min(std::max(0.0, mkenv::env_num("MK_VRAM_MARGIN", 384.0)), 16777216.0);
+            const long long margin = (long long) (margin_mib * MiB);
             const long long avail = (long long) fr + (long long) (res > used ? res - used : 0);
             const long long left = avail - (long long) (fit_b + post);
             if (mk_verbose())
