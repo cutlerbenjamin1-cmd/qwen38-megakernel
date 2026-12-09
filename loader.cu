@@ -598,6 +598,9 @@ void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8
             CK(cudaMalloc(&d, p.tab.size() * 4));
             wv_tabs.push_back(d); // (before the copy: a table whose copy fails is freed with the others)
             CK(cudaMemcpy(d, p.tab.data(), p.tab.size() * 4, cudaMemcpyHostToDevice));
+            // (a pageable copy may return before its DMA lands, and the upload worker's kernels read the table from a
+            // non-blocking stream, which does not wait for the legacy stream)
+            CK(cudaStreamSynchronize(0));
             p.dtab = static_cast<const uint32_t *>(d);
         }
     }
