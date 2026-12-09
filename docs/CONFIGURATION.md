@@ -338,7 +338,7 @@ Read by the server only (there is no option for them):
 | `MK_MAX_BODY_MB` | `128` | largest request body in MB, Content-Length or chunked; larger ones get a 413 |
 | `MK_MAX_INFLIGHT_MB` | `256`, or 2 x `MK_MAX_BODY_MB` when that is larger | request bodies in memory at once in MB, all connections (set: at least `MK_MAX_BODY_MB`), with the reasoning a Responses request's `encrypted_content` inflates to; a body (or reasoning) past it gets a 503, unless its request is the only one holding any |
 | `MK_MAX_CONNECTIONS` | `256` | open connections; a connection past it gets a 503 |
-| `MK_MAX_IMAGES` | `32` | images per request; more get a 400 |
+| `MK_MAX_IMAGES` | `32` | images per request; more get a 400. A request holds every image it uses in host memory until it ends, past `--image-cache-mb` if need be: an encoded image's rows take 20 KB a token (80 MB at 4,096 tokens: 2.6 GB for 32 such images, 5.3 GB for 66) |
 | `MK_MAX_VIDEO_FRAMES` | `256` | video frames per request, all of its videos (128 s at 2 fps) |
 | `MK_PF_MIX` | `256` | `--agents`: rows of a waiting prompt fed right before each decode cycle of the decoding slots (`mk_slot_prefill`, then `mk_slots_step`: separate launches), so they keep decoding while a long prompt is read; `0`: `MK_PF_CHUNK` tokens between the cycles. With `MK_EXACT` (the `--agents` default) a chunk before the prompt's last ends on the 32-token scan grid (up to 31 tokens off this budget), a last chunk of 32 tokens or fewer joins the one before (so the prompt keeps its checkpoint), and the chunking changes no reply |
 | `MK_PF_CHUNK` | `512` | `--agents` with `MK_PF_MIX=0`: prompt tokens fed between two decode cycles (`0`: the whole prompt, the other slots wait); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX` |
