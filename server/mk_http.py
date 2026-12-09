@@ -372,15 +372,19 @@ def make_handler(srv):
                 bad = isinstance(e, BadRequest)
                 CON.event("arrive", rid, route=route, waiting=False)
                 srv.count(requests=1, **{"requests_bad" if bad else "requests_failed": 1})
-                if bad:
-                    self._bad(e, anth, rid)
-                else:
-                    log(f"#{rid} error:", with_trace(e))
-                    try:
-                        self._error(500, failure_text(self.server, e), anth)
-                    except Exception:
-                        pass
-                CON.event("end", rid, how="refused" if bad else "error")
+                try:  # (the "end" follows the "arrive" whatever the write does: a client gone first included)
+                    if bad:
+                        self._bad(e, anth, rid)
+                    else:
+                        log(f"#{rid} error:", with_trace(e))
+                        try:
+                            self._error(500, failure_text(self.server, e), anth)
+                        except Exception:
+                            pass
+                except DISCONNECTS:
+                    self.close_connection = True
+                finally:
+                    CON.event("end", rid, how="refused" if bad else "error")
                 return
             waits = srv.sched is None and srv.busy()
             if waits:

@@ -372,6 +372,30 @@ class ConsoleViewTests(_Case):
         routine = {c.args[0].split(" ", 3)[3].split(":")[0].split(" ")[0]: c.args[1] for c in con.view.line.call_args_list}
         self.assertEqual(routine, {"chat": True, "prompt": True, "reply": True, "400": False})
 
+    def test_a_refused_conversion_ends_when_its_client_left_before_the_answer(self) -> None:
+        """a /v1/messages or /v1/responses body the conversion refuses, whose client reset the connection before the 400
+        could be written: its "end" follows its "arrive" (no row stays on the board)"""
+        mk = self.mk
+        srv, http_ = self.serve(base._ScriptEngine(["a"]))
+        con, events = mk.Console(), []
+        con.view = mock.Mock(event=lambda kind, rid, **kw: events.append((kind, rid, kw)))
+
+        def reset(h, data):
+            raise ConnectionResetError(104, "Connection reset by peer (test)")
+        handler = http_.httpd.RequestHandlerClass
+        with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch.object(mk, "CON", con), \
+                mock.patch.object(handler, "_timed_write", reset):
+            for path, body in (("/v1/messages", b'{"messages": "x"}'), ("/v1/responses", b'{"input": 5}')):
+                n = len(events)
+                http_.raw(b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (path.encode(), len(body), body))
+                t0 = time.time()
+                while sum(k == "end" for k, _, _ in events[n:]) < 1 and time.time() - t0 < 5:
+                    time.sleep(0.01)
+                arrive = {"route": path.split("/")[2], "waiting": False}
+                self.assertEqual([(k, kw) for k, _, kw in events[n:]], [("arrive", arrive), ("end", {"how": "refused"})], path)
+                self.assertEqual(events[n][1], events[n + 1][1])
+        self.assertEqual(srv.eng.calls, [])
+
     serve = base._HttpCase.serve
 
     def test_the_board_takes_a_real_requests_events(self) -> None:
