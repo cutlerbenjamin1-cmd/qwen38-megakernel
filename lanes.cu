@@ -96,6 +96,16 @@ auto MKEngine::Impl::lane_ok(int k) -> Lane & {
     return lanes[k];
 }
 
+void MKEngine::Impl::lane_fed(int k) const {
+    // a step decodes from the sequence's last token, as step_live's test (the live lane's state is the Impl's members)
+    const Lane & l = lanes[k];
+    const bool on = live == k;
+    const Ctl & c = on ? hctl : l.hctl;
+    if (!l.pend.empty() || (on ? seq.size() : l.seq.size()) != (size_t) c.n + 1 || c.dn_c > c.n)
+        throw std::runtime_error("slot " + std::to_string(k) + ": its prompt is not fully prefilled (slot_begin, then "
+                                 "slot_prefill until it returns 0)");
+}
+
 void MKEngine::Impl::slots_ok(const std::vector<int> & slots) {
     std::vector<char> seen(lanes.size(), 0);
     for (int s : slots) {
@@ -154,9 +164,11 @@ auto MKEngine::Impl::ck_new_slots(int n) -> std::vector<CkSlot> {
             throw;
         }
         if (ring_bytes_ck > 0 && mk_host_alloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
-            cudaGetLastError();
-            s.ring = nullptr; // (as ck_alloc's: restores of this checkpoint refill the rings, not exact)
-            fprintf(stderr, "[mk] warning: no pinned host memory for a slot checkpoint's KV window rings: its restores refill them (not exact)\n");
+            cudaGetLastError(); // (as ck_alloc's: a checkpoint without its rings would not restore exactly, so it goes)
+            fprintf(stderr, "[mk] warning: no pinned host memory for slot checkpoint %d's KV window rings: keeping %d\n", i + 1, i);
+            cudaEventDestroy(s.ev);
+            mk_host_free(s.mem);
+            break;
         }
         v.push_back(s);
     }
@@ -240,7 +252,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     if (lctx <= 0) {
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        const size_t reserve = (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536) << 20;
+        const size_t reserve = (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536, 0, 1 << 24) << 20; // (2^24 MiB: past any device)
         const size_t avail = free_b > reserve ? free_b - reserve : 0;
         int lo = 0, hi = lmax;
         while (lo < hi) {
@@ -281,12 +293,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // RoPE rows for the lanes (plain positions; the engine's own table when it is long enough)
     float2 * rope = const_cast<float2 *>(hb.rope);
     if (lctx + KV_PAD > hb.ctx) {
-        std::vector<float2> rt((size_t) (lctx + KV_PAD) * 32);
-        for (int p = 0; p < lctx + KV_PAD; p++)
-            for (int i = 0; i < 32; i++) {
-                const double th = (double) p * std::pow((double) ROPE_BASE, -2.0 * i / 64.0);
-                rt[(size_t) p * 32 + i] = make_float2((float) std::cos(th), (float) std::sin(th));
-            }
+        const std::vector<float2> rt = rope_table(lctx + KV_PAD);
         rope = dalloc<float2>(rt.size(), false);
         CK(cudaMemcpy(rope, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
     }
@@ -354,6 +361,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
             CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&b.ctl_eg), ce, 0));
         }
         l.ck = ck_new_slots(nck);
+        cbs_ok[view_main(k)] = cbs_ok[view_mtp(k)] = false; // (written here, not by set_view_once)
         CK(mkl::set_cBs(&b, sizeof(Bufs), view_full(k) * sizeof(Bufs)));
         CK(mkl::set_cBs(&b, sizeof(Bufs), view_main(k) * sizeof(Bufs)));
         {
@@ -423,14 +431,23 @@ void MKEngine::Impl::set_view_hi() {
     Bufs v = rows_view(hb, MAXT);
     v.apart = apart_hi;
     v.aml = aml_hi;
-    CK(mkl::set_cBs_async(&v, sizeof(Bufs), view_hi() * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
+    set_view_once(view_hi(), v);
 }
 #endif
+
+void MKEngine::Impl::set_view_once(int view, const Bufs & v) {
+    if (cbs_ok[view] && memcmp(&cbs_last[view], &v, sizeof(Bufs)) == 0) return; // (cBs[view] holds these bytes)
+    cbs_ok[view] = false;
+    CK(mkl::set_cBs_async(&v, sizeof(Bufs), view * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
+    memcpy(&cbs_last[view], &v, sizeof(Bufs));
+    cbs_ok[view] = true;
+}
 
 Bufs MKEngine::Impl::lane_main_view(const Lane & l, int r0) const { return rows_view(l.hb, r0); }
 
 Bufs MKEngine::Impl::rows_view(const Bufs & b, int r0) {
-    Bufs v = b;
+    Bufs v;
+    memcpy(&v, &b, sizeof(Bufs)); // (its padding bytes too: set_view_once compares the bytes)
     v.x += (size_t) r0 * D;
     v.xm += (size_t) r0 * D;
     auto qoff = [&](QBuf & q) {
@@ -526,12 +543,9 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         if (li[i] < 0) continue;
         Lane & l = lanes[ks[i]];
         l.kv_top = std::max(l.kv_top, l.hctl.n + std::max(lane_slot(Ti[i]), Ti[i] + nd[i])); // (padding rows too: launch's)
-        const Bufs v = lane_main_view(l, L.ln[li[i]].r0);
-        CK(mkl::set_cBs_async(&v, sizeof(Bufs), view_main(ks[i]) * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
-        if (L.mtpb) { // (the lane's MTP view: its buffers as they are now, rows at row ks[i])
-            const Bufs vm = lane_main_view(l, ks[i]);
-            CK(mkl::set_cBs_async(&vm, sizeof(Bufs), view_mtp(ks[i]) * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
-        }
+        set_view_once(view_main(ks[i]), lane_main_view(l, L.ln[li[i]].r0));
+        if (L.mtpb) // (the lane's MTP view: its buffers as they are now, rows at row ks[i])
+            set_view_once(view_mtp(ks[i]), lane_main_view(l, ks[i]));
     }
     void * args[] = {&L};
     ck_wait_restore();
@@ -687,6 +701,7 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
             firsts.push_back(slots[i]);
             continue;
         }
+        I.lane_fed(slots[i]); // (before anything runs)
         ks.push_back(slots[i]);
         at.push_back((int) i);
     }
@@ -717,6 +732,8 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
 std::vector<std::vector<int>> MKEngine::slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain) {
     p_->lane_ok(pslot); // (a dead slot, or one listed twice, fails the call before anything changes)
     p_->slots_ok(slots);
+    for (int s : slots) // (a listed slot whose prompt is not fed fails it before pslot's chunk too; pslot's after it)
+        if (s != pslot && p_->lanes[s].first < 0) p_->lane_fed(s);
     remain = slot_prefill(pslot, budget);
     return slots_step(slots);
 }

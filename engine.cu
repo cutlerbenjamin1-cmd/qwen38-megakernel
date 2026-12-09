@@ -487,10 +487,14 @@ void MKEngine::Impl::prof_collect(int T) {
         prof_dump(pr, launches_seen, T, nsm, dump_n > 1);
     unsigned long long prev = pr[0] >> 8;
     const int B = T > 0 && cp_k > 0 ? T + MAXD + 1 : T; // (a lookup cycle's tables)
-    auto & bn = best_ns[B];
-    auto & bt = best_tag[B];
-    auto & bf = best_fill[B];
-    for (int k = 1; k < 4096 && pr[k]; k++) {
+    int nbar = 0; // (stamps in pr[0, 2048), each one's fill mark 2048 further on: prof_dump's layout)
+    while (nbar + 1 < 2048 && pr[nbar + 1]) nbar++;
+    ProfMin & pm = best_min[{B, nbar}];
+    pm.n++;
+    auto & bn = pm.ns;
+    auto & bt = pm.tag;
+    auto & bf = pm.fill;
+    for (int k = 1; k <= nbar; k++) {
         const unsigned long long t = pr[k] >> 8;
         const int tag = (int) (pr[k] & 0xff);
         if (tag >= PH_COUNT) { // (a stamp no phase wrote: prof_dump prints it as ?)
@@ -561,31 +565,33 @@ void MKEngine::Impl::print_profile() {
         if (arr_n[i])
             fprintf(stderr, "  %-16s %8.2f %8.2f %8.2f\n", names[i], arr_first[i] / arr_n[i] / 1e3, arr_med[i] / arr_n[i] / 1e3,
                     arr_last[i] / arr_n[i] / 1e3);
-    // (T = 0: batched launches; B > MAXD: lookup cycles of T = B - MAXD - 1)
-    for (int B = 0; B < (int) best_ns.size(); B++) {
-        if (best_ns[B].empty()) continue;
+    // (T = 0: batched launches; B > MAXD: lookup cycles of T = B - MAXD - 1; one table per barrier count)
+    for (const auto & [shape, pm] : best_min) {
+        const int B = shape.first;
+        if (pm.ns.empty()) continue;
         const int T = B % (MAXD + 1);
         const char * lk = B > MAXD ? " lookup" : "";
         std::vector<double> tot(PH_COUNT, 0.0), fil(PH_COUNT, 0.0);
         std::vector<int> cnt(PH_COUNT, 0);
         double all = 0;
-        for (size_t k = 0; k < best_ns[B].size(); k++) {
-            if (best_tag[B][k] < 0) continue;
-            tot[best_tag[B][k]] += best_ns[B][k];
-            fil[best_tag[B][k]] += best_fill[B][k];
-            cnt[best_tag[B][k]]++;
-            all += best_ns[B][k];
+        for (size_t k = 0; k < pm.ns.size(); k++) {
+            if (pm.tag[k] < 0) continue;
+            tot[pm.tag[k]] += pm.ns[k];
+            fil[pm.tag[k]] += pm.fill[k];
+            cnt[pm.tag[k]]++;
+            all += pm.ns[k];
         }
-        fprintf(stderr, "[mk-profile] T=%d%s min-composed launch %.3f ms (interference-free estimate)\n", T, lk, all / 1e6);
+        fprintf(stderr, "[mk-profile] T=%d%s min-composed launch %.3f ms (interference-free estimate; %d barriers, %ld "
+                        "launches)\n", T, lk, all / 1e6, shape.second, pm.n);
         for (int i = 0; i < PH_COUNT; i++)
             if (cnt[i])
                 fprintf(stderr, "  %-16s %8.3f ms  %8.2f us/call (fill %5.2f us)  x%d\n", names[i], tot[i] / 1e6,
                         tot[i] / cnt[i] / 1e3, fil[i] / cnt[i] / 1e3, cnt[i]);
         if (getenv("MK_PROFILE_SEQ")) // every barrier position: its phase and min time (per-layer phase costs)
-            for (size_t k = 0; k < best_ns[B].size(); k++)
-                if (best_tag[B][k] >= 0)
-                    fprintf(stderr, "[mk-seq] T=%d%s k=%zu %s %.2f fill %.2f\n", T, lk, k, names[best_tag[B][k]],
-                            best_ns[B][k] / 1e3, best_fill[B][k] / 1e3);
+            for (size_t k = 0; k < pm.ns.size(); k++)
+                if (pm.tag[k] >= 0)
+                    fprintf(stderr, "[mk-seq] T=%d%s k=%zu %s %.2f fill %.2f\n", T, lk, k, names[pm.tag[k]], pm.ns[k] / 1e3,
+                            pm.fill[k] / 1e3);
     }
 }
 
@@ -1057,6 +1063,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     if (!images.empty() || cut) {
         if (!batched || end - n0 < 2 || !p_->st_dir.empty())
             throw std::runtime_error("images need the batched prefill (not MK_PREFILL=mk, not prefill_state)");
+        p_->rope_own_check();
         bool cut_ok = false;
         int prev = nsp.empty() ? 0 : nsp.back().pos + nsp.back().n();
         size_t rows = 0;
@@ -1404,6 +1411,7 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
     if (tokens.size() + 8 > (size_t) p_->ctx) throw std::runtime_error("sequence exceeds context");
     const int N = (int) tokens.size();
     check_ids(tokens, 0);
+    if (!images.empty()) p_->rope_own_check();
     reset();
     p_->logits_alloc();
     mk_from = std::min(std::max(mk_from, 0), N);

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <functional>
 #include <random>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -484,6 +485,32 @@ int main(int argc, char ** argv) {
         } else {
             printf("ok   draft vocab: a read error (not run: this C library does not open a directory)\n");
         }
+    }
+
+    // boundary values (0, 1, small ones, 2^31 +- 1, 2^32, 2^63, 2^64 - 1, the bytes left after the field and fractions of
+    // them) written as u32 and as u64 at every byte offset of the metadata (header, kvs, tensor infos), one at a time:
+    // anything may happen except a crash, as below, but a size check a change loosens shows here for certain
+    if (selected("boundary values")) {
+        const size_t meta_end = good.size() - 32 - 144 * (size_t) ok.b_data_rows; // (the data: a's 32 bytes, b's rows)
+        long files = 0, parsed_bv = 0;
+        for (size_t p = 0; p < meta_end; p++)
+            for (size_t w : {(size_t) 4, (size_t) 8}) {
+                if (p + w > good.size()) continue;
+                const uint64_t left = good.size() - p, size = good.size();
+                const std::set<uint64_t> vs = {0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 16, 17, 31, 32, 33, 255, 256, 257, 4096,
+                                               1u << 20, (1u << 20) + 1, 0x7fffffffull, 0x80000000ull, 0xffffffffull,
+                                               0x100000000ull, 0x7fffffffffffffffull, 0x8000000000000000ull,
+                                               0xfffffffffffffff0ull, 0xffffffffffffffffull, left, left + 1, left - 1, left / 8,
+                                               left / 8 + 1, left / 13 + 1, left / 32 + 1, size, size + 1};
+                for (uint64_t v : vs) {
+                    Bytes b = good;
+                    memcpy(&b[p], &v, w); // (little-endian: w = 4 writes the value's low half)
+                    parsed_bv += parse(b);
+                    files++;
+                }
+            }
+        g_n++;
+        printf("ok   boundary values at every metadata offset: %ld files, %ld parsed, no crash\n", files, parsed_bv);
     }
 
     // random corruption of the valid file: anything may happen except a crash (sanitizers catch out-of-bounds reads)

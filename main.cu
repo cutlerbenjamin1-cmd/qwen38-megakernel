@@ -85,12 +85,40 @@ static int int_arg(const std::string & opt, const std::string & v, long lo, long
     errno = 0;
     char * end = nullptr;
     const long x = strtol(v.c_str(), &end, 10);
+    const bool none = end == v.c_str(); // (no digits: blanks only too, before the trailing ones are skipped)
     while (end && *end == ' ') end++;
-    if (end == v.c_str() || *end || errno == ERANGE || x < lo || x > hi) {
+    if (none || *end || errno == ERANGE || x < lo || x > hi) {
         fprintf(stderr, "%s: expected an integer from %ld to %ld, got '%s'\n", opt.c_str(), lo, hi, v.c_str());
         exit(1);
     }
     return (int) x;
+}
+
+// option opt's value v as a finite number (the whole of it, spaces aside); else a message and exit code 1
+static double num_arg(const std::string & opt, const std::string & v) {
+    char * end = nullptr;
+    const double x = strtod(v.c_str(), &end);
+    const bool none = end == v.c_str();
+    while (end && *end == ' ') end++;
+    if (none || *end || !std::isfinite(x)) {
+        fprintf(stderr, "%s: expected a finite number, got '%s'\n", opt.c_str(), v.c_str());
+        exit(1);
+    }
+    return x;
+}
+
+// --seed's value: an unsigned 64-bit integer (strtoull's: a leading minus wraps), the whole of it, spaces aside
+static unsigned long long seed_arg(const std::string & opt, const std::string & v) {
+    errno = 0;
+    char * end = nullptr;
+    const unsigned long long x = strtoull(v.c_str(), &end, 10);
+    const bool none = end == v.c_str();
+    while (end && *end == ' ') end++;
+    if (none || *end || errno == ERANGE) {
+        fprintf(stderr, "%s: expected an integer, got '%s'\n", opt.c_str(), v.c_str());
+        exit(1);
+    }
+    return x;
 }
 
 // one job option at argv[i] (advancing i past its value); false: not a job option
@@ -118,13 +146,13 @@ static bool job_arg(Job & j, const std::vector<std::string> & av, size_t & i) {
             exit(1);
         }
     }
-    else if (a == "--temp") j.temp = atof(next().c_str());
-    else if (a == "--top-p") j.top_p = atof(next().c_str());
-    else if (a == "--top-k") j.top_k = atoi(next().c_str());
-    else if (a == "--min-p") j.min_p = atof(next().c_str());
-    else if (a == "--seed") j.seed = strtoull(next().c_str(), nullptr, 10);
-    else if (a == "--presence-penalty") j.pres = atof(next().c_str());
-    else if (a == "--frequency-penalty") j.freq = atof(next().c_str());
+    else if (a == "--temp") j.temp = (float) num_arg(a, next());
+    else if (a == "--top-p") j.top_p = (float) num_arg(a, next());
+    else if (a == "--top-k") j.top_k = int_arg(a, next(), INT_MIN, INT_MAX); // (the engine checks the range it uses)
+    else if (a == "--min-p") j.min_p = (float) num_arg(a, next());
+    else if (a == "--seed") j.seed = seed_arg(a, next());
+    else if (a == "--presence-penalty") j.pres = (float) num_arg(a, next());
+    else if (a == "--frequency-penalty") j.freq = (float) num_arg(a, next());
     else if (a == "--state-dir") j.state_dir = next();
     else if (a == "--policy") j.policy = next();
     else if (a == "--lookup") j.lookup = true;
@@ -530,6 +558,12 @@ static int run(int argc, char ** argv) {
             std::vector<int> out = {first};
             bool eog = llama_vocab_is_eog(vocab, first);
             while (!eog && (int) out.size() < J.n_predict) {
+                // no room for another step (the engine's "context full"): the reply ends here, as the server ends one at
+                // its context
+                if (eng.position() + MKEngine::maxd() + 2 >= ctx) {
+                    fprintf(stderr, "[mk] the context (-c %d) is full: the reply ends after %zu tokens\n", ctx, out.size());
+                    break;
+                }
                 size_t before = out.size();
                 eng.step(out);
                 for (size_t i = before; i < out.size(); i++) {

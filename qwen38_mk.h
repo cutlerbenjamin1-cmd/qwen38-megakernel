@@ -206,7 +206,9 @@ class MKEngine {
 
     // Draft depth for the following prefills and steps, 0 .. the n_draft given at construction (CLI batch mode: an engine
     // built for the deepest job runs each job at its own depth; the same launches as an engine built for that depth).
-    // Without an MTP layer any depth becomes 0 (a notice, not an error).
+    // Without an MTP layer any depth becomes 0 (a notice, not an error). Steps at depth 0 skip the MTP passes, so the
+    // MTP block's K / V rows of the positions they decode stay unwritten: raising the depth on that sequence (rather than
+    // after a reset) drafts from stale rows there, which costs acceptance only (the output is unchanged).
     void set_n_draft(int n);
     // Post-prefill state files (test runs: decode A-B-As at long context without re-prefilling). prefill(tokens) on an
     // empty sequence that first looks in dir for a state file of the same batched prefill (every prompt token but the
@@ -233,12 +235,14 @@ class MKEngine {
     // rest, so the reply is the one a fresh slot gives (calling slot_begin(slot, that last prompt) first, as mk_server's
     // --agents scheduler does, changes nothing). slots_step: one step of the given slots (two or more: one batched
     // launch, each slot up to 1 + MAXT / n - 1 tokens), the tokens each emitted (a slot's first call after its prefill:
-    // the prefill's token only; empty: its context is full).
+    // the prefill's token only; empty: its context is full); a listed slot whose prompt is not fully fed (slot_prefill has
+    // not returned 0) fails the call (std::runtime_error) before anything runs.
     // slots_step_mixed: pslot's next prompt chunk, then slots_step (a failed chunk steps nothing: no token is lost).
-    // Every slot call leaves the engine's own sequence current again. An MKCudaError fails the slots the call ran on:
-    // slot_prefill / slots_step refuse them (std::runtime_error) until slot_begin, which starts them from scratch
-    // (reuses nothing). A slot_prefill stopped by cancel() (MKCancelled) queues the prompt's rest again from where the
-    // slot's sequence went back to.
+    // Every slot call leaves the engine's own sequence current again. Slots of no more positions than the engine's own
+    // context read its RoPE table: images on the engine's own sequence (prefill, score_logits, unpark) are refused then.
+    // An MKCudaError fails the slots the call ran on: slot_prefill / slots_step refuse them (std::runtime_error) until
+    // slot_begin, which starts them from scratch (reuses nothing). A slot_prefill stopped by cancel() (MKCancelled) queues
+    // the prompt's rest again from where the slot's sequence went back to.
     int slots_open(int n, int ctx, int seg_tokens = 0);
     int slots_count() const;
     int slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p, unsigned long long seed,

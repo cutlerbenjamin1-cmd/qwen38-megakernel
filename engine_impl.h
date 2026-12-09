@@ -41,8 +41,8 @@ struct MKEngine::Impl {
     bool stale_replay = false, stale_pcnt = false;
     // draft-depth policy (MKEngine::set_policy). Default: up to n_draft drafts, the on-device gate on the running
     // product c_k of the MTP's own top-1 probabilities stops drafting after draft k >= 2 when c_k < 0.4 and drops
-    // the 4th draft (the T = 5 verify row) when c_4 < 0.4 (thresholds tuned on replayed decode logs); sampled drafts
-    // when sampling.
+    // the deepest draft when its c_k < 0.4 (at depth 4: the 4th, the T = 5 verify row; thresholds tuned on replayed
+    // decode logs); above depth 5 g7's gates (below) replace these; sampled drafts when sampling.
     // "depth=0,drop=0,stop=0,chain=0,h1=0": depth rule 0, no stop gates, top-1 drafts when sampling; the
     // one gate left drops the deepest draft when its own probability (chain=0, not the product) is below droplast 0.4.
     struct Policy {
@@ -117,6 +117,9 @@ struct MKEngine::Impl {
     std::vector<Span> spans;      // the images in seq (ascending, disjoint)
     std::vector<Span> rope_spans; // the spans hb.rope's rows reflect
     std::vector<float2> rope_base;
+    // the plain RoPE table of `rows` positions: row p, pair i = (cos, sin) of the double angle p * ROPE_BASE^(-2i / 64).
+    // The 32 frequencies once (pow at run time, as per element), the rows on the loader's threads: the same values.
+    static std::vector<float2> rope_table(int rows);
     float * emb_host = nullptr;   // the prefill's image rows: pinned, mapped (cP.emb = its device alias)
     size_t emb_cap = 0;           // (floats)
     volatile int * err_host = nullptr; // cB.err's host side
@@ -133,6 +136,13 @@ struct MKEngine::Impl {
     // rope_base rows shifted by the images before them, image rows per-frequency gathers; pageable host-to-device copies
     // on the legacy stream, ordered after every kernel that read the old rows.
     void rope_sync();
+    // images on the engine's own sequence (a prefill, score_logits, an unpark): refused before anything changes while the
+    // parallel slots read the engine's table (slots_open: their positions fit it), since rope_sync writes them into it
+    void rope_own_check() const {
+        if (!lanes.empty() && lanes[0].hb.rope == hb.rope)
+            throw std::runtime_error("images on the engine's own sequence: the parallel slots read its RoPE table, which images "
+                                     "rewrite (slots of more positions than the engine's own context have a table of their own)");
+    }
     // the sequence goes back to `len` positions (reset, rewind, truncate): the images from there on are dropped; one cut
     // by `len` stays (its rows before len are processed; a prefill continuing inside it must supply it again)
     void spans_cut(int len);
@@ -352,11 +362,16 @@ struct MKEngine::Impl {
     std::vector<long> ph_n = std::vector<long>(PH_COUNT, 0);
     double launch_ns = 0;
     long launches = 0;
-    // min over launches of each barrier-to-barrier interval, keyed by (T, barrier index); lookup cycles (cp_k) at T + MAXD + 1
-    // (their MTP tail differs, so a barrier index is another phase there)
-    std::vector<std::vector<double>> best_ns = std::vector<std::vector<double>>(2 * (MAXD + 1));
-    std::vector<std::vector<int>> best_tag = std::vector<std::vector<int>>(2 * (MAXD + 1));
-    std::vector<std::vector<double>> best_fill = std::vector<std::vector<double>>(2 * (MAXD + 1));
+    // min over launches of each barrier-to-barrier interval (its phase, time and fill), keyed by the launch's shape (B, its
+    // barrier count) and the barrier index. B = T; lookup cycles (cp_k) at T + MAXD + 1 (their MTP tail differs, so a
+    // barrier index is another phase there); launches of one T differ in barrier count too (the MTP's K / V-only catch-up
+    // pass), and only launches of one shape line their barriers up
+    struct ProfMin {
+        std::vector<double> ns, fill;
+        std::vector<int> tag;
+        long n = 0; // (launches)
+    };
+    std::map<std::pair<int, int>, ProfMin> best_min;
     std::vector<double> arr_first = std::vector<double>(PH_COUNT, 0.0), arr_med = std::vector<double>(PH_COUNT, 0.0),
                         arr_last = std::vector<double>(PH_COUNT, 0.0);
     std::vector<long> arr_n = std::vector<long>(PH_COUNT, 0);
@@ -483,8 +498,16 @@ struct MKEngine::Impl {
     }
     // The MTP block's re-quantisation (~2.5 s of CPU on UD-Q4_K_XL) runs on a background thread from early in the load
     // (rq_start); want() takes its results (a tensor without one it re-quantises itself). Same rows, same calls, same bytes.
+    // Then the same thread makes MK_DRAFT_Q4's copy of rq_dq4_ids (rq_start's dq4_ids: the padded draft vocabulary; empty:
+    // none) into rq_dq4, which the load takes at the draft head (without it, it makes the copy itself: dq4_make either way).
     std::map<std::string, std::vector<uint8_t>> rq_res;
-    double rq_s = 0; // the background thread's own time
+    double rq_s = 0; // the background thread's own time (the MTP block's part)
+    std::mutex rq_m; // rq_mtp_done: the MTP block's part is over (want() waits for it, not for the thread's end)
+    std::condition_variable rq_cv;
+    bool rq_mtp_done = false;
+    std::vector<int> rq_dq4_ids;
+    std::vector<uint8_t> rq_dq4;
+    double rq_dq4_s = 0;
     struct Joiner {
         std::thread t;
         ~Joiner() {
@@ -492,7 +515,10 @@ struct MKEngine::Impl {
         }
     } rq_th;
     bool rq_bg = false;
-    void rq_start();
+    void rq_start(const std::vector<int> & dq4_ids);
+    // MK_DRAFT_Q4's copy: row r = row ids[r] of the lm_head tensor t, dequantised and re-quantised to Q4_K (DQ4_RB bytes
+    // per row into out)
+    static void dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out);
 
     Src want(const std::string & name, int to = -1);
 
@@ -735,6 +761,7 @@ struct MKEngine::Impl {
     struct PfEv { const char * cat; cudaEvent_t a, b; };
     std::vector<PfEv> pf_ev;
     bool pf_prof = getenv("MK_PF_PROFILE") != nullptr;
+    bool pf_prof2 = pf_prof && getenv("MK_PF_PROFILE")[0] == '2'; // (read once: the process may change its environment)
     // MK_K8 bit 1 (read at init): pk_ab2 on pf_s2 (after pf_e0 = the layer's pk_norm_quant1; pk_dn_prep_t waits for
     // pf_e1 = pk_ab2)
     bool k8_ab = false;
@@ -747,7 +774,7 @@ struct MKEngine::Impl {
         if (!pf_prof) { f(); return; }
         // MK_PF_PROFILE=2: idempotent kernels are timed alone (5 repeats, min)
         static const char * idem[] = {"attn_prep", "attn_out", "dn_out", "norm_quant", "dn_ab", "attn", "embed", "gemm_ffn_gu", "gemm_ffn_gum", "gemm_ffn_gu2", "gemm_dn_in", "gemm_attn_q", "gemm_attn_kv"};
-        if (getenv("MK_PF_PROFILE")[0] == '2' && std::any_of(std::begin(idem), std::end(idem), [&](const char * c) { return !strcmp(c, cat); })) {
+        if (pf_prof2 && std::any_of(std::begin(idem), std::end(idem), [&](const char * c) { return !strcmp(c, cat); })) {
             float best = 1e30f;
             for (int r = 0; r < 5; r++) {
                 cudaEvent_t a, b;
@@ -994,6 +1021,10 @@ struct MKEngine::Impl {
     void lane_dead(int k, const std::string & why);
     // lane k for a call that continues its prompt or reply: refused when it does not exist or is dead
     Lane & lane_ok(int k);
+    // a step of lane k (an existing one) decodes from its sequence's last token: refused (std::runtime_error) while its
+    // prompt is not fully fed, as step_live refuses the own sequence (a batched launch would decode it from a partial
+    // prompt)
+    void lane_fed(int k) const;
     // the lanes of one step: each lane_ok and listed once (two rows of a batched launch would update one lane's KV cache);
     // so at most lanes.size() <= NSEQ of them, what Launch::ln holds
     void slots_ok(const std::vector<int> & slots);
@@ -1035,6 +1066,13 @@ struct MKEngine::Impl {
     float * apart_hi = nullptr;   // the deep pass's attention partials of rows MAXT .. (view_hi)
     float2 * aml_hi = nullptr;
     void set_view_hi();
+    // The bytes of the last upload of each view a launch uploads again (lanes_step's view_main / view_mtp, set_view_hi's
+    // view_hi): set_view_once skips an upload of the bytes cBs holds already (a lane's MTP view and the first lane's main
+    // view stay the same from launch to launch). The other writer of those views (slots_open) clears their cbs_ok;
+    // rows_view copies the padding too, so equal views compare equal (bytes that differ only cost the upload).
+    Bufs cbs_last[NVIEW];
+    bool cbs_ok[NVIEW] = {};
+    void set_view_once(int view, const Bufs & v);
     // one batched decode launch of lanes ks (>= 2, none live, every one past its prefill): returns each lane's tokens
     // (empty: its context is full). Rows: lane i verifies T_i <= Tcap tokens (MAXT / 2 for two lanes; else MAXT if the
     // pass's rows / nl allow it, else at most 5; its drafts beyond are dropped, as att_cap_T drops them) and drafts

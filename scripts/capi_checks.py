@@ -164,6 +164,8 @@ def lib():
     L.mk_free.argtypes = [vp]
     L.mk_set_penalty.argtypes = [vp, ctypes.c_float, ctypes.c_float]
     L.mk_prefill.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_prefill_img.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ip, ip, ip,
+                                 ctypes.POINTER(ctypes.POINTER(ctypes.c_float)), ctypes.c_int]
     L.mk_step.argtypes = [vp, ip, ctypes.c_int]
     L.mk_slots_open2.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     L.mk_slot_begin2.argtypes = [vp, ctypes.c_int, ip, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float,
@@ -284,8 +286,33 @@ def case_slots_dup(L):
     ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 2, out, 16, cnt, ctypes.byref(left)) == -1 and "listed twice" in err(L),
                 "mixed step [1, 1]: refused", L)
     ok &= check(len(slot_seq(L, h, 0)) == fed, "the refused mixed step fed no prompt chunk")
+    # a slot whose prompt is not fully fed is refused also when listed with others (a batched launch would decode it from
+    # a partial prompt), before anything runs; a mixed step before its chunk too
+    s1 = slot_seq(L, h, 1)
+    for slots in ([0, 1], [1, 0], [0]):
+        sa, out, cnt = arrays(slots)
+        ok &= check(L.mk_slots_step(h, sa, len(slots), out, 16, cnt) == -1 and "not fully prefilled" in err(L),
+                    f"step {slots} with slot 0's prompt pending: refused", L)
+    sa, out, cnt = arrays([2, 0])
+    ok &= check(L.mk_slots_step_mixed(h, 1, 64, sa, 2, out, 16, cnt, ctypes.byref(left)) == -1 and "not fully prefilled" in err(L),
+                "mixed step (slot 1's chunk) of [2, 0] with slot 0's prompt pending: refused", L)
+    ok &= check(len(slot_seq(L, h, 0)) == fed and slot_seq(L, h, 1) == s1, "the refused steps changed no slot")
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: its prompt still prefills", L)
     ok &= check(slot_steps(L, h, [0, 1, 2, 3], 2), "slots 0-3: 2 more batched steps", L)
+    ok &= check(L.mk_slot_begin2(h, 0, toks, n, 0.0, 1.0, 20, 0.0, 1, 0, 0) >= 0 and L.mk_slot_prefill(h, 0, 0) == 0,
+                "slot 0: begin a prompt, abandon it", L)
+    sa, out, cnt = arrays([0, 1])
+    ok &= check(L.mk_slots_step(h, sa, 2, out, 16, cnt) == -1 and "not fully prefilled" in err(L),
+                "step [0, 1] after slot 0's abandoned prompt: refused", L)
+    ok &= check(begin(L, h, 0, toks, n) and slot_steps(L, h, [0, 1], 2), "slot 0: begin + prefill, then 2 batched steps", L)
+    # the slots (4 x 4096 positions) read the engine's RoPE table (8192): an image on the engine's own sequence would
+    # rewrite it under them, so it is refused before anything changes; the own sequence prefills as before
+    rows = (ctypes.c_float * (4 * L.mk_n_embd()))()
+    embd = (ctypes.POINTER(ctypes.c_float) * 1)(ctypes.cast(rows, ctypes.POINTER(ctypes.c_float)))
+    two = (ctypes.c_int * 1)(2)  # (the image's position, width and height)
+    ok &= check(L.mk_prefill_img(h, toks, n, None, 0, -1, two, two, two, embd, 1) == -1 and "RoPE table" in err(L),
+                "own sequence: a 2 x 2 image beside the slots: refused", L)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 2), "own sequence: prefill + 2 steps", L)
     L.mk_free(h)
     return ok
 
@@ -419,6 +446,27 @@ def case_model_values(L):
             ok &= check(not h and key.decode() in err(L), f"{key.decode()} = {val:g}: refused ({err(L)})")
             if h:
                 L.mk_free(h)
+        # an lm_head of a type no re-encode makes Q6_K / Q8_0 is refused before the weights load (the tensor's info: name,
+        # dimension count, dimensions, type; IQ4_NL and Q3_K take fewer bytes than Q6_K / Q8_0, so the data stays in bounds)
+        name = b"output.weight"
+        at = head.find(struct.pack("<Q", len(name)) + name)
+        if check(at >= 0, "output.weight's tensor info is in the model's first 64 MiB"):
+            at += 8 + len(name)
+            tat = at + 4 + 8 * struct.unpack_from("<I", head, at)[0]
+            for typ, tn in ((20, "IQ4_NL"), (11, "Q3_K")):
+                changed = bytearray(head)
+                struct.pack_into("<I", changed, tat, typ)
+                with open(path, "r+b") as f:
+                    f.write(changed)
+                t0 = time.monotonic()
+                h = L.mk_new2(path.encode(), 8192, 7, DV.encode(), 1, 0)
+                s = time.monotonic() - t0
+                ok &= check(not h and f"output.weight is {tn}" in err(L) and s < 4.0,
+                            f"output.weight as {tn}: refused before the weights load, in {s:.1f} s (< 4) ({err(L)})")
+                if h:
+                    L.mk_free(h)
+        else:
+            ok = False
         dv = os.path.join(d, "dv3.bin")
         with open(dv, "wb") as f:
             f.write(b"\0\0\0")

@@ -7,9 +7,10 @@
  * up, e.g. with dlsym / GetProcAddress, as mk_engine.py does with hasattr). The server refuses a library of another
  * version; a library without mk_api_version (older than it) is served with what its exports offer.
  *
- * Device: the engine runs on the CUDA device current in the thread that calls mk_new (device 0 unless the caller set
- * another; the C API selects none): choose the GPU with CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=1 for the
- * second one).
+ * Device: the engine is built on the CUDA device current in the thread that calls mk_new (device 0 unless the caller set
+ * another). No later call selects a device: each runs on its calling thread's current device, so every call (mk_keep_warm
+ * too, whose load starts on the device of the thread that first arms it) must come from a thread whose current device is
+ * that one. Choose the GPU with CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=1 for the second one), the supported way.
  *
  * Errors: a call that fails returns the value its comment names (mostly -1, NULL, INT_MIN for the tokenizer) and
  * mk_last_error() says why (per thread). A CUDA error inside a call that runs the engine's own sequence resets that
@@ -26,7 +27,8 @@ extern "C" {
 
 /* QWEN38_MK_API_VERSION of the library's build */
 int mk_api_version(void);
-/* why the last failed call of this thread failed */
+/* why the last failed call of this thread failed (valid until this thread's next failing call; a -1 that means "none
+ * there", as from mk_rewind_to or mk_park_drop, sets no message, so the text is then an earlier failure's) */
 const char * mk_last_error(void);
 
 /* ---- the engine ---- */

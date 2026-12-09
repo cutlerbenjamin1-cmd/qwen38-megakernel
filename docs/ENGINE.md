@@ -427,9 +427,10 @@ engine each frame or frame pair is an image (the same M-RoPE positions, so the e
   (`attn_core_w48`).
 - **MTP drafting on device**, with the draft lm_head restricted to the 32,768 most frequent tokens
   (`draft_vocab_32k.bin`, open-jet's file, built by `tools/vocab_freq` from local code + docs whose list is not
-  recorded; covers ~99.4% of tokens), plus the tokens of the current sequence that are missing from it, added on the fly
-  (identifiers of pasted code; up to 4,096 rows of them, after which new ones are not added). Verification always uses
-  the full vocabulary, so this affects only the acceptance rate, never the output.
+  recorded; 79-96% of the tokens models emit in measured traffic: 92% on coding-agent replies, 79% on prose), plus the
+  tokens of the current sequence that are missing from it, added on the fly (identifiers of pasted code; up to 4,096 rows
+  of them, after which new ones are not added; not with `--agents`, whose parallel slots all draft from the base list).
+  Verification always uses the full vocabulary, so this affects only the acceptance rate, never the output.
 - **Sampling** keeps the 32 best logits of each verified row; a sampled draft is accepted with probability
   min(1, p / q') and a rejected position resampled from max(0, p - q') ([Correctness](#correctness)), which keeps the
   sampled distribution exact.

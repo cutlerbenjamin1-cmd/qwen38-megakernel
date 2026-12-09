@@ -52,14 +52,17 @@ std::string exc_what() {
 }
 
 // libllama's log during mk_new's vocabulary load: warnings and errors as they come; the rest (the GGUF's keys and token
-// lists, ~110 lines) with MK_VERBOSE only, or after a failed load
+// lists, ~110 lines) with MK_VERBOSE only, or after a failed load (the load runs on a thread of its own: m orders it
+// against any ggml log line of the engine's load meanwhile)
 struct VocabLog {
+    std::mutex m;
     std::string held;
     ggml_log_level last = GGML_LOG_LEVEL_INFO;
 };
 
 void vocab_log(ggml_log_level level, const char * text, void * ud) {
     VocabLog & v = *static_cast<VocabLog *>(ud);
+    std::lock_guard<std::mutex> lk(v.m);
     if (level == GGML_LOG_LEVEL_CONT) level = v.last;
     else v.last = level;
     if (level >= GGML_LOG_LEVEL_WARN || mk_verbose()) {
@@ -320,20 +323,36 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
     Handle * h = nullptr;
     VocabLog vlog; // (outside the try: a load that throws shows what it logged too)
     try {
+        h = new Handle;
         {
             struct Restore {
                 ~Restore() { llama_log_set(nullptr, nullptr); } // (libllama's default logger after the load)
             } restore;
+            // the tokenizer (libllama, vocab only) loads on a thread next to the engine, as the CLI's (MK_VOCAB_SERIAL=1:
+            // before it); the thread ends before the logger goes back or the engine's error leaves (vj before restore)
+            struct VJoin {
+                std::thread t;
+                ~VJoin() {
+                    if (t.joinable()) t.join();
+                }
+            } vj;
             llama_log_set(vocab_log, &vlog);
-            llama_backend_init();
-            llama_model_params mp = llama_model_default_params();
-            mp.vocab_only = true;
-            h = new Handle;
-            h->lm = llama_model_load_from_file(model, mp);
+            auto load_vocab = [h, model] {
+                llama_backend_init();
+                llama_model_params mp = llama_model_default_params();
+                mp.vocab_only = true;
+                h->lm = llama_model_load_from_file(model, mp);
+            };
+            if (mkenv::env_int("MK_VOCAB_SERIAL", 0) != 0) {
+                load_vocab();
+                if (!h->lm) throw std::runtime_error("failed to load the vocabulary");
+            } else {
+                vj.t = std::thread(load_vocab);
+            }
+            h->eng = new MKEngine(model, ctx, n_draft, draft_vocab ? draft_vocab : "", kv_mode, mtp ? mtp : "");
         }
         if (!h->lm) throw std::runtime_error("failed to load the vocabulary");
         h->vocab = llama_model_get_vocab(h->lm);
-        h->eng = new MKEngine(model, ctx, n_draft, draft_vocab ? draft_vocab : "", kv_mode, mtp ? mtp : "");
         // keep-warm (MK_KEEP_WARM_S seconds, default 120; 0 = off): armed by mk_keep_warm only
         const char * ks = getenv("MK_KEEP_WARM_S");
         const double sec = mkenv::env_num("MK_KEEP_WARM_S", 120.0);
@@ -471,7 +490,8 @@ int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * acc
 int mk_slot_sequence(void * hp, int slot, int * out, int cap) {
     try {
         const auto s = gpu_engine(hp)->slot_sequence(slot); // (lane_in / lane_out synchronise)
-        for (int i = 0; i < std::min(cap, (int) s.size()); i++) out[i] = s[i];
+        if (out)
+            for (int i = 0; i < std::min(cap, (int) s.size()); i++) out[i] = s[i];
         return (int) s.size();
     } catch (...) {
         g_err = exc_what();
@@ -632,7 +652,10 @@ int mk_cancel(void * hp, int on) {
 // (MKEngine::prefill_progress; host counters, never waits). The server shows it while a long prompt is processed.
 void mk_prefill_progress(void * hp, int * done, int * total) {
     caught(0, [&] {
-        static_cast<Handle *>(hp)->eng->prefill_progress(done, total);
+        int d = 0, t = 0;
+        static_cast<Handle *>(hp)->eng->prefill_progress(&d, &t);
+        if (done) *done = d;
+        if (total) *total = t;
         return 0;
     });
 }
@@ -704,7 +727,7 @@ int mk_rewind_to(void * hp, int pos) {
 // now (-1 error)
 int mk_ck_pin(void * hp, const int * pos, int n) {
     try { // (host bookkeeping only: no GPU work)
-        return static_cast<Handle *>(hp)->eng->ck_pin(n > 0 ? std::vector<int>(pos, pos + n) : std::vector<int>{});
+        return static_cast<Handle *>(hp)->eng->ck_pin(vec(pos, n));
     } catch (...) {
         g_err = exc_what();
         return -1;
@@ -760,7 +783,7 @@ int mk_store_info(void * hp, long long * out, int cap) {
         const long long v[] = {(long long) s.budget, (long long) s.allocated, (long long) s.used, s.parked, (long long) s.last_bytes,
                                (long long) (s.last_ms * 1000.0), (long long) (s.side_ms * 1000.0), (long long) pt,
                                (long long) s.side_park_bytes, (long long) (s.side_park_ms * 1000.0)};
-        const int n = std::min(cap, (int) (sizeof v / sizeof v[0]));
+        const int n = out ? std::max(0, std::min(cap, (int) (sizeof v / sizeof v[0]))) : 0;
         for (int i = 0; i < n; i++) out[i] = v[i];
         return n;
     });
@@ -770,10 +793,10 @@ void mk_kv_sizes(void * hp, long long * per_token, long long * rings, long long 
     caught(0, [&] {
         size_t a, b, c, d;
         static_cast<Handle *>(hp)->eng->kv_sizes(&a, &b, &c, &d);
-        *per_token = (long long) a;
-        *rings = (long long) b;
-        *state = (long long) c;
-        *checkpoint = (long long) d;
+        if (per_token) *per_token = (long long) a;
+        if (rings) *rings = (long long) b;
+        if (state) *state = (long long) c;
+        if (checkpoint) *checkpoint = (long long) d;
         return 0;
     });
 }
@@ -791,8 +814,10 @@ int mk_side_end(void * hp) {
 // not parked: empty, or no room). 1 the kept sequence is back; 0 it was lost (the store ran full during the side
 // request): the side request's conversation stays as the engine's sequence; -1 error (a CUDA error drops both)
 int mk_side_end_park(void * hp, int max_checkpoints, int * id) {
-    *id = 0;
-    return guarded(hp, [&](MKEngine * e) { return e->side_end_park(max_checkpoints, id); });
+    int pid = 0; // (id may be null: the entry's id is then not wanted)
+    const int r = guarded(hp, [&](MKEngine * e) { return e->side_end_park(max_checkpoints, &pid); });
+    if (id) *id = pid;
+    return r;
 }
 // right after mk_side_begin: the side request continues parked conversation id (the engine becomes it, the entry is
 // freed; the kept sequence stays aside): 0, 1 (no room in the store: nothing changed), -1 (no such entry / error)

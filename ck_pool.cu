@@ -5,6 +5,7 @@
 
 void MKEngine::Impl::ck_alloc() {
     bool ck_dev = mkenv::env_int("MK_CK_DEVICE", 0) != 0;
+    const bool ck_dev_env = ck_dev; // (MK_CK_DEVICE: ck_dev also turns on below when there is no pinned host memory)
     int nslots = 8;
     if (const auto e = mkenv::opt_int("MK_CK_SLOTS")) nslots = std::max(1, std::min(64, *e));
     const size_t nf = CK_NS + CK_NC + CK_NH;
@@ -39,18 +40,27 @@ void MKEngine::Impl::ck_alloc() {
     // MK_EXACT (see `exact`): with MK_KV_WIN rings, each checkpoint also holds the rings as of its position
     if (const auto e = mkenv::opt_int("MK_EXACT")) exact = *e != 0;
     if (exact && hb.kvwin > 0) {
-        if (ck_dev) throw std::runtime_error("MK_EXACT with MK_KV_WIN needs host checkpoints (MK_CK_DEVICE=0)");
+        if (ck_dev)
+            throw std::runtime_error(ck_dev_env ? "MK_EXACT with MK_KV_WIN needs host checkpoints (MK_CK_DEVICE=0)"
+                                                : "MK_EXACT with MK_KV_WIN needs host checkpoints: no pinned host memory for them");
         for (int s = 0; s < N_ATT_SLOTS; s++)
             for (int w = 0; w < 2; w++)
                 if (hb.kvrp[w][s]) {
                     rsides[s].push_back({hb.kvrp[w][s], hb.kvrs[w][s], ring_bytes_ck});
                     ring_bytes_ck += ring_vb() + ring_sb();
                 }
-        for (auto & s : ck)
-            if (mk_host_alloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
+        // (a checkpoint without its rings would restore refilled ones, not exact: the pool keeps those that got theirs)
+        for (size_t i = 0; i < ck.size(); i++)
+            if (mk_host_alloc(reinterpret_cast<void **>(&ck[i].ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
                 cudaGetLastError();
-                s.ring = nullptr;
-                fprintf(stderr, "[mk] warning: no pinned host memory for a checkpoint's KV window rings: its restores refill them (not exact)\n");
+                fprintf(stderr, "[mk] warning: no pinned host memory for DeltaNet checkpoint %zu's KV window rings: keeping %zu\n", i + 1, i);
+                for (size_t j = i; j < ck.size(); j++) {
+                    cudaEventDestroy(ck[j].ev);
+                    mk_host_free(ck[j].mem);
+                }
+                ck.resize(i);
+                pin_max = std::min(2, (int) ck.size() / 4);
+                break;
             }
         for (int L = 0, d = 0; L < NL; L++) { // slot L / 4 (pf_run): restore group of the DeltaNet layer before it
             if (!hw.L[L].attn) {
