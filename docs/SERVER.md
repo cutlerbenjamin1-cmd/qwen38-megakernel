@@ -77,6 +77,11 @@ fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A sta
 checkpoints of ~0.17 GB each) and, with the host cache on, how much more it can pin as it fills; `/props` has the
 current total. There is no overall cap: those settings bound it.
 
+Ctrl+C (SIGINT) ends the server with exit code 0 and SIGTERM with 143, during the load, a prefill or a decode alike:
+the port closes, the console is given back and the process ends without waiting for the engine call in flight (a call
+into the engine cannot be interrupted). A server started in the background by a script (without job control) inherits
+an ignored SIGINT, as every background job of such a shell does, and keeps ignoring it: SIGTERM stops it.
+
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "messages": [{"role": "user", "content": "Write quicksort in C."}], "max_tokens": 512}'
