@@ -30,7 +30,9 @@ sent fresh.
   clients' "off" level sends nothing (Pi, DeepSeek Harness), which means the most thinking: where the client allows it,
   map "off" to the `reasoning_effort` value `none` (chat completions and Responses; on `/v1/messages` thinking follows
   the request's `thinking` field, off when it is absent). The effort text sits at the very start of the rendered system
-  prompt, so changing the level in the middle of a session re-reads the whole prompt once.
+  prompt, so changing the level in the middle of a session re-reads the whole prompt once; so does turning thinking on
+  or off for one message (`/no_think`, `/think`, the client's switch), and so does any change to the request's tool
+  list (a tool added, removed or reordered: the tools come right after the effort text).
 
 | client | tested | API | needed | recommended |
 |---|---|---|---|---|
