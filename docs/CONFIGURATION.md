@@ -61,9 +61,9 @@ on when the vision projector is found. These are the settings worth knowing:
 | What | Launcher variable (`serve.sh` / `serve.bat`) | Server option | Default | When to change it |
 |---|---|---|---|---|
 | Model file | `MK_MODEL` | `-m` | `$HOME/models/Qwen3.8-27B-UD-Q4_K_XL.gguf` (Windows: `%USERPROFILE%\models\...`) | another GGUF or another folder |
-| Port, context | 1st and 2nd argument | `--port`, `-c` | 8080, 120000 | context up to 262,144 tokens with preset D or F (`serve.bat` picks F above 240k) |
-| KV cache preset | `MK_KV`, `MK_KV_WIN` | (engine) | q8_0 | [preset D](#kv-cache-presets) frees ~1.1 GB at 120k and fits the full 262,144-token context; near-lossless, not bit-identical. Above 240k `serve.bat` uses preset F unless `MK_KV` is set |
-| Drafts per cycle | `MK_DRAFT` | `-d` | 7 | 0 turns speculation off; 8-15 only with the opt-in [deep-pass build](EXPERIMENTAL.md#the-deep-pass) and no `MK_KV` preset (so not above 240k with `serve.bat`, which picks preset F there) |
+| Port, context | 1st and 2nd argument | `--port`, `-c` | 8080, 120000 | context up to 262,144 tokens: above 176k the launchers pick preset F (q8_0's cache fits ~181k on a 24 GB card beside a 0.65 GB desktop) |
+| KV cache preset | `MK_KV`, `MK_KV_WIN` | (engine) | q8_0 | [preset D](#kv-cache-presets) frees ~1.1 GB at 120k; on 24 GB it fits ~250k beside a desktop, the full 262,144 on a card without one; near-lossless, not bit-identical. Above 176k the launchers use preset F unless `MK_KV` is set |
+| Drafts per cycle | `MK_DRAFT` | `-d` | 7 | 0 turns speculation off; 8-15 only with the opt-in [deep-pass build](EXPERIMENTAL.md#the-deep-pass) and no `MK_KV` preset (so not above 176k with the launchers, which pick preset F there) |
 | Lookup (copy) drafts | `MK_LOOKUP=1` | `--lookup` | off | replies that copy their prompt (a file returned with an edit, quoted lines); in the default build it slows agent turns, so it is meant for the opt-in [deep-pass build](EXPERIMENTAL.md#lookup-drafts) |
 | Listen address | `MK_HOST` | `--host` | 127.0.0.1 | `0.0.0.0` for other machines on the LAN (then also `MK_ALLOW_HOSTS`) |
 | Host names, web pages | `MK_ALLOW_HOSTS`, `MK_CORS_ORIGINS` | `--allow-host`, `--cors-origin` | none | a LAN name or a reverse proxy; a browser UI on another origin |
@@ -76,7 +76,7 @@ on when the vision projector is found. These are the settings worth knowing:
 | Side requests | `MK_SIDE_MAX` | `--side-max` | 8192 tokens | 0 turns them off (benchmarks of from-scratch prefill) |
 | Smallest parked conversation | (not passed) | `--park-min` | 1024 tokens | 4096 halved the real evictions in a replay of recorded client sessions |
 | Several agents at once | `MK_AGENTS` (with context `0`) | `--agents N` | off | serve up to 4 requests at once, each in a slot of its own context ([SERVER.md](SERVER.md#several-agents-at-once---agents)) |
-| Prefill chunk | `MK_PF_CAP` | (engine) | 2048; the launchers set 1024 above 96k context, `serve.bat` 512 above 240k with your own `MK_KV` | 1024 frees ~0.26 GB of VRAM (with exact reuse) |
+| Prefill chunk | `MK_PF_CAP` | (engine) | 2048; above 96k context 1024 from the launchers, or with a window cache (`MK_KV_WIN`) and exact reuse the engine's [pick](#prefill): 1280 when it fits beside the cache, else 1024 or 512; `serve.bat` 512 above 240k with your own `MK_KV` and no window | 1024 frees ~0.26 GB of VRAM (with exact reuse) |
 | Thinking off by default | `MK_CHAT_TEMPLATE_KWARGS` | `--chat-template-kwargs` | thinking on | `{"enable_thinking": false}` |
 | Python | `MK_PYTHON` | - | `python3` (Windows: `python.exe` on PATH, never the current folder's) | a virtual environment with jinja2 |
 
@@ -91,7 +91,8 @@ Linux / WSL2:
 ```sh
 scripts/serve.sh                                                # 127.0.0.1:8080, 120k context, q8_0, 7 drafts
 scripts/serve.sh 8081 64000                                     # port 8081, 64k context
-MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 262144   # preset D, the model's full context
+scripts/serve.sh 8080 262144                                    # the model's full context (preset F above 176k)
+MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 240000   # preset D (~250k fit beside a desktop)
 MK_HOST=0.0.0.0 MK_ALLOW_HOSTS=gpu-box scripts/serve.sh         # the LAN, reached as http://gpu-box:8080
 MK_CHAT_TEMPLATE_KWARGS='{"enable_thinking": false}' scripts/serve.sh   # thinking off unless a request asks
 MK_PARK_MIB=4096 MK_KEEP_WARM_S=0 scripts/serve.sh              # less host memory, no keep-warm
@@ -106,7 +107,7 @@ set MK_MODEL=D:\models\Qwen3.8-27B-UD-Q4_K_XL.gguf
 set MK_PYTHON=%CD%\.venv\Scripts\python.exe
 scripts\serve.bat
 
-REM the model's full context: above 240k serve.bat uses preset F unless MK_KV is set
+REM the model's full context: above 176k serve.bat uses preset F unless MK_KV is set
 scripts\serve.bat 8080 262144
 
 REM thinking off unless a request asks (the quotes around the whole assignment keep the inner ones)
@@ -137,32 +138,34 @@ plain q8_0 cache (the deep pass is in active development; low-bit support is on 
 | **D** | `MK_KV='K*=6,V*=5' MK_KV_WIN=2048` | 6 / 5 |
 | D' | `MK_KV='K*=6,V*=5,*16=8' MK_KV_WIN=2048` | 6 / 5, the MTP layer at 8 / 8 |
 | E | `MK_KV='K*=6r,V*=4r' MK_KV_WIN=2048` | 6 / 4, both stored Hadamard-rotated |
-| F | `MK_KV='K*=5r,V*=5' MK_KV_WIN=2048` | 5 / 5, K stored Hadamard-rotated; `serve.bat` above 240k |
+| F | `MK_KV='K*=5r,V*=5' MK_KV_WIN=2048` | 5 / 5, K stored Hadamard-rotated; the launchers above 176k |
 
 C, D and E side by side (what each frees at 120k, the launchers' default context, how much context fits in the VRAM
-q8_0 uses there, KL, decode and prefill cost): [BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side). D and F run the
-model's full 262,144 tokens (below, and [BENCHMARKS.md](BENCHMARKS.md#the-full-context)).
+q8_0 uses there, KL, decode and prefill cost): [BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side). F runs the
+model's full 262,144 tokens on a 24 GB card beside a desktop, D on a card without one (below, and
+[BENCHMARKS.md](BENCHMARKS.md#the-full-context)).
 
 D' is D with the MTP layer's cache at 8 bits: ~70 MB more, and the drafts read q8_0 K / V (its speed against D:
 [BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side)).
 
-**Preset D** frees ~1.1 GB at 120k context and fits the model's full 262,144-token context on 24 GB. A prompt that fits
-in the window reads only q8_0 rows, so its output is q8_0's; past the window, KL at 32k is 0.00236 against q8_0's
-0.00219, the 282 questions score the same 230, and prompts read about 4% slower. Decode tok/s also depends on the text:
-with D the reply differs from q8_0's, and with it the draft acceptance. At the full context (2026-10-20, 7322fbd) a
-260,896-token prompt was read in 326 s, decode at that depth ran at 66 tok/s, a follow-up turn took 1.28 s, the card
-held 23.5 GB, and 4 of 4 needle-in-a-haystack and 4 of 6 LongBench v2 questions at that length were right. Every number,
-with the fp16 cache's own KL floor: [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
+**Preset D** frees ~1.1 GB at 120k context. On 24 GB it fits the model's full 262,144-token context on a card without a
+desktop on it; beside one (Windows, 0.65 GB of the card) about 250,000 tokens, and the engine refuses more. A prompt
+that fits in the window reads only q8_0 rows, so its output is q8_0's; past the window, KL at 32k is 0.00236 against
+q8_0's 0.00219, the 282 questions score the same 230, and prompts read about 4% slower. Decode tok/s also depends on
+the text: with D the reply differs from q8_0's, and with it the draft acceptance. At the full context (2026-10-20,
+7322fbd) a 260,896-token prompt was read in 326 s, decode at that depth ran at 66 tok/s, a follow-up turn took 1.28 s,
+the card held 23.5 GB, and 4 of 4 needle-in-a-haystack and 4 of 6 LongBench v2 questions at that length were right.
+Every number, with the fp16 cache's own KL floor: [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
 **Preset F** stores K at 5 bits, Hadamard-rotated, and V at 5 bits, with the same window: 0.26 GB less KV cache than D
 at 120k context (2.99 against 3.25 GB) and 0.58 GB less at 262,144 (6.39 against 6.97 GB). Its KL equals q8_0's at 64k
 (0.00163), at 100k (0.00218 against 0.00217; D 0.00226) and on 160k tokens of prose (0.00472 against 0.00467), and is
 10% above q8_0's at 32k (0.00242; D 0.00236; the set's noise is about 0.00008 either way), and a larger window did not
 change the 32k number. On the 282 questions it answered 229 right (D and q8_0: 230; three items
-differ, one of them an answer cut by its token cap). It reads prompts as fast as D. `scripts\serve.bat` uses it above
-240k unless `MK_KV` is set: natively on Windows, with the desktop on the same card, preset D at the full context passes
-what the driver keeps resident, and F stays inside it with the default prefill chunk and draft head. Numbers:
-[BENCHMARKS.md](BENCHMARKS.md#preset-f).
+differ, one of them an answer cut by its token cap). It reads prompts as fast as D. The launchers use it above 176k
+context unless `MK_KV` is set: on a 24 GB card beside a 0.65 GB desktop (native Windows, UD-Q4_K_XL) q8_0's cache fits
+~181k, D's ~250k, and F's the full 262,144 with ~0.2 GB to spare at a 1,280-token prefill chunk and the default draft
+head. Numbers: [BENCHMARKS.md](BENCHMARKS.md#preset-f).
 
 ### MK_KV syntax
 
@@ -233,7 +236,7 @@ These variables are read by the launchers themselves and turned into options:
 |---|---|---|
 | `MK_MODEL` | `$HOME/models/Qwen3.8-27B-UD-Q4_K_XL.gguf`; Windows `%USERPROFILE%\models\Qwen3.8-27B-UD-Q4_K_XL.gguf` | the GGUF (`-m`). Under WSL2 keep it on the Linux filesystem: files on a Windows drive (`/mnt/c/...`) load several times slower |
 | `MK_HOST` | `127.0.0.1` | listen address (`--host`); `0.0.0.0` for the LAN |
-| `MK_DRAFT` | `7` | drafts per cycle (`-d`); 8-15 need a [deep-pass build](EXPERIMENTAL.md#the-deep-pass) and no `MK_KV`, so with `serve.bat` above 240,000 (preset F) such a load fails |
+| `MK_DRAFT` | `7` | drafts per cycle (`-d`); 8-15 need a [deep-pass build](EXPERIMENTAL.md#the-deep-pass) and no `MK_KV`, so with the launchers above 176,000 (preset F) such a load fails |
 | `MK_EXACT_REUSE` | on | `0` leaves out `--exact-reuse`; any other value keeps it |
 | `MK_MMPROJ` | serve.sh: the first of `<model folder>/mmproj-BF16.gguf`, `$HOME/models/mmproj-BF16.gguf`, `$HOME/models/mmproj-Qwen3.8-27B-BF16.gguf` that exists; serve.bat: `<model folder>\mmproj-BF16.gguf` | the vision projector (`--mmproj`). Images are on when the file and the vision library (`libqwen38vision.so` / `qwen38vision.dll`) exist. Off: `MK_MMPROJ=` (set and empty) in serve.sh, `MK_MMPROJ=off` in serve.bat |
 | `MK_IMAGE_MAX_TOKENS` | the projector's (4096) | `--image-max-tokens`, with images on |
@@ -242,8 +245,8 @@ These variables are read by the launchers themselves and turned into options:
 | `MK_CHAT_TEMPLATE_FILE` | the GGUF's template | `--chat-template-file` |
 | `MK_TEMP`, `MK_TOP_P`, `MK_TOP_K`, `MK_MIN_P` | the server's: 1.0, 0.95, 20, 0 | `--temp`, `--top-p`, `--top-k`, `--min-p`: the sampling of a request that sends none of its own (values a request sends win) |
 | `MK_PYTHON` | `python3`; Windows `python` | the Python that runs the server (needs jinja2). `serve.bat` looks a name without a folder up on PATH only (cmd would run a `python.exe` / `python.bat` in the current folder first) |
-| `MK_KV`, `MK_KV_WIN` | unset (q8_0): `serve.bat` sets preset F (`K*=5r,V*=5`, window `2048`) above 240,000 | read by the engine ([KV cache presets](#kv-cache-presets)) |
-| `MK_PF_CAP` | unset: the launchers set `1024` when the context is above 96,000; `serve.bat` sets `512` above 240,000 when `MK_KV` was set by you | read by the engine ([Prefill](#prefill)) |
+| `MK_KV`, `MK_KV_WIN` | unset (q8_0): the launchers set preset F (`K*=5r,V*=5`, window `2048`) above 176,000 | read by the engine ([KV cache presets](#kv-cache-presets)) |
+| `MK_PF_CAP` | unset: the launchers set `1024` when the context is above 96,000, except for a window cache (`MK_KV` with `MK_KV_WIN`) with exact reuse, whose chunk the engine picks (1280 when it fits); `serve.bat` sets `512` above 240,000 when `MK_KV` was set by you without `MK_KV_WIN` | read by the engine ([Prefill](#prefill)) |
 | `MK_DRAFT_Q4` | unset (the engine's default, on): `serve.bat` sets `0` above 240,000 when `MK_KV` was set by you | read by the engine ([Speculation](#speculation-drafts)) |
 
 Everything else is read from the environment by the server or the engine, so it works the same with or without a
@@ -432,7 +435,7 @@ Parallel slots (`--agents`): a launch that decodes exactly two slots together ru
 
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
-| `MK_PF_CAP` | `2048`; the launchers use `1024` above 96k context, `serve.bat` `512` above 240k with your own `MK_KV` | tokens per prefill chunk, 128-2048 in steps of 128. The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load. With `MK_VERBOSE` the load names the chunk it runs and the one asked for (`[mk] prefill chunk: 1280 tokens (MK_PF_CAP 2048)`) | same with exact reuse; not checked without | served |
+| `MK_PF_CAP` | `2048`; above 96k context the launchers use `1024`, and for an `MK_KV` cache with `MK_KV_WIN` and exact reuse (`MK_EXACT`) the engine picks it: `1280` when its scratch fits beside the cache with `MK_VRAM_MARGIN` to spare, else `1024`, else `512` (the load's KV cache line names it); `serve.bat` `512` above 240k with your own `MK_KV` and no window | tokens per prefill chunk, 128-2048 in steps of 128. The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse a window cache's prefill attention runs in pieces that end at multiples of 640 positions, which a 1280 chunk keeps whole: prefill 2.3-2.4% faster than at 1024 at 240k-258k (presets D and F), for 61 MiB more scratch. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load. With `MK_VERBOSE` the load names the chunk it runs and the one asked for (`[mk] prefill chunk: 1280 tokens (MK_PF_CAP 2048)`) | same with exact reuse; not checked without | served |
 | `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `0` fp16 tensor cores. Another value stops the load (one Q scale per row, +5% in the kernel with 1.6 times the Q rounding noise, is not in the build) | changes | served (`1`) |
 | `MK_PREFILL` | batched | `mk`: prompts go through the decode megakernel instead of the batched prefill kernels; slower even at 42 tokens (460 vs 404 ms) | changes | earlier path (upstream's) |
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
@@ -621,8 +624,9 @@ server, keeps 1 checkpoint slot unless `MK_CK_SLOTS` is set, and never runs the 
 unless `--temp` is given. "upstream" marks options that come from open-jet's original engine.
 
 The CLI's defaults (no exact reuse, `--kv auto`, `-d 2`, one checkpoint slot) run another engine path than the server.
-A measurement of what the launchers serve gives it their settings: `MK_EXACT=1` with `--kv q8 -d 7`, and `MK_PF_CAP=1024`
-above 96k context and the preset's `MK_KV` / `MK_KV_WIN` where the launcher sets them.
+A measurement of what the launchers serve gives it their settings: `MK_EXACT=1` with `--kv q8 -d 7`, and above 96k
+context `MK_PF_CAP=1024` (with a window preset none: the engine picks the chunk) and the preset's `MK_KV` / `MK_KV_WIN`
+where the launcher sets them.
 
 Model and engine (one per process; in `--batch` mode these stay the command line's):
 

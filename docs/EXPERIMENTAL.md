@@ -33,7 +33,7 @@ build, and its support for the low-bit KV presets is on the list.
   They also need every main matrix but ffn gate / up in the wide-verify layout, and at least 80 SMs. With `-d` above 7
   and one of these missing, the load fails with `n_draft > 7 (the deep pass) needs <the first one missing>`. At 7 drafts
   or fewer none of this is checked: a deep-pass build loads with the presets as the default build does.
-- **`scripts\serve.bat` above 240,000 tokens of context** sets preset F unless `MK_KV` is set, so with `MK_DRAFT`
+- **The launchers above 176,000 tokens of context** set preset F unless `MK_KV` is set, so with `MK_DRAFT`
   above 7 a deep-pass build fails to load there. Keep `MK_DRAFT` at 7 or below for contexts that need a preset (the
   full 262,144 tokens on a 24 GB card).
 - **When a cycle takes the deep pass:** only when the MTP head's own probabilities expect at least 3 of the drafts past
