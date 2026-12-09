@@ -1046,6 +1046,13 @@ struct MKEngine::Impl {
     float * apart_hi = nullptr;   // the deep pass's attention partials of rows MAXT .. (view_hi)
     float2 * aml_hi = nullptr;
     void set_view_hi();
+    // The bytes of the last upload of each view a launch uploads again (lanes_step's view_main / view_mtp, set_view_hi's
+    // view_hi): set_view_once skips an upload of the bytes cBs holds already (a lane's MTP view and the first lane's main
+    // view stay the same from launch to launch). The other writer of those views (slots_open) clears their cbs_ok;
+    // rows_view copies the padding too, so equal views compare equal (bytes that differ only cost the upload).
+    Bufs cbs_last[NVIEW];
+    bool cbs_ok[NVIEW] = {};
+    void set_view_once(int view, const Bufs & v);
     // one batched decode launch of lanes ks (>= 2, none live, every one past its prefill): returns each lane's tokens
     // (empty: its context is full). Rows: lane i verifies T_i <= Tcap tokens (MAXT / 2 for two lanes; else MAXT if the
     // pass's rows / nl allow it, else at most 5; its drafts beyond are dropped, as att_cap_T drops them) and drafts

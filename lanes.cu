@@ -364,6 +364,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
             CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&b.ctl_eg), ce, 0));
         }
         l.ck = ck_new_slots(nck);
+        cbs_ok[view_main(k)] = cbs_ok[view_mtp(k)] = false; // (written here, not by set_view_once)
         CK(mkl::set_cBs(&b, sizeof(Bufs), view_full(k) * sizeof(Bufs)));
         CK(mkl::set_cBs(&b, sizeof(Bufs), view_main(k) * sizeof(Bufs)));
         {
@@ -433,14 +434,23 @@ void MKEngine::Impl::set_view_hi() {
     Bufs v = rows_view(hb, MAXT);
     v.apart = apart_hi;
     v.aml = aml_hi;
-    CK(mkl::set_cBs_async(&v, sizeof(Bufs), view_hi() * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
+    set_view_once(view_hi(), v);
 }
 #endif
+
+void MKEngine::Impl::set_view_once(int view, const Bufs & v) {
+    if (cbs_ok[view] && memcmp(&cbs_last[view], &v, sizeof(Bufs)) == 0) return; // (cBs[view] holds these bytes)
+    cbs_ok[view] = false;
+    CK(mkl::set_cBs_async(&v, sizeof(Bufs), view * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
+    memcpy(&cbs_last[view], &v, sizeof(Bufs));
+    cbs_ok[view] = true;
+}
 
 Bufs MKEngine::Impl::lane_main_view(const Lane & l, int r0) const { return rows_view(l.hb, r0); }
 
 Bufs MKEngine::Impl::rows_view(const Bufs & b, int r0) {
-    Bufs v = b;
+    Bufs v;
+    memcpy(&v, &b, sizeof(Bufs)); // (its padding bytes too: set_view_once compares the bytes)
     v.x += (size_t) r0 * D;
     v.xm += (size_t) r0 * D;
     auto qoff = [&](QBuf & q) {
@@ -536,12 +546,9 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         if (li[i] < 0) continue;
         Lane & l = lanes[ks[i]];
         l.kv_top = std::max(l.kv_top, l.hctl.n + std::max(lane_slot(Ti[i]), Ti[i] + nd[i])); // (padding rows too: launch's)
-        const Bufs v = lane_main_view(l, L.ln[li[i]].r0);
-        CK(mkl::set_cBs_async(&v, sizeof(Bufs), view_main(ks[i]) * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
-        if (L.mtpb) { // (the lane's MTP view: its buffers as they are now, rows at row ks[i])
-            const Bufs vm = lane_main_view(l, ks[i]);
-            CK(mkl::set_cBs_async(&vm, sizeof(Bufs), view_mtp(ks[i]) * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
-        }
+        set_view_once(view_main(ks[i]), lane_main_view(l, L.ln[li[i]].r0));
+        if (L.mtpb) // (the lane's MTP view: its buffers as they are now, rows at row ks[i])
+            set_view_once(view_mtp(ks[i]), lane_main_view(l, ks[i]));
     }
     void * args[] = {&L};
     ck_wait_restore();
