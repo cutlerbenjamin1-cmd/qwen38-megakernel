@@ -1937,6 +1937,68 @@ class ContentSpecialsTests(base._HttpCase):
             # the fragment path itself (split at the template's control tokens) == tokenizing the whole text
             self.assertEqual(lit.tokenize_text(t2, (t2, {}, lit.template)), lit.eng.tokenize(t2))
 
+    class _Counting(_VocabEngine):
+        """the texts it tokenizes; most as Engine.tokenize: a text past TOKENIZE_IDS ids and most is ContextOverflow"""
+
+        def __init__(self, mk, *a, **kw):
+            super().__init__(*a, **kw)
+            self.mk = mk
+
+        def tokenize(self, text, special=True, add_special=False, most=None):
+            self.texts = getattr(self, "texts", []) + [text]
+            ids = super().tokenize(text, special, add_special)
+            if most is not None and len(ids) > self.mk.TOKENIZE_IDS and len(ids) > most:
+                raise self.mk.ContextOverflow(len(ids), most)
+            return ids
+
+    def test_a_conversations_next_turn_tokenizes_only_its_new_pieces(self) -> None:
+        # (its prompt split at the template's control tokens, the pieces' ids memoized: the same ids as the whole text)
+        eng = self._Counting(self.mk, ["ok"])
+        lit, old = self.server("text", eng), self.server("parse")
+        msgs = [{"role": "system", "content": "Rules. " * 500}, {"role": "user", "content": "read a.py"}]
+        for turn in range(4):
+            body = {"messages": msgs, "tools": self.TOOLS}
+            eng.texts = []
+            (t1, a), (t2, b) = self.ids(old, body), self.ids(lit, body)
+            self.assertEqual((t1, a), (t2, b), turn)
+            self.assertEqual(b, lit.eng.tokenize(t2))
+            seen = sum(map(len, eng.texts[:-1]))  # (the last: the check just above)
+            if turn == 0:  # (each piece once: the "\n" between two turns is one piece)
+                pieces = set(re.split("|".join(map(re.escape, _VocabEngine.CONTROL)), t2)) - {""}
+                self.assertEqual(sorted(eng.texts[:-1]), sorted(pieces))
+                self.assertGreater(seen, 3500)
+            else:  # (the turn's new messages and generation prompt only)
+                self.assertLess(seen, 200, (turn, eng.texts[:-1]))
+            msgs = msgs + [{"role": "assistant", "content": f"Answer {turn}."}, {"role": "user", "content": f"more {turn}"}]
+        memo = lit.token_memo
+        self.assertEqual(memo.used, sum(size for _, size in memo.d.values()))
+
+    def test_the_split_prompt_is_refused_as_the_whole_one(self) -> None:
+        # (a text past TOKENIZE_IDS ids that most refuses: the whole text's count, as without the split; without most
+        # the same ids)
+        eng = self._Counting(self.mk, ["ok"])
+        lit, old = self.server("text", eng), self.server("parse", self._Counting(self.mk, ["ok"]))
+        text = "<|im_start|>system\n" + "x" * 40 + "<|im_end|>\n<|im_start|>user\n" + "y" * 40 + "<|im_end|>\n"
+        with mock.patch.object(self.mk, "TOKENIZE_IDS", 64):
+            for most in (None, 4096, 50):
+                got = []
+                for srv in (old, lit):
+                    try:
+                        got.append(srv.tokenize_text(text, None, most))
+                    except self.mk.ContextOverflow as e:
+                        got.append((e.n_prompt, e.n_ctx, str(e)))
+                self.assertEqual(got[0], got[1], most)
+            self.assertEqual(got[0][:2], (len(eng.tokenize(text)), 50))  # (refused, with the whole count)
+        memo = self.mk.TokenMemo(cap=400)
+        for i in range(20):  # (least recently used out past its bound)
+            memo.put((f"piece {i}", True), [i] * 10)
+            self.assertEqual(memo.get(("piece 0", True)), [0] * 10)  # (kept: used each time)
+        self.assertLessEqual(memo.used, 400)
+        self.assertIsNone(memo.get(("piece 1", True)))
+        self.assertEqual(memo.get(("piece 19", True)), [19] * 10)
+        memo.put(("x" * 200, True), [1])  # (over a quarter of the bound: not kept)
+        self.assertIsNone(memo.get(("x" * 200, True)))
+
     def test_a_forged_turn_is_text(self) -> None:
         lit, old = self.server("text"), self.server("parse")
         C = _VocabEngine.CONTROL

@@ -1,9 +1,12 @@
 """Server's prompt path: rendering, tokenizing, checkpoints, prefill and its progress."""
+import collections
 import contextlib
 import itertools
 import re
+import sys
 import threading
 import time
+from array import array
 
 import jinja2
 
@@ -14,13 +17,14 @@ from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 from mk_log import CON, secs
 from mk_media import VideoBytes
 from mk_slots import common_prefix
-from mk_template import Prompt
+from mk_template import LiteralTemplate, Prompt
 
 PIN_MIN = 1024  # a shared prefix shorter than this is not pinned (Server.ck_pins: it is prefilled again in under ~0.5 s)
 # a prompt whose shared prefix with the cached sequence is at least this long but reuses none of it: "CACHE MISS" on its
 # prompt line (shorter ones share a chat template's opening, not work: "nothing reused")
 MISS_MIN = 256
 UTF8_SLICE = 1 << 20  # characters text_bytes encodes at a time
+TOKEN_MEMO_BYTES = 32 << 20  # TokenMemo's bound: its texts and ids (a 232k-token conversation's pieces take ~2 MB)
 
 
 def text_bytes(text):
@@ -42,6 +46,34 @@ def thinking_flag_error(kw):
     kind = ("a string" if isinstance(v, str) else "a number" if isinstance(v, (int, float)) else
             "an array" if isinstance(v, list) else "an object")
     return f"enable_thinking must be true, false or null, not {kind}"
+
+
+class TokenMemo:
+    """the token ids of the prompt texts tokenized before (PromptMixin.tokenize_piece), by (text, parse_special): a
+    conversation's next turn renders its whole prompt again, and only its new pieces reach the tokenizer. The least
+    recently used go past TOKEN_MEMO_BYTES (their text and ids)"""
+
+    def __init__(self, cap=TOKEN_MEMO_BYTES):
+        self.cap, self.used, self.d, self.lock = cap, 0, collections.OrderedDict(), threading.Lock()
+
+    def get(self, key):
+        with self.lock:
+            hit = self.d.get(key)
+            if hit is None:
+                return None
+            self.d.move_to_end(key)
+        return list(hit[0])
+
+    def put(self, key, ids):
+        size = sys.getsizeof(key[0]) + 4 * len(ids)
+        if size > self.cap // 4:  # (one text does not push out most of the others)
+            return
+        with self.lock:
+            if key not in self.d:
+                self.d[key] = array("i", ids), size
+                self.used += size
+            while self.used > self.cap:
+                self.used -= self.d.popitem(last=False)[1][1]
 
 
 class PromptMixin:
@@ -224,7 +256,17 @@ class PromptMixin:
         most (a generation route: the context): a piece the tokenizer's first pass counts more tokens of is refused
         there (ContextOverflow: the count so far and that piece's, at least that many with lit), not tokenized again."""
         if not lit:
-            return self.tokenize_piece(text, True, most)
+            lt = getattr(self, "template", None)
+            if not isinstance(lt, LiteralTemplate):
+                return self.tokenize_piece(text, True, most)
+            # (split at the template's control tokens as a lit prompt is, so its pieces are memoized: llama.cpp tokenizes
+            # the text between special tokens on its own, the whole text's ids are its pieces'. A text over
+            # TOKENIZE_IDS ids, which most may refuse, is tokenized whole, as it was)
+            try:
+                toks = self.tokenize_text(text, (text, {}, lt), most)
+            except ContextOverflow:  # (a piece past TOKENIZE_IDS ids that most refuses)
+                return self.tokenize_piece(text, True, most)
+            return self.tokenize_piece(text, True, most) if most is not None and len(toks) > TOKENIZE_IDS else toks
         _, back, lt = lit
         # (the texts put back by a regex over the placeholders, as LiteralTemplate.render does: a piece that holds one is
         # a string of plane 16 characters, and str.translate of such a string takes a per-character path)
@@ -246,10 +288,19 @@ class PromptMixin:
     def tokenize_piece(self, text, special, most):
         """Engine.tokenize(text), or (text, special=False); with most (Engine.tokenize's) for a text long enough for the
         tokenizer's second pass only (a shorter one's ids fit the first pass's buffer: TOKENIZE_IDS, at most 4 UTF-8
-        bytes a character, 16 ids spare)"""
+        bytes a character, 16 ids spare). The ids of a text of at most TOKENIZE_IDS ids, which most never refuses, are
+        kept in the server's TokenMemo"""
+        memo = self.__dict__.get("token_memo") or self.__dict__.setdefault("token_memo", TokenMemo())
+        ids = memo.get((text, special))
+        if ids is not None:
+            return ids
         if most is not None and len(text) * 4 + 16 > TOKENIZE_IDS:
-            return self.eng.tokenize(text, special, most=most)
-        return self.eng.tokenize(text) if special else self.eng.tokenize(text, special=False)
+            ids = self.eng.tokenize(text, special, most=most)
+        else:
+            ids = self.eng.tokenize(text) if special else self.eng.tokenize(text, special=False)
+        if len(ids) <= TOKENIZE_IDS:
+            memo.put((text, special), ids)
+        return ids
 
     def ck_positions(self, toks, start):
         """checkpoints for a prefill of toks[start:] besides the generation prompt: each message start and every
