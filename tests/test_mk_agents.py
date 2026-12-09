@@ -772,6 +772,41 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", a.slot, 299)])
         self.idle(srv)
 
+    def test_a_failed_read_of_the_draft_counters_fails_no_request(self) -> None:
+        """the draft counters (mk_slot_stats) are the reply line's only: a read of them that fails, after a cycle or when a
+        slot starts decoding, leaves every reply and every slot's bookkeeping as it was"""
+        class Eng(_StatsSlotEngine):
+            arm = fail = 0
+
+            def _step(self, slots):
+                out = super()._step(slots)
+                if self.arm and len(slots) == 2:  # (both decode: each slot's counters are read after this cycle)
+                    self.arm, self.fail = 0, 1
+                return out
+
+            def slot_stats(self, slot):
+                if self.fail:
+                    self.fail -= 1
+                    raise RuntimeError("slot stats: no such slot (test)")
+                return super().slot_stats(slot)
+        eng = Eng()
+        srv, http_ = self.serve(eng, n=2)
+        reqs = [("/v1/chat/completions", _chat("a long first question")),
+                ("/v1/chat/completions", _chat("a long second question", stream=True))]
+        ref = self.alone(http_, reqs)
+        err = io.StringIO()
+        with unittest.mock.patch.object(sys, "stderr", err):
+            eng.arm = 1
+            self.assertEqual(self.run_all(http_, reqs), ref)
+            self.assertEqual((eng.arm, eng.fail), (0, 0))
+            eng.fail = 1  # (the next slot to start decoding)
+            self.assertEqual(self.alone(http_, reqs[:1]), ref[:1])
+            self.assertEqual(eng.fail, 0)
+        self.idle(srv)
+        self.assertEqual(err.getvalue().count("draft counters: RuntimeError('slot stats: no such slot (test)')"), 2)
+        self.assertNotIn("slot scheduler:", err.getvalue())  # (no fault of the scheduler's own)
+        self.assertTrue(all(srv.sched.seq))  # (each slot's sequence still known)
+
     def test_engine_error_reaches_its_requests(self) -> None:
         eng = _SlotEngine()
         srv, http_ = self.serve(eng)
