@@ -20,9 +20,9 @@ REM   MK_EXACT_REUSE=0    turn exact reuse off (see scripts/serve.sh)
 REM   MK_SIDE_MAX         side requests up to this many prompt tokens (default 8192; 0 = off; see scripts/serve.sh)
 REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB; 0 = off; see scripts/serve.sh)
 REM   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off; see scripts/serve.sh)
-REM   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024, or with an MK_KV_WIN window and exact
-REM                       reuse the engine's pick: 1280 when it fits beside the cache, else 1024 or 512; 512 above 240k
-REM                       with your own MK_KV and no window)
+REM   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024, 512 above 240k with your own MK_KV;
+REM                       with an MK_KV_WIN window and exact reuse the engine's pick instead: 1280 when it fits beside
+REM                       the cache, else 1024 or 512)
 REM   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: set MK_KV=K*=6,V*=5 and MK_KV_WIN=2048 (docs/CONFIGURATION.md: the
 REM                       others); above 176k context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
 REM   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
@@ -102,7 +102,7 @@ if not exist "%MK_MODEL%" (
 )
 REM above 176k, q8_0's KV cache does not fit a 24 GB card beside the desktop (~181k beside a 0.65 GB one; the engine
 REM refuses a cache that does not fit). Unless MK_KV is set: preset F, which fits the full 262,144. With your own MK_KV
-REM above 240k: the draft head on lm_head (90 MiB less, the same output), and without MK_KV_WIN a 512-token chunk
+REM above 240k: the draft head on lm_head (90 MiB less, the same output) and, unless the engine picks it, a 512 chunk
 set "KVF="
 set "KVS="
 if %CTX% GTR 176000 if not defined MK_KV (

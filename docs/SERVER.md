@@ -59,7 +59,7 @@ python3 server/mk_server.py -m Qwen3.8-27B-UD-Q4_K_XL.gguf -c 120000 --kv q8 -d 
 | KV cache | q8_0 up to 176k context, preset F above unless `MK_KV` is set; a low-bit preset with `MK_KV` / `MK_KV_WIN` | `--kv auto`: fp16 when it fits, else q8_0 |
 | MTP drafts per cycle | 7 (`MK_DRAFT`) | 4 (`-d`) |
 | exact reuse | on (`MK_EXACT_REUSE=0` turns it off) | off (`--exact-reuse` turns it on) |
-| prefill chunk | 1,024 tokens above 96k context, else 2,048 (`MK_PF_CAP`); above 96k with a window preset and exact reuse the engine's pick (1,280 when it fits beside the cache); `serve.bat` 512 above 240k with your own `MK_KV` and no window | 2,048 |
+| prefill chunk | 1,024 tokens above 96k context, else 2,048 (`MK_PF_CAP`); above 96k with a window preset and exact reuse the engine's pick (1,280 when it fits beside the cache); otherwise `serve.bat` 512 above 240k with your own `MK_KV` | 2,048 |
 | images | on when the mmproj file and the vision library are found | `--mmproj FILE` |
 | listen address | 127.0.0.1 (`MK_HOST`) | 127.0.0.1 (`--host`) |
 
