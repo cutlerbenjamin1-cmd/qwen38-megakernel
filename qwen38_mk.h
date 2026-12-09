@@ -206,7 +206,9 @@ class MKEngine {
 
     // Draft depth for the following prefills and steps, 0 .. the n_draft given at construction (CLI batch mode: an engine
     // built for the deepest job runs each job at its own depth; the same launches as an engine built for that depth).
-    // Without an MTP layer any depth becomes 0 (a notice, not an error).
+    // Without an MTP layer any depth becomes 0 (a notice, not an error). Steps at depth 0 skip the MTP passes, so the
+    // MTP block's K / V rows of the positions they decode stay unwritten: raising the depth on that sequence (rather than
+    // after a reset) drafts from stale rows there, which costs acceptance only (the output is unchanged).
     void set_n_draft(int n);
     // Post-prefill state files (test runs: decode A-B-As at long context without re-prefilling). prefill(tokens) on an
     // empty sequence that first looks in dir for a state file of the same batched prefill (every prompt token but the

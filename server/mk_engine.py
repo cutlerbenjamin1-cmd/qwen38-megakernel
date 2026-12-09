@@ -213,7 +213,8 @@ class Engine:
         self.reserve = reply_reserve(self.build)
 
     def stats(self):
-        """(decode cycles, drafted tokens, accepted drafts) since the load, or None (a library without mk_stats)"""
+        """(decode cycles, drafted tokens, accepted drafts) since the load or the engine's last reset (a cache miss, a
+        CUDA error), or None (a library without mk_stats)"""
         if self._stats2:
             out = (ctypes.c_longlong * 3)()
             if self.L.mk_stats2(self.h, out, 3) == 3:
