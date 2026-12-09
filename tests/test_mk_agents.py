@@ -670,23 +670,69 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", 0, 0)])  # (b never reached the engine)
         self.assertEqual(sched.seq[0], list(range(100, 300))[:200 - a.left])  # (what the slot keeps)
 
-    def test_two_waiting_prompts_the_oldest_is_fed_first_to_its_end(self) -> None:
-        """the order waiting prompts are fed in (one chunk a cycle, the oldest admitted first and to its end); under
-        MK_EXACT another order would change no row, so this is the policy, not a constraint"""
+    def test_of_two_waiting_prompts_the_shorter_is_fed_first(self) -> None:
+        """one chunk a cycle, to the prompt with the fewest tokens left: a short request does not wait for a long
+        prompt's whole feed (under MK_EXACT the order changes no row)"""
         eng = _SlotEngine(prefill_delay=0.002)
         srv = _slot_server(self.mk, eng, n=3)
         sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
         sched.solo = 8
-        with sched.cv:  # (both admitted in one pass)
+        with sched.cv:  # (both admitted in one pass, the long one first)
             b = sched.submit(list(range(100, 300)), sp, 4, 1)
             c = sched.submit(list(range(600, 640)), sp, 4, 2)
         for job in (b, c):
             self.assertIsNotNone(job.prompt(lambda: False))
         feeds = [x[1] for x in eng.calls if x[0] == "prefill"]
-        # (b's 200 tokens 8 a cycle while nothing decodes, then c's 40 beside b's decoding: one MK_PF_MIX chunk)
-        self.assertEqual(feeds, [b.slot] * 25 + [c.slot])
+        # (c's 40 tokens 8 a cycle while nothing decodes, then b's 200 beside c's decoding: one MK_PF_MIX chunk)
+        self.assertEqual(feeds, [c.slot] * 5 + [b.slot])
+        self.assertEqual((b.passed, b.left, c.left), (40, 0, 0))
         for job in (b, c):
             job.close()
+        self.idle(srv)
+
+    def test_a_long_prompt_is_passed_over_for_at_most_its_own_length(self) -> None:
+        """short prompts arriving without pause do not starve a long one: once the chunks fed to others while it waited
+        add up to what it has left, it is fed to its end"""
+        eng = _SlotEngine(delay=0.001, prefill_delay=0.001)
+        srv = _slot_server(self.mk, eng, n=4)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        sched.solo = sched.mix = 8  # (8 tokens a chunk, decoding or not)
+        stop, served = threading.Event(), [0]
+
+        def shorts(k):  # (one client: a 24-token prompt, its first token, the next)
+            i = 0
+            while not stop.is_set():
+                job = sched.submit([5000 + 1000 * k + 30 * (i % 20) + t for t in range(24)], sp, 2, 10 + k)
+                try:
+                    job.prompt(lambda: stop.is_set())
+                    served[0] += 1
+                except self.mk.PrefillCancelled:
+                    pass
+                finally:
+                    job.close()
+                i += 1
+        clients = [threading.Thread(target=shorts, args=(k,), daemon=True) for k in range(3)]
+        for t in clients:
+            t.start()
+        t0 = time.time()
+        while served[0] < 6:
+            self.assertLess(time.time() - t0, 10)
+            time.sleep(0.005)
+        n0 = len(eng.calls)
+        b = sched.submit(list(range(100, 300)), sp, 4, 1)
+        done = threading.Event()
+        threading.Thread(target=lambda: (b.prompt(lambda: False), done.set()), daemon=True).start()
+        self.assertTrue(done.wait(20), "the long prompt starved behind the short ones")
+        stop.set()
+        for t in clients:
+            t.join(10)
+        calls = eng.calls[n0:]
+        last = max(i for i, c in enumerate(calls) if c[:2] == ("prefill", b.slot))
+        first = max(i for i in range(last) if calls[i][:2] == ("begin", b.slot))  # (b admitted)
+        others = sum(c[2] for c in calls[first:last] if c[0] == "prefill" and c[1] != b.slot)
+        self.assertGreater(others, 0)  # (shorter ones went first)
+        self.assertLessEqual(others, 200 + 8, calls[:last])  # (its own length, and the chunk that crossed it)
+        b.close()
         self.idle(srv)
 
     def test_a_closed_prompt_behind_another_frees_its_slot_at_once(self) -> None:
