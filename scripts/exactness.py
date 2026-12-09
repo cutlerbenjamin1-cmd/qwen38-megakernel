@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -17,11 +18,13 @@ import zlib
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN = os.name == "nt"
-LEGS = ("depth", "mtp", "long", "policy", "chunks", "server", "park", "resume", "deep", "full", "agents", "thinking", "image")
+LEGS = ("depth", "mtp", "long", "policy", "chunks", "server", "park", "resume", "deep", "full", "agents", "agents2", "thinking",
+        "image")
 # the KV caches the launchers offer (scripts/serve.bat uses F above 240k); a prompt inside the 8-bit window never reads a low-bit row.
-# E (V at 4 bits, both sides rotated: docs/CONFIGURATION.md's presets) is no launcher's: --presets E runs it
-PRESETS = {"q8": {}, "D": {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"}, "F": {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"},
-           "E": {"MK_KV": "K*=6r,V*=4r", "MK_KV_WIN": "2048"}}
+# E (V at 4 bits, both sides rotated: docs/CONFIGURATION.md's presets) is no launcher's: --presets E runs it. Every run starts
+# from q8's settings (empty: the q8_0 cache, no window), so a caller's MK_KV / MK_KV_WIN never reach a q8 check
+PRESETS = {"q8": {"MK_KV": "", "MK_KV_WIN": ""}, "D": {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"},
+           "F": {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}, "E": {"MK_KV": "K*=6r,V*=4r", "MK_KV_WIN": "2048"}}
 PRESETS_RUN = ("q8", "D", "F")  # (--presets' default)
 # every MK_POLICY key only chooses drafts (docs/CONFIGURATION.md): the first is the defaults, so it comes first in a --batch;
 # dq4 last (it sets the draft head for the launches after it, not only its own job)
@@ -86,6 +89,9 @@ Checks the exactness claims of README.md ("Exact output") on this build:
   full    a follow-up at ~--full-tokens on preset F at 262,144, serve.bat's default up there
   agents  with --agents 1 (MK_EXACT), the chunks prompt fed in slot prefill chunks of 100 tokens (MK_PF_SOLO, which the
           server's -v line must show it runs) gets the greedy reply it gets fed whole (q8_0, and preset F past its window)
+  agents2 with --agents 2, a 512-token essay and the chunks prompt sent one after the other, so that the second is
+          prefilled between the first's steps and the two then decode in one batched pass (GET /slots must show both
+          decoding at once), each get the greedy reply they get alone (q8_0, and preset F past its window)
   thinking with thinking on, a follow-up over /v1/messages (as Claude Code sends one: the reply's thinking and text
           blocks back) and over /v1/responses (as Codex does: its reasoning and message items back) on a warm server
           equals the same request on a fresh server (q8_0; the first turn must have thought)
@@ -235,7 +241,7 @@ class Server:
         self.logf = open(self.log, "wb")
         try:
             self.p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.logf, stderr=subprocess.STDOUT,
-                                      env={**env, "MK_KEEP_WARM_S": "0", **self.env})
+                                      env={**env, "MK_KEEP_WARM_S": "0", **PRESETS["q8"], **self.env})
         except OSError as e:
             self.logf.close()
             raise LegFailed(f"{self.name}: cannot start {a.python} ({e})")
@@ -247,7 +253,7 @@ class Server:
             try:
                 with urllib.request.urlopen(self.url + "/health", timeout=5) as r:
                     if r.status == 200:
-                        if "MK_KV_WIN" in self.env and not self.logged(WINDOW_ON):
+                        if self.env.get("MK_KV_WIN") and not self.logged(WINDOW_ON):
                             self.stop()
                             raise LegFailed(f"{self.name}: the engine reports no KV window: the preset did not take effect", tail(self.log))
                         return self
@@ -301,7 +307,7 @@ class Server:
         raise LegFailed(f"{self.name}: no prompt within 3% of {target} tokens ({got} with {n} functions)")
 
     def chat(self, messages, opts):
-        body = dict(messages=messages, max_tokens=128, stream=False, chat_template_kwargs={"enable_thinking": False}, **opts)
+        body = {"messages": messages, "max_tokens": 128, "stream": False, "chat_template_kwargs": {"enable_thinking": False}, **opts}
         req = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         try:
@@ -317,6 +323,42 @@ class Server:
                  "finish": c.get("finish_reason"), "tokens": usage.get("completion_tokens")}
         # (the reused prompt tokens are returned apart from the reply: a fresh server's are 0, so they are not compared)
         return reply, (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+
+    def decoding(self):
+        """how many slots decode now, and whether any works (GET /slots of an --agents server; 0, False if it fails)"""
+        try:
+            with urllib.request.urlopen(self.url + "/slots", timeout=10) as r:
+                states = [d.get("state") for d in json.load(r)]
+        except (OSError, ValueError, TypeError, AttributeError):
+            return 0, False
+        return states.count("decode"), any(s in ("prefill", "decode") for s in states)
+
+    def at_once(self, cases):
+        """each case's chat() request sent once the one before it is in a slot; their replies, and the most slots GET /slots
+        saw decoding at once while they ran"""
+        got, errs, most, threads = {}, [], 0, []
+
+        def ask(k, m, o):
+            try:
+                got[k] = self.chat(m, o)[0]
+            except LegFailed as e:
+                errs.append(e)
+        for k, (m, o) in cases.items():
+            t = threading.Thread(target=ask, args=(k, m, o), daemon=True)
+            t.start()
+            threads.append(t)
+            while t.is_alive():  # (the next request once this one works: prefilled or decoding)
+                n, busy = self.decoding()
+                most = max(most, n)
+                if busy:
+                    break
+                time.sleep(0.05)
+        while any(t.is_alive() for t in threads):
+            most = max(most, self.decoding()[0])
+            time.sleep(0.05)
+        if errs:
+            raise errs[0]
+        return got, most
 
     def post(self, path, body):
         req = urllib.request.Request(self.url + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -434,12 +476,12 @@ class Check:
             try:
                 # (MK_VERBOSE=1: err_has() greps the load's detail lines, which a caller's MK_VERBOSE=0 would hide)
                 rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=o, stderr=e, timeout=a.timeout,
-                                    env={**os.environ, "MK_VERBOSE": "1", **(env or {})}).returncode
+                                    env={**os.environ, "MK_VERBOSE": "1", **PRESETS["q8"], **(env or {})}).returncode
             except subprocess.TimeoutExpired:
                 rc = "a timeout"
         if rc != 0:
             raise LegFailed(f"{name}: qwen38_mk ended with {rc}", tail(self.path(name, "err")))
-        if env and "MK_KV_WIN" in env and not self.err_has(name, WINDOW_ON):
+        if env and env.get("MK_KV_WIN") and not self.err_has(name, WINDOW_ON):
             raise LegFailed(f"{name}: the engine reports no KV window: the preset did not take effect", tail(self.path(name, "err")))
 
     def batch(self, name, jobs, extra=(), n=256, ctx=8192, env=None):
@@ -748,6 +790,26 @@ class Check:
             self.verdict(got[a] == got[b], f"agents{label}: the chunks prompt fed in slot prefill chunks of {a} (MK_PF_SOLO) "
                                            "gets the greedy reply it gets fed whole", f"chunks of {a}: {got[a]!r}\nwhole: {got[b]!r}")
 
+    def agents2(self):
+        # the essay decodes 512 tokens: the chunks prompt, sent once it is in its slot, is prefilled between its steps
+        # (MK_PF_MIX) and then decodes beside it
+        cases = {"essay": ([user(ESSAY)], {**GREEDY, "max_tokens": 512}), "chunks prompt": ([user(long_prompt())], GREEDY)}
+        for preset in ["q8", "F"] if "F" in self.a.presets else ["q8"]:  # (F: the agents configuration's cache, past its window)
+            label, pre = ("", "") if preset == "q8" else (f" {preset}", f"{preset}_")
+            with Server(self, f"agents2_{pre}both", ["--agents", "2"], PRESETS[preset]) as s:
+                beside, most = s.at_once(cases)
+            alone = {}
+            for k, (m, o) in cases.items():
+                with Server(self, f"agents2_{pre}alone_" + k.replace(" ", "_"), ["--agents", "2"], PRESETS[preset]) as s:
+                    alone[k], _ = s.chat(m, o)
+            for k in cases:
+                self.rec[self.tag(preset, f"agents2/{k}")] = beside[k]
+                what = f"agents2{label}, {k}: the greedy reply beside another request (--agents 2) equals the reply alone"
+                if most < 2:  # (one at a time: the batched pass never ran, so equal replies would prove nothing)
+                    self.verdict(False, what, f"GET /slots never showed both requests decoding (at most {most} at once)")
+                else:
+                    self.verdict(beside[k] == alone[k], what, f"beside: {beside[k]!r}\nalone:  {alone[k]!r}")
+
     def thinking(self):
         if "q8" not in self.a.presets:
             return
@@ -916,6 +978,9 @@ def main():
         ap.error("--depths above 7 (the deep pass) run on the q8_0 cache only: --presets q8")
     a.legs = [x for x in LEGS if x in a.legs]
     chk = Check(a)
+    left = [k for k in PRESETS["q8"] if os.environ.get(k)]
+    if left:
+        print(f"     (this shell's {' and '.join(left)} are not used: each check runs its own preset's cache)", flush=True)
     t0 = time.monotonic()
     for leg in a.legs:
         print(f"== {leg} ({time.monotonic() - t0:.0f} s)", flush=True)

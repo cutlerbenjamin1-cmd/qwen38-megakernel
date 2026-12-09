@@ -318,13 +318,15 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a warm server's
   follow-up, edited and sampled replies equal to a fresh server's, at 32k and at ~100k with the launchers' settings;
   parked conversations, a side request and resumed sessions equal to a fresh server's; a follow-up at ~255k on preset
-  F; and with `--agents 1` a prompt fed in slot prefill chunks of 100 tokens (the server's line must name them) getting
-  the greedy reply it gets fed whole. With thinking on, a warm server's follow-up over `/v1/messages` and
+  F; with `--agents 1` a prompt fed in slot prefill chunks of 100 tokens (the server's line must name them) getting
+  the greedy reply it gets fed whole; and with `--agents 2` two requests at once, one prefilled between the other's
+  steps and both then decoding in one batched pass (`GET /slots` must show both decoding), each getting the greedy reply
+  it gets alone. With thinking on, a warm server's follow-up over `/v1/messages` and
   over `/v1/responses` equal to a fresh server's; with a vision projector (`--mmproj`, found as `scripts/serve.sh` finds
   it; without one the check is a SKIP), an image turn's follow-up, an edit right after the image and the turn with
   another image equal to a fresh server's. Each per-cache check runs on q8_0 and on presets D and F (`--presets`; E by
-  hand), past their 8-bit window, and so do the MTP-layer check, the draft policies and the slot prefill chunks (the last
-  two on F). A check whose runs drafted nothing, reused nothing, stopped short of 1,000 tokens, never parked or never
+  hand), past their 8-bit window, and so do the MTP-layer check, the draft policies and both `--agents` checks (the last
+  three on F). A check whose runs drafted nothing, reused nothing, stopped short of 1,000 tokens, never parked or never
   thought fails: it would prove nothing. It needs the GPU to itself (about 65 minutes on an RTX 3090;
   `--legs` narrows it), prints PASS / FAIL per check, exits 1 on a failure and writes every result to
   `exactness-out/exactness.json`.
