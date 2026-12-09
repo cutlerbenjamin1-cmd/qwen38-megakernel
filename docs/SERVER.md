@@ -1165,7 +1165,10 @@ another client's, as with llama-server.
   llama-server reflects any origin, this server does not). Pages of other sites, of another port on this machine (any
   other local web app) and `file:` pages (`Origin: null`, unless `null` is listed) get a 403, also for the simple
   requests (a `text/plain` POST) a page may send without a preflight, so a page cannot start a long prefill, evict the
-  cached conversation or read anything. The 403 comes before the body is read and the connection closes.
+  cached conversation or read anything. The 403 comes before the body is read and the connection closes. Requests a
+  page sends without an Origin (an `<img>`, a `<script>`, a frame) are answered, but every response carries
+  `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, so the browser hands another
+  site's page neither the body nor the outcome of such a load (whether `/slots?fail_on_no_slot=1` says busy).
 - **CORS:** a listed origin gets `Access-Control-Allow-Origin` + `Vary: Origin` on every response (errors, streams and
   the 503 while loading too), and its preflights (`OPTIONS`) are answered 200 with `Access-Control-Allow-Methods: GET,
   POST, OPTIONS`, the headers it asked for and `Access-Control-Max-Age: 86400` (Chrome's

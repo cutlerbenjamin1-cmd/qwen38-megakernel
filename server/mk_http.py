@@ -20,7 +20,9 @@ from mk_anthropic import (
 )
 from mk_chat import check_params, json_loads, replace_surrogates
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS, Overloaded
-from mk_gate import FIELD_LINE, BodyBudget, GatedHandler, RefusalLines, error_object, exposure_warning
+from mk_gate import (
+    FIELD_LINE, NO_EMBED_HEADERS, BodyBudget, GatedHandler, RefusalLines, error_object, exposure_warning,
+)
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
 from mk_log import CON, log, one_line, plural, rlog
 from mk_responses import (
@@ -1113,10 +1115,11 @@ class HTTPServer(ThreadingHTTPServer):
             log(f"the limit of {mk_limits.MAX_CONNECTIONS} connections is reached (MK_MAX_CONNECTIONS): new ones get a 503")
         why = f"more than {mk_limits.MAX_CONNECTIONS} connections (MK_MAX_CONNECTIONS): try again later"
         data = json.dumps({"error": {"code": 503, "message": why, "type": "unavailable_error"}}).encode()
+        no_embed = "".join(f"{k}: {v}\r\n" for k, v in NO_EMBED_HEADERS).encode()  # (as GatedHandler.end_headers)
         try:
             request.setblocking(False)
-            request.send(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 5\r\n"
-                         b"Connection: close\r\nContent-Length: %d\r\n\r\n%b" % (len(data), data))
+            request.send(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 5\r\n%b"
+                         b"Connection: close\r\nContent-Length: %d\r\n\r\n%b" % (no_embed, len(data), data))
         except OSError:
             pass
         self.close_request(request)
