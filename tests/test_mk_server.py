@@ -2135,6 +2135,7 @@ class ChatTemplateOptionTests(_HttpCase):
         class Reached(Exception):
             pass
         err = io.StringIO()
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())  # (main() sets the process's)
         spy = mock.Mock(wraps=self.mk.chat_template_source)
         with mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", *argv]), \
                 mock.patch.object(self.mk, "HTTPServer", side_effect=Reached), \
@@ -2225,6 +2226,7 @@ class ChatTemplateOptionTests(_HttpCase):
         keys = ("MK_TIMEOUT_S", "MK_REQUEST_TIMEOUT_S", "MK_CORS_ORIGINS", "MK_API_KEY", "MK_ALLOW_HOSTS", "MK_AGENTS")
         clean = {k: v for k, v in os.environ.items() if k not in keys}
         err = io.StringIO()
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())  # (main() sets the process's)
         with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
                 mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", "--plain", *argv]), \
                 mock.patch.object(self.mk, "HTTPServer", Httpd), mock.patch.object(self.mk, "Server", mock.Mock()), \
