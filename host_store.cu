@@ -463,6 +463,7 @@ bool MKEngine::unpark(int id) {
     if (I.sw_on) throw std::runtime_error("unpark: a side request is running");
     auto it = I.parked.find(id);
     if (it == I.parked.end()) return false;
+    if (!it->second.book.spans.empty()) I.rope_own_check(); // (an entry with images: before anything changes)
     const auto t0 = std::chrono::steady_clock::now();
     reset(); // (the live sequence and its checkpoints go)
     I.hs_quiesce();

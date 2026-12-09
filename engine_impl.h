@@ -133,6 +133,13 @@ struct MKEngine::Impl {
     // rope_base rows shifted by the images before them, image rows per-frequency gathers; pageable host-to-device copies
     // on the legacy stream, ordered after every kernel that read the old rows.
     void rope_sync();
+    // images on the engine's own sequence (a prefill, score_logits, an unpark): refused before anything changes while the
+    // parallel slots read the engine's table (slots_open: their positions fit it), since rope_sync writes them into it
+    void rope_own_check() const {
+        if (!lanes.empty() && lanes[0].hb.rope == hb.rope)
+            throw std::runtime_error("images on the engine's own sequence: the parallel slots read its RoPE table, which images "
+                                     "rewrite (slots of more positions than the engine's own context have a table of their own)");
+    }
     // the sequence goes back to `len` positions (reset, rewind, truncate): the images from there on are dropped; one cut
     // by `len` stays (its rows before len are processed; a prefill continuing inside it must supply it again)
     void spans_cut(int len);
@@ -994,6 +1001,10 @@ struct MKEngine::Impl {
     void lane_dead(int k, const std::string & why);
     // lane k for a call that continues its prompt or reply: refused when it does not exist or is dead
     Lane & lane_ok(int k);
+    // a step of lane k (an existing one) decodes from its sequence's last token: refused (std::runtime_error) while its
+    // prompt is not fully fed, as step_live refuses the own sequence (a batched launch would decode it from a partial
+    // prompt)
+    void lane_fed(int k) const;
     // the lanes of one step: each lane_ok and listed once (two rows of a batched launch would update one lane's KV cache);
     // so at most lanes.size() <= NSEQ of them, what Launch::ln holds
     void slots_ok(const std::vector<int> & slots);

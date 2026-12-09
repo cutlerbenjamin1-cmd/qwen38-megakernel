@@ -1057,6 +1057,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     if (!images.empty() || cut) {
         if (!batched || end - n0 < 2 || !p_->st_dir.empty())
             throw std::runtime_error("images need the batched prefill (not MK_PREFILL=mk, not prefill_state)");
+        p_->rope_own_check();
         bool cut_ok = false;
         int prev = nsp.empty() ? 0 : nsp.back().pos + nsp.back().n();
         size_t rows = 0;
@@ -1404,6 +1405,7 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
     if (tokens.size() + 8 > (size_t) p_->ctx) throw std::runtime_error("sequence exceeds context");
     const int N = (int) tokens.size();
     check_ids(tokens, 0);
+    if (!images.empty()) p_->rope_own_check();
     reset();
     p_->logits_alloc();
     mk_from = std::min(std::max(mk_from, 0), N);

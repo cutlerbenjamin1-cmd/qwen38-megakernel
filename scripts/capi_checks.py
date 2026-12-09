@@ -164,6 +164,8 @@ def lib():
     L.mk_free.argtypes = [vp]
     L.mk_set_penalty.argtypes = [vp, ctypes.c_float, ctypes.c_float]
     L.mk_prefill.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_prefill_img.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ip, ip, ip,
+                                 ctypes.POINTER(ctypes.POINTER(ctypes.c_float)), ctypes.c_int]
     L.mk_step.argtypes = [vp, ip, ctypes.c_int]
     L.mk_slots_open2.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     L.mk_slot_begin2.argtypes = [vp, ctypes.c_int, ip, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float,
@@ -284,8 +286,33 @@ def case_slots_dup(L):
     ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 2, out, 16, cnt, ctypes.byref(left)) == -1 and "listed twice" in err(L),
                 "mixed step [1, 1]: refused", L)
     ok &= check(len(slot_seq(L, h, 0)) == fed, "the refused mixed step fed no prompt chunk")
+    # a slot whose prompt is not fully fed is refused also when listed with others (a batched launch would decode it from
+    # a partial prompt), before anything runs; a mixed step before its chunk too
+    s1 = slot_seq(L, h, 1)
+    for slots in ([0, 1], [1, 0], [0]):
+        sa, out, cnt = arrays(slots)
+        ok &= check(L.mk_slots_step(h, sa, len(slots), out, 16, cnt) == -1 and "not fully prefilled" in err(L),
+                    f"step {slots} with slot 0's prompt pending: refused", L)
+    sa, out, cnt = arrays([2, 0])
+    ok &= check(L.mk_slots_step_mixed(h, 1, 64, sa, 2, out, 16, cnt, ctypes.byref(left)) == -1 and "not fully prefilled" in err(L),
+                "mixed step (slot 1's chunk) of [2, 0] with slot 0's prompt pending: refused", L)
+    ok &= check(len(slot_seq(L, h, 0)) == fed and slot_seq(L, h, 1) == s1, "the refused steps changed no slot")
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: its prompt still prefills", L)
     ok &= check(slot_steps(L, h, [0, 1, 2, 3], 2), "slots 0-3: 2 more batched steps", L)
+    ok &= check(L.mk_slot_begin2(h, 0, toks, n, 0.0, 1.0, 20, 0.0, 1, 0, 0) >= 0 and L.mk_slot_prefill(h, 0, 0) == 0,
+                "slot 0: begin a prompt, abandon it", L)
+    sa, out, cnt = arrays([0, 1])
+    ok &= check(L.mk_slots_step(h, sa, 2, out, 16, cnt) == -1 and "not fully prefilled" in err(L),
+                "step [0, 1] after slot 0's abandoned prompt: refused", L)
+    ok &= check(begin(L, h, 0, toks, n) and slot_steps(L, h, [0, 1], 2), "slot 0: begin + prefill, then 2 batched steps", L)
+    # the slots (4 x 4096 positions) read the engine's RoPE table (8192): an image on the engine's own sequence would
+    # rewrite it under them, so it is refused before anything changes; the own sequence prefills as before
+    rows = (ctypes.c_float * (4 * L.mk_n_embd()))()
+    embd = (ctypes.POINTER(ctypes.c_float) * 1)(ctypes.cast(rows, ctypes.POINTER(ctypes.c_float)))
+    two = (ctypes.c_int * 1)(2)  # (the image's position, width and height)
+    ok &= check(L.mk_prefill_img(h, toks, n, None, 0, -1, two, two, two, embd, 1) == -1 and "RoPE table" in err(L),
+                "own sequence: a 2 x 2 image beside the slots: refused", L)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 2), "own sequence: prefill + 2 steps", L)
     L.mk_free(h)
     return ok
 

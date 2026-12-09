@@ -233,12 +233,14 @@ class MKEngine {
     // rest, so the reply is the one a fresh slot gives (calling slot_begin(slot, that last prompt) first, as mk_server's
     // --agents scheduler does, changes nothing). slots_step: one step of the given slots (two or more: one batched
     // launch, each slot up to 1 + MAXT / n - 1 tokens), the tokens each emitted (a slot's first call after its prefill:
-    // the prefill's token only; empty: its context is full).
+    // the prefill's token only; empty: its context is full); a listed slot whose prompt is not fully fed (slot_prefill has
+    // not returned 0) fails the call (std::runtime_error) before anything runs.
     // slots_step_mixed: pslot's next prompt chunk, then slots_step (a failed chunk steps nothing: no token is lost).
-    // Every slot call leaves the engine's own sequence current again. An MKCudaError fails the slots the call ran on:
-    // slot_prefill / slots_step refuse them (std::runtime_error) until slot_begin, which starts them from scratch
-    // (reuses nothing). A slot_prefill stopped by cancel() (MKCancelled) queues the prompt's rest again from where the
-    // slot's sequence went back to.
+    // Every slot call leaves the engine's own sequence current again. Slots of no more positions than the engine's own
+    // context read its RoPE table: images on the engine's own sequence (prefill, score_logits, unpark) are refused then.
+    // An MKCudaError fails the slots the call ran on: slot_prefill / slots_step refuse them (std::runtime_error) until
+    // slot_begin, which starts them from scratch (reuses nothing). A slot_prefill stopped by cancel() (MKCancelled) queues
+    // the prompt's rest again from where the slot's sequence went back to.
     int slots_open(int n, int ctx, int seg_tokens = 0);
     int slots_count() const;
     int slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p, unsigned long long seed,

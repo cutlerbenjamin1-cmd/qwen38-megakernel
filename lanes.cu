@@ -96,6 +96,16 @@ auto MKEngine::Impl::lane_ok(int k) -> Lane & {
     return lanes[k];
 }
 
+void MKEngine::Impl::lane_fed(int k) const {
+    // a step decodes from the sequence's last token, as step_live's test (the live lane's state is the Impl's members)
+    const Lane & l = lanes[k];
+    const bool on = live == k;
+    const Ctl & c = on ? hctl : l.hctl;
+    if (!l.pend.empty() || (on ? seq.size() : l.seq.size()) != (size_t) c.n + 1 || c.dn_c > c.n)
+        throw std::runtime_error("slot " + std::to_string(k) + ": its prompt is not fully prefilled (slot_begin, then "
+                                 "slot_prefill until it returns 0)");
+}
+
 void MKEngine::Impl::slots_ok(const std::vector<int> & slots) {
     std::vector<char> seen(lanes.size(), 0);
     for (int s : slots) {
@@ -687,6 +697,7 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
             firsts.push_back(slots[i]);
             continue;
         }
+        I.lane_fed(slots[i]); // (before anything runs)
         ks.push_back(slots[i]);
         at.push_back((int) i);
     }
@@ -717,6 +728,8 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
 std::vector<std::vector<int>> MKEngine::slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain) {
     p_->lane_ok(pslot); // (a dead slot, or one listed twice, fails the call before anything changes)
     p_->slots_ok(slots);
+    for (int s : slots) // (a listed slot whose prompt is not fed fails it before pslot's chunk too; pslot's after it)
+        if (s != pslot && p_->lanes[s].first < 0) p_->lane_fed(s);
     remain = slot_prefill(pslot, budget);
     return slots_step(slots);
 }
