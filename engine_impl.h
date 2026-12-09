@@ -362,11 +362,16 @@ struct MKEngine::Impl {
     std::vector<long> ph_n = std::vector<long>(PH_COUNT, 0);
     double launch_ns = 0;
     long launches = 0;
-    // min over launches of each barrier-to-barrier interval, keyed by (T, barrier index); lookup cycles (cp_k) at T + MAXD + 1
-    // (their MTP tail differs, so a barrier index is another phase there)
-    std::vector<std::vector<double>> best_ns = std::vector<std::vector<double>>(2 * (MAXD + 1));
-    std::vector<std::vector<int>> best_tag = std::vector<std::vector<int>>(2 * (MAXD + 1));
-    std::vector<std::vector<double>> best_fill = std::vector<std::vector<double>>(2 * (MAXD + 1));
+    // min over launches of each barrier-to-barrier interval (its phase, time and fill), keyed by the launch's shape (B, its
+    // barrier count) and the barrier index. B = T; lookup cycles (cp_k) at T + MAXD + 1 (their MTP tail differs, so a
+    // barrier index is another phase there); launches of one T differ in barrier count too (the MTP's K / V-only catch-up
+    // pass), and only launches of one shape line their barriers up
+    struct ProfMin {
+        std::vector<double> ns, fill;
+        std::vector<int> tag;
+        long n = 0; // (launches)
+    };
+    std::map<std::pair<int, int>, ProfMin> best_min;
     std::vector<double> arr_first = std::vector<double>(PH_COUNT, 0.0), arr_med = std::vector<double>(PH_COUNT, 0.0),
                         arr_last = std::vector<double>(PH_COUNT, 0.0);
     std::vector<long> arr_n = std::vector<long>(PH_COUNT, 0);
