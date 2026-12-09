@@ -54,7 +54,10 @@ int mkv_backend(const mkv_ctx * ctx);
 // Decodes (stb_image: PNG, JPEG, GIF (first frame) or BMP; other formats are refused) and preprocesses an image; NULL
 // on error. The grid is final here.
 // An image of more than MK_IMAGE_MAX_PIXELS pixels (environment, read by mkv_new; default 100,000,000) or with an
-// aspect ratio over 200 (as Hugging Face's Qwen-VL processor) is refused from its header, before decoding.
+// aspect ratio over 200 (as Hugging Face's Qwen-VL processor) is refused from its header, before decoding; one whose
+// decode would cost more than its header's size allows (decode_limits.h: a JPEG of more than 100 scans, a GIF whose
+// first frame's LZW data expands past its pixels, more memory than an image of its size needs) is refused before or
+// while it decodes.
 mkv_image * mkv_image_load(mkv_ctx * ctx, const unsigned char * data, size_t len);
 // Video: one frame, or a pair of consecutive frames (Qwen-VL's temporal patch of 2: llama.cpp's merged frame pair, one
 // grid of tokens for both), from raw RGB8 pixels (nx * ny * 3 bytes each, as ffmpeg's rgb24); rgb1 NULL: one frame,
