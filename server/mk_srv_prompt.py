@@ -1,6 +1,7 @@
 """Server's prompt path: rendering, tokenizing, checkpoints, prefill and its progress."""
 import contextlib
 import itertools
+import re
 import threading
 import time
 
@@ -225,11 +226,14 @@ class PromptMixin:
         if not lit:
             return self.tokenize_piece(text, True, most)
         _, back, lt = lit
+        # (the texts put back by a regex over the placeholders, as LiteralTemplate.render does: a piece that holds one is
+        # a string of plane 16 characters, and str.translate of such a string takes a per-character path)
+        put = re.compile("[" + "".join(re.escape(chr(c)) for c in back) + "]") if back else None
         toks, pos = [], 0
         for m in itertools.chain(lt.ctl_re.finditer(text), [None]):
             piece = text[pos:m.start() if m else len(text)]
             if piece:
-                orig = piece.translate(back)
+                orig = put.sub(lambda p: back[ord(p.group())], piece) if put else piece
                 try:
                     toks += self.tokenize_piece(orig, orig == piece, most)
                 except ContextOverflow as e:
