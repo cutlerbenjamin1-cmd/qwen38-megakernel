@@ -273,6 +273,35 @@ fi
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn(f"FAIL kld: top token agrees {top}% / mean KL {kl}: outside >= 98.0% / <= 0.002", r.stdout)
 
+    # qwen38_mk for the pfcap leg: a prompt of (its bytes / STUB_BPT, default 2) tokens, the window's line (MK_VERBOSE with
+    # MK_KV_WIN), the cap-256 warning, the same digest and ids at every cap
+    PFCAP_CLI = r'''#!/bin/sh
+prev=; for a in "$@"; do [ "$prev" = -f ] && f=$a; prev=$a; done
+echo "" >&2
+echo "[mk] prompt $(( $(wc -c < "$f") / ${STUB_BPT:-2} )) tok in 0.500 s (1000.0 tok/s)" >&2
+if [ -n "$MK_KV_WIN" ] && [ -n "$MK_VERBOSE" ]; then
+    echo "[mk] KV recent window: the last 2561..3200 positions of 32 low-bit sides stay q8 (MK_KV_WIN=2048; rings of 3200 rows)" >&2
+fi
+[ "$MK_PF_CAP" = 256 ] && echo "[mk] warning: MK_EXACT with MK_PF_CAP 256: no staging slots" >&2
+echo "[mk] state digest after the prefill: 0123456789abcdef (9 words)" >&2
+echo "IDS: 1 2 3"
+'''
+
+    def test_the_pfcap_leg_reads_low_bit_rows_on_the_presets(self):
+        os.makedirs(os.path.join(self.tmp, "repo", "bench", "suite", "prompts"))
+        with open(os.path.join(self.tmp, "repo", "bench", "suite", "prompts", "pf38k.txt"), "w") as f:
+            f.write("".join(f"line {i} of the prompt\n" for i in range(2000)))
+        r = self.run_gate(os.path.join(self.tmp, "ok"), cli=self.PFCAP_CLI, args=("--legs", "pfcap"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for k in ("q8", "D", "F", "D_long", "F_long"):
+            self.assertIn(f"ok   pfcap {k}: MK_EXACT state digest and ids at prefill cap 256 == the default cap", r.stdout)
+        # a prompt inside the 8-bit window on the long runs: nothing past it is read, a FAIL
+        r = self.run_gate(os.path.join(self.tmp, "short"), cli=self.PFCAP_CLI, args=("--legs", "pfcap"), STUB_BPT="8")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"FAIL pfcap D_long: a prompt of \d+ tokens against an 8-bit window of the last 3200 positions")
+        self.assertIn("FAIL pfcap F_long: ", r.stdout)
+        self.assertIn("ok   pfcap F: ", r.stdout)
+
     def test_the_gate_runs_every_leg_and_every_bench_check(self):
         # (a leg or a bench run dropped in an edit would leave the gate passing with fewer checks: an edit that means it
         # changes this list too)

@@ -178,22 +178,35 @@ leg_exactness() {
 }
 
 # MK_EXACT=1 with a prefill cap below two staging slots (256) against the default cap: the same state digest and ids, on
-# each cache (--kv q8: left to auto, this small a context picks fp16 and never reaches the q8 exact branch)
+# each cache (--kv q8: left to auto, this small a context picks fp16 and never reaches the q8 exact branch); D_long and
+# F_long on a ~6k-token prompt, past the presets' 8-bit window (the engine's window line names it), so that the cap-256
+# path also runs on their low-bit rows
 leg_pfcap() {
-    local d=$O/pfcap c k kv pe
+    local d=$O/pfcap c k kv pe p n w
     head -c 9000 "$REPO/bench/suite/prompts/pf38k.txt" | head -n -1 > "$d/prompt.txt" # (whole lines)
-    for k in q8 D F; do
+    head -c 16000 "$REPO/bench/suite/prompts/pf38k.txt" | head -n -1 > "$d/prompt_long.txt"
+    for k in q8 D F D_long F_long; do
         case $k in
             q8) kv=() ;;
-            D) kv=("MK_KV=K*=6,V*=5" MK_KV_WIN=2048) ;;
-            F) kv=("MK_KV=K*=5r,V*=5" MK_KV_WIN=2048) ;;
+            D | D_long) kv=("MK_KV=K*=6,V*=5" MK_KV_WIN=2048) ;;
+            F | F_long) kv=("MK_KV=K*=5r,V*=5" MK_KV_WIN=2048) ;;
         esac
+        p=$d/prompt.txt
+        if [[ $k == *_long ]]; then p=$d/prompt_long.txt; kv+=(MK_VERBOSE=1); fi # (MK_VERBOSE: the window's load line)
         for c in default 256; do
             if [ $c = default ]; then pe=(); else pe=("MK_PF_CAP=$c"); fi
-            env "${pe[@]}" ${kv[@]+"${kv[@]}"} MK_EXACT=1 timeout -s KILL "$TO" "$BIN" -m "$MODEL" -c 8192 --kv q8 -f "$d/prompt.txt" --raw -n 32 --ids --digest \
-                > "$d/${k}_cap_$c.out" 2> "$d/${k}_cap_$c.err" < /dev/null || { fail "pfcap $k: cap $c exit $? (pfcap/${k}_cap_$c.err)"; return; }
+            env "${pe[@]}" ${kv[@]+"${kv[@]}"} MK_EXACT=1 timeout -s KILL "$TO" "$BIN" -m "$MODEL" -c 8192 --kv q8 -f "$p" --raw -n 32 --ids --digest \
+                > "$d/${k}_cap_$c.out" 2> "$d/${k}_cap_$c.err" < /dev/null || { fail "pfcap $k: cap $c exit $? (pfcap/${k}_cap_$c.err)"; continue 2; }
             grep -h 'state digest' "$d/${k}_cap_$c.err" > "$d/${k}_cap_$c.digest"
         done
+        if [[ $k == *_long ]]; then # (past the window: a prompt longer than the window's newest position)
+            w=$(sed -n 's/.*KV recent window: the last [0-9]*\.\.\([0-9]*\) positions.*/\1/p' "$d/${k}_cap_default.err" | head -1)
+            n=$(sed -n 's/^\[mk\] prompt \([0-9]*\) tok.*/\1/p' "$d/${k}_cap_default.err" | head -1)
+            if [ -z "$w" ] || [ -z "$n" ] || [ "$n" -le "$w" ]; then
+                fail "pfcap $k: a prompt of ${n:-?} tokens against an 8-bit window of the last ${w:-?} positions: no low-bit row is read (pfcap/${k}_cap_default.err)"
+                continue
+            fi
+        fi
         # the cap took effect: the engine's warning for a cap below two staging slots (MK_EXACT), in that run only
         local capw='MK_EXACT with MK_PF_CAP 256: no staging slots'
         if ! grep -q "$capw" "$d/${k}_cap_256.err" || grep -q 'MK_EXACT with MK_PF_CAP [0-9]*: no staging slots' "$d/${k}_cap_default.err"; then
@@ -270,9 +283,9 @@ leg_tinv() {
 # parallel slots over the C API (bench/slots_bench.py): batched == solo and prefix reuse (the repeat must reuse) at 4 and
 # 2 slots; at 4 slots as `--agents` runs them (MK_EXACT=1, MK_PF_CAP=1024) on the 3.8k-5.7k-token prompts with an MTP
 # window of 1024 positions, which they pass; a slot's 5.7k-token prompt prefilled in 256-token chunks between the others'
-# steps (MK_EXACT=1; the served MK_PF_MIX chunk); 2 slots on preset F with its 2048-position window, as `--agents 2`
-# serves it, on the long prompts (past the window: low-bit rows; the engine must report the window); sampled 4 / 2-slot
-# outputs (reference checks)
+# steps (MK_EXACT=1; the served MK_PF_MIX chunk), on q8_0 and on preset F; 2 slots on preset F with its 2048-position
+# window, as `--agents 2` serves it, on the long prompts (past the window: low-bit rows; the engine must report the
+# window); sampled 4 / 2-slot outputs (reference checks)
 leg_slots() {
     local d=$O/slots m
     sb() { # name, "VAR=value ..." or "", then slots_bench.py's arguments
@@ -295,8 +308,11 @@ leg_slots() {
     same_as_solo exact2 "" "$MODEL" 2
     same_as_solo exact4_win "MK_EXACT=1 MK_PF_CAP=1024 MK_MTP_WIN=1024" "$MODEL" 4 --long
     same_as_solo stagger MK_EXACT=1 "$MODEL" stagger --long --budget 256
+    same_as_solo stagger_F "MK_VERBOSE=1 MK_EXACT=1 MK_KV=K*=5r,V*=5 MK_KV_WIN=2048" "$MODEL" stagger --long --budget 256
     same_as_solo exact2_F "MK_VERBOSE=1 MK_EXACT=1 MK_PF_CAP=1024 MK_KV=K*=5r,V*=5 MK_KV_WIN=2048" "$MODEL" 2 --long # (MK_VERBOSE: the window's load line)
-    grep -q 'KV recent window' "$d/exact2_F.out" || fail "slots exact2_F: the engine reports no KV window (slots/exact2_F.out): the preset did not take effect"
+    for m in stagger_F exact2_F; do
+        grep -q 'KV recent window' "$d/$m.out" || fail "slots $m: the engine reports no KV window (slots/$m.out): the preset did not take effect"
+    done
     for m in 4 2; do
         if sb "speed$m" "" "$MODEL" speed --n $m --nmin $m --draft 7 --temp 0.6; then
             grep -ho '\[outputs [0-9a-f]*\]' "$d/speed$m.out" > "$d/speed$m.hash"
