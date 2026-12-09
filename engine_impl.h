@@ -117,6 +117,9 @@ struct MKEngine::Impl {
     std::vector<Span> spans;      // the images in seq (ascending, disjoint)
     std::vector<Span> rope_spans; // the spans hb.rope's rows reflect
     std::vector<float2> rope_base;
+    // the plain RoPE table of `rows` positions: row p, pair i = (cos, sin) of the double angle p * ROPE_BASE^(-2i / 64).
+    // The 32 frequencies once (pow at run time, as per element), the rows on the loader's threads: the same values.
+    static std::vector<float2> rope_table(int rows);
     float * emb_host = nullptr;   // the prefill's image rows: pinned, mapped (cP.emb = its device alias)
     size_t emb_cap = 0;           // (floats)
     volatile int * err_host = nullptr; // cB.err's host side

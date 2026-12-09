@@ -291,12 +291,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // RoPE rows for the lanes (plain positions; the engine's own table when it is long enough)
     float2 * rope = const_cast<float2 *>(hb.rope);
     if (lctx + KV_PAD > hb.ctx) {
-        std::vector<float2> rt((size_t) (lctx + KV_PAD) * 32);
-        for (int p = 0; p < lctx + KV_PAD; p++)
-            for (int i = 0; i < 32; i++) {
-                const double th = (double) p * std::pow((double) ROPE_BASE, -2.0 * i / 64.0);
-                rt[(size_t) p * 32 + i] = make_float2((float) std::cos(th), (float) std::sin(th));
-            }
+        const std::vector<float2> rt = rope_table(lctx + KV_PAD);
         rope = dalloc<float2>(rt.size(), false);
         CK(cudaMemcpy(rope, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
     }

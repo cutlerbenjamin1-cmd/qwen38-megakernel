@@ -210,6 +210,20 @@ void MKEngine::Impl::requant_q4k(const gguf::Tensor & t, uint8_t * out) {
     });
 }
 
+std::vector<float2> MKEngine::Impl::rope_table(int rows) {
+    volatile double base = ROPE_BASE; // (no compile-time pow: the library's, as an element's own call)
+    double f[32];
+    for (int i = 0; i < 32; i++) f[i] = std::pow((double) base, -2.0 * i / 64.0);
+    std::vector<float2> rt((size_t) rows * 32);
+    parallel_rows(rows, [&](int64_t p) {
+        for (int i = 0; i < 32; i++) {
+            const double th = (double) p * f[i];
+            rt[(size_t) p * 32 + i] = make_float2((float) std::cos(th), (float) std::sin(th));
+        }
+    });
+    return rt;
+}
+
 void MKEngine::Impl::dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out) {
     const size_t rs_from = ggml_row_size((ggml_type) t.type, D), rs_to = ggml_row_size(GGML_TYPE_Q4_K, D);
     const auto * tr = ggml_get_type_traits((ggml_type) t.type);
@@ -1268,12 +1282,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.h_hist = dalloc<float>((size_t) H_RING * D);
         mem_mark("attn partials, h ring");
         {
-            std::vector<float2> rt((size_t) hb.ctx * 32); // (rows past ctx: the MTP draft rows, KV_PAD)
-            for (int p = 0; p < hb.ctx; p++)
-                for (int i = 0; i < 32; i++) {
-                    const double th = (double) p * std::pow((double) ROPE_BASE, -2.0 * i / 64.0);
-                    rt[(size_t) p * 32 + i] = make_float2((float) std::cos(th), (float) std::sin(th));
-                }
+            std::vector<float2> rt = rope_table(hb.ctx); // (rows past ctx: the MTP draft rows, KV_PAD)
             float2 * d = dalloc<float2>(rt.size(), false);
             CK(cudaMemcpy(d, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
             hb.rope = d;
