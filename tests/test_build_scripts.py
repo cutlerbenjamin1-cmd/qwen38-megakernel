@@ -192,7 +192,11 @@ class PowerShellBuildLog(unittest.TestCase):
     def test_the_engine_compile_leaves_out_the_unused_local_warnings(self):
         m = re.search(r"(?ms)^    \$nvBase = (.*?)\r?\n    #", self.read())
         self.assertIsNotNone(m, "build.ps1: no $nvBase line")
-        self.assertIn('@("-Xcudafe", "--diag_suppress=177,550")', m[1])
+        self.assertIn('@("-Xcudafe", "--diag_suppress=177", "-Xcudafe", "--diag_suppress=550")', m[1])
+        # (nvcc splits an -X<tool> value at its commas: "--diag_suppress=177,550" reaches cudafe as two arguments, and
+        # the compile stops with "too many arguments on command line"; -Xcompiler's list of host flags means it)
+        values = re.findall(r'"-X(\w+)", ("[^"]*"|\$\w+)', m[1])
+        self.assertEqual([v for tool, v in values if tool != "compiler" and "," in v], [], values)
 
     def test_the_log_is_written_as_utf8_without_a_bom(self):
         run = re.search(r"(?ms)^function Run\(.*?^}\r?$", self.read())
