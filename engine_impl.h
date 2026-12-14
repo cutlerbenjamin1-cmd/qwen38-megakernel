@@ -1037,7 +1037,9 @@ struct MKEngine::Impl {
     };
     std::vector<Lane> lanes;
     int live = -1;          // the lane whose state the Impl's members hold (-1: the engine's own sequence)
-    int live_view = 0;      // cView: view_full(live), or 0
+    int live_view = 0;      // cView: view_full(live), or 0 (also with a lane live that lane_in(k, false) brought in)
+    // the live sequence's view, which a solo launch takes as Launch::view (cView may differ: lane_in's view)
+    int seq_view() const { return live >= 0 ? view_full(live) : 0; }
     bool par_wide = false;  // batched passes up to RMAX rows (MK_PAR_WIDE build, the model's matrices and the GPU allow them)
     // slot_prefill's chunks before the prompt's last: every row in the batched prefill (no megakernel row, no output
     // token, no checkpoint at the chunk's end), so in MK_EXACT mode the rows are those of the whole prompt's prefill
@@ -1046,7 +1048,9 @@ struct MKEngine::Impl {
     // dv_add on lane l's draft vocabulary while another sequence is live (a batched launch's tokens)
     void dv_lane_add(Lane & l, const int * toks, size_t n);
     void set_cview(int v);
-    void lane_in(int k);
+    // lane k live. view false: cView stays as it is, for a caller that launches mk_cycle alone (a lone step: Launch::view)
+    // or nothing; every other kernel reads cView
+    void lane_in(int k, bool view = true);
     void lane_out();
     // ~LaneOut's lane_out: never throws. A failed device call marks the lane dead and is retried once; failing again it
     // is taken as sticky (as in mk_cuda_fail: exit code 4), since unsynchronised or on a stale view the next sequence's

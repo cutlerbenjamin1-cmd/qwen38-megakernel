@@ -777,7 +777,7 @@ code:
 | `MK_BAR_LT`, `MK_EPOCH`, `MK_C1E` | helper macros of the barrier counters that run on across launches (egress, C1) |
 | `MK_GLU_MIX_PAIRS`, `MK_GLU_ATTR`, `MK_GLU_GO` | macro lists of the fused gate / up weight-type pairs |
 | `MK_SHARED_NS` | the namespace `mk_shared.cuh` puts its definitions in: `mk` in the host files, anonymous in `qwen38_mk.cu` (which defines it empty) |
-| `MK_VIEW_INIT` | macro at the entry of every device kernel: the block reads which buffer view (`cView`) it runs on |
+| `MK_VIEW_INIT` | macro at the entry of every device kernel but the megakernel (which takes it from its launch): the block reads which buffer view (`cView`) it runs on |
 | `MK_LANE_OUT` | macro in `lanes.cu`: a scope guard that leaves the engine's own sequence live again when a slot call returns |
 | `MK_STR`, `MK_STR2` | stringify helpers |
 | `MTP_KVC` | derived: not `MK_KV_EMU` (the K / V-only MTP catch-up rows are compiled in) |

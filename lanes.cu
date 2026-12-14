@@ -61,14 +61,15 @@ void MKEngine::Impl::set_cview(int v) {
     live_view = v;
 }
 
-void MKEngine::Impl::lane_in(int k) {
+void MKEngine::Impl::lane_in(int k, bool view) {
     if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot " + std::to_string(k));
-    if (live == k) return;
-    lane_out();
-    hs_quiesce();
-    lane_swap(lanes[k]);
-    live = k;
-    set_cview(view_full(k));
+    if (live != k) {
+        lane_out();
+        hs_quiesce();
+        lane_swap(lanes[k]);
+        live = k;
+    }
+    if (view) set_cview(view_full(k));
 }
 
 void MKEngine::Impl::lane_out() {
@@ -758,7 +759,7 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
     }
     I.lanes_call(ks, [&] {
         if (ks.size() == 1) {
-            I.lane_in(ks[0]);
+            I.lane_in(ks[0], false); // (step_live launches mk_cycle alone, on its Launch::view)
             std::vector<int> o;
             const Ctl & c = I.hctl;
             if (c.n + MAXD + 2 < I.ctx) { // (else full: no tokens)
@@ -791,7 +792,7 @@ std::vector<std::vector<int>> MKEngine::slots_step_mixed(int pslot, int budget, 
 
 std::vector<int> MKEngine::slot_sequence(int slot) {
     MK_LANE_OUT();
-    p_->lane_in(slot);
+    p_->lane_in(slot, false); // (no device work)
     return p_->seq;
 }
 
