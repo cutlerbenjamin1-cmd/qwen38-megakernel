@@ -120,8 +120,10 @@ struct MKEngine::Impl {
     // the plain RoPE table of `rows` positions: row p, pair i = (cos, sin) of the double angle p * ROPE_BASE^(-2i / 64).
     // The 32 frequencies once (pow at run time, as per element), the rows on the loader's threads: the same values.
     static std::vector<float2> rope_table(int rows);
-    float * emb_host = nullptr;   // the prefill's image rows: pinned, mapped (cP.emb = its device alias)
+    float * emb_host = nullptr;   // the prefill's image rows: pinned, mapped (cP.emb = its device alias), a ring of two
+                                  // chunks' rows (emb_reserve): pf_run stages each chunk's rows from emb_src
     size_t emb_cap = 0;           // (floats)
+    std::vector<const float *> emb_src; // the running prefill's image rows: row r's floats (the caller's MKImage rows)
     volatile int * err_host = nullptr; // cB.err's host side
     volatile Ctl * ctl_eg_host = nullptr; // cB.ctl_eg's host side
     bool bar_live = false;                // the cB.bar counts run on from the previous launch (zeroed once, and after bench launches)
@@ -626,8 +628,11 @@ struct MKEngine::Impl {
     // the most positions a sequence may have: the model's context length (2^20 without the key)
     int ctx_limit() const;
 
-    // emb_host holding at least `floats` (grown: pinned, mapped; cP.emb follows it)
-    void emb_reserve(size_t floats);
+    // emb_host holding its ring, 2 x hp.cap rows (pinned, mapped; cP.emb follows it)
+    void emb_reserve();
+    // a prefill chunk's image rows (er[t]: token t's row in emb_src, -1 none) into ring half `half` of emb_host, token t's
+    // at row half * hp.cap + t; ix[t] that row, -1 for a token_embd row
+    void emb_stage(const int * er, int T, int half, int * ix);
 
     // mtp_only (decode, ndraft 0): Launch::ndraft -1, the MTP catch-up rows without a draft (a lookup cycle's tail)
     void launch(int mode, int T, int last, int score = 0, bool mtp_only = false);
@@ -832,8 +837,9 @@ struct MKEngine::Impl {
     // positions >= first -> sink.
     // snaps: checkpoints to save on the way (positions n0 < P <= n0 + toks.size(), ascending, slots from ck_assign;
     // at most stg_n per chunk: ck_positions); complete when pf_run returns.
-    // erow (images, aligned with toks): each token's row in emb_host, -1 for a token_embd row; chunks with an image row
-    // run pk_embed_img / pk_mtp_in<true>, the others the text kernels.
+    // erow (images, aligned with toks): each token's image row (its emb_src index), -1 for a token_embd row; a chunk with an
+    // image row stages them in emb_host's ring half (chunk index & 1: the chunk two before, which used it, is finished)
+    // and runs pk_embed_img / pk_mtp_in<true>, the others the text kernels.
     void pf_run(const std::vector<int> & toks, int n0, std::vector<int> * pred, const MKEngine::LogitSink * sink = nullptr,
                 int first = 0, const std::vector<Snap> * snaps = nullptr, const int * erow = nullptr);
 

@@ -338,7 +338,9 @@ at any context) and the engine takes its output rows in the batched prefill. `ma
   llama.cpp's Qwen-VL M-RoPE positions (IMROPE: t / row / column per frequency, the text after an image continuing at
   `+ max(nx, ny)`): rows of the RoPE table are rewritten for the image spans (gathered from the plain table), so the
   attention kernels have no image path and a text-only prompt is unaffected (KLD logs byte-identical).
-  Checkpoints, rewinds and exact reuse work across images; a rewind into an image re-feeds it.
+  Checkpoints, rewinds and exact reuse work across images; a rewind into an image re-feeds it. The rows reach the
+  kernels through a pinned, mapped ring of two prefill chunks' rows (~42 MB at a 1024-token chunk), refilled from the
+  caller's rows chunk by chunk, so pinned memory does not grow with the images of a prompt.
 - **Encoder** (`vision/mk_vision.h`, `--vision-backend auto|cpu|mtmd`): `cpu` = `vision/vit_cpu.cpp`, the tower in fp32
   with AVX2 / FMA kernels (packed 6x16 FMA GEMM micro-kernel, attention on the same kernel with an online softmax,
   exact tanh-GELU, weights widened from the file's type, a pool of pinned workers that take tasks dynamically;
