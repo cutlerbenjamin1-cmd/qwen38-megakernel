@@ -68,13 +68,18 @@ void MKEngine::Impl::lane_in(int k, bool view) {
         hs_quiesce();
         lane_swap(lanes[k]);
         live = k;
+        lane_quiet = true;
     }
-    if (view) set_cview(view_full(k));
+    if (view) {
+        lane_quiet = false; // (its caller may queue copies on the copy streams: a prefill's checkpoint saves)
+        set_cview(view_full(k));
+    }
 }
 
 void MKEngine::Impl::lane_out() {
     if (live >= 0) {
-        hs_quiesce();
+        if (!lane_quiet) hs_quiesce();
+        lane_quiet = false;
         lane_swap(lanes[live]);
         live = -1;
     }
@@ -763,7 +768,10 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
             std::vector<int> o;
             const Ctl & c = I.hctl;
             if (c.n + MAXD + 2 < I.ctx) { // (else full: no tokens)
+                const bool quiet = I.lane_quiet;
+                I.lane_quiet = false; // (a failed step goes out through hs_quiesce)
                 const int T = I.step_live(o); // (the slot's counters only: stats are the engine's own sequence's)
+                I.lane_quiet = quiet; // (step_live queues work on stream 0 only, none on the copy streams)
                 MKStats & st = I.lanes[ks[0]].stats;
                 st.cycles++;
                 st.drafted += T - 1;

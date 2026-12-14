@@ -1040,6 +1040,9 @@ struct MKEngine::Impl {
     int live_view = 0;      // cView: view_full(live), or 0 (also with a lane live that lane_in(k, false) brought in)
     // the live sequence's view, which a solo launch takes as Launch::view (cView may differ: lane_in's view)
     int seq_view() const { return live >= 0 ? view_full(live) : 0; }
+    // nothing hs_quiesce waits for (copy-stream work, checkpoint flags) was queued since the live lane's swap-in: only lone
+    // steps (stream-0 work) or calls without device work ran on it, so lane_out swaps it out without hs_quiesce
+    bool lane_quiet = false;
     bool par_wide = false;  // batched passes up to RMAX rows (MK_PAR_WIDE build, the model's matrices and the GPU allow them)
     // slot_prefill's chunks before the prompt's last: every row in the batched prefill (no megakernel row, no output
     // token, no checkpoint at the chunk's end), so in MK_EXACT mode the rows are those of the whole prompt's prefill

@@ -5,7 +5,8 @@ counts the copies of cView, the hs_quiesce calls and the swaps, and records each
 
 Every kernel but the megakernel reads its buffer view from cView: whenever a call's lane_in asked for the view (and
 after every lane_out) cView is the live sequence's. A slot's lone step launches the megakernel alone, which takes the
-view from its Launch (seq_view), so it copies no cView."""
+view from its Launch (seq_view), so it copies no cView. hs_quiesce runs on every swap-in; on a swap-out unless only
+lone steps (stream-0 work) or calls without device work ran since the swap-in."""
 import ctypes
 import os
 import random
@@ -74,6 +75,7 @@ struct MKEngine {
         std::vector<int> seq{1};
         int live = -1;
         int live_view = 0;
+        bool lane_quiet = false;
 @SEQVIEW@
         int quiesces = 0, swaps = 0, batched = 0, fail_step = 0;
         std::vector<Rec> steps;
@@ -300,6 +302,31 @@ class LaneSwap(unittest.TestCase):
         self.assertEqual(self.get("live_view"), self.get("dev"))
         self.assertEqual(self.L.mkt_lane_in(0, 1), 0)
         self.assert_current()
+
+    def test_lone_steps_quiesce_on_the_way_in_only(self):
+        self.L.mkt_open(2)
+        for i in range(3):
+            self.assertEqual(self.L.mkt_step(0), 0)
+            self.assertEqual(self.get("quiesces"), i + 1, "a lone step's swap-out ran hs_quiesce")
+        self.assertEqual(self.L.mkt_seq(1), 0)  # (no device work either)
+        self.assertEqual(self.get("quiesces"), 4)
+
+    def test_a_failed_step_goes_out_through_hs_quiesce(self):
+        self.L.mkt_open(2)
+        self.L.mkt_fail(0, 1)
+        self.assertEqual(self.L.mkt_step(0), 1)
+        self.assertEqual(self.get("quiesces"), 2)
+        self.assertEqual((self.L.mkt_dead(0), self.get("live")), (1, -1))
+
+    def test_a_call_that_may_queue_copies_quiesces_on_the_way_out(self):
+        self.L.mkt_open(2)
+        self.assertEqual(self.L.mkt_lane_in(0, 0), 0)  # (a lone step's swap-in, then a prefill on the same lane)
+        self.assertEqual(self.L.mkt_lane_in(0, 1), 0)
+        self.assertEqual(self.L.mkt_lane_out(), 0)
+        self.assertEqual(self.get("quiesces"), 2)
+        self.assertEqual(self.L.mkt_lane_in(1, 1), 0)
+        self.assertEqual(self.L.mkt_lane_in(0, 0), 0)  # (lane 1 out: it may have queued copies)
+        self.assertEqual(self.get("quiesces"), 5)
 
     def test_random_calls_keep_the_view_current(self):
         # every lane_in that asks for the view, every lane_out and every slot call's end leave cView the live sequence's;
