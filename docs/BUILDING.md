@@ -366,7 +366,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - `Makefile`; `build.ps1`, `compat_win32.h` / `.cpp`, `vision/win32.h` / `.cpp`: the Windows build and its POSIX / Win32
   shims (compiled only on Windows)
 - `vision/`: the CPU image encoder (`libqwen38vision.so`), its CLI and its checks
-- `tools/`: llama.cpp reference tools and the draft-vocabulary builder
+- `tools/`: llama.cpp reference tools and the draft-vocabulary builders
 - `bench/`: benchmarks (upstream's scripts and kernel microbenchmarks)
 - `tests/`: server tests, the GGUF fuzzer, the sampling replica (`spec_rng_sim.py`) and chat templates
 - `draft_vocab_32k.bin`: the MTP draft head's token subset

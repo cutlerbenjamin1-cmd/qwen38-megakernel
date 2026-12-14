@@ -67,6 +67,7 @@ struct MKEngine { struct Impl {
     void dv_add(const int * toks, size_t n);
     void dv_point();
     void dv_truncate(size_t n);
+    void dv_back(size_t n, int last);
     void dv_lane_add(Lane & l, const int * toks, size_t n);
     void lane_dv_swap(Lane & l) { // (lane_swap's draft-vocabulary lines)
 @SWAP@
@@ -75,6 +76,7 @@ struct MKEngine { struct Impl {
 @ADD@
 @POINT@
 @TRUNC@
+@BACK@
 @LANEADD@
 static MKEngine::Impl I;
 static int pins[3][CAP + 1];
@@ -115,6 +117,9 @@ EXPORT void mkt_add(const int * t, int n) { I.dv_add(t, (size_t) n); }
 EXPORT void mkt_lane_add(int k, const int * t, int n) { I.dv_lane_add(I.lanes[k], t, (size_t) n); }
 EXPORT void mkt_point() { I.dv_point(); }
 EXPORT void mkt_trunc(int n) { I.dv_truncate((size_t) n); }
+EXPORT void mkt_back(int n, int last) { I.dv_back((size_t) n, last); }
+// whether token t is marked as in the live list (dv_in)
+EXPORT int mkt_in(int t) { return I.dv_in[t]; }
 EXPORT const char * mkt_ops() { return ops.c_str(); }
 EXPORT void mkt_ops_clear() { ops.clear(); }
 // cW's list: which buffer (0 own, 1 / 2 slot 0 / 1, -1 other) and its count; the host mirror must equal it
@@ -175,6 +180,7 @@ class LaneDraftVocab(unittest.TestCase):
                   .replace("@ADD@", _cut("engine.cu", "void MKEngine::Impl::dv_add(const int * toks, size_t n) {"))
                   .replace("@POINT@", _cut("engine.cu", "void MKEngine::Impl::dv_point() {"))
                   .replace("@TRUNC@", _cut("engine.cu", "void MKEngine::Impl::dv_truncate(size_t n) {"))
+                  .replace("@BACK@", _cut("engine.cu", "void MKEngine::Impl::dv_back(size_t n, int last) {"))
                   .replace("@LANEADD@", _cut("lanes.cu", "void MKEngine::Impl::dv_lane_add(Lane & l, const int * toks, size_t n) {")))
             src = Path(cls.dir, "lanedv.cpp")
             src.write_text(tu, encoding="utf-8")
@@ -275,6 +281,55 @@ class LaneDraftVocab(unittest.TestCase):
             self.L.mkt_point()  # (the engine's own sequence launches)
             self.assertEqual(self.check(), 0)
             self.assertEqual(self.L.mkt_cw_n(), 12)
+        self.run_both(f)
+
+    def test_the_pad_takes_the_next_new_id(self):
+        def f(pinned):
+            self.add(300)  # (odd: padded with a duplicate)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 300])
+            self.ops()
+            self.add(301, 302)  # (the pad's slot takes 301, then 302 and a new pad)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 301, 302, 302])
+            self.assertEqual(self.ops(), "ic")  # (one copy of the ids from the pad's slot, the count)
+            self.assertEqual(self.check(), 0)
+            self.assertEqual(self.L.mkt_cw_n(), 14)
+            self.add(300, 301, 302)  # (nothing new: the pad stays)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 301, 302, 302])
+            self.assertEqual(self.ops(), "")
+            self.add(303)  # (the pad's slot, an even count: no pad)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 301, 302, 303])
+            self.assertEqual(self.check(), 0)
+            self.assertEqual(self.L.mkt_cw_n(), 14)
+            self.lane_add(1, 400)  # (a slot's list: the same rule)
+            self.lane_add(1, 401)
+            self.assertEqual(self.lst(1), self.BASE + [400, 401])
+            self.assertEqual(self.check(), 0)
+        self.run_both(f)
+
+    def test_back_puts_the_pad_back(self):
+        def f(pinned):
+            self.add(300)
+            n, last = len(self.lst(-1)), self.lst(-1)[-1]  # (a prefill's starting point: 12 ids, the pad last)
+            self.add(301, 302)  # (its add: 301 in the pad's slot)
+            self.L.mkt_back(n, last)  # (cancelled)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 300])
+            self.assertEqual(self.check(), 0)
+            self.assertEqual(self.L.mkt_cw_n(), 12)
+            self.assertEqual([self.L.mkt_in(t) for t in (300, 301, 302)], [1, 0, 0])
+            self.add(301)  # (an add with one new id keeps the size)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 301])
+            self.L.mkt_back(n, last)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 300])
+            self.assertEqual(self.check(), 0)
+            self.assertEqual(self.L.mkt_in(301), 0)
+            self.add(304)  # (no pad at the end now)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 304])
+            self.add(306)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 304, 306, 306])
+            self.L.mkt_back(12, 304)  # (nothing to put back: a plain truncate)
+            self.assertEqual(self.lst(-1), self.BASE + [300, 304])
+            self.assertEqual([self.L.mkt_in(t) for t in (304, 306)], [1, 0])
+            self.assertEqual(self.check(), 0)
         self.run_both(f)
 
     def test_truncate_a_slot_cw_does_not_read(self):

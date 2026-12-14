@@ -212,8 +212,8 @@ model and all 15 `blk.64` tensors are there. A model file without the layer (`bl
 or MTP KV slot (1/17 of the KV cache), and the prefill skips the MTP block's K / V. Greedy output equals the drafted
 engine's at depth 0 bit for bit (checked on UD-Q4_K_XL).
 
-The draft head gets the same treatment (`MK_DRAFT_Q4`, on by default; `MK_DRAFT_Q4=0` turns it off and saves its 90 MiB
-of VRAM): the 32,768 rows of the draft vocabulary are re-quantized from `output`'s Q6_K to a Q4_K copy at load (0.8 s),
+The draft head gets the same treatment (`MK_DRAFT_Q4`, on by default; `MK_DRAFT_Q4=0` turns it off and saves its 91 MiB
+of VRAM): the 33,280 rows of the draft vocabulary are re-quantized from `output`'s Q6_K to a Q4_K copy at load (0.8 s),
 which every draft pass reads instead of the shared lm_head rows (0.69x the bytes, contiguous). Tokens added to the draft
 vocabulary on the fly still come from lm_head. Greedy output and the sampled distribution are unchanged (the main head
 verifies); the policy key `dq4=0|1` switches it at run time. It adds ~2% to greedy decode on short prompts (the same
@@ -425,9 +425,11 @@ engine each frame or frame pair is an image (the same M-RoPE positions, so the e
   keep the simple loop, which has no pipeline to fill; low-bit `MK_KV` slots run the pipelined kernel too
   (`attn_core_q8m`). At T > 5 (up to 48 query rows) one pipelined pass over K / V serves all rows at every context
   (`attn_core_w48`).
-- **MTP drafting on device**, with the draft lm_head restricted to the 32,768 most frequent tokens
-  (`draft_vocab_32k.bin`, open-jet's file, built by `tools/vocab_freq` from local code + docs whose list is not
-  recorded; 79-96% of the tokens models emit in measured traffic: 92% on coding-agent replies, 79% on prose), plus the
+- **MTP drafting on device**, with the draft lm_head restricted to 33,280 tokens (`draft_vocab_32k.bin`: open-jet's
+  32,768 most frequent tokens, built by `tools/vocab_freq` from local code + docs whose list is not recorded, then the
+  512 tokens the model emits most often outside them in spec-log captures of coding-agent, prose and Q&A replies,
+  `tools/vocab_outputs.py`; on held-out requests of that traffic 87-98% of the tokens the model emits: 98% on
+  coding-agent replies, 87% on prose and Q&A), plus the
   tokens of the current sequence that are missing from it, added on the fly (identifiers of pasted code; up to 4,096 rows
   of them, after which new ones are not added; with `--agents` each parallel slot keeps a list of its own, the base list
   then its own conversation's tokens).

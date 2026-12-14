@@ -109,7 +109,8 @@ constexpr int AB_SPLITS = 8, AB_KS = D / AB_SPLITS;
 // in order, times rs. A k step costs 2 x float4 + 3 x float2 shared loads per 48 FMAs, the x tile is stored without
 // bank conflicts, and the next tile's global loads are in flight during the FMAs. Thread (tg, rg): tokens 4 tg + {0..3}
 // and 32 + 4 tg + {0..3} (8 lanes read 128 contiguous bytes), rows 6 rg + {0..5}.
-template <bool Q8>
+// BF (LayerW::abh): Wab holds bf16 rows, times attn_norm while filling sw (ab_bf16_w): the same fp32 values.
+template <bool Q8, bool BF = false>
 __global__ void __launch_bounds__(128, 4) pk_ab2(const float * Wab, const int8_t * abq, const __half * abd, const float * fn, int T) { MK_VIEW_INIT();
     __shared__ __align__(16) float sx[32][64 + 4]; // [k][token]
     __shared__ __align__(16) float sw[32][96 + 4]; // [k][row]
@@ -122,9 +123,10 @@ __global__ void __launch_bounds__(128, 4) pk_ab2(const float * Wab, const int8_t
     for (int i = 0; i < 8; i++)
 #pragma unroll
         for (int j = 0; j < 6; j++) acc[i][j] = 0.f;
-    float4 px[4], pw[Q8 ? 1 : 6]; // Q8: pw[0] = fn of the quad
+    float4 px[4], pw[Q8 || BF ? 1 : 6]; // Q8, BF: pw[0] = fn of the quad
     int pq[Q8 ? 6 : 1];
     __half pd[Q8 ? 6 : 1];
+    int2 ph[BF ? 6 : 1]; // BF: the rows' 4 bf16 of the quad
     const bool xin = t0 + xt < T;
     auto load = [&](int k0) {
 #pragma unroll
@@ -137,11 +139,13 @@ __global__ void __launch_bounds__(128, 4) pk_ab2(const float * Wab, const int8_t
             if constexpr (Q8) {
                 pq[m] = __ldg(reinterpret_cast<const int *>(abq + (size_t) rr * D + k0 + wk));
                 pd[m] = abd[(size_t) rr * (D / 32) + ((k0 + wk) >> 5)];
+            } else if constexpr (BF) {
+                ph[m] = __ldg(reinterpret_cast<const int2 *>(reinterpret_cast<const uint16_t *>(Wab) + (size_t) rr * D + k0 + wk));
             } else {
                 pw[m] = __ldg(reinterpret_cast<const float4 *>(Wab + (size_t) rr * D + k0 + wk));
             }
         }
-        if constexpr (Q8) pw[0] = __ldg(reinterpret_cast<const float4 *>(fn + k0 + wk));
+        if constexpr (Q8 || BF) pw[0] = __ldg(reinterpret_cast<const float4 *>(fn + k0 + wk));
     };
     auto store = [&] {
 #pragma unroll
@@ -161,6 +165,8 @@ __global__ void __launch_bounds__(128, 4) pk_ab2(const float * Wab, const int8_t
                 v.y = ((float) (int8_t) (qw >> 8) * d) * f.y;
                 v.z = ((float) (int8_t) (qw >> 16) * d) * f.z;
                 v.w = ((float) (int8_t) (qw >> 24) * d) * f.w;
+            } else if constexpr (BF) {
+                v = ab_bf16_w(ph[m], pw[0]);
             } else {
                 v = pw[m];
             }

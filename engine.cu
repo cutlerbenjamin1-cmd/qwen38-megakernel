@@ -87,13 +87,20 @@ void MKEngine::Impl::spans_cut(int len) {
 
 void MKEngine::Impl::dv_add(const int * toks, size_t n) {
     if (dv_in.empty()) return; // full-vocabulary draft head
+    // the previous add's pad (a duplicate of the id before it; only past the base list, whose rows the Q4_K copy holds by
+    // position) gives its slot to the first new id: the copies below start there
+    const bool pad = (int) dv_ids.size() - 2 >= dv_base && dv_ids.back() == dv_ids[dv_ids.size() - 2];
+    if (pad) dv_ids.pop_back();
     const int n0 = (int) dv_ids.size();
     for (size_t i = 0; i < n && (int) dv_ids.size() < dv_base + DV_EXTRA - 1; i++)
         if (!dv_in[toks[i]]) {
             dv_in[toks[i]] = 1;
             dv_ids.push_back(toks[i]);
         }
-    if ((int) dv_ids.size() == n0) return;
+    if ((int) dv_ids.size() == n0) {
+        if (pad) dv_ids.push_back(dv_ids.back()); // (nothing new: the pad stays, as on the device)
+        return;
+    }
     if (dv_ids.size() & 1) dv_ids.push_back(dv_ids.back()); // the draft lm_head takes rows in pairs
     const int k = (int) dv_ids.size() - n0;
     // the ids to this list's device copy; its row count to cW's head_d.N while cW's draft list is this one (cur: the
@@ -102,7 +109,8 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
     Mat & m = hw.head_d;
     if (dv_pin) {
         // asynchronous on the launch stream (ordered before the next launch). The staged ids [n0, n0 + k) are not
-        // rewritten before a later synchronisation: appends go past them, and dv_truncate's synchronous row-count copy
+        // rewritten before a later synchronisation: appends go past them (a pad's slot is restaged by the next dv_add,
+        // after the host wait below that separates any two), and dv_truncate's synchronous row-count copy
         // waits for every copy queued before it (the next dv_add after it may restage the same ids; a truncate of a list
         // with no copy to make, neither cW's nor a slot's, lets an earlier copy read restaged ids: rows the later copy,
         // queued after it, writes the same, or rows past the list's count). The staged row
@@ -167,6 +175,15 @@ void MKEngine::Impl::dv_truncate(size_t n) {
         hw.head_d.N = (int) n;
         CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     }
+}
+
+void MKEngine::Impl::dv_back(size_t n, int last) {
+    dv_truncate(n);
+    if (dv_in.empty() || n == 0 || dv_ids.size() != n || dv_ids[n - 1] == last) return;
+    // (a later dv_add gave the pad at n - 1, a duplicate of the id before it, to a new id: the pad goes back)
+    dv_in[dv_ids[n - 1]] = 0;
+    dv_ids[n - 1] = last;
+    CK(cudaMemcpy(dv_dev + n - 1, &last, sizeof(int), cudaMemcpyHostToDevice));
 }
 
 void MKEngine::Impl::wait_device(const char * what, double limit) {
@@ -1149,6 +1166,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     } clear_cancel{p_};
     const std::vector<Span> spans0 = p_->spans;
     const size_t dv0 = p_->dv_ids.size();
+    const int dvl0 = dv0 ? p_->dv_ids[dv0 - 1] : -1;
     const int dvn0 = p_->dv_n;
     std::vector<int> ck0;
     for (const auto & k : p_->ck) ck0.push_back(k.pos);
@@ -1169,7 +1187,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
             if (back < s0 || dvn0 == s0) { // (as a fresh prefill of seq[0, back) has it)
                 p_->dv_rebuild(back, p_->spans);
             } else {
-                p_->dv_truncate(dv0);
+                p_->dv_back(dv0, dvl0);
                 p_->dv_n = dvn0;
             }
         } else {
@@ -1580,7 +1598,7 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
                 if (k >= MAXT - 1) e += cp;
             }
         }
-        if (e < pol.tier) T = MAXT;
+        if (!(e >= pol.tier)) T = MAXT; // (a NaN draft confidence: no deep pass)
     }
 #endif
     if (T > MAXT && att_cap_T(c.n, MAXD) < MAXD) T = MAXT; // (the deep pass: n + 1 .. n + MAXD in one partition)

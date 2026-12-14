@@ -123,6 +123,16 @@ __device__ __forceinline__ float4 ldw4f(const float * p) {
     int4 r = ldw4(p);
     return make_float4(__int_as_float(r.x), __int_as_float(r.y), __int_as_float(r.z), __int_as_float(r.w));
 }
+// alpha / beta weights of bf16 rows (LayerW::abh): four values h (ldw2 of 4 consecutive bf16) times attn_norm fn, one
+// rounded product each: the loader's folded fp32 rows bit for bit (a bf16 widens to fp32 exactly)
+__device__ __forceinline__ float4 ab_bf16_w(int2 h, float4 fn) {
+    float4 w;
+    w.x = __fmul_rn(__uint_as_float((unsigned) h.x << 16), fn.x);
+    w.y = __fmul_rn(__uint_as_float((unsigned) h.x & 0xffff0000u), fn.y);
+    w.z = __fmul_rn(__uint_as_float((unsigned) h.y << 16), fn.z);
+    w.w = __fmul_rn(__uint_as_float((unsigned) h.y & 0xffff0000u), fn.w);
+    return w;
+}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -1541,6 +1551,16 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
                 w.y = ((float) (int8_t) (qw >> 8) * d) * fn.y;
                 w.z = ((float) (int8_t) (qw >> 16) * d) * fn.z;
                 w.w = ((float) (int8_t) (qw >> 24) * d) * fn.w;
+#pragma unroll
+                for (int t = 0; t < T; t++) {
+                    const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
+                    acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                }
+            }
+        } else if (W.abh) { // bf16 rows: bf16 * attn_norm on the fly (the folded fp32 values)
+            const uint16_t * hr = reinterpret_cast<const uint16_t *>(W.ab) + (size_t) row * D;
+            for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
+                const float4 w = ab_bf16_w(ldw2(hr + k), __ldg(reinterpret_cast<const float4 *>(W.attn_norm + k)));
 #pragma unroll
                 for (int t = 0; t < T; t++) {
                     const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
@@ -4749,12 +4769,17 @@ constexpr int SM_CAND = MAXT * 16 * 32 * 12 > 32768 ? MAXT * 16 * 32 * 12 : 3276
 constexpr int SM_DQ = SM_CAND + MAXT * 32 * 8; // and the drafts' proposals q' staged for sample_targets
 constexpr int SM_LSE = SM_DQ + MAXT * 32 * 8;   // the draft lm_head's per-block (max, sum of exp), [gridDim.x]
 static_assert(MAXT * 16 * 32 * 12 <= SM_CAND && SM_LSE + MK_MAX_GRID * 8 <= SM_MISC, "top-k merge shared memory");
+// LV (lm_head's batched draft heads): row t's blocks' values at SM_LSE + t MK_MAX_GRID, then the warps' (max, sum of exp)
+// per row [NSEQ][NW], published while other warps still read the activations and kept across the top-k block merge
+constexpr int SM_LVW = SM_LSE + NSEQ * MK_MAX_GRID * 8;
+static_assert(SM_XB + NSEQ * U_D * 16 <= SM_CAND && 3 * NSEQ * 512 * 4 <= SM_CAND && SM_LVW + NSEQ * NW * 8 <= SM_XM,
+              "LV draft heads' shared memory (between the NSEQ rows' activations)");
 
 // lm_head over TL rows (qn rows t0..t0+TL-1) with greedy argmax; returns true in the single
 // block that finished last, which holds the reduced argmax in s_tok.  TOPK: additionally keeps the
 // TOPK_MAX best logits of each row in cand (default cB.cand; for sampling).  FULL: additionally stores
 // every logit of each row in cB.logits (scoring).  LSE (TL == 1): also the log-sum-exp of the row's
-// true logits; the last block leaves misc[LM_LSE] = lse and misc[LM_BEST] = the best true logit.
+// true logits; the last block leaves misc[LM_LSE] = lse and misc[LM_BEST] = the best true logit (LV: per row, below).
 // Draft rows: s_tok and the TOPK ids are token ids (mapped through cW.draft_ids).
 // pen: presence / frequency penalty (Launch::pres / freq) on the true logits, the occurrences of a token = its count in
 // cB.pcnt plus its occurrences in ctl->tok[1 .. nx0 + t] (the drafts in row t's context; nx0: the drafts before row 0).
@@ -4764,6 +4789,17 @@ constexpr int LM_WLSE = 16 + 2 * NW * MAXT, LM_LSE = LM_WLSE + 32, LM_BEST = LM_
 constexpr int LM_LAST = LM_BEST + 1;
 constexpr int LM_DCH = LM_LAST + 1; // the draft head's last block: ctl->dchain for mtp_pass's control section
 static_assert(LM_DCH < 400, "LM_DCH below s_tok");
+// LV (the batched draft heads, mtp_pass_b): the caller's row table at misc slot LM_LVR, per row t its draft vocabulary
+// (n: its row count, 0 when row t is not in the pass; ids: its token ids, nullptr for the full vocabulary) and its top-k
+// list's destination; the last block leaves row t's lse at misc[LM_LVL + t] and its best true logit at misc[LM_LVB + t]
+struct LvRows {
+    const int * ids[NSEQ];
+    float2 * cand[NSEQ];
+    int n[NSEQ];
+};
+constexpr int LM_LVR = (LM_DCH + 2) / 2 * 2; // (the pointers 8-byte aligned)
+constexpr int LM_LVL = LM_LVR + (int) (sizeof(LvRows) + 3) / 4, LM_LVB = LM_LVL + NSEQ;
+static_assert(SM_MISC % 8 == 0 && LM_LVB + NSEQ <= 400, "LV slots in misc(), below s_tok");
 constexpr int LM_XT = 448; // lm_head<16>: the pen drafts tok[1 .. MAXD - 1] (misc slots above s_tok's 400 .. 415)
 static_assert(LM_XT >= 416 && LM_XT + MAXD <= 2048 / 4, "lm_head<16> pen drafts in misc()");
 static_assert(LM_LAST < 400 && (MAXT == 5 || LM_WLSE >= 16 + 2 * NW * MAXT), "lm_head misc slots (s_tok at 400)");
@@ -4796,33 +4832,30 @@ __device__ __forceinline__ void wsum_rows16(float (&a)[R][16]) {
 }
 // output.weight is Q6_K, or Q8_0 in some fine-tunes: one function per variant reads either, the type switch around the
 // row reader only (the two readers are exclusive branches: the loop needs the registers of one, not of both).
-// LV (the draft head of a parallel slot in a batched launch, mtp_pass_b): its rows are the slot's own draft vocabulary, lv
-// (LANE_DV_OFF past the slot's Ctl: the row count, then the token ids), instead of cW.draft_ids / cW.head_d.N (the
-// argument is unused otherwise)
+// LV (the draft heads of a batched launch's lanes, mtp_pass_b; TL = NSEQ rows from row 0): row t is lane slot t's draft
+// head row over its own draft vocabulary, as lv's row table (LvRows, shared memory) gives it, its candidates to the
+// table's destination (cand unused); each row gets the arithmetic of a one-row pass over its list (the LV loop below).
+// The argument lv is unused otherwise
 template <int TL, bool TOPK = false, bool FULL = false, bool LSE = false, bool LV = false>
 __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_tok, float2 * cand = nullptr,
                                      bool pen = false, float pres = 0.f, float freq = 0.f, int nx0 = 0) {
-    static_assert(!LSE || TL == 1, "LSE: one row");
-    static_assert(!LV || LSE, "LV: the draft head");
+    static_assert(!LSE || TL == 1 || LV, "LSE: one row (LV: one per lane slot)");
+    static_assert(!LV || (LSE && TL == NSEQ && 2 * NSEQ <= NW), "LV: the draft heads, one row per lane slot");
     // H16 (TL = 16 > MAXT: the deep and the 16-row batched passes): the activations in the SXH layout, the block / grid
     // merges in two halves of TLL = 8 rows, cB.blk_best at BS = LM_RB rows per block, candidates only in cand (these
     // callers read cB.cand and cB.dq: no SM_CAND / SM_DQ copies)
     constexpr bool H16 = TL == LM_RB && TL > MAXT;
     constexpr int BS = H16 ? LM_RB : MAXT, TLL = H16 ? 8 : TL;
     static_assert(!H16 || (!FULL && !LSE), "lm_head<16>: argmax / top-k only");
-    if constexpr (FULL) pen = false; // no penalty when scoring (the FULL instances keep no penalty code)
+    // no penalty when scoring, nor in a batched launch's draft heads (a batched launch has none: its lanes keep no counts);
+    // these instances keep no penalty code
+    if constexpr (FULL || LV) pen = false;
     uint8_t * const sm = smem;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const SX sx = make_sx(sm, U_D);
     float * m = misc(sm);
     // the draft head reads lm_head rows through cW.draft_ids (row r of head_d is lm_head row draft_ids[r])
     const int * ids = draft ? cW.draft_ids : nullptr;
-    int lv_rows = 0; // LV: the slot's row count (0: the full vocabulary, as cW's: no draft vocabulary)
-    if constexpr (LV)
-        if (ids) {
-            ids = reinterpret_cast<const int *>(lv) + 1;
-            lv_rows = __ldg(reinterpret_cast<const int *>(lv));
-        }
     const SXH sxh = make_sxh();
     if constexpr (H16) fill_xs16(cB.qn, t0, sxh, m);
     else fill_xs<TL>(cB.qn, t0, true, sx, m, LSE && s_tok == nullptr);
@@ -4881,7 +4914,105 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
     const int ks = DYN ? max(1, head.N / 2 / nwarps() - LMD_K) : 0;
     int lk = 0, nxt = 0;
     (void) ks, (void) lk, (void) nxt;
-    for (int r = 2 * gwarp(); r < (LV && lv_rows ? lv_rows : head.N);) {
+    // LV: row t visits the pairs r < n[t] of the warp's sequence in increasing order (the pairs of its one-row pass over its
+    // list) and gets that pass's updates (LSE, list or argmax) in that order. A pair every visiting row reads from the same
+    // two head rows (the Q4_K copy's rows r, r + 1, or the same token ids) is one TL-row call (rows_t is T-invariant per
+    // row, as the main head's rows are); at a pair where the lists differ each visiting row runs the one-row call on its
+    // own activations (fill_xs's row t), as its one-row pass does
+    float lvm[LV ? TL : 1], lvs[LV ? TL : 1]; // LV: each row's running max / sum of exp (warp-uniform)
+    if constexpr (LV) {
+        const LvRows & lr = *reinterpret_cast<const LvRows *>(lv);
+        int nmax = 0;
+#pragma unroll
+        for (int t = 0; t < TL; t++) {
+            lvm[t] = -INFINITY;
+            lvs[t] = 0.f;
+            nmax = max(nmax, lr.n[t]);
+        }
+        for (int r = 2 * gwarp(); r < nmax; r += 2 * nwarps()) {
+            unsigned vis = 0; // the rows that visit r
+#pragma unroll
+            for (int t = 0; t < TL; t++)
+                if (r < lr.n[t]) vis |= 1u << t;
+            float a[2][TL];
+            zero_acc<TL, 2>(a);
+            bool one = r < nq4; // (one TL-row call)
+            int q0 = -1, q1 = -1;
+            if (!one) {
+                one = true;
+#pragma unroll
+                for (int t = 0; t < TL; t++)
+                    if (vis >> t & 1) {
+                        const int * ri = lr.ids[t];
+                        const int p0 = ri ? __ldg(ri + r) : r, p1 = ri ? __ldg(ri + r + 1) : r + 1;
+                        if (q0 < 0) {
+                            q0 = p0;
+                            q1 = p1;
+                        } else {
+                            one = one && p0 == q0 && p1 == q1;
+                        }
+                    }
+            }
+            if (one) {
+                const uint8_t * rp[2];
+                const __half * dp[2];
+                if (r < nq4) { // (rows come in pairs and nq4 is even)
+                    rp[0] = cW.dq4 + (size_t) r * DQ4_RB;
+                    rp[1] = rp[0] + DQ4_RB;
+                    rows_t<TL, 5, 2, T_Q4K>(rp, dp, sx, a); // (dp unset: rows_q4k reads no scale stream)
+                } else {
+                    rp[0] = head.w + (size_t) q0 * head.rb;
+                    rp[1] = head.w + (size_t) q1 * head.rb;
+                    dp[0] = head.d + (size_t) q0 * head.nd;
+                    dp[1] = head.d + (size_t) q1 * head.nd;
+                    if (q8) rows_t<TL, 5, 2, T_Q8_0>(rp, dp, sx, a);
+                    else rows_t<TL, 5, 2, T_Q6K>(rp, dp, sx, a);
+                }
+                wsum_acc<TL, 2>(a);
+            } else {
+#pragma unroll 1
+                for (int t = 0; t < TL; t++) {
+                    if (!(vis >> t & 1)) continue;
+                    const int * ri = lr.ids[t];
+                    const int p0 = ri ? __ldg(ri + r) : r, p1 = ri ? __ldg(ri + r + 1) : r + 1;
+                    const uint8_t * rp[2] = {head.w + (size_t) p0 * head.rb, head.w + (size_t) p1 * head.rb};
+                    const __half * dp[2] = {head.d + (size_t) p0 * head.nd, head.d + (size_t) p1 * head.nd};
+                    SX st = sx; // (row t's units from 0: the one-row layout)
+                    st.xa += t * U_D;
+                    st.xb += t * U_D;
+                    st.xm += t * U_D;
+                    float b[2][1];
+                    zero_acc<1, 2>(b);
+                    if (q8) rows_t<1, 5, 2, T_Q8_0>(rp, dp, st, b);
+                    else rows_t<1, 5, 2, T_Q6K>(rp, dp, st, b);
+                    wsum_acc<1, 2>(b);
+#pragma unroll
+                    for (int u = 0; u < TL; u++) // (fixed indices: a stays in registers)
+                        if (u == t) {
+                            a[0][u] = b[0][0];
+                            a[1][u] = b[1][0];
+                        }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < TL; t++) {
+                if (!(vis >> t & 1)) continue;
+                // (the one-row pass's expressions: the true logits a * m, __fmul_rn as there)
+                const float v0 = __fmul_rn(a[0][t], m[t]), v1 = __fmul_rn(a[1][t], m[t]);
+                const float mx = fmaxf(lvm[t], fmaxf(v0, v1));
+                lvs[t] = lvs[t] * __expf(lvm[t] - mx) + __expf(v0 - mx) + __expf(v1 - mx);
+                lvm[t] = mx;
+                if constexpr (TOPK) {
+                    topk_insert(bv[t], bi[t], a[0][t] * m[t], r);
+                    topk_insert(bv[t], bi[t], a[1][t] * m[t], r + 1);
+                } else {
+                    if (a[0][t] > bv[t]) { bv[t] = a[0][t]; bi[t] = r; }
+                    if (a[1][t] > bv[t]) { bv[t] = a[1][t]; bi[t] = r + 1; }
+                }
+            }
+        }
+    }
+    for (int r = 2 * gwarp(); !LV && r < head.N;) {
         if constexpr (DYN)
             if (lk + 1 >= ks && lane == 0) nxt = (int) atomicAdd(cB.cnt + 1, 1u); // (the pair after this one)
         float a[2][TL];
@@ -5029,7 +5160,16 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
             }
         }
     }
-    if constexpr (LSE) {
+    if constexpr (LV) { // (row t's [t][warp] at SM_LVW, laid out as LM_WLSE's [warp])
+        if (lane == 0) {
+            float * const wl = reinterpret_cast<float *>(sm + SM_LVW);
+#pragma unroll
+            for (int t = 0; t < TL; t++) {
+                wl[2 * (t * NW + warp)] = lvm[t];
+                wl[2 * (t * NW + warp) + 1] = lvs[t];
+            }
+        }
+    } else if constexpr (LSE) {
         if (lane == 0) {
             m[LM_WLSE + 2 * warp] = lm_m;
             m[LM_WLSE + 2 * warp + 1] = lm_s;
@@ -5101,12 +5241,15 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
             cB.blk_best[blockIdx.x * MAXT + tid] = make_float2(b, __int_as_float(ix));
         }
     }
-    if constexpr (LSE) { // block's (max, sum of exp); the per-warp values were published before a barrier above
-        if (tid == NT - 1) {
+    if constexpr (LSE) { // block's (max, sum of exp); the per-warp values were published before a barrier above (LV: row t
+        // on thread NT - 1 - t, from SM_LVW, to row t of blk_lse, [row][gridDim.x])
+        if (LV ? tid >= NT - TL : tid == NT - 1) {
+            const int t = LV ? NT - 1 - tid : 0;
+            const float * const wl = LV ? reinterpret_cast<const float *>(sm + SM_LVW) + 2 * NW * t : m + LM_WLSE;
             float M = -INFINITY, S = 0.f;
-            for (int w = 0; w < NW; w++) M = fmaxf(M, m[LM_WLSE + 2 * w]);
-            for (int w = 0; w < NW; w++) S += m[LM_WLSE + 2 * w + 1] * __expf(m[LM_WLSE + 2 * w] - M);
-            cB.blk_lse[blockIdx.x] = make_float2(M, S);
+            for (int w = 0; w < NW; w++) M = fmaxf(M, wl[2 * w]);
+            for (int w = 0; w < NW; w++) S += wl[2 * w + 1] * __expf(wl[2 * w] - M);
+            cB.blk_lse[t * gridDim.x + blockIdx.x] = make_float2(M, S);
         }
     }
     // the ticket in the PTX model's terms: the block's stores -> bar.sync -> thread 0's acquire-release ticket is a
@@ -5130,13 +5273,17 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
         // On the last warp alone (warp syncs only): warp 0's argmax below runs alongside. The max and the sum stay chains in
         // block order (every lane chains the max, its loads batched ahead; lane l takes the exps of blocks l, l + 32, ..:
         // the same operations on the same values, the sum's step the FFMA it compiles to). Serial on one thread: ~2.6 us.
-        if (warp == NW - 1) {
-            float2 * const sl = reinterpret_cast<float2 *>(sm + SM_LSE);
+        // LV: row t on warp NW - 1 - t (the output below runs on warps < TL), its blocks' values at SM_LSE + t MK_MAX_GRID
+        if (LV ? warp >= NW - TL : warp == NW - 1) {
+            const int t = LV ? NW - 1 - warp : 0;
+            float2 * const sl = reinterpret_cast<float2 *>(sm + SM_LSE) + t * MK_MAX_GRID;
             const int G = gridDim.x;
             // the draft step's control input from ctl (mtp_pass: the chain so far), issued with the blocks' loads: its
-            // round trip runs under the merge, off the control section's serial path (draft head calls only: LSE)
-            const float dch = __ldcg(&cB.ctl->dchain);
-            for (int k = lane; k < G; k += 32) sl[k] = __ldcg(&cB.blk_lse[k]);
+            // round trip runs under the merge, off the control section's serial path (draft head calls only: LSE; LV's
+            // control reads each lane's ctl)
+            float dch = 0.f;
+            if constexpr (!LV) dch = __ldcg(&cB.ctl->dchain);
+            for (int k = lane; k < G; k += 32) sl[k] = __ldcg(&cB.blk_lse[t * G + k]);
             __syncwarp();
             float M = -INFINITY;
             int k = 0;
@@ -5151,11 +5298,11 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
             __syncwarp();
             for (int q = lane; q < G; q += 32) sl[q].x = __expf(sl[q].x - M); // (block q's exp, in place)
             __syncwarp();
-            if (lane == 0) m[LM_DCH] = dch;
+            if (!LV && lane == 0) m[LM_DCH] = dch;
             if (lane == 31) {
                 float S = 0.f;
                 for (int q = 0; q < G; q++) S = __fmaf_rn(sl[q].y, sl[q].x, S); // (S += e.y * __expf(e.x - M))
-                m[LM_LSE] = M + __logf(S);
+                m[LV ? LM_LVL + t : LM_LSE] = M + __logf(S);
             }
         }
     }
@@ -5175,17 +5322,20 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
                 const int row = TLL * h + warp;
                 const float v = tkv[warp * 512 + lane];
                 int id = tki[warp * 512 + lane];
-                if constexpr (LV) {
-                    if (draft && ids && id >= 0) id = ids[id]; // (the slot's list: cW's is another sequence's)
+                if constexpr (LV) { // (the row's own list and destination; a row not in the pass: none)
+                    const LvRows & lr = *reinterpret_cast<const LvRows *>(lv);
+                    const int * ri = lr.ids[row];
+                    if (ri && id >= 0) id = ri[id];
+                    if (lr.n[row]) lr.cand[row][lane] = make_float2(v, __int_as_float(id));
                 } else {
                     if (draft && cW.draft_ids && id >= 0) id = cW.draft_ids[id];
+                    (cand ? cand : cB.cand)[row * TOPK_MAX + lane] = make_float2(v, __int_as_float(id));
                 }
-                (cand ? cand : cB.cand)[row * TOPK_MAX + lane] = make_float2(v, __int_as_float(id));
                 if (!H16) reinterpret_cast<float2 *>(sm + SM_CAND)[warp * TOPK_MAX + lane] = make_float2(v, __int_as_float(id));
                 const int best = __shfl_sync(0xffffffffu, id, 0);
                 if (lane == 0) {
                     s_tok[row] = best;
-                    if (LSE) m[LM_BEST] = v;
+                    if (LSE) m[LV ? LM_LVB + row : LM_BEST] = v;
                     if (!draft && !(fabsf(v) < INFINITY)) cB.err[0] = 1; // (no finite logit, or +inf: an overflow)
                 }
             }
@@ -5208,9 +5358,13 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
             if (ob > b || (ob == b && oi < ix)) { b = ob; ix = oi; }
         }
         if (lane == 0) {
-            if constexpr (LV) s_tok[warp] = (draft && ids) ? ids[ix] : ix; // (the slot's list)
-            else s_tok[warp] = (draft && cW.draft_ids) ? cW.draft_ids[ix] : ix;
-            if (LSE) m[LM_BEST] = pen ? b : b * m[0];
+            if constexpr (LV) { // (the row's own list)
+                const int * ri = reinterpret_cast<const LvRows *>(lv)->ids[warp];
+                s_tok[warp] = ri ? ri[ix] : ix;
+            } else {
+                s_tok[warp] = (draft && cW.draft_ids) ? cW.draft_ids[ix] : ix;
+            }
+            if (LSE) m[LV ? LM_LVB + warp : LM_BEST] = pen ? b : b * m[LV ? warp : 0];
             if (!draft && !(fabsf(b) < INFINITY)) cB.err[0] = 1; // (no finite logit, or +inf: an overflow)
         }
     }
@@ -6141,8 +6295,9 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
             chain = (k == 0 ? 1.f : mm[LM_DCH]) * (gch == 2 && smp ? dq_prob(cB.dq + k * TOPK_MAX, dt) : conf);
             const float f = gch ? chain : conf;
             const float gd = s_mtpg[0][k], gs = s_mtpg[1][k];
-            prod = f < gd ? k : k + 1;
-            stop = f < gs || f < gd;
+            // (!(f >= g): f < g for every f but NaN, which drops the draft and stops drafting)
+            prod = !(f >= gd) ? k : k + 1;
+            stop = !(f >= gs) || !(f >= gd);
             s_tok[1] = dt;
         }
         __syncthreads();
@@ -6784,67 +6939,87 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
         set_view(view_mtp(i));
         write_h_rows<1>(cB.xm, cB.qn, cW.shnorm, cB.hm, 0, false, sm);
     }
-    // the draft head of each lane on its row (mtp_pass's, with the lane's launch parameters), one grid pass each
-    for (int i = 0; i < R; i++) {
-        if (!mr.live[i]) continue;
-        set_view(view_mtp(i));
-        const Launch Q = lane_launch(P, li[i]);
-        {
-            int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
-            uint8_t * const lv = reinterpret_cast<uint8_t *>(cB.ctl) + LANE_DV_OFF; // (the lane's draft vocabulary)
-            // sampled drafts need the draft head's top logits (TOPK path); argmax drafts only the reduction
+    // the lanes' draft heads (mtp_pass's, each over its lane's draft vocabulary with its lane's sampling) in one grid pass
+    // over every lane's row per kind: the greedy lanes' (argmax), then the sampled ones' (top-k; MK_SPEC_LOG: every lane's,
+    // as its logged lists need); the rows of lanes not in a pass are computed and dropped. Row i's control (the lane's
+    // drafted token, confidence and gates, as mtp_pass's) runs on warp i of the last block. (No penalty: a batched launch
+    // has none.)
+    set_view(0);
+    unsigned pg = 0, ps = 0; // the two passes' rows (bit i: row i)
+    for (int i = 0; i < R; i++)
+        if (mr.live[i]) {
+            if (MK_SPEC_LOG || P.ln[li[i]].spec_smp) ps |= 1u << i;
+            else pg |= 1u << i;
+        }
+    float * const mm = misc(sm);
+    LvRows * const lr = reinterpret_cast<LvRows *>(mm + LM_LVR);
+    int * const s_tok = reinterpret_cast<int *>(mm + 400);
+    for (int g = 0; g < 2; g++) {
+        const unsigned rows = g ? ps : pg;
+        if (!rows) continue;
+        if (threadIdx.x < R) { // row t's entry of lm_head's table (lm_head reads it after its fill's barrier)
+            const int t = threadIdx.x;
+            const Bufs & V = cBs[view_mtp(t)];
+            const bool in = rows >> t & 1;
+            // (the lane's draft vocabulary, LANE_DV_OFF past its Ctl: the row count, then the token ids; no draft
+            // vocabulary: the full one)
+            const int * lvp = in && cW.draft_ids ? reinterpret_cast<const int *>(reinterpret_cast<const uint8_t *>(V.ctl) + LANE_DV_OFF)
+                                                 : nullptr;
+            const int nv = lvp ? __ldg(lvp) : 0;
+            lr->n[t] = !in ? 0 : nv ? nv : cW.head_d.N;
+            lr->ids[t] = lvp ? lvp + 1 : nullptr;
     #if MK_SPEC_LOG
-            float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
-            const bool lastb = lm_head<1, true, false, true, true>(0, true, lv, s_tok, tl, Q.pres != 0.f || Q.freq != 0.f, Q.pres, Q.freq, k);
+            lr->cand[t] = in ? V.dlog + k * (TOPK_MAX + 1) : nullptr;
     #else
-            float2 * const tl = cB.dq + k * TOPK_MAX;
-            // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context
-            const bool pen = Q.pres != 0.f || Q.freq != 0.f;
-            const bool lastb = Q.spec_smp ? lm_head<1, true, false, true, true>(0, true, lv, s_tok, tl, pen, Q.pres, Q.freq, k)
-                                          : lm_head<1, false, false, true, true>(0, true, lv, s_tok, nullptr, pen, Q.pres, Q.freq, k);
+            lr->cand[t] = in ? V.dq + k * TOPK_MAX : nullptr;
     #endif
-            if (lastb && threadIdx.x == 0) {
-                Ctl * c = cB.ctl;
-                const float * mm = misc(sm);
-                const float conf = __expf(mm[LM_BEST] - mm[LM_LSE]);
+        }
+        uint8_t * const lvb = reinterpret_cast<uint8_t *>(lr);
     #if MK_SPEC_LOG
-                cB.dlog[k * (TOPK_MAX + 1) + TOPK_MAX] = make_float2(mm[LM_LSE], mm[LM_BEST]);
+        const bool lastb = lm_head<R, true, false, true, true>(0, true, lvb, s_tok);
+    #else
+        const bool lastb = g ? lm_head<R, true, false, true, true>(0, true, lvb, s_tok)
+                             : lm_head<R, false, false, true, true>(0, true, lvb, s_tok);
     #endif
-                // (draft_sample reads lm_head's shared-memory copy of tl: the same values, without the L2 round trips)
-                int dt = Q.spec_smp ? draft_sample_ol(Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed,
-                                                      reinterpret_cast<const float2 *>(sm + SM_CAND),
-                                                      cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
-                                    : s_tok[0];
+        if (lastb) {
+            const int w = threadIdx.x >> 5;
+            if (w < R && (rows >> w & 1) && (threadIdx.x & 31) == 0) {
+                const Bufs & V = cBs[view_mtp(w)];
+                Ctl * c = V.ctl;
+                const Launch::Lane & ln = P.ln[li[w]]; // (the lane's sampling fields: lane_launch's)
+                const float conf = __expf(mm[LM_LVB + w] - mm[LM_LVL + w]);
+    #if MK_SPEC_LOG
+                V.dlog[k * (TOPK_MAX + 1) + TOPK_MAX] = make_float2(mm[LM_LVL + w], mm[LM_LVB + w]);
+    #endif
+                // (draft_sample reads lm_head's shared-memory copy of the row's list: the same values, without the L2 round
+                // trips)
+                int dt = ln.spec_smp ? draft_sample_ol(ln.top_k, ln.temp, ln.top_p, ln.min_p, ln.seed,
+                                                       reinterpret_cast<const float2 *>(sm + SM_CAND) + w * TOPK_MAX,
+                                                       V.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
+                                     : s_tok[w];
     #if MK_SPEC_LOG
                 dt = max(dt, 0); // (as mtp_pass's)
     #endif
                 c->tok[1 + k] = dt;
-                s_tok[1] = dt; // (for mtp_pf_embd)
+                s_tok[R + w] = dt; // (for mtp_pf_embd)
                 // gate_chain 2 (policy chain=2) with sampled drafts: the chain runs over the drafted token's own probability
                 // under q' (the distribution it was drawn from) instead of the draft head's top-1 probability
-                const float chain = (k == 0 ? 1.f : c->dchain) * (Q.gate_chain == 2 && Q.spec_smp ? dq_prob(cB.dq + k * TOPK_MAX, dt) : conf);
-                const float f = Q.gate_chain ? chain : conf;
-                c->dsmp = Q.spec_smp;
+                const float chain = (k == 0 ? 1.f : c->dchain) * (P.gate_chain == 2 && ln.spec_smp ? dq_prob(V.dq + k * TOPK_MAX, dt) : conf);
+                const float f = P.gate_chain ? chain : conf;
+                c->dsmp = ln.spec_smp;
                 c->dconf[k] = conf;
                 c->dchain = chain;
-                // (the gates are the launch's, lane_launch keeps them: read from P, as a dynamic index into Q would keep
-                // the whole copy in local memory)
-                c->nd_prod = f < P.gate_drop[k] ? k : k + 1;
-                c->nd_stop = f < P.gate_stop[k] || f < P.gate_drop[k];
+                // (the gates and gate_chain are the launch's: lane_launch keeps them; !(f >= g) as mtp_pass's)
+                c->nd_prod = !(f >= P.gate_drop[k]) ? k : k + 1;
+                c->nd_stop = !(f >= P.gate_stop[k]) || !(f >= P.gate_drop[k]);
                 __threadfence();
             }
-            if (lastb) { // (as mtp_pass's)
-                __syncthreads();
-                if (threadIdx.x >> 5 == 1) mtp_pf_embd(s_tok[1]);
-            }
+            __syncthreads();
+            if (w < R && (rows >> w & 1)) mtp_pf_embd(s_tok[R + w]); // (the row's next draft's token_embd row to L2)
         }
-        bool more = false; // (another lane's draft head pass follows: its first rows)
-        for (int q = i + 1; q < R; q++) more = more || mr.live[q];
-        if (more) mtp_pf_head();
-        set_view(0);
+        if (g == 0 && ps) mtp_pf_head(); // (the next pass's first rows)
         gsync(epoch, PH_MTP_LMHEAD);
     }
-    set_view(0);
 }
 
 __device__ __noinline__ void mtp_batch(const Launch & P, unsigned & epoch) {
@@ -7227,9 +7402,10 @@ template void pk_embed_img<T_Q6K>(int);
 template void pk_embed_img<T_Q8_0>(int);
 template void pk_embed_img<T_Q4K>(int);
 void pk_norm_quant1(dim3 grid, const float * src, const float * w) { ::pk_norm_quant1<<<grid, 256>>>(src, w); }
-void pk_ab2(const float * Wab, const int8_t * abq, const __half * abd, const float * fn, int T, cudaStream_t st) {
+void pk_ab2(const float * Wab, const int8_t * abq, const __half * abd, bool abh, const float * fn, int T, cudaStream_t st) {
     const dim3 grid((T + 63) / 64, AB_SPLITS);
     if (abq) ::pk_ab2<true><<<grid, 128, 0, st>>>(Wab, abq, abd, fn, T);
+    else if (abh) ::pk_ab2<false, true><<<grid, 128, 0, st>>>(Wab, abq, abd, fn, T);
     else ::pk_ab2<false><<<grid, 128, 0, st>>>(Wab, abq, abd, fn, T);
 }
 template <int NT> void pk_dn_prep_t(int T, int n0, int dl, const float * convw, const float * dt, const float * A) {
