@@ -28,7 +28,8 @@ import time
 
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
-         "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step", "api_guards", "cancel", "api")
+         "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step", "api_guards", "cancel", "api",
+         "slots_own")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -832,6 +833,65 @@ def case_park_step(L):
     ok &= check(L.mk_side_end(h) == 1, "the side request ran, the conversation is back", L)
     ok &= check(L.mk_step(h, out, 16) < 0 and "prefill first" in err(L), "mk_step right away: refused", L)
     ok &= check(decode(feed(more)) == want, "after a prefill: the 48 greedy ids of the conversation never parked")
+    L.mk_free(h)
+    return ok
+
+
+def case_slots_own(L):
+    # calls on the engine's own sequence between a slot's steps (the slot stays in the engine's members between its own
+    # calls; each call on the own sequence puts it away first, the host-only ones read the own sequence where it is): both
+    # give the greedy ids they give alone, and the own sequence's getters its own values
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_committed.argtypes = [vp]
+    L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+    h = new(L)
+    if not check(bool(h), "engine", L):
+        return False
+    toks, n = ids(L, h)
+    text = b"<|im_start|>user\nName three rivers and their seas.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    buf = (ctypes.c_int * 256)()
+    m = L.mk_tokenize(h, text, len(text), buf, 256)
+    other = (ctypes.c_int * m)(*buf[:m])
+    out = (ctypes.c_int * 16)()
+    ok = check(L.mk_slots_open2(h, 2, 4096, 0) > 0, "slots_open 2 x 4096", L)
+
+    def own_seq():
+        k = L.mk_sequence(h, None, 0)
+        s = (ctypes.c_int * max(k, 1))()
+        return list(s[:L.mk_sequence(h, s, k)])
+
+    # alone: slot 0 decodes 48 tokens, then the own sequence 48 (each from scratch; the prefill's token is the first)
+    ok &= check(begin(L, h, 0, other, m), "slot 0: begin + prefill", L)
+    slot_ref = slot_ids(L, h, 0, 48)
+    L.mk_reset(h)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0, "own sequence: prefill", L)
+    while len(own_seq()) < n + 48 and L.mk_step(h, out, 16) > 0:
+        pass
+    own_ref = own_seq()[n:n + 48]
+    ok &= check(slot_ref is not None and len(own_ref) == 48, "the references: 48 ids each", L)
+    # interleaved: slot 1 (the same prompt, from scratch) and the own sequence (reset, the same prompt) step by step, with
+    # the own sequence's host-only calls (getters, sampling) between the slot's steps
+    L.mk_reset(h)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0, "own sequence: prefill again", L)
+    ok &= check(begin(L, h, 1, other, m), "slot 1: begin + prefill", L)
+    got, seen, steps = [], True, True
+    sa, sout, cnt, ckp = (ctypes.c_int * 1)(1), (ctypes.c_int * 16)(), (ctypes.c_int * 1)(), (ctypes.c_int * 64)()
+    seq0 = own_seq()
+    while steps and (len(got) < 48 or len(seq0) < n + 48):
+        if len(got) < 48:
+            steps = L.mk_slots_step(h, sa, 1, sout, 16, cnt) == 0 and cnt[0] > 0
+            got += list(sout[:cnt[0]])
+        seen &= own_seq() == seq0 and 0 < L.mk_committed(h) <= len(seq0) and L.mk_checkpoints(h, ckp, 64) >= 0
+        L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)
+        if steps and len(seq0) < n + 48:
+            steps = L.mk_step(h, out, 16) > 0
+            seq0 = own_seq()
+    ok &= check(steps, "slot 1 and the own sequence: 48 tokens each, step by step", L)
+    ok &= check(seen, "the own sequence's getters between them: its own sequence, committed position and checkpoints")
+    ok &= check(got[:48] == slot_ref, f"slot 1 between own calls: the 48 greedy ids of slot 0 alone ({got[:6]}...)")
+    ok &= check(seq0[n:n + 48] == own_ref, "own sequence between slot steps: the 48 greedy ids it gives alone")
     L.mk_free(h)
     return ok
 
