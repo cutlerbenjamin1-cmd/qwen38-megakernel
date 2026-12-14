@@ -181,6 +181,46 @@ class PowerShellReleaseGuards(unittest.TestCase):
         self.assertIsNotNone(m, "package_release.ps1: the PTX refusal for qwen38mk.dll and qwen38_mk.exe is not there")
 
 
+class PowerShellBuildLog(unittest.TestCase):
+    """build.ps1's compile log (ptxas.log): UTF-8 like make's, without the Windows-only unused-local warnings; the Run
+    function itself runs where Windows PowerShell is (native Windows), on a fake compiler"""
+
+    def read(self):
+        with open(os.path.join(ROOT, "build.ps1"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_engine_compile_leaves_out_the_unused_local_warnings(self):
+        m = re.search(r"(?ms)^    \$nvBase = (.*?)\r?\n    #", self.read())
+        self.assertIsNotNone(m, "build.ps1: no $nvBase line")
+        self.assertIn('@("-Xcudafe", "--diag_suppress=177,550")', m[1])
+
+    def test_the_log_is_written_as_utf8_without_a_bom(self):
+        run = re.search(r"(?ms)^function Run\(.*?^}\r?$", self.read())
+        self.assertIsNotNone(run, "build.ps1: no Run function")
+        self.assertNotRegex(run[0], r"@a \*>")  # (Windows PowerShell 5.1 writes a redirected stream as UTF-16)
+        self.assertIn("New-Object System.Text.UTF8Encoding($false)", run[0])
+        ps = shutil.which("powershell") if os.name == "nt" else None
+        if not ps:
+            self.skipTest("the Run function itself: needs native Windows' PowerShell")
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "fake.cmd"), "w", newline="\r\n") as f:
+                f.write("@echo off\necho ptxas info    : Compiling entry function 'mk_cycle'\n"
+                        "echo ptxas info    : Used 128 registers, 0 bytes spill stores 1>&2\nexit /b %1\n")
+            with open(os.path.join(d, "check.ps1"), "w", encoding="utf-8") as f:
+                f.write(run[0] + "\nSet-Location $args[0]\nRun (Join-Path $args[0] 'fake.cmd') @('0') 'ptxas.log'\n"
+                        "try { Run (Join-Path $args[0] 'fake.cmd') @('3') 'bad.log'; 'no throw' } catch { 'threw' }\n")
+            r = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(d, "check.ps1"), d],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(r.stdout.splitlines()[-1], "threw", r.stdout)  # (a failing exit code still stops the build)
+            with open(os.path.join(d, "ptxas.log"), "rb") as f:
+                log = f.read()
+        self.assertFalse(log.startswith((b"\xef\xbb\xbf", b"\xff\xfe")), log[:4])
+        self.assertEqual([ln.rstrip() for ln in log.decode("utf-8").splitlines()],
+                         ["ptxas info    : Compiling entry function 'mk_cycle'",
+                          "ptxas info    : Used 128 registers, 0 bytes spill stores"])
+
+
 @unittest.skipUnless(BASH and shutil.which("sed"), "needs a POSIX shell and sed (not native Windows)")
 class GateScript(unittest.TestCase):
     GATE = os.path.join(ROOT, "scripts", "gate.sh")

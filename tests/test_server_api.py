@@ -110,6 +110,28 @@ class ToolCallParserTests(unittest.TestCase):
                         with self.assertRaises(ValueError):  # (a call left open never has valid JSON)
                             json.loads(frags[i])
 
+    def test_a_tag_still_completing_is_read_once(self) -> None:
+        # (degenerate output: a name or a blank run that does not end. Each piece reads only its new text, so such a
+        # reply costs about what a string value of its length does, not time growing with the square of its length:
+        # 32k characters in pieces of 4 took 0.2-0.7 s each when every piece read the tag again, against ~10 ms)
+        n = 32000
+
+        def took(text):
+            best = None
+            for _ in range(3):
+                p = self.mk.OutputParser(False, WRITE, calls=True)
+                t0 = time.perf_counter()
+                for piece in _pieces(text, 4):
+                    p.feed(piece)
+                p.feed("", final=True)
+                best = min(best or 1e9, time.perf_counter() - t0)
+            return best
+        value = took("<tool_call>\n<function=write>\n<parameter=content>\n" + "v" * n)  # (read once, as it comes)
+        for text in ("<tool_call>\n<function=" + "x" * n, "<tool_call>" + "\n" * n,
+                     "<tool_call>\n<function=write>\n</function>" + " " * n,
+                     "<tool_call>\n<function=write>\n<parameter=" + "y" * n):
+            self.assertLess(took(text), 4 * value + 0.05, text[:40])
+
     def test_strings_stream_typed_values_come_whole(self) -> None:
         text = _call("write", content="z" * 60, mode=12345)
         _, evs = self._events(text, WRITE, 2)

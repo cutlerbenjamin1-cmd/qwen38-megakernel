@@ -707,11 +707,11 @@ Qwen3.8 thinks before it answers unless told not to. The controls, strongest fir
 
 | control | effect |
 |---|---|
-| `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given (a top-level `reasoning_effort` level replaces theirs: below); `enable_thinking` is `true`, `false` or `null` (another value, such as `"false"` or `0`, is a 400 naming the field: llama-server refuses a string, and the template would read either as thinking on without the effort's instruction) |
+| `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given (a top-level `reasoning_effort` level replaces theirs: below); `enable_thinking` is `true`, `false` or `null`; `null` counts as left out, so the controls below decide (llama-server hands it to the template, which reads it as thinking on without the effort's instruction); another value, such as `"false"` or `0`, is a 400 naming the field (llama-server refuses a string, and the template would read either like `null`) |
 | Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled` or absent: off |
 | `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | a level wins over `chat_template_kwargs`' `reasoning_effort`, as in llama-server v1.0.0; `none` turns thinking off (unless `chat_template_kwargs` turn it on), as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; `high` = `xhigh` under a template that refuses `high` and takes `xhigh` (Qwen's original template; checked once at load), with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one ([Chat template](#chat-template)) |
 | Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. `/think` and `/no_think` count as a word of their own, at the text's start or after whitespace (`please /think` switches; a path or URL ending in `src/think`, `./no_think` or `http://x/think` does not), with only whitespace after them. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them. A switch changes the start of the rendered prompt (the effort line), so that request re-reads the whole conversation |
-| `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others, and an `enable_thinking` that is not `true` / `false` / `null`, are refused at startup) |
+| `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others, and an `enable_thinking` that is not `true` / `false` / `null`, are refused at startup; `null` counts as left out) |
 | nothing | the template's default: Unsloth's Qwen3.8 template thinks, at `xhigh`, its highest effort (it knows `low`, `medium` and `xhigh`, and reads `high` as `xhigh`) |
 
 Where the thinking goes: `--reasoning-format` / a request's `reasoning_format` (llama-server's option, `auto` by
@@ -833,10 +833,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   backend, which resizes inside libmtmd, refuses such an image (400). Every image within the limit keeps llama.cpp's
   size and pixels.
 - **Reuse:** an image's placeholder tokens are all alike, so the reused prefix ends at the first image that is not the
-  same file (content hash) at the same place. Decoded and encoded images are cached (`--image-cache` [8] images between
-  requests, in at most `--image-cache-mb` [2048] MB: an encoded image holds its rows, 20 KB a token, 80 MB at 4,096
-  tokens; past either limit the least recently used one is freed; a request holds every image it references until it
-  ends, so it may use more).
+  same file (content hash) at the same place. Decoded and encoded images are cached (`--image-cache` [8; the launchers
+  32] images between requests, in at most `--image-cache-mb` [2048] MB: an encoded image holds its rows, 20 KB a token,
+  80 MB at 4,096 tokens; past either limit the least recently used one is freed; a request holds every image it
+  references until it ends, so it may use more).
 - **Encode time** (Ryzen 9 5900XT, 16 cores, BF16 mmproj, steady state): 0.51 s for a 448 x 448 image (196
   tokens), 0.78 s for 640 x 480 (300), 3.56 s for 1024 x 1024 (1,024). The first encode after the load costs ~0.5 s
   more, which the server absorbs with a warm-up encode at startup; a new image after the CPU has been idle takes
@@ -1252,9 +1252,10 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 - **What the connection limits are for:** they keep the process alive, they do not keep a port open to strangers usable.
   The API key is checked once the headers have arrived, so anyone who can reach the port can hold connections up to
   `MK_MAX_CONNECTIONS` until they time out, each with at most 64 KiB of headers.
-- **Refusals on the console:** a request refused before it runs (the gate's 400 / 401 / 403, the limits above, a
-  malformed request, an unknown route) is one log line, at most 20 a minute: past them one line says the rest are
-  counted, and the first refusal after the minute logs how many were not shown.
+- **Refusals on the console:** a refused request (the gate's 400 / 401 / 403, the limits above, a malformed request,
+  an unknown route, a route's 400 for a field or a conversion) is one log line, at most 20 a minute: past them one line
+  says the rest are counted, and the first refusal after the minute logs how many were not shown. A request's row in
+  the full-screen view still ends "refused" when its line is not shown.
 - **Why the pixel limit:** without it, a 446 KB PNG declaring 12000 x 12000 pixels took 39 s and
   0.9 GB of server memory (decode, then 4,096 tokens encoded); a 20000 x 20000 one asks stb_image for ~2.4 GB. For
   video, ffmpeg does not decode frames past the limit plus 8 Mpx (its `-max_pixels`; the slack covers its decoders' row

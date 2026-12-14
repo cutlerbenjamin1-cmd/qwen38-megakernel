@@ -50,7 +50,7 @@ BAT_CONFIG = [
     'if not defined MK_MMPROJ for %%M in ("%MK_MODEL%") do set "MK_MMPROJ=%%~dpMmmproj-BF16.gguf"',
     'set "VA="',
     r'if /i not "%MK_MMPROJ%"=="off" if exist "%MK_MMPROJ%" if exist "%HERE%\qwen38vision.dll" (',
-    'set VA=--mmproj "%MK_MMPROJ%"',
+    'set VA=--mmproj "%MK_MMPROJ%" --image-cache 32',
     'if defined VA if defined MK_IMAGE_MAX_TOKENS set VA=%VA% --image-max-tokens "%MK_IMAGE_MAX_TOKENS%"',
     'if defined VA if defined MK_VIDEO_FPS set VA=%VA% --video-fps "%MK_VIDEO_FPS%"',
     'if defined VA if defined MK_VIDEO_MAX_TOKENS set VA=%VA% --video-max-tokens "%MK_VIDEO_MAX_TOKENS%"',
@@ -188,11 +188,11 @@ class ServeShTests(Launcher, unittest.TestCase):
         mm = self.vision(lib=False)
         self.assertNotIn("--mmproj", self.start()[0])
         self.vision()
-        argv, _ = self.start()
-        self.assertEqual(argv[argv.index("--mmproj"):], ["--mmproj", mm])
+        argv, _ = self.start()  # (--image-cache: as many images as one request may carry, MK_MAX_IMAGES' 32)
+        self.assertEqual(argv[argv.index("--mmproj"):], ["--mmproj", mm, "--image-cache", "32"])
         argv, _ = self.start(MK_IMAGE_MAX_TOKENS="1024", MK_VIDEO_FPS="1", MK_VIDEO_MAX_TOKENS="512")
-        self.assertEqual(argv[argv.index("--mmproj"):], ["--mmproj", mm, "--image-max-tokens", "1024", "--video-fps", "1",
-                                                         "--video-max-tokens", "512"])
+        self.assertEqual(argv[argv.index("--mmproj"):], ["--mmproj", mm, "--image-cache", "32", "--image-max-tokens", "1024",
+                                                         "--video-fps", "1", "--video-max-tokens", "512"])
         self.assertNotIn("--mmproj", self.start(MK_MMPROJ="")[0])
         other = self.home / "other.gguf"
         other.write_bytes(b"GGUF")
@@ -290,10 +290,10 @@ class ServeBatTests(Launcher, unittest.TestCase):
         self.assertNotIn("--mmproj", self.start()[0])
         self.vision()
         argv, _ = self.start()
-        self.assertEqual(argv[argv.index("--mmproj"):], ["--mmproj", mm])
+        self.assertEqual(argv[argv.index("--mmproj"):], ["--mmproj", mm, "--image-cache", "32"])
         argv, _ = self.start(MK_IMAGE_MAX_TOKENS="1024", MK_VIDEO_FPS="1", MK_VIDEO_MAX_TOKENS="512")
-        self.assertEqual(argv[argv.index("--mmproj"):], ["--mmproj", mm, "--image-max-tokens", "1024", "--video-fps", "1",
-                                                         "--video-max-tokens", "512"])
+        self.assertEqual(argv[argv.index("--mmproj"):], ["--mmproj", mm, "--image-cache", "32", "--image-max-tokens", "1024",
+                                                         "--video-fps", "1", "--video-max-tokens", "512"])
         self.assertNotIn("--mmproj", self.start(MK_MMPROJ="off")[0])
 
     def test_a_number_that_is_not_one_is_refused(self) -> None:

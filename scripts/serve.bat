@@ -5,6 +5,8 @@ REM on when the mmproj file and qwen38vision.dll exist. Settings (environment):
 REM   MK_MODEL            the GGUF (default %USERPROFILE%\models\Qwen3.8-27B-UD-Q4_K_XL.gguf)
 REM   MK_MMPROJ           the vision projector (default: mmproj-BF16.gguf next to the model; MK_MMPROJ=off turns images off)
 REM   MK_IMAGE_MAX_TOKENS tokens per image (default: the mmproj's, 4096)
+REM   MK_IMAGE_CACHE_MB   host memory for the images kept between turns (default 2048: images on, up to 32 of them,
+REM                       20 KB a token once encoded, ~40 MB for a 1080p screenshot, 80 MB at 4096 tokens)
 REM   MK_VIDEO_FPS        video input (input_video parts, with the mmproj; needs ffmpeg: on PATH, MK_FFMPEG, or
 REM                       pip install imageio-ffmpeg): frames sampled per second (default 2, Qwen3-VL's)
 REM   MK_VIDEO_MAX_TOKENS tokens per video frame pair (default: the image limit); fewer fit longer clips
@@ -129,7 +131,7 @@ set "VS=off"
 set "VA="
 if /i not "%MK_MMPROJ%"=="off" if exist "%MK_MMPROJ%" if exist "%HERE%\qwen38vision.dll" (
     set "VS=on the CPU"
-    set VA=--mmproj "%MK_MMPROJ%"
+    set VA=--mmproj "%MK_MMPROJ%" --image-cache 32
 )
 if defined VA if defined MK_IMAGE_MAX_TOKENS set VA=%VA% --image-max-tokens "%MK_IMAGE_MAX_TOKENS%"
 if defined VA if defined MK_VIDEO_FPS set VA=%VA% --video-fps "%MK_VIDEO_FPS%"

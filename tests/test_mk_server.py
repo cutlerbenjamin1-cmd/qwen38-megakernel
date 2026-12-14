@@ -1832,7 +1832,7 @@ class PromptPastContextTests(_HttpCase):
             n = lengths[tok]
             return -2 ** 31 if n is None else -n if n > cap else n
         eng = object.__new__(self.mk.Engine)
-        eng.h, eng.n_vocab, eng._pieces = 1, len(lengths), {}
+        eng.h, eng.n_vocab, eng._pieces, eng.tok_flags, eng._controls, eng._longest = 1, len(lengths), {}, False, None, None
         eng.L = types.SimpleNamespace(mk_piece=mk_piece)
         self.assertEqual((eng.longest_piece(), eng._pieces), (300, {}))  # (no piece kept)
 
@@ -1853,6 +1853,56 @@ class EngineMarshalTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.mk = _load_mk_server()
+
+    def test_one_walk_of_the_vocabulary_gives_the_longest_piece_and_the_controls(self) -> None:
+        # (the load asks both: one mk_piece and one mk_token_attr call per id, in one pass, then neither again)
+        import ctypes
+        pieces = {0: b"a", 1: b"<|c1|>", 2: b"x" * 300, 3: b"<unk>", 4: b"", 5: b"<|c1|>"}
+        attrs = {1: 8, 3: 4 | 1, 4: 8, 5: 8, 6: -1}  # (control, unknown, control without text, a second <|c1|>, error)
+        calls = []
+
+        def mk_piece(h, tok, buf, cap):
+            calls.append(("piece", tok))
+            p = pieces.get(tok, b"ab")
+            if len(p) > cap:
+                return -len(p)
+            ctypes.memmove(buf, p, len(p))
+            return len(p)
+
+        def mk_token_attr(h, tok):
+            calls.append(("attr", tok))
+            return attrs.get(tok, 2)
+
+        class Lib(ctypes.CDLL):  # (a loaded library: the walk takes its exports by name, without argtypes)
+            def __init__(self):
+                self.mk_piece, self.mk_token_attr, self.raw = mk_piece, mk_token_attr, []
+
+            def __getitem__(self, name):
+                f = {"mk_piece": mk_piece, "mk_token_attr": mk_token_attr}[name]
+
+                def call(h, *a):
+                    self.raw.append((name, type(h).__name__, h.value, *a[:1], *a[2:]))
+                    return f(h, *a)
+                return call
+
+        want = (300, {"<|c1|>": 1, "<unk>": 3})
+        # (each id's piece and attribute, then piece() of a control token: its text)
+        walk = [c for t in range(8) for c in [("piece", t), ("attr", t)] + ([("piece", t)] if t in (1, 3, 4, 5) else [])]
+        for lib in (types.SimpleNamespace(mk_piece=mk_piece, mk_token_attr=mk_token_attr), Lib()):
+            calls.clear()
+            eng = object.__new__(self.mk.Engine)
+            eng.L, eng.h, eng.n_vocab, eng.tok_flags, eng._pieces = lib, 77, 8, True, {}
+            eng._controls = eng._longest = None
+            self.assertEqual((eng.longest_piece(), eng.controls()), want)
+            self.assertEqual(calls, walk)
+            self.assertEqual(eng._pieces, {1: b"<|c1|>", 3: b"<unk>", 4: b"", 5: b"<|c1|>"})
+            self.assertEqual((eng.longest_piece(), eng.controls(), calls), (*want, walk))  # (read once)
+        self.assertEqual(lib.raw[:2], [("mk_piece", "c_void_p", 77, 0, 256), ("mk_token_attr", "c_void_p", 77, 0)])
+        self.assertEqual(len(lib.raw), 16)
+        eng = object.__new__(self.mk.Engine)  # (a library without token attributes: no controls, the same longest)
+        eng.L, eng.h, eng.n_vocab, eng.tok_flags, eng._pieces = Lib(), 77, 8, False, {}
+        eng._controls = eng._longest = None
+        self.assertEqual((eng.controls(), eng.longest_piece(), eng._pieces), ({}, 300, {}))
 
     def test_c_ints_and_ints(self) -> None:
         import ctypes
@@ -2080,7 +2130,7 @@ class ChatTemplateOptionTests(_HttpCase):
     def test_enable_thinking_is_true_false_or_null(self) -> None:
         """chat_template_kwargs' enable_thinking of another type ("false", 0, ...: Qwen3.8's template would think without
         the effort's instruction) is a 400 naming the field on every route that renders, and in --chat-template-kwargs /
-        MK_CHAT_TEMPLATE_KWARGS a startup error; null reaches the template as it is, as in llama-server v1.0.0"""
+        MK_CHAT_TEMPLATE_KWARGS a startup error; null is the key left out, so what lies under it decides"""
         srv, http_ = self._server(self.UNSLOTH)
         user = [{"role": "user", "content": "hi"}]
         for v in ("false", "true", 0, 1, 0.5, [], {}):
@@ -2100,20 +2150,37 @@ class ChatTemplateOptionTests(_HttpCase):
         for v, think in ((True, True), (False, False)):
             status, o = prompt({"enable_thinking": v})
             self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, think), v)
-        status, o = prompt({"enable_thinking": None})
-        self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, True))
-        self.assertNotIn("Reasoning effort is set to", o["prompt"])  # (the template's own reading of null)
+        absent = prompt({})
+        self.assertEqual(prompt({"enable_thinking": None}), absent)  # (not the template's own reading of null)
+        self.assertIn("Reasoning effort is set to", absent[1]["prompt"])
         status, o = self._post(http_, "/v1/chat/completions", {"messages": user, "max_tokens": 5,
                                                                 "chat_template_kwargs": {"enable_thinking": None}})
         self.assertEqual(status, 200, o)
+        null = {"chat_template_kwargs": {"enable_thinking": None}}
+        off = prompt({"enable_thinking": False})[1]["prompt"]
+        no_think = [{"role": "user", "content": "hi /no_think"}]
+        for body in ({"messages": user, "reasoning_effort": "none", **null}, {"messages": no_think, **null}):
+            status, o = self._post(http_, "/apply-template", body)
+            self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, False), body)
+        srv.args.chat_template_kwargs = {"enable_thinking": False}  # (as main leaves --chat-template-kwargs)
+        self.assertEqual(self._post(http_, "/apply-template", {"messages": user, **null}), (200, {"prompt": off}))
+        srv.args.chat_template_kwargs = None
+        def count(body):
+            return self._post(http_, "/v1/messages/count_tokens", {"model": "m", "messages": user, **body})
+        on = {"thinking": {"type": "enabled"}}
+        self.assertEqual(count({**on, **null}), count(on))  # (Anthropic's thinking decides, with its effort line)
+        self.assertEqual(count(null), count({}))
+        self.assertNotEqual(count(on), count({}))
         for v in ('"false"', "0", "[]"):
             code, err, _ = self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)
             self.assertEqual(code, 2, v)
             self.assertIn("--chat-template-kwargs: enable_thinking must be true, false or null, not a", err)
             with mock.patch.dict(os.environ, {"MK_CHAT_TEMPLATE_KWARGS": '{"enable_thinking": %s}' % v}):
                 self.assertEqual(self._main()[0], 2, v)
-        for v in ("false", "null"):
-            self.assertEqual(self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)[0], None, v)
+        for v, used in (("false", '{"enable_thinking": false}'), ("null", "{}")):
+            with mock.patch.object(self.mk, "log") as log:
+                self.assertEqual(self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)[0], None, v)
+            self.assertIn(mock.call(f"chat template kwargs: {used} (under each request's)"), log.call_args_list)
 
     def test_the_gguf_template_as_a_file_renders_byte_identical_prompts(self) -> None:
         """the GGUF's own template given as a file (written with CRLF line ends, as an extraction on Windows writes it):

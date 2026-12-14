@@ -201,7 +201,7 @@ class Engine:
             L.mk_tokenize2.restype = ctypes.c_int
             L.mk_tokenize2.argtypes = [vp, cp, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ctypes.c_int]
             L.mk_token_attr.restype, L.mk_token_attr.argtypes = ctypes.c_int, [vp, ctypes.c_int]
-        self._controls = None
+        self._controls = self._longest = None  # (_walk_vocab, once)
         self.build = None
         if hasattr(L, "mk_build_info"):
             L.mk_build_info.restype, L.mk_build_info.argtypes = ctypes.c_char_p, []
@@ -279,19 +279,32 @@ class Engine:
 
     def controls(self):
         """{text: id} of the vocabulary's control (and unknown) tokens: the ones whose text tokenize(special=False) keeps
-        as text (user-defined ones such as <think> are tokens either way); {} without mk_token_attr. Read once (one call
-        per token id, ~0.1 s)."""
+        as text (user-defined ones such as <think> are tokens either way); {} without mk_token_attr. Read once, with
+        longest_piece (_walk_vocab)."""
         if self._controls is None:
-            self._controls = {}
-            if self.tok_flags:
-                attr = self.L.mk_token_attr
-                for t in range(self.n_vocab):
-                    a = attr(self.h, t)
-                    if a > 0 and a & 0x9:  # (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)
-                        text = self.piece(t).decode(errors="replace")
-                        if text:
-                            self._controls.setdefault(text, t)
+            self._walk_vocab()
         return self._controls
+
+    def _walk_vocab(self):
+        """one pass over the vocabulary for longest_piece and controls: a mk_piece call per token id and, with
+        mk_token_attr, an attribute call (248,320 ids); a control token's text through piece()"""
+        L, buf, most, controls = self.L, ctypes.create_string_buffer(256), 0, {}
+        # (a loaded library's exports as function objects without argtypes, the handle as a c_void_p, the ids and sizes
+        # as C ints: the same calls without ctypes converting each argument, ~0.3 us of the ~0.7 a call costs)
+        lean = isinstance(L, ctypes.CDLL)
+        piece = L["mk_piece"] if lean else L.mk_piece
+        attr = (L["mk_token_attr"] if lean else L.mk_token_attr) if self.tok_flags else None
+        h = ctypes.c_void_p(self.h) if lean else self.h
+        for t in range(self.n_vocab):
+            n = piece(h, t, buf, 256)
+            most = max(most, -n if -2 ** 31 < n < 0 else n)  # (-size: longer than the buffer; INT_MIN: an error)
+            if attr is not None:
+                a = attr(h, t)
+                if a > 0 and a & 0x9:  # (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)
+                    text = self.piece(t).decode(errors="replace")
+                    if text:
+                        controls.setdefault(text, t)
+        self._longest, self._controls = most, controls
 
     def piece(self, tok):
         p = self._pieces.get(tok)
@@ -308,13 +321,11 @@ class Engine:
 
     def longest_piece(self):
         """the byte length of the vocabulary's longest token piece, as piece() gives it (a control token's text too): the
-        most text a token of tokenize() stands for. 0 without mk_n_vocab. One call per token id (a 152k vocabulary:
-        ~0.17 s), no piece kept."""
-        buf, most = ctypes.create_string_buffer(256), 0
-        for t in range(self.n_vocab):
-            n = self.L.mk_piece(self.h, t, buf, 256)
-            most = max(most, -n if -2 ** 31 < n < 0 else n)  # (-size: longer than the buffer; INT_MIN: an error)
-        return most
+        most text a token of tokenize() stands for. 0 without mk_n_vocab. Read once, with controls (_walk_vocab); no
+        piece kept but the control tokens'."""
+        if self._longest is None:
+            self._walk_vocab()
+        return self._longest
 
     def is_eog(self, tok):
         return bool(self.L.mk_is_eog(self.h, tok))

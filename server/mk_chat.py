@@ -188,10 +188,9 @@ def normalize_messages(messages, media=None, notes=None, marker=MEDIA_MARKER):
 # A call counts only with both closing tags: one cut by max_tokens (or left open) is not a call. A value runs to the next
 # </parameter> (as llama.cpp's parser reads it), so it may contain any other markup, <tool_call> included.
 TOOL_OPEN = "<tool_call>"
-TOOL_HEAD_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>")
-TOOL_END_RE = re.compile(r"</function>\s*</tool_call>")
-PARAM_HEAD_RE = re.compile(r"<parameter=([^>\n]+)>")
-TAG_NAME_RE = re.compile(r"[^>\n]*")  # (a name that may still be completing: nothing that ends it yet)
+# the tags around a call, read a piece at a time (ToolCallParser): <tool_call>\s*<function=NAME>, <parameter=NAME>,
+# </function>\s*</tool_call>, NAME one or more characters up to the first > (a newline first: not a tag)
+NAME_END_RE = re.compile(r"[>\n]")
 SPACE_RE = re.compile(r"\s*")
 
 # A parameter's value is typed by the JSON types its schema allows, as llama.cpp's qwen3-coder parser types it
@@ -352,6 +351,10 @@ class ToolCallParser:
         # the end, or a new <tool_call> before their closing tags
         self.broken = 0
         self.cur = None  # the call being read
+        # how far a tag that may still be completing was read, so that the next piece scans only its new text: at a
+        # <tool_call> (head), (the end of the blanks after it so far, the end of the function name so far or 0); in a
+        # call (between), (where the tag starts, the tag, the end of its name or of the blanks after it so far)
+        self.head = self.wait = None
 
     def feed(self, text, final=False):
         """the stream events of text (all of them by the final call)"""
@@ -394,73 +397,87 @@ class ToolCallParser:
         if i < 0:
             self.pos = max(self.pos, len(self.text) - len(TOOL_OPEN) + 1)
             return False
-        self.start, self.pos, self.state = i, i, "head"
+        self.start, self.pos, self.state, self.head = i, i, "head", (i + len(TOOL_OPEN), 0)
         return True
 
     def _head(self, final, out):
-        t = self.text
-        m = TOOL_HEAD_RE.match(t, self.start)
-        if m is None:
-            j = SPACE_RE.match(t, self.start + len(TOOL_OPEN)).end()
-            if not final and ("<function=".startswith(t[j:]) if len(t) - j < 10 else
-                              t.startswith("<function=", j) and TAG_NAME_RE.fullmatch(t, j + 10)):
-                return False  # (it may still become a call)
+        """at a <tool_call>: a call when blanks and <function=NAME> follow"""
+        t, (j, k) = self.text, self.head
+        j = SPACE_RE.match(t, j).end()
+        name = None
+        if t.startswith("<function=", j):
+            e = NAME_END_RE.search(t, max(k, j + 10))
+            if e is None:
+                if not final:
+                    self.head = (j, len(t))
+                    return False  # (it may still become a call)
+            elif e.group() == ">" and e.start() > j + 10:
+                name, end = t[j + 10:e.start()].strip(), e.end()
+        elif not final and len(t) - j < 10 and "<function=".startswith(t[j:]):
+            self.head = (j, 0)
+            return False  # (it may still become a call)
+        self.head = None
+        if name is None:
             self.pos, self.state = self.start + len(TOOL_OPEN), "seek"  # (not a call)
             return True
-        name = m.group(1).strip()
         self.cur = c = {"start": self.start, "name": name, "id": "call_" + uuid.uuid4().hex[:24], "args": {}, "n": 0,
                         "index": None, "carried": not (self.one and self.calls)}
         if self.events and c["carried"]:
             c["index"], self.started = self.started, self.started + 1
             out.append(("start", c["index"], c["id"], name))
-        self.pos, self.state = m.end(), "between"
+        self.pos, self.state = end, "between"
         return True
 
     def _between(self, final, out):
         """after the function name or a parameter: the next parameter or the closing tags (other text is skipped, a new
         <tool_call> makes this one not a call)"""
-        t, c = self.text, self.cur
-        hits = [(j, tag) for tag in ("<parameter=", "</function>", TOOL_OPEN) for j in (t.find(tag, self.pos),) if j >= 0]
-        if not hits:
-            if final:
-                return self._drop()  # (left open)
-            self.pos = max(self.pos, len(t) - 10)
-            return False
-        j, tag = min(hits)
+        t, c, w = self.text, self.cur, self.wait
+        if w is not None and w[0] == self.pos:  # (the tag the last piece waited at: still the nearest)
+            j, tag, k = w
+        else:
+            hits = [(j, tag) for tag in ("<parameter=", "</function>", TOOL_OPEN)
+                    for j in (t.find(tag, self.pos),) if j >= 0]
+            if not hits:
+                if final:
+                    return self._drop()  # (left open)
+                self.pos = max(self.pos, len(t) - 10)
+                return False
+            (j, tag), k = min(hits), None
+        self.wait = None
         if tag == TOOL_OPEN:  # (a new call before this one's closing tags: this one was left open)
             self._drop()
             self.pos, self.state = j, "seek"
             return True
-        if tag == "</function>":
-            m = TOOL_END_RE.match(t, j)
-            if m is not None:
+        if tag == "</function>":  # (</function>, blanks, </tool_call>: the call's end)
+            k = SPACE_RE.match(t, j + 11 if k is None else k).end()
+            if t.startswith("</tool_call>", k):
+                end = k + len("</tool_call>")
                 self._arg("}" if c["n"] else "{}", out)
                 self.calls.append({"id": c["id"], "type": "function", "function": {
                     "name": c["name"], "arguments": json.dumps(c["args"], ensure_ascii=False)}})
-                self.spans.append((c["start"], m.end()))
-                self.cur, self.end, self.pos, self.state = None, m.end(), m.end(), "seek"
+                self.spans.append((c["start"], end))
+                self.cur, self.end, self.pos, self.state = None, end, end, "seek"
                 return True
-            k = SPACE_RE.match(t, j + 11).end()
             if not final and len(t) - k < 12 and "</tool_call>".startswith(t[k:]):
-                self.pos = j
+                self.pos, self.wait = j, (j, tag, k)
                 return False
             self.pos = j + 11
             return True
-        m = PARAM_HEAD_RE.match(t, j)
-        if m is None:
-            if not final and TAG_NAME_RE.fullmatch(t, j + 11):
-                self.pos = j
+        e = NAME_END_RE.search(t, j + 11 if k is None else k)  # (<parameter=NAME>)
+        if e is None or e.group() != ">" or e.start() == j + 11:
+            if e is None and not final:  # (a name that may still be completing)
+                self.pos, self.wait = j, (j, tag, len(t))
                 return False
             self.pos = j + 11
             return True
-        vs = m.end()
+        vs = e.end()
         if vs == len(t):  # (a newline right after the tag is not part of the value)
             if final:
                 return self._drop()
-            self.pos = j
+            self.pos, self.wait = j, (j, tag, e.start())
             return False
         vs += t[vs] == "\n"
-        key = m.group(1).strip()
+        key = t[j + 11:e.start()].strip()
         types = self.types.get((c["name"], key))
         if types is None:
             props, root = self.schemas.get(c["name"], ({}, None))

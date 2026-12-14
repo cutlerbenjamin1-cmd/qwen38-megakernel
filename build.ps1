@@ -65,13 +65,18 @@ function Run([string] $exe, [string[]] $a, [string] $errFile = "") {
     $eap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        # with errFile: stdout and stderr both to the file (nvcc reports compile errors on stdout, ptxas -v on stderr)
-        if ($errFile) { & $exe @a *> $errFile } else { & $exe @a }
+        # with errFile: stdout and stderr both to the file (nvcc reports compile errors on stdout, ptxas -v on stderr), as
+        # UTF-8 without a BOM like make's (Windows PowerShell's *> writes UTF-16), a line as it arrives
+        if ($errFile) {
+            $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($errFile)
+            $w = New-Object System.IO.StreamWriter($path, $false, (New-Object System.Text.UTF8Encoding($false)))
+            try { & $exe @a 2>&1 | ForEach-Object { $w.WriteLine("$_") } } finally { $w.Close() }
+        } else { & $exe @a }
     } finally {
         $ErrorActionPreference = $eap
     }
     if ($LASTEXITCODE -ne 0) {
-        if ($errFile) { Get-Content $errFile | Where-Object { $_ -match "error" } | Select-Object -First 20 }
+        if ($errFile) { Get-Content -Encoding UTF8 $errFile | Where-Object { $_ -match "error" } | Select-Object -First 20 }
         throw "$exe failed ($LASTEXITCODE)$(if ($errFile) { ", see $errFile" })"
     }
 }
@@ -106,8 +111,10 @@ Set-Content -Encoding ascii "build_win\exe.manifest" @(
 $exeManifest = @("/MANIFEST:EMBED", "/MANIFESTINPUT:build_win\exe.manifest")
 if (& $want "engine") {
     Run "cl.exe" ($cl + @("/c", "compat_win32.cpp", "/Fobuild_win\compat_win32.obj"))
+    # (-Xcudafe: no #177 / #550 unused-local warnings, which the front end in MSVC mode prints per template instance, a
+    # thousand lines the Linux build does not have; diagnostics only, the same machine code)
     $nvBase = @("-O3", "-std=c++17") + $nvArch + @("-Xptxas", "-dlcm=cg", "-Xptxas", "-v", "-Xcompiler", $hostFlags) + $trim +
-              ($MkFlags -split "\s+" | Where-Object { $_ }) + $llInc
+              @("-Xcudafe", "--diag_suppress=177,550") + ($MkFlags -split "\s+" | Where-Object { $_ }) + $llInc
     # an object is rebuilt unless it is newer than its sources (the Makefile's lists) and was built with these flags: a
     # change on the host side does not redo the device TU's 20-minute compile
     function Build-Cu([string] $src, [string[]] $deps, [string] $log) {
