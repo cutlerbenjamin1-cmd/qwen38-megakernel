@@ -428,7 +428,7 @@ def make_handler(srv):
                     srv.count(requests_bad=1)
                     how = "refused"
                     if self.head_sent:  # (a stream's status and part of its body are out: no second response in it)
-                        log(f"#{rid} 400 after the stream started: {one_line(e)}; closing the connection")
+                        self.refused(f"#{rid} 400 after the stream started: {one_line(e)}; closing the connection")
                         self.close_connection = True
                     else:
                         self._bad(e, anth, rid)
@@ -458,9 +458,9 @@ def make_handler(srv):
             """answers with an error (OpenAI / llama-server's shape with its code, Anthropic's, or with anthropic
             "responses" the OpenAI API's: code a string or null); a 4xx is also logged (a 5xx was logged with its
             exception). kind: the type instead of the code's; extra: more fields"""
-            if code < 500:  # (the message can hold a client's text: on one line, cut; without a request id, a refusal)
+            if code < 500:  # (the message can hold a client's text: on one line, cut; a refusal's line, rate-limited)
                 if rid:
-                    log(f"#{rid} {code}: {one_line(message)}")
+                    self.refused(f"#{rid} {code}: {one_line(message)}")
                 else:
                     path = one_line(self.path.split("?")[0], 200)
                     self.refused(f"{self.command} {path} -> {code}: {one_line(message)}")

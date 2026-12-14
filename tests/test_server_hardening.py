@@ -1444,12 +1444,24 @@ class ConsoleInputTests(_GateCase):
             lines = err.getvalue().splitlines()
             self.assertTrue(lines[-2].endswith("7 more refused requests not shown (over 5 in 1.0 s)"), lines[-2:])
             self.assertIn("-> 403", lines[-1])
-            # a request's own 400 (it has a request number) is not a refusal: always logged
-            for _ in range(6):
-                st, _, _ = self.ask(http_, "POST", "/v1/chat/completions", [("Host", "127.0.0.1"), ("x-api-key", "k")],
-                                    json.dumps({"messages": "no"}).encode())
-                self.assertEqual(st, 400)
-        self.assertEqual(sum(" 400: messages" in ln for ln in err.getvalue().splitlines()), 6)
+        self.assertEqual(srv.eng.calls, [])
+
+    def test_a_requests_400_shares_the_refusals_rate(self) -> None:
+        # (a client looping a bad field gets a request number and a 400 line each time: the same flood; the request's
+        # row in the full-screen view still ends "refused" when its line is not shown)
+        srv, http_ = self.gated(api_key="k")
+        err, con = io.StringIO(), self.mk.Console()
+        h = [("Host", "127.0.0.1"), ("x-api-key", "k")]
+        bad = [("/v1/chat/completions", {"messages": "no"}), ("/v1/messages", {"max_tokens": 4, "messages": "no"})]
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", con), \
+                mock.patch.object(con, "event", wraps=con.event) as ev, \
+                mock.patch.object(self.mk, "REFUSAL_LINES", 5), mock.patch.object(self.mk, "REFUSAL_WINDOW_S", 600.0):
+            for path, body in bad * 4:  # (the chat route's 400 under the engine's turn; Anthropic's before it)
+                self.assertEqual(self.ask(http_, "POST", path, h, json.dumps(body).encode())[0], 400)
+        lines = err.getvalue().splitlines()
+        self.assertEqual(sum(re.search(r" #\d+ 400: messages", ln) is not None for ln in lines), 5, lines)
+        self.assertEqual(sum("counted, not shown" in ln for ln in lines), 1, lines)
+        self.assertEqual([c.kwargs["how"] for c in ev.call_args_list if c.args[0] == "end"], ["refused"] * 8)
         self.assertEqual(srv.eng.calls, [])
 
     def test_warnings_from_requests_stay_bounded(self) -> None:
