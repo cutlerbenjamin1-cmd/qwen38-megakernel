@@ -198,31 +198,40 @@ class PowerShellBuildLog(unittest.TestCase):
         values = re.findall(r'"-X(\w+)", ("[^"]*"|\$\w+)', m[1])
         self.assertEqual([v for tool, v in values if tool != "compiler" and "," in v], [], values)
 
-    def test_the_log_is_written_as_utf8_without_a_bom(self):
+    def run_function(self):
         run = re.search(r"(?ms)^function Run\(.*?^}\r?$", self.read())
         self.assertIsNotNone(run, "build.ps1: no Run function")
-        self.assertNotRegex(run[0], r"@a \*>")  # (Windows PowerShell 5.1 writes a redirected stream as UTF-16)
-        self.assertIn("New-Object System.Text.UTF8Encoding($false)", run[0])
-        ps = shutil.which("powershell") if os.name == "nt" else None
-        if not ps:
-            self.skipTest("the Run function itself: needs native Windows' PowerShell")
-        with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, "fake.cmd"), "w", newline="\r\n") as f:
-                f.write("@echo off\necho ptxas info    : Compiling entry function 'mk_cycle'\n"
-                        "echo ptxas info    : Used 128 registers, 0 bytes spill stores 1>&2\nexit /b %1\n")
-            with open(os.path.join(d, "check.ps1"), "w", encoding="utf-8") as f:
-                f.write(run[0] + "\nSet-Location $args[0]\nRun (Join-Path $args[0] 'fake.cmd') @('0') 'ptxas.log'\n"
-                        "try { Run (Join-Path $args[0] 'fake.cmd') @('3') 'bad.log'; 'no throw' } catch { 'threw' }\n")
-            r = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(d, "check.ps1"), d],
-                               capture_output=True, text=True, timeout=120)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertEqual(r.stdout.splitlines()[-1], "threw", r.stdout)  # (a failing exit code still stops the build)
-            with open(os.path.join(d, "ptxas.log"), "rb") as f:
-                log = f.read()
-        self.assertFalse(log.startswith((b"\xef\xbb\xbf", b"\xff\xfe")), log[:4])
-        self.assertEqual([ln.rstrip() for ln in log.decode("utf-8").splitlines()],
-                         ["ptxas info    : Compiling entry function 'mk_cycle'",
-                          "ptxas info    : Used 128 registers, 0 bytes spill stores"])
+        return run[0]
+
+    def test_the_log_is_written_as_utf8_without_a_bom(self):
+        run = self.run_function()
+        self.assertNotRegex(run, r"@a \*>")  # (Windows PowerShell 5.1 writes a redirected stream as UTF-16)
+        self.assertIn("New-Object System.Text.UTF8Encoding($false)", run)
+
+    # (defined on native Windows only: the Linux CI job fails on any skip, and the Windows job runs it)
+    if os.name == "nt":
+        def test_the_run_function_writes_the_log_as_utf8_on_windows_powershell(self):
+            run = self.run_function()
+            ps = shutil.which("powershell")
+            if not ps:
+                self.skipTest("the Run function itself: needs Windows PowerShell")
+            with tempfile.TemporaryDirectory() as d:
+                with open(os.path.join(d, "fake.cmd"), "w", newline="\r\n") as f:
+                    f.write("@echo off\necho ptxas info    : Compiling entry function 'mk_cycle'\n"
+                            "echo ptxas info    : Used 128 registers, 0 bytes spill stores 1>&2\nexit /b %1\n")
+                with open(os.path.join(d, "check.ps1"), "w", encoding="utf-8") as f:
+                    f.write(run + "\nSet-Location $args[0]\nRun (Join-Path $args[0] 'fake.cmd') @('0') 'ptxas.log'\n"
+                            "try { Run (Join-Path $args[0] 'fake.cmd') @('3') 'bad.log'; 'no throw' } catch { 'threw' }\n")
+                r = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(d, "check.ps1"), d],
+                                   capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(r.stdout.splitlines()[-1], "threw", r.stdout)  # (a failing exit code still stops the build)
+                with open(os.path.join(d, "ptxas.log"), "rb") as f:
+                    log = f.read()
+            self.assertFalse(log.startswith((b"\xef\xbb\xbf", b"\xff\xfe")), log[:4])
+            self.assertEqual([ln.rstrip() for ln in log.decode("utf-8").splitlines()],
+                             ["ptxas info    : Compiling entry function 'mk_cycle'",
+                              "ptxas info    : Used 128 registers, 0 bytes spill stores"])
 
 
 @unittest.skipUnless(BASH and shutil.which("sed"), "needs a POSIX shell and sed (not native Windows)")
