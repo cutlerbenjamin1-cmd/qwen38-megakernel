@@ -303,7 +303,7 @@ class StateFileRoundTrip(unittest.TestCase):
         self.assertEqual(self.out["side_rings"], "1", self.log)
 
     def test_a_load_notes_the_rows_it_writes(self):
-        # (a parked conversation's or the shadow's rows there no longer match the device: park / unpark copy them)
+        # (a parked conversation's or the shadow's rows there differ from the device's then: park / unpark copy them)
         self.assertEqual(self.out["noted"], "0 7", self.log)
 
     def test_a_damaged_payload_is_a_miss_before_any_copy(self):

@@ -1014,7 +1014,7 @@ struct MKEngine::Impl {
     // the engine's KV rows a .. b - 1 are about to be written (every launch, prefill run, state file load and store
     // restore notes them first); kv_fold adds the hull of the notes since the last fold to the gap of the shadow and of
     // every parked entry whose rows it reaches. MK_KV_EMU / MK_TEST_NAN builds write rows they do not note: every fold
-    // there marks every row (today's full copies).
+    // there marks every row (every park and unpark copies all of them).
     static constexpr bool KV_TRACK = !MK_KV_EMU && !MK_TEST_NAN;
     static constexpr size_t PARK_RANGES = 8; // most KV ranges of an entry built over the shadow (else a fresh copy)
     Parked shadow;

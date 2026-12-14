@@ -1,7 +1,7 @@
 """Parked conversations without a GPU: host_store.cu's park / unpark / side request paths, cut out of the source into a
 small library (a C++ compiler on PATH) over "device" buffers in host memory (the CUDA copies are memcpy). A park of the
 conversation an unpark brought back copies only the KV rows written since (the shadow), an unpark only the rows of its
-entry the device no longer holds (kv_note / kv_fold), and every entry still restores exactly the bytes a full copy
+entry the device does not hold (kv_note / kv_fold), and every entry still restores exactly the bytes a full copy
 gives: through random sequences of writes, rewinds, checkpoints, parks, unparks, drops, side requests and budget cuts, for
 q8 and fp16 KV, window rings, checkpoints with rings, device checkpoints and small store chunks. A write the engine did not
 note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row."""
