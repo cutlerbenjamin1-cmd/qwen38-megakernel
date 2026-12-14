@@ -355,7 +355,7 @@ struct MKEngine::Impl {
     // MK_MEMLOG=1: device memory accounting. Each mark prints the bytes dalloc'd since the previous mark
     // and the drop of cudaMemGetInfo's free memory over the same span (the difference is allocation
     // granularity, module code, local memory or another process).
-    const bool memlog = getenv("MK_MEMLOG") != nullptr;
+    const bool memlog = mkenv::env_int("MK_MEMLOG", 0) != 0;
     size_t alloc_bytes = 0, mark_alloc = 0, mark_free = 0;
     long launches_seen = 0, pf_runs_seen = 0;
     void mem_mark(const char * tag);
@@ -367,6 +367,7 @@ struct MKEngine::Impl {
 
     size_t wbytes = 0;
     bool profiling = false;
+    bool prof_seq = false; // MK_PROFILE_SEQ (with MK_PROFILE, read with it)
     std::vector<double> ph_ns = std::vector<double>(PH_COUNT, 0.0);
     std::vector<long> ph_n = std::vector<long>(PH_COUNT, 0);
     double launch_ns = 0;
@@ -397,6 +398,7 @@ struct MKEngine::Impl {
     // MK_POISON_SKIP=i,j,..: allocations number i, j zero-filled instead (bisecting); MK_POISON_LOG=1 lists every one.
     static constexpr int DA_INIT0 = 2; // dalloc fill: zeros that are the buffer's initial value (kept under MK_POISON)
     bool poison = false;               // (read on the first dalloc)
+    bool poison_log = false;           // MK_POISON_LOG (with MK_POISON, read with it)
     std::vector<long> poison_skip;
     long n_dalloc = 0;
     template <class T> T * dalloc(size_t n, int zero = 1) {
@@ -405,6 +407,7 @@ struct MKEngine::Impl {
             pool_init = true;
             poison = mkenv::env_int("MK_POISON", 0) != 0;
             if (poison) {
+                poison_log = mkenv::env_int("MK_POISON_LOG", 0) != 0;
                 for (const char * s = getenv("MK_POISON_SKIP"); s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : "") {
                     const char * c = strchr(s, ',');
                     const std::string item = c ? std::string(s, c) : std::string(s);
@@ -440,7 +443,7 @@ struct MKEngine::Impl {
             const bool skip = zero == DA_INIT0 || std::find(poison_skip.begin(), poison_skip.end(), n_dalloc) != poison_skip.end();
             CK(cudaMemset(p, skip ? 0 : 0xff, n * sizeof(T) + 16));
             CK(cudaStreamSynchronize(0)); // (before an upload on another stream writes the buffer)
-            if (getenv("MK_POISON_LOG")) fprintf(stderr, "[mk-poison] #%ld %zu bytes%s\n", n_dalloc, n * sizeof(T), skip ? " zeroed" : "");
+            if (poison_log) fprintf(stderr, "[mk-poison] #%ld %zu bytes%s\n", n_dalloc, n * sizeof(T), skip ? " zeroed" : "");
         } else if (zero) {
             CK(cudaMemset(p, 0, n * sizeof(T) + 16));
         }
@@ -500,8 +503,9 @@ struct MKEngine::Impl {
     // The GGUF tensor `name`, its bytes read in (Prefetch, MK_LOAD_IO)
     std::unique_ptr<Prefetch> pfx, pfx_mtp;
     const gguf::Tensor & tget(const std::string & name);
-    // the MTP block's re-quantisation of one tensor's rows to Q4_K (rs_to bytes per row into out)
-    static void requant_q4k(const gguf::Tensor & t, uint8_t * out);
+    // the MTP block's re-quantisation of one tensor's rows to Q4_K (rs_to bytes per row into out; max_threads: as
+    // parallel_rows)
+    static void requant_q4k(const gguf::Tensor & t, uint8_t * out, int max_threads = 0);
     static bool requant_type(uint32_t t) {
         return t == gguf::Q5_K || t == gguf::Q6_K || t == gguf::Q8_0 || t == gguf::Q4_0 || t == gguf::IQ4_NL;
     }
@@ -517,6 +521,8 @@ struct MKEngine::Impl {
     std::vector<int> rq_dq4_ids;
     std::vector<uint8_t> rq_dq4;
     double rq_dq4_s = 0;
+    // the thread's rows run on at most this many threads of its own: the RowPool stays the repacks' (the critical path)
+    static constexpr int RQ_THREADS = 4;
     struct Joiner {
         std::thread t;
         ~Joiner() {
@@ -527,7 +533,7 @@ struct MKEngine::Impl {
     void rq_start(const std::vector<int> & dq4_ids);
     // MK_DRAFT_Q4's copy: row r = row ids[r] of the lm_head tensor t, dequantised and re-quantised to Q4_K (DQ4_RB bytes
     // per row into out)
-    static void dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out);
+    static void dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out, int max_threads = 0);
 
     Src want(const std::string & name, int to = -1);
 
@@ -779,11 +785,13 @@ struct MKEngine::Impl {
     // ntok > 0: launch it if the pair has an instantiation; ntok = 0: only whether it has one
     bool glu_mix(const Mat & g, const Mat & u, int ntok);
 
-    // MK_PF_PROFILE=1: per-category GPU time of the batched prefill (events around each launch)
-    struct PfEv { const char * cat; cudaEvent_t a, b; };
+    // MK_PF_PROFILE=1: per-category GPU time of the batched prefill (events around each launch, and the launch's rows)
+    struct PfEv { const char * cat; cudaEvent_t a, b; int rows; };
     std::vector<PfEv> pf_ev;
-    bool pf_prof = getenv("MK_PF_PROFILE") != nullptr;
-    bool pf_prof2 = pf_prof && getenv("MK_PF_PROFILE")[0] == '2'; // (read once: the process may change its environment)
+    int pf_rows = 0; // the prefill chunk's rows (pf_run): what pf_time records unless told otherwise
+    int pf_prof_lvl = mkenv::env_int("MK_PF_PROFILE", 0); // (read once: the process may change its environment)
+    bool pf_prof = pf_prof_lvl != 0;
+    bool pf_prof2 = pf_prof_lvl == 2;
     // MK_K8 bit 1 (read at init): pk_ab2 on pf_s2 (after pf_e0 = the layer's pk_norm_quant1; pk_dn_prep_t waits for
     // pf_e1 = pk_ab2)
     bool k8_ab = false;
@@ -792,7 +800,7 @@ struct MKEngine::Impl {
     // pk_norm_quant1 / pk_dn_prep_t over the chunk's T rows
     void pf_norm_quant(const float * src, const float * w, int T);
     void pf_dn_prep(int T, int n, int dl, const LayerW & W);
-    template <class F> void pf_time(const char * cat, F f) {
+    template <class F> void pf_time(const char * cat, F f, int rows = -1) {
         if (!pf_prof) { f(); return; }
         // MK_PF_PROFILE=2: idempotent kernels are timed alone (5 repeats, min)
         static const char * idem[] = {"attn_prep", "attn_out", "dn_out", "norm_quant", "dn_ab", "attn", "embed", "gemm_ffn_gu", "gemm_ffn_gum", "gemm_ffn_gu2", "gemm_dn_in", "gemm_attn_q", "gemm_attn_kv"};
@@ -816,7 +824,7 @@ struct MKEngine::Impl {
             pf_iso[cat] += best;
             return;
         }
-        PfEv e{cat, nullptr, nullptr};
+        PfEv e{cat, nullptr, nullptr, rows < 0 ? pf_rows : rows};
         CK(cudaEventCreate(&e.a));
         CK(cudaEventCreate(&e.b));
         CK(cudaEventRecord(e.a));
@@ -1030,7 +1038,32 @@ struct MKEngine::Impl {
     };
     std::vector<Lane> lanes;
     int live = -1;          // the lane whose state the Impl's members hold (-1: the engine's own sequence)
-    int live_view = 0;      // cView: view_full(live), or 0
+    int live_view = 0;      // cView: view_full(live), or 0 (also with a lane live that lane_in(k, false) brought in)
+    // the live sequence's view, which a solo launch takes as Launch::view (cView may differ: lane_in's view)
+    int seq_view() const { return live >= 0 ? view_full(live) : 0; }
+    // nothing hs_quiesce waits for (copy-stream work, checkpoint flags) was queued since the live lane's swap-in: only lone
+    // steps (stream-0 work) or calls without device work ran on it, so lane_out swaps it out without hs_quiesce
+    bool lane_quiet = false;
+    // A slot call leaves its slot live for the next call on it (the public calls it makes on that slot meanwhile:
+    // slot_depth > 0). A call that runs the engine's own sequence on the GPU puts the slot away first (own_live; a
+    // failure marks that slot dead); a host-only one reads or sets the own sequence where the swap left it (own_seq,
+    // OwnPeek), with no device work (the C API runs those without pausing the keep-warm load)
+    int slot_depth = 0;
+    bool own_parked() const { return live >= 0 && slot_depth == 0; }
+    void own_live() noexcept {
+        if (own_parked()) lane_out_nothrow();
+    }
+    const std::vector<int> & own_seq() const { return own_parked() ? lanes[live].seq : seq; }
+    struct OwnPeek { // the own sequence in the Impl's members for the scope (lane_swap's host members, no device work)
+        Impl & I;
+        const int k;
+        explicit OwnPeek(Impl & i) : I(i), k(i.own_parked() ? i.live : -1) {
+            if (k >= 0) I.lane_swap(I.lanes[k]);
+        }
+        ~OwnPeek() {
+            if (k >= 0) I.lane_swap(I.lanes[k]);
+        }
+    };
     bool par_wide = false;  // batched passes up to RMAX rows (MK_PAR_WIDE build, the model's matrices and the GPU allow them)
     // slot_prefill's chunks before the prompt's last: every row in the batched prefill (no megakernel row, no output
     // token, no checkpoint at the chunk's end), so in MK_EXACT mode the rows are those of the whole prompt's prefill
@@ -1039,7 +1072,9 @@ struct MKEngine::Impl {
     // dv_add on lane l's draft vocabulary while another sequence is live (a batched launch's tokens)
     void dv_lane_add(Lane & l, const int * toks, size_t n);
     void set_cview(int v);
-    void lane_in(int k);
+    // lane k live. view false: cView stays as it is, for a caller that launches mk_cycle alone (a lone step: Launch::view)
+    // or nothing; every other kernel reads cView
+    void lane_in(int k, bool view = true);
     void lane_out();
     // ~LaneOut's lane_out: never throws. A failed device call marks the lane dead and is retried once; failing again it
     // is taken as sticky (as in mk_cuda_fail: exit code 4), since unsynchronised or on a stale view the next sequence's
@@ -1056,12 +1091,11 @@ struct MKEngine::Impl {
     // the lanes of one step: each lane_ok and listed once (two rows of a batched launch would update one lane's KV cache);
     // so at most lanes.size() <= NSEQ of them, what Launch::ln holds
     void slots_ok(const std::vector<int> & slots);
-    // a slot call's body f on lanes ks, then the engine's own sequence back in; an MKCudaError marks every lane in ks
-    // dead on its way to the caller (MKCancelled does not: the prefill put the state back itself)
+    // a slot call's body f on lanes ks (the slot it leaves live stays so: own_live); an MKCudaError marks every lane in
+    // ks dead on its way to the caller (MKCancelled does not: the prefill put the state back itself)
     template <class F> void lanes_call(const std::vector<int> & ks, F f) {
         try {
             f();
-            lane_out(); // (here rather than in ~LaneOut: its failure is this call's error)
         } catch (const MKCudaError & e) {
             for (int k : ks) lane_dead(k, e.what());
             throw;

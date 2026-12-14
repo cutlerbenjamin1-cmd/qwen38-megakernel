@@ -302,6 +302,7 @@ MKEngine::Impl::~Impl() {
     if (slog) fclose(slog);
 #endif
     try { // (CK throws; a destructor must not)
+        if (live >= 0) lane_out(); // (a slot the last slot call left live)
         print_profile();
         mem_mark("at exit");
         ck_wait_restore();
@@ -380,7 +381,7 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only)
     const int rows = T > MAXT ? MAXD : T > 5 ? MAXT : T, wrote = hctl.n + std::max(rows, T + (mtp_only ? 1 : ndraft));
     sw_need(wrote); // (side request: the kept sequence's rows there go to the host store first)
     kv_top = std::max(kv_top, wrote); // (ring_rewind: the window rows these rows' ring slots held)
-    Launch L{mode, T, last, mtp_only ? -1 : ndraft, score, smp_temp, smp_top_p, smp_min_p, smp_top_k, smp_seed};
+    Launch L{mode, T, last, mtp_only ? -1 : ndraft, score, smp_temp, smp_top_p, smp_min_p, smp_top_k, seq_view(), smp_seed};
     for (int k = 0; k < MAXD - 1; k++) {
         L.gate_drop[k] = pol.gate_drop[k];
         L.gate_stop[k] = pol.gate_stop[k];
@@ -611,7 +612,7 @@ void MKEngine::Impl::print_profile() {
             if (cnt[i])
                 fprintf(stderr, "  %-16s %8.3f ms  %8.2f us/call (fill %5.2f us)  x%d\n", names[i], tot[i] / 1e6,
                         tot[i] / cnt[i] / 1e3, fil[i] / cnt[i] / 1e3, cnt[i]);
-        if (getenv("MK_PROFILE_SEQ")) // every barrier position: its phase and min time (per-layer phase costs)
+        if (prof_seq) // every barrier position: its phase and min time (per-layer phase costs)
             for (size_t k = 0; k < pm.ns.size(); k++)
                 if (pm.tag[k] >= 0)
                     fprintf(stderr, "[mk-seq] T=%d%s k=%zu %s %.2f fill %.2f\n", T, lk, k, names[pm.tag[k]], pm.ns[k] / 1e3,
@@ -984,13 +985,23 @@ void MKEngine::set_policy(const std::string & spec) {
 
 MKEngine::~MKEngine() { delete p_; }
 
-void MKEngine::bench_phases() { p_->bench(); }
+void MKEngine::bench_phases() {
+    p_->own_live();
+    p_->bench();
+}
 
-void MKEngine::set_penalty(float presence, float frequency) { p_->set_penalty(presence, frequency); }
+void MKEngine::set_penalty(float presence, float frequency) {
+    p_->own_live();
+    p_->set_penalty(presence, frequency);
+}
 
-void MKEngine::set_kv_emu(const std::string & spec) { p_->set_kv_emu(spec); }
+void MKEngine::set_kv_emu(const std::string & spec) {
+    p_->own_live();
+    p_->set_kv_emu(spec);
+}
 
 void MKEngine::reset() {
+    p_->own_live();
     p_->pcnt_clear();
     p_->reset();
     p_->demoted = 0;
@@ -1010,9 +1021,13 @@ void MKEngine::prefill_progress(int * done, int * total) const {
     *done = std::min(std::max(q - a, 0), *total);
 }
 
-int MKEngine::position() const { return p_->hctl.n; }
+int MKEngine::position() const {
+    const Impl::OwnPeek own(*p_);
+    return p_->hctl.n;
+}
 
 void MKEngine::set_n_draft(int n) {
+    p_->own_live();
     if (!p_->has_mtp && n > 0) { // (no MTP block: depth 0, a notice once)
         static std::atomic<bool> told{false};
         if (!told.exchange(true) && mk_verbose()) fprintf(stderr, "[mk] n_draft %d -> 0 (no MTP layer)\n", n);
@@ -1026,6 +1041,7 @@ void MKEngine::set_n_draft(int n) {
 }
 
 int MKEngine::prefill_state(const std::vector<int> & tokens, const std::string & dir, int * how) {
+    p_->own_live();
     if (dir.empty()) throw std::runtime_error("prefill_state: no directory");
     struct Clear {
         Impl * p;
@@ -1039,15 +1055,18 @@ int MKEngine::prefill_state(const std::vector<int> & tokens, const std::string &
 }
 
 int MKEngine::prefill(const std::vector<int> & tokens, int ck_at) {
+    p_->own_live();
     return prefill(tokens, ck_at >= 0 ? std::vector<int>{ck_at} : std::vector<int>{}, ck_at);
 }
 
 int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact) {
+    p_->own_live();
     return prefill(tokens, cks_in, ck_exact, {});
 }
 
 int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact,
                       const std::vector<MKImage> & images_in) try {
+    p_->own_live();
     p_->pf_dirty = false;
     struct PinClear { // (ck_pin's requests are for this call only, whatever happens to it)
         Impl * p;
@@ -1316,6 +1335,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
 }
 
 void MKEngine::set_sampling(float temp, float top_p, int top_k, float min_p, unsigned long long seed) {
+    const Impl::OwnPeek own(*p_);
     if (!std::isfinite(temp) || !std::isfinite(top_p) || !std::isfinite(min_p))
         throw std::runtime_error("sampling: temperature, top_p and min_p must be finite");
     if (temp > 0.f && (top_k <= 0 || top_k > TOPK_MAX))
@@ -1327,9 +1347,13 @@ void MKEngine::set_sampling(float temp, float top_p, int top_k, float min_p, uns
     p_->smp_seed = seed;
 }
 
-const std::vector<int> & MKEngine::sequence() const { return p_->seq; }
-int MKEngine::committed() const { return p_->hctl.dn_c; }
+const std::vector<int> & MKEngine::sequence() const { return p_->own_seq(); }
+int MKEngine::committed() const {
+    const Impl::OwnPeek own(*p_);
+    return p_->hctl.dn_c;
+}
 std::vector<int> MKEngine::checkpoints() const {
+    const Impl::OwnPeek own(*p_);
     std::vector<int> v;
     for (const auto & k : p_->ck)
         if (k.pos >= 0) v.push_back(k.pos);
@@ -1341,6 +1365,7 @@ int MKEngine::checkpoint_pos() const {
     return v.empty() ? -1 : v.back();
 }
 bool MKEngine::rewind_to(int pos) {
+    p_->own_live();
     const int si = p_->ck_find(pos);
     if (si < 0 || pos > (int) p_->seq.size()) return false;
     p_->ck_restore(si);
@@ -1348,9 +1373,13 @@ bool MKEngine::rewind_to(int pos) {
     p_->dv_rebuild(pos, p_->spans); // (the abandoned continuation's tokens leave the draft vocabulary)
     return true;
 }
-bool MKEngine::rewind_to_checkpoint() { return rewind_to(checkpoint_pos()); }
+bool MKEngine::rewind_to_checkpoint() {
+    p_->own_live();
+    return rewind_to(checkpoint_pos());
+}
 
 int MKEngine::ck_pin(const std::vector<int> & positions) {
+    const Impl::OwnPeek own(*p_);
     Impl & I = *p_;
     I.pin_req.clear();
     if (I.pin_max <= 0) return 0;
@@ -1369,6 +1398,7 @@ int MKEngine::ck_pin(const std::vector<int> & positions) {
 }
 
 std::vector<int> MKEngine::ck_pinned() const {
+    const Impl::OwnPeek own(*p_);
     std::vector<int> v;
     for (const auto & k : p_->ck)
         if (k.pos >= 0 && k.pin) v.push_back(k.pos);
@@ -1377,6 +1407,7 @@ std::vector<int> MKEngine::ck_pinned() const {
 }
 
 void MKEngine::truncate(int len) {
+    p_->own_live();
     std::vector<int> & seq = p_->seq;
     if (len < p_->hctl.dn_c || len > (int) seq.size())
         throw std::runtime_error("truncate: can only drop tokens emitted after the committed position");
@@ -1388,6 +1419,7 @@ void MKEngine::truncate(int len) {
 }
 
 std::vector<int> MKEngine::score(const std::vector<int> & tokens) {
+    p_->own_live();
     if (tokens.empty()) throw std::runtime_error("score: no tokens");
     if (tokens.size() + 8 > (size_t) p_->ctx) throw std::runtime_error("sequence exceeds context");
     check_ids(tokens, 0);
@@ -1427,11 +1459,13 @@ int MKEngine::warm_launch(void * stream, const unsigned * stop, double ms, int b
 }
 
 void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int first, const LogitSink & sink) {
+    p_->own_live();
     score_logits(tokens, mk_from, first, sink, {});
 }
 
 void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int first, const LogitSink & sink,
                             const std::vector<MKImage> & images) {
+    p_->own_live();
     if (tokens.size() + 8 > (size_t) p_->ctx) throw std::runtime_error("sequence exceeds context");
     const int N = (int) tokens.size();
     check_ids(tokens, 0);
@@ -1491,6 +1525,7 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
 }
 
 int MKEngine::step(std::vector<int> & out) {
+    p_->own_live();
     const int T = p_->step_live(out);
     const Ctl & c = p_->hctl;
     stats.cycles++;
@@ -1627,6 +1662,7 @@ void MKEngine::Impl::cp_put(const int * d, int k) {
 }
 
 std::vector<float> MKEngine::last_hidden() {
+    p_->own_live();
     const int pos = p_->hctl.dn_c - 1;
     if (pos < 0) throw std::runtime_error("last_hidden: no position processed yet");
     std::vector<float> h(D);
@@ -1638,6 +1674,7 @@ std::vector<float> MKEngine::last_hidden() {
 bool MKEngine::exact() const { return p_->exact; }
 
 std::vector<int> MKEngine::draft_vocab() {
+    p_->own_live();
     p_->dv_point(); // (cW's list: the live sequence's, as its next launch drafts from it)
     const Impl & I = *p_;
     if (I.dv_in.empty()) return {};
@@ -1670,6 +1707,7 @@ static unsigned long long dg_hash(const void * p, size_t nb, unsigned long long 
     return h;
 }
 std::vector<unsigned long long> MKEngine::state_digest() {
+    p_->own_live();
     Impl & I = *p_;
     I.ck_wait_restore();
     I.ring_snap_guard();

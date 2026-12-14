@@ -61,19 +61,25 @@ void MKEngine::Impl::set_cview(int v) {
     live_view = v;
 }
 
-void MKEngine::Impl::lane_in(int k) {
+void MKEngine::Impl::lane_in(int k, bool view) {
     if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot " + std::to_string(k));
-    if (live == k) return;
-    lane_out();
-    hs_quiesce();
-    lane_swap(lanes[k]);
-    live = k;
-    set_cview(view_full(k));
+    if (live != k) {
+        lane_out_nothrow(); // (the slot the last call left live: a failure marks it dead, not slot k)
+        hs_quiesce();
+        lane_swap(lanes[k]);
+        live = k;
+        lane_quiet = true;
+    }
+    if (view) {
+        lane_quiet = false; // (its caller may queue copies on the copy streams: a prefill's checkpoint saves)
+        set_cview(view_full(k));
+    }
 }
 
 void MKEngine::Impl::lane_out() {
     if (live >= 0) {
-        hs_quiesce();
+        if (!lane_quiet) hs_quiesce();
+        lane_quiet = false;
         lane_swap(lanes[live]);
         live = -1;
     }
@@ -519,7 +525,7 @@ void MKEngine::Impl::lanes_gates(Launch & L, int nl, int top) const {
 }
 
 std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> & ks) {
-    lane_out();
+    lane_out_nothrow(); // (the slot the last call left live: a failure marks it dead)
     const int nl = (int) ks.size();
     std::vector<std::vector<int>> out(nl);
     // rows per lane: the lanes' slots (lane_slot: T <= 5, or 8 rows) share RMAX rows (par_wide) or MAXT
@@ -636,17 +642,23 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
 }
 
 // ---- parallel slots (open-jet's slot API over lanes, see Impl::Lane) ----
-// Every slot call leaves the engine's own sequence live again, so the single-sequence API is unaffected between them.
+// A slot call leaves its slot live for the next call on it; a call on the engine's own sequence puts it away first
+// (Impl::own_live), so the single-sequence API is unaffected between them. A slot call that fails puts it away at once.
 // An MKCudaError in one marks the lanes it ran on dead (Impl::lanes_call): refused until slot_begin starts them afresh.
-#define MK_LANE_OUT()                                       \
-    struct LaneOut {                                        \
-        Impl * p;                                           \
-        ~LaneOut() { p->lane_out_nothrow(); }               \
+#define MK_LANE_OUT()                                                                \
+    struct LaneOut {                                                                 \
+        Impl * p;                                                                    \
+        const int n0;                                                                \
+        explicit LaneOut(Impl * q) : p(q), n0(std::uncaught_exceptions()) {          \
+            p->slot_depth++;                                                         \
+        }                                                                            \
+        ~LaneOut() {                                                                 \
+            p->slot_depth--;                                                         \
+            if (std::uncaught_exceptions() > n0) p->lane_out_nothrow();              \
+        }                                                                            \
     } lane_out_guard{p_}
 
 int MKEngine::slots_open(int n, int ctx, int /*seg_tokens*/) { return p_->slots_open(n, ctx); }
-
-int MKEngine::slots_count() const { return (int) p_->lanes.size(); }
 
 int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p,
                          unsigned long long seed, int /*share_len*/, bool /*pin*/) {
@@ -760,11 +772,14 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
     }
     I.lanes_call(ks, [&] {
         if (ks.size() == 1) {
-            I.lane_in(ks[0]);
+            I.lane_in(ks[0], false); // (step_live launches mk_cycle alone, on its Launch::view)
             std::vector<int> o;
             const Ctl & c = I.hctl;
             if (c.n + MAXD + 2 < I.ctx) { // (else full: no tokens)
+                const bool quiet = I.lane_quiet;
+                I.lane_quiet = false; // (a failed step goes out through hs_quiesce)
                 const int T = I.step_live(o); // (the slot's counters only: stats are the engine's own sequence's)
+                I.lane_quiet = quiet; // (step_live queues work on stream 0 only, none on the copy streams)
                 MKStats & st = I.lanes[ks[0]].stats;
                 st.cycles++;
                 st.drafted += T - 1;
@@ -793,17 +808,11 @@ std::vector<std::vector<int>> MKEngine::slots_step_mixed(int pslot, int budget, 
 
 std::vector<int> MKEngine::slot_sequence(int slot) {
     MK_LANE_OUT();
-    p_->lane_in(slot);
+    p_->lane_in(slot, false); // (no device work)
     return p_->seq;
 }
 
 MKStats MKEngine::slot_stats(int slot) const {
     if (slot < 0 || slot >= (int) p_->lanes.size()) throw std::runtime_error("no slot " + std::to_string(slot));
     return p_->lanes[slot].stats;
-}
-
-std::vector<float> MKEngine::slot_h(int slot) {
-    MK_LANE_OUT();
-    p_->lane_in(slot);
-    return last_hidden();
 }

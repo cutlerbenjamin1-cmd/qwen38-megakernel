@@ -6980,7 +6980,9 @@ __device__ __noinline__ void run_batch(const Launch & P, unsigned & epoch) {
 
 // P is __grid_constant__: the out-of-line callees take it by reference, and a plain parameter whose address is taken is
 // copied to local memory (320 B of the stack frame, which the driver reserves for every thread slot of the GPU)
-__global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch P) { MK_VIEW_INIT();
+__global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch P) {
+    if (threadIdx.x == 0) s_view = P.view; // (MK_VIEW_INIT's, from the launch: a slot's lone step sets no cView)
+    __syncthreads();
     uint8_t * const sm = smem;
     unsigned epoch = 0; // (unused: the barrier count is s_bar_k)
     if (threadIdx.x == 0) { // (0 after the host's memset: the first launch, bench launches)

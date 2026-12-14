@@ -196,7 +196,7 @@ const gguf::Tensor & MKEngine::Impl::tget(const std::string & name) {
     return t;
 }
 
-void MKEngine::Impl::requant_q4k(const gguf::Tensor & t, uint8_t * out) {
+void MKEngine::Impl::requant_q4k(const gguf::Tensor & t, uint8_t * out, int max_threads) {
     const int64_t K = (int64_t) t.ne[0];
     int64_t rows = 1;
     for (size_t d = 1; d < t.ne.size(); d++) rows *= (int64_t) t.ne[d];
@@ -207,7 +207,7 @@ void MKEngine::Impl::requant_q4k(const gguf::Tensor & t, uint8_t * out) {
         f.resize((size_t) K);
         tr->to_float(t.data + (size_t) r * rs_from, f.data(), K);
         ggml_quantize_chunk(GGML_TYPE_Q4_K, f.data(), out + (size_t) r * rs_to, 0, 1, K, nullptr); // lossy by design (the MTP block only)
-    });
+    }, max_threads);
 }
 
 std::vector<float2> MKEngine::Impl::rope_table(int rows) {
@@ -224,7 +224,7 @@ std::vector<float2> MKEngine::Impl::rope_table(int rows) {
     return rt;
 }
 
-void MKEngine::Impl::dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out) {
+void MKEngine::Impl::dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out, int max_threads) {
     const size_t rs_from = ggml_row_size((ggml_type) t.type, D), rs_to = ggml_row_size(GGML_TYPE_Q4_K, D);
     const auto * tr = ggml_get_type_traits((ggml_type) t.type);
     parallel_rows((int64_t) ids.size(), [&](int64_t r) {
@@ -232,7 +232,7 @@ void MKEngine::Impl::dq4_make(const gguf::Tensor & t, const std::vector<int> & i
         f.resize((size_t) D);
         tr->to_float(t.data + (size_t) ids[r] * rs_from, f.data(), D);
         ggml_quantize_chunk(GGML_TYPE_Q4_K, f.data(), out + (size_t) r * rs_to, 0, 1, D, nullptr); // lossy by design
-    });
+    }, max_threads);
 }
 
 void MKEngine::Impl::rq_start(const std::vector<int> & dq4_ids) {
@@ -259,7 +259,7 @@ void MKEngine::Impl::rq_start(const std::vector<int> & dq4_ids) {
                 int64_t rows = 1;
                 for (size_t d = 1; d < t->ne.size(); d++) rows *= (int64_t) t->ne[d];
                 std::vector<uint8_t> v(ggml_row_size(GGML_TYPE_Q4_K, (int64_t) t->ne[0]) * (size_t) rows);
-                requant_q4k(*t, v.data());
+                requant_q4k(*t, v.data(), RQ_THREADS);
                 rq_res[t->name] = std::move(v);
             }
         } catch (...) { // (want() requantizes a tensor with no result here itself)
@@ -274,7 +274,7 @@ void MKEngine::Impl::rq_start(const std::vector<int> & dq4_ids) {
         t0 = lclk::now();
         try { // (after the MTP block's, which the load needs first)
             std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_Q4_K, D) * rq_dq4_ids.size());
-            dq4_make(*head, rq_dq4_ids, q.data());
+            dq4_make(*head, rq_dq4_ids, q.data(), RQ_THREADS);
             rq_dq4 = std::move(q);
         } catch (...) { // (the load makes the copy itself)
             rq_dq4.clear();
@@ -1310,7 +1310,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.ctl = dalloc<Ctl>(1);
         hb.wvpart = dalloc<float>((size_t) WV_S * RMAX * D);
         hb.wvcnt = dalloc<unsigned>(2 * (D / 32), DA_INIT0); // (starts at 0; the last arrival of each use resets it)
-        profiling = getenv("MK_PROFILE") != nullptr;
+        profiling = mkenv::env_int("MK_PROFILE", 0) != 0;
+        prof_seq = profiling && mkenv::env_int("MK_PROFILE_SEQ", 0) != 0;
         hb.prof = profiling ? dalloc<unsigned long long>(4096 + 1024 * 128) : nullptr;
         mem_mark("logits, sampling, ctl");
     };
@@ -1661,7 +1662,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // the --mtp file: nothing reads it after the load (mtp_desc is its identity; load_report joined rq_start's thread)
     pfx_mtp.reset();
     mtpf.reset();
-    if (getenv("MK_WDIGEST")) weights_digest();
+    if (mkenv::env_int("MK_WDIGEST", 0) != 0) weights_digest();
     vram_check("load end");
     if (mk_verbose()) {
         fprintf(stderr, "[mk] weights %.2f GB on device, %d SMs, ctx %d, n_draft %d\n", wbytes / 1e9, nsm, ctx, ndraft);
@@ -1705,7 +1706,7 @@ void MKEngine::Impl::load_report(double pf_wait, size_t pf_bytes) {
                 tot, g("CUDA context"), pf_wait, pf_bytes / 1e9, rep, g("wv re-layout"), g("MTP Q4_K requant (wait for the background thread)"),
                 rq_s, g("token_embd (pinned table)"), g("checkpoint pool (pinned host)"), g("prefill scratch"), g("upload tail (wait)"),
                 tot - known, dalloc_s, g("upload stall (host buffer set busy)"), upl.bytes / 1e9, upl.busy_s);
-    if (getenv("MK_LOADLOG"))
+    if (mkenv::env_int("MK_LOADLOG", 0) != 0)
         for (const auto & p : lc.ph) fprintf(stderr, "[mk-load] %-52s %7.3f s\n", p.first.c_str(), p.second);
 }
 

@@ -14,8 +14,8 @@
  *
  * Errors: a call that fails returns the value its comment names (mostly -1, NULL, INT_MIN for the tokenizer) and
  * mk_last_error() says why (per thread). A CUDA error inside a call that runs the engine's own sequence resets that
- * sequence (the next prompt is prefilled in full); a slot call fails its slots instead (mk_slots_open2). Nothing throws
- * across the API. */
+ * sequence (the next prompt is prefilled in full); a slot call fails its slots instead (mk_slots_open2), as does a
+ * failure while a call puts away the slot the last slot call left in the engine. Nothing throws across the API. */
 #ifndef QWEN38_MK_C_H
 #define QWEN38_MK_C_H
 

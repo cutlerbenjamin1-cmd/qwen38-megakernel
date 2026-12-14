@@ -7,6 +7,7 @@ MK_ENV_NUM_DIR: the directory whose env_num.h is tested (default: this tree's)."
 import ctypes
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -198,6 +199,26 @@ class EnvNumTests(unittest.TestCase):
         self.assertEqual(self.L.mkt_env_num(name, b"O60", 60.0, ctypes.byref(d), err, len(err)), 2)
         self.assertEqual(err.value.decode(), "MK_TEST_ENV_NUM=O60: expected a finite number")
         self.L.mkt_env_int(name, None, 0, ctypes.byref(out), err, len(err))
+
+
+# the on / off debug switches without a value (CONFIGURATION.md, measurement, test and debug switches)
+DEBUG_SWITCHES = ("MK_MEMLOG", "MK_PROFILE", "MK_PROFILE_SEQ", "MK_POISON_LOG", "MK_PF_PROFILE", "MK_WDIGEST", "MK_LOADLOG")
+
+
+class DebugSwitchTests(unittest.TestCase):
+    """the engine reads its debug switches through env_num.h, so "0", empty or blank is off (as unset) and a value that
+    is not an integer is refused, where a bare getenv() turned MK_PROFILE=0 on. Sources only (no build)."""
+
+    def test_every_debug_switch_is_read_through_env_int(self) -> None:
+        srcs = {p.name: p.read_text(encoding="utf-8", errors="replace")
+                for g in ("*.cu", "*.cuh", "*.h", "*.cpp") for p in sorted(ROOT.glob(g))}
+        self.assertIn("engine_impl.h", srcs)
+        for n in DEBUG_SWITCHES:
+            bare = [f"{f}:{i}" for f, t in srcs.items() for i, ln in enumerate(t.splitlines(), 1)
+                    if re.search(r'getenv\s*\(\s*"%s"' % n, ln)]
+            self.assertEqual(bare, [], f"{n}: read with getenv (set means on, even 0)")
+            reads = [f for f, t in srcs.items() if re.search(r'mkenv::env_int\s*\(\s*"%s"\s*,\s*0\s*\)' % n, t)]
+            self.assertTrue(reads, f"{n}: no mkenv::env_int(\"{n}\", 0) read")
 
 
 if __name__ == "__main__":

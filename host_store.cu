@@ -455,6 +455,7 @@ void MKEngine::side_drop() {
 bool MKEngine::side_active() const { return p_->sw_on; }
 
 int MKEngine::park(int max_checkpoints) {
+    p_->own_live();
     Impl & I = *p_;
     if (I.sw_on) throw std::runtime_error("park: a side request is running");
     if (I.seq.empty()) return 0;
@@ -463,6 +464,7 @@ int MKEngine::park(int max_checkpoints) {
 }
 
 bool MKEngine::unpark(int id) {
+    p_->own_live();
     Impl & I = *p_;
     if (I.sw_on) throw std::runtime_error("unpark: a side request is running");
     auto it = I.parked.find(id);
@@ -501,14 +503,10 @@ bool MKEngine::park_drop(int id) {
 }
 
 size_t MKEngine::park_need(int max_checkpoints) const {
+    const Impl::OwnPeek own(*p_);
     const Impl & I = *p_;
     if (I.seq.empty()) return 0;
     size_t n = I.kv_token_bytes() * (size_t) I.seq_top() + I.ring_bytes() + I.ck_block_bytes();
     for (int si : I.park_cks(max_checkpoints)) n += I.ck_block_bytes() + (I.ck[si].ring_ok ? I.ring_bytes_ck : 0);
     return (n + I.hs_chunk - 1) / I.hs_chunk * I.hs_chunk;
-}
-
-size_t MKEngine::park_bytes(int id) const {
-    auto it = p_->parked.find(id);
-    return it == p_->parked.end() ? 0 : it->second.blob.chunks.size() * p_->hs_chunk;
 }

@@ -19,6 +19,7 @@
 #include <numeric>
 #include <sstream>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -422,7 +423,8 @@ struct Bufs {
     Ctl * ctl_eg; // mapped host copy of ctl, written by block 0 at the end of every launch (mk_egress)
 };
 
-// Buffer views: device code reads cB = view s_view of its block (MK_VIEW_INIT at every kernel's entry copies cView).
+// Buffer views: device code reads cB = view s_view of its block (MK_VIEW_INIT at every kernel's entry copies cView;
+// mk_cycle's entry takes Launch::view).
 // View 0: the engine's own sequence (solo launches, prefill), also the shared row buffers of a batched launch. Lanes
 // (MKEngine::slots_open) k = 0 .. MK_NSEQ - 1: view 1 + k = lane k's MAIN view in a batched launch (the row buffers
 // start at the lane's first row of the pass: uploaded per launch), view 1 + MK_NSEQ + k = its FULL view (row buffers from
@@ -448,6 +450,7 @@ struct Launch {
     // sampling (temp > 0; greedy otherwise), applied in llama.cpp's order: top_k, top_p, min_p, temperature
     float temp, top_p, min_p;
     int top_k; // <= TOPK_MAX
+    int view;  // mk_cycle's buffer view, which it reads instead of cView (in the padding before seed: no offset moves)
     unsigned long long seed;
     // draft early stop on the MTP's confidence f (its softmax top-1 probability, or with gate_chain the
     // running product over this launch's drafts), per draft index k: f < gate_drop[k] drops the draft and
@@ -568,7 +571,7 @@ struct Out {
 constexpr unsigned long long mk_abi_sig() {
     const unsigned long long v[] = {sizeof(ModelW), sizeof(Bufs), sizeof(PBufs), sizeof(Launch), sizeof(Ctl), sizeof(pf::WMat),
                                     sizeof(pf::Out), NVIEW, MAXT, MAXD, RMAX, NSEQ, MK_SPEC_LOG, MK_TEST_NAN, MK_TEST_SLOTS_FAIL, MK_KV_EMU,
-                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE,
+                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE, offsetof(Launch, view),
 #ifdef __CUDA_ARCH_LIST__
                                     __CUDA_ARCH_LIST__, // (nvcc: the -arch list, e.g. 860)
 #endif
