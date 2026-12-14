@@ -1,6 +1,6 @@
 // The model load's checks of what a file declares that are not tensor shapes (gguf.h's File::get / shape_is): the
-// vocabulary's size, an f32 vector's count, a draft vocabulary file. CPU only, so tests/gguf_fuzz.cpp runs them on
-// crafted files; loader.cu calls them with the compiled sizes.
+// vocabulary's size, an f32 vector's count, a draft vocabulary file, F32 alpha / beta rows that are bf16. CPU only, so
+// tests/gguf_fuzz.cpp runs them on crafted files; loader.cu calls them with the compiled sizes.
 #pragma once
 
 #include "gguf.h"
@@ -49,6 +49,21 @@ inline std::vector<int> read_draft_vocab(FILE * f, int vocab, const std::string 
         throw std::runtime_error("draft vocab " + path + ": " + std::to_string(ids.size()) + " token id" + (ids.size() == 1 ? "" : "s") +
                                  ", at least 2 needed");
     return ids;
+}
+
+// F32 ssm_alpha / ssm_beta whose every value is bf16-exact (its low 16 bits 0; Qwen3.8's are): their bf16 halves, the
+// n alpha values then the n beta values, into out (2 n); false (out partly written) at the first value that is not.
+// The kernels multiply them by attn_norm as they read them (LayerW::abh): the loader's folded fp32 product, bit for bit
+inline bool ab_bf16_rows(const float * a, const float * b, size_t n, uint16_t * out) {
+    for (size_t i = 0; i < n; i++) {
+        uint32_t x, y;
+        memcpy(&x, a + i, 4);
+        memcpy(&y, b + i, 4);
+        if ((x | y) & 0xffffu) return false;
+        out[i] = (uint16_t) (x >> 16);
+        out[n + i] = (uint16_t) (y >> 16);
+    }
+    return true;
 }
 
 } // namespace mkload

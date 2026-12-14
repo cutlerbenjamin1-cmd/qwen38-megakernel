@@ -306,11 +306,13 @@ struct Mat {
 
 struct LayerW {
     int attn;
+    int abh; // ab holds the rows as bf16 (in the padding before attn_norm: the layout of every other member is kept)
     const float *attn_norm, *post_norm;
     // gated delta net
     Mat qkv, gate, sout;
-    const float *ab, *conv, *dt, *A, *snorm; // ab: alpha | beta rows, fp32 with attn_norm folded in, or (UD, Q8_0):
-    const int8_t * abq;                      // int8 rows [2 NVH][D] + fp16 scales per 32 (abd): w = (q * d) * attn_norm
+    const float *ab, *conv, *dt, *A, *snorm; // ab: alpha | beta rows, fp32 with attn_norm folded in, or (abh: F32 values
+                                             // all bf16-exact) the bf16 rows, 2 bytes each: w = bf16 * attn_norm, or
+    const int8_t * abq;                      // (UD, Q8_0) int8 rows [2 NVH][D] + fp16 scales per 32 (abd): w = (q * d) * attn_norm
     const __half * abd;
     // gated attention
     Mat q, k, v, o;

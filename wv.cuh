@@ -1030,6 +1030,16 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
                     acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
                 }
             }
+        } else if (W.abh) { // bf16 rows: bf16 * attn_norm on the fly (the folded fp32 values)
+            const uint16_t * hr = reinterpret_cast<const uint16_t *>(W.ab) + (size_t) row * D;
+            for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
+                const float4 w = ab_bf16_w(ldw2(hr + k), __ldg(reinterpret_cast<const float4 *>(W.attn_norm + k)));
+#pragma unroll
+                for (int t = 0; t < T; t++) {
+                    const float4 xv = __ldca(reinterpret_cast<const float4 *>(cB.x + t * D + k));
+                    acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                }
+            }
         } else {
             const float * wr = W.ab + (size_t) row * D;
             for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
@@ -2009,6 +2019,19 @@ __device__ __forceinline__ void dn_ab_items(const LayerW & W, int it0) {
                 wf[r].z = ((float) (int8_t) (qw >> 16) * d) * fn.z;
                 wf[r].w = ((float) (int8_t) (qw >> 24) * d) * fn.w;
             }
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
+#pragma unroll
+                for (int r = 0; r < NR; r++) acc[r][t] += wf[r].x * xv.x + wf[r].y * xv.y + wf[r].z * xv.z + wf[r].w * xv.w;
+            }
+        }
+    } else if (W.abh) { // (bf16 rows: dn_proj_wv's)
+        for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
+            const float4 fn = __ldg(reinterpret_cast<const float4 *>(W.attn_norm + k));
+            float4 wf[NR];
+#pragma unroll
+            for (int r = 0; r < NR; r++) wf[r] = ab_bf16_w(ldw2(reinterpret_cast<const uint16_t *>(W.ab) + (size_t) row[r] * D + k), fn);
 #pragma unroll
             for (int t = 0; t < T; t++) {
                 const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));

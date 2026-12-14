@@ -621,7 +621,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 // gate's last wave, else ~45 us of idle GPU per layer (the cross-stream event wait)
                 const bool k8a = k8_ab && pf_s2 && !pf_prof;
                 const bool abj = !k8a && !(pfx_bits & 4);
-                auto ab = [&](cudaStream_t st) { mkl::pk_ab2(W.ab, W.abq, W.abd, W.attn_norm, T, st); };
+                auto ab = [&](cudaStream_t st) { mkl::pk_ab2(W.ab, W.abq, W.abd, W.abh != 0, W.attn_norm, T, st); };
                 if (k8a || fk) {
                     CK(cudaEventRecord(pf_e0, 0));
                     CK(cudaStreamWaitEvent(pf_s2, pf_e0, 0));

@@ -123,6 +123,16 @@ __device__ __forceinline__ float4 ldw4f(const float * p) {
     int4 r = ldw4(p);
     return make_float4(__int_as_float(r.x), __int_as_float(r.y), __int_as_float(r.z), __int_as_float(r.w));
 }
+// alpha / beta weights of bf16 rows (LayerW::abh): four values h (ldw2 of 4 consecutive bf16) times attn_norm fn, one
+// rounded product each: the loader's folded fp32 rows bit for bit (a bf16 widens to fp32 exactly)
+__device__ __forceinline__ float4 ab_bf16_w(int2 h, float4 fn) {
+    float4 w;
+    w.x = __fmul_rn(__uint_as_float((unsigned) h.x << 16), fn.x);
+    w.y = __fmul_rn(__uint_as_float((unsigned) h.x & 0xffff0000u), fn.y);
+    w.z = __fmul_rn(__uint_as_float((unsigned) h.y << 16), fn.z);
+    w.w = __fmul_rn(__uint_as_float((unsigned) h.y & 0xffff0000u), fn.w);
+    return w;
+}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -1541,6 +1551,16 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
                 w.y = ((float) (int8_t) (qw >> 8) * d) * fn.y;
                 w.z = ((float) (int8_t) (qw >> 16) * d) * fn.z;
                 w.w = ((float) (int8_t) (qw >> 24) * d) * fn.w;
+#pragma unroll
+                for (int t = 0; t < T; t++) {
+                    const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
+                    acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                }
+            }
+        } else if (W.abh) { // bf16 rows: bf16 * attn_norm on the fly (the folded fp32 values)
+            const uint16_t * hr = reinterpret_cast<const uint16_t *>(W.ab) + (size_t) row * D;
+            for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
+                const float4 w = ab_bf16_w(ldw2(hr + k), __ldg(reinterpret_cast<const float4 *>(W.attn_norm + k)));
 #pragma unroll
                 for (int t = 0; t < T; t++) {
                     const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
@@ -7380,9 +7400,10 @@ template void pk_embed_img<T_Q6K>(int);
 template void pk_embed_img<T_Q8_0>(int);
 template void pk_embed_img<T_Q4K>(int);
 void pk_norm_quant1(dim3 grid, const float * src, const float * w) { ::pk_norm_quant1<<<grid, 256>>>(src, w); }
-void pk_ab2(const float * Wab, const int8_t * abq, const __half * abd, const float * fn, int T, cudaStream_t st) {
+void pk_ab2(const float * Wab, const int8_t * abq, const __half * abd, bool abh, const float * fn, int T, cudaStream_t st) {
     const dim3 grid((T + 63) / 64, AB_SPLITS);
     if (abq) ::pk_ab2<true><<<grid, 128, 0, st>>>(Wab, abq, abd, fn, T);
+    else if (abh) ::pk_ab2<false, true><<<grid, 128, 0, st>>>(Wab, abq, abd, fn, T);
     else ::pk_ab2<false><<<grid, 128, 0, st>>>(Wab, abq, abd, fn, T);
 }
 template <int NT> void pk_dn_prep_t(int T, int n0, int dl, const float * convw, const float * dt, const float * A) {

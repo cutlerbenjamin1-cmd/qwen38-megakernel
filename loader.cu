@@ -1001,6 +1001,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 L.abq = dput<int8_t>(q, nq, &S);
                 L.abd = reinterpret_cast<const __half *>(dput<uint16_t>(ds, nd, &S));
                 L.ab = nullptr;
+                L.abh = 0;
             } else {
             // alpha/beta projections in fp32 with the attn_norm weight folded in (the shape before want()'s conversion)
             if (!shape2(raw_a.ne, D, NVH) || !shape2(raw_b.ne, D, NVH))
@@ -1013,16 +1014,25 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             need(blk(i, "ssm_beta.weight"), (int) tb.type, {T_F32});
             HSet & S = hset();
             const size_t nab = (size_t) 2 * NVH * D;
-            float * ab = reinterpret_cast<float *>(S.q.get(nab * 4));
             const float * fa = (const float *) ta.data;
             const float * fb = (const float *) tb.data;
             const float * fn = (const float *) tn.data;
-            for (int h = 0; h < NVH; h++)
-                for (int e = 0; e < D; e++) {
-                    ab[(size_t) h * D + e] = fa[(size_t) h * D + e] * fn[e];
-                    ab[(size_t) (NVH + h) * D + e] = fb[(size_t) h * D + e] * fn[e];
-                }
-            L.ab = dput<float>(ab, nab, &S);
+            // every value bf16-exact: the bf16 rows (half the bytes), times attn_norm in the kernels as they read them
+            // (LayerW::abh: the same fp32 values as the folded rows below)
+            uint16_t * abh = reinterpret_cast<uint16_t *>(S.q.get(nab * 2));
+            if (mkload::ab_bf16_rows(fa, fb, (size_t) NVH * D, abh)) {
+                L.ab = reinterpret_cast<const float *>(dput<uint16_t>(abh, nab, &S));
+                L.abh = 1;
+            } else {
+                float * ab = reinterpret_cast<float *>(S.q.get(nab * 4));
+                for (int h = 0; h < NVH; h++)
+                    for (int e = 0; e < D; e++) {
+                        ab[(size_t) h * D + e] = fa[(size_t) h * D + e] * fn[e];
+                        ab[(size_t) (NVH + h) * D + e] = fb[(size_t) h * D + e] * fn[e];
+                    }
+                L.ab = dput<float>(ab, nab, &S);
+                L.abh = 0;
+            }
             L.abq = nullptr;
             L.abd = nullptr;
             }
