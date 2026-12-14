@@ -333,7 +333,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   three on F). A check whose runs drafted nothing, reused nothing, stopped short of 1,000 tokens, never parked or never
   thought fails: it would prove nothing. It needs the GPU to itself (about 65 minutes on an RTX 3090;
   `--legs` narrows it), prints PASS / FAIL per check, exits 1 on a failure and writes every result to
-  `exactness-out/exactness.json`.
+  `exactness-out/exactness.json`. A shell's `MK_*` settings that change results (`MK_EXACT`, `MK_PF_CAP`, `MK_POLICY`,
+  ...: [the script's row](CONFIGURATION.md#tools-and-benchmarks)) reach no run; it names the ones it left out.
 - **Accuracy against llama.cpp:** `tools/llama_ref` writes a reference file, and
   `./qwen38_mk -m <gguf> --kld <ref> --score-path mixed --kv q8` scores the engine against it
   ([BENCHMARKS.md](BENCHMARKS.md#against-llamacpp) has the full recipe and the expected numbers).

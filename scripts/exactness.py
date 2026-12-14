@@ -26,6 +26,18 @@ LEGS = ("depth", "mtp", "long", "policy", "chunks", "server", "park", "resume", 
 PRESETS = {"q8": {"MK_KV": "", "MK_KV_WIN": ""}, "D": {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"},
            "F": {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}, "E": {"MK_KV": "K*=6r,V*=4r", "MK_KV_WIN": "2048"}}
 PRESETS_RUN = ("q8", "D", "F")  # (--presets' default)
+# the caller's MK_* variables no run takes (a check sets the ones it tests itself): they change a run's output or drafts,
+# its prefill, checkpoint or slot path, the server's prompt or reply, or inject a fault. Every run starts without them,
+# at the engine's and the server's defaults; exactness.json lists them (meta env_reset)
+ENV_RESET = tuple(sorted("""
+MK_ATTN_S8 MK_ATT_I8 MK_EMBD_DEVICE MK_EXACT MK_EXACT_SEG MK_EXACT_SPLIT MK_K8 MK_KV_EMU_SPEC MK_KV_WIN_ALL MK_PFX MK_PF_BN
+MK_PF_CAP MK_PF_SYNC MK_PF_Y1 MK_PREFILL
+MK_COPY_ORACLE MK_DRAFT MK_DRAFT_Q4 MK_LOOKUP MK_MTP MK_MTP_KVC MK_MTP_Q4 MK_MTP_WIN MK_NO_MTP MK_POLICY
+MK_AGENTS MK_CK_DEVICE MK_CK_EVERY MK_CK_SLOTS MK_PARK_MIB MK_PAR_RMAX MK_PF_CHUNK MK_PF_MIX MK_PF_SOLO MK_SIDE_MAX
+MK_SLOT_CK MK_SLOT_SPILL
+MK_CHAT_TEMPLATE_KWARGS MK_CONTENT_SPECIALS MK_REASONING_FORMAT
+MK_FAULT MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT
+""".split()))
 # every MK_POLICY key only chooses drafts (docs/CONFIGURATION.md): the first is the defaults, so it comes first in a --batch;
 # dq4 last (it sets the draft head for the launches after it, not only its own job)
 POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"), ("adaptive depth", "depth=2"),
@@ -168,12 +180,31 @@ def build_info():
         return "unknown"
 
 
+def run_env():
+    """the caller's environment as every run starts from it: without ENV_RESET's variables"""
+    return {k: v for k, v in os.environ.items() if k not in ENV_RESET}
+
+
+def home_as_tilde(value, home=None):
+    """value with the home folder written as ~ where a path starts with it (exactness.json is shared for --compare: no
+    account name in it); on Windows either separator and any case"""
+    home = (os.path.expanduser("~") if home is None else home).rstrip("\\/")
+    parts = [p for p in re.split(r"[\\/]", home) if p]
+    if home == "~" or not parts or parts == [home] and home.endswith(":"):  # (no home, or a root: nothing to hide)
+        return value
+    pat = r"[\\/]".join(map(re.escape, re.split(r"[\\/]", home)))
+    # (the whole folder: at the value's start or after a list separator, and followed by a separator or the end)
+    return re.sub(r"(?<![^\s;:,=\"'])" + pat + r"(?=[\\/;:,\"'\s]|$)", "~", value, flags=re.IGNORECASE if WIN else 0)
+
+
 def recorded_env():
-    """the MK_* environment a result records, sorted, without any variable whose name marks a secret: KEY, TOKEN, SECRET,
-    PASS or PASSWORD as one of its _-separated words (MK_API_KEY, MK_CLIENT_KEY; the rule of gate.sh's MANIFEST and the
-    state-file key)"""
-    secret = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"}
-    return {k: v for k, v in sorted(os.environ.items()) if k.startswith("MK_") and not secret & set(k.upper().split("_"))}
+    """the MK_* environment a result records: the variables that reach its runs (not ENV_RESET's, nor MK_KV / MK_KV_WIN,
+    which each run takes from its preset), sorted, paths under the home folder as ~, without any variable whose name
+    marks a secret: KEY, TOKEN, SECRET, PASS or PASSWORD as one of its _-separated words (MK_API_KEY, MK_CLIENT_KEY; the
+    rule of gate.sh's MANIFEST and the state-file key)"""
+    secret, reset = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"}, set(ENV_RESET) | set(PRESETS["q8"])
+    return {k: home_as_tilde(v) for k, v in sorted(os.environ.items())
+            if k.startswith("MK_") and k not in reset and not secret & set(k.upper().split("_"))}
 
 
 def user(text):
@@ -237,7 +268,7 @@ class Server:
                "--kv", "q8", "-d", str(max(a.depths)), "--exact-reuse", "-v"] + self.args  # (-v: logged() greps its lines)
         if a.draft_vocab:
             cmd += ["--draft-vocab", a.draft_vocab]
-        env = {k: v for k, v in os.environ.items() if k != "MK_API_KEY"}  # (its own server: the requests carry no key)
+        env = {k: v for k, v in run_env().items() if k != "MK_API_KEY"}  # (its own server: the requests carry no key)
         self.logf = open(self.log, "wb")
         try:
             self.p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.logf, stderr=subprocess.STDOUT,
@@ -476,7 +507,7 @@ class Check:
             try:
                 # (MK_VERBOSE=1: err_has() greps the load's detail lines, which a caller's MK_VERBOSE=0 would hide)
                 rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=o, stderr=e, timeout=a.timeout,
-                                    env={**os.environ, "MK_VERBOSE": "1", **PRESETS["q8"], **(env or {})}).returncode
+                                    env={**run_env(), "MK_VERBOSE": "1", **PRESETS["q8"], **(env or {})}).returncode
             except subprocess.TimeoutExpired:
                 rc = "a timeout"
         if rc != 0:
@@ -865,7 +896,7 @@ class Check:
         meta = {"options": opts, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "build": build_info(), "bin_sha256": sha256(a.bin),
                 "model": os.path.basename(a.model), "model_bytes": os.path.getsize(a.model), "depths": a.depths,
                 "legs": a.legs, "presets": a.presets, "platform": sys.platform,
-                "env": recorded_env(),
+                "env": recorded_env(), "env_reset": sorted(ENV_RESET + tuple(PRESETS["q8"])),
                 "mmproj": [os.path.basename(a.mmproj), os.path.getsize(a.mmproj)] if "image" in a.legs and a.mmproj and os.path.isfile(a.mmproj) else None}
         with open(self.path("exactness", "json"), "w", encoding="utf-8", newline="\n") as f:
             json.dump({"meta": meta, "results": self.rec}, f, indent=1)
@@ -981,6 +1012,10 @@ def main():
     left = [k for k in PRESETS["q8"] if os.environ.get(k)]
     if left:
         print(f"     (this shell's {' and '.join(left)} are not used: each check runs its own preset's cache)", flush=True)
+    left = [k for k in ENV_RESET if k in os.environ]
+    if left:
+        print(f"     (this shell's {', '.join(left)} not used: every run starts without them, at the defaults, and a check "
+              "sets those it tests)", flush=True)
     t0 = time.monotonic()
     for leg in a.legs:
         print(f"== {leg} ({time.monotonic() - t0:.0f} s)", flush=True)

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "exactness.py")
@@ -20,8 +21,14 @@ SCRIPT = os.path.join(ROOT, "scripts", "exactness.py")
 # qwen38_mk: ids and a digest from the prompt (+ STUB_SALT); STUB_BREAK=d<n> / cap<n> / policy <spec> changes them at that
 # depth / chunk / draft policy (a job's --policy, else MK_POLICY, as the engine takes it; at depths above 0); depths above
 # 0 report drafts unless STUB_NO_DRAFTS=1; with MK_VERBOSE the prefill chunk line (STUB_BREAK=pfcap: 2048 whatever
-# MK_PF_CAP asks; nopfline: none)
-STUB_CLI = r'''
+# MK_PF_CAP asks; nopfline: none). Both stubs append the MK_* environment they were started with to STUB_ENV_LOG
+STUB_ENV = r'''
+import os
+if os.environ.get("STUB_ENV_LOG"):
+    with open(os.environ["STUB_ENV_LOG"], "a") as f:
+        f.write(" ".join(f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("MK_")) + "\n")
+'''
+STUB_CLI = STUB_ENV + r'''
 import hashlib, os, re, shlex, sys
 
 def run(args, out, err):
@@ -79,7 +86,7 @@ else:
 # without --mmproj is refused; with --agents and -v the slot prefill chunk line (STUB_BREAK=slotchunk: 0 whatever
 # MK_PF_SOLO asks; noslotline: none). With --agents 2 a chat request takes 0.4 s and GET /slots shows the requests in
 # flight as decoding (STUB_BREAK=serial: one at a time; beside: a reply that had another beside it changes)
-STUB_SERVER = r'''
+STUB_SERVER = STUB_ENV + r'''
 import contextlib, hashlib, json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port = int(sys.argv[sys.argv.index("--port") + 1])
@@ -288,14 +295,45 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertIn("tight gates vs no drafts: first difference at output token 5", out)
 
     def test_the_default_policy_job_runs_the_defaults_whatever_the_caller_set(self) -> None:
-        # (a caller's MK_POLICY that changes the drafted ids: the long check runs under it and fails, the policy batches
-        # run with it empty, so their first job is the engine's defaults and the policy checks pass)
+        # (a caller's MK_POLICY that changes the drafted ids reaches no run: the long check and the policy batches' first
+        # job run the engine's defaults)
         rc, out = self.run_script("polenv", "--legs", "long,policy", "--presets", "q8,F", MK_POLICY="stop=0.3",
                                   STUB_BREAK="policy stop=0.3")
-        self.assertEqual(rc, 1, out)
-        self.assertIn("FAIL long, q8, essay: greedy ids over 12 tokens identical at no drafts and 7", out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS long, q8, essay: greedy ids over 12 tokens identical at no drafts and 7", out)
         self.assertIn("PASS policy: greedy ids under every draft policy equal no drafts", out)
         self.assertIn("PASS policy F past its window: greedy ids under every draft policy equal no drafts", out)
+        self.assertIn("(this shell's MK_POLICY not used: every run starts without them", out)
+
+    def test_a_callers_settings_that_change_results_reach_no_run(self) -> None:
+        # (a shell left with a debugging or serving setup: every CLI and server run starts without ENV_RESET's variables,
+        # takes only what its check sets, and the results are a clean shell's; exactness.json lists what was reset and
+        # records only the MK_* that reached the runs)
+        legs = ("--legs", "depth,mtp,chunks,server,agents", "--presets", "q8")
+        self.assertEqual(self.run_script("env_clean", *legs)[0], 0)
+        log = os.path.join(self.tmp.name, "env_left.log")
+        shell = {"MK_EXACT": "0", "MK_PF_CAP": "512", "MK_PF_SOLO": "64", "MK_AGENTS": "2", "MK_NO_MTP": "1",
+                 "MK_CHAT_TEMPLATE_KWARGS": '{"enable_thinking":false}', "MK_SIDE_MAX": "0", "MK_LOOKUP": "1",
+                 "MK_FAULT": "cuda:1", "MK_TIMEOUT_S": "900"}
+        rc, out = self.run_script("env_left", *legs, STUB_ENV_LOG=log, **shell)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(this shell's MK_AGENTS, MK_CHAT_TEMPLATE_KWARGS, MK_EXACT, MK_FAULT, MK_LOOKUP, MK_NO_MTP, MK_PF_CAP, "
+                      "MK_PF_SOLO, MK_SIDE_MAX not used: ", out)
+        with open(log, encoding="utf-8") as f:
+            runs = [set(ln.split()) for ln in f]
+        self.assertGreater(len(runs), 10)
+        self.assertEqual([r for r in runs if any(f"{k}={v}" in r for k, v in shell.items() if k != "MK_TIMEOUT_S")], [])
+        self.assertTrue(all("MK_TIMEOUT_S=900" in r for r in runs))  # (not a setting that changes results: it stays)
+        self.assertEqual(sum("MK_PF_CAP=1280" in r and "MK_EXACT=1" in r for r in runs), 1)  # (the chunks check's own)
+        self.assertEqual(sum("MK_PF_SOLO=100" in r for r in runs), 1)  # (the agents check's own)
+        got = []
+        for run in ("env_clean", "env_left"):
+            with open(os.path.join(self.tmp.name, run, "exactness.json"), encoding="utf-8") as f:
+                got.append(json.load(f))
+        self.assertEqual(got[0]["results"], got[1]["results"])
+        meta = got[1]["meta"]
+        self.assertEqual(meta["env_reset"], sorted(exactness().ENV_RESET + ("MK_KV", "MK_KV_WIN")))
+        self.assertEqual([k for k in meta["env"] if k in shell], ["MK_TIMEOUT_S"])
 
     def test_policy_needs_the_long_check(self) -> None:
         rc, out = self.run_script("bad2", "--legs", "policy")
@@ -492,6 +530,33 @@ class OptionDocsTests(unittest.TestCase):
             opts = re.findall(r'add_argument\((?:"(-\w)", )?"(--[\w-]+)"', f.read())
         self.assertGreater(len(opts), 10)
         self.assertEqual([long for short, long in opts if f"`{short or long} " not in row], [])
+
+
+class EnvRecordTests(unittest.TestCase):
+    """what exactness.json records of the caller's MK_* environment (no stubs: every OS)"""
+
+    def test_paths_under_the_home_folder_are_recorded_with_a_tilde(self) -> None:
+        # (the file is shared for --compare: no account name in it)
+        ex = exactness()
+        for home in ("/home/al", "/home/al/"):
+            for value, want in (("/home/al/models/m.gguf", "~/models/m.gguf"), ("/home/al", "~"),
+                                ("/home/al/a.jinja:/home/al/b", "~/a.jinja:~/b"), ("x=/home/al/y", "x=~/y"),
+                                ("/home/alice/m.gguf", "/home/alice/m.gguf"), ("/home/al.old/m", "/home/al.old/m"),
+                                ("/mnt/home/al/m", "/mnt/home/al/m"), ("K*=6,V*=5", "K*=6,V*=5")):
+                self.assertEqual(ex.home_as_tilde(value, home), want, (home, value))
+        for home in ("/", "", "~", "C:\\"):  # (no home folder to hide)
+            self.assertEqual(ex.home_as_tilde("/x/y", home), "/x/y")
+        with mock.patch.object(ex, "WIN", True):  # (Windows: either separator, any case)
+            for value, want in (("C:\\Users\\Al\\models\\m.gguf", "~\\models\\m.gguf"), ("c:/users/al/m.gguf", "~/m.gguf"),
+                                ("G:\\m;C:\\Users\\Al\\m", "G:\\m;~\\m"), ("C:\\Users\\Alan\\m", "C:\\Users\\Alan\\m")):
+                self.assertEqual(ex.home_as_tilde(value, "C:\\Users\\Al"), want, value)
+        home = os.path.expanduser("~")
+        with mock.patch.dict(os.environ, {"MK_MMPROJ": os.path.join(home, "models", "p.gguf"), "MK_VERBOSE": "1",
+                                          "MK_EXACT": "0", "MK_KV": "K*=6,V*=5", "MK_API_KEY": "secret"}):
+            env = ex.recorded_env()
+        self.assertEqual(env["MK_MMPROJ"], os.path.join("~", "models", "p.gguf"))
+        self.assertEqual(env["MK_VERBOSE"], "1")
+        self.assertEqual([k for k in ("MK_EXACT", "MK_KV", "MK_API_KEY") if k in env], [])  # (reset, preset, secret)
 
 
 class CompareRuleTests(unittest.TestCase):
