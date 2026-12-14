@@ -256,7 +256,11 @@ engine calls behind each feature under
   whole prompt, bit for bit.
 - **Host store:** pinned 32 MiB chunks (`MK_STORE_CHUNK_MIB`) up to a budget. `MKEngine::park` copies a sequence
   (KV rows, window rings, recurrent state, token sequence, image spans, draft vocabulary, its newest checkpoints and
-  its pinned ones) and `unpark` makes the live engine that sequence again, bit for bit. `side_begin` / `side_end`
+  its pinned ones) and `unpark` makes the live engine that sequence again, bit for bit. Only the KV rows written since
+  a host copy and the device last matched move: every launch, prefill, state-file load and restore notes the rows it
+  writes, an unpark copies the rows another sequence wrote over the entry's, and the next park of the sequence it
+  brought back reuses the entry's chunks (kept meanwhile, the first freed when the store needs room) and copies the rows
+  written since; window rings, recurrent state and checkpoints are copied every time. `side_begin` / `side_end`
   keep the live sequence aside while a short request runs from position 0: the recurrent state is copied out at
   once, KV and window-ring rows only just before a launch would overwrite them (1024 rows at a time), and
   everything is copied back afterwards. After `unpark` or `side_end` the sequence continues with a prefill, which

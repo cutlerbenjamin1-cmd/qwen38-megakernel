@@ -28,7 +28,8 @@ import time
 
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
-         "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step", "api_guards", "cancel", "api")
+         "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_step",
+         "api_guards", "cancel", "api")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -1102,6 +1103,132 @@ def case_digest_D(L):
 
 def case_digest_F(L):
     return digest_reuse(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def park_reuse(L, env):
+    """Parks and unparks that copy only the KV rows that changed, bitwise: an unpark after another conversation (its rows
+    only), a park right after an unpark (no KV row), a park after the conversation went on from a checkpoint (the rows from
+    there), a park after a side request beside it (no KV row), each restored state against a fresh prefill of the same
+    tokens, and the next 64 greedy ids; store_info's last bytes bound each copy."""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", **env})
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_store_info.argtypes = [vp, ctypes.POINTER(ctypes.c_longlong), ctypes.c_int]
+    L.mk_park.argtypes = [vp, ctypes.c_int]
+    L.mk_unpark.argtypes = [vp, ctypes.c_int]
+    L.mk_side_begin.argtypes = [vp]
+    L.mk_side_end.argtypes = [vp]
+    L.mk_kv_sizes.argtypes = [vp] + [ctypes.POINTER(ctypes.c_longlong)] * 4
+    h = new(L, 32768)
+    if not check(bool(h), "the engine starts", L):
+        return False
+    sizes = [ctypes.c_longlong() for _ in range(4)]
+    L.mk_kv_sizes(h, *[ctypes.byref(x) for x in sizes])
+    pt, rest = sizes[0].value, sizes[1].value + sizes[2].value + 2 * sizes[3].value  # (rings, state, 2 checkpoints)
+    L.mk_store_budget(h, 8 * GiB)
+    L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)
+
+    def tok(text):
+        buf = (ctypes.c_int * (len(text) + 16))()
+        n = L.mk_tokenize(h, text, len(text), buf, len(text) + 16)
+        assert n > 0, err(L)
+        return list(buf[:n])
+
+    def feed(toks, cks=()):
+        arr = (ctypes.c_int * len(toks))(*toks)
+        ca = (ctypes.c_int * max(len(cks), 1))(*cks)
+        first = L.mk_prefill_cks(h, arr, len(toks), ca, len(cks), -1)
+        assert first >= 0, err(L)
+        return first
+
+    def digest():
+        n = L.mk_state_digest(h, None, 0)
+        assert n > 0, err(L)
+        a = (ctypes.c_ulonglong * n)()
+        L.mk_state_digest(h, a, n)
+        return list(a)
+
+    def decode(first, n=64):
+        out, got = (ctypes.c_int * 16)(), [first]
+        while len(got) < n:
+            k = L.mk_step(h, out, 16)
+            assert k >= 0, err(L)
+            got += list(out[:k])
+        return got[:n]
+
+    def copied():  # the last park / unpark's bytes (store_info)
+        a = (ctypes.c_longlong * 10)()
+        L.mk_store_info(h, a, 10)
+        return a[4]
+
+    def away(pid, what):  # another conversation over the device's rows, then pid back
+        L.mk_reset(h)
+        decode(feed(tok(reuse_text(60))))
+        return check(L.mk_unpark(h, pid) == 0, what, L)
+
+    toks, toks2 = tok(reuse_text(400)), tok(reuse_text(420))  # (toks2 goes on from inside toks: 20 functions more)
+    N, grid = len(toks), list(range(1024, len(toks), 1024))
+    same = next((i for i, (a, b) in enumerate(zip(toks, toks2)) if a != b), N)
+    ok = check(N > 4096 and same > grid[-1], f"{N} tokens, the longer prompt shares {same} of them (past the last checkpoint)")
+    first2 = feed(toks2, list(range(1024, len(toks2), 1024)))
+    fresh2, ids2 = digest(), decode(first2)
+    L.mk_reset(h)
+    first = feed(toks, grid)
+    fresh, ids0 = digest(), decode(first)
+    L.mk_reset(h)
+    first = feed(toks, grid)  # (parked as a switch parks: right after its prompt or reply, nothing written past it then)
+    pid = L.mk_park(h, 2)
+    if not check(pid > 0, f"parked (id {pid})", L) or not away(pid, "another conversation ran, the parked one is back"):
+        L.mk_free(h)
+        return False
+    ok &= check(digest() == fresh, "unparked: state bitwise equal to the fresh prefill")
+    ok &= check(copied() < pt * N + rest, f"... and it copied part of the rows ({copied() / MiB:.0f} MiB)")
+    pid = L.mk_park(h, 2)
+    ok &= check(pid > 0 and copied() <= rest, f"parked again at once: no KV row copied ({copied() / MiB:.0f} MiB)", L)
+    ok &= away(pid, "another conversation ran, back again")
+    ok &= check(digest() == fresh, "unparked: state bitwise equal to the fresh prefill")
+    ok &= check(decode(first) == ids0, "and the next 64 greedy ids equal")
+    n = L.mk_checkpoints(h, None, 0)
+    a = (ctypes.c_int * max(n, 1))()
+    L.mk_checkpoints(h, a, n)
+    ck = max([c for c in a[:n] if 0 < c <= same], default=0)
+    if not check(ck > 0 and L.mk_rewind_to(h, ck) == 0, f"back to the checkpoint at {ck}", L):
+        L.mk_free(h)
+        return False
+    first2 = feed(toks2[ck:])
+    ok &= check(digest() == fresh2, f"the longer prompt from {ck}: state bitwise equal to its fresh prefill")
+    pid = L.mk_park(h, 2)
+    ok &= check(pid > 0 and copied() < pt * (len(toks2) - ck + 1024) + rest,
+                f"parked: the rows from {ck} on copied ({copied() / MiB:.0f} MiB)", L)
+    ok &= away(pid, "another conversation ran, the longer one is back")
+    ok &= check(digest() == fresh2, "unparked: state bitwise equal to the longer prompt's fresh prefill")
+    ok &= check(L.mk_side_begin(h) == 0, "kept aside for a side request", L)
+    decode(feed(tok(reuse_text(60))))
+    ok &= check(L.mk_side_end(h) == 1, "the side request ran, the conversation is back", L)
+    pid = L.mk_park(h, 2)
+    ok &= check(pid > 0 and copied() <= rest, f"parked after the side request: no KV row copied ({copied() / MiB:.0f} MiB)", L)
+    ok &= away(pid, "another conversation ran, back again")
+    ok &= check(digest() == fresh2, "unparked: state bitwise equal to the longer prompt's fresh prefill")
+    ok &= check(decode(first2) == ids2, "and the next 64 greedy ids equal")
+    L.mk_free(h)
+    return ok
+
+
+def case_park_q8(L):
+    return park_reuse(L, {})
+
+
+def case_park_D(L):
+    return park_reuse(L, {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"})
+
+
+def case_park_F(L):
+    return park_reuse(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
 def case_digest_W1024(L):

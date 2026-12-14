@@ -288,6 +288,12 @@ Preset D's window rings add a little (38k: 63 ms to park, 74-92 ms to restore). 
 first park of a large conversation is slower, because page-locked memory is allocated at ~1 GB/s (5.7 s for the first
 120k-token park); after that the memory is reused.
 
+The table is the full copy. Switches back and forth copy less: a restore copies only the KV rows the conversations
+between wrote over the parked one (a short sub-agent's rows, say), and parking a conversation that was restored copies
+only the rows written since it came back (its host copy is kept while it is the cached one, and freed first when the
+budget needs the room). Window rings, the recurrent state and the checkpoints are copied every time; the `MiB copied`
+on the park / restore lines (`-v`) counts what moved.
+
 In practice: with OpenCode 2.0.32 on native Windows (230,000-token context, preset D), two coding sessions running at
 the same time finished in 110 s with ~72k prompt tokens prefilled, against 242 s and ~232k tokens with the store off.
 
