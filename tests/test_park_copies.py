@@ -37,6 +37,9 @@ TU = EXPORT + r'''
 #ifndef MK_KV_EMU
 #define MK_KV_EMU 0
 #endif
+#ifndef MK_TEST_PARK_FLIP
+#define MK_TEST_PARK_FLIP 0
+#endif
 #define MK_TEST_NAN 0
 typedef int cudaError_t;
 enum { cudaSuccess = 0, cudaErrorMemoryAllocation = 2, cudaHostAllocDefault = 0, cudaMemcpyHostToDevice = 1,
@@ -59,6 +62,10 @@ static cudaError_t cudaMemcpyAsync(void * d, const void * s, size_t n, int kind,
     (kind == cudaMemcpyDeviceToHost ? D2H : H2D) += n;
     return cudaSuccess;
 }
+static cudaError_t cudaMemcpy(void * d, const void * s, size_t n, int) {
+    memcpy(d, s, n);
+    return cudaSuccess;
+}
 constexpr int MAXD = 8, NKV = 2, HD = 64, N_ATT_SLOTS = 3;
 struct Ctl { int n = 0, dn_c = 0, mtp_valid = 0; };
 struct MKEngine {
@@ -74,7 +81,6 @@ struct MKEngine {
     bool unpark(int id);
     bool park_drop(int id);
     size_t park_need(int max_checkpoints) const;
-    size_t park_bytes(int id) const;
     void store_budget(size_t bytes);
 };
 struct MKEngine::Impl {
@@ -140,6 +146,10 @@ struct MKEngine::Impl {
     void wait_all(const char *, double) {}
     void wait_device(const char *, double) {}
     void rope_own_check() const {}
+    void own_live() {} // (a parallel slot left live put away first: never live here, live < 0)
+    struct OwnPeek {
+        explicit OwnPeek(Impl &) {}
+    };
     static constexpr int SW_BLK = 1024;
     bool sw_on = false, sw_broken = false;
     int sw_top = 0, sw_hi = 0, sw_rhi = 0;
@@ -405,20 +415,30 @@ EXPORT int mkt_ck(int si, int pos, int pin) { // a checkpoint saved into slot si
 EXPORT int mkt_park(int k) {
     const size_t need = E.park_need(k);
     const Snap s = snap(I.park_cks(k));
-    const int id = E.park(k);
+    int id;
+    try {
+        id = E.park(k);
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
     if (id > 0) {
         if (!entry_ok(id)) return -2;
-        if (E.park_bytes(id) > need) return ERR = "park: more chunks than a fresh copy", -2;
+        if (I.parked.at(id).blob.chunks.size() * I.hs_chunk > need) return ERR = "park: more chunks than a fresh copy", -2;
         SN[id] = s;
     }
     return store_ok() ? id : -2;
 }
+EXPORT void mkt_live(int k) { I.live = k; } // (k >= 0: as if a parallel slot's state were in the Impl)
 // unpark id: 1 brought back as parked (and the rows past it untouched), 0 no such entry, -1 a check failed
 EXPORT int mkt_unpark(int id) {
     if (!SN.count(id)) return E.unpark(id) ? (ERR = "unpark: an unknown entry", -1) : 0;
     const Snap s = SN[id];
     const std::string above = rows(s.top, I.hb.ctx);
-    if (!E.unpark(id)) return ERR = "unpark: refused", -1;
+    try {
+        if (!E.unpark(id)) return ERR = "unpark: refused", -1;
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
     SN.erase(id);
     if (!same(s, "unpark")) return -1;
     if (rows(s.top, I.hb.ctx) != above) return ERR = "unpark: wrote rows past the entry", -1;
@@ -586,8 +606,7 @@ STORE = ("char * MKEngine::Impl::hs_take() {", "char * MKEngine::Impl::hs_new() 
          "void MKEngine::store_budget(size_t bytes) {", "bool MKEngine::side_begin() {", "int MKEngine::side_end() {",
          "int MKEngine::side_end_park(int max_checkpoints, int * id) {", "int MKEngine::side_unpark(int id) {",
          "void MKEngine::side_drop() {", "int MKEngine::park(int max_checkpoints) {", "bool MKEngine::unpark(int id) {",
-         "bool MKEngine::park_drop(int id) {", "size_t MKEngine::park_need(int max_checkpoints) const {",
-         "size_t MKEngine::park_bytes(int id) const {")
+         "bool MKEngine::park_drop(int id) {", "size_t MKEngine::park_need(int max_checkpoints) const {")
 
 
 def _tu():
@@ -780,6 +799,45 @@ class ParkCopies(_Case):
         self.unpark(a)  # (the shadow's: both again)
         self.assertEqual([self.L.mkt_kept(i) for i in range(4)], [1, 1, 0, 0])
 
+    def test_a_park_or_unpark_with_a_parallel_slot_live_is_refused(self):
+        # (every caller puts a live slot away first: c5a525d's slot calls on return, the lazy swap-out's own_live)
+        self.init()
+        self.L.mkt_write(0, 100, 0)
+        a = self.park()
+        self.L.mkt_live(0)
+        self.assertEqual(self.L.mkt_park(2), -3)
+        self.assertIn("parallel slot", self.err())
+        self.L.mkt_live(-1)
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 40, 0)
+        self.L.mkt_live(0)
+        self.assertEqual(self.L.mkt_unpark(a), -3)
+        self.assertIn("parallel slot", self.err())
+        self.L.mkt_live(-1)
+        self.L.mkt_write(0, 40, 0)  # (the refused unpark reset the live sequence: unpark's first step)
+        self.unpark(a)  # (the entry is still there, and still right)
+
+    def test_only_the_constructor_and_lane_swap_set_the_kv_buffers(self):
+        # every store copy lives in the Impl and maps rows through hb: the own sequence's KV buffers (and their format,
+        # row stride, rings) are set by the constructor and only exchanged by lane_swap (a slot's state in, then back)
+        fields = r"(?:kc|vc|ksc|vsc|kvp|kvs|kvrp|kvrs|kvb|kvr|kvrv|ctx|kvq8|kvwin|kvrc)"
+        own = r"(?:^|[^\w.>])(?:(?:I|p|p_|this)(?:\.|->))?hb"
+        pats = [re.compile(own + r"\." + fields + r"\b(?:\[[^\]]*\])*\s*=(?!=)"),
+                re.compile(r"(?:^|[;{])\s*(?:(?:I|p|p_|this)(?:\.|->))?hb\s*=(?!=)"),  # (the member as a whole, not a local hb)
+                re.compile(r"swap\(\s*(?:(?:I|p|p_)(?:\.|->))?hb\b"), re.compile(r"memcpy\(\s*&\s*(?:(?:I|p|p_)(?:\.|->))?hb\b")]
+        where = {}
+        for f in sorted(list(ROOT.glob("*.cu")) + list(ROOT.glob("*.cpp")) + list(ROOT.glob("*.h"))):
+            if f.name == "qwen38_mk.cu":  # (device code: cB, the view tables)
+                continue
+            fn = None
+            for i, ln in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+                m = re.match(r"^(?:[\w:<>*&, ]+ )?MKEngine::(?:Impl::)?(~?\w+)\(", ln)
+                if m:
+                    fn = m[1]
+                if not ln.lstrip().startswith("//") and any(p.search(ln) for p in pats):
+                    where.setdefault((f.name, fn), []).append(i)
+        self.assertEqual(sorted(where), [("lanes.cu", "lane_swap"), ("loader.cu", "Impl")], where)
+
     def test_a_checkpoint_written_without_a_new_generation_is_caught(self):
         # the checks see what the generations guard: a block rewritten under the generation an entry recorded stays stale
         self.init()
@@ -832,6 +890,32 @@ class ParkCopies(_Case):
         self.L.mkt_note(1)
         self.L.mkt_write(20, 110, 0)
         self.assertEqual(self.L.mkt_park(2), -2)
+        self.assertIn("KV piece differs", self.err())
+
+
+class ParkCopiesFlip(_Case):
+    """a -DMK_TEST_PARK_FLIP=1 build: a park over the shadow leaves one wrong byte in a row it kept, an unpark one in a row
+    it left on the device, which the checks see (the GPU check of the same build: capi_checks' park cases FAIL)"""
+    DEFINES = ("MK_TEST_PARK_FLIP 1",)
+
+    def test_the_skipped_copies_are_caught(self):
+        self.init()
+        self.L.mkt_write(0, 300, 0)
+        a = self.park()  # (fresh: nothing kept, nothing flipped)
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 50, 0)
+        self.park()
+        self.assertEqual(self.L.mkt_unpark(a), -1)  # (rows 50 .. 299 left on the device: one flipped)
+        self.assertIn("KV rows differ", self.err())
+        self.init()
+        self.L.mkt_write(0, 100, 0)
+        a = self.park()
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 100, 0)  # (every row rewritten: a full restore, nothing left, nothing flipped)
+        self.park()
+        self.unpark(a)
+        self.L.mkt_write(100, 110, 0)
+        self.assertEqual(self.L.mkt_park(2), -2)  # (rows 0 .. 99 kept from the shadow: one flipped in the entry)
         self.assertIn("KV piece differs", self.err())
 
 

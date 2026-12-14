@@ -11,6 +11,13 @@
 
 using namespace mk;
 
+// test build (-DMK_TEST_PARK_FLIP=1): a park that keeps KV rows of the shadow flips one byte of such a row in its entry,
+// an unpark that leaves rows on the device one byte of such a row there, so the restored state differs from a fresh
+// prefill (scripts/capi_checks.py's park cases fail): the copies they skip are skipped
+#ifndef MK_TEST_PARK_FLIP
+#define MK_TEST_PARK_FLIP 0
+#endif
+
 // the loader's host helpers (types of Impl's members): one definition for every host file
 namespace mk {
 #include "loader.cuh"

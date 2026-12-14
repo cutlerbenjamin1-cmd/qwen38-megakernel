@@ -351,6 +351,7 @@ int MKEngine::Impl::park_entry(int max_cks) {
             I.hs_release(b);
         }
     } rel{*this, e.blob};
+    if (live >= 0) throw std::runtime_error("park: a parallel slot's state is in the engine, not its own sequence's");
     kv_fold();
     e.book = book_get();
     e.top = seq_top();
@@ -396,6 +397,20 @@ int MKEngine::Impl::park_entry(int max_cks) {
     }
     wait_device("park copies", wd_long());
     if (!ok) return -1;
+    if constexpr (MK_TEST_PARK_FLIP != 0)
+        if (over) { // (test build: the first row kept from the shadow, one byte of it flipped in the entry)
+            int p = 0;
+            for (const auto & r : rows)
+                if (r.first <= p) p = std::max(p, r.second);
+            if (p < e.top) {
+                const HsPiece q = kv_pieces(e.kv, p, p + 1)[0];
+                char b;
+                blob_at(e.blob, q.off, &b, 1, false, true);
+                b ^= 1;
+                blob_at(e.blob, q.off, &b, 1, true, true);
+                fprintf(stderr, "[mk] MK_TEST_PARK_FLIP: the park kept row %d from its unpark: one byte of it flipped\n", p);
+            }
+        }
     e.blob.used = end;
     const int id = park_next++;
     hs_bytes = n + kvn;
@@ -485,6 +500,7 @@ bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t f
 }
 
 size_t MKEngine::Impl::entry_get(Parked & e) {
+    if (live >= 0) throw std::runtime_error("unpark: a parallel slot's state is in the engine, not its own sequence's");
     kv_fold();
     const int x = std::min(e.glo, e.top), y = e.glo < e.ghi ? std::min(e.ghi, e.top) : x; // (its gap's rows below top)
     if (x < y) kv_note(x, y);
@@ -506,6 +522,17 @@ size_t MKEngine::Impl::entry_get(Parked & e) {
         n += ck_item_bytes(c.ring_ok);
     }
     wait_device("unpark copies", wd_long());
+    if constexpr (MK_TEST_PARK_FLIP != 0) {
+        const int p = x > 0 ? 0 : y < e.top ? y : -1; // (test build: a row left on the device, one byte of it flipped there)
+        if (p >= 0) {
+            const HsPiece q = kv_pieces(e.kv, p, p + 1)[0];
+            char b;
+            CK(cudaMemcpy(&b, q.p, 1, cudaMemcpyDeviceToHost));
+            b ^= 1;
+            CK(cudaMemcpy(q.p, &b, 1, cudaMemcpyHostToDevice));
+            fprintf(stderr, "[mk] MK_TEST_PARK_FLIP: the unpark left row %d on the device: one byte of it flipped\n", p);
+        }
+    }
     kv_fold(); // (the rows just written: in the other entries' gaps)
     if (memlog)
         fprintf(stderr, "[mk-mem] unpark: %d positions, KV rows %.1f of %.1f MB copied (positions %d .. %d)\n", e.top, kvn / 1e6,
