@@ -2080,7 +2080,7 @@ class ChatTemplateOptionTests(_HttpCase):
     def test_enable_thinking_is_true_false_or_null(self) -> None:
         """chat_template_kwargs' enable_thinking of another type ("false", 0, ...: Qwen3.8's template would think without
         the effort's instruction) is a 400 naming the field on every route that renders, and in --chat-template-kwargs /
-        MK_CHAT_TEMPLATE_KWARGS a startup error; null reaches the template as it is, as in llama-server v1.0.0"""
+        MK_CHAT_TEMPLATE_KWARGS a startup error; null is the key left out, so what lies under it decides"""
         srv, http_ = self._server(self.UNSLOTH)
         user = [{"role": "user", "content": "hi"}]
         for v in ("false", "true", 0, 1, 0.5, [], {}):
@@ -2100,20 +2100,37 @@ class ChatTemplateOptionTests(_HttpCase):
         for v, think in ((True, True), (False, False)):
             status, o = prompt({"enable_thinking": v})
             self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, think), v)
-        status, o = prompt({"enable_thinking": None})
-        self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, True))
-        self.assertNotIn("Reasoning effort is set to", o["prompt"])  # (the template's own reading of null)
+        absent = prompt({})
+        self.assertEqual(prompt({"enable_thinking": None}), absent)  # (not the template's own reading of null)
+        self.assertIn("Reasoning effort is set to", absent[1]["prompt"])
         status, o = self._post(http_, "/v1/chat/completions", {"messages": user, "max_tokens": 5,
                                                                 "chat_template_kwargs": {"enable_thinking": None}})
         self.assertEqual(status, 200, o)
+        null = {"chat_template_kwargs": {"enable_thinking": None}}
+        off = prompt({"enable_thinking": False})[1]["prompt"]
+        no_think = [{"role": "user", "content": "hi /no_think"}]
+        for body in ({"messages": user, "reasoning_effort": "none", **null}, {"messages": no_think, **null}):
+            status, o = self._post(http_, "/apply-template", body)
+            self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, False), body)
+        srv.args.chat_template_kwargs = {"enable_thinking": False}  # (as main leaves --chat-template-kwargs)
+        self.assertEqual(self._post(http_, "/apply-template", {"messages": user, **null}), (200, {"prompt": off}))
+        srv.args.chat_template_kwargs = None
+        def count(body):
+            return self._post(http_, "/v1/messages/count_tokens", {"model": "m", "messages": user, **body})
+        on = {"thinking": {"type": "enabled"}}
+        self.assertEqual(count({**on, **null}), count(on))  # (Anthropic's thinking decides, with its effort line)
+        self.assertEqual(count(null), count({}))
+        self.assertNotEqual(count(on), count({}))
         for v in ('"false"', "0", "[]"):
             code, err, _ = self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)
             self.assertEqual(code, 2, v)
             self.assertIn("--chat-template-kwargs: enable_thinking must be true, false or null, not a", err)
             with mock.patch.dict(os.environ, {"MK_CHAT_TEMPLATE_KWARGS": '{"enable_thinking": %s}' % v}):
                 self.assertEqual(self._main()[0], 2, v)
-        for v in ("false", "null"):
-            self.assertEqual(self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)[0], None, v)
+        for v, used in (("false", '{"enable_thinking": false}'), ("null", "{}")):
+            with mock.patch.object(self.mk, "log") as log:
+                self.assertEqual(self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)[0], None, v)
+            self.assertIn(mock.call(f"chat template kwargs: {used} (under each request's)"), log.call_args_list)
 
     def test_the_gguf_template_as_a_file_renders_byte_identical_prompts(self) -> None:
         """the GGUF's own template given as a file (written with CRLF line ends, as an extraction on Windows writes it):

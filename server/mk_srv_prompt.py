@@ -37,15 +37,25 @@ def text_bytes(text):
 
 def thinking_flag_error(kw):
     """what is wrong with chat_template_kwargs' enable_thinking (a request's, or --chat-template-kwargs'), else None.
-    true and false are taken, and null, handed to the template as it is (llama-server v1.0.0 takes it so, and refuses a
-    string). Any other value would reach the template too, where it fails both of Qwen3.8's tests `enable_thinking is
-    true` and `is false`: thinking on without the reasoning effort's instruction, a prompt no boolean renders."""
+    true and false are taken, and null, which the server reads as the key left out (drop_null_thinking; llama-server
+    v1.0.0 refuses a string). Any other value would reach the template, where it fails both of Qwen3.8's tests
+    `enable_thinking is true` and `is false`: thinking on without the reasoning effort's instruction, a prompt no
+    boolean renders."""
     v = kw.get("enable_thinking")
     if v is None or isinstance(v, bool):
         return None
     kind = ("a string" if isinstance(v, str) else "a number" if isinstance(v, (int, float)) else
             "an array" if isinstance(v, list) else "an object")
     return f"enable_thinking must be true, false or null, not {kind}"
+
+
+def drop_null_thinking(kw):
+    """kw (a chat_template_kwargs dict, changed in place) without an enable_thinking of null: null is the key left out,
+    so the defaults under it decide (--chat-template-kwargs, reasoning_effort none, a soft switch, Anthropic's thinking)
+    and the template never reads null as thinking on without its effort line"""
+    if "enable_thinking" in kw and kw["enable_thinking"] is None:
+        del kw["enable_thinking"]
+    return kw
 
 
 class TokenMemo:
@@ -103,7 +113,7 @@ class PromptMixin:
         why = thinking_flag_error(kw)
         if why:
             raise BadRequest(f"chat_template_kwargs.{why}")
-        kw = dict(kw)
+        kw = drop_null_thinking(dict(kw))
         # OpenAI's top-level field: its level wins over chat_template_kwargs' reasoning_effort, as in llama-server v1.0.0
         # (which sets the kwarg once the request's and the server's are merged); none turns thinking off unless the
         # kwargs turn it on

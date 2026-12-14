@@ -52,7 +52,7 @@ from mk_http import listen, make_handler, make_loading_handler
 from mk_limits import TIMEOUT_S, env_int
 from mk_log import CON, log
 from mk_media import VideoDecoder, video_codecs
-from mk_srv_prompt import thinking_flag_error
+from mk_srv_prompt import drop_null_thinking, thinking_flag_error
 from mk_template import ChatTemplateArg, chat_template_source, jinja2_too_old
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -208,8 +208,8 @@ def main():
                          "(env MK_REASONING_FORMAT)")
     ap.add_argument("--chat-template-kwargs", default=os.environ.get("MK_CHAT_TEMPLATE_KWARGS") or None, metavar="JSON",
                     help="defaults for every request's chat_template_kwargs (a JSON object of "
-                         + ", ".join(TEMPLATE_KWARGS) + "; enable_thinking true, false or null; the request's "
-                         "own win), e.g. '{\"enable_thinking\": false}' "
+                         + ", ".join(TEMPLATE_KWARGS) + "; enable_thinking true, false or null, null as if left "
+                         "out; the request's own win), e.g. '{\"enable_thinking\": false}' "
                          "(env MK_CHAT_TEMPLATE_KWARGS)")
     ap.add_argument("--temp", type=float, default=mk_limits.DEF_TEMP, metavar="T",
                     help=f"sampling temperature of a request without one (0: greedy; default {mk_limits.DEF_TEMP:g})")
@@ -323,7 +323,7 @@ def main():
                      "the template)")
         if thinking_flag_error(kw):
             ap.error(f"--chat-template-kwargs: {thinking_flag_error(kw)}")
-        args.chat_template_kwargs = kw
+        args.chat_template_kwargs = drop_null_thinking(kw)
         log(f"chat template kwargs: {json.dumps(kw)} (under each request's)")
     if args.reasoning_format != "auto":
         log(f"reasoning format: {args.reasoning_format}")

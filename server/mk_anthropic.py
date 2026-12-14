@@ -225,7 +225,8 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
     kw = dict(body.get("chat_template_kwargs") or {})
     if think is not None and not (isinstance(think, dict) and think.get("type") in ("enabled", "adaptive", "disabled")):
         raise BadRequest("thinking: {\"type\": \"enabled\" | \"adaptive\" | \"disabled\"}")
-    kw.setdefault("enable_thinking", bool(think) and think["type"] != "disabled")
+    if kw.get("enable_thinking") is None:  # (absent, or null read as absent: the thinking field decides)
+        kw["enable_thinking"] = bool(think) and think["type"] != "disabled"
     eff = EFFORT.get(oc.get("effort")) if isinstance(oc, dict) else None
     if eff and kw["enable_thinking"]:  # (over chat_template_kwargs' reasoning_effort, as on the chat route: render)
         out["reasoning_effort"] = eff
