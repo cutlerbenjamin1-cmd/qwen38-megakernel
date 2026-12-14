@@ -222,7 +222,7 @@ engine library and the model file exist, print one line with the settings, and s
 ```text
 <MK_PYTHON> server/mk_server.py -m <MK_MODEL> --host <MK_HOST> --port <port> -c <ctx> --kv q8 -d <MK_DRAFT>
     --exact-reuse                                   (unless MK_EXACT_REUSE=0)
-    --mmproj <file> [--image-max-tokens N] [--video-fps F] [--video-max-tokens N]   (when images are on)
+    --mmproj <file> --image-cache 32 [--image-max-tokens N] [--video-fps F] [--video-max-tokens N]   (when images are on)
     --chat-template-file <MK_CHAT_TEMPLATE_FILE>    (when set)
     --temp / --top-p / --top-k / --min-p <MK_TEMP / MK_TOP_P / MK_TOP_K / MK_MIN_P>   (each when set)
 ```
@@ -311,8 +311,8 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--vision-backend` | - | `auto` | `cpu` (the AVX2 / FMA encoder), `mtmd` (llama.cpp's), `auto` (cpu when the CPU has AVX2 and FMA) | changes (image rows) |
 | `--image-min-tokens` | - | `0`: the projector's | fewest tokens per image | changes (image rows) |
 | `--image-max-tokens` | `MK_IMAGE_MAX_TOKENS` (launchers) | `0`: the projector's (4096 for Qwen3.x) | most tokens per image; fewer encode faster | changes (image rows) |
-| `--image-cache` | - | `8` | images kept decoded / encoded for reuse by later requests | - |
-| `--image-cache-mb MB` | `MK_IMAGE_CACHE_MB` | `2048` | most host memory in MB the cached images hold between requests: past it, as past `--image-cache`, the least recently used are freed; the images of running requests count but stay. An image holds its rows once encoded (20 KB a token for the 27B: 80 MB at 4,096 tokens), before that its resized pixels (3 KB a token; the mtmd backend keeps them as fp32, 12 KB a token, beside the rows). At the defaults the count binds first (8 images of 80 MB); `0`: no limit but `--image-cache` | - |
+| `--image-cache` | - | `8`; the launchers `32` | images kept decoded / encoded for reuse by later requests. The launchers' 32 is as many as one request may carry (`MK_MAX_IMAGES`), so a conversation's earlier images are not decoded again each turn (~0.2 s for a 12 MP JPEG) while they fit `--image-cache-mb`: 32 screenshots of 1080p (~2,000 tokens, ~40 MB each encoded) hold ~1.3 GB | - |
+| `--image-cache-mb MB` | `MK_IMAGE_CACHE_MB` | `2048` | most host memory in MB the cached images hold between requests: past it, as past `--image-cache`, the least recently used are freed; the images of running requests count but stay. An image holds its rows once encoded (20 KB a token for the 27B: 80 MB at 4,096 tokens), before that its resized pixels (3 KB a token; the mtmd backend keeps them as fp32, 12 KB a token, beside the rows). At the server's defaults the count binds first (8 images of 80 MB); at the launchers' 32 the megabytes do for images of more than ~3,300 tokens (25 of 80 MB); `0`: no limit but `--image-cache` | - |
 | `--video-fps` | `MK_VIDEO_FPS` (launchers) | `2.0` (Qwen3-VL's, as Hugging Face's processor and llama.cpp) | video frames sampled per second, in (0, 30]; two frames make one grid of tokens, after its time as text | changes (video rows) |
 | `--video-max-tokens` | `MK_VIDEO_MAX_TOKENS` (launchers) | `0`: `--image-max-tokens` | most tokens per frame pair (0 or at least 8; the cpu backend only); fewer fit longer clips | changes (video rows) |
 | `--video-cache` | - | `2` | videos kept decoded / encoded for the next requests of a conversation | - |

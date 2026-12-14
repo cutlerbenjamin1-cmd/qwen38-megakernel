@@ -7,6 +7,8 @@
 #   MK_MMPROJ           the vision projector (default: mmproj-BF16.gguf, unsloth's file name, next to the model or in
 #                       ~/models, else ~/models/mmproj-Qwen3.8-27B-BF16.gguf; MK_MMPROJ= turns images off)
 #   MK_IMAGE_MAX_TOKENS tokens per image (default: the mmproj's, 4096); fewer tokens encode faster
+#   MK_IMAGE_CACHE_MB   host memory for the images kept between turns (default 2048: images on, up to 32 of them,
+#                       20 KB a token once encoded, ~40 MB for a 1080p screenshot, 80 MB at 4096 tokens)
 #   MK_VIDEO_FPS        video input (input_video parts, with the mmproj; needs ffmpeg: on PATH, MK_FFMPEG, or
 #                       pip install imageio-ffmpeg): frames sampled per second (default 2, Qwen3-VL's)
 #   MK_VIDEO_MAX_TOKENS tokens per video frame pair (default: the image limit); fewer fit longer clips
@@ -105,7 +107,8 @@ else
 fi
 VA=() VS=off
 if [ -n "$MMPROJ" ] && [ -f "$MMPROJ" ] && [ -f "$HERE/libqwen38vision.so" ]; then
-    VA=(--mmproj "$MMPROJ" ${MK_IMAGE_MAX_TOKENS:+--image-max-tokens "$MK_IMAGE_MAX_TOKENS"}
+    # (--image-cache 32: every image a request may carry stays decoded and encoded between turns, within --image-cache-mb)
+    VA=(--mmproj "$MMPROJ" --image-cache 32 ${MK_IMAGE_MAX_TOKENS:+--image-max-tokens "$MK_IMAGE_MAX_TOKENS"}
         ${MK_VIDEO_FPS:+--video-fps "$MK_VIDEO_FPS"} ${MK_VIDEO_MAX_TOKENS:+--video-max-tokens "$MK_VIDEO_MAX_TOKENS"})
     VS="on the CPU ($(basename "$MMPROJ"))"
 fi

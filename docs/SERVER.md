@@ -833,10 +833,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   backend, which resizes inside libmtmd, refuses such an image (400). Every image within the limit keeps llama.cpp's
   size and pixels.
 - **Reuse:** an image's placeholder tokens are all alike, so the reused prefix ends at the first image that is not the
-  same file (content hash) at the same place. Decoded and encoded images are cached (`--image-cache` [8] images between
-  requests, in at most `--image-cache-mb` [2048] MB: an encoded image holds its rows, 20 KB a token, 80 MB at 4,096
-  tokens; past either limit the least recently used one is freed; a request holds every image it references until it
-  ends, so it may use more).
+  same file (content hash) at the same place. Decoded and encoded images are cached (`--image-cache` [8; the launchers
+  32] images between requests, in at most `--image-cache-mb` [2048] MB: an encoded image holds its rows, 20 KB a token,
+  80 MB at 4,096 tokens; past either limit the least recently used one is freed; a request holds every image it
+  references until it ends, so it may use more).
 - **Encode time** (Ryzen 9 5900XT, 16 cores, BF16 mmproj, steady state): 0.51 s for a 448 x 448 image (196
   tokens), 0.78 s for 640 x 480 (300), 3.56 s for 1024 x 1024 (1,024). The first encode after the load costs ~0.5 s
   more, which the server absorbs with a warm-up encode at startup; a new image after the CPU has been idle takes
