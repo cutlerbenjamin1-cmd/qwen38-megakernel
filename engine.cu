@@ -339,6 +339,7 @@ void MKEngine::Impl::release() noexcept {
     }
     for (auto & p : parked)
         for (char * c : p.second.blob.chunks) mk_host_free(c);
+    for (char * c : shadow.blob.chunks) mk_host_free(c);
     for (char * c : sw_blob.chunks) mk_host_free(c);
     for (char * c : hs_free) mk_host_free(c);
     for (cudaStream_t s : {pf_s2, pf_s3}) // (MK_K8 bit 1, pf_fork)
@@ -377,9 +378,10 @@ int MKEngine::Impl::ctx_limit() const {
     return (int) std::min<uint64_t>(cl != file.ints.end() && cl->second > 0 ? cl->second : 1u << 20, 1u << 20);
 }
 
-void MKEngine::Impl::emb_reserve(size_t floats) {
-    if (floats <= emb_cap) return;
+void MKEngine::Impl::emb_reserve() {
     pf_init();
+    const size_t floats = (size_t) 2 * hp.cap * D;
+    if (floats <= emb_cap) return;
     wait_all("the work queued before an image prompt", wd_long()); // (no kernel still reads the old rows)
     if (emb_host) CK(mk_host_free(emb_host));
     emb_host = nullptr;
@@ -397,6 +399,7 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only)
     // T > MAXT run MAXD), and the MTP's rows past the verify rows (its draft rows; catch-up only: the bonus position's)
     const int rows = T > MAXT ? MAXD : T > 5 ? MAXT : T, wrote = hctl.n + std::max(rows, T + (mtp_only ? 1 : ndraft));
     sw_need(wrote); // (side request: the kept sequence's rows there go to the host store first)
+    kv_note(std::min(hctl.n, hctl.mtp_valid), wrote); // (park copies; the MTP catch-up rows start at mtp_valid)
     kv_top = std::max(kv_top, wrote); // (ring_rewind: the window rows these rows' ring slots held)
     Launch L{mode, T, last, mtp_only ? -1 : ndraft, score, smp_temp, smp_top_p, smp_min_p, smp_top_k, seq_view(), smp_seed};
     for (int k = 0; k < MAXD - 1; k++) {
@@ -1119,7 +1122,11 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         else if (s.pos < n0) cut = &s;
     std::vector<MKImage> images = images_in;
     std::sort(images.begin(), images.end(), [](const MKImage & a, const MKImage & b) { return a.pos < b.pos; });
-    std::vector<int> erow; // the batched part's rows in emb_host (positions n0 .. end - 2), -1: token_embd
+    std::vector<int> erow; // the batched part's image rows (positions n0 .. end - 2): emb_src indices, -1: token_embd
+    struct EmbClear { // (emb_src points into the caller's images: for this call only)
+        Impl * p;
+        ~EmbClear() { p->emb_src.clear(); }
+    } emb_clear{p_};
     if (!images.empty() || cut) {
         if (!batched || end - n0 < 2 || !p_->st_dir.empty())
             throw std::runtime_error("images need the batched prefill (not MK_PREFILL=mk, not prefill_state)");
@@ -1146,13 +1153,16 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         if (cut && !cut_ok)
             throw std::runtime_error("the sequence was rewound to " + std::to_string(n0) + ", inside the image at " +
                                      std::to_string(cut->pos) + ": pass that image again");
-        p_->emb_reserve(rows * D);
+        p_->emb_reserve();
+        p_->emb_src.assign(rows, nullptr);
         erow.assign((size_t) (end - (rows_only ? 0 : 1) - n0), -1); // (a row per position of the batched part)
         size_t r = 0;
         for (const MKImage & m : images) {
             const int a = std::max(m.pos, n0), n = m.pos + m.nx * m.ny - a;
-            memcpy(p_->emb_host + r * D, m.embd + (size_t) (a - m.pos) * D, (size_t) n * D * sizeof(float));
-            for (int q = 0; q < n; q++) erow[(size_t) (a - n0 + q)] = (int) (r + q);
+            for (int q = 0; q < n; q++) {
+                p_->emb_src[r + q] = m.embd + (size_t) (a - m.pos + q) * D;
+                erow[(size_t) (a - n0 + q)] = (int) (r + q);
+            }
             r += n;
         }
     }
@@ -1492,6 +1502,10 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
     p_->logits_alloc();
     mk_from = std::min(std::max(mk_from, 0), N);
     std::vector<int> erow;
+    struct EmbClear { // (emb_src points into the caller's images: for this call only)
+        Impl * p;
+        ~EmbClear() { p->emb_src.clear(); }
+    } emb_clear{p_};
     if (!images.empty()) { // (the batched part's rows, as prefill stages them)
         size_t rows = 0;
         int prev = 0;
@@ -1505,13 +1519,16 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
         }
         for (const MKImage & m : im) p_->spans.push_back({m.pos, m.nx, m.ny});
         p_->rope_sync();
-        p_->emb_reserve(rows * D);
+        p_->emb_reserve();
+        p_->emb_src.assign(rows, nullptr);
         erow.assign((size_t) mk_from, -1);
         size_t r = 0;
         for (const MKImage & m : im) {
             const int n = m.nx * m.ny;
-            memcpy(p_->emb_host + r * D, m.embd, (size_t) n * D * sizeof(float));
-            for (int q = 0; q < n; q++) erow[(size_t) m.pos + q] = (int) (r + q);
+            for (int q = 0; q < n; q++) {
+                p_->emb_src[r + q] = m.embd + (size_t) q * D;
+                erow[(size_t) m.pos + q] = (int) (r + q);
+            }
             r += n;
         }
     }

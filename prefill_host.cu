@@ -507,6 +507,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
     pf_init();
     const int kv_top0 = kv_top;
     sw_need(n0 + (int) toks.size()); // (side request)
+    kv_note(n0, n0 + (int) toks.size()); // (park copies)
     kv_top = std::max(kv_top, n0 + (int) toks.size()); // (ring_rewind)
     pf_cancelled = false;
     ck_scr_guard(); // the scratch may still be the source of an end save's copy
@@ -525,6 +526,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
     auto gap_mark = [&](int c, int k) {
         if (pf_gaps) CK(cudaEventRecord(pf_gev[4 * c + k], 0));
     };
+    std::vector<int> eix(erow ? (size_t) 2 * cap : 0); // (a chunk's image rows in emb_host's ring: emb_stage, a half per parity)
     for (int c0 = 0; c0 < N; c0 += cap) {
         // MKEngine::cancel: stop at this chunk boundary (a host flag, no device sync; the chunks already enqueued finish
         // in the tail wait below). The caller (MKEngine::prefill) discards what they computed.
@@ -544,12 +546,16 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             for (const Snap & q : *snaps)
                 if (q.pos > n && q.pos <= n + T && sn < stg_n) sp[sn] = q.pos, ss[sn++] = q.slot;
         const bool img = erow && std::any_of(erow + c0, erow + c0 + T, [](int r) { return r >= 0; });
+        // the chunk's image rows into ring half ci & 1, which chunk ci - 2 read: finished (ahead: waited for at the end of
+        // chunk ci - 1; else chunk ci - 1's synchronous token upload waited for the stream)
+        int * const ix = img ? eix.data() + (size_t) (ci & 1) * cap : nullptr;
+        if (img) emb_stage(erow + c0, T, ci & 1, ix);
         if (ahead) { // stream-ordered behind the previous chunk (pageable source: staged at the call, no device wait)
             CK(cudaMemcpyAsync(hp.tok, toks.data() + c0, T * sizeof(int), cudaMemcpyHostToDevice, 0));
-            if (img) CK(cudaMemcpyAsync(hp.erow, erow + c0, T * sizeof(int), cudaMemcpyHostToDevice, 0));
+            if (img) CK(cudaMemcpyAsync(hp.erow, ix, T * sizeof(int), cudaMemcpyHostToDevice, 0));
         } else {
             CK(cudaMemcpy(hp.tok, toks.data() + c0, T * sizeof(int), cudaMemcpyHostToDevice));
-            if (img) CK(cudaMemcpy(hp.erow, erow + c0, T * sizeof(int), cudaMemcpyHostToDevice));
+            if (img) CK(cudaMemcpy(hp.erow, ix, T * sizeof(int), cudaMemcpyHostToDevice));
         }
         ck_issue_restore(); // a due checkpoint restore streams in from here on (waited for per layer group below)
         ring_snap_guard();  // (MK_EXACT: a previous chunk's ring row copies, before this chunk's preps)
@@ -810,6 +816,21 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
     chk_report(N);
 #endif
     pf_report();
+}
+
+void MKEngine::Impl::emb_stage(const int * er, int T, int half, int * ix) {
+    const size_t row0 = (size_t) half * hp.cap;
+    for (int t = 0; t < T;) {
+        if (er[t] < 0) {
+            ix[t++] = -1;
+            continue;
+        }
+        int k = 1; // (a run of rows that follow each other in the same image: one copy)
+        while (t + k < T && er[t + k] == er[t] + k && emb_src[(size_t) er[t] + k] == emb_src[er[t]] + (size_t) k * D) k++;
+        memcpy(emb_host + (row0 + t) * D, emb_src[er[t]], (size_t) k * D * sizeof(float));
+        for (int j = 0; j < k; j++) ix[t + j] = (int) (row0 + t + j);
+        t += k;
+    }
 }
 
 std::vector<int> MKEngine::Impl::ck_positions(const std::vector<int> & cks, int exact, int n0, int hend, const std::vector<int> & pins,

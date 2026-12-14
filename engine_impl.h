@@ -11,6 +11,13 @@
 
 using namespace mk;
 
+// test build (-DMK_TEST_PARK_FLIP=1): a park that keeps KV rows of the shadow flips one byte of such a row in its entry,
+// an unpark that leaves rows on the device one byte of such a row there, so the restored state differs from a fresh
+// prefill (scripts/capi_checks.py's park cases fail): the copies they skip are skipped
+#ifndef MK_TEST_PARK_FLIP
+#define MK_TEST_PARK_FLIP 0
+#endif
+
 // the loader's host helpers (types of Impl's members): one definition for every host file
 namespace mk {
 #include "loader.cuh"
@@ -120,8 +127,10 @@ struct MKEngine::Impl {
     // the plain RoPE table of `rows` positions: row p, pair i = (cos, sin) of the double angle p * ROPE_BASE^(-2i / 64).
     // The 32 frequencies once (pow at run time, as per element), the rows on the loader's threads: the same values.
     static std::vector<float2> rope_table(int rows);
-    float * emb_host = nullptr;   // the prefill's image rows: pinned, mapped (cP.emb = its device alias)
+    float * emb_host = nullptr;   // the prefill's image rows: pinned, mapped (cP.emb = its device alias), a ring of two
+                                  // chunks' rows (emb_reserve): pf_run stages each chunk's rows from emb_src
     size_t emb_cap = 0;           // (floats)
+    std::vector<const float *> emb_src; // the running prefill's image rows: row r's floats (the caller's MKImage rows)
     volatile int * err_host = nullptr; // cB.err's host side
     volatile Ctl * ctl_eg_host = nullptr; // cB.ctl_eg's host side
     bool bar_live = false;                // the cB.bar counts run on from the previous launch (zeroed once, and after bench launches)
@@ -185,8 +194,12 @@ struct MKEngine::Impl {
         bool ring_ok = false;                                       // ring holds this checkpoint's rings
         bool pin = false;                                           // pinned (pin_set; meaningful while pos >= 0)
         unsigned pin_t = 0;                                         // ... by the request with this stamp
+        unsigned long long wgen = 0;                                // ck_wgen when its block / rings last changed
     };
     struct Snap { int pos, slot; };
+    // every change of a slot's block or rings takes a new ck_wgen first (ck_assign: the slots a save writes; a store
+    // restore): a host copy made when the slot held its wgen still equals the slot while the wgen is the same
+    unsigned long long ck_wgen = 0;
     std::vector<CkSlot> ck;
     // MK_EXACT=1 (exact reuse): every result of a prefill row is independent of how the sequence was cut into prefill
     // calls and chunks, so a prefill continued from a checkpoint computes bit for bit what a prefill from 0 computes:
@@ -635,8 +648,11 @@ struct MKEngine::Impl {
     // the most positions a sequence may have: the model's context length (2^20 without the key)
     int ctx_limit() const;
 
-    // emb_host holding at least `floats` (grown: pinned, mapped; cP.emb follows it)
-    void emb_reserve(size_t floats);
+    // emb_host holding its ring, 2 x hp.cap rows (pinned, mapped; cP.emb follows it)
+    void emb_reserve();
+    // a prefill chunk's image rows (er[t]: token t's row in emb_src, -1 none) into ring half `half` of emb_host, token t's
+    // at row half * hp.cap + t; ix[t] that row, -1 for a token_embd row
+    void emb_stage(const int * er, int T, int half, int * ix);
 
     // mtp_only (decode, ndraft 0): Launch::ndraft -1, the MTP catch-up rows without a draft (a lookup cycle's tail)
     void launch(int mode, int T, int last, int score = 0, bool mtp_only = false);
@@ -843,8 +859,9 @@ struct MKEngine::Impl {
     // positions >= first -> sink.
     // snaps: checkpoints to save on the way (positions n0 < P <= n0 + toks.size(), ascending, slots from ck_assign;
     // at most stg_n per chunk: ck_positions); complete when pf_run returns.
-    // erow (images, aligned with toks): each token's row in emb_host, -1 for a token_embd row; chunks with an image row
-    // run pk_embed_img / pk_mtp_in<true>, the others the text kernels.
+    // erow (images, aligned with toks): each token's image row (its emb_src index), -1 for a token_embd row; a chunk with an
+    // image row stages them in emb_host's ring half (chunk index & 1: the chunk two before, which used it, is finished)
+    // and runs pk_embed_img / pk_mtp_in<true>, the others the text kernels.
     void pf_run(const std::vector<int> & toks, int n0, std::vector<int> * pred, const MKEngine::LogitSink * sink = nullptr,
                 int first = 0, const std::vector<Snap> * snaps = nullptr, const int * erow = nullptr);
 
@@ -902,7 +919,8 @@ struct MKEngine::Impl {
     // Host store: pinned host chunks of hs_chunk bytes (MK_STORE_CHUNK_MIB, default 32), allocated on first use and kept in
     // a free list (cudaHostAlloc runs at ~1 GB/s under WSL2, a first touch of pageable memory about as slow: a chunk is
     // paid for once), at most hs_budget bytes (MKEngine::store_budget; 0: no store). A Blob lays items (bytes of device or
-    // host memory) end to end over its chunks; blob_get copies each item back to where it came from.
+    // host memory) end to end over its chunks; blob_get copies each item back to where it came from. A parked entry places
+    // its pieces by byte offset instead (Parked; blob_room, blob_at).
     size_t hs_chunk = (size_t) std::max(1, mkenv::env_int("MK_STORE_CHUNK_MIB", 32)) << 20;
     size_t hs_budget = 0, hs_alloc = 0;
     std::vector<char *> hs_free;
@@ -928,6 +946,11 @@ struct MKEngine::Impl {
     // copies every item of b back (device items first, as host-to-device copies on stream 0 that the caller waits for, so
     // that the host items' memcpy runs meanwhile)
     void blob_get(const Blob & b);
+    // b's chunks hold at least n bytes (false: the store is full)
+    bool blob_room(Blob & b, size_t n);
+    // bytes off .. off + n - 1 of b and n bytes at p: put (p -> b) or back (b -> p); host memory by memcpy, device memory by
+    // copies on stream 0 that the caller waits for
+    void blob_at(Blob & b, size_t off, char * p, size_t n, bool put, bool host);
     // the sequence's KV rows a .. b - 1 of every slot (values + scales, or fp16), K and V, each kv head
     bool kv_put(Blob & bl, int a, int b);
     // ring slots a .. b - 1 (of kvrc) of every MK_KV_WIN ring side, each kv head
@@ -976,10 +999,17 @@ struct MKEngine::Impl {
     bool sw_ck_held(int i) const { return sw_on && !sw_broken && i < (int) sw_ck.size() && sw_ck[i].pos >= 0 && !sw_ck[i].saved; }
     // before the side request writes slot i: the kept checkpoint there goes to sw_blob (false: no room, nothing changed)
     bool sw_ck_take(int i);
-    // bytes the store can still hand out (free chunks, then new ones within the budget)
-    size_t hs_room() const { return hs_free.size() * hs_chunk + (hs_budget > hs_alloc ? (hs_budget - hs_alloc) / hs_chunk * hs_chunk : 0); }
+    // bytes the store can still hand out (free chunks, the shadow's, then new ones within the budget)
+    size_t hs_room() const {
+        return (hs_free.size() + (shadow_on ? shadow.blob.chunks.size() : 0)) * hs_chunk +
+               (hs_budget > hs_alloc ? (hs_budget - hs_alloc) / hs_chunk * hs_chunk : 0);
+    }
     // Parked conversations (MKEngine::park): a snapshot of everything above, plus up to max_cks of the newest checkpoints
-    // and the pinned ones
+    // and the pinned ones, placed by byte offset in blob (its items unused): the window rings and the recurrent state at
+    // live_off (live_pieces), each checkpoint's block (then its rings) at its off, the KV rows in ranges kv (kv_pieces:
+    // ascending and contiguous from row 0). Rows 0 .. top - 1 are the sequence's (top <= kv.back().b). glo .. ghi - 1: the
+    // hull of the device rows noted since the device's rows last equalled these (kv_fold; none: glo >= ghi)
+    struct KvRange { int a, b; size_t off; };
     struct Parked {
         Blob blob;
         Book book;
@@ -988,10 +1018,51 @@ struct MKEngine::Impl {
             Ctl ctl;
             bool ring_ok, pin;
             unsigned pin_t;
+            size_t off;
+            unsigned long long wgen; // the slot's wgen when this block equalled it
         };
         std::vector<Ck> cks;
+        std::vector<KvRange> kv;
+        size_t live_off = 0;
+        int top = 0, glo = INT_MAX, ghi = 0;
     };
     std::map<int, Parked> parked;
+    // The shadow: the entry an unpark restored, kept while its conversation is live (not in hs_used; hs_take, hs_trim and a
+    // park that cannot use it free it first), so that the next park copies only what changed (park_entry). kv_note(a, b):
+    // the engine's KV rows a .. b - 1 are about to be written (every launch, prefill run, state file load and store
+    // restore notes them first); kv_fold adds the hull of the notes since the last fold to the gap of the shadow and of
+    // every parked entry whose rows it reaches. MK_KV_EMU / MK_TEST_NAN builds write rows they do not note: every fold
+    // there marks every row (every park and unpark copies all of them).
+    static constexpr bool KV_TRACK = !MK_KV_EMU && !MK_TEST_NAN;
+    static constexpr size_t PARK_RANGES = 8; // most KV ranges of an entry built over the shadow (else a fresh copy)
+    Parked shadow;
+    bool shadow_on = false;
+    int kw_lo = INT_MAX, kw_hi = 0;
+    int sw_glo = INT_MAX, sw_ghi = 0; // the shadow's gap at side_begin
+    void kv_note(int a, int b) {
+        kw_lo = std::min(kw_lo, a);
+        kw_hi = std::max(kw_hi, b);
+    }
+    void kv_fold();
+    void shadow_drop(); // (its chunks to the free list)
+    struct HsPiece { char * p; size_t off, n; }; // memory at p, bytes off .. off + n - 1 of an entry
+    // rows x .. y - 1 of every KV range of kv, as kv_put lays a range's rows (device address, offset, bytes)
+    std::vector<HsPiece> kv_pieces(const std::vector<KvRange> & kv, int x, int y) const;
+    // the window rings (each side's values, then its scales), then the recurrent state, from byte off
+    std::vector<HsPiece> live_pieces(size_t off) const;
+    size_t live_bytes() const { return ring_bytes() + ck_block_bytes(); }
+    size_t ck_item_bytes(bool ring_ok) const { return ck_block_bytes() + (ring_ok ? ring_bytes_ck : 0); }
+    // park_entry over the shadow: e's layout in the shadow's chunks (taken into e), in rows the KV rows to copy, in held
+    // the checkpoints whose blocks the shadow holds as their slots do (not copied); false (nothing changed): the shadow
+    // holds no row of the sequence, or e would take more chunks or ranges than a fresh copy
+    bool park_plan(Parked & e, const std::vector<int> & cs, size_t fresh, std::vector<std::pair<int, int>> & rows, size_t & end,
+                   std::vector<char> & held);
+    // an unpark's copies: e's KV rows in its gap (below top), the rings, the state, the checkpoint blocks its slots do
+    // not hold any more; the bytes copied
+    size_t entry_get(Parked & e);
+    // slot i (of the engine's own pool) holds a block a parked conversation or the shadow still matches (wgen): ck_assign
+    // hands such a free slot out after the others, so that an unpark finds the block in place
+    bool ck_kept(int i) const;
     int park_next = 1;
     size_t hs_used() const;
     int seq_top() const { return std::max({kv_top, (int) seq.size(), hctl.dn_c}); }

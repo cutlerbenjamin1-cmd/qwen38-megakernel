@@ -2,13 +2,15 @@
 
 #include "engine_impl.h"
 
-char * MKEngine::Impl::hs_take() { // a chunk: from the free list, else a new one within the budget (nullptr: none)
-    if (!hs_free.empty()) {
-        char * c = hs_free.back();
-        hs_free.pop_back();
-        return c;
+char * MKEngine::Impl::hs_take() { // a chunk: from the free list, else a new one within the budget, else the shadow's (nullptr: none)
+    if (hs_free.empty()) {
+        if (char * c = hs_new()) return c;
+        shadow_drop();
+        if (hs_free.empty()) return nullptr;
     }
-    return hs_new();
+    char * c = hs_free.back();
+    hs_free.pop_back();
+    return c;
 }
 
 char * MKEngine::Impl::hs_new() {
@@ -28,7 +30,8 @@ void MKEngine::Impl::hs_release(Blob & b) {
     hs_trim();
 }
 
-void MKEngine::Impl::hs_trim() { // (free chunks above the budget: after a budget cut)
+void MKEngine::Impl::hs_trim() { // (free chunks above the budget: after a budget cut; the shadow's first)
+    if (hs_alloc > hs_budget) shadow_drop();
     while (hs_alloc > hs_budget && !hs_free.empty()) {
         mk_host_free(hs_free.back());
         hs_free.pop_back();
@@ -72,6 +75,95 @@ void MKEngine::Impl::blob_get(const Blob & b) {
             }
         }
     }
+}
+
+bool MKEngine::Impl::blob_room(Blob & b, size_t n) {
+    while (b.chunks.size() * hs_chunk < n) {
+        char * c = hs_take();
+        if (!c) return false;
+        b.chunks.push_back(c);
+    }
+    return true;
+}
+
+void MKEngine::Impl::blob_at(Blob & b, size_t off, char * p, size_t n, bool put, bool host) {
+    for (size_t done = 0; done < n;) {
+        const size_t pos = off + done, k = std::min(n - done, hs_chunk - pos % hs_chunk);
+        char * c = b.chunks.at(pos / hs_chunk) + pos % hs_chunk; // (blob_room gave the chunks)
+        if (host) memcpy(put ? c : p + done, put ? p + done : c, k);
+        else CK(cudaMemcpyAsync(put ? c : p + done, put ? p + done : c, k, put ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, 0));
+        done += k;
+    }
+}
+
+auto MKEngine::Impl::kv_pieces(const std::vector<KvRange> & kv, int x, int y) const -> std::vector<HsPiece> {
+    std::vector<HsPiece> v;
+    const size_t cx = (size_t) hb.ctx;
+    for (const KvRange & r : kv) {
+        const int x0 = std::max(x, r.a), y0 = std::min(y, r.b);
+        size_t off = r.off;
+        auto add = [&](char * row0, size_t rb) { // (one kv_put item: rows r.a .. r.b - 1 of an array, row0 its row 0)
+            if (x0 < y0) v.push_back({row0 + (size_t) x0 * rb, off + (size_t) (x0 - r.a) * rb, (size_t) (y0 - x0) * rb});
+            off += (size_t) (r.b - r.a) * rb;
+        };
+        for (int s = 0; s < kv_slots; s++)
+            for (int w = 0; w < 2; w++)
+                for (int g = 0; g < NKV; g++) {
+                    if (hb.kvq8) {
+                        const size_t rb = (size_t) HD * hb.kvb[w][s] / 8;
+                        add(reinterpret_cast<char *>(hb.kvp[w][s]) + (size_t) g * cx * rb, rb);
+                        add(reinterpret_cast<char *>(hb.kvs[w][s] + (size_t) g * cx * (HD / 32)), (HD / 32) * sizeof(__half));
+                    } else {
+                        add(reinterpret_cast<char *>(static_cast<__half *>(w ? hb.vc : hb.kc) + ((size_t) s * NKV + g) * cx * HD),
+                            HD * sizeof(__half));
+                    }
+                }
+    }
+    return v;
+}
+
+auto MKEngine::Impl::live_pieces(size_t off) const -> std::vector<HsPiece> {
+    std::vector<HsPiece> v;
+    auto add = [&](void * p, size_t n) {
+        v.push_back({static_cast<char *>(p), off, n});
+        off += n;
+    };
+    if (hb.kvwin > 0)
+        for (int s = 0; s < kv_slots; s++)
+            for (int w = 0; w < 2; w++)
+                if (hb.kvrp[w][s]) {
+                    add(hb.kvrp[w][s], ring_vb());
+                    add(hb.kvrs[w][s], ring_sb());
+                }
+    add(hb.dstate, CK_NS * 4);
+    add(hb.conv, CK_NC * 4);
+    add(hb.h_hist, CK_NH * 4);
+    return v;
+}
+
+void MKEngine::Impl::shadow_drop() {
+    if (!shadow_on) return;
+    shadow_on = false;
+    hs_free.insert(hs_free.end(), shadow.blob.chunks.begin(), shadow.blob.chunks.end());
+    shadow = Parked();
+}
+
+void MKEngine::Impl::kv_fold() {
+    if constexpr (!KV_TRACK) {
+        kw_lo = 0;
+        kw_hi = INT_MAX;
+    }
+    if (kw_lo < kw_hi) {
+        auto gap = [&](Parked & e) {
+            if (kw_lo >= e.top) return; // (rows past its own: not a row of it)
+            e.glo = std::min(e.glo, kw_lo);
+            e.ghi = std::max(e.ghi, kw_hi);
+        };
+        for (auto & p : parked) gap(p.second);
+        if (shadow_on) gap(shadow);
+    }
+    kw_lo = INT_MAX;
+    kw_hi = 0;
 }
 
 bool MKEngine::Impl::kv_put(Blob & bl, int a, int b) {
@@ -259,30 +351,220 @@ int MKEngine::Impl::park_entry(int max_cks) {
             I.hs_release(b);
         }
     } rel{*this, e.blob};
+    if (live >= 0) throw std::runtime_error("park: a parallel slot's state is in the engine, not its own sequence's");
+    kv_fold();
     e.book = book_get();
+    e.top = seq_top();
+    const std::vector<int> cs = park_cks(max_cks);
+    size_t fresh = live_bytes() + kv_token_bytes() * (size_t) e.top; // (a copy of everything: park_need's bytes)
+    for (int si : cs) fresh += ck_item_bytes(ck[si].ring_ok);
+    std::vector<std::pair<int, int>> rows; // the KV rows to copy
+    std::vector<char> held;                // the checkpoints whose blocks the entry holds already
+    size_t end = 0;
+    // (a side request parks its own conversation: the shadow is the kept sequence's)
+    const bool over = !sw_on && shadow_on && park_plan(e, cs, fresh, rows, end, held);
+    if (!over) { // everything: the rings and the state, the checkpoints, the KV rows
+        if (!sw_on) shadow_drop(); // (its chunks to this entry first)
+        end = live_bytes();
+        for (int si : cs) {
+            const CkSlot & s = ck[si];
+            e.cks.push_back({si, s.pos, s.ctl, s.ring_ok, s.pin, s.pin_t, end, s.wgen});
+            end += ck_item_bytes(s.ring_ok);
+        }
+        e.kv = {{0, e.top, end}};
+        end += kv_token_bytes() * (size_t) e.top;
+        rows = {{0, e.top}};
+        held.assign(cs.size(), 0);
+    }
     // device state first (copies on stream 0), then the checkpoint blocks (pinned host: memcpy while those run)
-    bool ok = kv_put(e.blob, 0, seq_top()) && ring_put(e.blob, 0, hb.kvwin > 0 ? hb.kvrc : 0) && live_put(e.blob);
-    for (int si : park_cks(max_cks)) {
-        if (!ok) break;
-        const CkSlot & s = ck[si];
-        ok = blob_put(e.blob, s.mem, ck_block_bytes(), !s.dmem) && (!s.ring_ok || blob_put(e.blob, s.ring, ring_bytes_ck, true));
-        e.cks.push_back({si, s.pos, s.ctl, s.ring_ok, s.pin, s.pin_t});
+    const bool ok = blob_room(e.blob, end);
+    size_t n = 0, kvn = 0;
+    if (ok) {
+        for (const HsPiece & p : live_pieces(e.live_off)) blob_at(e.blob, p.off, p.p, p.n, true, false), n += p.n;
+        for (const auto & r : rows)
+            for (const HsPiece & p : kv_pieces(e.kv, r.first, r.second)) blob_at(e.blob, p.off, p.p, p.n, true, false), kvn += p.n;
+        for (size_t k = 0; k < e.cks.size(); k++) // (MK_CK_DEVICE: a device block, with the rows)
+            if (!held[k] && ck[e.cks[k].slot].dmem)
+                blob_at(e.blob, e.cks[k].off, static_cast<char *>(ck[e.cks[k].slot].mem), ck_block_bytes(), true, false);
+        for (size_t k = 0; k < e.cks.size(); k++) {
+            if (held[k]) continue;
+            const Parked::Ck & c = e.cks[k];
+            const CkSlot & s = ck[c.slot];
+            if (!s.dmem) blob_at(e.blob, c.off, static_cast<char *>(s.mem), ck_block_bytes(), true, true);
+            if (c.ring_ok) blob_at(e.blob, c.off + ck_block_bytes(), s.ring, ring_bytes_ck, true, true);
+            n += ck_item_bytes(c.ring_ok);
+        }
     }
     wait_device("park copies", wd_long());
     if (!ok) return -1;
+    if constexpr (MK_TEST_PARK_FLIP != 0)
+        if (over) { // (test build: the first row kept from the shadow, one byte of it flipped in the entry)
+            int p = 0;
+            for (const auto & r : rows)
+                if (r.first <= p) p = std::max(p, r.second);
+            if (p < e.top) {
+                const HsPiece q = kv_pieces(e.kv, p, p + 1)[0];
+                char b;
+                blob_at(e.blob, q.off, &b, 1, false, true);
+                b ^= 1;
+                blob_at(e.blob, q.off, &b, 1, true, true);
+                fprintf(stderr, "[mk] MK_TEST_PARK_FLIP: the park kept row %d from its unpark: one byte of it flipped\n", p);
+            }
+        }
+    e.blob.used = end;
     const int id = park_next++;
-    hs_bytes = e.blob.used;
+    hs_bytes = n + kvn;
     hs_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (memlog)
+        fprintf(stderr, "[mk-mem] park: %d positions, KV rows %.1f of %.1f MB copied (%s)\n", e.top, kvn / 1e6,
+                kv_token_bytes() * (double) e.top / 1e6, over ? "the rest kept from its unpark" : "all");
     rel.keep = true;
     parked.emplace(id, std::move(e));
     return id;
 }
 
+bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t fresh, std::vector<std::pair<int, int>> & rows,
+                               size_t & end, std::vector<char> & held) {
+    Parked & s = shadow;
+    const int T = e.top;
+    // the rows below T the shadow does not hold as the device does: its gap, and its top on
+    std::vector<std::pair<int, int>> cp;
+    if (s.glo < s.ghi && s.glo < T) cp.push_back({s.glo, std::min(s.ghi, T)});
+    if (s.top < T) {
+        if (!cp.empty() && cp.back().second >= s.top) cp.back().second = T;
+        else cp.push_back({s.top, T});
+    }
+    int nc = 0;
+    for (const auto & r : cp) nc += r.second - r.first;
+    if (nc >= T) return false;
+    // in place: the state, the shadow's ranges below T (rows from T on unused), a position of its own size for each
+    // checkpoint; past the end of those (tail): the other checkpoints, then the rows from the last range's end to T
+    const size_t ktb = kv_token_bytes();
+    std::vector<KvRange> kv;
+    for (const KvRange & r : s.kv)
+        if (r.a < T) kv.push_back(r);
+    if (kv.empty()) return false;
+    size_t tail = s.live_off + live_bytes();
+    for (const KvRange & r : kv) tail = std::max(tail, r.off + ktb * (size_t) (r.b - r.a));
+    const size_t none = ~(size_t) 0;
+    std::vector<char> taken(s.cks.size(), 0);
+    std::vector<size_t> at(cs.size(), none);
+    held.assign(cs.size(), 0);
+    for (size_t k = 0; k < cs.size(); k++) // (a block the shadow holds as its slot does: it stays where it is)
+        for (size_t j = 0; j < s.cks.size() && at[k] == none; j++)
+            if (!taken[j] && s.cks[j].slot == cs[k] && s.cks[j].wgen != 0 && s.cks[j].wgen == ck[cs[k]].wgen &&
+                s.cks[j].ring_ok == ck[cs[k]].ring_ok) {
+                taken[j] = held[k] = 1;
+                at[k] = s.cks[j].off;
+                tail = std::max(tail, at[k] + ck_item_bytes(s.cks[j].ring_ok));
+            }
+    for (size_t k = 0; k < cs.size(); k++) {
+        const size_t need = ck_item_bytes(ck[cs[k]].ring_ok);
+        for (size_t j = 0; j < s.cks.size() && at[k] == none; j++)
+            if (!taken[j] && ck_item_bytes(s.cks[j].ring_ok) == need) {
+                taken[j] = 1;
+                at[k] = s.cks[j].off;
+                tail = std::max(tail, at[k] + need);
+            }
+    }
+    for (size_t k = 0; k < cs.size(); k++)
+        if (at[k] == none) {
+            at[k] = tail;
+            tail += ck_item_bytes(ck[cs[k]].ring_ok);
+        }
+    const int cap = kv.back().b;
+    if (cap < T) {
+        kv.push_back({cap, T, tail});
+        tail += ktb * (size_t) (T - cap);
+    }
+    const auto chunks = [&](size_t b) { return (b + hs_chunk - 1) / hs_chunk; };
+    if (kv.size() > PARK_RANGES || chunks(tail) > chunks(fresh)) return false;
+    e.blob = std::move(s.blob);
+    while (e.blob.chunks.size() > chunks(tail)) { // (past the end: back to the free list)
+        hs_free.push_back(e.blob.chunks.back());
+        e.blob.chunks.pop_back();
+    }
+    e.blob.items.clear();
+    e.blob.used = 0;
+    e.live_off = s.live_off;
+    e.kv = kv;
+    for (size_t k = 0; k < cs.size(); k++) {
+        const CkSlot & c = ck[cs[k]];
+        e.cks.push_back({cs[k], c.pos, c.ctl, c.ring_ok, c.pin, c.pin_t, at[k], c.wgen});
+    }
+    rows = cp;
+    end = tail;
+    shadow_on = false;
+    shadow = Parked();
+    return true;
+}
+
+size_t MKEngine::Impl::entry_get(Parked & e) {
+    if (live >= 0) throw std::runtime_error("unpark: a parallel slot's state is in the engine, not its own sequence's");
+    kv_fold();
+    const int x = std::min(e.glo, e.top), y = e.glo < e.ghi ? std::min(e.ghi, e.top) : x; // (its gap's rows below top)
+    if (x < y) kv_note(x, y);
+    size_t n = 0, kvn = 0;
+    for (const HsPiece & p : live_pieces(e.live_off)) blob_at(e.blob, p.off, p.p, p.n, false, false), n += p.n;
+    for (const HsPiece & p : kv_pieces(e.kv, x, y)) blob_at(e.blob, p.off, p.p, p.n, false, false), kvn += p.n;
+    std::vector<char> held(e.cks.size(), 0); // (a block its slot has held since the entry's copy: not copied)
+    for (size_t k = 0; k < e.cks.size(); k++) held[k] = e.cks[k].wgen != 0 && ck[e.cks[k].slot].wgen == e.cks[k].wgen;
+    for (size_t k = 0; k < e.cks.size(); k++)
+        if (!held[k] && ck[e.cks[k].slot].dmem)
+            blob_at(e.blob, e.cks[k].off, static_cast<char *>(ck[e.cks[k].slot].mem), ck_block_bytes(), false, false);
+    for (size_t k = 0; k < e.cks.size(); k++) {
+        if (held[k]) continue;
+        Parked::Ck & c = e.cks[k];
+        CkSlot & s = ck[c.slot];
+        if (!s.dmem) blob_at(e.blob, c.off, static_cast<char *>(s.mem), ck_block_bytes(), false, true);
+        if (c.ring_ok) blob_at(e.blob, c.off + ck_block_bytes(), s.ring, ring_bytes_ck, false, true);
+        s.wgen = c.wgen = ++ck_wgen; // (the slot holds this block now)
+        n += ck_item_bytes(c.ring_ok);
+    }
+    wait_device("unpark copies", wd_long());
+    if constexpr (MK_TEST_PARK_FLIP != 0) {
+        const int p = x > 0 ? 0 : y < e.top ? y : -1; // (test build: a row left on the device, one byte of it flipped there)
+        if (p >= 0) {
+            const HsPiece q = kv_pieces(e.kv, p, p + 1)[0];
+            char b;
+            CK(cudaMemcpy(&b, q.p, 1, cudaMemcpyDeviceToHost));
+            b ^= 1;
+            CK(cudaMemcpy(q.p, &b, 1, cudaMemcpyHostToDevice));
+            fprintf(stderr, "[mk] MK_TEST_PARK_FLIP: the unpark left row %d on the device: one byte of it flipped\n", p);
+        }
+    }
+    kv_fold(); // (the rows just written: in the other entries' gaps)
+    if (memlog)
+        fprintf(stderr, "[mk-mem] unpark: %d positions, KV rows %.1f of %.1f MB copied (positions %d .. %d)\n", e.top, kvn / 1e6,
+                kv_token_bytes() * (double) e.top / 1e6, x, y);
+    return n + kvn;
+}
+
+bool MKEngine::Impl::ck_kept(int i) const {
+    if (live >= 0) return false; // (a parallel slot's pool: no parked copy refers to it)
+    auto has = [&](const Parked & e) {
+        for (const auto & c : e.cks)
+            if (c.slot == i && c.wgen != 0 && c.wgen == ck[i].wgen) return true;
+        return false;
+    };
+    if (shadow_on && has(shadow)) return true;
+    for (const auto & p : parked)
+        if (has(p.second)) return true;
+    return false;
+}
+
 void MKEngine::Impl::side_restore() {
+    kv_note(0, sw_hi); // (blob_get writes the kept rows back)
     blob_get(sw_blob);
     wait_device("side request copies", wd_long());
+    kv_fold();
+    if (shadow_on) { // the kept rows below sw_top are back as side_begin found them: so is the shadow's gap, there
+        shadow.glo = sw_top < shadow.top ? std::min(sw_glo, sw_top) : sw_glo;
+        shadow.ghi = sw_top < shadow.top ? INT_MAX : sw_ghi;
+    }
     book_set(sw_book);
     for (size_t k = 0; k < ck.size(); k++) {
+        if (sw_ck[k].saved) ck[k].wgen = ++ck_wgen; // (blob_get wrote its block back)
         ck[k].pos = sw_ck[k].pos;
         ck[k].ctl = sw_ck[k].ctl;
         ck[k].ring_ok = sw_ck[k].ring_ok;
@@ -342,6 +624,9 @@ bool MKEngine::side_begin() {
     if (!I.lanes.empty()) throw std::runtime_error("side_begin: parallel slots are open");
     const auto t0 = std::chrono::steady_clock::now();
     I.hs_quiesce();
+    I.kv_fold(); // (the shadow's gap as the side request finds it, which side_restore gives it back)
+    I.sw_glo = I.shadow.glo;
+    I.sw_ghi = I.shadow.ghi;
     I.sw_book = I.book_get();
     I.sw_ck.clear();
     for (const auto & k : I.ck) I.sw_ck.push_back({k.pos, k.ctl, k.ring_ok, false, k.pin, k.pin_t});
@@ -424,8 +709,7 @@ int MKEngine::side_unpark(int id) {
     I.sw_need(top, true); // (the entry's rows, every ring slot)
     for (const auto & c : e.cks)
         if (!I.sw_ck_take(c.slot)) I.sw_ck[c.slot].pos = -1; // (no room after all: the kept sequence loses that checkpoint)
-    I.blob_get(e.blob);
-    I.wait_device("unpark copies", I.wd_long());
+    I.hs_bytes = I.entry_get(e);
     I.book_set(e.book);
     for (const auto & c : e.cks) {
         Impl::CkSlot & s = I.ck[c.slot];
@@ -436,7 +720,6 @@ int MKEngine::side_unpark(int id) {
         s.pin_t = c.pin_t;
         s.pending = false;
     }
-    I.hs_bytes = e.blob.used;
     I.hs_ms = ms_since(t0);
     I.hs_release(e.blob);
     I.parked.erase(it);
@@ -473,9 +756,9 @@ bool MKEngine::unpark(int id) {
     const auto t0 = std::chrono::steady_clock::now();
     reset(); // (the live sequence and its checkpoints go)
     I.hs_quiesce();
+    I.shadow_drop(); // (and the shadow of it: the device takes this entry's rows)
     Impl::Parked & e = it->second;
-    I.blob_get(e.blob);
-    I.wait_device("unpark copies", I.wd_long());
+    I.hs_bytes = I.entry_get(e);
     I.book_set(e.book);
     for (const auto & c : e.cks) {
         Impl::CkSlot & s = I.ck[c.slot];
@@ -486,9 +769,12 @@ bool MKEngine::unpark(int id) {
         s.pin_t = c.pin_t;
         s.pending = false;
     }
-    I.hs_bytes = e.blob.used;
     I.hs_ms = ms_since(t0);
-    I.hs_release(e.blob);
+    // the entry stays as the shadow: the device holds every row of it now
+    e.glo = INT_MAX;
+    e.ghi = 0;
+    I.shadow = std::move(e);
+    I.shadow_on = true;
     I.parked.erase(it);
     return true;
 }
