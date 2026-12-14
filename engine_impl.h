@@ -519,9 +519,8 @@ struct MKEngine::Impl {
     // The GGUF tensor `name`, its bytes read in (Prefetch, MK_LOAD_IO)
     std::unique_ptr<Prefetch> pfx, pfx_mtp;
     const gguf::Tensor & tget(const std::string & name);
-    // the MTP block's re-quantisation of one tensor's rows to Q4_K (rs_to bytes per row into out; max_threads: as
-    // parallel_rows)
-    static void requant_q4k(const gguf::Tensor & t, uint8_t * out, int max_threads = 0);
+    // the MTP block's re-quantisation of one tensor's rows to Q4_K (rs_to bytes per row into out)
+    static void requant_q4k(const gguf::Tensor & t, uint8_t * out);
     static bool requant_type(uint32_t t) {
         return t == gguf::Q5_K || t == gguf::Q6_K || t == gguf::Q8_0 || t == gguf::Q4_0 || t == gguf::IQ4_NL;
     }
@@ -537,8 +536,6 @@ struct MKEngine::Impl {
     std::vector<int> rq_dq4_ids;
     std::vector<uint8_t> rq_dq4;
     double rq_dq4_s = 0;
-    // the thread's rows run on at most this many threads of its own: the RowPool stays the repacks' (the critical path)
-    static constexpr int RQ_THREADS = 4;
     struct Joiner {
         std::thread t;
         ~Joiner() {
@@ -549,7 +546,7 @@ struct MKEngine::Impl {
     void rq_start(const std::vector<int> & dq4_ids);
     // MK_DRAFT_Q4's copy: row r = row ids[r] of the lm_head tensor t, dequantised and re-quantised to Q4_K (DQ4_RB bytes
     // per row into out)
-    static void dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out, int max_threads = 0);
+    static void dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out);
 
     Src want(const std::string & name, int to = -1);
 

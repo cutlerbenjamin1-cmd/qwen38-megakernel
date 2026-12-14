@@ -105,15 +105,12 @@ class RowPool {
     bool stop_ = false;
 };
 
-// max_threads > 0: the rows on at most that many threads of the call's own, never the pool's (a background job beside
-// the load's critical path, which keeps the pool)
 template <class F>
-void parallel_rows(int64_t n, F f, int max_threads = 0) {
+void parallel_rows(int64_t n, F f) {
     if (n <= 0) return;
     const std::function<void(int64_t)> fn = [&](int64_t r) { f(r); };
-    if (max_threads <= 0 && RowPool::get().run(n, fn)) return;
+    if (RowPool::get().run(n, fn)) return;
     int nt = std::max(1u, std::thread::hardware_concurrency());
-    if (max_threads > 0) nt = std::min(nt, max_threads);
     std::atomic<bool> stop{false};
     std::mutex mu;
     std::exception_ptr err;
