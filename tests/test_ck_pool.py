@@ -25,7 +25,8 @@ TU = EXPORT + r'''
 #include <vector>
 struct Ctl {};
 struct MKEngine { struct Impl {
-    struct CkSlot { int pos = -1; bool pin = false; };
+    struct CkSlot { int pos = -1; bool pin = false; unsigned long long wgen = 0; };
+    unsigned long long ck_wgen = 0;
     struct SwCk { int pos; Ctl ctl; bool ring_ok, saved; bool pin; unsigned pin_t; };
     struct { int cap = 0; } hp;
     std::vector<CkSlot> ck;
@@ -53,6 +54,7 @@ EXPORT void mkt_pool(int n) {
 }
 EXPORT void mkt_set(int i, int pos, int pin) { I.ck[i].pos = pos, I.ck[i].pin = pin; }
 EXPORT int mkt_pos(int i) { return I.ck[i].pos; }
+EXPORT long long mkt_wgen(int i) { return (long long) I.ck[i].wgen; }
 EXPORT int mkt_find(int pos) { return I.ck_find(pos); }
 EXPORT int mkt_pin(int i) { return I.ck[i].pin; }
 EXPORT void mkt_rs(int src, int slot) { I.ck_rs_src = src, I.ck_rs_slot = slot; }
@@ -120,6 +122,7 @@ def _build(d):
         raise RuntimeError(f"{' '.join(cmd(src.name, lib.name))} failed:\n{r.stdout}{r.stderr}")
     L = ctypes.CDLL(str(lib))
     L.mkt_pos.restype = L.mkt_pin.restype = L.mkt_taken.restype = L.mkt_positions.restype = L.mkt_find.restype = ctypes.c_int
+    L.mkt_wgen.restype = ctypes.c_longlong
     return L
 
 
@@ -187,6 +190,15 @@ class CkPool(unittest.TestCase):
         self.pool(8, have=(100, 200))
         self.assertEqual(self.assign([300, 400, 500]), [2, 3, 4])
         self.assertEqual(self.held(), [100, 200, 300, 400, 500])
+
+    def test_a_slot_handed_out_takes_a_new_generation(self):
+        # (a host copy of a slot's block is still the slot's while its generation is: park / unpark skip such a block)
+        self.pool(4, have=(100, 200))
+        before = [self.L.mkt_wgen(i) for i in range(4)]
+        slots = self.assign([300, 400])
+        after = [self.L.mkt_wgen(i) for i in range(4)]
+        self.assertEqual([i for i in range(4) if after[i] != before[i]], sorted(slots))
+        self.assertTrue(all(after[s] > max(before) for s in slots) and after[slots[0]] != after[slots[1]], after)
 
     def test_a_full_pool_drops_one_per_extra_never_keep_or_a_pin(self):
         self.pool(4, have=(1000, 2000, 3000, 4000), pins=(1000,))

@@ -187,8 +187,12 @@ struct MKEngine::Impl {
         bool ring_ok = false;                                       // ring holds this checkpoint's rings
         bool pin = false;                                           // pinned (pin_set; meaningful while pos >= 0)
         unsigned pin_t = 0;                                         // ... by the request with this stamp
+        unsigned long long wgen = 0;                                // ck_wgen when its block / rings last changed
     };
     struct Snap { int pos, slot; };
+    // every change of a slot's block or rings takes a new ck_wgen first (ck_assign: the slots a save writes; a store
+    // restore): a host copy made when the slot held its wgen still equals the slot while the wgen is the same
+    unsigned long long ck_wgen = 0;
     std::vector<CkSlot> ck;
     // MK_EXACT=1 (exact reuse): every result of a prefill row is independent of how the sequence was cut into prefill
     // calls and chunks, so a prefill continued from a checkpoint computes bit for bit what a prefill from 0 computes:
@@ -997,6 +1001,7 @@ struct MKEngine::Impl {
             bool ring_ok, pin;
             unsigned pin_t;
             size_t off;
+            unsigned long long wgen; // the slot's wgen when this block equalled it
         };
         std::vector<Ck> cks;
         std::vector<KvRange> kv;
@@ -1029,10 +1034,13 @@ struct MKEngine::Impl {
     std::vector<HsPiece> live_pieces(size_t off) const;
     size_t live_bytes() const { return ring_bytes() + ck_block_bytes(); }
     size_t ck_item_bytes(bool ring_ok) const { return ck_block_bytes() + (ring_ok ? ring_bytes_ck : 0); }
-    // park_entry over the shadow: e's layout in the shadow's chunks (taken into e) and in rows the KV rows to copy; false
-    // (nothing changed): the shadow holds no row of the sequence, or e would take more chunks or ranges than a fresh copy
-    bool park_plan(Parked & e, const std::vector<int> & cs, size_t fresh, std::vector<std::pair<int, int>> & rows, size_t & end);
-    // an unpark's copies: e's KV rows in its gap (below top), the rings, the state, the checkpoint blocks; the bytes copied
+    // park_entry over the shadow: e's layout in the shadow's chunks (taken into e), in rows the KV rows to copy, in held
+    // the checkpoints whose blocks the shadow holds as their slots do (not copied); false (nothing changed): the shadow
+    // holds no row of the sequence, or e would take more chunks or ranges than a fresh copy
+    bool park_plan(Parked & e, const std::vector<int> & cs, size_t fresh, std::vector<std::pair<int, int>> & rows, size_t & end,
+                   std::vector<char> & held);
+    // an unpark's copies: e's KV rows in its gap (below top), the rings, the state, the checkpoint blocks its slots do
+    // not hold any more; the bytes copied
     size_t entry_get(Parked & e);
     int park_next = 1;
     size_t hs_used() const;

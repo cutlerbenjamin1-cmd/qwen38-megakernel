@@ -100,7 +100,9 @@ struct MKEngine::Impl {
         char * ring = nullptr;
         bool ring_ok = false, pin = false;
         unsigned pin_t = 0;
+        unsigned long long wgen = 0;
     };
+    unsigned long long ck_wgen = 0;
     std::vector<CkSlot> ck;
     struct Book { std::vector<int> seq; Ctl ctl{}; std::vector<int> spans; int kv_top = 0; };
     std::vector<int> seq, lanes;
@@ -167,7 +169,8 @@ struct MKEngine::Impl {
     std::vector<HsPiece> live_pieces(size_t off) const;
 @LIVEB@
 @CKITEM@
-    bool park_plan(Parked & e, const std::vector<int> & cs, size_t fresh, std::vector<std::pair<int, int>> & rows, size_t & end);
+    bool park_plan(Parked & e, const std::vector<int> & cs, size_t fresh, std::vector<std::pair<int, int>> & rows, size_t & end,
+                   std::vector<char> & held);
     size_t entry_get(Parked & e);
     int park_next = 1;
     size_t hs_used() const;
@@ -199,6 +202,7 @@ static std::string ERR;
 static std::mt19937 RNG;
 static unsigned BYTE = 1;
 static bool NOTE = true;
+static bool CKGEN = true; // (a checkpoint save takes a new wgen first, as ck_assign gives one)
 static char * dev(size_t n) {
     DEV.emplace_back(n, 0);
     return DEV.back().data();
@@ -324,7 +328,7 @@ EXPORT void mkt_init(int q8, int ctx, int chunk, int budget, int kvrc, int exact
     SN.clear();
     ERR.clear();
     D2H = H2D = 0;
-    NOTE = true;
+    NOTE = CKGEN = true;
     I.hs_chunk = (size_t) chunk, I.hs_budget = (size_t) chunk * budget;
     I.hb.ctx = ctx, I.hb.kvq8 = q8;
     const int bits[2][N_ATT_SLOTS] = {{8, 5, 4}, {8, 6, 4}};
@@ -365,6 +369,7 @@ EXPORT void mkt_init(int q8, int ctx, int chunk, int budget, int kvrc, int exact
 }
 EXPORT void mkt_seed(unsigned s) { RNG.seed(s), BYTE = s * 2654435761u + 1; }
 EXPORT void mkt_note(int on) { NOTE = on != 0; }
+EXPORT void mkt_ckgen(int on) { CKGEN = on != 0; }
 EXPORT const char * mkt_err() { return ERR.c_str(); }
 // a launch / prefill: rows a .. b + drafts - 1 written (sw_need, then the note, as launch and pf_run do), the sequence
 // now b long, every ring slot and the recurrent state rewritten
@@ -388,6 +393,7 @@ EXPORT void mkt_reset() { E.reset(); }
 EXPORT int mkt_ck(int si, int pos, int pin) { // a checkpoint saved into slot si (ck_assign: a kept one goes aside first)
     if (I.sw_on && I.sw_ck_held(si) && !I.sw_ck_take(si)) return 0;
     MKEngine::Impl::CkSlot & c = I.ck[si];
+    if (CKGEN) c.wgen = ++I.ck_wgen;
     fill(static_cast<char *>(c.mem), I.ck_block_bytes());
     c.ring_ok = c.ring != nullptr;
     if (c.ring_ok) fill(c.ring, I.ring_bytes_ck);
@@ -456,11 +462,18 @@ EXPORT void mkt_stats(long long * o) {
 }
 EXPORT long long mkt_token_bytes() { return (long long) I.kv_token_bytes(); }
 EXPORT long long mkt_live_bytes() { return (long long) I.live_bytes(); }
+EXPORT long long mkt_ck_bytes() { return (long long) I.ck_item_bytes(I.ring_bytes_ck > 0); }
 
 // what the random calls reached: [0] parks over the shadow, [1] fresh parks, [2] refused parks, [3] unparks that copied
-// part of the rows, [4] all of them, [5] side requests, [6] their side_unparks, [7] side_end_parks, [8] dropped kept sequences
-static long long CNT[9];
-EXPORT void mkt_counts(long long * o) { std::copy(CNT, CNT + 9, o); }
+// part of the rows, [4] all of them, [5] side requests, [6] their side_unparks, [7] side_end_parks, [8] dropped kept
+// sequences, [9] parks that kept a checkpoint block of the shadow's, [10] unparks that left a block in its slot
+static long long CNT[11];
+EXPORT void mkt_counts(long long * o) { std::copy(CNT, CNT + 11, o); }
+static int held_cks(const MKEngine::Impl::Parked & e) {
+    int n = 0;
+    for (const auto & c : e.cks) n += c.wgen != 0 && I.ck[c.slot].wgen == c.wgen;
+    return n;
+}
 // random calls as a server makes them; 0, or the step that failed (ERR says what)
 EXPORT int mkt_fuzz(unsigned seed, int steps, int ncks) {
     mkt_seed(seed);
@@ -488,18 +501,22 @@ EXPORT int mkt_fuzz(unsigned seed, int steps, int ncks) {
         } else if (op < 70) {
             if (T == 0) continue;
             const bool over = I.shadow_on;
+            const int kept = over ? held_cks(I.shadow) : 0;
             const size_t kvb = I.kv_token_bytes() * (size_t) I.seq_top();
             D2H = 0;
             const int id = mkt_park(rnd(4));
             if (id == -2) return st;
             CNT[id < 0 ? 2 : over && D2H < kvb ? 0 : 1]++;
+            CNT[9] += id > 0 && kept > 0 && !I.shadow_on;
         } else if (op < 84) {
             if (SN.empty()) continue;
             const int id = any();
             const size_t kvb = I.kv_token_bytes() * (size_t) SN[id].top;
+            const int kept = held_cks(I.parked.at(id));
             H2D = 0;
             if (mkt_unpark(id) != 1) return st;
             CNT[H2D - I.live_bytes() < kvb ? 3 : 4]++;
+            CNT[10] += kept > 0;
         } else if (op < 87) {
             if (!SN.empty()) mkt_drop(any());
         } else if (op < 97) { // a side request: maybe continuing a parked entry, a few writes, then back
@@ -612,6 +629,7 @@ def _build(d, name, defines=()):
     L.mkt_err.restype = ctypes.c_char_p
     L.mkt_token_bytes.restype = ctypes.c_longlong
     L.mkt_live_bytes.restype = ctypes.c_longlong
+    L.mkt_ck_bytes.restype = ctypes.c_longlong
     return L
 
 
@@ -639,6 +657,7 @@ class _Case(unittest.TestCase):
         self.L.mkt_init(q8, ctx, chunk, budget, kvrc, exact, ncks, dmem)
         self.L.mkt_seed(1)
         self.ktb = self.L.mkt_token_bytes()
+        self.ckb = self.L.mkt_ck_bytes()
 
     def park(self, k=2):
         pid = self.L.mkt_park(k)
@@ -655,17 +674,18 @@ class ParkCopies(_Case):
         # row's bytes and larger than an entry, budgets that evict the shadow and refuse parks)
         configs = [dict(), dict(q8=0), dict(kvrc=0, exact=0), dict(exact=0), dict(dmem=1, kvrc=0, exact=0, ncks=1),
                    dict(chunk=61), dict(chunk=4096), dict(budget=500), dict(budget=1000, chunk=97)]
-        total = [0] * 9
+        total = [0] * 11
         for cfg in configs:
             for seed in range(1, 5):
                 self.init(**cfg)
                 step = self.L.mkt_fuzz(seed, 3000, cfg.get("ncks", 4))
                 self.assertEqual(step, 0, f"{cfg} seed {seed}: step {step}: {self.err()}")
-                c = (ctypes.c_longlong * 9)()
+                c = (ctypes.c_longlong * 11)()
                 self.L.mkt_counts(c)
                 total = list(c)
         # (every path was reached: parks over the shadow, fresh and refused ones, partial and full unparks, side requests
-        # with and without side_unpark / side_end_park, kept sequences dropped by a full store)
+        # with and without side_unpark / side_end_park, kept sequences dropped by a full store, checkpoint blocks kept by
+        # a park over the shadow and left in their slots by an unpark)
         self.assertTrue(all(n > 20 for n in total), total)
 
     def test_a_park_after_an_unpark_copies_only_the_rows_written_since(self):
@@ -712,11 +732,47 @@ class ParkCopies(_Case):
         b = self.park()
         st = self.stats()
         self.assertEqual(st["d2h"], self.L.mkt_live_bytes(), st)
+        self.assertEqual(st["copied"], self.L.mkt_live_bytes(), st)  # (its pinned checkpoint's block stays too)
         self.L.mkt_rewind(64)
         self.L.mkt_write(64, 90, 0)  # (the new session from the pin)
         self.stats()
         self.unpark(b)
         self.assertEqual(self.stats()["h2d"], self.L.mkt_live_bytes() + 26 * self.ktb)
+
+    def test_an_unpark_copies_only_the_checkpoints_their_slots_lost(self):
+        self.init()
+        self.L.mkt_write(0, 300, 0)
+        self.L.mkt_ck(0, 100, 0)
+        self.L.mkt_ck(1, 200, 0)
+        a = self.park()
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 50, 0)
+        self.L.mkt_ck(2, 40, 0)  # (another conversation's checkpoint in a slot of its own)
+        self.park()
+        self.stats()
+        self.unpark(a)
+        self.assertEqual(self.stats()["copied"], self.L.mkt_live_bytes() + 50 * self.ktb)  # (no block copied)
+        a = self.park()
+        self.assertEqual(self.stats()["copied"], self.L.mkt_live_bytes())  # (again: nothing but the rings and state)
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 50, 0)
+        self.L.mkt_ck(1, 40, 0)  # (now over one of a's)
+        self.park()
+        self.stats()
+        self.unpark(a)
+        self.assertEqual(self.stats()["copied"], self.L.mkt_live_bytes() + 50 * self.ktb + self.ckb)
+
+    def test_a_checkpoint_written_without_a_new_generation_is_caught(self):
+        # the checks see what the generations guard: a block rewritten under the generation an entry recorded stays stale
+        self.init()
+        self.L.mkt_write(0, 100, 0)
+        self.L.mkt_ck(0, 50, 0)
+        self.unpark(self.park())
+        self.L.mkt_ckgen(0)
+        self.L.mkt_ck(0, 50, 0)
+        self.L.mkt_ckgen(1)
+        self.assertEqual(self.L.mkt_park(2), -2)
+        self.assertIn("checkpoint block differs", self.err())
 
     def test_a_side_request_gives_the_shadow_back(self):
         self.init()

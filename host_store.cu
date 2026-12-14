@@ -358,20 +358,22 @@ int MKEngine::Impl::park_entry(int max_cks) {
     size_t fresh = live_bytes() + kv_token_bytes() * (size_t) e.top; // (a copy of everything: park_need's bytes)
     for (int si : cs) fresh += ck_item_bytes(ck[si].ring_ok);
     std::vector<std::pair<int, int>> rows; // the KV rows to copy
+    std::vector<char> held;                // the checkpoints whose blocks the entry holds already
     size_t end = 0;
     // (a side request parks its own conversation: the shadow is the kept sequence's)
-    const bool over = !sw_on && shadow_on && park_plan(e, cs, fresh, rows, end);
+    const bool over = !sw_on && shadow_on && park_plan(e, cs, fresh, rows, end, held);
     if (!over) { // everything: the rings and the state, the checkpoints, the KV rows
         if (!sw_on) shadow_drop(); // (its chunks to this entry first)
         end = live_bytes();
         for (int si : cs) {
             const CkSlot & s = ck[si];
-            e.cks.push_back({si, s.pos, s.ctl, s.ring_ok, s.pin, s.pin_t, end});
+            e.cks.push_back({si, s.pos, s.ctl, s.ring_ok, s.pin, s.pin_t, end, s.wgen});
             end += ck_item_bytes(s.ring_ok);
         }
         e.kv = {{0, e.top, end}};
         end += kv_token_bytes() * (size_t) e.top;
         rows = {{0, e.top}};
+        held.assign(cs.size(), 0);
     }
     // device state first (copies on stream 0), then the checkpoint blocks (pinned host: memcpy while those run)
     const bool ok = blob_room(e.blob, end);
@@ -380,9 +382,12 @@ int MKEngine::Impl::park_entry(int max_cks) {
         for (const HsPiece & p : live_pieces(e.live_off)) blob_at(e.blob, p.off, p.p, p.n, true, false), n += p.n;
         for (const auto & r : rows)
             for (const HsPiece & p : kv_pieces(e.kv, r.first, r.second)) blob_at(e.blob, p.off, p.p, p.n, true, false), kvn += p.n;
-        for (const auto & c : e.cks) // (MK_CK_DEVICE: a device block, with the rows)
-            if (ck[c.slot].dmem) blob_at(e.blob, c.off, static_cast<char *>(ck[c.slot].mem), ck_block_bytes(), true, false);
-        for (const auto & c : e.cks) {
+        for (size_t k = 0; k < e.cks.size(); k++) // (MK_CK_DEVICE: a device block, with the rows)
+            if (!held[k] && ck[e.cks[k].slot].dmem)
+                blob_at(e.blob, e.cks[k].off, static_cast<char *>(ck[e.cks[k].slot].mem), ck_block_bytes(), true, false);
+        for (size_t k = 0; k < e.cks.size(); k++) {
+            if (held[k]) continue;
+            const Parked::Ck & c = e.cks[k];
             const CkSlot & s = ck[c.slot];
             if (!s.dmem) blob_at(e.blob, c.off, static_cast<char *>(s.mem), ck_block_bytes(), true, true);
             if (c.ring_ok) blob_at(e.blob, c.off + ck_block_bytes(), s.ring, ring_bytes_ck, true, true);
@@ -404,7 +409,7 @@ int MKEngine::Impl::park_entry(int max_cks) {
 }
 
 bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t fresh, std::vector<std::pair<int, int>> & rows,
-                               size_t & end) {
+                               size_t & end, std::vector<char> & held) {
     Parked & s = shadow;
     const int T = e.top;
     // the rows below T the shadow does not hold as the device does: its gap, and its top on
@@ -429,6 +434,15 @@ bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t f
     const size_t none = ~(size_t) 0;
     std::vector<char> taken(s.cks.size(), 0);
     std::vector<size_t> at(cs.size(), none);
+    held.assign(cs.size(), 0);
+    for (size_t k = 0; k < cs.size(); k++) // (a block the shadow holds as its slot does: it stays where it is)
+        for (size_t j = 0; j < s.cks.size() && at[k] == none; j++)
+            if (!taken[j] && s.cks[j].slot == cs[k] && s.cks[j].wgen != 0 && s.cks[j].wgen == ck[cs[k]].wgen &&
+                s.cks[j].ring_ok == ck[cs[k]].ring_ok) {
+                taken[j] = held[k] = 1;
+                at[k] = s.cks[j].off;
+                tail = std::max(tail, at[k] + ck_item_bytes(s.cks[j].ring_ok));
+            }
     for (size_t k = 0; k < cs.size(); k++) {
         const size_t need = ck_item_bytes(ck[cs[k]].ring_ok);
         for (size_t j = 0; j < s.cks.size() && at[k] == none; j++)
@@ -461,7 +475,7 @@ bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t f
     e.kv = kv;
     for (size_t k = 0; k < cs.size(); k++) {
         const CkSlot & c = ck[cs[k]];
-        e.cks.push_back({cs[k], c.pos, c.ctl, c.ring_ok, c.pin, c.pin_t, at[k]});
+        e.cks.push_back({cs[k], c.pos, c.ctl, c.ring_ok, c.pin, c.pin_t, at[k], c.wgen});
     }
     rows = cp;
     end = tail;
@@ -477,12 +491,18 @@ size_t MKEngine::Impl::entry_get(Parked & e) {
     size_t n = 0, kvn = 0;
     for (const HsPiece & p : live_pieces(e.live_off)) blob_at(e.blob, p.off, p.p, p.n, false, false), n += p.n;
     for (const HsPiece & p : kv_pieces(e.kv, x, y)) blob_at(e.blob, p.off, p.p, p.n, false, false), kvn += p.n;
-    for (const auto & c : e.cks)
-        if (ck[c.slot].dmem) blob_at(e.blob, c.off, static_cast<char *>(ck[c.slot].mem), ck_block_bytes(), false, false);
-    for (const auto & c : e.cks) {
-        const CkSlot & s = ck[c.slot];
+    std::vector<char> held(e.cks.size(), 0); // (a block its slot has held since the entry's copy: not copied)
+    for (size_t k = 0; k < e.cks.size(); k++) held[k] = e.cks[k].wgen != 0 && ck[e.cks[k].slot].wgen == e.cks[k].wgen;
+    for (size_t k = 0; k < e.cks.size(); k++)
+        if (!held[k] && ck[e.cks[k].slot].dmem)
+            blob_at(e.blob, e.cks[k].off, static_cast<char *>(ck[e.cks[k].slot].mem), ck_block_bytes(), false, false);
+    for (size_t k = 0; k < e.cks.size(); k++) {
+        if (held[k]) continue;
+        Parked::Ck & c = e.cks[k];
+        CkSlot & s = ck[c.slot];
         if (!s.dmem) blob_at(e.blob, c.off, static_cast<char *>(s.mem), ck_block_bytes(), false, true);
         if (c.ring_ok) blob_at(e.blob, c.off + ck_block_bytes(), s.ring, ring_bytes_ck, false, true);
+        s.wgen = c.wgen = ++ck_wgen; // (the slot holds this block now)
         n += ck_item_bytes(c.ring_ok);
     }
     wait_device("unpark copies", wd_long());
@@ -504,6 +524,7 @@ void MKEngine::Impl::side_restore() {
     }
     book_set(sw_book);
     for (size_t k = 0; k < ck.size(); k++) {
+        if (sw_ck[k].saved) ck[k].wgen = ++ck_wgen; // (blob_get wrote its block back)
         ck[k].pos = sw_ck[k].pos;
         ck[k].ctl = sw_ck[k].ctl;
         ck[k].ring_ok = sw_ck[k].ring_ok;

@@ -398,6 +398,8 @@ std::vector<int> MKEngine::Impl::ck_assign(const std::vector<int> & want, int ke
     if (sw_on)
         for (int & s : out)
             if (s >= 0 && !sw_ck_take(s)) s = -1;
+    for (int s : out) // (their blocks are written next)
+        if (s >= 0) ck[s].wgen = ++ck_wgen;
     return out;
 }
 

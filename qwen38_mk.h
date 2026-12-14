@@ -194,7 +194,8 @@ class MKEngine {
     // entry. park_need: the bytes park() would take now. Only KV rows written since the host copy and the device last
     // matched are copied: an unpark copies the rows another sequence wrote over the entry's, and the next park of the
     // sequence an unpark brought back (its entry's chunks kept meanwhile, outside `used`, freed first when the store needs
-    // room) copies the rows written since; last_bytes counts the bytes copied.
+    // room) copies the rows written since; likewise a checkpoint's block only when its pool slot was written since. Window
+    // rings and recurrent state are copied every time; last_bytes counts the bytes copied.
     // "Bit for bit" (unpark, side_unpark, side_end) is the sequence state: KV rows, window rings, recurrent state,
     // checkpoints, bookkeeping. A decode step also reads device state that is not kept: the DeltaNet replay rows of the
     // drafts the last cycle accepted, the drafts' q' (sampled drafts) and the response's penalty counts. Continue with a
