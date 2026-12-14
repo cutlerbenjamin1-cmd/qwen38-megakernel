@@ -457,39 +457,47 @@ void MKEngine::Impl::pf_dn_prep(int T, int n, int dl, const LayerW & W) {
 void MKEngine::Impl::pf_report() {
     if (!pf_prof || pf_ev.empty()) return;
     CK(cudaDeviceSynchronize());
-    // per category: sum, and median-per-launch x launches (robust to time-slicing by other GPU users; it assumes one population
-    // of launches per label, so launches of different sizes get labels of their own). Rows by sum, its share last.
+    // per category: sum, and median-per-launch x launches (robust to time-slicing by other GPU users), taken over the
+    // launches of one row count at a time (one population each: a prompt's last chunk, MK_EXACT's ring pieces), so a
+    // label whose launches differ in size gets the sum of its sizes' terms (N sizes). Rows by sum, its share last.
     std::vector<std::string> cats;
-    std::vector<std::vector<float>> ts;
+    std::vector<std::map<int, std::vector<float>>> ts; // (per label: its launches' times by row count)
     for (auto & e : pf_ev) {
         float ms;
         CK(cudaEventElapsedTime(&ms, e.a, e.b));
         auto it = std::find(cats.begin(), cats.end(), std::string(e.cat));
         if (it == cats.end()) { cats.push_back(e.cat); ts.push_back({}); it = cats.end() - 1; }
-        ts[it - cats.begin()].push_back(ms);
+        ts[it - cats.begin()][e.rows].push_back(ms);
         cudaEventDestroy(e.a);
         cudaEventDestroy(e.b);
     }
     pf_ev.clear();
     double all = 0, all_med = 0;
-    std::vector<std::tuple<double, double, std::string, size_t>> rows;
+    std::vector<std::tuple<double, double, std::string, size_t, size_t>> rows;
     for (size_t i = 0; i < cats.size(); i++) {
-        auto v = ts[i];
-        double sum = 0;
-        for (float x : v) sum += x;
-        std::sort(v.begin(), v.end());
-        const double med = v[v.size() / 2] * v.size();
-        rows.emplace_back(sum, med, cats[i], v.size());
+        double sum = 0, med = 0;
+        size_t n = 0;
+        for (auto & g : ts[i]) {
+            auto & v = g.second;
+            for (float x : v) sum += x;
+            std::sort(v.begin(), v.end());
+            med += (double) v[v.size() / 2] * v.size();
+            n += v.size();
+        }
+        rows.emplace_back(sum, med, cats[i], n, ts[i].size());
         all += sum;
         all_med += med;
     }
     for (auto & kv : pf_iso) fprintf(stderr, "  [isolated] %-12s %8.1f ms\n", kv.first.c_str(), kv.second);
     pf_iso.clear();
     std::sort(rows.rbegin(), rows.rend());
-    fprintf(stderr, "[mk-prefill-profile] %.1f ms in kernels (median-based %.1f ms)\n", all, all_med);
-    for (auto & r : rows)
-        fprintf(stderr, "  %-14s median-based %8.1f ms %5.1f%%   sum %8.1f ms   x%zu   %5.1f%% of the sum\n", std::get<2>(r).c_str(),
+    fprintf(stderr, "[mk-prefill-profile] %.1f ms in kernels (median-based %.1f ms), profile order (side streams off)\n", all, all_med);
+    for (auto & r : rows) {
+        fprintf(stderr, "  %-14s median-based %8.1f ms %5.1f%%   sum %8.1f ms   x%zu   %5.1f%% of the sum", std::get<2>(r).c_str(),
                 std::get<1>(r), 100 * std::get<1>(r) / all_med, std::get<0>(r), std::get<3>(r), 100 * std::get<0>(r) / all);
+        if (std::get<4>(r) > 1) fprintf(stderr, "   (%zu sizes)", std::get<4>(r));
+        fputc('\n', stderr);
+    }
 }
 
 void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<int> * pred, const MKEngine::LogitSink * sink,
@@ -528,6 +536,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         kv_demote_to(n0 + c0 - hb.kvemu_win); // recent-window emulation: rows older than the window before this chunk
 #endif
         const int T = std::min(cap, N - c0), n = n0 + c0, ci = c0 / cap;
+        pf_rows = T; // (MK_PF_PROFILE: the rows of this chunk's launches)
         int sn = 0, sp[STG_MAX], ss[STG_MAX]; // this chunk's checkpoints (n < P <= n + T) and their slots
         if (snaps && !pred && !sink)
             for (const Snap & q : *snaps)
@@ -601,8 +610,8 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                     // overwritten the oldest window rows of its first queries
                     for (int a = 0; a < T;) {
                         const int b = std::min(T, ((n + a) / ATT_BUCKET + 1) * ATT_BUCKET - n);
-                        pf_time("attn_prep", [&] { mkl::pk_attn_prep(b - a, n, sl, W.qn, W.kn, 1, a); });
-                        pf_time("attn", [&] { attn(b - a, n + a, sl, a); });
+                        pf_time("attn_prep", [&] { mkl::pk_attn_prep(b - a, n, sl, W.qn, W.kn, 1, a); }, b - a);
+                        pf_time("attn", [&] { attn(b - a, n + a, sl, a); }, b - a);
                         a = b;
                     }
                 } else {

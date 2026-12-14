@@ -785,9 +785,10 @@ struct MKEngine::Impl {
     // ntok > 0: launch it if the pair has an instantiation; ntok = 0: only whether it has one
     bool glu_mix(const Mat & g, const Mat & u, int ntok);
 
-    // MK_PF_PROFILE=1: per-category GPU time of the batched prefill (events around each launch)
-    struct PfEv { const char * cat; cudaEvent_t a, b; };
+    // MK_PF_PROFILE=1: per-category GPU time of the batched prefill (events around each launch, and the launch's rows)
+    struct PfEv { const char * cat; cudaEvent_t a, b; int rows; };
     std::vector<PfEv> pf_ev;
+    int pf_rows = 0; // the prefill chunk's rows (pf_run): what pf_time records unless told otherwise
     int pf_prof_lvl = mkenv::env_int("MK_PF_PROFILE", 0); // (read once: the process may change its environment)
     bool pf_prof = pf_prof_lvl != 0;
     bool pf_prof2 = pf_prof_lvl == 2;
@@ -799,7 +800,7 @@ struct MKEngine::Impl {
     // pk_norm_quant1 / pk_dn_prep_t over the chunk's T rows
     void pf_norm_quant(const float * src, const float * w, int T);
     void pf_dn_prep(int T, int n, int dl, const LayerW & W);
-    template <class F> void pf_time(const char * cat, F f) {
+    template <class F> void pf_time(const char * cat, F f, int rows = -1) {
         if (!pf_prof) { f(); return; }
         // MK_PF_PROFILE=2: idempotent kernels are timed alone (5 repeats, min)
         static const char * idem[] = {"attn_prep", "attn_out", "dn_out", "norm_quant", "dn_ab", "attn", "embed", "gemm_ffn_gu", "gemm_ffn_gum", "gemm_ffn_gu2", "gemm_dn_in", "gemm_attn_q", "gemm_attn_kv"};
@@ -823,7 +824,7 @@ struct MKEngine::Impl {
             pf_iso[cat] += best;
             return;
         }
-        PfEv e{cat, nullptr, nullptr};
+        PfEv e{cat, nullptr, nullptr, rows < 0 ? pf_rows : rows};
         CK(cudaEventCreate(&e.a));
         CK(cudaEventCreate(&e.b));
         CK(cudaEventRecord(e.a));
