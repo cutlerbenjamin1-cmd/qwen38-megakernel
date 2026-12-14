@@ -77,6 +77,7 @@ struct MKEngine {
         int live_view = 0;
         bool lane_quiet = false;
 @SEQVIEW@
+@OWN@
         int quiesces = 0, swaps = 0, batched = 0, fail_step = 0;
         std::vector<Rec> steps;
         void hs_quiesce() { quiesces++; }
@@ -109,7 +110,7 @@ struct MKEngine {
             return 1;
         }
         std::vector<std::vector<int>> lanes_step(const std::vector<int> & ks) {
-            lane_out();
+            lane_out_nothrow();
             batched++;
             return std::vector<std::vector<int>>(ks.size());
         }
@@ -138,11 +139,22 @@ template <class F> static int run(F f) {
         return 1;
     }
 }
-EXPORT void mkt_open(int n) { // (n lanes, the own sequence live, cView 0)
+EXPORT void mkt_open(int n) { // (n lanes, the own sequence live, cView 0; the own sequence: 3 tokens at n 50)
     I = Impl{};
     I.lanes.resize(n);
+    I.seq.assign(3, 9);
+    I.hctl.n = 50;
+    for (int k = 0; k < n; k++) I.lanes[k].seq.assign(10 + k, 1);
     dev_view = copies = fail_copy = 0;
 }
+// a call on the own sequence: one that runs it on the GPU (own_live), or a host-only one (OwnPeek, own_seq)
+EXPORT void mkt_own() { I.own_live(); }
+EXPORT int mkt_peek_n() {
+    const Impl::OwnPeek own(I);
+    return I.hctl.n;
+}
+EXPORT int mkt_own_seq_len() { return (int) I.own_seq().size(); }
+EXPORT void mkt_depth(int d) { I.slot_depth = d; }
 EXPORT int mkt_lane_in(int k, int view) { return run([&] { I.lane_in(k, view != 0); }); }
 EXPORT int mkt_lane_out() { return run([&] { I.lane_out(); }); }
 EXPORT int mkt_step(int k) { return run([&] { E.slots_step({k}); }); }
@@ -153,9 +165,11 @@ EXPORT void mkt_fail(int copy, int step) {
     I.fail_step = step;
 }
 EXPORT int mkt_dead(int k) { return I.lanes[k].dead ? 1 : 0; }
-// 0 live, 1 live_view, 2 cView on the device, 3 its copies, 4 hs_quiesce calls, 5 swaps, 6 steps, 7 seq_view(), 8 batched
+// 0 live, 1 live_view, 2 cView on the device, 3 its copies, 4 hs_quiesce calls, 5 swaps, 6 steps, 7 seq_view(), 8 batched,
+// 9 the members' hctl.n, 10 their seq's length
 EXPORT int mkt_get(int what) {
-    const int v[] = {I.live, I.live_view, dev_view, copies, I.quiesces, I.swaps, (int) I.steps.size(), I.seq_view(), I.batched};
+    const int v[] = {I.live, I.live_view, dev_view, copies, I.quiesces, I.swaps, (int) I.steps.size(), I.seq_view(), I.batched,
+                     I.hctl.n, (int) I.seq.size()};
     return v[what];
 }
 // step i: 0 live, 1 live_view, 2 its Launch::view, 3 cView on the device
@@ -207,6 +221,7 @@ def _line(path, pattern):
 def tu():
     cuts = {
         "@SEQVIEW@": _line("engine_impl.h", r"^ *int seq_view\(\) const \{.*\}$"),
+        "@OWN@": _line("engine_impl.h", r"^    int slot_depth = 0;\n(?:.*\n)*?    \};$"),
         "@CALL@": _cut("engine_impl.h", "    template <class F> void lanes_call("),
         "@CVIEW@": _cut("lanes.cu", "void MKEngine::Impl::set_cview("),
         "@IN@": _cut("lanes.cu", "void MKEngine::Impl::lane_in("),
@@ -254,7 +269,7 @@ class LaneSwap(unittest.TestCase):
 
     def get(self, what):
         return self.L.mkt_get(("live", "live_view", "dev", "copies", "quiesces", "swaps", "steps", "seq_view",
-                               "batched").index(what))
+                               "batched", "n", "seq_len").index(what))
 
     def rec(self, i):
         return {k: self.L.mkt_rec(i, j) for j, k in enumerate(("live", "live_view", "view", "dev"))}
@@ -271,12 +286,15 @@ class LaneSwap(unittest.TestCase):
             r = self.rec(i)
             self.assertEqual((r["live"], r["view"]), (0, view_full(0)), "the step's launch is not on the slot's view")
         self.assertEqual(self.get("copies"), 0, "a lone step copied cView")
-        self.assertEqual(self.get("live"), -1)  # (the slot call put the own sequence back)
+        self.L.mkt_own()  # (a call on the own sequence puts the slot away)
+        self.assertEqual(self.get("live"), -1)
+        self.assertEqual(self.get("copies"), 0)
         self.assert_current()
 
     def test_a_slot_sequence_copies_no_view(self):
         self.L.mkt_open(2)
         self.assertEqual(self.L.mkt_seq(1), 0)
+        self.L.mkt_own()
         self.assertEqual(self.get("copies"), 0)
         self.assert_current()
 
@@ -303,13 +321,48 @@ class LaneSwap(unittest.TestCase):
         self.assertEqual(self.L.mkt_lane_in(0, 1), 0)
         self.assert_current()
 
-    def test_lone_steps_quiesce_on_the_way_in_only(self):
+    def test_a_slot_stays_live_between_its_lone_steps(self):
         self.L.mkt_open(2)
-        for i in range(3):
+        for _ in range(3):
             self.assertEqual(self.L.mkt_step(0), 0)
-            self.assertEqual(self.get("quiesces"), i + 1, "a lone step's swap-out ran hs_quiesce")
-        self.assertEqual(self.L.mkt_seq(1), 0)  # (no device work either)
-        self.assertEqual(self.get("quiesces"), 4)
+            self.assertEqual((self.get("live"), self.get("quiesces"), self.get("swaps")), (0, 1, 1))
+        self.assertEqual(self.L.mkt_seq(1), 0)  # (slot 0 out without hs_quiesce: lone steps only; slot 1 in with one)
+        self.assertEqual((self.get("live"), self.get("quiesces")), (1, 2))
+        self.L.mkt_own()  # (slot 1 out: a call without device work ran on it)
+        self.assertEqual((self.get("live"), self.get("quiesces"), self.get("n"), self.get("seq_len")), (-1, 2, 50, 3))
+        self.assert_current()
+
+    def test_an_own_call_puts_a_slot_that_may_have_queued_copies_away_through_hs_quiesce(self):
+        self.L.mkt_open(2)
+        self.assertEqual(self.L.mkt_lane_in(0, 1), 0)  # (as slot_prefill leaves it: copies may be in flight)
+        self.L.mkt_own()
+        self.assertEqual((self.get("live"), self.get("quiesces")), (-1, 2))
+        self.assert_current()
+
+    def test_host_only_own_calls_leave_the_slot_live(self):
+        self.L.mkt_open(2)
+        self.assertEqual(self.L.mkt_step(0), 0)  # (slot 0 live, at n 1)
+        q, s = self.get("quiesces"), self.get("swaps")
+        self.assertEqual((self.L.mkt_peek_n(), self.L.mkt_own_seq_len()), (50, 3))  # (the own sequence's values)
+        self.assertEqual((self.get("live"), self.get("n"), self.get("seq_len")), (0, 1, 10))  # (slot 0 still in place)
+        self.assertEqual((self.get("quiesces"), self.get("swaps") - s, self.get("copies")), (q, 2, 0))
+
+    def test_inside_a_slot_call_its_slot_stays_live(self):
+        # (a slot call's public calls on its slot: prefill, truncate, reset, set_sampling, ...)
+        self.L.mkt_open(2)
+        self.assertEqual(self.L.mkt_step(0), 0)
+        self.L.mkt_depth(1)
+        self.L.mkt_own()
+        self.assertEqual((self.get("live"), self.L.mkt_peek_n(), self.L.mkt_own_seq_len()), (0, 1, 10))
+        self.L.mkt_depth(0)
+
+    def test_a_step_of_another_slot_puts_the_last_one_away(self):
+        self.L.mkt_open(2)
+        self.assertEqual(self.L.mkt_step(0), 0)
+        self.assertEqual(self.L.mkt_step(1), 0)
+        self.assertEqual((self.get("live"), self.get("quiesces"), self.get("swaps")), (1, 2, 3))
+        self.assertEqual(self.L.mkt_step2(0, 1), 0)  # (a batched step: every slot out first)
+        self.assertEqual((self.get("live"), self.get("quiesces")), (-1, 2))
 
     def test_a_failed_step_goes_out_through_hs_quiesce(self):
         self.L.mkt_open(2)
@@ -356,6 +409,70 @@ class LaneSwap(unittest.TestCase):
                 else:
                     self.assertEqual(self.L.mkt_seq(k), 0)
                 self.assertIn(self.get("dev"), (0, self.get("seq_view")))
+
+
+# MKEngine's public calls that need no put-away of a slot the last slot call left live, each with its reason; every other
+# one begins with Impl::own_live (it runs the own sequence on the GPU) or reads / sets the own sequence in place
+# (OwnPeek, own_seq: host only, as the C API runs them without pausing the keep-warm load)
+OWN_EXEMPT = {
+    "MKEngine": "the constructor (no slots yet)",
+    "~MKEngine": "~Impl puts a live slot away itself",
+    "set_policy": "the policy and the draft head's weights are the engine's, not a sequence's",
+    "cancel": "a host flag, callable from any thread",
+    "prefill_progress": "host counters, callable from any thread",
+    "checkpoint_pos": "reads checkpoints(), which reads the own sequence in place",
+    "n_vocab": "static", "n_embd": "static", "maxd": "static", "warm_launch": "static",
+    "exact": "a setting of the engine", "has_mtp": "a setting of the engine",
+    "store_budget": "the host store (no sequence)", "store_reserve": "the host store (no sequence)",
+    "store_info": "the host store's counters",
+    "kv_sizes": "byte sizes of the formats, the same for every sequence",
+    "side_begin": "refused while slots are open",
+    "side_end": "needs a side request: slots are never open then",
+    "side_end_park": "needs a side request: slots are never open then",
+    "side_unpark": "needs a side request: slots are never open then",
+    "side_drop": "needs a side request: slots are never open then (and its reset() puts away)",
+    "side_active": "a host flag",
+    "park_drop": "a host store entry only",
+    "slots_open": "a slot call (no slot is open before it)",
+    "slot_begin": "a slot call", "slot_prefill": "a slot call", "slots_step": "a slot call",
+    "slots_step_mixed": "a slot call", "slot_sequence": "a slot call", "slot_stats": "a slot's host counters",
+}
+OWN_FIRST = ("p_->own_live();", "const Impl::OwnPeek own(*p_);", "return p_->own_seq();")
+
+
+def engine_calls():
+    """[(file, line, name, first statement)] of every MKEngine member function defined in the engine's host files"""
+    out = []
+    for f in ("engine.cu", "host_store.cu", "lanes.cu", "state_files.cu", "ck_pool.cu", "prefill_host.cu", "loader.cu"):
+        src = _src(f)
+        for m in re.finditer(r"^[^\s#/].*?\bMKEngine::(~?\w+)\(", src, re.M):
+            if m.group(0).rstrip("(").endswith("Impl::" + m.group(1)) or "MKEngine::Impl::" in m.group(0):
+                continue
+            depth, k = 0, m.end() - 1
+            while True:  # (the parameter list)
+                depth += {"(": 1, ")": -1}.get(src[k], 0)
+                if depth == 0:
+                    break
+                k += 1
+            j = src.index("{", k)
+            if ";" in src[k:j]:  # (a declaration, not a definition)
+                continue
+            body = src[j + 1:]
+            first = re.sub(r"\s+", " ", body[:body.index(";") + 1]).strip()
+            out.append((f, src.count("\n", 0, m.start()) + 1, m.group(1), first))
+    return out
+
+
+class OwnEntryPoints(unittest.TestCase):
+    def test_every_own_sequence_call_puts_a_live_slot_away_or_reads_in_place(self):
+        calls = engine_calls()
+        names = {c[2] for c in calls}
+        for n in ("prefill", "step", "reset", "truncate", "sequence", "park_need", "slots_step", "store_info"):
+            self.assertIn(n, names)  # (the scan finds the definitions)
+        bad = [f"{f}:{ln} {n}: {first!r}" for f, ln, n, first in calls if n not in OWN_EXEMPT and first not in OWN_FIRST]
+        self.assertEqual(bad, [], "a call on the own sequence that does not begin with own_live / OwnPeek / own_seq (or "
+                                  "add it to OWN_EXEMPT with the reason it needs neither)")
+        self.assertEqual(sorted(set(OWN_EXEMPT) - names - {"MKEngine", "~MKEngine"}), [])
 
 
 if __name__ == "__main__":

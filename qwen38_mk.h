@@ -95,8 +95,8 @@ class MKEngine {
     // Drops emitted tokens beyond `len` sequence positions (e.g. those generated after an
     // end-of-turn token within the last cycle) before the next prefill.
     void truncate(int len);
-    // The sequence so far (prompts and emitted tokens; position = index) and the number of its
-    // positions folded into the recurrent state (truncate() can only go back to there).
+    // The sequence so far (prompts and emitted tokens; position = index; the reference holds it until the next call on
+    // the engine) and the number of its positions folded into the recurrent state (truncate() can only go back to there).
     const std::vector<int> & sequence() const;
     int committed() const;
     // Each prefill saves a checkpoint at the end of its prompt (or at ck_at, and at cks); rewinding to one
@@ -238,8 +238,10 @@ class MKEngine {
     // the prefill's token only; empty: its context is full); a listed slot whose prompt is not fully fed (slot_prefill has
     // not returned 0) fails the call (std::runtime_error) before anything runs.
     // slots_step_mixed: pslot's next prompt chunk, then slots_step (a failed chunk steps nothing: no token is lost).
-    // Every slot call leaves the engine's own sequence current again. Slots of no more positions than the engine's own
-    // context read its RoPE table: images on the engine's own sequence (prefill, score_logits, unpark) are refused then.
+    // Slot calls do not change the engine's own sequence (a slot call may leave its slot's state in the engine's members
+    // for the next call on it; a call on the own sequence puts it away first). Slots of no more positions than the
+    // engine's own context read its RoPE table: images on the engine's own sequence (prefill, score_logits, unpark) are
+    // refused then.
     // An MKCudaError fails the slots the call ran on: slot_prefill / slots_step refuse them (std::runtime_error) until
     // slot_begin, which starts them from scratch (reuses nothing). A slot_prefill stopped by cancel() (MKCancelled) queues
     // the prompt's rest again from where the slot's sequence went back to.

@@ -1043,6 +1043,26 @@ struct MKEngine::Impl {
     // nothing hs_quiesce waits for (copy-stream work, checkpoint flags) was queued since the live lane's swap-in: only lone
     // steps (stream-0 work) or calls without device work ran on it, so lane_out swaps it out without hs_quiesce
     bool lane_quiet = false;
+    // A slot call leaves its slot live for the next call on it (the public calls it makes on that slot meanwhile:
+    // slot_depth > 0). A call that runs the engine's own sequence on the GPU puts the slot away first (own_live; a
+    // failure marks that slot dead); a host-only one reads or sets the own sequence where the swap left it (own_seq,
+    // OwnPeek), with no device work (the C API runs those without pausing the keep-warm load)
+    int slot_depth = 0;
+    bool own_parked() const { return live >= 0 && slot_depth == 0; }
+    void own_live() noexcept {
+        if (own_parked()) lane_out_nothrow();
+    }
+    const std::vector<int> & own_seq() const { return own_parked() ? lanes[live].seq : seq; }
+    struct OwnPeek { // the own sequence in the Impl's members for the scope (lane_swap's host members, no device work)
+        Impl & I;
+        const int k;
+        explicit OwnPeek(Impl & i) : I(i), k(i.own_parked() ? i.live : -1) {
+            if (k >= 0) I.lane_swap(I.lanes[k]);
+        }
+        ~OwnPeek() {
+            if (k >= 0) I.lane_swap(I.lanes[k]);
+        }
+    };
     bool par_wide = false;  // batched passes up to RMAX rows (MK_PAR_WIDE build, the model's matrices and the GPU allow them)
     // slot_prefill's chunks before the prompt's last: every row in the batched prefill (no megakernel row, no output
     // token, no checkpoint at the chunk's end), so in MK_EXACT mode the rows are those of the whole prompt's prefill
@@ -1070,12 +1090,11 @@ struct MKEngine::Impl {
     // the lanes of one step: each lane_ok and listed once (two rows of a batched launch would update one lane's KV cache);
     // so at most lanes.size() <= NSEQ of them, what Launch::ln holds
     void slots_ok(const std::vector<int> & slots);
-    // a slot call's body f on lanes ks, then the engine's own sequence back in; an MKCudaError marks every lane in ks
-    // dead on its way to the caller (MKCancelled does not: the prefill put the state back itself)
+    // a slot call's body f on lanes ks (the slot it leaves live stays so: own_live); an MKCudaError marks every lane in
+    // ks dead on its way to the caller (MKCancelled does not: the prefill put the state back itself)
     template <class F> void lanes_call(const std::vector<int> & ks, F f) {
         try {
             f();
-            lane_out(); // (here rather than in ~LaneOut: its failure is this call's error)
         } catch (const MKCudaError & e) {
             for (int k : ks) lane_dead(k, e.what());
             throw;

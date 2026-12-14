@@ -778,7 +778,7 @@ code:
 | `MK_GLU_MIX_PAIRS`, `MK_GLU_ATTR`, `MK_GLU_GO` | macro lists of the fused gate / up weight-type pairs |
 | `MK_SHARED_NS` | the namespace `mk_shared.cuh` puts its definitions in: `mk` in the host files, anonymous in `qwen38_mk.cu` (which defines it empty) |
 | `MK_VIEW_INIT` | macro at the entry of every device kernel but the megakernel (which takes it from its launch): the block reads which buffer view (`cView`) it runs on |
-| `MK_LANE_OUT` | macro in `lanes.cu`: a scope guard that leaves the engine's own sequence live again when a slot call returns |
+| `MK_LANE_OUT` | macro in `lanes.cu`: a slot call's scope guard (its slot stays live for the next call on it; a failed call puts it away at once) |
 | `MK_STR`, `MK_STR2` | stringify helpers |
 | `MTP_KVC` | derived: not `MK_KV_EMU` (the K / V-only MTP catch-up rows are compiled in) |
 | `MK_STATE`, `MK_LOAD_` | prefixes in the state-file key's list of ignored variables (`MK_STATE_WARM_MS`, the `MK_LOAD_*` family) |

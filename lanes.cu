@@ -64,7 +64,7 @@ void MKEngine::Impl::set_cview(int v) {
 void MKEngine::Impl::lane_in(int k, bool view) {
     if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot " + std::to_string(k));
     if (live != k) {
-        lane_out();
+        lane_out_nothrow(); // (the slot the last call left live: a failure marks it dead, not slot k)
         hs_quiesce();
         lane_swap(lanes[k]);
         live = k;
@@ -525,7 +525,7 @@ void MKEngine::Impl::lanes_gates(Launch & L, int nl, int top) const {
 }
 
 std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> & ks) {
-    lane_out();
+    lane_out_nothrow(); // (the slot the last call left live: a failure marks it dead)
     const int nl = (int) ks.size();
     std::vector<std::vector<int>> out(nl);
     // rows per lane: the lanes' slots (lane_slot: T <= 5, or 8 rows) share RMAX rows (par_wide) or MAXT
@@ -642,12 +642,20 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
 }
 
 // ---- parallel slots (open-jet's slot API over lanes, see Impl::Lane) ----
-// Every slot call leaves the engine's own sequence live again, so the single-sequence API is unaffected between them.
+// A slot call leaves its slot live for the next call on it; a call on the engine's own sequence puts it away first
+// (Impl::own_live), so the single-sequence API is unaffected between them. A slot call that fails puts it away at once.
 // An MKCudaError in one marks the lanes it ran on dead (Impl::lanes_call): refused until slot_begin starts them afresh.
-#define MK_LANE_OUT()                                       \
-    struct LaneOut {                                        \
-        Impl * p;                                           \
-        ~LaneOut() { p->lane_out_nothrow(); }               \
+#define MK_LANE_OUT()                                                                \
+    struct LaneOut {                                                                 \
+        Impl * p;                                                                    \
+        const int n0;                                                                \
+        explicit LaneOut(Impl * q) : p(q), n0(std::uncaught_exceptions()) {          \
+            p->slot_depth++;                                                         \
+        }                                                                            \
+        ~LaneOut() {                                                                 \
+            p->slot_depth--;                                                         \
+            if (std::uncaught_exceptions() > n0) p->lane_out_nothrow();              \
+        }                                                                            \
     } lane_out_guard{p_}
 
 int MKEngine::slots_open(int n, int ctx, int /*seg_tokens*/) { return p_->slots_open(n, ctx); }
