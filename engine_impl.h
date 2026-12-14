@@ -329,6 +329,9 @@ struct MKEngine::Impl {
     void dv_rebuild(int n, const std::vector<Span> & sp);
     // back to the first n ids (n >= dv_base, even: the size after a dv_add; a cancelled prefill's additions)
     void dv_truncate(size_t n);
+    // dv_truncate(n) to a list whose id n - 1 was `last` (a cancelled prefill's dv_add may have given that slot, a pad, to
+    // its first new id: the pad goes back)
+    void dv_back(size_t n, int last);
     Ctl hctl{};
 
     // Watchdog. The run-time waits for the device's work go through wait_device(), wait_event() or wait_all(), which
