@@ -513,6 +513,19 @@ size_t MKEngine::Impl::entry_get(Parked & e) {
     return n + kvn;
 }
 
+bool MKEngine::Impl::ck_kept(int i) const {
+    if (live >= 0) return false; // (a parallel slot's pool: no parked copy refers to it)
+    auto has = [&](const Parked & e) {
+        for (const auto & c : e.cks)
+            if (c.slot == i && c.wgen != 0 && c.wgen == ck[i].wgen) return true;
+        return false;
+    };
+    if (shadow_on && has(shadow)) return true;
+    for (const auto & p : parked)
+        if (has(p.second)) return true;
+    return false;
+}
+
 void MKEngine::Impl::side_restore() {
     kv_note(0, sw_hi); // (blob_get writes the kept rows back)
     blob_get(sw_blob);

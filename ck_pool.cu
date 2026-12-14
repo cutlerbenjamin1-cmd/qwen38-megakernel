@@ -382,10 +382,11 @@ std::vector<int> MKEngine::Impl::ck_assign(const std::vector<int> & want, int ke
         if (!used[i]) ck[i].pos = -1;
     std::vector<int> ord(ck.size()); // free slots in this order
     std::iota(ord.begin(), ord.end(), 0);
-    if (sw_on) {
-        auto rank = [&](int i) { return !sw_ck_held(i) ? 0 : sw_ck[i].pin ? 2 : 1; };
-        std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return rank(a) < rank(b); });
-    }
+    // (a side request: those holding none of the kept sequence's checkpoints first, a kept pinned one last; within that,
+    // a block a parked conversation still matches after the others: its unpark finds it in place, ck_kept)
+    std::vector<int> rank(ck.size());
+    for (int i = 0; i < (int) ck.size(); i++) rank[i] = 2 * (!sw_ck_held(i) ? 0 : sw_ck[i].pin ? 2 : 1) + (ck_kept(i) ? 1 : 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return rank[a] < rank[b]; });
     std::vector<int> out(want.size(), -1);
     int f = 0;
     for (const auto & x : c)

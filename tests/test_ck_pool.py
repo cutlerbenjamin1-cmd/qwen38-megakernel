@@ -34,6 +34,8 @@ struct MKEngine { struct Impl {
     std::vector<SwCk> sw_ck;
     int ck_rs_slot = -1, ck_rs_src = -1, stg_n = 0;
     std::vector<int> taken; // (sw_ck_take's calls)
+    std::vector<char> kept; // (slots ck_kept reports: a parked conversation's block still in them)
+    bool ck_kept(int i) const { return i < (int) kept.size() && kept[i]; }
 @HELD@
     bool sw_ck_take(int i) { taken.push_back(i); return true; }
     int ck_find(int pos) const;
@@ -50,7 +52,12 @@ EXPORT void mkt_pool(int n) {
     I.sw_on = false;
     I.sw_ck.clear();
     I.taken.clear();
+    I.kept.clear();
     I.ck_rs_src = I.ck_rs_slot = -1;
+}
+EXPORT void mkt_kept(int i) {
+    if ((int) I.kept.size() <= i) I.kept.resize(i + 1, 0);
+    I.kept[i] = 1;
 }
 EXPORT void mkt_set(int i, int pos, int pin) { I.ck[i].pos = pos, I.ck[i].pin = pin; }
 EXPORT int mkt_pos(int i) { return I.ck[i].pos; }
@@ -190,6 +197,13 @@ class CkPool(unittest.TestCase):
         self.pool(8, have=(100, 200))
         self.assertEqual(self.assign([300, 400, 500]), [2, 3, 4])
         self.assertEqual(self.held(), [100, 200, 300, 400, 500])
+
+    def test_a_slot_holding_a_parked_block_is_handed_out_after_the_free_ones(self):
+        self.pool(8, have=(100, 200))
+        for i in (2, 3):
+            self.L.mkt_kept(i)
+        self.assertEqual(self.assign([300, 400, 500]), [4, 5, 6])
+        self.assertEqual(self.assign([600, 700, 800]), [7, 2, 3])  # (then those, in order)
 
     def test_a_slot_handed_out_takes_a_new_generation(self):
         # (a host copy of a slot's block is still the slot's while its generation is: park / unpark skip such a block)

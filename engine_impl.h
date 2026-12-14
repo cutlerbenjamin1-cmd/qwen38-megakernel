@@ -1042,6 +1042,9 @@ struct MKEngine::Impl {
     // an unpark's copies: e's KV rows in its gap (below top), the rings, the state, the checkpoint blocks its slots do
     // not hold any more; the bytes copied
     size_t entry_get(Parked & e);
+    // slot i (of the engine's own pool) holds a block a parked conversation or the shadow still matches (wgen): ck_assign
+    // hands such a free slot out after the others, so that an unpark finds the block in place
+    bool ck_kept(int i) const;
     int park_next = 1;
     size_t hs_used() const;
     int seq_top() const { return std::max({kv_top, (int) seq.size(), hctl.dn_c}); }

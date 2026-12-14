@@ -106,7 +106,7 @@ struct MKEngine::Impl {
     std::vector<CkSlot> ck;
     struct Book { std::vector<int> seq; Ctl ctl{}; std::vector<int> spans; int kv_top = 0; };
     std::vector<int> seq, lanes;
-    int kv_top = 0;
+    int kv_top = 0, live = -1;
     Ctl hctl{};
     bool memlog = false;
 @RINGVB@
@@ -172,6 +172,7 @@ struct MKEngine::Impl {
     bool park_plan(Parked & e, const std::vector<int> & cs, size_t fresh, std::vector<std::pair<int, int>> & rows, size_t & end,
                    std::vector<char> & held);
     size_t entry_get(Parked & e);
+    bool ck_kept(int i) const;
     int park_next = 1;
     size_t hs_used() const;
 @SEQTOP@
@@ -463,6 +464,7 @@ EXPORT void mkt_stats(long long * o) {
 EXPORT long long mkt_token_bytes() { return (long long) I.kv_token_bytes(); }
 EXPORT long long mkt_live_bytes() { return (long long) I.live_bytes(); }
 EXPORT long long mkt_ck_bytes() { return (long long) I.ck_item_bytes(I.ring_bytes_ck > 0); }
+EXPORT int mkt_kept(int i) { return I.ck_kept(i); }
 
 // what the random calls reached: [0] parks over the shadow, [1] fresh parks, [2] refused parks, [3] unparks that copied
 // part of the rows, [4] all of them, [5] side requests, [6] their side_unparks, [7] side_end_parks, [8] dropped kept
@@ -579,7 +581,8 @@ STORE = ("char * MKEngine::Impl::hs_take() {", "char * MKEngine::Impl::hs_new() 
          "void MKEngine::Impl::sw_need(int X, bool rings_all) {", "bool MKEngine::Impl::sw_ck_take(int i) {",
          "size_t MKEngine::Impl::hs_used() const {", "std::vector<int> MKEngine::Impl::park_cks(int max_cks) const {",
          "int MKEngine::Impl::park_entry(int max_cks) {", "bool MKEngine::Impl::park_plan(",
-         "size_t MKEngine::Impl::entry_get(Parked & e) {", "void MKEngine::Impl::side_restore() {", "static double ms_since(",
+         "size_t MKEngine::Impl::entry_get(Parked & e) {", "bool MKEngine::Impl::ck_kept(int i) const {",
+         "void MKEngine::Impl::side_restore() {", "static double ms_since(",
          "void MKEngine::store_budget(size_t bytes) {", "bool MKEngine::side_begin() {", "int MKEngine::side_end() {",
          "int MKEngine::side_end_park(int max_checkpoints, int * id) {", "int MKEngine::side_unpark(int id) {",
          "void MKEngine::side_drop() {", "int MKEngine::park(int max_checkpoints) {", "bool MKEngine::unpark(int id) {",
@@ -761,6 +764,21 @@ class ParkCopies(_Case):
         self.stats()
         self.unpark(a)
         self.assertEqual(self.stats()["copied"], self.L.mkt_live_bytes() + 50 * self.ktb + self.ckb)
+
+    def test_slots_holding_a_parked_block_are_known(self):
+        # (ck_assign hands them out last: tests/test_ck_pool.py)
+        self.init()
+        self.L.mkt_write(0, 100, 0)
+        self.L.mkt_ck(0, 30, 0)
+        self.L.mkt_ck(1, 60, 0)
+        a = self.park()
+        self.assertEqual([self.L.mkt_kept(i) for i in range(4)], [1, 1, 0, 0])
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 20, 0)
+        self.L.mkt_ck(1, 10, 0)  # (slot 1 rewritten: a's block there is gone)
+        self.assertEqual([self.L.mkt_kept(i) for i in range(4)], [1, 0, 0, 0])
+        self.unpark(a)  # (the shadow's: both again)
+        self.assertEqual([self.L.mkt_kept(i) for i in range(4)], [1, 1, 0, 0])
 
     def test_a_checkpoint_written_without_a_new_generation_is_caught(self):
         # the checks see what the generations guard: a block rewritten under the generation an entry recorded stays stale
