@@ -272,7 +272,7 @@ class PromptMixin:
                 return self.tokenize_piece(text, True, most)
             # (split at the template's control tokens as a lit prompt is, so its pieces are memoized: llama.cpp tokenizes
             # the text between special tokens on its own, the whole text's ids are its pieces'. A text over
-            # TOKENIZE_IDS ids, which most may refuse, is tokenized whole, as it was)
+            # TOKENIZE_IDS ids, which most may refuse, is tokenized whole)
             try:
                 toks = self.tokenize_text(text, (text, {}, lt), most)
             except ContextOverflow:  # (a piece past TOKENIZE_IDS ids that most refuses)

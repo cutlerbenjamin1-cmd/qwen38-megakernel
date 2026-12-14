@@ -800,7 +800,7 @@ class ParkCopies(_Case):
         self.assertEqual([self.L.mkt_kept(i) for i in range(4)], [1, 1, 0, 0])
 
     def test_a_park_or_unpark_with_a_parallel_slot_live_is_refused(self):
-        # (every caller puts a live slot away first: c5a525d's slot calls on return, the lazy swap-out's own_live)
+        # (every caller puts a live slot away first: each slot call on return, the lazy swap-out's own_live)
         self.init()
         self.L.mkt_write(0, 100, 0)
         a = self.park()

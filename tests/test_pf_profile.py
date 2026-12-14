@@ -74,7 +74,7 @@ EXPORT int mkt_report(const char * path) {
 }
 '''
 
-# the parsers' patterns (notes\r1205pf\profcmp.py); other tools take the token after "sum" in a row
+# the row and total formats profile parsers match; other tools take the token after "sum" in a row
 ROW = re.compile(r"^\s+(\S+)\s+median-based\s+([0-9.]+) ms")
 TOT = re.compile(r"^\[mk-prefill-profile\] ([0-9.]+) ms in kernels \(median-based ([0-9.]+) ms\)")
 

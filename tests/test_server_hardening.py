@@ -441,7 +441,7 @@ class GateHttpTests(_GateCase):
         self.assertTrue(out.startswith(b"HTTP/1.1 400 "), out[:100])
         for k, v in want.items():
             self.assertIn(f"\r\n{k}: {v}\r\n".encode(), out)
-        # (a 100 Continue is no answer: as it was; the answer after it has both)
+        # (a 100 Continue carries no headers; the answer after it has both)
         with socket.create_connection(("127.0.0.1", http_.port), timeout=10) as s:
             s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: k\r\nConnection: close\r\n"
                       b"Expect: 100-continue\r\nContent-Length: %d\r\n\r\n" % len(self.CHAT))
