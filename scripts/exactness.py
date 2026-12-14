@@ -198,13 +198,13 @@ def home_as_tilde(value, home=None):
 
 
 def recorded_env():
-    """the MK_* environment a result records: the variables that reach its runs (not ENV_RESET's, nor MK_KV / MK_KV_WIN,
-    which each run takes from its preset), sorted, paths under the home folder as ~, without any variable whose name
-    marks a secret: KEY, TOKEN, SECRET, PASS or PASSWORD as one of its _-separated words (MK_API_KEY, MK_CLIENT_KEY; the
-    rule of gate.sh's MANIFEST and the state-file key)"""
-    secret, reset = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"}, set(ENV_RESET) | set(PRESETS["q8"])
+    """the MK_* environment a result records (the caller's; env_reset beside it names the ones no run takes), sorted,
+    paths under the home folder as ~, without any variable whose name marks a secret: KEY, TOKEN, SECRET, PASS or
+    PASSWORD as one of its _-separated words (MK_API_KEY, MK_CLIENT_KEY; the rule of gate.sh's MANIFEST and the state-file
+    key)"""
+    secret = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"}
     return {k: home_as_tilde(v) for k, v in sorted(os.environ.items())
-            if k.startswith("MK_") and k not in reset and not secret & set(k.upper().split("_"))}
+            if k.startswith("MK_") and not secret & set(k.upper().split("_"))}
 
 
 def user(text):

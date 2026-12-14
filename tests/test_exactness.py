@@ -307,8 +307,8 @@ class ExactnessScriptTests(unittest.TestCase):
 
     def test_a_callers_settings_that_change_results_reach_no_run(self) -> None:
         # (a shell left with a debugging or serving setup: every CLI and server run starts without ENV_RESET's variables,
-        # takes only what its check sets, and the results are a clean shell's; exactness.json lists what was reset and
-        # records only the MK_* that reached the runs)
+        # takes only what its check sets, and the results are a clean shell's; exactness.json records the shell's MK_*
+        # and lists the ones no run takes)
         legs = ("--legs", "depth,mtp,chunks,server,agents", "--presets", "q8")
         self.assertEqual(self.run_script("env_clean", *legs)[0], 0)
         log = os.path.join(self.tmp.name, "env_left.log")
@@ -333,7 +333,7 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(got[0]["results"], got[1]["results"])
         meta = got[1]["meta"]
         self.assertEqual(meta["env_reset"], sorted(exactness().ENV_RESET + ("MK_KV", "MK_KV_WIN")))
-        self.assertEqual([k for k in meta["env"] if k in shell], ["MK_TIMEOUT_S"])
+        self.assertEqual({k: v for k, v in meta["env"].items() if k in shell}, shell)
 
     def test_policy_needs_the_long_check(self) -> None:
         rc, out = self.run_script("bad2", "--legs", "policy")
@@ -555,8 +555,8 @@ class EnvRecordTests(unittest.TestCase):
                                           "MK_EXACT": "0", "MK_KV": "K*=6,V*=5", "MK_API_KEY": "secret"}):
             env = ex.recorded_env()
         self.assertEqual(env["MK_MMPROJ"], os.path.join("~", "models", "p.gguf"))
-        self.assertEqual(env["MK_VERBOSE"], "1")
-        self.assertEqual([k for k in ("MK_EXACT", "MK_KV", "MK_API_KEY") if k in env], [])  # (reset, preset, secret)
+        self.assertEqual((env["MK_VERBOSE"], env["MK_EXACT"], env["MK_KV"], "MK_API_KEY" in env),
+                         ("1", "0", "K*=6,V*=5", False))  # (the shell's, reset or not; never a secret)
 
 
 class CompareRuleTests(unittest.TestCase):
