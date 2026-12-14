@@ -459,7 +459,8 @@ void MKEngine::Impl::pf_report() {
     CK(cudaDeviceSynchronize());
     // per category: sum, and median-per-launch x launches (robust to time-slicing by other GPU users), taken over the
     // launches of one row count at a time (one population each: a prompt's last chunk, MK_EXACT's ring pieces), so a
-    // label whose launches differ in size gets the sum of its sizes' terms (N sizes). Rows by sum, its share last.
+    // label whose launches differ in size gets its sizes' terms added up ("N sizes" after its launch count). Rows by sum,
+    // its share last (tools read a row's "median-based" and "sum" values as the token after each name).
     std::vector<std::string> cats;
     std::vector<std::map<int, std::vector<float>>> ts; // (per label: its launches' times by row count)
     for (auto & e : pf_ev) {
@@ -491,12 +492,13 @@ void MKEngine::Impl::pf_report() {
     for (auto & kv : pf_iso) fprintf(stderr, "  [isolated] %-12s %8.1f ms\n", kv.first.c_str(), kv.second);
     pf_iso.clear();
     std::sort(rows.rbegin(), rows.rend());
-    fprintf(stderr, "[mk-prefill-profile] %.1f ms in kernels (median-based %.1f ms), profile order (side streams off)\n", all, all_med);
+    fprintf(stderr, "[mk-prefill-profile] %.1f ms in kernels (median-based %.1f ms), profile order (side streams off); "
+                    "median-based: median x launches per label and row count, added up\n", all, all_med);
     for (auto & r : rows) {
-        fprintf(stderr, "  %-14s median-based %8.1f ms %5.1f%%   sum %8.1f ms   x%zu   %5.1f%% of the sum", std::get<2>(r).c_str(),
-                std::get<1>(r), 100 * std::get<1>(r) / all_med, std::get<0>(r), std::get<3>(r), 100 * std::get<0>(r) / all);
-        if (std::get<4>(r) > 1) fprintf(stderr, "   (%zu sizes)", std::get<4>(r));
-        fputc('\n', stderr);
+        const std::string sizes = std::get<4>(r) > 1 ? " (" + std::to_string(std::get<4>(r)) + " sizes)" : "";
+        fprintf(stderr, "  %-14s median-based %8.1f ms %5.1f%%   sum %8.1f ms   x%zu%s   %5.1f%% of the sum\n", std::get<2>(r).c_str(),
+                std::get<1>(r), 100 * std::get<1>(r) / all_med, std::get<0>(r), std::get<3>(r), sizes.c_str(),
+                100 * std::get<0>(r) / all);
     }
 }
 

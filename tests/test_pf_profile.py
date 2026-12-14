@@ -74,9 +74,15 @@ EXPORT int mkt_report(const char * path) {
 }
 '''
 
-# the parsers' patterns (notes\r1205pf\profcmp.py)
+# the parsers' patterns (notes\r1205pf\profcmp.py); other tools take the token after "sum" in a row
 ROW = re.compile(r"^\s+(\S+)\s+median-based\s+([0-9.]+) ms")
 TOT = re.compile(r"^\[mk-prefill-profile\] ([0-9.]+) ms in kernels \(median-based ([0-9.]+) ms\)")
+
+
+def after(line, name):
+    """the token after each `name` token of the line"""
+    t = line.split()
+    return [t[i + 1] if i + 1 < len(t) else None for i, w in enumerate(t) if w == name]
 
 
 def _cut(path, head):
@@ -140,14 +146,21 @@ class PfProfile(unittest.TestCase):
             m = ROW.match(ln)
             self.assertIsNotNone(m, ln)
             rows[m.group(1)] = (float(m.group(2)), ln)
+            # "sum" twice, as before: the sum's value after the first, the line's end after the second ("of the sum")
+            self.assertEqual(len(after(ln, "sum")), 2, ln)
+            self.assertIsNone(after(ln, "sum")[1], ln)
         return rows, (float(head.group(1)), float(head.group(2)), lines[0])
+
+    def sum_of(self, row):
+        return float(after(row[1], "sum")[0])
 
     def test_one_size_is_the_median_times_the_launches(self):
         rows, head = self.report([("gemm", 1024, t) for t in (1.0, 1.0, 1.0, 9.0)])
         self.assertEqual(rows["gemm"][0], 4.0)  # (the 9 ms launch: another GPU user's time slice)
+        self.assertEqual(self.sum_of(rows["gemm"]), 12.0)
         self.assertNotIn("sizes", rows["gemm"][1])
         self.assertEqual(head[:2], (12.0, 4.0))
-        self.assertIn("profile order (side streams off)", head[2])
+        self.assertIn("profile order (side streams off); median-based: median x launches per label and row count", head[2])
 
     def test_each_size_is_its_own_population(self):
         # MK_EXACT's ring pieces: 640-row and 384-row launches of one label, 2 ms and 1 ms each; one population would
@@ -155,7 +168,8 @@ class PfProfile(unittest.TestCase):
         evs = [("attn", 640, 2.0)] * 3 + [("attn", 384, 1.0)] * 3 + [("attn_out", 1024, 0.5)] * 2 + [("attn_out", 1, 0.3)]
         rows, head = self.report(evs)
         self.assertEqual(rows["attn"][0], 9.0)
-        self.assertIn("(2 sizes)", rows["attn"][1])
+        self.assertEqual(self.sum_of(rows["attn"]), 9.0)
+        self.assertIn(" x6 (2 sizes) ", rows["attn"][1])
         self.assertEqual(rows["attn_out"][0], 1.3)  # (2 x 0.5 + 1 x 0.3, printed to one decimal)
         self.assertEqual(head[:2], (10.3, 10.3))
         self.assertEqual(list(rows), ["attn", "attn_out"])  # (by sum)
