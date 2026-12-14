@@ -6275,8 +6275,9 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
             chain = (k == 0 ? 1.f : mm[LM_DCH]) * (gch == 2 && smp ? dq_prob(cB.dq + k * TOPK_MAX, dt) : conf);
             const float f = gch ? chain : conf;
             const float gd = s_mtpg[0][k], gs = s_mtpg[1][k];
-            prod = f < gd ? k : k + 1;
-            stop = f < gs || f < gd;
+            // (!(f >= g): f < g for every f but NaN, which drops the draft and stops drafting)
+            prod = !(f >= gd) ? k : k + 1;
+            stop = !(f >= gs) || !(f >= gd);
             s_tok[1] = dt;
         }
         __syncthreads();
@@ -6988,9 +6989,9 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
                 c->dsmp = ln.spec_smp;
                 c->dconf[k] = conf;
                 c->dchain = chain;
-                // (the gates and gate_chain are the launch's: lane_launch keeps them)
-                c->nd_prod = f < P.gate_drop[k] ? k : k + 1;
-                c->nd_stop = f < P.gate_stop[k] || f < P.gate_drop[k];
+                // (the gates and gate_chain are the launch's: lane_launch keeps them; !(f >= g) as mtp_pass's)
+                c->nd_prod = !(f >= P.gate_drop[k]) ? k : k + 1;
+                c->nd_stop = !(f >= P.gate_stop[k]) || !(f >= P.gate_drop[k]);
                 __threadfence();
             }
             __syncthreads();

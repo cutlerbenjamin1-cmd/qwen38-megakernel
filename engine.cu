@@ -1545,7 +1545,7 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
                 if (k >= MAXT - 1) e += cp;
             }
         }
-        if (e < pol.tier) T = MAXT;
+        if (!(e >= pol.tier)) T = MAXT; // (a NaN draft confidence: no deep pass)
     }
 #endif
     if (T > MAXT && att_cap_T(c.n, MAXD) < MAXD) T = MAXT; // (the deep pass: n + 1 .. n + MAXD in one partition)
