@@ -184,6 +184,8 @@ struct MKEngine { struct Impl {
     }
     int sw_rings = -1; // (the last sw_need's rings_all)
     void sw_need(int, bool rings_all = false) { sw_rings = rings_all; }
+    int noted_lo = -1, noted_hi = -1; // (the last kv_note's rows)
+    void kv_note(int a, int b) { noted_lo = a, noted_hi = b; }
     double wd_long() const { return 0.0; } // (the watchdog's waits: nothing runs on a device here)
     void wait_all(const char *, double) {}
     void st_save(const std::string & path, const std::string & key, int hend);
@@ -232,6 +234,7 @@ int main(int, char ** argv) {
     bool got = I.st_load(path, key, 7);
     printf("restored %d %d\n", got, I.dev == ref);
     printf("side_rings %d\n", I.sw_rings);
+    printf("noted %d %d\n", I.noted_lo, I.noted_hi);
     clear();
     poke(-(long) (ST_PIECE + 100), SEEK_END, 0);
     got = I.st_load(path, key, 7);
@@ -298,6 +301,10 @@ class StateFileRoundTrip(unittest.TestCase):
     def test_a_side_request_keeps_every_ring_slot(self):
         # st_regions restores every MK_KV_WIN ring slot, so the kept sequence's must all be saved first (rings_all)
         self.assertEqual(self.out["side_rings"], "1", self.log)
+
+    def test_a_load_notes_the_rows_it_writes(self):
+        # (a parked conversation's or the shadow's rows there no longer match the device: park / unpark copy them)
+        self.assertEqual(self.out["noted"], "0 7", self.log)
 
     def test_a_damaged_payload_is_a_miss_before_any_copy(self):
         self.assertEqual(self.out["flipped"], "0 1", self.log)  # (refused, every region still zero)

@@ -97,6 +97,7 @@ struct MKEngine { struct Impl {
 @BLOB@
     size_t hs_chunk = 64, hs_budget = 0, hs_alloc = 0;
     std::vector<char *> hs_free;
+    void shadow_drop() {} // (no shadow here: tests/test_park_copies.py)
     char * hs_take();
     char * hs_new();
     void hs_release(Blob & b);

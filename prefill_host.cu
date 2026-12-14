@@ -497,6 +497,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
     pf_init();
     const int kv_top0 = kv_top;
     sw_need(n0 + (int) toks.size()); // (side request)
+    kv_note(n0, n0 + (int) toks.size()); // (park copies)
     kv_top = std::max(kv_top, n0 + (int) toks.size()); // (ring_rewind)
     pf_cancelled = false;
     ck_scr_guard(); // the scratch may still be the source of an end save's copy

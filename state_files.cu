@@ -274,6 +274,7 @@ bool MKEngine::Impl::st_load(const std::string & path, const std::string & key, 
         }
     }
     sw_need(hend, true); // (side request: R holds every window ring slot)
+    kv_note(0, hend);    // (park copies)
     for (const auto & r : R) {
         CK(cudaMemcpy(r.first, b + pos, r.second, cudaMemcpyHostToDevice));
         pos += r.second;
