@@ -112,9 +112,11 @@ $exeManifest = @("/MANIFEST:EMBED", "/MANIFESTINPUT:build_win\exe.manifest")
 if (& $want "engine") {
     Run "cl.exe" ($cl + @("/c", "compat_win32.cpp", "/Fobuild_win\compat_win32.obj"))
     # (-Xcudafe: no #177 / #550 unused-local warnings, which the front end in MSVC mode prints per template instance, a
-    # thousand lines the Linux build does not have; diagnostics only, the same machine code)
+    # thousand lines the Linux build does not have; diagnostics only, the same machine code. One number per -Xcudafe:
+    # nvcc splits an -X value at its commas into separate options)
     $nvBase = @("-O3", "-std=c++17") + $nvArch + @("-Xptxas", "-dlcm=cg", "-Xptxas", "-v", "-Xcompiler", $hostFlags) + $trim +
-              @("-Xcudafe", "--diag_suppress=177,550") + ($MkFlags -split "\s+" | Where-Object { $_ }) + $llInc
+              @("-Xcudafe", "--diag_suppress=177", "-Xcudafe", "--diag_suppress=550") +
+              ($MkFlags -split "\s+" | Where-Object { $_ }) + $llInc
     # an object is rebuilt unless it is newer than its sources (the Makefile's lists) and was built with these flags: a
     # change on the host side does not redo the device TU's 20-minute compile
     function Build-Cu([string] $src, [string[]] $deps, [string] $log) {
