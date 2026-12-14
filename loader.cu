@@ -1296,7 +1296,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.blk_best = dalloc<float2>((size_t) nsm * LM_RB * TOPK_MAX);
         // lm_head<16, true>'s logit lines, line k * nwarps + warp for a warp's k-th row pair (~16 MB; builds with a 16-row head)
         hb.lmscr = (MAXD > MAXT || RMAX > MAXT) ? dalloc<float>((size_t) (VOCAB / 2 + nsm * NW) * 32) : nullptr;
-        hb.blk_lse = dalloc<float2>((size_t) nsm);
+        hb.blk_lse = dalloc<float2>((size_t) NSEQ * nsm); // (a batched launch's draft heads: a row of nsm per lane slot)
         hb.dlog = dalloc<float2>((size_t) MAXD * (TOPK_MAX + 1));
         hb.dq = dalloc<float2>((size_t) MAXD * TOPK_MAX);
         hb.cand = dalloc<float2>((size_t) RMAX * TOPK_MAX);

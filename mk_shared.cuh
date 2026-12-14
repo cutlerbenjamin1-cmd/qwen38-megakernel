@@ -395,7 +395,8 @@ struct Bufs {
     const float2 * rope; // [ctx][32] (cos, sin) of pos * base^(-2i/64)
     float2 * blk_best; // per block: best (logit, id) per row, or the TOPK_MAX best when sampling
     float * lmscr;     // lm_head<16, true>: the rows' true logits, one 128 B line per (row pair, warp) [VOCAB / 2 + nwarps][32]
-    float2 * blk_lse;  // per block: (max, sum of exp) of the draft logits (draft confidence)
+    float2 * blk_lse;  // per block: (max, sum of exp) of the draft logits (draft confidence); [NSEQ][grid]: row t is lane
+                       // slot t's in a batched launch's draft heads
     float2 * dlog;     // MK_SPEC_LOG: per draft [MAXD][TOPK_MAX + 1]: its top logits (logit, token id), then (lse, best)
     float2 * dq;       // sampled drafts: per draft [MAXD][TOPK_MAX] its proposal q' as (prob, token id), then (0, -1)
     float2 * cand;     // [MAXT][TOPK_MAX] best (logit, id) of the main lm_head rows, descending (sampling)
