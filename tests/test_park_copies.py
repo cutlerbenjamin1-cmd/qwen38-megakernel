@@ -817,15 +817,10 @@ class ParkCopies(_Case):
         self.L.mkt_write(0, 40, 0)  # (the refused unpark reset the live sequence: unpark's first step)
         self.unpark(a)  # (the entry is still there, and still right)
 
-    def test_only_the_constructor_and_lane_swap_set_the_kv_buffers(self):
-        # every store copy lives in the Impl and maps rows through hb: the own sequence's KV buffers (and their format,
-        # row stride, rings) are set by the constructor and only exchanged by lane_swap (a slot's state in, then back)
-        fields = r"(?:kc|vc|ksc|vsc|kvp|kvs|kvrp|kvrs|kvb|kvr|kvrv|ctx|kvq8|kvwin|kvrc)"
-        own = r"(?:^|[^\w.>])(?:(?:I|p|p_|this)(?:\.|->))?hb"
-        pats = [re.compile(own + r"\." + fields + r"\b(?:\[[^\]]*\])*\s*=(?!=)"),
-                re.compile(r"(?:^|[;{])\s*(?:(?:I|p|p_|this)(?:\.|->))?hb\s*=(?!=)"),  # (the member as a whole, not a local hb)
-                re.compile(r"swap\(\s*(?:(?:I|p|p_)(?:\.|->))?hb\b"), re.compile(r"memcpy\(\s*&\s*(?:(?:I|p|p_)(?:\.|->))?hb\b")]
-        where = {}
+    @staticmethod
+    def where(*pats):
+        """{(file, enclosing MKEngine / Impl function): lines} of the host sources' code (comments cut) matching a pattern"""
+        got = {}
         for f in sorted(list(ROOT.glob("*.cu")) + list(ROOT.glob("*.cpp")) + list(ROOT.glob("*.h"))):
             if f.name == "qwen38_mk.cu":  # (device code: cB, the view tables)
                 continue
@@ -834,9 +829,33 @@ class ParkCopies(_Case):
                 m = re.match(r"^(?:[\w:<>*&, ]+ )?MKEngine::(?:Impl::)?(~?\w+)\(", ln)
                 if m:
                     fn = m[1]
-                if not ln.lstrip().startswith("//") and any(p.search(ln) for p in pats):
-                    where.setdefault((f.name, fn), []).append(i)
-        self.assertEqual(sorted(where), [("lanes.cu", "lane_swap"), ("loader.cu", "Impl")], where)
+                code = ln.split("//")[0]
+                if any(re.search(p, code) for p in pats):
+                    got.setdefault((f.name, fn), []).append(i)
+        return got
+
+    def test_only_the_constructor_and_lane_swap_set_the_kv_buffers(self):
+        # every store copy lives in the Impl and maps rows through hb: the own sequence's KV buffers (and their format,
+        # row stride, rings) are set by the constructor and only exchanged by lane_swap (a slot's state in, then back)
+        fields = r"(?:kc|vc|ksc|vsc|kvp|kvs|kvrp|kvrs|kvb|kvr|kvrv|ctx|kvq8|kvwin|kvrc)"
+        own = r"(?:^|[^\w.>])(?:(?:I|p|p_|this)(?:\.|->))?"
+        got = self.where(own + r"hb\." + fields + r"\b(?:\[[^\]]*\])*\s*=(?!=)",
+                         r"(?:^|[;{])\s*(?:(?:I|p|p_|this)(?:\.|->))?hb\s*=(?!=)",  # (the member as a whole, not a local hb)
+                         r"swap\(\s*(?:(?:I|p|p_)(?:\.|->))?hb\b", r"memcpy\(\s*&\s*(?:(?:I|p|p_)(?:\.|->))?hb\b")
+        self.assertEqual(sorted(got), [("lanes.cu", "lane_swap"), ("loader.cu", "Impl")], got)
+
+    def test_the_checkpoint_pool_is_set_by_its_allocation_and_freed_with_the_engine(self):
+        # a parked block refers to a slot of the engine's own pool: the pool (the vector ck) changes only in ck_alloc and
+        # lane_swap (a slot's own pool in, then back), its slots' memory only there and in the parallel slots' own pools
+        # (ck_new_slots); ck_alloc runs from the constructor only, ck_free from release only (with the store)
+        own = r"(?:^|[^\w.>])(?:(?:I|p|p_|this)(?:\.|->))?"
+        pool = self.where(own + r"ck\s*=(?!=)", own + r"ck\.(?:resize|erase|push_back|clear|assign|emplace\w*|insert|pop_back|swap)\(",
+                          r"swap\(\s*(?:(?:I|p|p_)(?:\.|->))?ck\b")
+        self.assertEqual(sorted(pool), [("ck_pool.cu", "ck_alloc"), ("lanes.cu", "lane_swap")], pool)
+        mem = self.where(r"\.(?:mem|ring|dmem|hhist|hdev)\s*=(?!=)")
+        self.assertEqual(sorted(mem), [("ck_pool.cu", "ck_alloc"), ("lanes.cu", "ck_new_slots")], mem)
+        calls = {n: sorted(self.where(r"(?:^\s*|[;{}]\s*)(?:p->|I\.|this->)?" + n + r"\(\);")) for n in ("ck_alloc", "ck_free")}
+        self.assertEqual(calls, {"ck_alloc": [("loader.cu", "Impl")], "ck_free": [("engine.cu", "release")]}, calls)
 
     def test_a_checkpoint_written_without_a_new_generation_is_caught(self):
         # the checks see what the generations guard: a block rewritten under the generation an entry recorded stays stale
