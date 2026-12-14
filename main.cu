@@ -226,7 +226,7 @@ static std::vector<int> read_ids(const std::string & path) {
 
 // MK_PROFILE's tables print in the engine's destructor, which quick_exit skips: profile runs run it first.
 [[noreturn]] static void leave(MKEngine & eng, int code) {
-    if (getenv("MK_PROFILE")) eng.~MKEngine();
+    if (mkenv::env_int("MK_PROFILE", 0) != 0) eng.~MKEngine(); // (the load read the same value: no throw here)
     leave(code);
 }
 

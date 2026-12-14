@@ -611,7 +611,7 @@ void MKEngine::Impl::print_profile() {
             if (cnt[i])
                 fprintf(stderr, "  %-16s %8.3f ms  %8.2f us/call (fill %5.2f us)  x%d\n", names[i], tot[i] / 1e6,
                         tot[i] / cnt[i] / 1e3, fil[i] / cnt[i] / 1e3, cnt[i]);
-        if (getenv("MK_PROFILE_SEQ")) // every barrier position: its phase and min time (per-layer phase costs)
+        if (prof_seq) // every barrier position: its phase and min time (per-layer phase costs)
             for (size_t k = 0; k < pm.ns.size(); k++)
                 if (pm.tag[k] >= 0)
                     fprintf(stderr, "[mk-seq] T=%d%s k=%zu %s %.2f fill %.2f\n", T, lk, k, names[pm.tag[k]], pm.ns[k] / 1e3,

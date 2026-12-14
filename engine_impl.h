@@ -355,7 +355,7 @@ struct MKEngine::Impl {
     // MK_MEMLOG=1: device memory accounting. Each mark prints the bytes dalloc'd since the previous mark
     // and the drop of cudaMemGetInfo's free memory over the same span (the difference is allocation
     // granularity, module code, local memory or another process).
-    const bool memlog = getenv("MK_MEMLOG") != nullptr;
+    const bool memlog = mkenv::env_int("MK_MEMLOG", 0) != 0;
     size_t alloc_bytes = 0, mark_alloc = 0, mark_free = 0;
     long launches_seen = 0, pf_runs_seen = 0;
     void mem_mark(const char * tag);
@@ -367,6 +367,7 @@ struct MKEngine::Impl {
 
     size_t wbytes = 0;
     bool profiling = false;
+    bool prof_seq = false; // MK_PROFILE_SEQ (with MK_PROFILE, read with it)
     std::vector<double> ph_ns = std::vector<double>(PH_COUNT, 0.0);
     std::vector<long> ph_n = std::vector<long>(PH_COUNT, 0);
     double launch_ns = 0;
@@ -397,6 +398,7 @@ struct MKEngine::Impl {
     // MK_POISON_SKIP=i,j,..: allocations number i, j zero-filled instead (bisecting); MK_POISON_LOG=1 lists every one.
     static constexpr int DA_INIT0 = 2; // dalloc fill: zeros that are the buffer's initial value (kept under MK_POISON)
     bool poison = false;               // (read on the first dalloc)
+    bool poison_log = false;           // MK_POISON_LOG (with MK_POISON, read with it)
     std::vector<long> poison_skip;
     long n_dalloc = 0;
     template <class T> T * dalloc(size_t n, int zero = 1) {
@@ -405,6 +407,7 @@ struct MKEngine::Impl {
             pool_init = true;
             poison = mkenv::env_int("MK_POISON", 0) != 0;
             if (poison) {
+                poison_log = mkenv::env_int("MK_POISON_LOG", 0) != 0;
                 for (const char * s = getenv("MK_POISON_SKIP"); s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : "") {
                     const char * c = strchr(s, ',');
                     const std::string item = c ? std::string(s, c) : std::string(s);
@@ -440,7 +443,7 @@ struct MKEngine::Impl {
             const bool skip = zero == DA_INIT0 || std::find(poison_skip.begin(), poison_skip.end(), n_dalloc) != poison_skip.end();
             CK(cudaMemset(p, skip ? 0 : 0xff, n * sizeof(T) + 16));
             CK(cudaStreamSynchronize(0)); // (before an upload on another stream writes the buffer)
-            if (getenv("MK_POISON_LOG")) fprintf(stderr, "[mk-poison] #%ld %zu bytes%s\n", n_dalloc, n * sizeof(T), skip ? " zeroed" : "");
+            if (poison_log) fprintf(stderr, "[mk-poison] #%ld %zu bytes%s\n", n_dalloc, n * sizeof(T), skip ? " zeroed" : "");
         } else if (zero) {
             CK(cudaMemset(p, 0, n * sizeof(T) + 16));
         }
@@ -782,8 +785,9 @@ struct MKEngine::Impl {
     // MK_PF_PROFILE=1: per-category GPU time of the batched prefill (events around each launch)
     struct PfEv { const char * cat; cudaEvent_t a, b; };
     std::vector<PfEv> pf_ev;
-    bool pf_prof = getenv("MK_PF_PROFILE") != nullptr;
-    bool pf_prof2 = pf_prof && getenv("MK_PF_PROFILE")[0] == '2'; // (read once: the process may change its environment)
+    int pf_prof_lvl = mkenv::env_int("MK_PF_PROFILE", 0); // (read once: the process may change its environment)
+    bool pf_prof = pf_prof_lvl != 0;
+    bool pf_prof2 = pf_prof_lvl == 2;
     // MK_K8 bit 1 (read at init): pk_ab2 on pf_s2 (after pf_e0 = the layer's pk_norm_quant1; pk_dn_prep_t waits for
     // pf_e1 = pk_ab2)
     bool k8_ab = false;

@@ -735,8 +735,10 @@ builds one of them. They take these switches:
 
 ## Measurement, test and debug switches
 
-Engine environment variables for profiling, tests and fault finding. None of them is needed to serve. A name without
-a value acts when it is set to anything.
+Engine environment variables for profiling, tests and fault finding. None of them is needed to serve. The switches
+listed without a value (`MK_PROFILE`, `MK_PROFILE_SEQ`, `MK_PF_PROFILE`, `MK_MEMLOG`, `MK_LOADLOG`, `MK_WDIGEST`,
+`MK_POISON_LOG`) are on when set to an integer other than `0`; `0`, empty or blank is off, and another value (`yes`) is
+refused at load.
 
 | Variable | What it does |
 |---|---|

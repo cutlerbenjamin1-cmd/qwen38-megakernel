@@ -1310,7 +1310,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.ctl = dalloc<Ctl>(1);
         hb.wvpart = dalloc<float>((size_t) WV_S * RMAX * D);
         hb.wvcnt = dalloc<unsigned>(2 * (D / 32), DA_INIT0); // (starts at 0; the last arrival of each use resets it)
-        profiling = getenv("MK_PROFILE") != nullptr;
+        profiling = mkenv::env_int("MK_PROFILE", 0) != 0;
+        prof_seq = profiling && mkenv::env_int("MK_PROFILE_SEQ", 0) != 0;
         hb.prof = profiling ? dalloc<unsigned long long>(4096 + 1024 * 128) : nullptr;
         mem_mark("logits, sampling, ctl");
     };
@@ -1661,7 +1662,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // the --mtp file: nothing reads it after the load (mtp_desc is its identity; load_report joined rq_start's thread)
     pfx_mtp.reset();
     mtpf.reset();
-    if (getenv("MK_WDIGEST")) weights_digest();
+    if (mkenv::env_int("MK_WDIGEST", 0) != 0) weights_digest();
     vram_check("load end");
     if (mk_verbose()) {
         fprintf(stderr, "[mk] weights %.2f GB on device, %d SMs, ctx %d, n_draft %d\n", wbytes / 1e9, nsm, ctx, ndraft);
@@ -1705,7 +1706,7 @@ void MKEngine::Impl::load_report(double pf_wait, size_t pf_bytes) {
                 tot, g("CUDA context"), pf_wait, pf_bytes / 1e9, rep, g("wv re-layout"), g("MTP Q4_K requant (wait for the background thread)"),
                 rq_s, g("token_embd (pinned table)"), g("checkpoint pool (pinned host)"), g("prefill scratch"), g("upload tail (wait)"),
                 tot - known, dalloc_s, g("upload stall (host buffer set busy)"), upl.bytes / 1e9, upl.busy_s);
-    if (getenv("MK_LOADLOG"))
+    if (mkenv::env_int("MK_LOADLOG", 0) != 0)
         for (const auto & p : lc.ph) fprintf(stderr, "[mk-load] %-52s %7.3f s\n", p.first.c_str(), p.second);
 }
 
