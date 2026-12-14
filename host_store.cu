@@ -507,8 +507,3 @@ size_t MKEngine::park_need(int max_checkpoints) const {
     for (int si : I.park_cks(max_checkpoints)) n += I.ck_block_bytes() + (I.ck[si].ring_ok ? I.ring_bytes_ck : 0);
     return (n + I.hs_chunk - 1) / I.hs_chunk * I.hs_chunk;
 }
-
-size_t MKEngine::park_bytes(int id) const {
-    auto it = p_->parked.find(id);
-    return it == p_->parked.end() ? 0 : it->second.blob.chunks.size() * p_->hs_chunk;
-}

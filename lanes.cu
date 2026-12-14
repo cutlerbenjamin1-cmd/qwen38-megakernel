@@ -646,8 +646,6 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
 
 int MKEngine::slots_open(int n, int ctx, int /*seg_tokens*/) { return p_->slots_open(n, ctx); }
 
-int MKEngine::slots_count() const { return (int) p_->lanes.size(); }
-
 int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p,
                          unsigned long long seed, int /*share_len*/, bool /*pin*/) {
     Impl & I = *p_;
@@ -800,10 +798,4 @@ std::vector<int> MKEngine::slot_sequence(int slot) {
 MKStats MKEngine::slot_stats(int slot) const {
     if (slot < 0 || slot >= (int) p_->lanes.size()) throw std::runtime_error("no slot " + std::to_string(slot));
     return p_->lanes[slot].stats;
-}
-
-std::vector<float> MKEngine::slot_h(int slot) {
-    MK_LANE_OUT();
-    p_->lane_in(slot);
-    return last_hidden();
 }
