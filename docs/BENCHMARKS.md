@@ -14,17 +14,18 @@ How to read them:
   and clocks (up to ~11% between sessions on 2026-10-12). Absolute numbers are only compared within one session;
   changes made after a full run are measured A-B-A (old build, new build, old build again, in one session), never added
   onto older absolutes. The comparison with llama.cpp, the full run and the parallel agents' tables are one session
-  (2026-11-29).
+  (2026-12-15).
 - **Rates.** Decode "tok/s" is generated tokens over decode time, as the server reports it (`timings`). The
   short-prompt rows are means of the per-request rates, as the client reports them; token-weighted rates (total tokens
   over total time) are given next to them.
 - **VRAM** is `nvidia-smi`'s memory used on the whole card, other processes included, unless a row says otherwise.
   GiB = MiB / 1,024.
-- **Other engines** are only compared where they ran on this machine: llama.cpp b12845 (tuned) for speed (b12024
-  in the dated rows before 2026-11-29), llama.cpp b10246 as the accuracy reference, and upstream open-jet at 72ba4a7.
+- **Other engines** are only compared where they ran on this machine: llama.cpp b13360 (master of 2026-12-15, tuned)
+  for speed (b12845 in the 2026-11-29 rows, b12024 before that), llama.cpp b10246 as the accuracy reference, and
+  upstream open-jet at 72ba4a7.
 
-Contents: [headline numbers](#headline-numbers) - [against llama.cpp, 2026-11-29](#against-llamacpp-2026-11-29) -
-[full run 2026-11-29](#full-run-2026-11-29) - [release run 2026-12-05](#release-run-2026-12-05) -
+Contents: [headline numbers](#headline-numbers) - [against llama.cpp, 2026-12-15](#against-llamacpp-2026-12-15) -
+[full run 2026-12-15](#full-run-2026-12-15) - [release run 2026-12-05](#release-run-2026-12-05) -
 [at a 250 W limit](#at-a-250-w-limit) - [parallel agents](#parallel-agents) - [KV cache presets](#kv-cache-presets) -
 [Q4_K_M and upstream's scripts](#q4_k_m-and-upstreams-scripts) - [exactness](#exactness) -
 [the conversation cache](#the-conversation-cache) - [keep-warm](#keep-warm) - [images and video](#images-and-video) -
@@ -35,85 +36,87 @@ Contents: [headline numbers](#headline-numbers) - [against llama.cpp, 2026-11-29
 The latest result in each area. The links lead to the details, and the previous full run is at the
 [end of the file](#earlier-full-runs).
 
-**Against llama.cpp** ([2026-11-29](#against-llamacpp-2026-11-29)): one session, UD-Q4_K_XL, the server at 120k context,
-the same client, prompts and model file. This engine: 9205b9d at its default 7 drafts, with the q8_0 KV cache and with
-preset F. llama.cpp: b12845's `llama-server`, tuned, q8_0 KV cache, at 4 MTP drafts.
+**Against llama.cpp** ([2026-12-15](#against-llamacpp-2026-12-15)): one session, UD-Q4_K_XL, the server at 120k context,
+the same client, prompts and model file. This engine: the release v2026.12.14 (6ecbdaf) at its default 7 drafts, with
+the q8_0 KV cache and with preset F. llama.cpp: master b13360's `llama-server`, tuned, q8_0 KV cache, at 4 MTP drafts.
 
 | | llama.cpp, 4 drafts | this engine, q8_0 | this engine, preset F |
 |---|---|---|---|
-| greedy decode, short prompts (4 x 512 tokens) | 96.8 tok/s | 167.0 tok/s | 161.1 tok/s |
-| sampled decode, thinking on (8 runs) | 81.6 tok/s | 147.1 tok/s | 147.5 tok/s |
-| decode at 38k / 101.6k context | 73.5 / 53.7 tok/s | 127.9 / 117.2 tok/s | 111.7 / 124.6 tok/s |
-| read a 101.6k-token prompt from scratch | 98.2 s | 67.4 s | 69.9 s |
-| first token, short prompt (the server's `prompt_ms`) | 106 ms | 61 ms | 62 ms |
-| follow-up turn in an 11.8k-token chat, prompt time | 209 ms | 169 ms | 177 ms |
-| 282 benchmark questions: right, total time | 243, 2,720 s | 245, 1,700 s | 245, 1,751 s |
-| VRAM, idle server at 120k context | 22.5 GiB | 21.4 GiB | 19.9 GiB |
+| greedy decode, short prompts (4 x 512 tokens) | 94.6 tok/s | 171.5 tok/s | 165.7 tok/s |
+| sampled decode, thinking on (8 runs) | 83.0 tok/s | 142.0 tok/s | 147.2 tok/s |
+| decode at 38k / 101.6k context | 74.5 / 53.8 tok/s | 132.4 / 119.8 tok/s | 117.8 / 124.8 tok/s |
+| read a 101.6k-token prompt from scratch | 99.0 s | 68.3 s | 69.4 s |
+| first token, short prompt (the server's `prompt_ms`) | 113 ms | 61 ms | 62 ms |
+| follow-up turn in an 11.8k-token chat, prompt time | 224 ms | 169 ms | 177 ms |
+| 282 benchmark questions: right, total time | 243, 2,739.4 s | 245, 1,688.0 s | 245, 1,724.5 s |
+| VRAM, idle server at 120k context | 22.3 GiB | 21.5 GiB | 20.2 GiB |
 
 Preset F's replies differ from q8_0's, and with them the share of accepted drafts, so its decode rows are not
-like-for-like with the q8_0 column ([full run](#full-run-2026-11-29)). The questions give MMLU-Pro answers up to 4,096
-tokens from this run on (1,024 before), so their totals do not compare with earlier runs'.
+like-for-like with the q8_0 column ([full run](#full-run-2026-12-15)). With this release's larger draft vocabulary a
+seed draws other tokens, so the sampled rows time other replies than the 2026-11-29 run's and do not compare with it.
 
-Without drafts on either side (q8_0): llama.cpp 44.6 against 48.7 tok/s on the short prompts, 37.0 against 45.2 at 38k
-and 28.2 against 40.7 at 101.6k context ([without drafts](#without-drafts)).
+Without drafts on either side (q8_0): llama.cpp 45.8 against 49.1 tok/s on the short prompts, 37.4 against 45.7 at 38k
+and 28.4 against 41.0 at 101.6k context ([without drafts](#without-drafts)).
 
 **Everything else:**
 
 | | result | measured | details |
 |---|---|---|---|
-| 4 parallel agents (`--agents 4`, Q4_K_M, q8_0 KV, sampled) | 431.8 tok/s in total on short prompts, 368.4 with a ~23k-token context each; llama.cpp b12845's `llama-server --parallel 4` in the same session: 309.3 and 205.2 | 2026-11-29 | [parallel agents](#parallel-agents) |
+| 4 parallel agents (`--agents 4`, Q4_K_M, q8_0 KV, sampled) | 457.5 tok/s in total on short prompts, 384.5 with a ~23k-token context each; llama.cpp b13360's `llama-server --parallel 4` in the same session: 308.1 and 215.8 | 2026-12-15 | [parallel agents](#parallel-agents) |
 | q8_0 at a 250 W limit | greedy 130.3 tok/s on short prompts, decode at 38k 94.5, the 282 questions 230 right in 2,237 s; 2.33 J per token on short prompts against 3.47 at 480 W and llama.cpp's 6.96 | 2026-11-06 | [at a 250 W limit](#at-a-250-w-limit) |
 | upstream open-jet 72ba4a7, its own scripts (Q4_K_M, 4 drafts each) | writing code 163.8 against 132.6 tok/s; with 30k tokens of code in context 118.1 against 86.9; prefill 1,878 against 1,528 tok/s | 2026-10-25 | [Q4_K_M and upstream's scripts](#q4_k_m-and-upstreams-scripts) |
 | accuracy against llama.cpp generating token by token | top token agrees on 98.737% of positions, mean KL 0.00119 nats (llama.cpp's own batched run: 98.489%, 0.00166) | 2026-10-17, unchanged through v2026.11.11 | [against llama.cpp](#against-llamacpp) |
 | KV presets D / F: KL at 100k context | 0.00226 / 0.00218, against q8_0's 0.00217 | 2026-10-25 | [KV cache presets](#kv-cache-presets) |
 | the same formats without the 8-bit ring: KL at 100k context | 0.00254 / 0.00281 (4-bit K and V: 0.00469) | 2026-11-02 | [without the ring](#without-the-ring) |
-| the full 262,144-token context, preset F | a 260,896-token prompt in 269.5 s, decode at that depth 78.6 tok/s | 2026-12-05 (v2026.12.05) | [release run](#release-run-2026-12-05), [the full context](#the-full-context) |
-| the release run of v2026.12.05 (the 2026-11-29 client, no llama.cpp) | q8_0: 171.2 tok/s greedy on short prompts, 118.5 at 101.6k context; preset F: 163.8 and 126.2; every reply the same as on 2026-11-29 | 2026-12-05 | [release run](#release-run-2026-12-05) |
+| the full 262,144-token context, preset F | a 260,896-token prompt in 262.2 s, decode at that depth 80.2 tok/s | 2026-12-15 (v2026.12.14) | [full run](#full-run-2026-12-15), [the full context](#the-full-context) |
+| v2026.12.14 against v2026.12.05's release run | q8_0 greedy decode 1.0% to 3.8% faster at 11.6k to 101.6k context (more accepted drafts, the same time per cycle); `--agents 4` 7.2% / 7.3% faster; the 282 answers byte-identical on q8_0 and preset F | 2026-12-15 | [full run](#full-run-2026-12-15) |
 | greedy token ids at 0, 4 and 7 drafts, and under every draft policy | identical | each release (`scripts/gate.sh`) | [speculation](#speculation) |
 | the 282 questions at no drafts against drafted | this engine at 7 drafts: 0 differ. llama.cpp b12024 at 4 drafts: 113 differ, at 7: 113 (4 against 7: 9) | 2026-11-06 | [speculation](#speculation) |
 | Windows build against Linux build | identical output | each release (by hand: `scripts/exactness.py --compare`) | [Windows and Linux](#windows-and-linux) |
 | reused, parked and restored requests (exact reuse) | bit for bit equal to the same request sent fresh, q8_0, D and F, up to ~255k. Second turns on 20 conversations against a fresh server: 0 differ; llama.cpp b12024: 20 | 2026-11-06 | [exact reuse](#exact-reuse) |
 
-## Against llama.cpp, 2026-11-29
+## Against llama.cpp, 2026-12-15
 
-One session on 2026-11-29: llama.cpp b12845's `llama-server` (b80ec40d0, built from source on Windows with CUDA 12.8
-for sm_86) at 4 MTP drafts and at 0, then this engine at 9205b9d (its Linux build on WSL2 as `scripts/serve.sh` starts
-it) at 0 drafts on q8_0 and at its default 7 drafts on q8_0 and preset F. All at 120,000 tokens of context, driven by
-[bench/suite](../bench/suite/README.md)'s clients with the same prompts and model file; llama.cpp with a q8_0 KV cache
-and the tuned command in [bench/suite](../bench/suite/README.md#2-start-a-server). Preset D was not run in this session;
-its last full run is [2026-11-06](#2026-11-06-3ed5ce5).
+One session on 2026-12-15: llama.cpp master b13360's `llama-server` (ef7927ca1, built from source on Windows with CUDA
+12.8 for sm_86, with the build options of the 2026-11-29 run's b12845) at 4 MTP drafts and at 0, b12845's binary of
+2026-11-29 (b80ec40d0) at 4 drafts as a control, then this engine's release v2026.12.14 (6ecbdaf; the Linux build its
+package was made from, on WSL2 as `scripts/serve.sh` starts it) at 0 drafts on q8_0 and at its default 7 drafts on q8_0
+and preset F. All at 120,000 tokens of context, driven by [bench/suite](../bench/suite/README.md)'s clients with the
+same prompts and model file; llama.cpp with a q8_0 KV cache and the tuned command in
+[bench/suite](../bench/suite/README.md#2-start-a-server). Preset D was not run in this session; its last full run is
+[2026-11-06](#2026-11-06-3ed5ce5).
 
 | | llama.cpp, 4 drafts | this engine, q8_0 | this engine, preset F |
 |---|---|---|---|
-| greedy decode, short prompts (4 x 512 tokens), mean of request rates | 96.8 tok/s | 167.0 | 161.1 |
-| the same, token-weighted | 89.3 | 141.7 | 136.0 |
-| sampled decode, thinking on (8 runs), mean of request rates | 81.6 tok/s | 147.1 | 147.5 |
-| the same, token-weighted | 79.3 | 140.4 | 139.2 |
-| decode at 11.6k context (200 tokens) | 83.4 tok/s | 148.7 | 134.0 |
-| decode at 38k context (256 tokens) | 73.5 tok/s | 127.9 | 111.7 |
-| decode at 101.6k context (256 tokens) | 53.7 tok/s | 117.2 | 124.6 |
-| read an 11.6k-token prompt | 7.50 s | 5.78 s | 5.88 s |
-| read a 38k-token prompt | 27.9 s | 22.0 s | 22.7 s |
-| read a 101.6k-token prompt from scratch | 98.2 s | 67.4 s | 69.9 s |
-| first token, short prompt (the server's `prompt_ms`) | 106 ms | 61 ms | 62 ms |
-| follow-up turn in an 11.8k-token chat, prompt time | 209 ms | 169 ms | 177 ms |
-| edit an earlier message in an 11.7k-token chat, prompt time | 268 ms | 70 ms | 69 ms |
-| edit the end of a 9.1k-token system prompt, prompt time | 891 ms | 82 ms | 93 ms |
-| VRAM, whole card, server idle | 22.5 GiB | 21.4 GiB | 19.9 GiB |
-| 282 benchmark questions: right, total time | 243, 2,720 s | 245, 1,700 s | 245, 1,751 s |
+| greedy decode, short prompts (4 x 512 tokens), mean of request rates | 94.6 tok/s | 171.5 | 165.7 |
+| the same, token-weighted | 87.2 | 147.4 | 141.2 |
+| sampled decode, thinking on (8 runs), mean of request rates | 83.0 tok/s | 142.0 | 147.2 |
+| the same, token-weighted | 80.7 | 136.4 | 142.7 |
+| decode at 11.6k context (200 tokens) | 85.5 tok/s | 157.1 | 141.7 |
+| decode at 38k context (256 tokens) | 74.5 tok/s | 132.4 | 117.8 |
+| decode at 101.6k context (256 tokens) | 53.8 tok/s | 119.8 | 124.8 |
+| read an 11.6k-token prompt | 7.66 s | 5.81 s | 5.90 s |
+| read a 38k-token prompt | 28.3 s | 22.1 s | 22.7 s |
+| read a 101.6k-token prompt from scratch | 99.0 s | 68.3 s | 69.4 s |
+| first token, short prompt (the server's `prompt_ms`) | 113 ms | 61 ms | 62 ms |
+| follow-up turn in an 11.8k-token chat, prompt time | 224 ms | 169 ms | 177 ms |
+| edit an earlier message in an 11.7k-token chat, prompt time | 275 ms | 69 ms | 72 ms |
+| edit the end of a 9.1k-token system prompt, prompt time | 868 ms | 82 ms | 91 ms |
+| VRAM, whole card, server idle | 22.3 GiB | 21.5 GiB | 20.2 GiB |
+| 282 benchmark questions: right, total time | 243, 2,739.4 s | 245, 1,688.0 s | 245, 1,724.5 s |
 
 The four short prompts one by one (greedy; the replies' lengths differ by at most 6 tokens, so the columns time about
 the same amount of work):
 
 | prompt (reply tokens) | llama.cpp, 4 drafts | this engine, q8_0 | this engine, preset F | q8_0 against llama.cpp |
 |---|---|---|---|---|
-| a Python function that checks whether a number is prime, with a docstring and doctests (273) | 127.3 tok/s | 248.8 | 247.6 | 1.95x |
-| how a hash map works internally, for a junior developer (512) | 95.3 tok/s | 154.4 | 150.7 | 1.62x |
-| a ~300-word short story about a lighthouse keeper (q8_0 511; llama.cpp 507, preset F 505) | 69.6 tok/s | 96.3 | 93.5 | 1.38x |
-| a step-by-step plan for migrating a Flask REST API to FastAPI (512) | 94.8 tok/s | 168.4 | 152.7 | 1.78x |
+| a Python function that checks whether a number is prime, with a docstring and doctests (273) | 125.5 tok/s | 254.6 | 253.9 | 2.03x |
+| how a hash map works internally, for a junior developer (512) | 93.1 tok/s | 156.1 | 152.7 | 1.68x |
+| a ~300-word short story about a lighthouse keeper (q8_0 511; llama.cpp 507, preset F 505) | 68.4 tok/s | 103.5 | 100.1 | 1.51x |
+| a step-by-step plan for migrating a Flask REST API to FastAPI (512) | 91.4 tok/s | 171.9 | 155.9 | 1.88x |
 
 Code drafts best and prose worst, for both engines: llama.cpp accepted 213 of 236 drafted tokens on the prime check at 4
-drafts and 302 of 816 on the story; this engine on q8_0 at 7 drafts accepted 80% of 292 and 34% of 838.
+drafts and 302 of 816 on the story; this engine on q8_0 at 7 drafts accepted 80% of 292 and 36% of 829.
 
 ### Without drafts
 
@@ -122,22 +125,29 @@ on q8_0):
 
 | | llama.cpp | this engine | this engine ahead |
 |---|---|---|---|
-| greedy decode, short prompts, mean of request rates | 44.6 tok/s | 48.7 | 9.2% |
-| sampled decode, thinking on, mean of request rates | 44.6 tok/s | 48.5 | 8.7% |
-| decode at 11.6k / 38k / 101.6k context | 42.1 / 37.0 / 28.2 tok/s | 47.5 / 45.2 / 40.7 | 13% / 22% / 45% |
-| VRAM, whole card, server idle | 21.4 GiB | 21.4 GiB | |
+| greedy decode, short prompts, mean of request rates | 45.8 tok/s | 49.1 | 7.2% |
+| sampled decode, thinking on, mean of request rates | 45.6 tok/s | 48.9 | 7.3% |
+| decode at 11.6k / 38k / 101.6k context | 42.7 / 37.4 / 28.4 tok/s | 48.0 / 45.7 / 41.0 | 12% / 22% / 45% |
+| VRAM, whole card, server idle | 21.5 GiB | 21.5 GiB | |
 
-Per prompt, greedy: llama.cpp 44.6 to 44.7 tok/s, this engine 48.6 to 48.9 (9.1% to 9.4% ahead). llama.cpp's greedy
+Per prompt, greedy: llama.cpp 45.6 to 46.0 tok/s, this engine 49.1 to 49.2 (6.6% to 7.7% ahead). llama.cpp's greedy
 story without drafts was 506 tokens long, against 507 at 4 drafts ([speculation](#speculation)); this engine's was 511
 at 0 and at 7.
 
 Notes:
-- **Draft depth.** 4 drafts was llama.cpp's fastest setting on b12024, as on b11548; b12845 ran at 4 without a new
-  sweep. Measured on b12024 in one session on 2026-10-31: 2, 5, 6 and 7 drafts were slower than 4 on every decode row
-  (greedy short prompts 80.0, 82.1, 76.7 and 73.4 against 86.8 tok/s) except 2 drafts' token-weighted sampled rate (69.8
-  against 67.8); 2 drafts was also faster on the story prompt alone (66.9 against 61.4 tok/s, greedy). At 7 drafts
+- **Draft depth.** 4 drafts was llama.cpp's fastest setting on b12024, as on b11548; b12845 and b13360 ran at 4 without
+  a new sweep. Measured on b12024 in one session on 2026-10-31: 2, 5, 6 and 7 drafts were slower than 4 on every decode
+  row (greedy short prompts 80.0, 82.1, 76.7 and 73.4 against 86.8 tok/s) except 2 drafts' token-weighted sampled rate
+  (69.8 against 67.8); 2 drafts was also faster on the story prompt alone (66.9 against 61.4 tok/s, greedy). At 7 drafts
   llama.cpp decoded 15% to 24% slower than at 4 and read prompts within 2% of it. Its greedy answers also change with
   the depth ([speculation](#speculation)).
+- **b13360 against b12845** (the control, in this session, the same model file and client): -1.6% on the greedy
+  short prompts (-1.7% token-weighted), +2.1% sampled, +2.0% / +1.0% / +0.1% at 11.6k / 38k / 101.6k context; prompt
+  reads -0.2% to +0.9%; the first token 111 -> 113 ms, the follow-up turn 213 -> 224 ms, the message edit 285 -> 275 ms;
+  0.36 GiB less VRAM. b12845 itself decoded within 0.7% of its 2026-11-29 numbers, with its prompt rows 1% to 6%
+  slower, so this session's decode rows compare with that run's. b13360's 282 answers are byte-identical to b12845's of
+  2026-11-29. b13360 can trim the MTP draft vocabulary (d2t) with a GGUF that carries the table; unsloth's file has
+  none, so it ran with the full vocabulary, as b12845 did.
 - **b12845 against b12024** ([2026-11-12](#2026-11-12-ed0d237), the same model file and client): at 4 drafts the decode
   rows 11% to 16% faster on the short prompts and up to 38k context and 2.8% slower at 101.6k; the prompt reads 2.0%
   faster at 11.6k and 1.0% / 2.7% slower at 38k / 101.6k; the first token 140 -> 106 ms, the follow-up turn 258 -> 209
@@ -147,42 +157,43 @@ Notes:
   11% faster, read prompts 5% to 9% faster and answered the follow-up turn in 222 instead of 323 ms. On the four greedy
   prompts through a simpler client, an A-B-A in one session gave b11548 85.2, b12024 89.5, b11548 84.9 tok/s.
 - **The questions:** llama.cpp at 4 drafts got 243 (GSM8K 49 / 50, MMLU-Pro 61 / 70, ARC-C 47 / 50, MATH-500 29 / 40 and
-  9 / 10 with thinking on, HumanEval 36 / 41, NIAH 9 / 9, LongBench v2 3 / 12), in 2,720 s. This engine's answers per
-  set: [the full run](#full-run-2026-11-29).
+  9 / 10 with thinking on, HumanEval 36 / 41, NIAH 9 / 9, LongBench v2 3 / 12), in 2,739.4 s. This engine's answers per
+  set: [the full run](#full-run-2026-12-15).
 - **Sampling:** the sampled requests set temperature 1.0, top_p 0.95, top_k 20 and a seed, not `min_p`, so each server
-  used its own default: this engine 0, llama-server llama.cpp's 0.05 (b12845's `common.h`; the GGUF sets no
+  used its own default: this engine 0, llama-server llama.cpp's 0.05 (b13360's `common.h`, as b12845's; the GGUF sets no
   `general.sampling.min_p`). llama-server's `preserve_thinking: true` is what Qwen3.8's template does when the key is
   absent, as on this server: both keep earlier turns' thinking.
-- **Conditions:** fans pinned at 100% (they read 96-97% at the start and end of each speed pass); GPU 48-71 C and SM
-  clock 1,860-2,025 MHz at those points; memory clock 9,851 MHz. llama.cpp ran natively on Windows, this engine under
+- **Conditions:** fans pinned at 100% (they read 94-96% at the start and end of each speed pass); GPU 50-76 C and SM
+  clock 1,860-2,010 MHz at those points; memory clock 9,851 MHz. llama.cpp ran natively on Windows, this engine under
   WSL2. No pass was repeated.
 
-## Full run 2026-11-29
+## Full run 2026-12-15
 
-This engine at 9205b9d, its Linux build on WSL2: the server at 120,000 tokens of context as `scripts/serve.sh` starts it
-(wide verify, 7 drafts, exact reuse, side requests and parked conversations on, prefill chunk 1,024), driven by
+This engine's release v2026.12.14 (6ecbdaf), its Linux build on WSL2: the server at 120,000 tokens of context as
+`scripts/serve.sh` starts it (wide verify, 7 drafts, exact reuse, side requests and parked conversations on; prefill
+chunk 1,024 on q8_0, and 1,280 on preset F, which the engine takes above 96k context when it fits), driven by
 [bench/suite](../bench/suite/README.md) in one session. The comparison with llama.cpp is in
-[against llama.cpp, 2026-11-29](#against-llamacpp-2026-11-29). Preset D was not run this time; its last full run is
+[against llama.cpp, 2026-12-15](#against-llamacpp-2026-12-15). Preset D was not run this time; its last full run is
 [2026-11-06](#2026-11-06-3ed5ce5).
 
 | | q8_0 KV | preset F |
 |---|---|---|
-| greedy decode, short prompts (4 x 512 tokens), mean of request rates | 167.0 tok/s | 161.1 |
-| the same, token-weighted | 141.7 | 136.0 |
-| sampled decode, thinking on (8 runs), mean of request rates | 147.1 tok/s | 147.5 |
-| the same, token-weighted | 140.4 | 139.2 |
-| decode at 11.6k context (200 tokens) | 148.7 tok/s | 134.0 |
-| decode at 38k context (256 tokens) | 127.9 tok/s | 111.7 |
-| decode at 101.6k context (256 tokens) | 117.2 tok/s | 124.6 |
-| read an 11.6k-token prompt | 5.78 s | 5.88 s |
-| read a 38k-token prompt | 22.0 s | 22.7 s |
-| read a 101.6k-token prompt from scratch | 67.4 s | 69.9 s |
+| greedy decode, short prompts (4 x 512 tokens), mean of request rates | 171.5 tok/s | 165.7 |
+| the same, token-weighted | 147.4 | 141.2 |
+| sampled decode, thinking on (8 runs), mean of request rates | 142.0 tok/s | 147.2 |
+| the same, token-weighted | 136.4 | 142.7 |
+| decode at 11.6k context (200 tokens) | 157.1 tok/s | 141.7 |
+| decode at 38k context (256 tokens) | 132.4 tok/s | 117.8 |
+| decode at 101.6k context (256 tokens) | 119.8 tok/s | 124.8 |
+| read an 11.6k-token prompt | 5.81 s | 5.90 s |
+| read a 38k-token prompt | 22.1 s | 22.7 s |
+| read a 101.6k-token prompt from scratch | 68.3 s | 69.4 s |
 | first token, short prompt (the server's `prompt_ms`) | 61 ms | 62 ms |
 | follow-up turn in an 11.8k-token chat, prompt time | 169 ms | 177 ms |
-| edit an earlier message in an 11.7k-token chat, prompt time | 70 ms | 69 ms |
-| edit the end of a 9.1k-token system prompt, prompt time | 82 ms | 93 ms |
-| VRAM, whole card, server idle | 21.4 GiB | 19.9 GiB |
-| 282 benchmark questions: right, total time | 245, 1,700 s | 245, 1,751 s |
+| edit an earlier message in an 11.7k-token chat, prompt time | 69 ms | 72 ms |
+| edit the end of a 9.1k-token system prompt, prompt time | 82 ms | 91 ms |
+| VRAM, whole card, server idle | 21.5 GiB | 20.2 GiB |
+| 282 benchmark questions: right, total time | 245, 1,688.0 s | 245, 1,724.5 s |
 
 Notes:
 - **The follow-up turn** re-reads the previous reply because exact reuse is on; `MK_EXACT_REUSE=0` appends to it
@@ -196,32 +207,34 @@ Notes:
 
   | context | q8_0: tokens per cycle, ms per cycle | preset F | F, ms per cycle against q8_0 |
   |---|---|---|---|
-  | 11.6k (200 tokens) | 3.75, 25.1 | 3.37, 25.1 | 0.0% |
-  | 38k (256 tokens) | 3.53, 27.6 | 3.06, 27.4 | -0.7% |
-  | 101.6k (256 tokens) | 3.61, 30.7 | 3.81, 30.7 | 0.0% |
+  | 11.6k (200 tokens) | 3.90, 24.8 | 3.49, 24.6 | -0.6% |
+  | 38k (256 tokens) | 3.58, 27.0 | 3.17, 26.9 | -0.4% |
+  | 101.6k (256 tokens) | 3.66, 30.6 | 3.81, 30.5 | -0.3% |
 
   One reply each, timed to 0.01 s, so each derived value is good to about 0.5%. On the short prompts preset F's cycles
   were within 1% of q8_0's, and most of its lower greedy rate there comes from accepting fewer drafts (3.80 instead of
   4.16 tokens per cycle on one of the four prompts).
-- **The questions**, per set: outside MMLU-Pro each configuration's answers are byte-identical to its answers on
-  2026-11-12. MMLU-Pro's answers get up to 4,096 tokens from this run on (1,024 before): the 22 (q8_0) and 24 (F) of
-  its 70 answers that changed are the ones the old cap cut, each continuing the old answer, and 3 / 4 reach the new
-  cap. q8_0: GSM8K 50 / 50, MMLU-Pro 62 / 70, ARC-C 47 / 50, MATH-500 29 / 40 (and 9 / 10 with thinking on), HumanEval
-  37 / 41, NIAH 9 / 9, LongBench v2 2 / 12. Preset F: MATH-500 30 and HumanEval 36, the rest as q8_0. This client gives
-  LongBench v2 answers 128 tokens, which cut 8 of its 12 answers on 2026-10-14; the 262,144-token runs give them 1,024.
-  The total time includes the side requests and parks the questions cause beside the cached long conversation.
-- **VRAM:** the Windows desktop held 760 MiB of the card at the start of this session, against 886 MiB on 2026-11-12.
-  Net of that, q8_0 at 120k (idle) read about 21,114 MiB against 21,045 then; llama.cpp's no-draft server moved by about
-  as much (+67 MiB against +69), so the difference is most likely the desktop's share during the run, not the engine's.
-- **Conditions:** fans pinned at 100% (they read 96-97%); GPU 53-69 C and SM clock 1,950-2,025 MHz (`nvidia-smi` at the
+- **The questions:** on q8_0 and on preset F the 282 answers are byte-identical to those of 2026-11-29 and of
+  v2026.12.05's release run. q8_0: GSM8K 50 / 50, MMLU-Pro 62 / 70, ARC-C 47 / 50, MATH-500 29 / 40 (and 9 / 10 with
+  thinking on), HumanEval 37 / 41, NIAH 9 / 9, LongBench v2 2 / 12. Preset F: MATH-500 30 and HumanEval 36, the rest as
+  q8_0. This client gives LongBench v2 answers 128 tokens, which cut 8 of its 12 answers on 2026-10-14; the
+  262,144-token runs give them 1,024. The total time includes the side requests and parks the questions cause beside
+  the cached long conversation.
+- **VRAM:** the Windows desktop held 985 MiB of the card at the start of this session, against 760 MiB on 2026-11-29 and
+  694 MiB on 2026-12-05. Net of that, q8_0 at 120k (idle) read about 21,070 MiB, against 21,114 and 21,056 then, and
+  preset F about 19,726 against 19,613 and 19,680; the desktop's share also moves during a run.
+- **Conditions:** fans pinned at 100% (they read 94-96%); GPU 50-76 C and SM clock 1,860-2,010 MHz (`nvidia-smi` at the
   start and end of each speed pass); memory clock 9,851 MHz.
-- **Against the previous full run** ([2026-11-12, ed0d237](#2026-11-12-ed0d237)), with llama.cpp's own no-draft rows
-  0.0% to +1.8% between the two sessions in mind: q8_0's decode rows -0.3% to -1.2% and preset F's -0.2% to -1.1%, with
-  the time per cycle +0.8% / +1.1% / 0.0% at 11.6k / 38k / 101.6k on q8_0; prompt reads +0.0% to +0.7% on both; preset
-  F at 262,144 tokens reads its prompt 0.3% slower and decodes 0.2% slower ([the full context](#the-full-context)). The
-  questions outside MMLU-Pro took 1,189 against 1,184 s (q8_0) and 1,221 against 1,218 s (F). The 4 agents, on q8_0,
-  sampled: 425.0 -> 431.8 and 354.9 -> 368.4 tok/s. The code in between folds the engine's experiment switches into the
-  build and removes the kernels only they selected, with fixes and hardening; none of it was meant to change speed.
+- **Against the previous runs** ([2026-11-29](#2026-11-29-9205b9d) and v2026.12.05's
+  [release run](#release-run-2026-12-05), with b12845's decode rows within 0.7% of 2026-11-29 in this session): against
+  2026-12-05, q8_0's greedy decode +0.2% on short prompts and +1.0% to +3.8% at 11.6k to 101.6k context, from more
+  accepted drafts at the same time per cycle (3.75 -> 3.90 tokens per cycle at 11.6k); preset F's +1.1% on short
+  prompts, +3.3% / +3.2% at 11.6k / 38k and -1.1% at 101.6k, where its cycles took 1.0% longer with the same 3.81
+  tokens per cycle (the card ran 4-6 C warmer than on 2026-12-05); without drafts -0.2% to +0.4%; prompt reads -0.3% to
+  +1.0%. The sampled rows time other replies than then (one of them 370 tokens long instead of 540), so their -5.2%
+  (q8_0) and -2.6% (F) do not compare. The questions took 1,688.0 against 1,690.8 s (q8_0) and 1,724.5 against 1,732.4
+  s (F). The 4 agents, on Q4_K_M, sampled: 426.8 -> 457.5 and 358.2 -> 384.5 tok/s. Preset F at 262,144 tokens reads
+  its prompt 2.7% faster, with its 1,280-token prefill chunk ([the full context](#the-full-context)).
 
 ### How the run was measured
 
@@ -363,29 +376,29 @@ Power and energy (`nvidia-smi` once a second, whole card, the desktop's idle dra
 that is decoding runs in the same batched launch ([SERVER.md](SERVER.md#several-agents-at-once---agents)). Measured
 with [bench/suite/parallel_client.py](../bench/suite/README.md) (the prompts, sampling, context text and measurements
 of open-jet's `bench/parallel_bench.py`) on unsloth's plain `Qwen3.8-27B-Q4_K_M.gguf`, in the full run's session on
-2026-11-29 (WSL2, 9205b9d, `--agents 4 -d 7 --kv q8`, q8_0 KV cache, exact mode):
+2026-12-15 (WSL2, v2026.12.14, `--agents 4 -d 7 --kv q8`, q8_0 KV cache, exact mode):
 
 | test | result |
 |---|---|
-| 4 agents, short coding prompts: total decode (better of 2 runs) | 431.8 tok/s |
-| the same, the requests' tokens over the concurrent span | 391.7 tok/s |
-| 4 agents, each with its own ~23k-token context: total decode | 368.4 tok/s |
-| the same, the requests' tokens over the concurrent span | 333.8 tok/s |
-| the same: the slowest first token | 0.48 s |
-| a ~20k-token prompt sent while another request decodes: its first token | 13.1 s |
-| the other request meanwhile | 13.3 tok/s |
-| 1 agent, short prompts (better of 2 runs) | 203.5 tok/s |
-| 1 agent, ~23k-token context | 201.0 tok/s |
-| VRAM at ready, whole card | 22,677 MiB |
+| 4 agents, short coding prompts: total decode (better of 2 runs) | 457.5 tok/s |
+| the same, the requests' tokens over the concurrent span | 422.8 tok/s |
+| 4 agents, each with its own ~23k-token context: total decode | 384.5 tok/s |
+| the same, the requests' tokens over the concurrent span | 351.6 tok/s |
+| the same: the slowest first token | 0.41 s |
+| a ~20k-token prompt sent while another request decodes: its first token | 13.2 s |
+| the other request meanwhile | 14.5 tok/s |
+| 1 agent, short prompts (better of 2 runs) | 213.1 tok/s |
+| 1 agent, ~23k-token context | 182.0 tok/s |
+| VRAM at ready, whole card | 23,015 MiB |
 
 - A total adds the requests' decode rates (512 tokens each, temperature 0.6; every reply ran to 512), open-jet's
   metric. The span rows divide the requests' tokens by the concurrent span (the first request's first content chunk to
   the last request's end), which also counts the time a request waits for the others to start or finish. The two short
-  passes gave 431.8 and 420.1 tok/s with 4 agents, 189.8 and 203.5 with one.
+  passes gave 457.5 and 449.7 tok/s with 4 agents, 191.6 and 213.1 with one.
 - One agent's short-prompt rate follows how many sampled drafts it accepts: twelve passes on 2026-10-30 (v2026.10.30)
   ran 167 to 204 tok/s (median 187) at the same 26.2 to 26.9 ms per engine cycle, with 4.4 to 5.5 tokens per cycle.
 - The "other request" row counts that request's streamed chunks while the long prompt is read; it varies between
-  sessions (10.8 to 14.3 tok/s since 2026-10-28).
+  sessions (10.8 to 14.5 tok/s since 2026-10-28).
 - Each slot's greedy reply is the one the request gets alone, also when its prompt arrives while others decode; seeded
   sampling beside other slots keeps its distribution, not its tokens
   ([SERVER.md](SERVER.md#several-agents-at-once---agents)).
@@ -413,36 +426,40 @@ meanwhile.
 
 ### Against llama.cpp's server
 
-The same client against llama.cpp b12845's `llama-server --parallel 4` (the tuned command of
+The same client against llama.cpp b13360's `llama-server --parallel 4` (the tuned command of
 [bench/suite](../bench/suite/README.md#2-start-a-server) with `-np 4` and `-c 100000`: 25,000 positions per slot; 4 MTP
-drafts, q8_0 KV cache, natively on Windows), in the same session on 2026-11-29 as this server's run above (9205b9d,
-`--agents 4 -d 7 --kv q8`: 33,280 positions per slot, WSL2), unsloth's plain `Qwen3.8-27B-Q4_K_M.gguf`. The last column
-is llama.cpp b12024 with the same command and client on 2026-11-02, another session:
+drafts, q8_0 KV cache, natively on Windows), in the same session on 2026-12-15 as this server's run above (v2026.12.14,
+`--agents 4 -d 7 --kv q8`: 33,920 positions per slot, WSL2), unsloth's plain `Qwen3.8-27B-Q4_K_M.gguf`. The last column
+is llama.cpp b12845 with the same command and client on 2026-11-29, another session:
 
-| | llama-server b12845 --parallel 4 | this server | this server against llama-server | llama-server b12024 (2026-11-02) |
+| | llama-server b13360 --parallel 4 | this server | this server against llama-server | llama-server b12845 (2026-11-29) |
 |---|---|---|---|---|
-| 4 short requests at once, total tok/s (better of 2 runs) | 309.3 | 431.8 | 1.40x | 137.2 |
-| the same, the requests' tokens over the concurrent span | 296.7 | 391.7 | 1.32x | |
-| 4 requests with ~23k-token contexts, total tok/s | 205.2 | 368.4 | 1.80x | 96.8 |
-| the same, the requests' tokens over the concurrent span | 196.2 | 333.8 | 1.70x | |
-| the same: the slowest first token | 0.47 s | 0.48 s | | 0.61 s |
-| a ~20k-token prompt sent while another request decodes: its first token | 14.6 s | 13.1 s | | 16.4 s |
-| the other request meanwhile | 2.3 tok/s | 13.3 tok/s | | 2.3 tok/s |
-| 1 short request alone, tok/s (better of 2 runs) | 111.6 | 203.5 | 1.82x | 61.1 |
-| 1 request with a ~23k-token context alone, tok/s | 95.1 | 201.0 | 2.11x | 61.0 |
-| VRAM at ready, whole card | 22,032 MiB | 22,677 MiB | | 24,014 MiB |
+| 4 short requests at once, total tok/s (better of 2 runs) | 308.1 | 457.5 | 1.48x | 309.3 |
+| the same, the requests' tokens over the concurrent span | 297.4 | 422.8 | 1.42x | 296.7 |
+| 4 requests with ~23k-token contexts, total tok/s | 215.8 | 384.5 | 1.78x | 205.2 |
+| the same, the requests' tokens over the concurrent span | 208.8 | 351.6 | 1.68x | 196.2 |
+| the same: the slowest first token | 0.38 s | 0.41 s | | 0.47 s |
+| a ~20k-token prompt sent while another request decodes: its first token | 14.5 s | 13.2 s | | 14.6 s |
+| the other request meanwhile | 2.1 tok/s | 14.5 tok/s | | 2.3 tok/s |
+| 1 short request alone, tok/s (better of 2 runs) | 111.9 | 213.1 | 1.90x | 111.6 |
+| 1 request with a ~23k-token context alone, tok/s | 97.4 | 182.0 | 1.87x | 95.1 |
+| VRAM at ready, whole card | 21,946 MiB | 23,015 MiB | | 22,032 MiB |
 
 - A total adds the requests' decode rates (512 tokens each, sampled at temperature 0.6, top_p 0.95, top_k 20).
   llama.cpp's per-request token counts come from its stream's `timings.predicted_n`, as for this server.
 - **b12845 against b12024:** llama.cpp's sampled decode with MTP drafts, its slow path on b12024, is 2.3x as fast with 4
   requests at once and 1.8x alone. Its single-stream sampled decode moved less ([against
-  llama.cpp](#against-llamacpp-2026-11-29): 73.2 -> 81.6 tok/s with thinking on), so the 4-request gap is now smaller
+  llama.cpp](#2026-11-29-9205b9d): 73.2 -> 81.6 tok/s with thinking on), so the 4-request gap is now smaller
   than the single-stream one.
 - **Context:** with `-np 4` and MTP drafting, b12024's llama-server did not load at `-c 120000` on this card (its MTP
-  draft context's KV cache, 472 MiB, failed to allocate); b12845 ran at the same `-c 100000`. The ctx test's prompts are
-  23,316 to 23,323 tokens, plus 512 generated.
-- This server against v2026.11.11's column (2026-11-12): 425.0 -> 431.8 and 354.9 -> 368.4 tok/s with 4 agents, 207.7
-  -> 203.5 and 168.3 -> 201.0 alone; one agent's rate follows how many sampled drafts it accepts (above).
+  draft context's KV cache, 472 MiB, failed to allocate); b12845 and b13360 ran at the same `-c 100000`. The ctx
+  test's prompts are 23,316 to 23,323 tokens, plus 512 generated.
+- **b13360 against b12845** (another session, sampled): 309.3 -> 308.1 and 205.2 -> 215.8 tok/s with 4 requests at
+  once, 111.6 -> 111.9 and 95.1 -> 97.4 alone.
+- This server against v2026.12.05's release run (2026-12-05): 426.8 -> 457.5 and 358.2 -> 384.5 tok/s with 4 agents;
+  per engine cycle, from the server's console, 30.92 -> 30.03 ms with four short requests and 36.24 -> 34.97 ms with
+  ~23k tokens each, and 3.29 -> 3.40 tokens per cycle on the short requests (each slot drafts from its own vocabulary
+  list now). Alone 219.1 -> 213.1 and 175.7 -> 182.0, which follow how many sampled drafts one agent accepts (above).
 
 ## KV cache presets
 
@@ -475,7 +492,7 @@ listed.
   its date. The 32k set's noise is about 4% either way.
 - **Memory:** the KV cache at 120k / 262,144 context takes 3.25 / 6.97 GB with preset D and 2.99 / 6.39 GB with F
   (2026-10-25). Whole-card VRAM, speed and the 282 questions under each preset: the
-  [full run](#full-run-2026-11-29) (q8_0 and F) and [2026-11-06](#2026-11-06-3ed5ce5) (D).
+  [full run](#full-run-2026-12-15) (q8_0 and F) and [2026-11-06](#2026-11-06-3ed5ce5) (D).
 
 ### C, D and E side by side
 
@@ -517,12 +534,12 @@ the real kernels (2026-10-25, 7322fbd):
 The model's full 262,144-token context with presets D and F, under WSL2 and natively on Windows (where the desktop
 shares the card):
 
-| | D, WSL2 (2026-10-20, 7322fbd) | F, WSL2 (2026-11-29, 9205b9d) | F, native Windows (2026-10-25) | D, native Windows, 512-token chunk (2026-10-24) |
+| | D, WSL2 (2026-10-20, 7322fbd) | F, WSL2 (2026-12-15, v2026.12.14) | F, native Windows (2026-10-25) | D, native Windows, 512-token chunk (2026-10-24) |
 |---|---|---|---|---|
-| read a 260,896-token prompt from scratch | 326 s | 274 s | 340 s | 366 s |
-| decode at that depth | 66 tok/s | 78.8 tok/s | 66.5 tok/s | 64.3 tok/s |
-| follow-up turn, prompt time | 1.28 s | 1.03 s | 1.3 s | 1.6 s |
-| VRAM, whole card | 24,080 MiB after the prompt | 23,669 MiB after the prompt | peak 23,622 of 24,576 MiB | peak 23,771 of 24,576 MiB |
+| read a 260,896-token prompt from scratch | 326 s | 262 s | 340 s | 366 s |
+| decode at that depth | 66 tok/s | 80.2 tok/s | 66.5 tok/s | 64.3 tok/s |
+| follow-up turn, prompt time | 1.28 s | 1.01 s | 1.3 s | 1.6 s |
+| VRAM, whole card | 24,080 MiB after the prompt | 23,871 MiB after the prompt | peak 23,622 of 24,576 MiB | peak 23,771 of 24,576 MiB |
 | needle in a haystack (4 needles, asks one), at 190k and at the longest length that fits | 4 / 4 | 4 / 4 | found at 190k | found at 190k |
 | LongBench v2 at that length (6 questions, 1,024 answer tokens) | 4 / 6 | 3 / 6 | | |
 
@@ -532,9 +549,10 @@ shares the card):
   (0.17 GB less, the same output) keeps it resident: the same reply at 81.6 tok/s, and the last column. Preset F stays
   resident with the defaults, so the launchers use F at long context (above 176k, where q8_0 stops fitting) unless
   `MK_KV` is set.
-- **Against 2026-11-12** (ed0d237, the same client): F read the prompt in 273 s and decoded at 79.0 tok/s, with a 1.05 s
-  follow-up; the same answers to all 10 questions. The card read 23,669 against 23,819 MiB; the desktop held 760 against
-  886 MiB of it.
+- **Against 2026-11-29 and 2026-12-05** (9205b9d and v2026.12.05, the same client): F read the prompt in 274.2 and
+  269.5 s and decoded at 78.8 and 78.6 tok/s, with a 1.03 and 1.02 s follow-up; this run's 262.2 s is with the
+  1,280-token prefill chunk the engine now takes there (1,024 before). The same answers to all 10 questions as both. The
+  card read 23,871 MiB after the prompt, with 985 MiB of it the desktop's (760 and 694 MiB then).
 - **LongBench:** the item F missed was still reasoning toward the right choice when it reached the 1,024-token answer
   cap; D answered it in 658 tokens.
 
@@ -898,11 +916,33 @@ draft depth) and is not in the source ([CONFIGURATION.md](CONFIGURATION.md#forme
 Older runs (2026-10-14 and 10-15) are in this file's history at fe21771; the 2026-10-20 run (7322fbd) and the previous
 comparison with llama.cpp (2026-10-31: b12024 at 4 and 7 drafts, v2026.10.30) at 605f82a; the 2026-10-30 run (6f3b257)
 and the whole 2026-11-03 comparison at 3ed5ce5; the 2026-11-03 run's summary and the whole 2026-11-06 comparison at
-ed0d237; the whole 2026-11-12 comparison at 9205b9d; and the llama.cpp column before that (b11548, the best of three
-sessions on 2026-10-12 / 13) at d034e3a. The 2026-10-14 run with charts and raw data, and the gates behind each change
-up to 2026-10-16, are in the open-jet fork's
+ed0d237; the whole 2026-11-12 comparison at 9205b9d; the whole 2026-11-29 comparison at 6ecbdaf; and the llama.cpp
+column before that (b11548, the best of three sessions on 2026-10-12 / 13) at d034e3a. The 2026-10-14 run with charts
+and raw data, and the gates behind each change up to 2026-10-16, are in the open-jet fork's
 [perf docs](https://github.com/cutlerbenjamin1-cmd/open-jet/tree/qwen38-perf/perf), where this engine was developed
 until it moved here.
+
+### 2026-11-29 (9205b9d)
+
+The engine at 9205b9d against llama.cpp b12845 (b80ec40d0), with the client and settings of the 2026-12-15 run, one
+session, fans pinned at 100%, 760 MiB of the card the desktop's.
+
+| | llama.cpp b12845, 4 drafts | q8_0 KV | preset F |
+|---|---|---|---|
+| greedy decode, short prompts (mean / token-weighted) | 96.8 / 89.3 tok/s | 167.0 / 141.7 | 161.1 / 136.0 |
+| sampled decode, thinking on (mean / token-weighted) | 81.6 / 79.3 tok/s | 147.1 / 140.4 | 147.5 / 139.2 |
+| decode at 11.6k / 38k / 101.6k context | 83.4 / 73.5 / 53.7 tok/s | 148.7 / 127.9 / 117.2 | 134.0 / 111.7 / 124.6 |
+| read an 11.6k / 38k / 101.6k-token prompt | 7.50 / 27.9 / 98.2 s | 5.78 / 22.0 / 67.4 s | 5.88 / 22.7 / 69.9 s |
+| first token, short prompt (the server's `prompt_ms`) | 106 ms | 61 ms | 62 ms |
+| follow-up turn (11.8k chat) / edit a message / edit the system prompt, prompt time | 209 / 268 / 891 ms | 169 / 70 / 82 ms | 177 / 69 / 93 ms |
+| VRAM, whole card, server idle | 22.5 GiB | 21.4 GiB | 19.9 GiB |
+| 282 questions | 243 right, 2,720 s | 245 right, 1,700 s | 245 right, 1,751 s |
+
+Without drafts, llama.cpp against this engine: 44.6 / 48.7 tok/s on short prompts, 37.0 / 45.2 at 38k and 28.2 / 40.7
+at 101.6k. Time per engine cycle, q8_0 / F: 25.1 / 25.1 ms at 11.6k, 27.6 / 27.4 at 38k, 30.7 / 30.7 at 101.6k. The 4
+agents on Q4_K_M: 431.8 tok/s on short prompts, 368.4 with ~23k-token contexts, 203.5 and 201.0 alone; llama.cpp
+b12845's `--parallel 4`: 309.3 and 205.2, 111.6 and 95.1 alone. Preset F at 262,144 tokens: the 260,896-token prompt in
+274 s, decode at that depth 78.8 tok/s.
 
 ### 2026-11-12 (ed0d237)
 
@@ -951,7 +991,7 @@ Preset F at 262,144 tokens: the 260,896-token prompt in 279 s, decode at that de
   282 questions, the from-scratch prefill, the 262,144-token run), the scorer and the summary script. The datasets are
   not in this repository: `python -I bench/suite/fetch.py` downloads them and checks every item against the hashes of
   the items these runs used (`bench/suite/items.json`). HumanEval answers are executed only with `score.py
-  --exec-humaneval`. The 2026-11-06, 2026-11-12 and 2026-11-29 runs are the suite as published at the time (MMLU-Pro
+  --exec-humaneval`. The runs of 2026-11-06 to 2026-12-15 are the suite as published at the time (MMLU-Pro
   answers at 1,024 tokens before 2026-11-29), and its summary script made their tables; re-scoring the saved
   2026-10-20 answers with the suite's scorer gives the same 230 right answers for q8_0 and preset D, item for item.
 - **Parallel agents:** the parallel step of [bench/suite](../bench/suite/README.md) (`parallel_client.py`, its context

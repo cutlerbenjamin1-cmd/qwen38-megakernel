@@ -507,8 +507,8 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 
 ### Speed with several agents
 
-Four agents at once (Q4_K_M, `--agents 4 -d 7 --kv q8`, RTX 3090) decode 432 tok/s in total on short coding prompts and
-368 tok/s with a ~23k-token context each; one agent alone ran 190 and 204 tok/s on short prompts in two passes, which
+Four agents at once (Q4_K_M, `--agents 4 -d 7 --kv q8`, RTX 3090) decode 458 tok/s in total on short coding prompts and
+385 tok/s with a ~23k-token context each; one agent alone ran 192 and 213 tok/s on short prompts in two passes, which
 depends on how many sampled drafts it accepts. Exact mode (`MK_EXACT=1`, the `--agents` default) costs nothing measurable,
 and open-jet's own server running the same engine library measures the same within run-to-run noise. Numbers and method:
 [BENCHMARKS.md](BENCHMARKS.md#parallel-agents).
