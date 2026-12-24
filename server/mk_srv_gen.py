@@ -4,10 +4,10 @@ import random
 import time
 
 import mk_limits
-from mk_chat import OutputParser, StopMatcher, check_params, stop_strings
+from mk_chat import OutputParser, StopMatcher, check_params, own_tags, stop_strings
 from mk_errors import BadRequest, ClientGone, ContextOverflow, PrefillCancelled
 from mk_limits import FLT_MAX, TOPK_MAX
-from mk_log import CON, log, plural, rlog, secs
+from mk_log import CON, log, one_line, plural, rlog, secs
 from mk_media import VideoBytes
 
 # prompt tokens below which the prompt line shows no rate: a few launches' latency (and with --agents the other slots'
@@ -278,6 +278,10 @@ class GenerateMixin:
         if parser.late:
             log(f"#{rid} the model ended its reply inside its thinking, right after a complete call to {parser.late}: returned "
                 "as a tool call")
+        odd = [f"{one_line(c['function']['name'], 80)}.{one_line(k, 80)}" for c in calls for k in own_tags(c)]
+        if odd:  # (the arguments go out as parsed; their text stays off the console)
+            log(f"#{rid} tool-call tags inside {plural(len(odd), 'returned argument')} ({', '.join(odd[:4])}"
+                f"{', ...' if len(odd) > 4 else ''}): a call the model wrote wrong, or a text that quotes one")
         rest = parser.unparsed()
         if hidden:  # (shown here, kept out of the reply)
             names = sorted({self.eng.piece(t).decode(errors="replace") for t in hidden})

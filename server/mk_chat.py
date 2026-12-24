@@ -198,6 +198,8 @@ AFTER_VALUE = {"": ("</function>", "<parameter=", "</tool_call>", TOOL_OPEN), "<
 NAME_END_RE = re.compile(r"[>\n]")
 SPACE_RE = re.compile(r"\s*")
 CALL_HEAD_RE = re.compile(r"<tool_call>(?=\s*<function=([^>\n]+)>)")
+# in a value: a closing tag, blanks, then the head of a parameter or function, or the value's end
+OWN_TAGS_RE = re.compile(r"</parameter>\s*(?:<parameter=|<function=|\Z)|</function>\s*<function=")
 
 
 def read_head(t, j, k=0):
@@ -362,17 +364,13 @@ class ToolCallParser:
     how the text is split into pieces: a tag that may still be completing waits for more text."""
 
     def __init__(self, tools, events=False, one=False):
-        # a tool's (parameter schemas, its parameters schema: the root of their $refs, whether its parameters are the
-        # listed ones only: it lists some, and no other keyword of its schema may name more)
-        self.schemas = {}
+        self.schemas = {}  # a tool's (parameter schemas, its parameters schema: the root of their $refs)
         for t in tools or []:
             fn = t.get("function", t) if isinstance(t, dict) else {}
             params = fn.get("parameters") if isinstance(fn, dict) else None
             props = params.get("properties") if isinstance(params, dict) else None
             props = props if isinstance(props, dict) else {}
-            closed = bool(props) and params.get("additionalProperties", False) is False and not any(
-                k in params for k in ("patternProperties", "$ref", "allOf", "anyOf", "oneOf"))
-            self.schemas[fn.get("name") if isinstance(fn, dict) else None] = props, params, closed
+            self.schemas[fn.get("name") if isinstance(fn, dict) else None] = props, params
         self.types = {}  # (tool, parameter): its types (schema_types), read when a call first has the parameter
         self.events, self.one = events, one
         self.text, self.pos, self.state = "", 0, "seek"
@@ -509,7 +507,7 @@ class ToolCallParser:
         key = t[j + 11:e.start()].strip()
         types = self.types.get((c["name"], key))
         if types is None:
-            props, root, _ = self.schemas.get(c["name"], ({}, None, False))
+            props, root = self.schemas.get(c["name"], ({}, None))
             types = self.types[c["name"], key] = schema_types(props[key], root) if key in props else T_ANY
         # kind: string (streamed as it comes), json (whole at its end), None (string or json: decided by the value)
         kind = "json" if not types & T_STRING else "string" if types == T_STRING else None
@@ -534,9 +532,10 @@ class ToolCallParser:
 
     def _ends(self):
         """whether the </parameter> at hand (self.after) ends its value. True: </function></tool_call>, a <parameter=NAME>
-        of the function's schema, or a new call's head follows it (that one, also after one closing tag of this call,
-        leaves this call open: _between drops it). False: anything else does, the tag is the value's text. None: the text
-        so far may still become one of those"""
+        (any NAME: one the schema does not list is the model's own parameter, which the client can refuse; read as the
+        value's text it would change the argument before it), or a new call's head follows it (that one, also after one
+        closing tag of this call, leaves this call open: _between drops it). False: anything else does, the tag is the
+        value's text. None: the text so far may still become one of those"""
         t, (tag, start, j) = self.text, self.after
         while tag in AFTER_VALUE:
             j = SPACE_RE.match(t, j).end()
@@ -552,13 +551,9 @@ class ToolCallParser:
         if e is None:
             self.after = tag, start, len(t)
             return None
-        name = t[start:e.start()].strip()
         if e.group() != ">" or e.start() == start:
             return False
-        if tag == "<function=":
-            return not self.schemas or name in self.schemas
-        props, _, closed = self.schemas.get(self.cur["name"], ({}, None, False))
-        return name in props or not closed
+        return tag == "<parameter=" or not self.schemas or t[start:e.start()].strip() in self.schemas
 
     def _value(self, final, out):
         t, c = self.text, self.cur
@@ -664,6 +659,16 @@ def closing_call(text, tools):
     if any(m.group(1).strip() in p.schemas for m in CALL_HEAD_RE.finditer(text, p.spans[-1][0] + len(TOOL_OPEN))):
         return None
     return p.calls[-1]
+
+
+def own_tags(call):
+    """the parameters of a complete call whose text holds tags that may be the call's own, not the value's (OWN_TAGS_RE: a
+    second <function=NAME> in the call, a doubled </parameter>). A value read as JSON is left out: the tags are inside one
+    of its strings"""
+    args = call["function"]["arguments"]
+    if VALUE_END not in args and "</function>" not in args:
+        return []
+    return [k for k, v in json.loads(args).items() if isinstance(v, str) and OWN_TAGS_RE.search(v)]
 
 
 def _off(limit, above=False):

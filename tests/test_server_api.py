@@ -129,9 +129,8 @@ class ToolCallParserTests(unittest.TestCase):
                     "a\n</parameter>\n</function>\nb", "</parameter></function>", "a</parameter> </function>\n</function>\n</tool",
                     "a\n</parameter>\n</function>\n<tool_call> b", "a\n</parameter>\n</function>\n<parameter=path>\nb",
                     "</parameter>\n<tool_call> c", "</parameter>\n<tool_call>\n<function=other>\n",
-                    # (what follows looks like a parameter, which the function does not have)
-                    "one\n</parameter>\n<parameter=colour>\nred", "one</parameter><parameter=pat>", "one</parameter><parameter=>",
-                    "one\n</parameter>\n<parameter=path\n>"):
+                    # (what follows looks like a parameter's head and is none: no name, a line break in it)
+                    "one</parameter><parameter=>", "one\n</parameter>\n<parameter=path\n>"):
             self.assertEqual(self._every_split(_call("write", path="p", content=doc, mode=3)), [{"path": "p", "content": doc, "mode": 3}])
             self.assertEqual(self._every_split(_call("write", content=doc) + "\n" + _call("write", path="q")),
                              [{"content": doc}, {"path": "q"}])
@@ -143,20 +142,23 @@ class ToolCallParserTests(unittest.TestCase):
         # a parameter given twice: both are parameters, the last one wins
         text = _call("write", path="a", content="1").replace("</function>", "<parameter=path>\nb\n</parameter>\n</function>")
         self.assertEqual(self._every_split(text, twice=True), [{"path": "b", "content": "1"}])
-        # text that is the call's own markup cannot be told from it: a parameter of the function, the closing tags
+        # text that is the call's own markup cannot be told from it: a parameter, the closing tags
         self.assertEqual(self._every_split(_call("write", path="p", content="a\n</parameter>\n<parameter=path>\nq"), twice=True),
                          [{"path": "q", "content": "a"}])
         self.assertEqual(self._every_split(_call("write", content="a\n</parameter>\n</function>\n</tool_call>\nb")), [{"content": "a"}])
-        # a function without listed parameters, or with a schema that may take others: any name is a parameter
+        # a parameter the schema does not list is one of the call's own (the client can refuse it), not text of the value
+        # before it, whatever the schema says about other names
+        self.assertEqual(self._every_split(_call("write", content="one", colour="red", path="p")),
+                         [{"content": "one", "colour": "red", "path": "p"}])
+        self.assertEqual(self._every_split(_call("write", content="one</parameter><parameter=pat>")), [{"content": "one", "pat": ""}])
         text = _call("f", a="1", b="2")
         fn = lambda **params: [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", **params}}}]
         a = {"a": {"type": "string"}}
-        for tools in ([], fn(), fn(properties={}), fn(properties=a, additionalProperties={"type": "string"}),
-                      fn(properties=a, additionalProperties={}), fn(properties=a, patternProperties={"^b": {}}),
-                      fn(properties=a, anyOf=[{"properties": {"b": {}}}])):
-            self.assertEqual([set(c) for c in self._every_split(text, tools)], [{"a", "b"}], tools)
-        for tools in (fn(properties=a), fn(properties=a, additionalProperties=False)):
-            self.assertEqual(self._every_split(text, tools), [{"a": "1\n</parameter>\n<parameter=b>\n2"}], tools)
+        for tools in ([], fn(), fn(properties={})):
+            self.assertEqual(self._every_split(text, tools), [{"a": 1, "b": 2}], tools)
+        for more in ({}, {"additionalProperties": False}, {"additionalProperties": {"type": "string"}}, {"additionalProperties": {}},
+                     {"patternProperties": {"^b": {}}}, {"anyOf": [{"properties": {"b": {}}}]}):
+            self.assertEqual(self._every_split(text, fn(properties=a, **more)), [{"a": "1", "b": 2}], more)
         # a call left open after a value: a new call's head ends it, with or without one closing tag before it
         for gap in ("", "</tool_call>\n", "</function>\n"):
             text = "<tool_call>\n<function=write>\n<parameter=path>\na\n</parameter>\n" + gap + _call("write", path="b")
@@ -427,6 +429,72 @@ class ToolCallStreamTests(_HttpCase):
         self.assertEqual((finish, content), ("tool_calls", ""))
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"content": doc})
         self.assertEqual(calls[0]["function"], whole["message"]["tool_calls"][0]["function"])
+
+    def _three_apis(self, http_, tools=WRITE):
+        """the calls, as (name, arguments' JSON text), of the same reply on each API, not streamed and streamed"""
+        fn = tools[0]["function"]
+        chat = {"messages": [{"role": "user", "content": "go"}], "max_tokens": 900}
+        out = []
+        for path, body in (("/v1/chat/completions", {**chat, "tools": tools}),
+                           ("/v1/messages", {**chat, "tools": [{"name": fn["name"], "input_schema": fn["parameters"]}]}),
+                           ("/v1/responses", {"input": "go", "tools": [{"type": "function", **fn}]})):
+            status, data = _post(http_.port, path, body)
+            self.assertEqual(status, 200, data)
+            o = json.loads(data)
+            ev = [json.loads(ln[6:]) for ln in _post(http_.port, path, {**body, "stream": True})[1].decode().split("\n")
+                  if ln.startswith("data: {")]
+            if path == "/v1/chat/completions":
+                sent, _ = _accumulate([t for e in ev for c in e["choices"] for t in c["delta"].get("tool_calls") or []])
+                out += [[(c["function"]["name"], c["function"]["arguments"]) for c in calls]
+                        for calls in (o["choices"][0]["message"].get("tool_calls") or [], sent)]
+            elif path == "/v1/messages":
+                out.append([(b["name"], json.dumps(b["input"], ensure_ascii=False)) for b in o["content"] if b["type"] == "tool_use"])
+                sent = {e["index"]: [e["content_block"]["name"], ""] for e in ev if e["type"] == "content_block_start"
+                        and e["content_block"]["type"] == "tool_use"}
+                for e in ev:
+                    if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta":
+                        sent[e["index"]][1] += e["delta"]["partial_json"]
+                out.append([tuple(c) for c in sent.values()])
+            else:
+                pieces = {}
+                for e in ev:
+                    if e["type"] == "response.function_call_arguments.delta":
+                        pieces[e["item_id"]] = pieces.get(e["item_id"], "") + e["delta"]
+                last = [i for i in ev[-1]["response"]["output"] if i["type"] == "function_call"]
+                self.assertEqual([pieces[i["id"]] for i in last], [i["arguments"] for i in last])
+                out += [[(i["name"], i["arguments"]) for i in items if i["type"] == "function_call"] for items in (o["output"], last)]
+        return out
+
+    def test_a_parameter_the_schema_does_not_list_is_an_argument_of_its_own(self) -> None:
+        """on each API, streamed or not, however the reply's text is cut into two pieces"""
+        srv, http_ = self.serve(_ScriptEngine([]))
+        text, want = _call("write", path="p", why="w"), [("write", '{"path": "p", "why": "w"}')]
+        for i in range(1, len(text)):
+            srv.eng = _ScriptEngine([text[:i], text[i:]])
+            self.assertEqual(self._three_apis(http_), [want] * 6, i)
+
+    def test_tool_call_tags_inside_an_argument_are_logged(self) -> None:
+        """two <function=NAME> blocks in one call, a doubled </parameter>: the tags are the value's text, and the console
+        names the argument, without its text"""
+        two = _call("write", content="SECRET").replace("\n</tool_call>", "\n<function=write>\n<parameter=content>\nb\n</parameter>\n"
+                                                                       "</function>\n</tool_call>")
+        for text, content in ((two, "SECRET\n</parameter>\n</function>\n<function=write>\n<parameter=content>\nb"),
+                              (two.replace("</function>\n<f", "<f"),
+                               "SECRET\n</parameter>\n<function=write>\n<parameter=content>\nb"),
+                              (_call("write", content="SECRET\n</parameter>"), "SECRET\n</parameter>"),
+                              (_call("write", content="SECRET</parameter><parameter=>"), "SECRET</parameter><parameter=>"),
+                              # (quoted with other text behind it, or in a value read as JSON: nothing to say)
+                              (_call("write", content="SECRET </parameter> b"), None), (_call("write", content="SECRET"), None),
+                              (_call("write", opts={"a": "SECRET</parameter><function=b>"}), None)):
+            lines, (_, http_) = [], self.serve(_ScriptEngine(_pieces(text)))
+            with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+                got = self._three_apis(http_)
+            self.assertEqual(got, [got[0]] * 6, text)
+            odd = [ln for ln in lines if "tool-call tags inside 1 returned argument (write.content)" in ln]
+            self.assertEqual((len(odd), len(lines)), (6, 6) if content else (0, 0), (text, lines))
+            self.assertNotIn("SECRET", "".join(lines))
+            if content:
+                self.assertEqual(json.loads(got[0][0][1]), {"content": content})
 
     def test_a_call_to_a_function_not_offered_reaches_the_client(self) -> None:
         """on each API, streamed or not: a tool call by its name, finish as for any other; cut or left open, its text"""
