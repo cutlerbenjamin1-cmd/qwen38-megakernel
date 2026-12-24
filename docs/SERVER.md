@@ -674,14 +674,20 @@ a free slot) sends nothing until its prompt starts.
 
 Tool calls are parsed as the model writes them:
 
-- A parameter's value runs to its `</parameter>`, so it may hold any text, tool-call markup included (a file that
-  contains it, as llama.cpp's parser reads it). A call counts only with both closing tags (`</function>`,
-  `</tool_call>`): one cut by `max_tokens` or a stop string, or left open at the end of the reply, is returned as text
-  at the end of `content`. Complete calls before it are still returned; `finish_reason` is "length" after `max_tokens`,
-  and also when the reply has complete calls and a call that was started (its function name written) and never
-  completed, however the reply ended (the end of generation or a stop string inside it, or a new `<tool_call>` before
-  its closing tags), so a client that runs the complete calls sees that the reply is cut (Anthropic `max_tokens`,
-  Responses `incomplete`); else "tool_calls" after complete calls and "stop" without them.
+- A parameter's value ends at a `</parameter>` that more of its call follows: `</function>`, or `<parameter=NAME>` with a
+  NAME of the function's schema (any NAME when the schema lists no parameters or may take others:
+  `additionalProperties`, `patternProperties`, `$ref`, `allOf`, `anyOf`, `oneOf`), whitespace allowed between. Any other
+  `</parameter>` is the value's text, so a file that contains tool-call markup arrives whole. The format has no escape:
+  a value that holds `</parameter>` right before one of those still ends there. A new call's head (`<tool_call>` and the
+  `<function=NAME>` of an offered function) after a `</parameter>` ends the value too, and leaves its call open. A
+  parameter given twice keeps its last value.
+- A call counts only with both closing tags (`</function>`, `</tool_call>`): one cut by `max_tokens` or a stop string,
+  or left open at the end of the reply, is returned as text at the end of `content`. Complete calls before it are still
+  returned; `finish_reason` is "length" after `max_tokens`, and also when the reply has complete calls and a call that
+  was started (its function name written) and never completed, however the reply ended (the end of generation or a stop
+  string inside it, or a new `<tool_call>` before its closing tags), so a client that runs the complete calls sees that
+  the reply is cut (Anthropic `max_tokens`, Responses `incomplete`); else "tool_calls" after complete calls and "stop"
+  without them.
 - A parameter's value is typed by the JSON types its schema allows, as llama.cpp's qwen3-coder parser types it
   (`type`, a type list, `anyOf` / `oneOf`, `allOf`, `enum`, `const`, a `$ref` into the tool's `parameters`; a parameter
   without a schema, or one llama.cpp cannot read: any type): only a string, the text (an `Optional[str]` value `1234`

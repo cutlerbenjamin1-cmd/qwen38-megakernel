@@ -44,7 +44,8 @@ def _accumulate(deltas):
 
 
 class ToolCallParserTests(unittest.TestCase):
-    """a value runs to its </parameter>; the incremental parser's decisions do not depend on the pieces"""
+    """a value runs to the </parameter> its call goes on after; the incremental parser's decisions do not depend on the
+    pieces"""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -79,12 +80,88 @@ class ToolCallParserTests(unittest.TestCase):
         self.assertEqual(args("<tool_call>\n<function=free>\n</function>\n</tool_call>", []), [{}])
 
     def _events(self, text, tools, n):
+        return self._fed(_pieces(text, n), tools)
+
+    def _fed(self, pieces, tools):
         p = self.mk.ToolCallParser(tools, events=True)
         evs = []
-        for piece in _pieces(text, n):
+        for piece in pieces:
             evs += p.feed(piece)
         evs += p.feed("", final=True)
         return p, evs
+
+    def _every_split(self, text, tools=WRITE, twice=False):
+        """the arguments of text's calls, None for a call the stream starts that never completes: the same non-streamed,
+        in pieces of 1 to 8 characters and in two pieces cut anywhere, the streamed fragments as well (twice: a call has a
+        parameter twice, so its fragments hold both values and only what a JSON parser reads is the same)"""
+        whole = self.mk.ToolCallParser(tools)
+        whole.feed(text, final=True)
+        want = [c["function"] for c in whole.calls]
+        first = None
+        for pieces in [_pieces(text, n) for n in range(1, 9)] + [[text[:i], text[i:]] for i in range(len(text) + 1)]:
+            p, evs = self._fed(pieces, tools)
+            self.assertEqual(([c["function"] for c in p.calls], p.unparsed(), p.stray(), p.broken),
+                             (want, whole.unparsed(), whole.stray(), whole.broken), (text, pieces))
+            sent = [[ev[2], ""] for ev in evs if ev[0] == "start"]
+            for ev in evs:
+                if ev[0] == "args":
+                    sent[ev[1]][1] += ev[2]
+            done = {c["id"]: c["function"]["arguments"] for c in p.calls}
+            for cid, frags in sent:
+                if cid in done:
+                    same = json.loads if twice else str
+                    self.assertEqual(same(frags), same(done[cid]), (text, pieces))
+                else:
+                    with self.assertRaises(ValueError):
+                        json.loads(frags)
+            got = [(cid in done, frags) for cid, frags in sent]
+            first = first or got
+            self.assertEqual(got, first, (text, pieces))
+        return [json.loads(frags) if ok else None for ok, frags in first or []]
+
+    def test_a_value_may_hold_its_own_closing_tag(self) -> None:
+        # (a file that holds the tag arrives whole: the tag ends the value only where the call goes on after it)
+        code = "k = t.find(\"</parameter>\", at)\nif k < 0:\n    return None\n"
+        for doc in (code, "</parameter>", "\n</parameter>\n\ntext", "a\n</parameter>\n</parameter>\nb", "x</parameter>",
+                    "<p>\n<parameter key=\"a\">1</parameter>\n<parameter key=\"b\">2</parameter>\n</p>",
+                    "a </function> b </function>\n</tool_call> c", "</parameter>\n<function=write>", "</parameter>\n</tool_call> c",
+                    "</parameter>\n<tool_call> c", "</parameter>\n<tool_call>\n<function=other>\n",
+                    # (what follows looks like a parameter, which the function does not have)
+                    "one\n</parameter>\n<parameter=colour>\nred", "one</parameter><parameter=pat>", "one</parameter><parameter=>",
+                    "one\n</parameter>\n<parameter=path\n>"):
+            self.assertEqual(self._every_split(_call("write", path="p", content=doc, mode=3)), [{"path": "p", "content": doc, "mode": 3}])
+            self.assertEqual(self._every_split(_call("write", content=doc) + "\n" + _call("write", path="q")),
+                             [{"content": doc}, {"path": "q"}])
+        # (a value of another type: its JSON holds the tag in a string)
+        self.assertEqual(self._every_split(_call("write", opts={"a": "x</parameter>\ny", "b": [1]}, path="p")),
+                         [{"opts": {"a": "x</parameter>\ny", "b": [1]}, "path": "p"}])
+
+    def test_what_ends_a_value(self) -> None:
+        # a parameter given twice: both are parameters, the last one wins
+        text = _call("write", path="a", content="1").replace("</function>", "<parameter=path>\nb\n</parameter>\n</function>")
+        self.assertEqual(self._every_split(text, twice=True), [{"path": "b", "content": "1"}])
+        # text that is the call's own markup cannot be told from it: a parameter of the function, the closing tags
+        self.assertEqual(self._every_split(_call("write", path="p", content="a\n</parameter>\n<parameter=path>\nq"), twice=True),
+                         [{"path": "q", "content": "a"}])
+        self.assertEqual(self._every_split(_call("write", content="a\n</parameter>\n</function>\n</tool_call>\nb")), [{"content": "a"}])
+        # a function without listed parameters, or with a schema that may take others: any name is a parameter
+        text = _call("f", a="1", b="2")
+        fn = lambda **params: [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", **params}}}]
+        a = {"a": {"type": "string"}}
+        for tools in ([], fn(), fn(properties={}), fn(properties=a, additionalProperties={"type": "string"}),
+                      fn(properties=a, additionalProperties={}), fn(properties=a, patternProperties={"^b": {}}),
+                      fn(properties=a, anyOf=[{"properties": {"b": {}}}])):
+            self.assertEqual([set(c) for c in self._every_split(text, tools)], [{"a", "b"}], tools)
+        for tools in (fn(properties=a), fn(properties=a, additionalProperties=False)):
+            self.assertEqual(self._every_split(text, tools), [{"a": "1\n</parameter>\n<parameter=b>\n2"}], tools)
+        # a call left open after a value: a new call's head ends it, with or without a </tool_call> before it
+        for gap in ("", "</tool_call>\n"):
+            text = "<tool_call>\n<function=write>\n<parameter=path>\na\n</parameter>\n" + gap + _call("write", path="b")
+            self.assertEqual(self._every_split(text), [None, {"path": "b"}])
+        # cut after a value's tag: the value ends there, the call is left open
+        for tail in ("", "\n", "\n</func", "\n<parameter=con", "\n</function>", "\n</function>\n</tool"):
+            p, evs = self._events("<tool_call>\n<function=write>\n<parameter=path>\na\n</parameter>" + tail, WRITE, 3)
+            self.assertEqual((p.calls, "".join(ev[2] for ev in evs if ev[0] == "args"), p.broken), ([], '{"path": "a"', 1), tail)
 
     def test_pieces_do_not_matter_and_fragments_add_up(self) -> None:
         texts = [_call("write", path="a\\b \"q\" é", content="x\ny\n" * 5, mode=3) + "\n\n" + _call("free"),
@@ -129,7 +206,10 @@ class ToolCallParserTests(unittest.TestCase):
         value = took("<tool_call>\n<function=write>\n<parameter=content>\n" + "v" * n)  # (read once, as it comes)
         for text in ("<tool_call>\n<function=" + "x" * n, "<tool_call>" + "\n" * n,
                      "<tool_call>\n<function=write>\n</function>" + " " * n,
-                     "<tool_call>\n<function=write>\n<parameter=" + "y" * n):
+                     "<tool_call>\n<function=write>\n<parameter=" + "y" * n,
+                     "<tool_call>\n<function=write>\n<parameter=content>\n</parameter>" + "\n" * n,
+                     "<tool_call>\n<function=write>\n<parameter=content>\n</parameter><parameter=" + "y" * n,
+                     "<tool_call>\n<function=write>\n<parameter=content>\n" + "</parameter>" * (n // 12)):
             self.assertLess(took(text), 4 * value + 0.05, text[:40])
 
     def test_strings_stream_typed_values_come_whole(self) -> None:
@@ -256,7 +336,7 @@ class ToolCallStreamTests(_HttpCase):
         self.assertEqual(calls[0]["function"]["arguments"], '{"path": "abc')
 
     def test_markup_inside_a_value_streams_too(self) -> None:
-        doc = "a <tool_call> b </function> c"
+        doc = "a <tool_call> b </function> c\n</parameter>\nd <parameter=x> </parameter> e"
         whole, _, tcs, content, finish = self._openai(_pieces(_call("write", content=doc)), {})
         calls, _ = _accumulate(tcs)
         self.assertEqual((finish, content), ("tool_calls", ""))

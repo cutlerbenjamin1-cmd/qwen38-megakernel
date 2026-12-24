@@ -185,9 +185,14 @@ def normalize_messages(messages, media=None, notes=None, marker=MEDIA_MARKER):
 
 
 # Qwen's XML tool calls: <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>.
-# A call counts only with both closing tags: one cut by max_tokens (or left open) is not a call. A value runs to the next
-# </parameter> (as llama.cpp's parser reads it), so it may contain any other markup, <tool_call> included.
+# A call counts only with both closing tags: one cut by max_tokens (or left open) is not a call. A value runs to the first
+# </parameter> that more of the call follows (ToolCallParser._ends), so it may hold any other markup, <tool_call> and
+# </parameter> included.
 TOOL_OPEN = "<tool_call>"
+VALUE_END = "</parameter>"
+# what may follow, after blanks, a </parameter> that ends its value (""), and the tags there that do not decide it yet
+AFTER_VALUE = {"": ("</function>", "<parameter=", "</tool_call>", TOOL_OPEN), "</tool_call>": (TOOL_OPEN,),
+               TOOL_OPEN: ("<function=",)}
 # the tags around a call, read a piece at a time (ToolCallParser): <tool_call>\s*<function=NAME>, <parameter=NAME>,
 # </function>\s*</tool_call>, NAME one or more characters up to the first > (a newline first: not a tag)
 NAME_END_RE = re.compile(r"[>\n]")
@@ -332,13 +337,17 @@ class ToolCallParser:
     how the text is split into pieces: a tag that may still be completing waits for more text."""
 
     def __init__(self, tools, events=False, one=False):
-        self.schemas = {}  # a tool's (parameter schemas, its parameters schema: the root of their $refs)
+        # a tool's (parameter schemas, its parameters schema: the root of their $refs, whether its parameters are the
+        # listed ones only: it lists some, and no other keyword of its schema may name more)
+        self.schemas = {}
         for t in tools or []:
             fn = t.get("function", t) if isinstance(t, dict) else {}
             params = fn.get("parameters") if isinstance(fn, dict) else None
             props = params.get("properties") if isinstance(params, dict) else None
-            self.schemas[fn.get("name") if isinstance(fn, dict) else None] = (props if isinstance(props, dict) else {},
-                                                                              params)
+            props = props if isinstance(props, dict) else {}
+            closed = bool(props) and params.get("additionalProperties", False) is False and not any(
+                k in params for k in ("patternProperties", "$ref", "allOf", "anyOf", "oneOf"))
+            self.schemas[fn.get("name") if isinstance(fn, dict) else None] = props, params, closed
         self.types = {}  # (tool, parameter): its types (schema_types), read when a call first has the parameter
         self.events, self.one = events, one
         self.text, self.pos, self.state = "", 0, "seek"
@@ -355,6 +364,9 @@ class ToolCallParser:
         # <tool_call> (head), (the end of the blanks after it so far, the end of the function name so far or 0); in a
         # call (between), (where the tag starts, the tag, the end of its name or of the blanks after it so far)
         self.head = self.wait = None
+        # at a </parameter> whose following text is still to decide whether it ends the value: (the last tag read after
+        # it, "" for none, where that tag ends, how far the text was read)
+        self.after = None
 
     def feed(self, text, final=False):
         """the stream events of text (all of them by the final call)"""
@@ -480,7 +492,7 @@ class ToolCallParser:
         key = t[j + 11:e.start()].strip()
         types = self.types.get((c["name"], key))
         if types is None:
-            props, root = self.schemas.get(c["name"], ({}, None))
+            props, root, _ = self.schemas.get(c["name"], ({}, None, False))
             types = self.types[c["name"], key] = schema_types(props[key], root) if key in props else T_ANY
         # kind: string (streamed as it comes), json (whole at its end), None (string or json: decided by the value)
         kind = "json" if not types & T_STRING else "string" if types == T_STRING else None
@@ -503,9 +515,36 @@ class ToolCallParser:
                 return False, None
         return True, v
 
+    def _ends(self):
+        """whether the </parameter> at hand (self.after) ends its value. True: </function>, a <parameter=NAME> of the
+        function's schema, or a new call's head follows it (that one leaves this call open: _between drops it). False:
+        anything else does, the tag is the value's text. None: the text so far may still become one of those"""
+        t, (tag, start, j) = self.text, self.after
+        while tag in AFTER_VALUE:
+            j = SPACE_RE.match(t, j).end()
+            new = next((x for x in AFTER_VALUE[tag] if t.startswith(x, j)), None)
+            if new is None:
+                self.after = tag, start, j
+                return None if len(t) - j < 12 and any(x.startswith(t[j:]) for x in AFTER_VALUE[tag]) else False
+            tag, start = new, j + len(new)
+            j = start
+        if tag == "</function>":
+            return True
+        e = NAME_END_RE.search(t, j)
+        if e is None:
+            self.after = tag, start, len(t)
+            return None
+        name = t[start:e.start()].strip()
+        if e.group() != ">" or e.start() == start:
+            return False
+        if tag == "<function=":
+            return not self.schemas or name in self.schemas
+        props, _, closed = self.schemas.get(self.cur["name"], ({}, None, False))
+        return name in props or not closed
+
     def _value(self, final, out):
         t, c = self.text, self.cur
-        k = t.find("</parameter>", c["vscan"])
+        k = t.find(VALUE_END, c["vscan"])
         if k < 0:
             if final:  # (a stream gets the string's text to the end, the call stays incomplete)
                 self._send_value(len(t), False, out)
@@ -513,9 +552,22 @@ class ToolCallParser:
             c["vscan"] = max(c["vstart"], len(t) - 11)
             self._send_value(max(c["vstart"], len(t) - 12), False, out)  # (a newline and the closing tag may follow)
             return False
+        after = k + len(VALUE_END)
+        if self.after is None:
+            self.after = "", after, after
+        ends = self._ends()
         end = k - 1 if k > c["vstart"] and t[k - 1] == "\n" else k
+        if ends is None and not final:
+            c["vscan"] = k
+            self._send_value(end, False, out)
+            return False
+        self.after = None
+        if ends is False:
+            c["vscan"] = after
+            return True
+        # (undecided at the end of the text: the reply was cut after the value, which ends here; the call stays open)
         self._send_value(end, True, out)
-        self.pos, self.state = k + len("</parameter>"), "between"
+        self.pos, self.state = after, "between"
         return True
 
     def _send_value(self, upto, done, out):
