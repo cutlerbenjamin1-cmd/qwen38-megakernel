@@ -405,6 +405,7 @@ struct MKEngine::Impl {
     size_t wbytes = 0;
     bool profiling = false;
     bool prof_seq = false; // MK_PROFILE_SEQ (with MK_PROFILE, read with it)
+    long prof_dump_at = 0, prof_dump_n = 1; // MK_PROF_DUMP, MK_PROF_DUMP_N (the same: a bad value refuses the load)
     std::vector<double> ph_ns = std::vector<double>(PH_COUNT, 0.0);
     std::vector<long> ph_n = std::vector<long>(PH_COUNT, 0);
     double launch_ns = 0;

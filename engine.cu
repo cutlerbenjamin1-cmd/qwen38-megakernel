@@ -541,10 +541,8 @@ static long g_sub_n[MAXD + 1][PH_COUNT];
 void MKEngine::Impl::prof_collect(int T) {
     std::vector<unsigned long long> pr(4096 + 1024 * 128);
     CK(cudaMemcpy(pr.data(), hb.prof, pr.size() * 8, cudaMemcpyDeviceToHost));
-    static const long dump_at = (long) mkenv::env_ll("MK_PROF_DUMP", 0, LONG_MIN, LONG_MAX);
-    static const long dump_n = std::max(1L, (long) mkenv::env_ll("MK_PROF_DUMP_N", 1, LONG_MIN, LONG_MAX));
-    if (dump_at > 0 && launches_seen >= dump_at && launches_seen < dump_at + dump_n)
-        prof_dump(pr, launches_seen, T, nsm, dump_n > 1);
+    if (prof_dump_at > 0 && launches_seen >= prof_dump_at && launches_seen - prof_dump_at < prof_dump_n)
+        prof_dump(pr, launches_seen, T, nsm, prof_dump_n > 1);
     unsigned long long prev = pr[0] >> 8;
     const int B = T > 0 && cp_k > 0 ? T + MAXD + 1 : T; // (a lookup cycle's tables)
     int nbar = 0; // (stamps in pr[0, 2048), each one's fill mark 2048 further on: prof_dump's layout)
