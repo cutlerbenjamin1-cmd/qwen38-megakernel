@@ -1,0 +1,313 @@
+"""The decode steps' error paths without a GPU, cut out of the sources into a small library (a C++ compiler on PATH) around the
+Impl members they use. A host failure after a launch (no memory for the sequence or a draft list) is an MKCudaError, so the
+C API resets the sequence and a batched step fails every slot it ran on, the ones whose turn did not come too (engine_impl.h's
+after_launch and lanes_call, the ends of step_live and lanes_step). MKEngine::slot_begin refuses a prompt that does not fit, or
+bad sampling values, before anything of the slot changes. A slot call that fails on a device which refuses new calls too
+ends the process with code 4 (sticky_check)."""
+import ctypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cxx_probe import EXPORT, NO_CXX, compiler, unload  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+
+TU = EXPORT + r'''
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+constexpr int MAXD = 8;
+struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct MKStats { long long cycles = 0, drafted = 0, accepted = 0; };
+struct Ctl { int n = 0, dn_c = 0, n_out = 0, out[MAXD] = {}, n_acc = 0, nd_prod = 0; };
+typedef int cudaError_t;
+enum { cudaSuccess = 0, cudaErrorNotReady = 600 };
+static int dev_errs = 0, busy = 0, queries = 0; // (the next calls' errors; the stream has work left; cudaStreamQuery calls)
+static cudaError_t last_err = 0;
+static cudaError_t cudaStreamQuery(int) {
+    queries++;
+    if (dev_errs > 0) return dev_errs--, last_err = 999;
+    return last_err = busy ? cudaErrorNotReady : cudaSuccess;
+}
+static cudaError_t cudaGetLastError() {
+    const cudaError_t e = last_err;
+    last_err = 0;
+    return e;
+}
+static const char * cudaGetErrorString(cudaError_t) { return "unknown"; }
+struct Exit { int code; };
+[[noreturn]] static void mkt_exit(int code) { throw Exit{code}; }
+static void check_ids(const std::vector<int> &, size_t) {}
+struct MKEngine {
+    struct Impl {
+        struct Lane {
+            std::vector<int> seq, prompt, pend;
+            Ctl hctl{};
+            Ctl eg{};
+            Ctl * ctl_eg_host = nullptr;
+            int nd_avail = 0, ndraft = 0, last_acc = 0, dv_n = 0, first = -1;
+            bool all_acc = false, dead = false;
+            std::string dead_why;
+            MKStats stats;
+        };
+        struct CkSlot { int pos = -1; };
+        std::vector<Lane> lanes;
+        std::vector<CkSlot> ck;
+        std::vector<int> seq;
+        Ctl hctl{};
+        int ctx = 100, slot_depth = 0, cp_k = 0, nd_avail = 0, last_acc = 0, dv_n = 0;
+        bool exact = true, all_acc = false, stale_replay = false;
+        float temp = 0.f;
+        struct { int cmin = 0, cmiss = 0, cmax = 0; } pol;
+        struct { void backoff(int, int, int, int, int) {} } cix;
+        int fail_at = 0, adds = 0; // (dv_add's call that has no memory)
+        void dv_add(const int *, size_t) {
+            if (++adds == fail_at) throw std::bad_alloc();
+        }
+        void dv_lane_add(Lane &, const int * t, size_t n) { dv_add(t, n); }
+        void ctl_fetch(Ctl & c) { c = next; }
+        Ctl next{};
+        void lane_in(int k) {
+            if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot");
+        }
+        void lane_out_nothrow() noexcept {}
+        void lane_dead(int k, const std::string & why);
+        void sticky_check();
+@CALL@
+@AFTER@
+        // the end of step_live (a launch of T rows that asked for nd drafts has run) and of lanes_step (lanes ks)
+        void step_end(std::vector<int> & out, int T, int nd) {
+            Ctl & c = hctl;
+@SOLO@);
+        }
+        std::vector<std::vector<int>> lanes_end(const std::vector<int> & ks) {
+            const int nl = (int) ks.size();
+            std::vector<std::vector<int>> out(nl);
+            const std::vector<int> li(nl, 0), nd(nl, 3), Ti(nl, 4);
+@BATCH@);
+            return out;
+        }
+    };
+    Impl * p_;
+    int slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p, unsigned long long seed,
+                   int share_len, bool pin);
+    void set_sampling(float temp, float, int top_k, float, unsigned long long) {
+        if (temp > 0.f && top_k <= 0) throw std::runtime_error("sampling needs 1 <= top_k");
+        p_->temp = temp;
+    }
+    void reset() { p_->seq.clear(), p_->hctl = Ctl{}; }
+    void truncate(int len) { p_->seq.resize(len); }
+    bool rewind_to(int pos) { return truncate(pos), true; }
+};
+@DEAD@
+@STICKY@
+@GUARD@
+@BEGIN@
+static MKEngine::Impl I;
+static MKEngine E{&I};
+static std::string msg;
+// f's end: 0 returned, 1 std::runtime_error, 2 MKCudaError, 3 std::bad_alloc, 100 + the exit code
+template <class F> static int run(F f) {
+    try {
+        f();
+        return 0;
+    } catch (const Exit & e) {
+        return 100 + e.code;
+    } catch (const MKCudaError & e) {
+        return msg = e.what(), 2;
+    } catch (const std::bad_alloc &) {
+        return 3;
+    } catch (const std::runtime_error & e) {
+        return msg = e.what(), 1;
+    }
+}
+EXPORT const char * mkt_msg() { return msg.c_str(); }
+// n lanes after their prompts (10 tokens, committed to 10, the first token still to be emitted), 3 tokens queued on each
+EXPORT void mkt_open(int n) {
+    I = MKEngine::Impl{};
+    I.lanes.resize(n);
+    for (auto & l : I.lanes) {
+        l.seq.assign(11, 5), l.prompt.assign(10, 5), l.pend.assign(3, 6), l.first = 42;
+        l.hctl.n = l.hctl.dn_c = 10;
+        l.eg = l.hctl;
+        l.eg.n = 12, l.eg.n_out = 2, l.eg.out[0] = 7, l.eg.out[1] = 8, l.eg.n_acc = 1, l.eg.nd_prod = 3;
+        l.ctl_eg_host = &l.eg;
+    }
+    dev_errs = busy = queries = last_err = 0;
+}
+// the end of a step (solo; lanes: a batched one of the n lanes) whose dv_add number fail_at has no memory (0: none)
+EXPORT int mkt_solo(int fail_at) {
+    I.fail_at = fail_at, I.adds = 0;
+    I.next = Ctl{}, I.next.n_out = 1;
+    std::vector<int> out;
+    return run([&] { I.step_end(out, 4, 3); });
+}
+EXPORT int mkt_batch(int n, int fail_at) {
+    I.fail_at = fail_at, I.adds = 0;
+    std::vector<int> ks;
+    for (int k = 0; k < n; k++) ks.push_back(k);
+    return run([&] { I.lanes_call(ks, [&] { I.lanes_end(ks); }); });
+}
+EXPORT int mkt_call(int cuda, int errs, int stream_busy) { // a slot call that throws, on a device whose next errs calls fail
+    dev_errs = errs, busy = stream_busy, queries = 0;
+    return run([&] {
+        I.lanes_call({0}, [&] {
+            if (cuda) throw MKCudaError("the call");
+            throw std::runtime_error("the call");
+        });
+    });
+}
+EXPORT int mkt_queries() { return queries; }
+EXPORT int mkt_last_err() { return last_err; }
+EXPORT int mkt_begin(int slot, int n, float temp, int top_k) {
+    I.seq = slot < (int) I.lanes.size() ? I.lanes[slot].seq : std::vector<int>();
+    return run([&] { E.slot_begin(slot, std::vector<int>(n, 5), temp, 1.f, top_k, 0.f, 0, 0, false); });
+}
+// lane k: 0 dead, 1 its first token, 2 queued tokens, 3 sequence length, 4 hctl.n, 5 the sampling temperature (x 100)
+EXPORT int mkt_lane(int k, int what) {
+    const auto & l = I.lanes[k];
+    const int v[] = {l.dead, l.first, (int) l.pend.size(), (int) l.seq.size(), l.hctl.n, (int) (I.temp * 100)};
+    return v[what];
+}
+'''
+
+
+def _src(path):
+    return (ROOT / path).read_text(encoding="utf-8")
+
+
+def _cut(path, head, start=0):
+    """the definition (or block) starting at the line `head` begins in ROOT / path, through its body's closing brace"""
+    src = _src(path)
+    i = src.find("\n" + head, start)
+    if i < 0:
+        raise LookupError(f"{path}: {head!r} not found: the source changed, update tests/test_step_errors.py")
+    j, depth = src.index("{", i), 0
+    for k in range(j, len(src)):
+        depth += {"{": 1, "}": -1}.get(src[k], 0)
+        if depth == 0:
+            return src[i + 1:k + 1]
+    raise LookupError(f"{path}: {head!r}: no closing brace")
+
+
+def _macro(path, head):
+    m = re.search(r"^" + re.escape(head) + r"(?:.*\\\n)*.*$", _src(path), re.M)
+    if not m:
+        raise LookupError(f"{path}: {head!r} not found: the source changed, update tests/test_step_errors.py")
+    return m.group(0)
+
+
+def _after(path, func):
+    """the after_launch call at the end of func: `    after_launch([&] { ... }` without its closing parenthesis"""
+    src = _src(path)
+    i = src.index("\n" + func)
+    if src.count("\n    after_launch([&] {", i, src.index("\n}\n", i)) != 1:
+        raise LookupError(f"{path}: {func!r} has not one after_launch: update tests/test_step_errors.py")
+    return _cut(path, "    after_launch([&] {", i)
+
+
+def _tu():
+    cuts = {
+        "@CALL@": _cut("engine_impl.h", "    template <class F> void lanes_call("),
+        "@AFTER@": _cut("engine_impl.h", "    template <class F> static void after_launch("),
+        "@SOLO@": _after("engine.cu", "int MKEngine::Impl::step_live("),
+        "@BATCH@": _after("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step("),
+        "@DEAD@": _cut("lanes.cu", "void MKEngine::Impl::lane_dead("),
+        # (noexcept in the engine: the stand-in for the process's end is an exception)
+        "@STICKY@": "#define _exit mkt_exit\n" + _cut("lanes.cu", "void MKEngine::Impl::sticky_check() ").replace(" noexcept {", " {", 1),
+        "@GUARD@": _macro("lanes.cu", "#define MK_LANE_OUT()"),
+        "@BEGIN@": _cut("lanes.cu", "int MKEngine::slot_begin("),
+    }
+    t = TU
+    for k, v in cuts.items():
+        t = t.replace(k, v)
+    return t
+
+
+RUNTIME, CUDA, BAD_ALLOC, EXIT4 = 1, 2, 3, 104
+
+
+class StepErrors(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dir = tempfile.mkdtemp(prefix="mk-steperr-")
+        cls.addClassCleanup(shutil.rmtree, cls.dir, True)
+        cmd = compiler(cls.dir)
+        if cmd is None:
+            raise unittest.SkipTest(NO_CXX)
+        src = Path(cls.dir, "steperr.cpp")
+        src.write_text(_tu(), encoding="utf-8")
+        lib = Path(cls.dir, "steperr.dll" if os.name == "nt" else "steperr.so")
+        r = subprocess.run(cmd(src.name, lib.name), cwd=cls.dir, capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            raise RuntimeError(f"{' '.join(cmd(src.name, lib.name))} failed:\n{r.stdout}{r.stderr}")
+        cls.L = ctypes.CDLL(str(lib))
+        cls.addClassCleanup(unload, cls.L)
+        cls.L.mkt_msg.restype = ctypes.c_char_p
+        cls.L.mkt_begin.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int]
+
+    def lane(self, k):
+        return dict(zip(("dead", "first", "pend", "seq", "n", "temp"), (self.L.mkt_lane(k, w) for w in range(6))))
+
+    # ---- after a launch ----
+    def test_no_host_memory_after_a_launch_is_reported_as_a_failed_device_call(self):
+        self.L.mkt_open(1)
+        self.assertEqual(self.L.mkt_solo(0), 0)
+        self.assertEqual(self.L.mkt_solo(1), CUDA)
+        self.assertIn("needs a reset", self.L.mkt_msg().decode())
+
+    def test_a_batched_step_that_fails_part_way_fails_every_slot(self):
+        self.L.mkt_open(3)
+        self.assertEqual(self.L.mkt_batch(3, 0), 0)
+        self.assertEqual([self.lane(k)["dead"] for k in range(3)], [0, 0, 0])
+        self.assertEqual([self.lane(k)["seq"] for k in range(3)], [13, 13, 13])
+        for at in (1, 2, 3):
+            self.L.mkt_open(3)
+            self.assertEqual(self.L.mkt_batch(3, at), CUDA)
+            self.assertEqual([self.lane(k)["dead"] for k in range(3)], [1, 1, 1], f"no memory at slot {at - 1}")
+
+    # ---- slot_begin ----
+    def test_a_refused_prompt_leaves_the_slot_as_it_was(self):
+        for n, temp, top_k, what in ((93, 0.0, 0, "exceeds the slot's context"), (20, 0.5, 0, "top_k"), (93, 0.5, 0, "exceeds")):
+            self.L.mkt_open(2)
+            before = self.lane(1)
+            self.assertEqual(self.L.mkt_begin(1, n, temp, top_k), RUNTIME)
+            self.assertIn(what, self.L.mkt_msg().decode())
+            self.assertEqual(self.lane(1), before)
+        self.L.mkt_open(2)
+        self.assertEqual(self.L.mkt_begin(1, 92, 0.5, 4), 0)  # (the longest prompt that fits)
+        self.assertEqual(self.lane(1), {"dead": 0, "first": -1, "pend": 92 - 9, "seq": 11, "n": 10, "temp": 50})
+
+    # ---- sticky_check ----
+    def test_a_device_that_refuses_every_call_ends_the_process(self):
+        self.L.mkt_open(1)
+        self.assertEqual(self.L.mkt_call(1, 1000, 0), EXIT4)
+
+    def test_a_device_that_works_keeps_the_process(self):
+        for errs, busy, queries in ((0, 0, 1), (0, 1, 1), (1, 0, 2), (1, 1, 2)):  # (errs 1: a late error of the failed call)
+            self.L.mkt_open(1)
+            self.assertEqual(self.L.mkt_call(1, errs, busy), CUDA)
+            self.assertEqual(self.L.mkt_queries(), queries)
+            self.assertEqual(self.L.mkt_last_err(), 0)
+            self.assertEqual(self.lane(0)["dead"], 1)
+        self.L.mkt_open(1)
+        self.assertEqual(self.L.mkt_call(0, 1000, 0), RUNTIME)  # (a refusal: no device call)
+        self.assertEqual((self.L.mkt_queries(), self.lane(0)["dead"]), (0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -98,8 +98,8 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
     const int n0 = (int) dv_ids.size();
     for (size_t i = 0; i < n && (int) dv_ids.size() < dv_base + DV_EXTRA - 1; i++)
         if (!dv_in[toks[i]]) {
-            dv_in[toks[i]] = 1;
             dv_ids.push_back(toks[i]);
+            dv_in[toks[i]] = 1; // (after what can throw: dv_truncate clears the marks of listed ids only)
         }
     if ((int) dv_ids.size() == n0) {
         if (pad) dv_ids.push_back(dv_ids.back()); // (nothing new: the pad stays, as on the device)
@@ -1644,21 +1644,23 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     for (int i = 1; i < T; i++) drafts[i] = c.tok[i];
 #endif
     launch(MODE_DECODE, T, 0, 0, cp_k > 0 && nd == 0 && top > 0);
-    ctl_fetch(c);
-    stale_replay = false; // (this launch wrote the replay rows and q' the next one reads)
-    // (after a launch without a draft pass, mtp_only included, ctl's tok[1 ..], nd_prod, dconf, dchain, nd_stop and
-    // dsmp are the previous tail's: nd_avail 0 keeps the next T, the tier rule and the spec log off them)
-    nd_avail = nd > 0 ? std::min(nd, c.nd_prod) : 0;
+    after_launch([&] {
+        ctl_fetch(c);
+        stale_replay = false; // (this launch wrote the replay rows and q' the next one reads)
+        // (after a launch without a draft pass, mtp_only included, ctl's tok[1 ..], nd_prod, dconf, dchain, nd_stop and
+        // dsmp are the previous tail's: nd_avail 0 keeps the next T, the tier rule and the spec log off them)
+        nd_avail = nd > 0 ? std::min(nd, c.nd_prod) : 0;
 #if MK_SPEC_LOG
-    slog_cycle(n0, T, drafts, c);
+        slog_cycle(n0, T, drafts, c);
 #endif
-    for (int i = 0; i < c.n_out; i++) out.push_back(c.out[i]);
-    seq.insert(seq.end(), c.out, c.out + c.n_out);
-    dv_add(c.out, c.n_out);
-    dv_n = -1;
-    all_acc = c.n_acc == T - 1;
-    last_acc = c.n_acc;
-    if (cp_k > 0) cix.backoff(cp_k, c.n_acc, pol.cmin, pol.cmiss, pol.cmax);
+        for (int i = 0; i < c.n_out; i++) out.push_back(c.out[i]);
+        seq.insert(seq.end(), c.out, c.out + c.n_out);
+        dv_add(c.out, c.n_out);
+        dv_n = -1;
+        all_acc = c.n_acc == T - 1;
+        last_acc = c.n_acc;
+        if (cp_k > 0) cix.backoff(cp_k, c.n_acc, pol.cmin, pol.cmiss, pol.cmax);
+    });
     return T;
 }
 

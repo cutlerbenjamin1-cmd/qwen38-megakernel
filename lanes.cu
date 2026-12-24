@@ -116,6 +116,22 @@ void MKEngine::Impl::lane_dead(int k, const std::string & why) {
     l.first = -1;
 }
 
+void MKEngine::Impl::sticky_check() noexcept {
+    cudaError_t e = cudaSuccess;
+    for (int i = 0; i < 2; i++) {
+        cudaGetLastError();
+        e = cudaStreamQuery(0);
+        if (e == cudaSuccess || e == cudaErrorNotReady) {
+            cudaGetLastError();
+            return;
+        }
+    }
+    fprintf(stderr, "[mk] the CUDA error is sticky (every call fails: %s): exiting with code 4\n", cudaGetErrorString(e));
+    fflush(stdout);
+    fflush(stderr);
+    _exit(4);
+}
+
 auto MKEngine::Impl::lane_ok(int k) -> Lane & {
     if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot " + std::to_string(k));
     if (lanes[k].dead)
@@ -577,7 +593,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         st.cycles++;
         st.drafted += T - 1;
         st.accepted += hctl.n_acc;
-        out[k] = o;
+        out[k] = std::move(o);
         lane_out();
         return out;
     }
@@ -621,23 +637,25 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     if (err_host[0] | err_host[1]) launch_failed();
     launches_seen++;
     if (profiling) prof_collect(0);
-    for (int i = 0; i < nl; i++) {
-        if (li[i] < 0) continue;
-        Lane & l = lanes[ks[i]];
-        Ctl & c = l.hctl;
-        memcpy(&c, const_cast<const Ctl *>(l.ctl_eg_host), sizeof(Ctl));
-        l.nd_avail = nd[i] > 0 ? std::min(nd[i], c.nd_prod) : 0;
-        l.ndraft = nd[i];
-        out[i].assign(c.out, c.out + c.n_out);
-        l.seq.insert(l.seq.end(), c.out, c.out + c.n_out);
-        dv_lane_add(l, c.out, (size_t) c.n_out); // (its draft vocabulary takes its tokens, as step_live's dv_add)
-        l.dv_n = -1;
-        l.all_acc = c.n_acc == Ti[i] - 1;
-        l.last_acc = c.n_acc;
-        l.stats.cycles++;
-        l.stats.drafted += Ti[i] - 1;
-        l.stats.accepted += c.n_acc;
-    }
+    after_launch([&] { // (a lane whose turn did not come would step on from its old tokens: every lane of the call fails)
+        for (int i = 0; i < nl; i++) {
+            if (li[i] < 0) continue;
+            Lane & l = lanes[ks[i]];
+            Ctl & c = l.hctl;
+            memcpy(&c, const_cast<const Ctl *>(l.ctl_eg_host), sizeof(Ctl));
+            l.nd_avail = nd[i] > 0 ? std::min(nd[i], c.nd_prod) : 0;
+            l.ndraft = nd[i];
+            out[i].assign(c.out, c.out + c.n_out);
+            l.seq.insert(l.seq.end(), c.out, c.out + c.n_out);
+            dv_lane_add(l, c.out, (size_t) c.n_out); // (its draft vocabulary takes its tokens, as step_live's dv_add)
+            l.dv_n = -1;
+            l.all_acc = c.n_acc == Ti[i] - 1;
+            l.last_acc = c.n_acc;
+            l.stats.cycles++;
+            l.stats.drafted += Ti[i] - 1;
+            l.stats.accepted += c.n_acc;
+        }
+    });
     return out;
 }
 
@@ -669,11 +687,12 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
     int reused = 0;
     I.lanes_call({slot}, [&] {
         I.lane_in(slot);
+        // (refused before anything of the slot changes: its reply goes on, its first token still to come included)
+        if (toks.size() + 8 > (size_t) I.ctx) throw std::runtime_error("prompt exceeds the slot's context");
         set_sampling(temp, top_p, top_k, min_p, seed);
         Impl::Lane & L = I.lanes[slot];
         L.first = -1;
         L.pend.clear();
-        if (toks.size() + 8 > (size_t) I.ctx) throw std::runtime_error("prompt exceeds the slot's context");
         if (L.dead) { // (a failed call left its state undefined: from scratch, nothing reused)
             reset();
             L.dead = false;
@@ -785,10 +804,10 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
                 st.drafted += T - 1;
                 st.accepted += c.n_acc;
             }
-            out[at[0]] = o;
+            out[at[0]] = std::move(o);
         } else if (ks.size() >= 2) {
-            const auto r = I.lanes_step(ks); // (a failure there: every lane in ks, the batched launch wrote them all)
-            for (size_t j = 0; j < ks.size(); j++) out[at[j]] = r[j];
+            auto r = I.lanes_step(ks); // (a failure there: every lane in ks, the batched launch wrote them all)
+            for (size_t j = 0; j < ks.size(); j++) out[at[j]] = std::move(r[j]);
         }
     });
     for (int s : firsts) I.lanes[s].first = -1; // (taken only now: a throw above leaves the token for the next call)

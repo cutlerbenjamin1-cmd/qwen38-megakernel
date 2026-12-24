@@ -1170,10 +1170,15 @@ struct MKEngine::Impl {
         try {
             f();
         } catch (const MKCudaError & e) {
+            sticky_check();
             for (int k : ks) lane_dead(k, e.what());
             throw;
         }
     }
+    // After a failed slot call: a device that refuses a new call too, twice with the error cleared before each, is lost, and
+    // the process exits with code 4 as mk_cuda_fail's sticky errors (which it tells by their code; the reset after a failed
+    // call on the own sequence finds the others, but no reset follows a slot's)
+    void sticky_check() noexcept;
     // frees ck_new_slots' slots (events, pinned blocks, ring copies; nothing may still use them)
     void ck_slots_free(std::vector<CkSlot> & v) noexcept;
     // slots_open failing part way (allocs had na entries, alloc_bytes ab): its lanes and every device / pinned
@@ -1224,6 +1229,18 @@ struct MKEngine::Impl {
     void lanes_gates(Launch & L, int nl, int top) const;
     // one solo decode step of the live sequence (MKEngine::step's body): appends the emitted tokens to out
     int step_live(std::vector<int> & out);
+    // f, the host's part of a decode step once its launch has run: the device is a cycle ahead of the host until f is
+    // done, so what fails in it (host memory) leaves the sequences undefined as a failed device call does and is reported
+    // as one (the C API then resets the sequence, a slot call fails its slots)
+    template <class F> static void after_launch(F f) {
+        try {
+            f();
+        } catch (const MKCudaError &) {
+            throw;
+        } catch (const std::exception & e) {
+            throw MKCudaError(std::string("decode step stopped part way: ") + e.what() + " (the sequence needs a reset)");
+        }
+    }
 
     void reset();
 };
