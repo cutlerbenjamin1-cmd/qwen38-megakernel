@@ -408,6 +408,7 @@ EXPORT int mkt_score(const int * t, int n, int mk_from, int first, int stop, u32
 }
 EXPORT void mkt_cancel() { I->pf_cancel.store(1); }
 EXPORT void mkt_no_rope(int on) { no_rope = on != 0; }
+EXPORT void mkt_stopped() { I->pf_cancelled = true; } // (as a pf_run that was stopped and then failed in its last wait)
 EXPORT const char * mkt_msg() { return msg.c_str(); }
 EXPORT int mkt_rewind(int pos) { return E.rewind_to(pos); }
 EXPORT void mkt_reset() { E.reset(); }
@@ -669,6 +670,14 @@ class PrefillCancel(unittest.TestCase):
             self.assertIn(f"score_logits cancelled at {stop * CAP}; the sequence is empty", self.L.mkt_msg().decode())
             self.assertEqual((self.seq(), self.L.mkt_n()), ([], 0))
             self.assertEqual(self.score(p.toks, 512, 600), (100, want))
+
+    def test_a_score_logits_without_a_batched_part_is_not_stopped_by_an_earlier_prefill(self):
+        self.open()
+        p = Prompt.make(random.Random(4), 40)
+        want = self.score(p.toks, 0, 0)
+        self.assertEqual(want[0], 40, self.L.mkt_msg())
+        self.L.mkt_stopped()
+        self.assertEqual(self.score(p.toks, 0, 0), want, self.L.mkt_msg())
 
     # ---- the first image ----
     def test_no_memory_for_the_first_images_rope_table_refuses_its_prompt_only(self):

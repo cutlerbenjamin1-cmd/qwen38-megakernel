@@ -1577,7 +1577,8 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
     if (mk_from > 0)
         p_->pf_run(std::vector<int>(tokens.begin(), tokens.begin() + mk_from), 0, nullptr, first < mk_from ? &sink : nullptr, first,
                    nullptr, erow.empty() ? nullptr : erow.data());
-    if (p_->pf_cancelled) { // (MKEngine::cancel, which pf_run obeys without a sink: the rows below need all of these)
+    // (MKEngine::cancel, which pf_run obeys without a sink: the rows below need all of these; no pf_run: an earlier call's)
+    if (mk_from > 0 && p_->pf_cancelled) {
         p_->pf_cancelled = false;
         p_->pf_cancel.store(0);
         reset();
