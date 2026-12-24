@@ -266,7 +266,7 @@ def _schema_types(s, root, refs, depth, left):
         for sel in ref[2:].split("/"):
             if isinstance(target, dict) and sel in target:
                 target = target[sel]
-            elif isinstance(target, list) and sel.isdigit() and int(sel) < len(target):
+            elif isinstance(target, list) and re.fullmatch("[0-9]{1,9}", sel) and int(sel) < len(target):
                 target = target[int(sel)]
             else:
                 raise Unsupported

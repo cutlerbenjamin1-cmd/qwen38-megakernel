@@ -262,6 +262,8 @@ class ToolCallParserTests(unittest.TestCase):
                  ({"type": "string", "enum": [None]}, N), ({"type": ["string", "null"], "const": 5}, I),
                  ({"$ref": "#/$defs/Mode"}, S), ({"$ref": "#/$defs/Pt"}, O), ({"$ref": "#/items/0"}, S),
                  ({"$ref": "#/$defs/Loop"}, N), ({"$ref": "#/$defs/None"}, mk.T_ANY), ({"$ref": "other.json#/x"}, mk.T_ANY),
+                 # (list indexes int() refuses though str.isdigit() takes them, and one past its digit limit)
+                 ({"$ref": "#/items/\u00b2"}, mk.T_ANY), ({"$ref": "#/items/" + "0" * 5000}, mk.T_ANY),
                  ({"allOf": [{"type": ["string", "integer"]}, {"type": ["integer", "null"]}]}, I),
                  ({"type": "string", "allOf": [{"enum": ["a", 1]}]}, S | I), ({"type": "number"}, F | I),
                  ({"type": "object", "allOf": [{"type": "array"}]}, A),
