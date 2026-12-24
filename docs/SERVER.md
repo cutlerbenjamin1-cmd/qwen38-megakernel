@@ -36,7 +36,7 @@ The launchers start the server with the recommended settings:
 scripts/serve.sh                     # Linux / WSL2: http://127.0.0.1:8080, 120,000-token context
 scripts/serve.sh 8080 64000          # port, context
 scripts/serve.sh 8080 262144         # the model's full context on 24 GB (preset F above 176k)
-MK_HOST=0.0.0.0 MK_API_KEY=<a secret> scripts/serve.sh   # reachable from other machines on the LAN, with a key
+MK_HOST=0.0.0.0 MK_API_KEY=change-me scripts/serve.sh   # reachable from other machines on the LAN, with a key of yours
 ```
 
 ```bat
@@ -1292,7 +1292,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | images per request, `MK_MAX_IMAGES` | 32 | 400 |
 | pixels per image or video frame, `MK_IMAGE_MAX_PIXELS` | 100,000,000 | 400, checked from the header before decoding |
 | aspect ratio of an image or video frame, long side / short side (fixed: Hugging Face's Qwen-VL processor's) | 200 | 400, checked from the size before decoding or resizing |
-| an image's decode, by its header's size (fixed) | a JPEG's scans: 100; a GIF's first frame: its LZW strings at most twice its pixels + 1,048,576; memory: 32 bytes per pixel + twice the file + 16 MiB | 400: scans and LZW strings counted before decoding, memory as the decode allocates it |
+| an image's decode, by its header's size (fixed) | a JPEG's scans: 40, and none that codes the same coefficients twice; a GIF's first frame: its LZW strings at most twice its pixels + 1,048,576; memory: 32 bytes per pixel + twice the file + 16 MiB | 400: scans and LZW strings counted before decoding, memory as the decode allocates it |
 | video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (128 s at 2 fps) | 400 as soon as the frame past it is decoded |
 | stop strings | 64, of at most 1,024 characters | 400 |
 | arrays and objects nested in a request body, or in a tool call's arguments (fixed) | 512 levels, on every Python (its own json stops where the version and the thread's stack let it) | 400 "the request body must be a JSON object"; arguments nested deeper count as not JSON |
@@ -1328,12 +1328,13 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
   means 4.8 GB of RGB per frame). Without the header check, a clip of 11000 x 10000 frames took 5.2 s, 0.66 GB in the
   server and 2 GB in ffmpeg before its frames were refused; with it, 0.05 s and ~50 MB.
 - **Why the decode limits:** stb_image bounds neither a decode's time nor its memory by the size the header declares.
-  A progressive JPEG can repeat empty 10-byte scans, each a pass over the whole image (~24 ms at 100 Mpx: a 1 MB file
-  ~40 minutes); a PNG's zlib data can inflate far past its header's size (a 407 KB 64 x 64 PNG to 400 MB); each LZW
-  code of a GIF costs its whole string, also past the frame's end (a 1 MB 16 x 16 GIF: 5.7 s); and a decode runs under
-  the engine's lock. With the limits such files are refused in milliseconds, and no valid file reaches them: encoders
-  write at most ~20 scans (libjpeg's progressive script: 10, 18 for CMYK), a valid LZW stream expands to its frame's
-  pixels once, and the costliest valid decode, a 16-bit RGBA interlaced PNG, peaks at 28 bytes a pixel.
+  A progressive JPEG can repeat empty 10-byte scans, each a pass over the whole image (25-150 ms at 100 Mpx, so 40
+  minutes or more for a 1 MB file; up to 3.7 s for a scan that codes coefficients anew); a PNG's zlib data can inflate
+  far past its header's size (a 407 KB 64 x 64 PNG to 400 MB); each LZW code of a GIF costs its whole string, also past
+  the frame's end (a 1 MB 16 x 16 GIF: 5.7 s); and a decode runs under the engine's lock. With the limits such files are
+  refused in milliseconds, and no valid file reaches them: encoders write at most ~20 scans (libjpeg's progressive
+  script: 10, 18 for CMYK), a valid LZW stream expands to its frame's pixels once, and the costliest valid decode, a
+  16-bit RGBA interlaced PNG, peaks at 28 bytes a pixel.
 - **Context:** no more images are decoded once the prompt cannot fit the context (see the 400 above).
 
 ## Engine calls behind the server
