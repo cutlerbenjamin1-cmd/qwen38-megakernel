@@ -1590,7 +1590,7 @@ class TransportTests(_GateCase):
         checked against the shape path's API answers in"""
         o = json.loads(body)
         if path == "/v1/messages":
-            assert set(o) == {"type", "error"} and o["type"] == "error", o
+            assert set(o) == {"type", "error", "request_id"} and o["type"] == "error" and o["request_id"], o
             return "anthropic", o["error"]["type"]
         if path == "/v1/responses":
             assert set(o["error"]) == {"message", "type", "param", "code"} and o["error"]["code"] is None, o
@@ -2036,8 +2036,8 @@ class TransportTests(_GateCase):
                 self.assertIn(line, err.getvalue())
             with mock.patch.object(self.mk, "anthropic_to_chat", side_effect=RuntimeError("conversion")):
                 st, _, out = self.ask(http_, "POST", "/v1/messages", [("Host", "x")], body)
-        self.assertEqual((st, json.loads(out)), (500, {"type": "error", "error": {"type": "api_error",
-                                                                                  "message": "conversion"}}))
+        self.assertEqual((st, self.shape("/v1/messages", out), json.loads(out)["error"]["message"]),
+                         (500, ("anthropic", "api_error"), "conversion"))
         self.assertIn("RuntimeError: conversion", err.getvalue())  # (with its traceback)
 
     def test_chunk_extensions_and_trailers_hold_no_control_characters(self) -> None:

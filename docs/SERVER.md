@@ -535,13 +535,13 @@ prompt got its first token after 13.2 s while the other request decoded at 14.5 
 | `POST /v1/messages/count_tokens`, `/v1/responses/input_tokens`, `/v1/chat/completions/input_tokens` | the prompt's token count (`input_tokens`), without generating; a request its generation route refuses before rendering (unsupported fields, wrong types) is a 400 here too (sampling values and `max_tokens` are checked when generating) |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | llama-server's: token ids, text, the rendered prompt |
 | `GET /health` (also `/v1/health`) | 503 `Loading model` until the model is loaded, then 200 `{"status": "ok"}`; a `HEAD` of it (or of any GET route) the same without the body |
-| `GET /v1/models` (also `/models`) | the one model, with llama-server's `meta` (`n_ctx`, file size, `n_embd`) |
+| `GET /v1/models` (also `/models`) | the one model, with llama-server's `meta` (`n_ctx`, file size, `n_embd`); with an `anthropic-version` header, in the shape of Anthropic's Models API |
 | `GET /props` | llama-server's fields plus an `engine` block ([Monitoring](#monitoring)) |
 | `GET /slots` | one slot, `is_processing` (`?fail_on_no_slot=1`: 503 while busy); with `--agents`, every slot and its state |
 | `GET /metrics` | Prometheus text, always on |
 
-The model is the GGUF the server loaded; its id in `/v1/models` is the file name (there is no `GET /v1/models/<id>`,
-the OpenAI SDK's `models.retrieve`: a 404). The `model` field of a request is
+The model is the GGUF the server loaded; its id in `/v1/models` is the file name (`GET /v1/models/<id>` answers
+Anthropic's clients only; the OpenAI SDK's `models.retrieve` is a 404). The `model` field of a request is
 not checked (it shows on the console), so a client may send any name. API keys are checked only when the server has one
 (`--api-key`, [Security](#security)); without it, clients that insist on a key can send any value.
 
@@ -576,36 +576,52 @@ them; the request is translated to a chat request, as llama-server does.
   (a one-time console warning).
 - **Content blocks:** `text`, `image` (base64), `thinking` (the turn's reasoning), `tool_use`, `tool_result` (tool
   messages, placed before the rest of their user message), `document` with a plain-text or content source (title,
-  context and text, as text). Other blocks (PDF documents, server tool blocks, search results, ...) are skipped, as
-  llama-server does, with a one-time console warning per kind.
+  context and text, as text), `search_result` (title, source and text, as text). A `tool_result`'s `tool_reference`
+  (a client's tool search) names its tool: every tool of the request is offered from the start, `defer_loading` or not.
+  Other blocks (PDF documents, server tool blocks, ...) are skipped, as llama-server does, with a one-time console
+  warning per kind.
 - **`tools`**: each becomes a function with its `input_schema`; Anthropic's typed tools too (`bash_*`, `text_editor_*`,
   `web_search_*`, ...: as in llama-server, a call to one comes back as a `tool_use` block for the client to run).
   `tool_choice` auto / none (any / tool: 400, they need constrained sampling), `disable_parallel_tool_use`.
-- **Generation:** `max_tokens` [4096, as llama-server], `stop_sequences`, `temperature` / `top_p` / `top_k`. `thinking`
-  `enabled` or `adaptive` turns thinking on; `disabled` or absent turns it off (Anthropic's default); `budget_tokens` is
-  accepted but not enforced (the reasoning ends when the model ends it, within `max_tokens`; the console warns once);
-  `chat_template_kwargs` win. So `--chat-template-kwargs '{"enable_thinking": ...}'` and Qwen's soft switches do not
-  reach `/v1/messages` ([Thinking](#thinking)). Earlier turns' thinking blocks that a client sends back (Claude Code
-  does) stay in the prompt: Qwen3.8's template keeps them unless `preserve_thinking` is false
-  (`--chat-template-kwargs '{"preserve_thinking": false}'` drops those before the last user message).
+- **Generation:** `max_tokens` [4096, as llama-server], `temperature` / `top_p` / `top_k`, `stop_sequences` (matched
+  outside the thinking only, as Anthropic's API does; the chat route's `stop` matches in the reasoning too, as
+  llama-server). `max_tokens` 0 processes the prompt for the cache and returns an empty reply (Anthropic's cache
+  pre-warming; a 400 with `stream`, `thinking` `enabled` or an output format).
+- **Thinking:** `thinking` `enabled` or `adaptive` turns it on; `disabled`, `between_tools` or absent turns it off
+  (absent: as Claude 4.8 and earlier; later Claude models think by default); `chat_template_kwargs` win. So
+  `--chat-template-kwargs '{"enable_thinking": ...}'` and Qwen's soft switches do not reach `/v1/messages`
+  ([Thinking](#thinking)). `budget_tokens` is accepted but not enforced (the reasoning ends when the model ends it,
+  within `max_tokens`; the console warns once). The thinking's text is always sent, also with `display` `omitted`
+  (Claude Code asks for that). Earlier turns' thinking blocks that a client sends back (Claude Code does) stay in the
+  prompt: Qwen3.8's template keeps them unless `preserve_thinking` is false (`--chat-template-kwargs
+  '{"preserve_thinking": false}'` drops those before the last user message).
 - **Effort:** `output_config.effort` (Claude Code's `/effort`) sets the template's reasoning effort while thinking is
-  on: `low` and `medium` as named, `high` (what Claude Code sends by default) and `max` as `xhigh`, the template's
-  default, so a default session's prompt is the one it gets without the field. It wins over a `chat_template_kwargs`
-  `reasoning_effort`, as the chat route's top-level `reasoning_effort` does.
+  on: `low` and `medium` as named, `high` (what Claude Code sends by default), `xhigh` and `max` as `xhigh`, the
+  template's default, so a default session's prompt is the one it gets without the field. It wins over a
+  `chat_template_kwargs` `reasoning_effort`, as the chat route's top-level `reasoning_effort` does. A level set by a
+  message inside the conversation (that message's `output_config`, a beta) is ignored with a one-time console warning:
+  the template states the effort at the start of the prompt, so another level would process all of it again.
+- **Message threads** (a beta; the SDKs' thread helper and tool runner use them): the server stores no conversations. A
+  request that creates a thread is answered as any other; one that continues a thread, which holds only the new
+  messages, is Anthropic's 404 `thread_not_found`, on which the SDKs send the whole conversation again.
 - **Fields the server does not act on:** `output_format`, `output_config`'s format, `context_management` and
   `container` are accepted with a one-time console warning (clients send some of them on every request): a
   structured-output request gets plain text here, where `response_format` on the chat route is a 400.
-- **Replies:** content blocks `thinking` (with an empty signature), `text` and `tool_use` (parsed `input`);
+- **Replies:** content blocks `thinking` (with a signature nothing checks: clients take a block without one as unsigned
+  and do not send it back as thinking), `text` and `tool_use` (parsed `input`);
   `stop_reason` `end_turn`, `max_tokens`, `model_context_window_exceeded` (the reply reached the end of the context
   before its `max_tokens`, as Anthropic's API reports it; the OpenAI routes say "length" for both), `stop_sequence`
   (with `stop_sequence`) or `tool_use`; `usage` with `input_tokens` (prefilled), `cache_read_input_tokens` (reused from
-  the cache) and `output_tokens`.
+  the cache), `output_tokens` and `output_tokens_details.thinking_tokens`.
 - **Streams:** `message_start` and `ping` when the prefill starts (with images to encode, when they start encoding),
   `ping` again every 10 s while they encode and while a long prefill runs ([Streaming](#streaming-and-tool-calls)),
-  `content_block_start` / `content_block_delta` (`thinking_delta`, `text_delta`, and `input_json_delta` pieces of each
-  tool call's input as it is generated) / `content_block_stop`, `message_delta`, `message_stop`; an error after the
-  start is an `error` event.
-- **Errors** in Anthropic's shape: `{"type": "error", "error": {"type": "invalid_request_error", ...}}`.
+  `content_block_start` / `content_block_delta` (`thinking_delta`, then `signature_delta` at the block's end,
+  `text_delta`, and `input_json_delta` pieces of each tool call's input as it is generated) / `content_block_stop`,
+  `message_delta`, `message_stop`; an error after the start is an `error` event.
+- **Errors** in Anthropic's shape: `{"type": "error", "error": {"type": "invalid_request_error", ...}, "request_id":
+  ...}`. Every answer on `/v1/messages` has its id in the `request-id` header.
+- **`GET /v1/models`** and `/v1/models/<id>` with an `anthropic-version` header (the Anthropic SDKs send it): the one
+  model as Anthropic's Models API describes it, with `max_input_tokens` (the context) and `capabilities`.
 
 ### OpenAI Responses API
 
@@ -740,7 +756,7 @@ Qwen3.8 thinks before it answers unless told not to. The controls, strongest fir
 | control | effect |
 |---|---|
 | `chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` | handed to the template as given (a top-level `reasoning_effort` level replaces theirs: below); `null` counts as left out, so the controls below decide (llama-server hands it to the template, which reads an `enable_thinking` of `null` as thinking on without the effort's instruction, a `preserve_thinking` of `null` as `false`, and refuses a `reasoning_effort` of `null`); `enable_thinking` and `preserve_thinking` are `true` or `false`: another value, such as `"false"` or `0`, is a 400 naming the field (llama-server refuses a string `enable_thinking`, and the template would read either like `null`) |
-| Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled` or absent: off |
+| Anthropic `thinking` | `enabled` / `adaptive`: on; `disabled`, `between_tools` or absent: off |
 | `reasoning_effort` (OpenAI's top-level field; Responses `reasoning.effort`) | a level wins over `chat_template_kwargs`' `reasoning_effort`, as in llama-server v1.0.0; `none` turns thinking off (unless `chat_template_kwargs` turn it on), as in llama-server; `minimal` = `low`; `max` / `ultra` (Codex's) = `xhigh`, with a console note; `high` = `xhigh` under a template that refuses `high` and takes `xhigh` (Qwen's original template; checked once at load), with a console note; others (`low`, `medium`, `high`, `xhigh`) go to the template, which may refuse one ([Chat template](#chat-template)) |
 | Qwen3's soft switches | a last user message (else a leading system message) that ends in `/no_think` or an empty `<think></think>`, or a trailing assistant message that is one, turns thinking off for that request; `/think` turns it on. `/think` and `/no_think` count as a word of their own, at the text's start or after whitespace (`please /think` switches; a path or URL ending in `src/think`, `./no_think` or `http://x/think` does not), with only whitespace after them. The prompt keeps the text as sent. Qwen3.8's template ignores them; the server applies them. A switch changes the start of the rendered prompt (the effort line), so that request re-reads the whole conversation |
 | `--chat-template-kwargs '{"enable_thinking": false}'` (`MK_CHAT_TEMPLATE_KWARGS`) | server-wide defaults under every request's own, for clients that cannot send `chat_template_kwargs` (keys: `enable_thinking`, `preserve_thinking`, `reasoning_effort`; others, and an `enable_thinking` or `preserve_thinking` that is not `true` / `false` / `null`, are refused at startup; `null` counts as left out) |
@@ -754,10 +770,11 @@ stream sends it in `content` only, as llama-server). `/v1/messages` replies keep
 ### Stop strings
 
 `stop` (a string or a list; at most 64 strings of at most 1,024 characters; empty ones are dropped). As in
-llama-server they are matched on the whole generated text, reasoning and tool-call markup included: the reply ends
-before the first stop string to complete, token by token (a shorter one that completes first wins over a longer one
-that started earlier), with `finish_reason` "stop" ("tool_calls" when complete calls came before it, "length" when it
-also cut a call started after them: [Streaming and tool calls](#streaming-and-tool-calls)). A stream
+llama-server they are matched on the whole generated text, reasoning and tool-call markup included (`stop_sequences`
+on `/v1/messages`: from the end of the reasoning on): the reply ends before the first stop string to complete, token by
+token (a shorter one that completes first wins over a longer one that started earlier), with `finish_reason` "stop"
+("tool_calls" when complete calls came before it, "length" when it also cut a call started after them:
+[Streaming and tool calls](#streaming-and-tool-calls)). A stream
 holds back text that could be the start of a stop string until the next token decides it. Tokens the engine accepted in
 the same cycle after the stop (MTP drafts) are dropped; the next request continues from the reply that was sent (the
 reuse finds the divergence, as after `max_tokens`).

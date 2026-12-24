@@ -846,10 +846,13 @@ class StopMatcher:
     """Cuts the generated text at the first occurrence of a stop string, as llama-server does: on the raw text (reasoning,
     content and tool-call markup alike), the stop string and everything after it dropped. Text that could still become
     the start of a stop string is held back until the next piece decides it (or the end releases it). Hidden text (a
-    control token's) is matched as the rest is, and never goes out."""
+    control token's) is matched as the rest is, and never goes out. after: only the text behind this mark's first
+    occurrence is matched (/v1/messages: </think>, as Anthropic's API matches outside the thinking)."""
 
-    def __init__(self, stops):
+    def __init__(self, stops, after=None):
         self.stops = stops
+        self.after = after if stops else None
+        self.tail = ""  # (before the mark: the end of the text so far, which may hold its start)
         self.held = ""
         self.mask = None  # whether each character of held is hidden; None: none is
         self.word = None  # the stop string found
@@ -871,6 +874,17 @@ class StopMatcher:
         does not go out"""
         if not self.stops or self.word is not None:
             return text if self.word is None and not hidden else ""
+        if self.after:
+            if hidden:
+                return ""
+            seen = self.tail + text
+            i = seen.find(self.after)
+            if i < 0:
+                self.tail = seen[-(len(self.after) - 1):]
+                return text
+            cut = i + len(self.after) - len(self.tail)
+            self.after = None
+            return text[:cut] + self.feed(text[cut:], final)
         buf = self.held + text
         # (a match cannot start in text released before: its start would have been held)
         at = -1

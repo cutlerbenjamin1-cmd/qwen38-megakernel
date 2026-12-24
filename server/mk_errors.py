@@ -17,6 +17,14 @@ class ContextOverflow(BadRequest):
         self.anthropic = f"prompt is too long: {n_prompt} tokens > {n_ctx - self.RESERVE - 1} maximum"
 
 
+class ThreadNotFound(BadRequest):
+    """a /v1/messages request that continues a message thread by its last reply's id: Anthropic's 404 with the error code
+    thread_not_found, on which the SDKs' thread helper sends the whole conversation"""
+
+    def __init__(self):
+        super().__init__("thread not found: this server stores no conversations, send the whole one")
+
+
 class ClientGone(Exception):
     """the client closed its connection: the request stops, nothing is sent"""
 

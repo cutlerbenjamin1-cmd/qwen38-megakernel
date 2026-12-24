@@ -13,19 +13,17 @@ import traceback
 import uuid
 from http.server import ThreadingHTTPServer
 from socketserver import TCPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 import mk_limits
 from mk_anthropic import (
-    ANTHROPIC_ERRORS, anthropic_stop_reason, anthropic_to_chat, anthropic_tool_use, anthropic_usage,
-    takes_mid_system,
+    ANTHROPIC_ERRORS, anthropic_model, anthropic_stop_reason, anthropic_to_chat, anthropic_tool_use, anthropic_usage,
+    is_prewarm, takes_mid_system, thinking_signature,
 )
 from mk_chat import check_params, json_loads, replace_surrogates
 from mk_engine import TOKENIZE_IDS
-from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS, Overloaded
-from mk_gate import (
-    FIELD_LINE, NO_EMBED_HEADERS, BodyBudget, GatedHandler, RefusalLines, error_object, exposure_warning,
-)
+from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS, Overloaded, ThreadNotFound
+from mk_gate import FIELD_LINE, NO_EMBED_HEADERS, BodyBudget, GatedHandler, RefusalLines, exposure_warning
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
 from mk_log import CON, Notes, log, one_line, plural, rlog
 from mk_responses import (
@@ -163,7 +161,7 @@ def make_handler(srv):
             """answers a request whose body is not read (further) and closes the connection, in its route's shape"""
             path = self.path.split("?")[0]
             self.refused(f"{self.command} {one_line(path, 200)} -> {code}: {one_line(msg)}")
-            self._json(code, error_object(path, code, msg, kind), close=True, headers=headers)
+            self._json(code, self.early_error(path, code, msg, kind), close=True, headers=headers)
 
         def _read_into(self, buf, n):
             """n more bytes of the request's body into buf, charged to the server's budget as they arrive (do_POST
@@ -304,6 +302,8 @@ def make_handler(srv):
             path, _, query = self.path.partition("?")
             if path in ("/health", "/v1/health"):
                 self._json(200, {"status": "ok"})
+            elif path.startswith("/v1/models") and self.headers.get("anthropic-version"):  # (Anthropic's clients send it)
+                self._anthropic_models(path)
             elif path in ("/v1/models", "/models"):
                 self._json(200, srv.models())
             elif path == "/props":
@@ -507,7 +507,7 @@ def make_handler(srv):
                 self._json(code, {"error": {"message": message, "type": kind, "param": None, "code": None, **(extra or {})}})
             elif anthropic:
                 err = {"type": kind or ANTHROPIC_ERRORS.get(code, "api_error"), "message": message, **(extra or {})}
-                self._json(code, {"type": "error", "error": err})
+                self._json(code, {"type": "error", "error": err, "request_id": self.anthropic_id()})
             else:
                 kind = kind or {400: "invalid_request_error", 404: "not_found_error", 501: "not_supported"}.get(code, "server_error")
                 self._json(code, {"error": {"code": code, "message": message, "type": kind, **(extra or {})}})
@@ -528,7 +528,10 @@ def make_handler(srv):
             return bad
 
         def _bad(self, e, anthropic=False, rid=None):
-            """answers a BadRequest (400); a prompt longer than the context in llama-server's / Anthropic's shape"""
+            """answers a BadRequest (400); a prompt longer than the context in llama-server's / Anthropic's shape; a
+            message thread's continuation is Anthropic's 404"""
+            if isinstance(e, ThreadNotFound):
+                return self._error(404, str(e), anthropic, rid, extra={"details": {"error_code": "thread_not_found"}})
             if not isinstance(e, ContextOverflow):
                 return self._error(400, str(e), anthropic, rid)
             extra = {"n_prompt_tokens": e.n_prompt, "n_ctx": e.n_ctx}
@@ -600,6 +603,17 @@ def make_handler(srv):
             return {"input_tokens": srv.prompt_tokens(self._anthropic_chat(body), self._hold_ids())}
 
         # ---- Anthropic Messages ----
+        def _anthropic_models(self, path):
+            """GET /v1/models (a list of one) and /v1/models/ID in Anthropic's shape"""
+            m = anthropic_model(srv.model_id, srv.args.ctx, srv.t_start, srv.vision is not None)
+            self.anthropic_id()  # (each of these answers has the header)
+            if path == "/v1/models":
+                self._json(200, {"data": [m], "has_more": False, "first_id": m["id"], "last_id": m["id"]})
+            elif unquote(path) == f"/v1/models/{m['id']}":
+                self._json(200, m)
+            else:
+                self._error(404, f"model: {unquote(path)[len('/v1/models/'):]} (the server has {m['id']})", True)
+
         def _anthropic_chat(self, body):
             """anthropic_to_chat; what it skipped or converted is a one-time console warning per kind"""
             notes = Notes()
@@ -619,15 +633,18 @@ def make_handler(srv):
             blocks = []
             reasoning = "".join(parts["reasoning"]).strip()
             if reasoning:
-                blocks.append({"type": "thinking", "thinking": reasoning, "signature": ""})
+                blocks.append({"type": "thinking", "thinking": reasoning, "signature": thinking_signature(reasoning)})
             if parts["content"]:
                 blocks.append({"type": "text", "text": "".join(parts["content"])})
             blocks += [anthropic_tool_use(c) for c in calls]
-            reason = anthropic_stop_reason(finish, srv.stop_word, srv.context_full)
+            reason, usage = anthropic_stop_reason(finish, srv.stop_word, srv.context_full), anthropic_usage(usage)
+            if is_prewarm(body):  # (the one token generated to have the prompt processed is not part of the reply)
+                blocks, reason = [], "max_tokens"
+                usage.update(output_tokens=0, output_tokens_details={"thinking_tokens": 0})
             self._json(200, {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "model": model,
                              "content": blocks, "stop_reason": reason,
-                             "stop_sequence": srv.stop_word if reason == "stop_sequence" else None,
-                             "usage": anthropic_usage(usage)})
+                             "stop_sequence": srv.stop_word if reason == "stop_sequence" else None, "stop_details": None,
+                             "container": None, "usage": usage})
 
         def _stream_head(self):
             """ends an event stream's headers: chunked, or for HTTP/1.0 (no chunked) a body that ends with the connection"""
@@ -689,11 +706,13 @@ def make_handler(srv):
         def _anthropic_stream(self, chat, model):
             """Anthropic's SSE: message_start and ping when the image encodes or the prefill start (a request refused
             before that is an HTTP error), ping every RESP_KEEPALIVE_S during long encodes and prefills, then content
-            blocks (thinking / text deltas as they come, tool_use blocks with their input as input_json_delta pieces as
-            it is generated), message_delta, message_stop. An error once it has started is an error event"""
+            blocks (thinking / text deltas as they come, a thinking block's signature_delta at its end, tool_use blocks
+            with their input as input_json_delta pieces as it is generated), message_delta, message_stop. An error once it
+            has started is an error event"""
             mid = "msg_" + uuid.uuid4().hex
-            # ws: the thinking's held trailing whitespace; t: when the stream last sent something before the first token
-            st = {"started": False, "index": -1, "open": None, "ws": "", "t": 0.0}
+            # ws: the thinking's held trailing whitespace; thought: the open thinking block's pieces, for its signature; t:
+            # when the stream last sent something before the first token
+            st = {"started": False, "index": -1, "open": None, "ws": "", "thought": [], "t": 0.0}
             send = self._stream_send
 
             def event(name, obj, last=False):
@@ -712,8 +731,9 @@ def make_handler(srv):
                 n, reused = prompt or srv.last_prompt
                 event("message_start", {"type": "message_start", "message": {
                     "id": mid, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None,
-                    "stop_sequence": None, "usage": {"input_tokens": n - reused, "cache_creation_input_tokens": 0,
-                                                     "cache_read_input_tokens": reused, "output_tokens": 0}}})
+                    "stop_sequence": None, "stop_details": None, "container": None, "usage": {
+                        "input_tokens": n - reused, "cache_creation_input_tokens": 0, "cache_read_input_tokens": reused,
+                        "output_tokens": 0}}})
                 event("ping", {"type": "ping"})
                 st["t"] = time.monotonic()
 
@@ -730,6 +750,9 @@ def make_handler(srv):
             progress.encoding = lambda cached, total: progress(cached, cached, total)
 
             def close():
+                if st["open"] == "thinking":
+                    delta({"type": "signature_delta", "signature": thinking_signature("".join(st["thought"]))})
+                    st["thought"] = []
                 if st["open"]:
                     event("content_block_stop", {"type": "content_block_stop", "index": st["index"]})
                     st["open"] = None
@@ -756,6 +779,7 @@ def make_handler(srv):
                         body = t.rstrip()
                         st["ws"] = t[len(body):]
                         if body:
+                            st["thought"].append(body)
                             delta({"type": "thinking_delta", "thinking": body})
                     elif kind == "tool_call":  # (ToolCallParser's events: a call's start, then its input's JSON text)
                         if "id" in text:
@@ -780,8 +804,8 @@ def make_handler(srv):
                     raise
                 bad = self._stream_failed(e)
                 event("error", {"type": "error", "error": {"type": "invalid_request_error" if bad else "api_error",
-                                                         "message": str(e) if bad else failure_text(self.server, e)}},
-                      last=True)
+                                                         "message": str(e) if bad else failure_text(self.server, e)},
+                                "request_id": self.anthropic_id()}, last=True)
                 return
             finally:
                 srv.on_progress = None
@@ -789,8 +813,8 @@ def make_handler(srv):
             close()
             reason = anthropic_stop_reason(finish, srv.stop_word, srv.context_full)
             event("message_delta", {"type": "message_delta", "delta": {
-                "stop_reason": reason, "stop_sequence": srv.stop_word if reason == "stop_sequence" else None},
-                "usage": anthropic_usage(usage)})
+                "stop_reason": reason, "stop_sequence": srv.stop_word if reason == "stop_sequence" else None,
+                "stop_details": None, "container": None}, "usage": anthropic_usage(usage)})
             event("message_stop", {"type": "message_stop"}, last=True)
 
         # ---- OpenAI Responses ----

@@ -132,7 +132,7 @@ class GenerateMixin:
             max_new = int(max_new)
         except (TypeError, ValueError, OverflowError):
             raise BadRequest("max_tokens must be an integer")
-        if max_new == 0:  # (OpenAI's and Anthropic's minimum is 1)
+        if max_new == 0:  # (OpenAI's minimum is 1; Anthropic's 0, a cache pre-warm, comes as 1: anthropic_to_chat)
             raise BadRequest("max_tokens must be at least 1 (-1: up to the context)")
         asked = max_new
         limit = self.args.ctx - len(toks) - ContextOverflow.RESERVE
@@ -142,11 +142,11 @@ class GenerateMixin:
         by_ctx = not 0 < asked <= limit  # (the context, not max_tokens, is the reply's limit)
         # tool_choice "none": the tools stay in the prompt, calls are not parsed (returned as text), as llama-server does
         tools = (body.get("tools") or []) if body.get("tool_choice") != "none" else []
-        stopper = StopMatcher(stop_strings(body.get("stop")))
+        route, model, t_req = self.req
+        stopper = StopMatcher(stop_strings(body.get("stop")), "</think>" if thinking and route == "messages" else None)
         self.stop_word, self.context_full = None, False
         samp = self.sampling(body)
         rid = self.rid
-        route, model, t_req = self.req
         n_vid = sum(1 for d in media if isinstance(d, VideoBytes))
         what = [f"{len(toks):,} tok", plural(len(body.get("messages") or []), "message")]
         if tools:

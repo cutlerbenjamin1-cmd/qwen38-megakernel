@@ -550,12 +550,21 @@ class AnthropicBlockTests(_HttpCase):
         m = self.mk.anthropic_to_chat({"messages": msgs}, notes)["messages"]
         self.assertEqual(m[0], {"role": "user", "content": [{"type": "text", "text": "Summarize."},
                                                              {"type": "text", "text": "notes.txt\n\nA B"},
-                                                             {"type": "text", "text": "ctx\n\none\ntwo"}]})
+                                                             {"type": "text", "text": "ctx\n\none\ntwo"},
+                                                             {"type": "text", "text": "t\n\nhttps://x\n\ns"}]})
         self.assertEqual((m[1]["content"], [c["function"]["name"] for c in m[1]["tool_calls"]]), ("Found it.", ["read"]))
-        self.assertEqual(m[2], {"role": "tool", "tool_call_id": "toolu_9", "content": "r1\nd1"})
+        self.assertEqual(m[2], {"role": "tool", "tool_call_id": "toolu_9", "content": "r1\nd1\nt\n\nu"})
         self.assertEqual(sorted({k for k, _ in notes}), [
-            "anthropic-block-container_upload", "anthropic-block-search_result", "anthropic-block-server_tool_use",
+            "anthropic-block-container_upload", "anthropic-block-server_tool_use",
             "anthropic-block-web_search_tool_result", "anthropic-doc-base64"])
+
+    def test_a_tool_search_result_names_its_tools(self) -> None:
+        refs = [{"type": "tool_reference", "tool_name": n} for n in ("a", "b")]
+        body = {"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": refs}]}]}
+        notes = []
+        self.assertEqual(self.mk.anthropic_to_chat(body, notes)["messages"],
+                         [{"role": "tool", "tool_call_id": "t", "content": "Tool available: a\nTool available: b"}])
+        self.assertEqual(notes, [])
 
     def test_thinking_blocks_join_and_a_tool_error_is_a_note(self) -> None:
         notes = []
@@ -603,7 +612,7 @@ class AnthropicBlockTests(_HttpCase):
     def test_output_config_effort_is_the_templates_reasoning_effort(self) -> None:
         # (Claude Code's /effort; it sends high by default: the template's default xhigh, so the same prompt as without it)
         base = {"max_tokens": 5, "messages": [{"role": "user", "content": "Q"}], "thinking": {"type": "adaptive"}}
-        for eff, want in (("low", "low"), ("medium", "medium"), ("high", "xhigh"), ("max", "xhigh")):
+        for eff, want in (("low", "low"), ("medium", "medium"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh")):
             notes = []
             self.assertEqual(self.mk.anthropic_to_chat({**base, "output_config": {"effort": eff}}, notes)["reasoning_effort"],
                              want)
@@ -612,7 +621,13 @@ class AnthropicBlockTests(_HttpCase):
         self.assertNotIn("reasoning_effort", self.mk.anthropic_to_chat(off, []))
         notes = []
         self.assertNotIn("reasoning_effort", self.mk.anthropic_to_chat({**base, "output_config": {"effort": "x"}}, notes))
-        self.assertEqual([k for k, _ in notes], ["anthropic-field-output_config"])
+        self.assertEqual([k for k, _ in notes], ["anthropic-effort"])
+        # (a level set by a message inside the conversation: the request's own stays)
+        notes = []
+        msgs = [*base["messages"], {"role": "system", "content": [], "output_config": {"effort": "low"}}]
+        out = self.mk.anthropic_to_chat({**base, "messages": msgs, "output_config": {"effort": "medium"}}, notes)
+        self.assertEqual((out["reasoning_effort"], out["messages"]), ("medium", base["messages"]))
+        self.assertEqual([k for k, _ in notes], ["anthropic-message-effort"])
 
     def test_a_history_tool_call_name_that_is_not_a_string_is_a_400(self) -> None:
         srv, http_ = self.serve(_ScriptEngine(["ok"]))
@@ -670,6 +685,159 @@ class AnthropicBlockTests(_HttpCase):
             self.assertEqual(r.status, 200, o)
         self.assertEqual(o, {"input_tokens": len(srv.render(self.mk.anthropic_to_chat(body))[0])})
         self.assertTrue({"anthropic-tool-web_fetch_20250910", "anthropic-block-mcp_tool_use"} <= srv.warned)
+
+
+class AnthropicApiTests(_HttpCase):
+    """/v1/messages as Anthropic's API reference describes it, streamed and not"""
+
+    THINK = TEMPLATE.replace("assistant\n{% endif %}",
+                             "assistant\n{% if enable_thinking %}<think>\n{% endif %}{% endif %}")
+    ASK = {"model": "m", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}]}
+
+    def ask(self, pieces, body, path="/v1/messages", headers=None, method="POST"):
+        """(status, headers, the JSON body or the stream's events) from a server whose model writes the pieces"""
+        self.srv, http_ = self.serve(_ScriptEngine(pieces))
+        self.srv.template = self.mk.make_template(self.THINK)
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=20)
+        self.addCleanup(c.close)
+        c.request(method, path, json.dumps(body) if body is not None else None, headers or {})
+        r = c.getresponse()
+        data = r.read().decode()
+        if "event-stream" in r.headers["Content-Type"]:
+            return r.status, r.headers, [json.loads(ln[6:]) for ln in data.split("\n") if ln.startswith("data: ")]
+        return r.status, r.headers, json.loads(data)
+
+    @staticmethod
+    def blocks(events):
+        """a stream's content blocks as an SDK rebuilds them"""
+        out = []
+        for e in events:
+            if e["type"] == "content_block_start":
+                out.append(dict(e["content_block"]))
+            elif e["type"] == "content_block_delta":
+                kind = e["delta"]["type"].removesuffix("_delta")
+                out[e["index"]][kind] = e["delta"][kind] if kind == "signature" else out[e["index"]][kind] + e["delta"][kind]
+        return out
+
+    def test_a_thinking_block_is_signed(self) -> None:
+        body = {**self.ASK, "thinking": {"type": "adaptive"}}
+        pieces = ["\n", "Hm", "m.\n", "</think>", "\n\nFour"]
+        whole = self.ask(pieces, body)[2]
+        ev = self.ask(pieces, {**body, "stream": True})[2]
+        self.assertEqual([(b["type"], b.get("thinking")) for b in whole["content"]], [("thinking", "Hmm."), ("text", None)])
+        self.assertGreater(len(whole["content"][0]["signature"]), 20)
+        self.assertEqual(self.blocks(ev), whole["content"])
+        kinds = [e["delta"]["type"] if e["type"] == "content_block_delta" else e["type"] for e in ev]
+        at = kinds.index("signature_delta")
+        self.assertEqual((kinds.count("signature_delta"), kinds[at + 1], ev[at]["index"]), (1, "content_block_stop", 0))
+        # cut inside its thinking: signed too
+        cut = self.ask(["Hm", "m", " so"], {**body, "max_tokens": 2, "stream": True})[2]
+        self.assertEqual([(b["type"], b["signature"] != "") for b in self.blocks(cut)], [("thinking", True)])
+        # the block sent back: its text, whatever the signature is
+        turn = [*self.ASK["messages"], {"role": "assistant", "content": whole["content"]}]
+        self.assertEqual(self.mk.anthropic_to_chat({"messages": turn})["messages"][1],
+                         {"role": "assistant", "content": "Four", "reasoning_content": "Hmm."})
+
+    def test_stop_sequences_match_outside_the_thinking(self) -> None:
+        text = "Say END here.\n</think>\n\nIt is END of it"
+        body = {**self.ASK, "max_tokens": 200, "thinking": {"type": "adaptive"}, "stop_sequences": ["END"]}
+        want = [("thinking", "Say END here."), ("text", "It is")]
+        shown = lambda bs: [(b["type"], b.get("thinking", b.get("text"))) for b in bs]  # noqa: E731
+        for n in (1, 2, 5, 11, len(text)):
+            whole = self.ask(_pieces(text, n), body)[2]
+            self.assertEqual((shown(whole["content"]), whole["stop_reason"], whole["stop_sequence"]),
+                             (want, "stop_sequence", "END"), n)
+            ev = self.ask(_pieces(text, n), {**body, "stream": True})[2]
+            self.assertEqual((shown(self.blocks(ev)), ev[-2]["delta"]["stop_sequence"]), (want, "END"), n)
+        # chat completions: in the thinking too, as llama-server
+        chat = {**self.ASK, "stop": ["END"], "chat_template_kwargs": {"enable_thinking": True}}
+        o = self.ask(_pieces(text), chat, "/v1/chat/completions")[2]["choices"][0]
+        self.assertEqual((o["message"]["reasoning_content"].strip(), o["message"]["content"] or ""), ("Say", ""))
+
+    def test_the_matcher_behind_a_mark_does_not_depend_on_the_pieces(self) -> None:
+        for text, want in (("a END</think>b END c", "a END</think>b "), ("</thi END</think></think>END", "</thi END</think></think>"),
+                           ("no mark END", "no mark END"), ("x</think>EN", "x</think>EN")):
+            for n in range(1, len(text) + 1):
+                m = self.mk.StopMatcher(["END"], "</think>")
+                out = "".join(m.feed(p) for p in _pieces(text, n)) + m.feed("", final=True)
+                self.assertEqual(out, want, (text, n))
+
+    def test_max_tokens_0_processes_the_prompt_only(self) -> None:
+        for think in ({}, {"thinking": {"type": "adaptive"}}):
+            status, _, o = self.ask(["Hello"], {**self.ASK, **think, "max_tokens": 0})
+            self.assertEqual((status, o["content"], o["stop_reason"], o["usage"]["output_tokens"]), (200, [], "max_tokens", 0), o)
+            self.assertGreater(o["usage"]["input_tokens"], 0)
+            self.assertTrue(any(c[0] == "prefill" for c in self.srv.eng.calls))
+        for extra, name in (({"stream": True}, "stream"), ({"thinking": {"type": "enabled", "budget_tokens": 1024}}, "enabled"),
+                            ({"output_config": {"format": {"type": "json_schema"}}}, "format")):
+            status, _, o = self.ask(["Hello"], {**self.ASK, "max_tokens": 0, **extra})
+            self.assertEqual((status, name in o["error"]["message"]), (400, True), o)
+        for bad in (False, 0.0):  # (not the integer 0)
+            self.assertEqual(self.ask(["Hello"], {**self.ASK, "max_tokens": bad})[0], 400)
+        self.assertEqual(self.ask(["Hello"], {**self.ASK, "max_tokens": 0}, "/v1/chat/completions")[0], 400)
+
+    def test_between_tools_is_no_thinking(self) -> None:
+        out = self.mk.anthropic_to_chat({**self.ASK, "thinking": {"type": "between_tools"}, "output_config": {"effort": "low"}}, [])
+        self.assertEqual((out["chat_template_kwargs"], "reasoning_effort" in out), ({"enable_thinking": False}, False))
+
+    def test_a_thread_is_replayed_by_its_client(self) -> None:
+        # (the SDKs' thread helper and tool runner: the new messages only, and all of them again on this error)
+        self.assertEqual(self.ask(["ok"], {**self.ASK, "thread": {"type": "create"}})[0], 200)
+        more = {**self.ASK, "thread": {"type": "continue", "previous_message_id": "msg_1"}}
+        for path in ("/v1/messages", "/v1/messages/count_tokens"):
+            for stream in (False, True):
+                status, _, o = self.ask(["ok"], {**more, "stream": stream}, path)
+                self.assertEqual((status, o["error"]["type"], o["error"]["details"]),
+                                 (404, "not_found_error", {"error_code": "thread_not_found"}))
+        self.assertEqual(self.srv.counters()["requests_failed"], 0)
+
+    def test_every_answer_has_a_request_id(self) -> None:
+        for body in (self.ASK, {**self.ASK, "stream": True}, {**self.ASK, "messages": 5}):
+            status, headers, o = self.ask(["ok"], body)
+            self.assertRegex(headers["request-id"], r"^req_[0-9a-f]{32}$")
+            if status == 400:
+                self.assertEqual(o["request_id"], headers["request-id"])
+        status, headers, o = self.ask(["ok"], {}, "/v1/messages/batches")  # (refused before its body is read)
+        self.assertEqual((status, o["request_id"]), (404, headers["request-id"]))
+        self.assertIsNone(self.ask(["ok"], self.ASK, "/v1/chat/completions")[1]["request-id"])
+        _, http_ = self.serve(_ScriptEngine(["ok"]))
+        ids = set()
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=20)  # (one connection, an id for each request)
+        self.addCleanup(c.close)
+        for _ in range(2):
+            c.request("POST", "/v1/messages", json.dumps(self.ASK))
+            r = c.getresponse()
+            r.read()
+            ids.add(r.headers["request-id"])
+        self.assertEqual(len(ids), 2)
+
+    def test_usage_and_the_fields_that_are_always_there(self) -> None:
+        body = {**self.ASK, "thinking": {"type": "adaptive"}}
+        pieces = ["Hm", "m", "</think>", "Four"]
+        whole = self.ask(pieces, body)[2]
+        ev = self.ask(pieces, {**body, "stream": True})[2]
+        self.assertEqual(whole["usage"], ev[-2]["usage"])
+        self.assertEqual((whole["usage"]["output_tokens"], whole["usage"]["output_tokens_details"]), (5, {"thinking_tokens": 3}))
+        for o in (whole, ev[0]["message"], ev[-2]["delta"]):
+            self.assertEqual((o["stop_details"], o["container"]), (None, None))
+
+    def test_the_models_api(self) -> None:
+        v = {"anthropic-version": "2023-06-01"}
+        status, headers, o = self.ask([], None, "/v1/models?limit=20", v, "GET")
+        m = o["data"][0]
+        self.assertEqual((status, len(o["data"]), o["has_more"], o["first_id"], o["last_id"]), (200, 1, False, m["id"], m["id"]))
+        self.assertEqual((m["type"], m["id"], m["max_input_tokens"]), ("model", self.srv.model_id, 4096))
+        self.assertRegex(m["created_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        caps = m["capabilities"]
+        self.assertEqual((caps["image_input"], caps["thinking"]["types"]["adaptive"], caps["effort"]["xhigh"]),
+                         ({"supported": False}, {"supported": True}, {"supported": True}))
+        self.assertTrue(headers["request-id"])
+        status, _, one = self.ask([], None, f"/v1/models/{m['id']}", v, "GET")
+        self.assertEqual((status, one["id"], one["capabilities"]), (200, m["id"], caps))
+        status, _, o = self.ask([], None, "/v1/models/claude%2Dx", v, "GET")
+        self.assertEqual((status, o["type"], o["error"]["type"], "claude-x" in o["error"]["message"]),
+                         (404, "error", "not_found_error", True))
+        self.assertEqual(self.ask([], None, "/v1/models", None, "GET")[2]["object"], "list")  # (OpenAI's shape)
 
 
 def _post(port, path, body, headers=None):
@@ -874,7 +1042,9 @@ class ContextOverflowTests(_HttpCase):
                 "message": f"request ({n} tokens) exceeds the available context size (100 tokens), try increasing it"}}))
             status, data = _post(http_.port, "/v1/messages", {"max_tokens": 5, "messages": msgs, "stream": stream})
             n_a = len(srv.render(self.mk.anthropic_to_chat({"messages": msgs}))[0])
-            self.assertEqual((status, json.loads(data)), (400, {"type": "error", "error": {
+            o = json.loads(data)
+            self.assertTrue(o.pop("request_id"))
+            self.assertEqual((status, o), (400, {"type": "error", "error": {
                 "type": "invalid_request_error", "message": f"prompt is too long: {n_a} tokens > 83 maximum",
                 "n_prompt_tokens": n_a, "n_ctx": 100}}))
         # (the largest prompt that runs: 83 tokens, 16 left for the reply)
@@ -1508,6 +1678,34 @@ class SdkStreamTests(_HttpCase):
         self.assertEqual([b.type for b in final.content], [b.type for b in whole.content])
         self.assertEqual([b.input for b in final.content if b.type == "tool_use"],
                          [b.input for b in whole.content if b.type == "tool_use"])
+
+    def test_anthropic_sdk_threads_and_tool_runner_keep_the_conversation(self) -> None:
+        # (both send a thread's new messages only, until the server says it has none)
+        try:
+            import anthropic
+        except ImportError:
+            self.skipTest("anthropic is not installed")
+        for tool_run in (False, True):
+            srv, http_ = self.serve(_ScriptEngine(_pieces(_call("add", a=2) if tool_run else "Fine.")))
+            seen, render = [], srv.render
+            srv.render = lambda body: (seen.append([m["role"] for m in body["messages"]]), render(body))[1]  # noqa: B023
+            client = anthropic.Anthropic(base_url=f"http://127.0.0.1:{http_.port}", api_key="x", max_retries=0)
+            self.addCleanup(client.close)
+            if tool_run:
+                def add(a: int) -> str:
+                    """adds one"""
+                    return str(a + 1)
+                turns = list(client.beta.messages.tool_runner(
+                    model="m", max_tokens=200, tools=[anthropic.beta_tool(add)], max_iterations=3,
+                    messages=[{"role": "user", "content": "go"}]))
+                self.assertEqual([t.stop_reason for t in turns], ["tool_use"] * 3)
+                self.assertEqual(seen[-1], ["user", "assistant", "tool", "assistant", "tool"])
+            else:
+                thread = client.beta.messages.thread(model="m", max_tokens=50, system="Be brief.")
+                for text in ("one", "two", "three"):
+                    reply = thread.send({"role": "user", "content": text})
+                self.assertEqual(reply.content[0].text, "Fine.")
+                self.assertEqual(seen[-1], ["system"] + ["user", "assistant"] * 2 + ["user"])
 
     def test_thinking_streams_accumulate_to_the_whole_reply(self) -> None:
         # (Qwen3.8's template opens the thinking block: the SDKs rebuild reasoning, text and call from each route's stream

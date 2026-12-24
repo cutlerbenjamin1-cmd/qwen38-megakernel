@@ -8,6 +8,7 @@ import re
 import socket
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler
 
 import mk_limits
@@ -144,13 +145,14 @@ class Gate:
         return auth is not None and p[2] is not None and p[1] == auth[0] and p[2] == (auth[1] or 80)
 
 
-def error_object(path, code, message, kind):
+def error_object(path, code, message, kind, req_id=None):
     """the body of an error answered before a request's body is read (the gate's, the size and framing limits'), in the
     shape of the API of its path: Anthropic's on /v1/messages (its type for the status where it has one: 413
-    request_too_large, 503 overloaded_error), the OpenAI Responses API's on /v1/responses (code a string or null), else
-    llama-server's"""
+    request_too_large, 503 overloaded_error; req_id: its request_id), the OpenAI Responses API's on /v1/responses (code a
+    string or null), else llama-server's"""
     if path.startswith("/v1/messages"):
-        return {"type": "error", "error": {"type": ANTHROPIC_ERRORS.get(code, kind), "message": message}}
+        return {"type": "error", "error": {"type": ANTHROPIC_ERRORS.get(code, kind), "message": message},
+                "request_id": req_id}
     if path.startswith(("/v1/responses", "/responses")):
         return {"error": {"message": message, "type": kind, "param": None, "code": None}}
     return {"error": {"code": code, "message": message, "type": kind}}
@@ -329,6 +331,7 @@ class GatedHandler(BaseHTTPRequestHandler):
     # in an HTTP/1.0 request, RFC 9112 6.1: faulty framing to an HTTP/1.0 proxy): the response closes the connection
     unread = False
     path = ""  # the request's target ("" until its request line is parsed)
+    req_id = None  # the request's id, once an answer in Anthropic's shape needs it (anthropic_id)
 
     def log_message(self, *a):
         pass
@@ -339,6 +342,16 @@ class GatedHandler(BaseHTTPRequestHandler):
 
     def version_string(self):
         return self.server_version
+
+    def anthropic_id(self):
+        """the request's id as Anthropic's API gives it: the request-id header (end_headers), an error's request_id"""
+        if self.req_id is None:
+            self.req_id = "req_" + uuid.uuid4().hex
+        return self.req_id
+
+    def early_error(self, path, code, message, kind):
+        """error_object with the request's id where its shape has one"""
+        return error_object(path, code, message, kind, self.anthropic_id() if path.startswith("/v1/messages") else None)
 
     def send_error(self, code, message=None, explain=None):
         """the stdlib's own errors (a malformed request line 400, one over 64 KiB 414, a header line over 64 KiB or more
@@ -369,7 +382,7 @@ class GatedHandler(BaseHTTPRequestHandler):
         self.rfile = io.BufferedReader(self.reader)
 
     def handle_one_request(self):
-        self.cors = self.admitted = None
+        self.cors = self.admitted = self.req_id = None
         self.unread, self.path = False, ""
         super().handle_one_request()
         self.reader.done()
@@ -432,7 +445,7 @@ class GatedHandler(BaseHTTPRequestHandler):
         shape of the API of its path (error_object: the path is known from the request line), none for a HEAD"""
         path = self.path.split("?")[0]
         self.refused(f"{one_line(self.command or '', 40)} {one_line(path, 200)} -> {code}: {one_line(message)}")
-        data = json.dumps(error_object(path, code, message, kind)).encode()
+        data = json.dumps(self.early_error(path, code, message, kind)).encode()
         self.send_response(code)
         for k, v in headers:
             self.send_header(k, v)
@@ -451,10 +464,11 @@ class GatedHandler(BaseHTTPRequestHandler):
         super().send_response_only(code, message)
 
     def end_headers(self):
-        # (a web page of another origin cannot load an answer as an image, a script or a frame, nor tell its status from
-        # such a load (is the model busy?); the listed origins' CORS fetches are not such loads. Not on a 100 Continue:
-        # the answer follows it)
-        if self.sent_code >= 200:
+        if self.sent_code >= 200:  # (not on a 100 Continue: the answer follows it)
+            if self.req_id or self.path.startswith("/v1/messages"):
+                self.send_header("request-id", self.anthropic_id())
+            # (a web page of another origin cannot load an answer as an image, a script or a frame, nor tell its status
+            # from such a load (is the model busy?); the listed origins' CORS fetches are not such loads)
             for k, v in NO_EMBED_HEADERS:
                 self.send_header(k, v)
         if self.cors:

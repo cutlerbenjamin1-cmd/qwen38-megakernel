@@ -1578,7 +1578,8 @@ class AnthropicTests(_HttpCase):
         self.assertEqual((tu["type"], tu["name"], tu["input"], tu["id"][:6]), ("tool_use", "read_file", {"path": "/etc/hostname"}, "toolu_"))
         _, o = self._msg(_ScriptEngine(["Hmm", ".</think>", "\n\nFour"]), {**base, "thinking": {"type": "enabled", "budget_tokens": 1024}},
                          self.THINK)
-        self.assertEqual(o["content"], [{"type": "thinking", "thinking": "Hmm.", "signature": ""}, {"type": "text", "text": "Four"}])
+        self.assertEqual(o["content"], [{"type": "thinking", "thinking": "Hmm.", "signature": self.mk.thinking_signature("Hmm.")},
+                                        {"type": "text", "text": "Four"}])
 
     def test_stop_sequence_only_with_its_stop_reason(self) -> None:
         base = {"model": "claude-x", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
@@ -1684,7 +1685,7 @@ class ExtraRouteTests(_HttpCase):
                            ("/v1/chat/completions", {"messages": hi, "repetition_penalty": "x"}),
                            ("/v1/chat/completions", {"messages": hi, "max_tokens": 0}),
                            ("/v1/chat/completions", {"messages": hi, "max_tokens": 0, "stream": True}),
-                           ("/v1/messages", {"messages": hi, "max_tokens": 0})):
+                           ("/v1/messages", {"messages": hi, "max_tokens": 0, "stream": True})):
             self.assertEqual(self._post(http_, path, body)[0], 400, (path, body))
 
     def test_http10_stream_is_not_chunked(self) -> None:
