@@ -317,7 +317,7 @@ class SlotScheduler:
             return []
 
     def _prefilled(self, slot, job):
-        """the job's prompt is in: it decodes from the next cycle on"""
+        """the job's prompt is in: its slot decodes from now on"""
         del self.filling[slot]
         p = len(job.toks) - 1
         p = p // 32 * 32 if self.exact else p  # (MK_EXACT: checkpoints are on the 32-token scan grid)
@@ -335,6 +335,32 @@ class SlotScheduler:
                 except Exception as e:
                     log(f"slot {slot}: draft counters: {e!r}")
             self.active[slot] = job
+
+    def _step(self, slots):
+        """one engine call for decoding slots, their tokens to their requests; False: it failed, and they with it"""
+        try:
+            out = self.eng.slots_step(slots)
+        except Exception as e:
+            for s in slots:
+                self._fail(s, self.active.pop(s), e)
+            return False
+        for s, toks in zip(slots, out):
+            job = self.active[s]
+            if not toks:  # (its context is full: the reply ends at its length)
+                self._finish(s)
+                continue
+            self.seq[s] += toks
+            job.n += len(toks)
+            if job.st0 is not None:
+                try:  # (as in _prefilled: the reply keeps its counts so far)
+                    job.spent = tuple(b - a for a, b in zip(job.st0, self.stats(s)))
+                except Exception as e:
+                    job.st0 = None
+                    log(f"slot {s}: draft counters: {e!r}")
+            job.q.put((toks, job.spent))
+            if job.n >= job.max_new or any(self.eng.is_eog(t) for t in toks):
+                self._finish(s)
+        return True
 
     def run(self):
         while True:
@@ -394,7 +420,7 @@ class SlotScheduler:
             self.filling[slot] = job
         for slot in [s for s, j in self.active.items() if j.closed]:
             self._finish(slot)
-        slots = None  # (the slots this cycle steps)
+        fed = None  # (the slot whose prompt this cycle completes)
         if self.filling:  # one chunk of a waiting prompt: a closed one's slot is freed first; then the prompt with the
             # fewest tokens left (the oldest of those), unless one was passed over for as many tokens as it has left: the
             # oldest such, to its end. So no prompt waits longer than its own feed takes (MK_EXACT: the order changes no row)
@@ -408,8 +434,6 @@ class SlotScheduler:
                     self._abandon(slot, job, job.toks[:len(job.toks) - job.left])
                 else:
                     mixed = self.active and self.mix > 0
-                    if mixed:  # (a slot whose prompt this chunk completes decodes from the next cycle on)
-                        slots = sorted(self.active)
                     # (a call of its own can hold the whole prompt: a watcher stops it once the job is closed; a mixed
                     # chunk of 256 rows is within one engine chunk, which a cancel does not split)
                     left = job.left
@@ -421,35 +445,13 @@ class SlotScheduler:
                             other.passed += left - job.left
                     if job.left == 0:
                         self._prefilled(slot, job)
+                        fed = slot
             except PrefillCancelled:  # (its client left during the call: the engine went back to a checkpoint before it)
                 self._abandon(slot, job, self._kept(slot))
             except Exception as e:  # (the chunk's own request fails: the decoding slots were not stepped, they go on)
                 self.filling.pop(slot, None)
                 self._fail(slot, job, e)
-        if slots is None:
-            if not self.active:
-                return
-            slots = sorted(self.active)
-        try:
-            stepped = (slots, eng.slots_step(slots))
-        except Exception as e:
-            for s in slots:
-                self._fail(s, self.active.pop(s), e)
-            return
-        self.cycles += 1
-        for s, toks in zip(*stepped):
-            job = self.active[s]
-            if not toks:  # (its context is full: the reply ends at its length)
-                self._finish(s)
-                continue
-            self.seq[s] += toks
-            job.n += len(toks)
-            if job.st0 is not None:
-                try:  # (as in _prefilled: the reply keeps its counts so far)
-                    job.spent = tuple(b - a for a, b in zip(job.st0, self.stats(s)))
-                except Exception as e:
-                    job.st0 = None
-                    log(f"slot {s}: draft counters: {e!r}")
-            job.q.put((toks, job.spent))
-            if job.n >= job.max_new or any(eng.is_eog(t) for t in toks):
-                self._finish(s)
+        if fed in self.active:  # (its first token, which the prompt's last chunk made: the engine hands it out, no launch)
+            self._step([fed])
+        if self.active and self._step(sorted(self.active)):
+            self.cycles += 1

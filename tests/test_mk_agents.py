@@ -620,6 +620,33 @@ class AgentsTests(unittest.TestCase):
                     # (the checkpoints the choice goes by are the slots')
                     self.assertEqual(srv.sched.cks, [eng.cks[s] for s in range(n)])
 
+    def test_the_first_token_goes_out_when_the_prompt_is_in(self) -> None:
+        """a prompt fed beside a decoding slot: its first token goes out right after its last chunk, before the slots' next
+        launch, and that launch has its slot in it; a reply of one token frees its slot without one"""
+        for mix in ("256", "0"):  # (chunks beside the steps, or calls of their own)
+            eng = _SlotEngine(delay=0.002)
+            with unittest.mock.patch.dict("os.environ", {"MK_PF_MIX": mix}):
+                srv = _slot_server(self.mk, eng, n=2)
+            sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+            a = sched.submit([ord(c) for c in "a long story"], sp, 400, 1)
+            a.prompt(lambda: False)
+            for max_new in (6, 1):
+                b = sched.submit(list(range(3000, 3600)), sp, max_new, 2)
+                b.prompt(lambda: False)
+                while b.step():
+                    pass
+                i = max(i for i, c in enumerate(eng.calls) if c[:2] == ("prefill", b.slot))
+                t0 = time.time()
+                while len(eng.calls) < i + 3:
+                    self.assertLess(time.time() - t0, 5)
+                    time.sleep(0.002)
+                self.assertEqual(a.state, "decode")
+                self.assertEqual(eng.calls[i + 1:i + 3], [("step", (b.slot,)), ("step", (a.slot, b.slot) if max_new > 1 else
+                                                                                (a.slot,))], (mix, max_new))
+                b.close()
+            a.close()
+            self.idle(srv)
+
     def test_no_reuse_of_decoded_rows_without_exact(self) -> None:
         """MK_EXACT off: the follow-up's prompt goes to the engine at once (slot_begin appends to the decoded rows)"""
         eng = _SlotEngine()
