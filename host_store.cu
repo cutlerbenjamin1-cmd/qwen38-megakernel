@@ -19,11 +19,14 @@ char * MKEngine::Impl::hs_new() {
     char * c = nullptr;
     if (mk_host_alloc(reinterpret_cast<void **>(&c), hs_chunk, cudaHostAllocDefault) != cudaSuccess) {
         cudaGetLastError();
-        hs_most = hs_alloc; // (callers make room within it from now on, instead of failing at every copy)
+        hs_most = hs_alloc; // (callers make room within it meanwhile, instead of failing at every copy)
+        hs_again = std::chrono::steady_clock::now() + HS_AGAIN;
         fprintf(stderr, "[mk] warning: no more page-locked host memory for parked conversations and side requests: the store "
-                        "stays at %.0f MiB of its budget of %.0f MiB\n", hs_alloc / 1048576.0, hs_budget / 1048576.0);
+                        "stays at %.0f MiB of its budget of %.0f MiB (it tries again in %d minutes)\n", hs_alloc / 1048576.0,
+                hs_budget / 1048576.0, (int) HS_AGAIN.count());
         return nullptr;
     }
+    hs_most = SIZE_MAX;
     hs_alloc += hs_chunk;
     return c;
 }
@@ -641,6 +644,13 @@ bool MKEngine::side_begin() {
     if (I.sw_on) throw std::runtime_error("side_begin: a side request is already running");
     // (a slot call swaps a lane's rows and checkpoints in, which the side request would keep aside as its own)
     if (!I.lanes.empty()) throw std::runtime_error("side_begin: parallel slots are open");
+    // a capped store whose next try is due: here, where the caller can still make room for the copies within the cap (the
+    // side request's own copies would drop the kept sequence when it fails)
+    if (I.hs_most != SIZE_MAX && !I.hs_short() && I.hs_alloc + I.hs_chunk <= I.hs_budget) {
+        char * c = I.hs_new();
+        if (!c) return false;
+        I.hs_free.push_back(c);
+    }
     const auto t0 = std::chrono::steady_clock::now();
     I.hs_quiesce();
     I.kv_fold(); // (the shadow's gap as the side request finds it, which side_restore gives it back)

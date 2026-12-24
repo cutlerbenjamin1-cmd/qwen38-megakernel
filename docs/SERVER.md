@@ -354,7 +354,7 @@ out. Three server options size it:
 - `--park-mib` [8192]: the budget. On the replayed client traffic ([below](#measured-on-real-client-traffic)), both
   mixed sequences filled 8 GiB. A conversation is parked with fewer checkpoints when only that fits, and evicts nothing
   when it cannot fit at all. If the machine runs out of page-locked memory below the budget (a warning on the console),
-  the store works with what it has.
+  the store works with what it has and tries for more again after 5 minutes.
 - `--park-cks` [2]: checkpoints kept per parked conversation besides its pins. With exact reuse any checkpoint gives
   the same bits, so fewer only cost re-prefill after an edit. With 1, less is copied (47.9 instead of
   62.0 GiB over the two mixed sequences), but a parked conversation cannot resume before its last turn: 7% more

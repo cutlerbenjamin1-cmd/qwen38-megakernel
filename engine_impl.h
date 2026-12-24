@@ -970,8 +970,14 @@ struct MKEngine::Impl {
     // its pieces by byte offset instead (Parked; blob_room, blob_at).
     size_t hs_chunk = (size_t) std::max(1, mkenv::env_int("MK_STORE_CHUNK_MIB", 32)) << 20;
     size_t hs_budget = 0, hs_alloc = 0;
-    size_t hs_most = SIZE_MAX; // the bytes the store held when a pinned allocation failed: it takes no more (store_budget: again)
-    size_t hs_cap() const { return std::min(hs_budget, hs_most); } // the budget in effect
+    // hs_most: the bytes the store held when a pinned allocation failed (SIZE_MAX: none did, or one worked since). It takes no
+    // more until hs_again, HS_AGAIN later (store_budget: at once), and not while a side request runs, whose caller made room
+    // within that (side_begin makes a try that is due first)
+    size_t hs_most = SIZE_MAX;
+    static constexpr std::chrono::minutes HS_AGAIN{5};
+    std::chrono::steady_clock::time_point hs_again{};
+    bool hs_short() const { return hs_most != SIZE_MAX && (sw_on || std::chrono::steady_clock::now() < hs_again); }
+    size_t hs_cap() const { return hs_short() ? std::min(hs_budget, hs_most) : hs_budget; } // the budget in effect
     std::vector<char *> hs_free;
     double hs_ms = 0;      // the last side / park operation: wall time
     size_t hs_bytes = 0;   // ... bytes it copied

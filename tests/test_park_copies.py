@@ -568,6 +568,7 @@ EXPORT int mkt_side_end(int park, int * id) {
     return store_ok() ? r : -1;
 }
 EXPORT void mkt_host(int allocs) { HOST_LEFT = allocs; }
+EXPORT void mkt_later() { I.hs_again = {}; } // (HS_AGAIN is over since the last pinned allocation that failed)
 EXPORT long long mkt_store(int what) { return (long long) (what == 0 ? I.hs_cap() : what == 1 ? I.hs_room() : I.hs_alloc) / I.hs_chunk; }
 EXPORT void mkt_budget(int chunks) { E.store_budget(I.hs_chunk * (size_t) chunks); }
 // [0] KV bytes copied to the host, [1] to the device, [2] the last park / unpark's bytes, [3] shadow on, [4] its gap's
@@ -714,8 +715,11 @@ def _tu():
         "@RINGVB@": _one(impl, r"^ *size_t ring_vb\(\) const \{[^\n]*\}$", "ring_vb"),
         "@RINGSB@": _one(impl, r"^ *size_t ring_sb\(\) const \{[^\n]*\}$", "ring_sb"),
         "@BLOB@": _one(impl, r"^(( *)struct Blob \{\n.*?^\2\};)", "struct Blob"),
-        "@CAP@": (_one(impl, r"^ *size_t hs_most = [^\n]*$", "hs_most") + "\n" +
-                  _one(impl, r"^ *size_t hs_cap\(\) const \{[^\n]*$", "hs_cap")),
+        "@CAP@": "\n".join((_one(impl, r"^ *size_t hs_most = [^\n]*$", "hs_most"),
+                            _one(impl, r"^ *static constexpr std::chrono::minutes HS_AGAIN[^\n]*$", "HS_AGAIN"),
+                            _one(impl, r"^ *std::chrono::steady_clock::time_point hs_again[^\n]*$", "hs_again"),
+                            _one(impl, r"^ *bool hs_short\(\) const \{[^\n]*$", "hs_short"),
+                            _one(impl, r"^ *size_t hs_cap\(\) const \{[^\n]*$", "hs_cap"))),
         "@SWCK@": _one(impl, r"^(( *)struct SwCk \{\n.*?^\2\};)", "struct SwCk"),
         "@HELD@": _one(impl, r"^ *bool sw_ck_held\(int i\) const \{[^\n]*\}$", "sw_ck_held"),
         "@ROOM@": _one(impl, r"^(( *)size_t hs_room\(\) const \{\n.*?^\2\})", "hs_room"),
@@ -1018,6 +1022,38 @@ class ParkCopies(_Case):
         self.park(1)  # (within what it holds)
         self.L.mkt_host(-1)
         self.L.mkt_budget(100000)  # (a budget set again: it grows again)
+        self.assertEqual(self.L.mkt_store(0), 100000)
+
+    def test_a_capped_store_tries_page_locked_memory_again_later(self):
+        self.init()
+        self.addCleanup(self.L.mkt_host, -1)
+        self.L.mkt_store.restype = ctypes.c_longlong
+        self.L.mkt_write(0, 200, 0)
+        a = self.park()
+        n = self.L.mkt_store(2)
+        self.L.mkt_host(0)
+        self.assertEqual(self.L.mkt_park(1), -1, self.err())
+        self.L.mkt_host(-1)  # (there is memory again)
+        self.assertEqual((self.L.mkt_park(1), self.L.mkt_store(0)), (-1, n))  # (not tried at every call)
+        self.L.mkt_later()
+        self.assertEqual(self.L.mkt_store(0), 100000)  # (its callers count with the budget again)
+        b = self.park(1)
+        self.assertGreater(self.L.mkt_store(2), n)
+        self.assertEqual(self.L.mkt_store(0), 100000)
+        # a side request: a try that is due comes before it starts, and the cap that try finds holds while it runs
+        n = self.L.mkt_store(2)
+        self.L.mkt_host(0)
+        self.assertEqual(self.L.mkt_side_begin(), 0)  # (no free chunk: refused)
+        self.L.mkt_drop(a)
+        self.L.mkt_drop(b)
+        self.L.mkt_later()
+        self.assertEqual((self.L.mkt_side_begin(), self.L.mkt_store(0)), (0, n))  # (the caller makes room within the cap)
+        self.assertEqual(self.L.mkt_side_begin(), 1, self.err())
+        self.L.mkt_later()
+        self.assertEqual(self.L.mkt_store(0), n)
+        self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, self.err())
+        self.L.mkt_host(-1)
+        self.assertEqual((self.L.mkt_side_begin(), self.L.mkt_store(2)), (1, n + 1), self.err())
         self.assertEqual(self.L.mkt_store(0), 100000)
 
     def failing(self, start, call):
