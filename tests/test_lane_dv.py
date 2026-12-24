@@ -24,12 +24,13 @@ TU = EXPORT + r'''
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 constexpr int DV_EXTRA = 16, VOCAB = 1000, BASE = 10, CAP = BASE + DV_EXTRA;
 enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToDevice = 3 };
-#define CK(x) (x)
+#define CK(x) do { if ((x) != 0) throw std::runtime_error("a failed copy"); } while (0)
 struct Mat { int N, type; };
 struct ModelW { Mat head, head_d; const int * draft_ids; };
 static ModelW cWdev; // the device's constant copy of hw
@@ -53,8 +54,10 @@ static void host_wait() {
 }
 static int cudaMemcpy(void * d, const void * s, size_t n, int) { ops += tag(d); host_wait(); memcpy(d, s, n); return 0; }
 static int cudaMemcpyAsync(void * d, const void * s, size_t n, int, int) { ops += tag(d); late.push_back({d, s, n, {}}); return 0; }
+static int fail_at = 0; // (set_cW's call from now on that fails: 0 none)
 namespace mkl {
 static int set_cW(const void * s, size_t n, size_t off) {
+    if (fail_at > 0 && --fail_at == 0) return 1;
     ops += off == offsetof(ModelW, draft_ids) ? 'p' : 'c';
     host_wait();
     memcpy(reinterpret_cast<char *>(&cWdev) + off, s, n);
@@ -144,6 +147,15 @@ EXPORT void mkt_lane_add(int k, const int * t, int n) { host_wait(), I.dv_lane_a
 EXPORT void mkt_rebuild(const int * t, int n) { I.dv_truncate(BASE), I.dv_add(t, (size_t) n); } // (dv_rebuild's calls)
 EXPORT void mkt_set(const int * t, int n) { I.dv_set(std::vector<int>(t, t + n)); }
 EXPORT void mkt_point() { I.dv_point(); }
+EXPORT int mkt_point_failing(int k) { // (its k-th copy fails; 1: it threw)
+    fail_at = k;
+    try {
+        I.dv_point();
+    } catch (const std::runtime_error &) {
+        return 1;
+    }
+    return fail_at = 0;
+}
 EXPORT void mkt_trunc(int n) { I.dv_truncate((size_t) n); }
 EXPORT void mkt_back(int n, int last) { I.dv_back((size_t) n, last); }
 // whether token t is marked as in the live list (dv_in)
@@ -284,6 +296,20 @@ class LaneDraftVocab(unittest.TestCase):
             self.assertEqual(self.L.mkt_cw_n(), 10)
             self.L.mkt_point()
             self.assertEqual(self.ops(), "")  # (cW is its list already)
+        self.run_both(f)
+
+    def test_a_failed_copy_of_the_list_s_address_or_count_is_made_again(self):
+        def f(pinned):
+            for k in (1, 2):
+                for live, n in ((0, 14), (-1, 12)):  # (the next launch: the same slot's, or the own sequence's)
+                    self.L.mkt_setup(pinned)
+                    self.add(200, 201)
+                    self.lane_add(0, 300, 301, 302)
+                    self.L.mkt_live(0)
+                    self.assertEqual(self.L.mkt_point_failing(k), 1)
+                    self.L.mkt_live(live)
+                    self.L.mkt_point()
+                    self.assertEqual((self.check(), self.L.mkt_cw_n()), (live + 1, n), f"copy {k}")
         self.run_both(f)
 
     def test_each_slot_its_own_list(self):

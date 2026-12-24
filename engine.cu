@@ -146,10 +146,12 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
 
 void MKEngine::Impl::dv_point() {
     if (dv_in.empty() || (hw.draft_ids == dv_dev && hw.head_d.N == (int) dv_ids.size())) return;
+    const int rows = (int) dv_ids.size();
+    hw.draft_ids = nullptr; // (no list's until both copies are in: after one that fails the next call makes them again)
+    CK(mkl::set_cW(&dv_dev, sizeof(dv_dev), offsetof(ModelW, draft_ids)));
+    CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     hw.draft_ids = dv_dev;
-    hw.head_d.N = (int) dv_ids.size();
-    CK(mkl::set_cW(&hw.draft_ids, sizeof(hw.draft_ids), offsetof(ModelW, draft_ids)));
-    CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    hw.head_d.N = rows;
 }
 
 void MKEngine::Impl::dv_reset() {
