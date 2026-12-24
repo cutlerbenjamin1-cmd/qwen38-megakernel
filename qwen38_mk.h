@@ -55,6 +55,8 @@ class MKEngine {
     MKEngine(const std::string & gguf_path, int ctx, int n_draft, const std::string & draft_vocab = "", int kv_mode = -1,
              const std::string & mtp = "");
     ~MKEngine();
+    MKEngine(const MKEngine &) = delete; // (it owns the device's buffers)
+    MKEngine & operator=(const MKEngine &) = delete;
 
     // Clears all sequence state (KV, recurrent state, positions).
     void reset();
@@ -122,11 +124,15 @@ class MKEngine {
     std::vector<int> ck_pinned() const;
     // Asks a batched prefill running on another thread (or the next one) to stop at its next chunk boundary: a host flag
     // read between chunks, no GPU work, callable from any thread. That prefill() then waits for the chunks already on
-    // the GPU and throws MKCancelled, with nothing of it kept: the sequence and the recurrent state go back to the newest
-    // checkpoint the call neither saved nor evicted (the checkpoints it saved are dropped, and so are those it evicted
-    // to make room for them, whose slots may hold its snapshots: e.g. back at 4096, not at 5120, when it took 5120's
-    // slot), or to a reset when there is none; the draft vocabulary and the image spans go back to what they were at
-    // that position. Each prefill() clears the flag when it returns; cancel(false) clears it too.
+    // the GPU and throws MKCancelled. MK_EXACT (the prefill started on the 32-token grid): the sequence ends at that chunk
+    // boundary, as a prefill of the tokens before it leaves it, with the checkpoints up to there and one at the boundary
+    // (a parallel slot: none there); a prefill of the rest goes on from it. Otherwise nothing of it is kept: the sequence
+    // and the recurrent state go back to the newest checkpoint the call neither saved nor evicted (the checkpoints it
+    // saved are dropped, and so are those it evicted to make room for them, whose slots may hold its snapshots: e.g. back
+    // at 4096, not at 5120, when it took 5120's slot), or to a reset when there is none; the draft vocabulary and the image
+    // spans go back to what they were at that position. sequence() says where it ends. Each prefill() clears the flag when
+    // it ends, also when it refuses the prompt; cancel(false) clears it too. score_logits() without logits to give in its
+    // batched part stops there too (the sequence is then empty).
     void cancel(bool on = true);
     // Progress of the prefill() running on another thread (callable from any thread; host counters, no GPU work): *done
     // of the *total positions of its batched part are processed. After it returns: that prefill's last values.
@@ -202,6 +208,9 @@ class MKEngine {
     // prefill (the next turn's tokens: it refeeds from the committed position and rebuilds them, as the server does).
     // step() before that throws where it would read them: the first step unless no accepted draft is pending (as right
     // after a prefill) and the drafts are greedy-verified or point-mass, and any step with penalties.
+    // MK_EXACT with MK_STORE_LIVE=0 (a caller that resumes only at checkpoints, as the server with exact reuse): the
+    // copies leave out the recurrent state and the window rings. A conversation that came back then needs rewind_to one of
+    // its checkpoints, or reset, before prefill, step, last_hidden or state_digest (they throw).
     int park(int max_checkpoints);
     bool unpark(int id);
     bool park_drop(int id);
@@ -241,14 +250,15 @@ class MKEngine {
     // launch, each slot up to 1 + MAXT / n - 1 tokens), the tokens each emitted (a slot's first call after its prefill:
     // the prefill's token only; empty: its context is full); a listed slot whose prompt is not fully fed (slot_prefill has
     // not returned 0) fails the call (std::runtime_error) before anything runs.
-    // slots_step_mixed: pslot's next prompt chunk, then slots_step (a failed chunk steps nothing: no token is lost).
+    // slots_step_mixed: pslot's next prompt chunk, then slots_step (a failed chunk steps nothing: no token is lost). pslot
+    // may be among the slots: it emits nothing while remain > 0. remain is set as soon as the chunk is in.
     // Slot calls do not change the engine's own sequence (a slot call may leave its slot's state in the engine's members
     // for the next call on it; a call on the own sequence puts it away first). Slots of no more positions than the
     // engine's own context read its RoPE table: images on the engine's own sequence (prefill, score_logits, unpark) are
     // refused then.
     // An MKCudaError fails the slots the call ran on: slot_prefill / slots_step refuse them (std::runtime_error) until
     // slot_begin, which starts them from scratch (reuses nothing). A slot_prefill stopped by cancel() (MKCancelled) queues
-    // the prompt's rest again from where the slot's sequence went back to.
+    // the prompt's rest again from where the slot's sequence ends.
     int slots_open(int n, int ctx, int seg_tokens = 0);
     int slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p, unsigned long long seed,
                    int share_len = 0, bool pin = false);

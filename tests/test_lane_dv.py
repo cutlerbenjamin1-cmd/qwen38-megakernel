@@ -1,9 +1,10 @@
-"""Per-slot draft vocabularies without a GPU: engine.cu's dv_add / dv_point / dv_truncate and lanes.cu's dv_lane_add, cut out
-of the sources into a small library (a C++ compiler on PATH) around host arrays that stand in for the device copies and
+"""Per-slot draft vocabularies without a GPU: engine.cu's dv_add / dv_point / dv_truncate, lanes.cu's dv_lane_add and
+host_store.cu's dv_set, cut out of the sources into a small library (a C++ compiler on PATH) around host arrays that stand in for the device copies and
 for cW's draft list (its id pointer and row count). Each sequence (the engine's own, two slots) keeps its own list on its
 own device copy; a slot's row-count word follows its list; cW is pointed at the live sequence's list only by dv_point, and a
 list's row count reaches cW only while cW reads that list. The engine's own list without slots takes the same copies as
-before (ids into its buffer, the count to cW)."""
+before (ids into its buffer, the count to cW). The asynchronous copies read their pinned source as late as the device may:
+when the host next waits for it. A launch must find its own list then."""
 import ctypes
 import os
 import re
@@ -39,15 +40,31 @@ static char tag(const void * d) {
         if (d == &bufs[b][0]) return 'w';
     return 'i';
 }
-static int cudaMemcpy(void * d, const void * s, size_t n, int) { ops += tag(d); memcpy(d, s, n); return 0; }
-static int cudaMemcpyAsync(void * d, const void * s, size_t n, int, int) { ops += tag(d); memcpy(d, s, n); return 0; }
+// the stream's work the host has not waited for: asynchronous copies, and launches (d null) that must read the list `want`
+struct Late { void * d; const void * s; size_t n; std::vector<int> want; };
+static std::vector<Late> late;
+static int bad = 0; // (launches that read another list)
+static void host_wait() {
+    for (const Late & c : late) {
+        if (c.d) memcpy(c.d, c.s, c.n);
+        else bad += cWdev.head_d.N != (int) c.want.size() || memcmp(cWdev.draft_ids, c.want.data(), c.want.size() * sizeof(int));
+    }
+    late.clear();
+}
+static int cudaMemcpy(void * d, const void * s, size_t n, int) { ops += tag(d); host_wait(); memcpy(d, s, n); return 0; }
+static int cudaMemcpyAsync(void * d, const void * s, size_t n, int, int) { ops += tag(d); late.push_back({d, s, n, {}}); return 0; }
 namespace mkl {
 static int set_cW(const void * s, size_t n, size_t off) {
     ops += off == offsetof(ModelW, draft_ids) ? 'p' : 'c';
+    host_wait();
     memcpy(reinterpret_cast<char *>(&cWdev) + off, s, n);
     return 0;
 }
-static int set_cW_async(const void * s, size_t n, size_t off, int, int) { return set_cW(s, n, off); }
+static int set_cW_async(const void * s, size_t n, size_t off, int, int) {
+    ops += 'c';
+    late.push_back({reinterpret_cast<char *>(&cWdev) + off, s, n, {}});
+    return 0;
+}
 }
 struct MKEngine { struct Impl {
     struct Lane {
@@ -68,6 +85,7 @@ struct MKEngine { struct Impl {
     void dv_point();
     void dv_truncate(size_t n);
     void dv_back(size_t n, int last);
+    void dv_set(const std::vector<int> & ids);
     void dv_lane_add(Lane & l, const int * toks, size_t n);
     void lane_dv_swap(Lane & l) { // (lane_swap's draft-vocabulary lines)
 @SWAP@
@@ -77,12 +95,15 @@ struct MKEngine { struct Impl {
 @POINT@
 @TRUNC@
 @BACK@
+@SET@
 @LANEADD@
 static MKEngine::Impl I;
 static int pins[3][CAP + 1];
 // a fresh engine with the base list BASE ids (100 + i); slots: copies of it as slots_open makes them; pinned: dv_pin or not
 EXPORT void mkt_setup(int pinned) {
     I = MKEngine::Impl{};
+    late.clear();
+    bad = 0;
     memset(bufs, 0, sizeof bufs);
     I.dv_in.assign(VOCAB, 0);
     for (int i = 0; i < BASE; i++) {
@@ -113,8 +134,15 @@ EXPORT void mkt_live(int k) { // (lane_in / lane_out's swap: k = -1 the engine's
     I.live = k;
     if (k >= 0) I.lane_dv_swap(I.lanes[k]);
 }
-EXPORT void mkt_add(const int * t, int n) { I.dv_add(t, (size_t) n); }
-EXPORT void mkt_lane_add(int k, const int * t, int n) { I.dv_lane_add(I.lanes[k], t, (size_t) n); }
+// a solo launch of the live sequence; launches so far that did not read their sequence's list
+EXPORT void mkt_launch() { I.dv_point(), late.push_back({nullptr, nullptr, 0, I.dv_ids}); }
+EXPORT int mkt_bad() { return host_wait(), bad; }
+// (wait_device after a launch comes before every add but dv_rebuild's)
+EXPORT void mkt_add_only(const int * t, int n) { I.dv_add(t, (size_t) n); }
+EXPORT void mkt_add(const int * t, int n) { host_wait(), I.dv_add(t, (size_t) n); }
+EXPORT void mkt_lane_add(int k, const int * t, int n) { host_wait(), I.dv_lane_add(I.lanes[k], t, (size_t) n); }
+EXPORT void mkt_rebuild(const int * t, int n) { I.dv_truncate(BASE), I.dv_add(t, (size_t) n); } // (dv_rebuild's calls)
+EXPORT void mkt_set(const int * t, int n) { I.dv_set(std::vector<int>(t, t + n)); }
 EXPORT void mkt_point() { I.dv_point(); }
 EXPORT void mkt_trunc(int n) { I.dv_truncate((size_t) n); }
 EXPORT void mkt_back(int n, int last) { I.dv_back((size_t) n, last); }
@@ -124,15 +152,16 @@ EXPORT const char * mkt_ops() { return ops.c_str(); }
 EXPORT void mkt_ops_clear() { ops.clear(); }
 // cW's list: which buffer (0 own, 1 / 2 slot 0 / 1, -1 other) and its count; the host mirror must equal it
 EXPORT int mkt_cw_buf() {
+    host_wait();
     if (I.hw.draft_ids != cWdev.draft_ids || I.hw.head_d.N != cWdev.head_d.N) return -2;
     for (int b = 0; b < 3; b++)
         if (cWdev.draft_ids == (b ? &bufs[b][1] : bufs[0])) return b;
     return -1;
 }
-EXPORT int mkt_cw_n() { return cWdev.head_d.N; }
+EXPORT int mkt_cw_n() { return host_wait(), cWdev.head_d.N; }
 // buffer b's ids (n of them) into out; its count word
-EXPORT void mkt_buf(int b, int * out, int n) { memcpy(out, b ? &bufs[b][1] : bufs[0], n * sizeof(int)); }
-EXPORT int mkt_word(int b) { return bufs[b][0]; }
+EXPORT void mkt_buf(int b, int * out, int n) { host_wait(), memcpy(out, b ? &bufs[b][1] : bufs[0], n * sizeof(int)); }
+EXPORT int mkt_word(int b) { return host_wait(), bufs[b][0]; }
 // sequence s's host list (s = -1 own, 0 / 1 slot), wherever it is now; its size
 EXPORT int mkt_list(int s, int * out) {
     const std::vector<int> & v = (s == I.live) ? I.dv_ids : s < 0 ? I.lanes[I.live].dv_ids : I.lanes[s].dv_ids;
@@ -181,6 +210,7 @@ class LaneDraftVocab(unittest.TestCase):
                   .replace("@POINT@", _cut("engine.cu", "void MKEngine::Impl::dv_point() {"))
                   .replace("@TRUNC@", _cut("engine.cu", "void MKEngine::Impl::dv_truncate(size_t n) {"))
                   .replace("@BACK@", _cut("engine.cu", "void MKEngine::Impl::dv_back(size_t n, int last) {"))
+                  .replace("@SET@", _cut("host_store.cu", "void MKEngine::Impl::dv_set(const std::vector<int> & ids) {"))
                   .replace("@LANEADD@", _cut("lanes.cu", "void MKEngine::Impl::dv_lane_add(Lane & l, const int * toks, size_t n) {")))
             src = Path(cls.dir, "lanedv.cpp")
             src.write_text(tu, encoding="utf-8")
@@ -304,6 +334,48 @@ class LaneDraftVocab(unittest.TestCase):
             self.lane_add(1, 401)
             self.assertEqual(self.lst(1), self.BASE + [400, 401])
             self.assertEqual(self.check(), 0)
+        self.run_both(f)
+
+    def test_a_launch_reads_the_list_of_its_time(self):
+        def f(pinned):
+            self.add(200, 201, 202)
+            self.L.mkt_launch()
+            self.add(203)  # (the pad's slot: staged again only after the launch's wait)
+            self.L.mkt_launch()
+            self.L.mkt_rebuild(*ints(300, 301))  # (no wait but the one of the truncate's copy)
+            self.L.mkt_launch()
+            self.assertEqual(self.lst(-1), self.BASE + [300, 301])
+            self.L.mkt_live(0)
+            self.L.mkt_rebuild(*ints(400, 401, 402))  # (cW reads the own list: the count word's copy waits)
+            self.L.mkt_launch()
+            self.L.mkt_rebuild(*ints(500))
+            self.L.mkt_launch()
+            self.L.mkt_live(-1)
+            self.L.mkt_rebuild(*ints(600, 601, 602))  # (cW reads the slot's: no copy to make, dv_point's waits)
+            self.L.mkt_launch()
+            self.assertEqual(self.check(), 0)
+            self.assertEqual(self.L.mkt_bad(), 0)
+        self.run_both(f)
+
+    def test_an_add_right_after_a_launch_would_change_its_list(self):
+        for pinned in (1, 0):  # (what the wait before each add is for; the synchronous copies have their own)
+            self.L.mkt_setup(pinned)
+            self.add(200, 201)
+            self.L.mkt_launch()
+            self.L.mkt_add_only(*ints(202, 203))
+            self.assertEqual(self.L.mkt_bad(), pinned)
+
+    def test_a_restored_list_has_whole_pairs(self):
+        def f(pinned):
+            self.L.mkt_set(*ints(*self.BASE, 200, 201, 202))  # (a list without its pad)
+            self.assertEqual(self.lst(-1), self.BASE + [200, 201, 202, 202])
+            self.assertEqual(self.check(), 0)
+            self.assertEqual(self.L.mkt_cw_n(), 14)
+            v = self.BASE + [300, 301, 302, 302]  # (as book_get copies it)
+            self.L.mkt_set(*ints(*v))
+            self.assertEqual(self.lst(-1), v)
+            self.assertEqual(self.check(), 0)
+            self.assertEqual([self.L.mkt_in(t) for t in (200, 300, 302)], [0, 1, 1])
         self.run_both(f)
 
     def test_back_puts_the_pad_back(self):

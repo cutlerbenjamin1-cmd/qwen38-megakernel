@@ -49,8 +49,8 @@ std::string MKEngine::Impl::hex64(unsigned long long v) {
     return b;
 }
 
-// an environment entry whose name marks a secret: KEY, TOKEN, SECRET, PASS or PASSWORD as one of the _-separated words of
-// the name (MK_API_KEY, MK_CLIENT_KEY, MK_HF_TOKEN). The engine reads no such variable, and the key is stored in clear text.
+// an environment entry whose name marks a secret: one of these words between the _ of the name (MK_API_KEY, MK_CLIENT_KEY,
+// MK_HF_TOKEN). The engine reads no such variable, and the key is stored in clear text.
 static bool secret_name(const char * e) {
     std::string w;
     for (const char * c = e;; c++) {
@@ -58,7 +58,8 @@ static bool secret_name(const char * e) {
             w += (char) std::toupper((unsigned char) *c);
             continue;
         }
-        if (w == "KEY" || w == "TOKEN" || w == "SECRET" || w == "PASS" || w == "PASSWORD") return true;
+        for (const char * s : {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD", "APIKEY", "PASSWD", "PWD", "AUTH", "CREDENTIAL", "CREDENTIALS"})
+            if (w == s) return true;
         if (!*c || *c == '=') return false;
         w.clear();
     }

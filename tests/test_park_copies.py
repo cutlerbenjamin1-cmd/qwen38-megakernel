@@ -4,7 +4,9 @@ conversation an unpark brought back copies only the KV rows written since (the s
 entry the device does not hold (kv_note / kv_fold), and every entry still restores exactly the bytes a full copy
 gives: through random sequences of writes, rewinds, checkpoints, parks, unparks, drops, side requests and budget cuts, for
 q8 and fp16 KV, window rings, checkpoints with rings, device checkpoints and small store chunks. A write the engine did not
-note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row."""
+note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row. A host allocation
+that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold.
+Without the live state in the copies (MK_STORE_LIVE=0) the KV rows and the checkpoints come back as before."""
 import ctypes
 import os
 import re
@@ -29,6 +31,7 @@ TU = EXPORT + r'''
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -41,13 +44,25 @@ TU = EXPORT + r'''
 #define MK_TEST_PARK_FLIP 0
 #endif
 #define MK_TEST_NAN 0
+// the library's allocations (vectors, map nodes): number FAIL_NEW from now on (1: the next; 0: none) throws std::bad_alloc
+static long FAIL_NEW = 0;
+void * operator new(size_t n) {
+    if (FAIL_NEW > 0 && --FAIL_NEW == 0) throw std::bad_alloc();
+    if (void * p = malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void * p) noexcept { free(p); }
+void operator delete(void * p, size_t) noexcept { free(p); }
 typedef int cudaError_t;
 enum { cudaSuccess = 0, cudaErrorMemoryAllocation = 2, cudaHostAllocDefault = 0, cudaMemcpyHostToDevice = 1,
        cudaMemcpyDeviceToHost = 2 };
 #define CK(x) (void) (x)
 typedef uint16_t __half;
 static size_t D2H = 0, H2D = 0; // (bytes of the copies on stream 0)
+static long HOST_LEFT = -1; // (pinned allocations that succeed before they fail: -1 all)
 static cudaError_t mk_host_alloc(void ** p, size_t n, unsigned) {
+    if (HOST_LEFT == 0) return cudaErrorMemoryAllocation;
+    if (HOST_LEFT > 0) HOST_LEFT--;
     *p = malloc(n);
     return *p ? cudaSuccess : cudaErrorMemoryAllocation;
 }
@@ -68,6 +83,7 @@ static cudaError_t cudaMemcpy(void * d, const void * s, size_t n, int) {
 }
 constexpr int MAXD = 8, NKV = 2, HD = 64, N_ATT_SLOTS = 3;
 struct Ctl { int n = 0, dn_c = 0, mtp_valid = 0; };
+struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct MKEngine {
     struct Impl;
     Impl * p_ = nullptr;
@@ -84,6 +100,7 @@ struct MKEngine {
     void store_budget(size_t bytes);
 };
 struct MKEngine::Impl {
+@AFTER@
     struct {
         int ctx = 0, kvq8 = 1, kvwin = 0, kvrc = 0;
         int kvb[2][N_ATT_SLOTS] = {};
@@ -111,6 +128,7 @@ struct MKEngine::Impl {
     unsigned long long ck_wgen = 0;
     std::vector<CkSlot> ck;
     struct Book { std::vector<int> seq; Ctl ctl{}; std::vector<int> spans; int kv_top = 0; };
+    bool keep_live = true;
     std::vector<int> seq, lanes;
     int kv_top = 0, live = -1;
     Ctl hctl{};
@@ -118,6 +136,7 @@ struct MKEngine::Impl {
 @RINGVB@
 @RINGSB@
     size_t hs_chunk = 64, hs_budget = 0, hs_alloc = 0;
+@CAP@
     std::vector<char *> hs_free;
     double hs_ms = 0;
     size_t hs_bytes = 0;
@@ -144,7 +163,12 @@ struct MKEngine::Impl {
     void hs_quiesce() {}
     double wd_long() const { return 0.0; }
     void wait_all(const char *, double) {}
-    void wait_device(const char *, double) {}
+    int fail_wait = 0; // (the wait for the kept sequence's copies: 1 a failed device call, 2 another failure)
+    void wait_device(const char * what, double) {
+        if (!fail_wait || strcmp(what, "side request copies")) return;
+        if (fail_wait == 1) throw MKCudaError("a failed copy");
+        throw std::runtime_error("no more");
+    }
     void rope_own_check() const {}
     void own_live() {} // (a parallel slot left live put away first: never live here, live < 0)
     struct OwnPeek {
@@ -289,7 +313,7 @@ static std::vector<int> held() {
 }
 static bool same(const Snap & s, const char * what) { // the device holds s (its rows, rings and state, its checkpoints)
     if (rows(0, s.top) != s.kv) return ERR = std::string(what) + ": KV rows differ", false;
-    if (live_bytes() != s.live) return ERR = std::string(what) + ": rings / state differ", false;
+    if (I.keep_live && live_bytes() != s.live) return ERR = std::string(what) + ": rings / state differ", false;
     for (const auto & c : s.cks)
         if (I.ck[c.first].pos >= 0 && ck_bytes(c.first) != c.second) return ERR = std::string(what) + ": checkpoint block differs", false;
     return true;
@@ -378,6 +402,7 @@ EXPORT void mkt_init(int q8, int ctx, int chunk, int budget, int kvrc, int exact
         if (I.ring_bytes_ck) c.ring = dev(I.ring_bytes_ck);
     }
 }
+EXPORT void mkt_keep_live(int on) { I.keep_live = on != 0; }
 EXPORT void mkt_seed(unsigned s) { RNG.seed(s), BYTE = s * 2654435761u + 1; }
 EXPORT void mkt_note(int on) { NOTE = on != 0; }
 EXPORT void mkt_ckgen(int on) { CKGEN = on != 0; }
@@ -411,12 +436,21 @@ EXPORT int mkt_ck(int si, int pos, int pin) { // a checkpoint saved into slot si
     c.pos = pos, c.pin = pin != 0;
     return 1;
 }
+static long ARM = 0; // (mkt_park's, mkt_side_begin's and mkt_side_end's FAIL_NEW for the engine's call)
+static bool FIRED = false;
+struct Failing {
+    Failing() { FAIL_NEW = ARM; }
+    ~Failing() { FIRED = ARM > 0 && FAIL_NEW == 0, FAIL_NEW = 0; }
+};
+EXPORT void mkt_arm(int n) { ARM = n; }
+EXPORT int mkt_fired() { return FIRED; }
 // park: its id (0 empty, -1 no room) after the checks (the entry holds the device's bytes, no more chunks than a fresh copy)
 EXPORT int mkt_park(int k) {
     const size_t need = E.park_need(k);
     const Snap s = snap(I.park_cks(k));
     int id;
     try {
+        const Failing f;
         id = E.park(k);
     } catch (const std::exception & x) {
         return ERR = x.what(), -3;
@@ -452,8 +486,16 @@ EXPORT int mkt_drop(int id) {
 static Snap KEPT;
 EXPORT int mkt_side_begin() {
     KEPT = snap(held());
-    return E.side_begin();
+    try {
+        const Failing f;
+        return E.side_begin();
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
 }
+EXPORT void mkt_fail_wait(int what) { I.fail_wait = what; }
+EXPORT int mkt_entries() { return (int) I.parked.size(); }
+EXPORT int mkt_store_ok() { return store_ok(); }
 EXPORT int mkt_side_unpark(int id) { // (right after side_begin) 1: the side request continues entry id
     if (!SN.count(id)) return -1;
     const Snap s = SN[id];
@@ -464,15 +506,29 @@ EXPORT int mkt_side_unpark(int id) { // (right after side_begin) 1: the side req
     }
     return store_ok() ? r : -1;
 }
-// side_end (park < 0) or side_end_park(park): 1 the kept sequence came back (checked), 0 it was dropped; *id its own entry
+// side_end (park < 0) or side_end_park(park): 1 the kept sequence came back (checked), 0 it was dropped; *id its own entry;
+// -4: an MKCudaError, after which the C API drops the side request (side_drop)
 EXPORT int mkt_side_end(int park, int * id) {
     *id = 0;
     const Snap own = snap(I.park_cks(std::max(park, 0)));
-    const int r = park < 0 ? E.side_end() : E.side_end_park(park, id);
+    int r;
+    try {
+        const Failing f;
+        r = park < 0 ? E.side_end() : E.side_end_park(park, id);
+    } catch (const MKCudaError & x) {
+        ERR = x.what();
+        if (I.sw_on) E.side_drop();
+        else E.reset();
+        return -4;
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
     if (*id > 0) SN[*id] = own;
     if (r == 1 && !same(KEPT, "side_end")) return -1; // (its checkpoints: those it still has)
     return store_ok() ? r : -1;
 }
+EXPORT void mkt_host(int allocs) { HOST_LEFT = allocs; }
+EXPORT long long mkt_store(int what) { return (long long) (what == 0 ? I.hs_cap() : what == 1 ? I.hs_room() : I.hs_alloc) / I.hs_chunk; }
 EXPORT void mkt_budget(int chunks) { E.store_budget(I.hs_chunk * (size_t) chunks); }
 // [0] KV bytes copied to the host, [1] to the device, [2] the last park / unpark's bytes, [3] shadow on, [4] its gap's
 // first row, [5] its gap's end, [6] its top, [7] store bytes in use, [8] allocated
@@ -481,6 +537,8 @@ EXPORT void mkt_stats(long long * o) {
     o[5] = I.shadow.ghi, o[6] = I.shadow.top, o[7] = (long long) I.hs_used(), o[8] = (long long) I.hs_alloc;
     D2H = H2D = 0;
 }
+// the shadow's first range from row a on (no code makes such a one)
+EXPORT void mkt_shadow_from(int a) { I.shadow.kv.at(0).off += I.kv_token_bytes() * (size_t) a, I.shadow.kv[0].a = a; }
 EXPORT long long mkt_token_bytes() { return (long long) I.kv_token_bytes(); }
 EXPORT long long mkt_live_bytes() { return (long long) I.live_bytes(); }
 EXPORT long long mkt_ck_bytes() { return (long long) I.ck_item_bytes(I.ring_bytes_ck > 0); }
@@ -616,6 +674,8 @@ def _tu():
         "@RINGVB@": _one(impl, r"^ *size_t ring_vb\(\) const \{[^\n]*\}$", "ring_vb"),
         "@RINGSB@": _one(impl, r"^ *size_t ring_sb\(\) const \{[^\n]*\}$", "ring_sb"),
         "@BLOB@": _one(impl, r"^(( *)struct Blob \{\n.*?^\2\};)", "struct Blob"),
+        "@CAP@": (_one(impl, r"^ *size_t hs_most = [^\n]*$", "hs_most") + "\n" +
+                  _one(impl, r"^ *size_t hs_cap\(\) const \{[^\n]*$", "hs_cap")),
         "@SWCK@": _one(impl, r"^(( *)struct SwCk \{\n.*?^\2\};)", "struct SwCk"),
         "@HELD@": _one(impl, r"^ *bool sw_ck_held\(int i\) const \{[^\n]*\}$", "sw_ck_held"),
         "@ROOM@": _one(impl, r"^(( *)size_t hs_room\(\) const \{\n.*?^\2\})", "hs_room"),
@@ -629,6 +689,7 @@ def _tu():
         "@CKITEM@": _one(impl, r"^ *size_t ck_item_bytes\(bool ring_ok\) const \{[^\n]*\}$", "ck_item_bytes"),
         "@SEQTOP@": _one(impl, r"^ *int seq_top\(\) const \{[^\n]*\}$", "seq_top"),
         "@CKBLOCK@": _one(impl, r"^ *size_t ck_block_bytes\(\) const \{[^\n]*\}$", "ck_block_bytes"),
+        "@AFTER@": _one(impl, r"^(( *)template <class F> static void after_launch\([^\n]*\{\n.*?^\2\})", "after_launch"),
         "@STORE@": "\n".join(_cut(store, head, "host_store.cu") for head in STORE),
     }
     tu = TU
@@ -675,8 +736,9 @@ class _Case(unittest.TestCase):
     def err(self):
         return self.L.mkt_err().decode()
 
-    def init(self, q8=1, ctx=400, chunk=256, budget=100000, kvrc=16, exact=1, ncks=4, dmem=0):
+    def init(self, q8=1, ctx=400, chunk=256, budget=100000, kvrc=16, exact=1, ncks=4, dmem=0, live=1):
         self.L.mkt_init(q8, ctx, chunk, budget, kvrc, exact, ncks, dmem)
+        self.L.mkt_keep_live(live)
         self.L.mkt_seed(1)
         self.ktb = self.L.mkt_token_bytes()
         self.ckb = self.L.mkt_ck_bytes()
@@ -695,7 +757,8 @@ class ParkCopies(_Case):
         # (q8 / fp16 KV, window rings with or without rings in the checkpoints, device checkpoints, chunks smaller than a
         # row's bytes and larger than an entry, budgets that evict the shadow and refuse parks)
         configs = [dict(), dict(q8=0), dict(kvrc=0, exact=0), dict(exact=0), dict(dmem=1, kvrc=0, exact=0, ncks=1),
-                   dict(chunk=61), dict(chunk=4096), dict(budget=500), dict(budget=1000, chunk=97)]
+                   dict(chunk=61), dict(chunk=4096), dict(budget=500), dict(budget=1000, chunk=97), dict(live=0),
+                   dict(live=0, kvrc=0, chunk=61), dict(live=0, budget=500)]
         total = [0] * 11
         for cfg in configs:
             for seed in range(1, 5):
@@ -726,6 +789,23 @@ class ParkCopies(_Case):
         st = self.stats()
         self.assertEqual(st["d2h"], self.L.mkt_live_bytes() + 32 * self.ktb, st)  # (rows 290 .. 321 and the state)
         self.assertEqual(st["shadow"], 0, st)  # (it became the entry)
+
+    def test_without_the_live_state_only_rows_and_checkpoints_are_copied(self):
+        self.init(live=0)
+        self.L.mkt_write(0, 300, 0)
+        self.L.mkt_ck(0, 200, 0)
+        self.stats()
+        a = self.park()
+        self.assertEqual(self.stats()["copied"], 300 * self.ktb + self.ckb)
+        self.unpark(a)
+        self.assertEqual(self.stats()["copied"], 0)  # (the device and the slot held them)
+        self.assertEqual(self.L.mkt_side_begin(), 1)
+        self.assertEqual(self.stats()["used"], 256)  # (one chunk; rows go aside when the side request writes them)
+        self.L.mkt_write(0, 50, 0)
+        self.assertEqual(self.stats()["d2h"], 300 * self.ktb)  # (no window ring row)
+        self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, self.err())
+        self.L.mkt_budget(0)
+        self.assertEqual(self.L.mkt_side_begin(), 0)  # (no store: refused)
 
     def test_an_unpark_copies_only_the_rows_another_conversation_wrote(self):
         self.init()
@@ -760,6 +840,18 @@ class ParkCopies(_Case):
         self.stats()
         self.unpark(b)
         self.assertEqual(self.stats()["h2d"], self.L.mkt_live_bytes() + 26 * self.ktb)
+
+    def test_a_shadow_that_does_not_begin_at_row_0_is_not_built_on(self):
+        self.init()
+        self.L.mkt_write(0, 300, 0)
+        self.unpark(self.park())
+        self.L.mkt_shadow_from(5)
+        self.stats()
+        a = self.park()
+        self.assertEqual(self.stats()["d2h"], self.L.mkt_live_bytes() + 300 * self.ktb)  # (a full copy)
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 300, 0)
+        self.unpark(a)
 
     def test_an_unpark_copies_only_the_checkpoints_their_slots_lost(self):
         self.init()
@@ -868,6 +960,90 @@ class ParkCopies(_Case):
         self.L.mkt_ckgen(1)
         self.assertEqual(self.L.mkt_park(2), -2)
         self.assertIn("checkpoint block differs", self.err())
+
+    def test_a_store_that_page_locked_memory_runs_out_for_keeps_what_it_has(self):
+        self.init()
+        self.addCleanup(self.L.mkt_host, -1)
+        self.L.mkt_store.restype = ctypes.c_longlong
+        self.L.mkt_write(0, 200, 0)
+        a = self.park()
+        n = self.L.mkt_store(2)
+        self.assertEqual((self.L.mkt_store(0), self.L.mkt_store(1)), (100000, 100000 - n))
+        self.L.mkt_host(3)  # (three more chunks)
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 200, 0)
+        self.assertEqual(self.L.mkt_park(1), -1, self.err())
+        self.assertEqual([self.L.mkt_store(k) for k in range(3)], [n + 3, 3, n + 3])  # (the budget in effect, its room)
+        self.L.mkt_drop(a)
+        self.park(1)  # (within what it holds)
+        self.L.mkt_host(-1)
+        self.L.mkt_budget(100000)  # (a budget set again: it grows again)
+        self.assertEqual(self.L.mkt_store(0), 100000)
+
+    def failing(self, start, call):
+        """start(), then call() with its n-th host allocation failing, for n = 1, 2, .. until none does: yields (n, its result)"""
+        for n in range(1, 500):
+            start()
+            self.L.mkt_arm(n)
+            r = call()
+            self.L.mkt_arm(0)
+            if not self.L.mkt_fired():
+                self.assertGreater(n, 5, "the failing allocation is not the library's: no fault was injected")
+                return
+            yield n, r
+        self.fail("no end of the call's allocations")
+
+    def test_a_park_that_runs_out_of_host_memory_changes_nothing(self):
+        def start():
+            self.init()
+            self.L.mkt_write(0, 300, 0)
+            self.L.mkt_ck(0, 100, 1)
+            self.L.mkt_ck(1, 200, 0)
+            self.unpark(self.park())  # (the next park goes over the shadow)
+            self.L.mkt_rewind(290)
+            self.L.mkt_write(290, 320, 0)
+
+        for n, r in self.failing(start, lambda: self.L.mkt_park(2)):
+            self.assertIn(r, (-1, -3), f"allocation {n}: {self.err()}")
+            self.assertTrue(self.L.mkt_store_ok(), f"allocation {n}: {self.err()}")
+            a = self.L.mkt_park(2)  # (again, with memory: whole, over the shadow or fresh)
+            self.assertGreater(a, 0, f"allocation {n}: {self.err()}")
+            self.L.mkt_reset()
+            self.L.mkt_write(0, 330, 0)  # (another conversation in all of its rows)
+            self.assertEqual(self.L.mkt_unpark(a), 1, f"allocation {n}: {self.err()}")
+
+    def test_a_side_request_that_runs_out_of_host_memory_does_not_start(self):
+        def start():
+            self.init()
+            self.L.mkt_write(0, 300, 0)
+            self.L.mkt_ck(0, 100, 0)
+
+        for n, r in self.failing(start, self.L.mkt_side_begin):
+            self.assertIn(r, (0, -3), f"allocation {n}")
+            self.assertTrue(self.L.mkt_store_ok(), f"allocation {n}: {self.err()}")
+            self.assertGreater(self.L.mkt_park(1), 0, f"allocation {n}: {self.err()}")  # (no side request runs)
+            self.assertEqual(self.L.mkt_side_begin(), 1, f"allocation {n}: {self.err()}")
+            self.L.mkt_write(0, 60, 0)
+            self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, f"allocation {n}: {self.err()}")
+
+    def test_a_side_request_whose_end_fails_leaves_no_entry(self):
+        pid = ctypes.c_int()
+        for fail, text in ((1, "a failed copy"), (2, "side_end_park stopped part way: no more (the sequence needs a reset)")):
+            self.init()
+            self.L.mkt_write(0, 300, 0)
+            self.assertEqual(self.L.mkt_side_begin(), 1, self.err())
+            self.L.mkt_write(0, 60, 0)
+            self.L.mkt_fail_wait(fail)  # (the wait for the kept sequence's copies: the side request's entry is made by then)
+            self.assertEqual(self.L.mkt_side_end(1, ctypes.byref(pid)), -4)
+            self.L.mkt_fail_wait(0)
+            self.assertEqual(self.err(), text)
+            self.assertEqual((pid.value, self.L.mkt_entries()), (0, 0))  # (an entry nobody has the id of would stay)
+            self.assertTrue(self.L.mkt_store_ok(), self.err())
+            self.L.mkt_write(0, 40, 0)  # (both conversations are gone, the engine and its store work on)
+            self.assertEqual(self.L.mkt_side_begin(), 1, self.err())
+            self.L.mkt_write(0, 60, 0)
+            self.assertEqual(self.L.mkt_side_end(1, ctypes.byref(pid)), 1, self.err())
+            self.assertEqual(self.L.mkt_entries(), 1)
 
     def test_a_side_request_gives_the_shadow_back(self):
         self.init()

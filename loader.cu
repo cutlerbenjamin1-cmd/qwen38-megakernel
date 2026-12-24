@@ -359,6 +359,18 @@ auto MKEngine::Impl::hset() -> HSet & {
     return S;
 }
 
+void MKEngine::Impl::lead(uint64_t seq, size_t n) {
+    lead_q.push_back({seq, n});
+    lead_n += n;
+    if (lead_n <= UPL_LEAD) return;
+    auto _ = lc.scope("upload stall (host buffer set busy)");
+    while (lead_n > UPL_LEAD) {
+        upl.wait(lead_q.front().first);
+        lead_n -= lead_q.front().second;
+        lead_q.pop_front();
+    }
+}
+
 void MKEngine::Impl::put(void * d, const void * s, size_t n, HSet * S) {
     const uint64_t q = upl.put(d, s, n);
     if (S && q) S->seq = q;
@@ -387,14 +399,9 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
     };
     if (t.type == gguf::Q4_K || t.type == gguf::Q5_K) {
         m.rb = (int) gguf::type_row_bytes(t.type, K);
-        if (wv_lay) {
-            HSet & S = hset();
-            wv_place(m, t.data, t.nbytes, nullptr, 0, S);
-        } else
-        {
-            m.w = dput<uint8_t>(t.data, t.nbytes);
-            keep(t);
-        }
+        keep(t); // (t.data stays where it is)
+        if (wv_lay) wv_place(m, t.data, t.nbytes, nullptr, 0, nullptr);
+        else m.w = dput<uint8_t>(t.data, t.nbytes);
     } else if (t.type == gguf::Q6_K) {
         // two streams (rows_q6k): 192 B of values per block, and per row a meta stream of 18 B per block in
         // pairs (sc even | sc odd | d even | d odd)
@@ -449,7 +456,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
         }
         // main layers: ffn_down's tile-major values and meta pairs, every Q6_K fragment-ordered with the meta inline
         // (one stream: no meta, m.d stays null)
-        if (wv_lay) wv_place(m, qd, qn, md, mn, S);
+        if (wv_lay) wv_place(m, qd, qn, md, mn, &S);
         else
         {
             m.w = dput<uint8_t>(qd, qn, &S);
@@ -466,7 +473,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
             auto _ = lc.scope("repack IQ4_XS");
             parallel_rows(N, [&](int64_t r) { repack_iq4xs(t.data + (size_t) r * nb * 136, qd + (size_t) r * m.rb, nb); });
         }
-        if (wv_lay) wv_place(m, qd, qn, nullptr, 0, S);
+        if (wv_lay) wv_place(m, qd, qn, nullptr, 0, &S);
         else
         m.w = dput<uint8_t>(qd, qn, &S);
     } else if (t.type == gguf::Q3_K || t.type == gguf::IQ3_S) {
@@ -506,7 +513,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
             });
         }
         if (!exact) throw std::runtime_error(name + ": native Q3_K / IQ3_S repack is not exact");
-        if (wv_lay && wv_fd) wv_place(m, qd, qn, md, mn, S); // main-layer ffn_down: tile-major values and meta
+        if (wv_lay && wv_fd) wv_place(m, qd, qn, md, mn, &S); // main-layer ffn_down: tile-major values and meta
         else
         {
             m.w = dput<uint8_t>(qd, qn, &S);
@@ -524,7 +531,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
             auto _ = lc.scope("repack IQ4_NL");
             parallel_rows(N, [&](int64_t r) { repack_iq4nl(t.data + (size_t) r * nb * 144, qd + (size_t) r * m.rb, nb); });
         }
-        if (wv_lay) wv_place(m, qd, qn, nullptr, 0, S);
+        if (wv_lay) wv_place(m, qd, qn, nullptr, 0, &S);
         else
         m.w = dput<uint8_t>(qd, qn, &S);
     } else if (t.type == gguf::Q8_0) {
@@ -554,7 +561,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
                 }
             });
         }
-        if (wv_lay) wv_place(m, qd, qn, md, mn, S);
+        if (wv_lay) wv_place(m, qd, qn, md, mn, &S);
         else
         {
             m.w = dput<uint8_t>(qd, qn, &S);
@@ -577,7 +584,7 @@ size_t MKEngine::Impl::wv_relay(Mat & m, const uint8_t * w, const uint8_t * meta
     return r;
 }
 
-void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8_t * meta, size_t meta_n, HSet & S) {
+void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8_t * meta, size_t meta_n, HSet * S) {
     const bool q6f = m.type == T_Q6K;
     const size_t on = q6f ? wn + meta_n : wn, omn = q6f ? 0 : meta_n;
     const size_t moff = (wn + 255) & ~(size_t) 255;
@@ -605,11 +612,12 @@ void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8
         }
     }
     if (!dev) {
-        uint8_t * o = S.o.get(on);
-        uint8_t * om = meta_n ? S.om.get(meta_n) : nullptr;
+        if (!S) S = &hset();
+        uint8_t * o = S->o.get(on);
+        uint8_t * om = meta_n ? S->om.get(meta_n) : nullptr;
         wv_relay(m, w, meta, meta_n, o, om);
-        m.w = dput<uint8_t>(o, on, &S);
-        if (omn) m.d = reinterpret_cast<const __half *>(dput<uint8_t>(om, omn, &S));
+        m.w = dput<uint8_t>(o, on, S);
+        if (omn) m.d = reinterpret_cast<const __half *>(dput<uint8_t>(om, omn, S));
         return;
     }
     uint8_t * dw = dalloc<uint8_t>(on, false);
@@ -622,7 +630,9 @@ void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8
         return mkl::wv_dev_launch(type, N, K, rb, sw, sm, meta_n, dw, dm, st, pp ? pp->dtab : nullptr, pp ? (int) pp->tab.size() : 0,
                                   pp ? pp->G : 0, pp ? pp->seg : 0);
     });
-    if (q) S.seq = relay_seq = q;
+    relay_seq = q;
+    if (S) S->seq = q;
+    else lead(q, wn + meta_n);
     m.w = dw;
     if (omn) m.d = reinterpret_cast<const __half *>(dm);
     m.fm = 1;
@@ -642,12 +652,12 @@ void MKEngine::Impl::wv_dev_done() {
     for (auto & kv : wv_probes) kv.second.dtab = nullptr;
 }
 
-QBuf MKEngine::Impl::qbuf(int U) {
+QBuf MKEngine::Impl::qbuf(int U, int meta_fill) {
     QBuf q;
     q.U = U;
     q.xa = dalloc<int8_t>((size_t) RMAX * U * 16);
     q.xb = dalloc<int8_t>((size_t) RMAX * U * 16);
-    q.meta = dalloc<uint2>((size_t) RMAX * U);
+    q.meta = dalloc<uint2>((size_t) RMAX * U, meta_fill);
     q.ssq = dalloc<float>((size_t) RMAX * U);
     return q;
 }
@@ -729,14 +739,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // compiled in (the RoPE tables, the RMS norms): a model of these shapes with other values would load and answer wrong
     for (const auto & [key, want] : {std::pair<const char *, float>{"qwen35.rope.freq_base", ROPE_BASE},
                                      std::pair<const char *, float>{"qwen35.attention.layer_norm_rms_epsilon", EPS}}) {
-        const auto it = file.floats.find(key);
-        if (it == file.floats.end()) {
+        if (!mkload::float_is(file, key, want))
             fprintf(stderr, "[mk] warning: the model has no %s: this kernel takes it as %g\n", key, want);
-        } else if (it->second != want) {
-            char msg[160];
-            snprintf(msg, sizeof msg, "the model's %s is %g, this kernel is built for %g", key, it->second, want);
-            throw std::runtime_error(msg);
-        }
     }
     // also compiled in: 64 rotated dims (the RoPE table), the IMROPE sections 11 / 11 / 10 (rope_sync: pair i takes t, h,
     // w for i % 3), an attention layer every 4th (L.attn); read as llama.cpp does (a scalar for the sections: all four)
@@ -896,10 +900,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (nsm < prop.multiProcessorCount)
         fprintf(stderr, "[mk] %d SMs: the persistent kernel runs %d blocks (MK_MAX_GRID)\n", prop.multiProcessorCount, nsm);
     CK(cudaEventCreateWithFlags(&wd_ev, cudaEventDisableTiming));
-    // (finite: with NaN a wait would never time out, or never sleep)
-    wd_limit = mkenv::env_num("MK_WATCHDOG", wd_limit, "seconds (0: plain waits)");
+    wd_limit = mkwd::limit_env();
+    // (finite, as MK_WATCHDOG: with NaN a wait would never sleep)
     wd_spin_s = mkenv::env_num("MK_WATCHDOG_SPIN", wd_spin_s, "seconds (0: the waits sleep from the start)");
-    upl.wd_s = wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; // (the weight upload: as the prefill chunks)
+    upl.wd_s = wd_long(); // (the weight upload: as the prefill chunks)
     if (const char * f = getenv("MK_FAULT")) {
         const std::string s = f;
         const size_t c = s.find(':');
@@ -1222,7 +1226,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     hb.x = dalloc<float>(RMAX * D);
     hb.xm = dalloc<float>(RMAX * D);
     hb.qn = qbuf(U_D);
-    hb.qo = qbuf(U_VD);
+    hb.qo = qbuf(U_VD, DA_INIT0); // (a batched pass reads the rows that no slot owns too: scale 0 until a pass writes them)
     hb.qa = qbuf(U_FF);
     hb.qe = qbuf(U_EH);
     hb.z = dalloc<float>(RMAX * VD);
@@ -1295,11 +1299,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.h_hist = dalloc<float>((size_t) H_RING * D);
         mem_mark("attn partials, h ring");
         {
-            std::vector<float2> rt = rope_table(hb.ctx); // (rows past ctx: the MTP draft rows, KV_PAD)
+            const std::vector<float2> rt = rope_table(hb.ctx); // (rows past ctx: the MTP draft rows, KV_PAD)
             float2 * d = dalloc<float2>(rt.size(), false);
             CK(cudaMemcpy(d, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
             hb.rope = d;
-            rope_base = std::move(rt); // (images: rope_sync gathers rewritten rows from it)
         }
         mem_mark("RoPE table");
         hb.hm = dalloc<float>(D);
@@ -1322,6 +1325,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.wvcnt = dalloc<unsigned>(2 * (D / 32), DA_INIT0); // (starts at 0; the last arrival of each use resets it)
         profiling = mkenv::env_int("MK_PROFILE", 0) != 0;
         prof_seq = profiling && mkenv::env_int("MK_PROFILE_SEQ", 0) != 0;
+        if (profiling) {
+            prof_dump_at = (long) mkenv::env_ll("MK_PROF_DUMP", 0, LONG_MIN, LONG_MAX);
+            prof_dump_n = std::max(1L, (long) mkenv::env_ll("MK_PROF_DUMP_N", 1, LONG_MIN, LONG_MAX));
+        }
         hb.prof = profiling ? dalloc<unsigned long long>(4096 + 1024 * 128) : nullptr;
         mem_mark("logits, sampling, ctl");
     };
@@ -1453,7 +1460,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                                      : (size_t) kv_slots * NKV * HD * 4) + 32 * sizeof(float2);
             fit_b = (q8 ? vbytes[0] + vbytes[1] + (size_t) 2 * rows * (HD / 32) * 2 + 64 : rows * HD * 4 + 32) + ring_b;
             const bool ex = mkenv::env_int("MK_EXACT", exact) != 0;
-            const bool ckd = mkenv::env_int("MK_CK_DEVICE", 0) != 0;
+            const bool ckd = mkenv::env_int("MK_CK_DEVICE", 0) != 0 || !ck_pin_first(); // (ck_alloc's device slot)
             // what is allocated after the cache with a prefill chunk of c tokens
             const auto post_at = [&](int c) {
                 return pf_scratch_bytes(c, ex) + (ckd ? ck_block_bytes() + 16 : 0) + LOGITS_BYTES + 16;
@@ -1572,7 +1579,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                         ring_bytes += (size_t) NKV * hb.kvrc * (HD + HD / 16);
                         nr++;
                     }
-            if (mk_verbose())
+            if (nr == 0) { // (no ring: no window either, for the checkpoints' ring copies, the refills, the deep pass and the state key)
+                hb.kvwin = hb.kvrc = 0;
+                fprintf(stderr, "[mk] MK_KV_WIN ignored: the window is for MK_KV's low-bit sides (every side of MK_KV has 8 bits)\n");
+            } else if (mk_verbose())
                 fprintf(stderr, "[mk] KV recent window: the last %d..%d positions of %d low-bit sides stay q8 (MK_KV_WIN=%d; rings of %d rows per head, %.1f MiB)\n",
                         kvwr - ATT_BUCKET + 1, kvwr, nr, hb.kvwin, hb.kvrc, ring_bytes / 1048576.0);
         }
@@ -1646,6 +1656,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         auto _ = lc.scope("checkpoint pool (pinned host)");
         ck_alloc();
     }
+    // (without MK_EXACT the server goes on from a restored conversation's end)
+    keep_live = !exact || mkenv::env_int("MK_STORE_LIVE", 1) != 0;
     {
         auto _ = lc.scope("prefill scratch");
         const size_t ab = alloc_bytes;

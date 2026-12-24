@@ -6,6 +6,7 @@ import json
 import re
 import threading
 
+import mk_limits
 from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 
 # the C API version this binding is written for: qwen38_mk_c.h's QWEN38_MK_API_VERSION (tests/test_engine_capi.py checks
@@ -165,6 +166,8 @@ class Engine:
                 f = getattr(L, name)
                 f.restype, f.argtypes = res, args
         # a side request's own conversation parked after it, and continued inside a later one (libraries before: neither)
+        # (MK_STORE_LIVE=0 on an MK_EXACT engine: the copies hold no live recurrent state and window rings)
+        self.store_live = not self.exact or mk_limits.env_int("MK_STORE_LIVE", 1, 0) != 0
         self.side_keep = self.store and hasattr(L, "mk_side_end_park") and hasattr(L, "mk_side_unpark")
         if self.side_keep:
             L.mk_side_end_park.restype, L.mk_side_end_park.argtypes = ctypes.c_int, [vp, ctypes.c_int, ip]
@@ -342,7 +345,8 @@ class Engine:
     def cancel_when(self, gone, every=0.05):
         """runs the block (a prefill call) next to a watcher thread that polls gone() every `every` seconds: once it
         returns True, the engine stops the prefill at its next chunk boundary (mk_cancel: a host flag) and the call
-        raises PrefillCancelled, with the engine back at the newest checkpoint the prefill neither saved nor evicted"""
+        raises PrefillCancelled, with the sequence at that boundary (an MK_EXACT engine) or back at the newest checkpoint
+        the prefill neither saved nor evicted"""
         if not self._cancel or gone is None:
             yield
             return
@@ -561,8 +565,8 @@ class Engine:
     def slot_prefill(self, slot, budget):
         """feeds up to `budget` of the slot's prompt tokens; returns how many are left (0: the slot decodes from the next
         cycle on, which emits its first token). Budget 0: the rest is abandoned (the slot keeps what was fed).
-        PrefillCancelled: mk_cancel (cancel_when) stopped it at a chunk boundary, the slot is back at the newest
-        checkpoint the call neither saved nor evicted (slot_sequence)"""
+        PrefillCancelled: mk_cancel (cancel_when) stopped it at a chunk boundary, where the slot stays with MK_EXACT
+        (else: back at the newest checkpoint the call neither saved nor evicted; slot_sequence)"""
         r = self.L.mk_slot_prefill(self.h, slot, budget)
         if r == -2:
             raise PrefillCancelled(self.L.mk_last_error().decode(errors="replace"))

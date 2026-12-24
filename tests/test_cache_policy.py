@@ -129,15 +129,52 @@ class SideRuleTests(base._HttpCase):
             srv, http_ = self.serve_store(eng, park_mib=4)
             needs = []
             make_room = srv.make_room
-            srv.make_room = lambda need, budget, keep=None, side_only=False: (  # noqa: E731
-                needs.append(need), make_room(need, budget, keep, side_only))[1]
-            with mock.patch.object(self.mk, "SIDE_REPLY_ROOM", room):
+            srv.make_room = lambda need, budget, keep=None, side_only=False, partly=False: (  # noqa: E731
+                needs.append(need), make_room(need, budget, keep, side_only, partly))[1]
+            with mock.patch.object(self.mk, "SIDE_REPLY_ROOM", room), mock.patch.object(self.mk, "SIDE_ROWS", 4):
                 self.quiet(lambda: (self.chat(http_, [{"role": "user", "content": self.LONG}], tools=TOOLS),
                                     self.chat(http_, [{"role": "user", "content": "a title please"}], **kw)))
             pt, rings, state, ck = eng.kv_sizes()
             prompt = len("<|im_start|>user\na title please<|im_end|>\n<|im_start|>assistant\n")
             self.assertLess(prompt + reply, len(eng.sequence()))  # (the cached sequence is longer: the reply decides)
-            self.assertEqual(needs[0], state + rings + pt * (prompt + reply) + 2 * ck, kw)
+            # (what the launches of prompt + reply positions reach: 48 rows past them, in the engine's steps of SIDE_ROWS)
+            rows = -(-(prompt + reply + 48) // 4) * 4
+            self.assertLess(rows, len(eng.sequence()))
+            self.assertEqual(needs[0], state + rings + pt * rows + ck, kw)
+
+    def test_a_long_reply_of_a_side_request_makes_room_as_it_grows(self) -> None:
+        """room for 1,024 rows of the reply at first (a title evicts no conversation), then for the next ones before the
+        engine copies them out"""
+        eng = side._SideEngine(["a"] * 60)
+        srv, http_ = self.serve_store(eng, park_mib=4)
+        calls = []
+        make_room = srv.make_room
+        srv.make_room = lambda need, budget, keep=None, side_only=False, partly=False: (  # noqa: E731
+            calls.append((need, len(eng.seq), partly)), make_room(need, budget, keep, side_only, partly))[1]
+        with mock.patch.object(self.mk, "SIDE_REPLY_ROOM", 16), mock.patch.object(self.mk, "SIDE_ROWS", 8):
+            self.quiet(lambda: (self.chat(http_, [{"role": "user", "content": self.LONG}], tools=TOOLS), calls.clear(),
+                                self.chat(http_, [{"role": "user", "content": "a title please"}])))
+        pt, rings, state, ck = eng.kv_sizes()
+        prompt = len("<|im_start|>user\na title please<|im_end|>\n<|im_start|>assistant\n")
+        rows = -(-(prompt + 16 + 48) // 8) * 8
+        self.assertEqual((calls[0][0], calls[0][2]), (state + rings + pt * rows + ck, True))
+        grown = [c for c in calls[1:] if c[2]]  # (the last call: the side request's own conversation, all or nothing)
+        self.assertTrue(len(grown) >= 2 and all(c[0] % pt == 0 for c in grown), calls)
+        for need, n, _ in grown:
+            self.assertGreaterEqual(rows, n + 32)  # (before a launch from n could reach past the rows room was made for)
+            rows += need // pt
+
+    def test_the_kept_sequence_s_live_state_takes_no_room_when_the_engine_does_not_copy_it(self) -> None:
+        eng = side._SideEngine(["a", "b"])
+        eng.store_live = False  # (MK_STORE_LIVE=0: Engine)
+        srv, http_ = self.serve_store(eng, park_mib=4)
+        needs = []
+        make_room = srv.make_room
+        srv.make_room = lambda need, *a, **kw: (needs.append(need), make_room(need, *a, **kw))[1]
+        self.quiet(lambda: (self.chat(http_, [{"role": "user", "content": self.LONG}], tools=TOOLS), needs.clear(),
+                            self.chat(http_, [{"role": "user", "content": "a title please"}], max_tokens=4)))
+        pt, rings, state, ck = eng.kv_sizes()
+        self.assertEqual(needs[0], pt * len(eng.sequence()) + ck)  # (the cached sequence is shorter than one copy step)
 
 
 class EditedHistoryTests(base._HttpCase):
@@ -508,7 +545,9 @@ class DebrisTests(base._HttpCase):
         self.quiet(lambda: self.assertTrue(srv.make_room(100000, 1 << 20)))
         self.assertEqual(list(srv.parked), [1, 3, 4])  # (low entry 2 first: the oldest of the low tier)
         self.quiet(lambda: self.assertFalse(srv.make_room(700000, 1 << 20, side_only=True)))
-        self.assertEqual(list(srv.parked), [1, 4])  # (side entry 3 went; side_only takes nothing else)
+        self.assertEqual(list(srv.parked), [1, 3, 4])  # (side entry 3 alone would not make that room: it stays)
+        self.quiet(lambda: self.assertFalse(srv.make_room(700000, 1 << 20, side_only=True, partly=True)))
+        self.assertEqual(list(srv.parked), [1, 4])  # (partly: it goes; side_only takes nothing else)
 
 
 class ResumePointTests(unittest.TestCase):

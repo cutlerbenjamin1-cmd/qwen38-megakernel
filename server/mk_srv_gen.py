@@ -76,7 +76,7 @@ class GenerateMixin:
         """processes the prompt (load_prompt): (the reply's first token, the prompt tokens reused, the engine cycle: a
         function returning the next tokens). SlotServer: in a slot, by the slot scheduler's thread"""
         tok, reused = self.load_prompt(toks, images, gone, first_turn, asked, tools)
-        return tok, reused, self.eng.step
+        return tok, reused, self.eng.step if self.side is None else self.side_step
 
     def eng_stats(self):
         """the engine's (decode cycles, drafted, accepted) counters, or None. They move in its decode cycles only and
@@ -170,7 +170,7 @@ class GenerateMixin:
         first_turn = not any(isinstance(m, dict) and m.get("role") == "assistant" for m in body.get("messages") or [])
         try:
             tok, reused, step = self.start_reply(toks, max_new, images, gone, first_turn, asked, bool(tools))
-        except PrefillCancelled as e:  # (the engine kept nothing of it)
+        except PrefillCancelled as e:  # (e says what the engine kept of it)
             log(f"#{rid} the client disconnected during the prefill of {len(toks):,} tok: stopped after "
                 f"{secs(time.time() - t0)} ({e})")
             raise ClientGone()

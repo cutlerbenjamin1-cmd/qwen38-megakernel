@@ -268,7 +268,9 @@ engine calls behind each feature under
   everything is copied back afterwards. After `unpark` or `side_end` the sequence continues with a prefill, which
   refeeds from the committed position and rebuilds what a decode reads but neither copies (the DeltaNet replay rows
   of the last cycle's accepted drafts, the drafts' probabilities, the penalty counts); a `step` before it throws where
-  it would read them (`qwen38_mk.h`). The server always prefills.
+  it would read them (`qwen38_mk.h`). The server always prefills. With `MK_EXACT=1` and `MK_STORE_LIVE=0` (the
+  exact-reuse server) the copies leave out the live recurrent state and window rings, which the restore of a checkpoint
+  overwrites before anything reads them; such a sequence takes a `rewind_to` or `reset` first.
 - **Keep-warm:** after each request `capi.cpp` runs a one-block, 32-thread polling kernel for `MK_KEEP_WARM_S`
   seconds, each launch ending itself after 50 ms, so the GPU's clocks are still up when the next request comes.
 
@@ -535,7 +537,8 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
   header ([The C API](#the-c-api)); `host_pin.h` - every pinned host allocation, counted
 - `env_num.h` - the one reader of the numeric `MK_*` settings (whole parses, blanks taken, anything else refused);
   `load_checks.h` - the load's checks of what a model file declares besides tensor shapes; `copy_index.h` - lookup
-  drafts' index of the sequence's tokens ([EXPERIMENTAL.md](EXPERIMENTAL.md))
+  drafts' index of the sequence's tokens ([EXPERIMENTAL.md](EXPERIMENTAL.md)); `watchdog.h` - the watchdog's limits and
+  clock
 - `server/mk_server.py` - the HTTP server's entry point: options and startup ([SERVER.md](SERVER.md));
   `scripts/serve.sh` / `scripts/serve.bat` - the launchers
 - `server/mk_core.py` - `Server` (setup and state) and `SlotServer`; `mk_srv_cache.py`, `mk_srv_info.py`,

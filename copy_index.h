@@ -73,7 +73,7 @@ struct CopyIndex {
     std::vector<int> tok;                  // the tokens indexed (-1: an image row, which no match crosses)
     std::vector<int> prev;
     std::vector<int> head;
-    int lvl = 0;              // backoff: the required match is cmin << lvl (need)
+    int lvl = 0;              // backoff: the required match is cmin << lvl (need); 0 again after every prefill
     int orc = -1, orc_ok = 0; // MK_COPY_ORACLE: the file's sequence whose first orc_ok tokens are the sequence's (-1: none)
 
     int size() const { return (int) tok.size(); }

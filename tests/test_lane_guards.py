@@ -1,5 +1,6 @@
 """The parallel slots' entry guards without a GPU: lanes.cu's lane_fed (a stepped slot whose prompt is not fully fed is
-refused, as step_live refuses the own sequence) and engine_impl.h's rope_own_check (images on the engine's own sequence are
+refused, as step_live refuses the own sequence), slots_step_mixed (the slot whose prompt it feeds may be listed too: it
+steps once the prompt is in) and engine_impl.h's rope_own_check (images on the engine's own sequence are
 refused while the slots read its RoPE table), cut out of the sources into a small library (a C++ compiler on PATH) around
 the Impl members they read; and that the calls that need them check before anything changes."""
 import ctypes
@@ -17,6 +18,7 @@ from cxx_probe import EXPORT, NO_CXX, compiler, unload  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 
 TU = EXPORT + r'''
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -26,7 +28,7 @@ struct Ctl { int n = 0, dn_c = 0; };
 struct float2 { float x, y; };
 struct Bufs { const float2 * rope = nullptr; };
 struct MKEngine { struct Impl {
-    struct Lane { Bufs hb{}; std::vector<int> seq; Ctl hctl{}; std::vector<int> pend; };
+    struct Lane { Bufs hb{}; std::vector<int> seq; Ctl hctl{}; std::vector<int> pend; int first = -1; };
     std::vector<Lane> lanes;
     int live = -1;
     Bufs hb{};
@@ -34,9 +36,37 @@ struct MKEngine { struct Impl {
     std::vector<int> seq;
 @ROPE@
     void lane_fed(int k) const;
-}; };
+    void lane_ok(int k) const { if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot"); }
+    void slots_ok(const std::vector<int> & s) const { for (int k : s) lane_ok(k); }
+    std::vector<int> stepped; // (slots_step's slots)
+    int fail = 0;             // (its calls throw)
+};
+    Impl * p_;
+    // stand-ins: a chunk of budget tokens (the last one makes the first token), a step that emits 100 + the slot's number
+    int slot_prefill(int k, int budget) {
+        auto & l = p_->lanes[k];
+        const size_t n = std::min(l.pend.size(), (size_t) budget);
+        l.pend.erase(l.pend.begin(), l.pend.begin() + n);
+        l.seq.insert(l.seq.end(), n, 7);
+        if (n && l.pend.empty()) l.first = 5;
+        return (int) l.pend.size();
+    }
+    std::vector<std::vector<int>> slots_step(const std::vector<int> & slots) {
+        if (p_->fail) throw std::runtime_error("the step");
+        std::vector<std::vector<int>> out;
+        for (int k : slots) {
+            if (p_->lanes[k].first < 0) p_->lane_fed(k);
+            p_->stepped.push_back(k);
+            out.push_back({100 + k});
+        }
+        return out;
+    }
+    std::vector<std::vector<int>> slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain);
+};
 @FED@
+@MIXED@
 static MKEngine::Impl I;
+static MKEngine E{&I};
 static float2 own_rope[1], lane_rope[1];
 static std::string msg;
 template <class F> static int run(F f) {
@@ -77,6 +107,15 @@ EXPORT void mkt_swap(int k) { // (lane_swap's part of these members: lane k live
 }
 EXPORT int mkt_fed(int k) { return run([&] { I.lane_fed(k); }); }
 EXPORT int mkt_rope() { return run([&] { I.rope_own_check(); }); }
+// slots_step_mixed of slot pslot's next budget tokens and the n slots; tok[i] <- slot i's token (-1: none); returns the
+// tokens left, -1: an error (*remain: what the call had set)
+EXPORT int mkt_mixed(int pslot, int budget, const int * slots, int n, int fail, int * tok, int * remain) {
+    I.fail = fail, *remain = -1;
+    std::vector<std::vector<int>> r;
+    if (run([&] { r = E.slots_step_mixed(pslot, budget, std::vector<int>(slots, slots + n), *remain); })) return -1;
+    for (int i = 0; i < n; i++) tok[i] = r.at(i).empty() ? -1 : r[i][0];
+    return *remain;
+}
 EXPORT const char * mkt_msg() { return msg.c_str(); }
 '''
 
@@ -97,7 +136,8 @@ def _cut(path, head):
 
 def _tu():
     return (TU.replace("@ROPE@", _cut("engine_impl.h", "    void rope_own_check() const {"))
-            .replace("@FED@", _cut("lanes.cu", "void MKEngine::Impl::lane_fed(int k) const {")))
+            .replace("@FED@", _cut("lanes.cu", "void MKEngine::Impl::lane_fed(int k) const {"))
+            .replace("@MIXED@", _cut("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step_mixed(")))
 
 
 class LaneGuards(unittest.TestCase):
@@ -165,6 +205,25 @@ class LaneGuards(unittest.TestCase):
         self.assertTrue(self.refused(1))
         self.L.mkt_swap(-1)
         self.assertTrue(self.refused(1))
+
+    def mixed(self, pslot, budget, slots, fail=0):
+        tok, remain = (ctypes.c_int * len(slots))(), ctypes.c_int()
+        r = self.L.mkt_mixed(pslot, budget, (ctypes.c_int * len(slots))(*slots), len(slots), fail, tok, ctypes.byref(remain))
+        return r, list(tok), remain.value
+
+    def test_the_fed_slot_may_be_listed(self):
+        self.L.mkt_open(3, 0)
+        for k in (0, 2):
+            self.L.mkt_set(k, 40, 40, 41, 0)
+        self.L.mkt_set(1, 0, 0, 0, 30)
+        self.assertEqual(self.mixed(1, 10, [0, 1, 2]), (20, [100, -1, 102], 20))  # (left out while tokens are left)
+        self.assertEqual(self.mixed(1, 5, [1]), (15, [-1], 15))
+        self.assertEqual(self.mixed(1, 5, [2, 0]), (10, [102, 100], 10))
+        self.assertEqual(self.mixed(1, 5, [2, 0], fail=1), (-1, [0, 0], 5))  # (the chunk is in: reported with the error)
+        self.assertEqual(self.mixed(1, 5, [2, 1]), (0, [102, 101], 0))  # (its last chunk: it emits its first token)
+        self.L.mkt_set(0, 40, 40, 41, 3)
+        self.assertEqual(self.mixed(1, 5, [2, 0]), (-1, [0, 0], -1))  # (another slot's prompt is not fed: no chunk)
+        self.assertIn("slot 0: its prompt is not fully prefilled", self.L.mkt_msg().decode())
 
     def test_rope_shared_only(self):
         self.L.mkt_open(0, 0)

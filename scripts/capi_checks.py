@@ -28,8 +28,9 @@ import time
 
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
-         "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_step",
-         "api_guards", "cancel", "api", "slots_own")
+         "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
+         "park_step",
+         "api_guards", "cancel", "cancel_F", "ck_exact", "api", "slots_own")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -338,12 +339,36 @@ def case_slots_dup(L):
     ok &= check(len(slot_seq(L, h, 0)) == fed and slot_seq(L, h, 1) == s1, "the refused steps changed no slot")
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: its prompt still prefills", L)
     ok &= check(slot_steps(L, h, [0, 1, 2, 3], 2), "slots 0-3: 2 more batched steps", L)
+    # the slot whose prompt is fed may be listed too: it emits nothing while tokens are left. They are reported also when
+    # the step after the chunk fails (here: a buffer of no tokens per slot)
+    more = (list(toks) * (300 // n + 1))[::-1]
+    ok &= check(L.mk_slot_begin2(h, 0, (ctypes.c_int * len(more))(*more), len(more), 0.0, 1.0, 20, 0.0, 1, 0, 0) >= 0,
+                f"slot 0: begin another prompt of {len(more)} tokens", L)
+    sa, out, cnt = arrays([1, 0, 2])
+    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 3, out, 16, cnt, ctypes.byref(left)) == 0 and left.value > 0 and
+                cnt[1] == 0 and cnt[0] > 0 and cnt[2] > 0, "mixed step (slot 0's chunk) of [1, 0, 2]: slots 1 and 2 step", L)
+    was = left.value
+    sa, out, cnt = arrays([1])
+    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 1, out, 0, cnt, ctypes.byref(left)) == -1 and 0 < left.value < was,
+                "mixed step whose tokens do not fit: refused, the prompt tokens left reported", L)
+    sa, out, cnt = arrays([1, 0])
+    ok &= check(L.mk_slots_step_mixed(h, 0, 1 << 30, sa, 2, out, 16, cnt, ctypes.byref(left)) == 0 and left.value == 0 and
+                cnt[0] > 0 and cnt[1] == 1, "mixed step with the prompt's last chunk: slot 0 emits its first token", L)
     ok &= check(L.mk_slot_begin2(h, 0, toks, n, 0.0, 1.0, 20, 0.0, 1, 0, 0) >= 0 and L.mk_slot_prefill(h, 0, 0) == 0,
                 "slot 0: begin a prompt, abandon it", L)
     sa, out, cnt = arrays([0, 1])
     ok &= check(L.mk_slots_step(h, sa, 2, out, 16, cnt) == -1 and "not fully prefilled" in err(L),
                 "step [0, 1] after slot 0's abandoned prompt: refused", L)
     ok &= check(begin(L, h, 0, toks, n) and slot_steps(L, h, [0, 1], 2), "slot 0: begin + prefill, then 2 batched steps", L)
+    # a prompt past the slot's context, or one with bad sampling values, is refused before anything of the slot changes: the
+    # first token of its last prompt is still to come
+    long = (ctypes.c_int * 4096)(*([toks[0]] * 4096))
+    ok &= check(begin(L, h, 2, toks, n) and begin(L, h, 3, toks, n), "slots 2, 3: begin + prefill", L)
+    ok &= check(L.mk_slot_begin2(h, 2, long, 4096, 0.0, 1.0, 20, 0.0, 1, 0, 0) == -1 and "exceeds the slot's context" in err(L),
+                "slot 2: a prompt of 4096 tokens: refused", L)
+    ok &= check(L.mk_slot_begin2(h, 2, toks, n, 0.5, 1.0, 0, 0.0, 1, 0, 0) == -1 and "top_k" in err(L), "slot 2: top_k 0: refused", L)
+    got = [slot_ids(L, h, s, 16) for s in (2, 3)]
+    ok &= check(got[0] is not None and got[0] == got[1], f"slots 2 and 3: the same 16 greedy ids after it ({got[0]} / {got[1]})", L)
     # the slots (4 x 4096 positions) read the engine's RoPE table (8192): an image on the engine's own sequence would
     # rewrite it under them, so it is refused before anything changes; the own sequence prefills as before
     rows = (ctypes.c_float * (4 * L.mk_n_embd()))()
@@ -1290,6 +1315,109 @@ def case_park_F(L):
     return park_reuse(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
+def park_checkpoints(L, env):
+    """MK_STORE_LIVE=0 (what --exact-reuse servers run with): a park, an unpark and a side request leave the live recurrent
+    state and window rings out of their copies. The conversation that comes back refuses a prefill, a step and a digest until
+    it is rewound to a checkpoint or reset; from the checkpoint, the rest fed again gives the fresh prefill's state,
+    bitwise, and its next 64 greedy ids."""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_STORE_LIVE": "0", **env})
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_store_info.argtypes = [vp, ctypes.POINTER(ctypes.c_longlong), ctypes.c_int]
+    L.mk_park.argtypes = [vp, ctypes.c_int]
+    L.mk_unpark.argtypes = [vp, ctypes.c_int]
+    L.mk_side_begin.argtypes = [vp]
+    L.mk_side_end.argtypes = [vp]
+    L.mk_kv_sizes.argtypes = [vp] + [ctypes.POINTER(ctypes.c_longlong)] * 4
+    L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+    h = new(L, 32768)
+    if not check(bool(h), "the engine starts", L):
+        return False
+    sizes = [ctypes.c_longlong() for _ in range(4)]
+    L.mk_kv_sizes(h, *[ctypes.byref(x) for x in sizes])
+    token, rings, state, ck = (x.value for x in sizes)
+    if env and not check(rings > 0, "the preset took effect: the window rings exist"):
+        L.mk_free(h)
+        return False
+    L.mk_store_budget(h, 8 * GiB)
+    L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)
+    text = reuse_text(400)
+    buf = (ctypes.c_int * (len(text) + 16))()
+    N = L.mk_tokenize(h, text, len(text), buf, len(text) + 16)
+    assert N > 0, err(L)
+    toks = list(buf[:N])
+    P = (N - 1) // 1024 * 1024
+
+    def feed(t, cks=()):
+        arr = (ctypes.c_int * len(t))(*t)
+        return L.mk_prefill_cks(h, arr, len(t), (ctypes.c_int * max(len(cks), 1))(*cks), len(cks), -1)
+
+    def digest():
+        n = L.mk_state_digest(h, None, 0)
+        assert n > 0, err(L)
+        a = (ctypes.c_ulonglong * n)()
+        L.mk_state_digest(h, a, n)
+        return list(a)
+
+    def decode(first, n=64):
+        out, got = (ctypes.c_int * 16)(), [first]
+        while len(got) < n:
+            k = L.mk_step(h, out, 16)
+            assert k > 0, err(L)
+            got += list(out[:k])
+        return got[:n]
+
+    def copied():  # (the last park / unpark's bytes)
+        out = (ctypes.c_longlong * 10)()
+        L.mk_store_info(h, out, 10)
+        return out[4]
+
+    def comes_back(what):
+        one, out = (ctypes.c_int * 1)(toks[0]), (ctypes.c_int * 16)()
+        ok = check(L.mk_prefill(h, one, 1) == -1 and "MK_STORE_LIVE=0" in err(L), f"{what}: a prefill at its end is refused", L)
+        ok &= check(L.mk_step(h, out, 16) == -1 and "MK_STORE_LIVE=0" in err(L), "and a step", L)
+        ok &= check(L.mk_state_digest(h, None, 0) == -1 and "MK_STORE_LIVE=0" in err(L), "and a digest", L)
+        ok &= check(L.mk_rewind_to(h, P) == 0, f"back to its checkpoint at {P}", L)
+        first = feed(toks[P:])
+        ok &= check(first >= 0 and digest() == fresh, "the rest again: state bitwise equal to the fresh prefill", L)
+        return ok & check(first >= 0 and decode(first) == ids0, "and the next 64 greedy ids equal")
+
+    first = feed(toks, (1024, P))
+    assert first >= 0, err(L)
+    fresh, ids0 = digest(), decode(first)
+    pid = L.mk_park(h, 1)
+    ok = check(pid > 0, f"parked (id {pid})", L)
+    n = L.mk_sequence(h, None, 0)
+    ok &= check(copied() <= token * (n + 64) + ck, f"{copied() / MiB:.0f} MiB copied: its rows and one checkpoint, no live state "
+                                                   f"({(rings + state) / MiB:.0f} MiB)")
+    L.mk_reset(h)
+    other = feed(toks[:700] + toks[900:1500])
+    ok &= check(other >= 0, "another conversation in its rows", L)
+    ok &= check(L.mk_unpark(h, pid) == 0, "unparked", L)
+    ok &= comes_back("the unparked conversation")
+    ok &= check(L.mk_side_begin(h) == 0, "kept aside for a side request", L)
+    side = feed(toks[:700] + toks[900:1500], (640,))
+    ok &= check(side >= 0 and len(decode(side, 16)) == 16, "the side request ran", L)
+    ok &= check(L.mk_side_end(h) == 1, "the conversation is back", L)
+    ok &= comes_back("the conversation kept aside")
+    L.mk_reset(h)
+    ok &= check(feed(toks, (1024, P)) == first and digest() == fresh, "a reset and the prompt again: the same state", L)
+    L.mk_free(h)
+    return ok
+
+
+def case_park_ck_q8(L):
+    return park_checkpoints(L, {})
+
+
+def case_park_ck_F(L):
+    return park_checkpoints(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
 def case_digest_W1024(L):
     """MK_EXACT with MK_KV_WIN=1024: window rings of 1952 rows, shorter than the default prefill chunk (2048), which the
     engine then caps at 1920. Resumes at checkpoints inside a chunk (1024: its window starts at 0; 3072), each bitwise
@@ -1361,24 +1489,31 @@ def case_digest_W1024(L):
     return ok
 
 
-def case_cancel(L):
-    """A prefill stopped by mk_cancel keeps nothing of itself (MKEngine::cancel: what a client leaving during a long prompt
-    runs). With the flag set before the call it stops at its first chunk boundary and returns -2; the checkpoints it saved
-    are gone and so are those it evicted to make room for them (ck_assign, before its first chunk: their slots may hold its
-    snapshots), and the sequence is back at the newest checkpoint left from before the call. The rest fed again from there
-    gives the state of a fresh prefill of the same tokens, bitwise, and the same next 64 greedy ids (MK_EXACT, MK_PF_CAP
-    1024: the stopped part spans several chunks). A slot's prefill (mk_slot_prefill -2, the --agents path) likewise: fed on,
-    its next 64 greedy ids are those of a slot fed whole."""
-    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_PF_CAP": "1024"})
+def cancel_keeps(L, env):
+    """A prefill stopped by mk_cancel under MK_EXACT keeps the chunks it had done (MKEngine::cancel: what a client leaving
+    during a long prompt runs). With the flag set before the call it stops at its first chunk boundary and returns -2, the
+    sequence there with a checkpoint: the state is bitwise that of a fresh prefill gone back to a checkpoint at the same
+    position, and the rest fed again, from the live state or from that checkpoint, gives the fresh prefill's state, bitwise,
+    and its next 64 greedy ids (MK_PF_CAP 1024: the stopped part spans several chunks). The same with an image that the
+    boundary cuts, passed again with the rest. A slot's prefill (mk_slot_prefill -2, the --agents path; no images there)
+    likewise: fed on, its next 64 greedy ids are those of a slot fed whole."""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_PF_CAP": "1024", **env})
     L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
     L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
     L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
     L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
     L.mk_cancel.argtypes = [vp, ctypes.c_int]
     L.mk_reset.argtypes = [vp]
     L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_kv_sizes.argtypes = [vp] + [ctypes.POINTER(ctypes.c_longlong)] * 4
     h = new(L, 32768)
     if not check(bool(h), "the engine starts", L):
+        return False
+    sizes = [ctypes.c_longlong() for _ in range(4)]
+    L.mk_kv_sizes(h, *[ctypes.byref(x) for x in sizes])
+    if env and not check(sizes[1].value > 0, "the preset took effect: the window rings exist"):
+        L.mk_free(h)
         return False
     L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)
     text = reuse_text(400)
@@ -1387,10 +1522,21 @@ def case_cancel(L):
     assert N > 0, err(L)
     toks = list(buf[:N])
     grid = list(range(1024, N, 1024))
+    # an image of 40 x 30 rows at 600: positions 600 .. 1799, any finite rows
+    import random
+    rng, dim = random.Random(1), L.mk_n_embd()
+    IM = (600, 40, 30)
+    noise = (ctypes.c_float * (dim + IM[1] * IM[2]))(*[rng.uniform(-0.5, 0.5) for _ in range(dim + IM[1] * IM[2])])
+    rows = (ctypes.c_float * (dim * IM[1] * IM[2]))()
+    for q in range(IM[1] * IM[2]):
+        ctypes.memmove(ctypes.addressof(rows) + 4 * dim * q, ctypes.addressof(noise) + 4 * q, 4 * dim)
+    embd = (ctypes.POINTER(ctypes.c_float) * 1)(ctypes.cast(rows, ctypes.POINTER(ctypes.c_float)))
 
-    def prefill(t, cks):
+    def prefill(t, cks, image=False):
         arr = (ctypes.c_int * len(t))(*t)
         ca = (ctypes.c_int * max(len(cks), 1))(*cks)
+        if image:
+            return L.mk_prefill_img(h, arr, len(t), ca, len(cks), -1, *[(ctypes.c_int * 1)(x) for x in IM], embd, 1)
         return L.mk_prefill_cks(h, arr, len(t), ca, len(cks), -1)
 
     def digest():
@@ -1416,26 +1562,36 @@ def case_cancel(L):
         L.mk_checkpoints(h, a, n)
         return list(a[:n])
 
-    M = N // 2 // 32 * 32  # (on the 32-token scan grid, where MK_EXACT's prefills start)
-    ok = check(N - M > 3 * 1024, f"the prompt ({N} tokens): its second half spans more than three prefill chunks")
-    first = prefill(toks, grid)
-    assert first >= 0, err(L)
-    fresh, ids0 = digest(), decode(first)
+    ok = check(N > 5120 + 3 * 1024, f"the prompt ({N} tokens) goes on for more than three prefill chunks past 5120")
+    for image, n0 in ((False, 5120), (True, 0)):
+        what, at = "with an image, " if image else "", n0 + 1024
+        L.mk_reset(h)
+        first = prefill(toks, grid, image)
+        assert first >= 0, err(L)
+        fresh, ids0 = digest(), decode(first)
+        L.mk_reset(h)
+        assert prefill(toks, [at], image) >= 0 and L.mk_rewind_to(h, at) == 0, err(L)
+        there = digest()  # (the state after position at - 1)
+        for back in (False, True):
+            L.mk_reset(h)
+            if n0:  # (as the server resumes: at a checkpoint of an earlier prompt)
+                assert prefill(toks[:n0 + 64], [1024, n0]) >= 0 and L.mk_rewind_to(h, n0) == 0, err(L)
+            before = checkpoints()
+            L.mk_cancel(h, 1)
+            r = prefill(toks[n0:], [c for c in grid if c > n0], image)
+            L.mk_cancel(h, 0)
+            ok &= check(r == -2, f"{what}from {n0} with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L)
+            pos, kept = L.mk_sequence(h, None, 0), checkpoints()
+            ok &= check(pos == at and kept == sorted({*before, at}),
+                        f"the sequence is at the first chunk boundary, with a checkpoint there ({pos}, {at} expected; checkpoints {kept})")
+            ok &= check(digest() == there, "state bitwise equal to a fresh prefill's gone back to a checkpoint there")
+            if back:
+                ok &= check(L.mk_rewind_to(h, pos) == 0 and digest() == there, f"back to its checkpoint at {pos}: the same state", L)
+            first = prefill(toks[pos:], [c for c in grid if c > pos], image)
+            ok &= check(first >= 0, f"the rest fed again from {pos}", L)
+            ok &= check(first >= 0 and digest() == fresh, "state bitwise equal to the fresh prefill")
+            ok &= check(first >= 0 and decode(first) == ids0, "and the next 64 greedy ids equal")
     L.mk_reset(h)
-    assert prefill(toks[:M], [c for c in grid if c < M]) >= 0, err(L)
-    before = checkpoints()
-    L.mk_cancel(h, 1)
-    r = prefill(toks[M:], [c for c in grid if c >= M])
-    L.mk_cancel(h, 0)
-    ok &= check(r == -2, f"the second half with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L)
-    pos, kept = L.mk_sequence(h, None, 0), checkpoints()
-    ok &= check(set(kept) <= set(before) and pos == max(kept, default=0) and pos <= M,
-                f"the sequence back at the newest checkpoint left from before it ({pos}; kept {kept} of {before}), none of "
-                "the stopped prefill's")
-    first = prefill(toks[pos:], [c for c in grid if c > pos])
-    ok &= check(first >= 0, f"the rest fed again from {pos}", L)
-    ok &= check(first >= 0 and digest() == fresh, "state bitwise equal to the fresh prefill")
-    ok &= check(first >= 0 and decode(first) == ids0, "and the next 64 greedy ids equal")
     ok &= check(L.mk_slots_open2(h, 2, 16384, 0) > 0, "slots_open 2 x 16384", L)
     arr = (ctypes.c_int * N)(*toks)
     for s in (0, 1):
@@ -1445,14 +1601,51 @@ def case_cancel(L):
     r = L.mk_slot_prefill(h, 0, 1 << 30)
     L.mk_cancel(h, 0)
     ok &= check(r == -2, f"slot 0 with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L)
-    left = 1
-    for _ in range(64):  # (each call feeds what is left)
-        left = L.mk_slot_prefill(h, 0, 1 << 30)
-        if left <= 0:
-            break
-    ok &= check(left == 0, "slot 0: the rest fed on", L)
+    got = slot_seq(L, h, 0)
+    ok &= check(got == toks[:1024], f"slot 0 keeps its first chunk ({len(got)} tokens, 1024 expected)")
+    r = L.mk_slot_begin2(h, 0, arr, N, 0.0, 1.0, 20, 0.0, 1, 0, 0)
+    ok &= check(r == 1024, f"slot 0: the prompt again reuses it (reused {r})", L)
+    ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: the rest fed on", L)
     got = [slot_ids(L, h, s, 64) for s in (0, 1)]
     ok &= check(got[0] is not None and got[0] == got[1], "slot 0 after the stop and slot 1 fed whole: the same 64 greedy ids", L)
+    L.mk_free(h)
+    return ok
+
+
+def case_cancel(L):
+    return cancel_keeps(L, {})
+
+
+def case_cancel_F(L):
+    return cancel_keeps(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def case_ck_exact(L):
+    """mk_prefill_cks saves its ck_exact, also when cks does not list it (without MK_EXACT, which moves it onto the scan
+    grid): the server's generation-prompt checkpoint with --ck-msgs 0, and a side request's with images. The prompt's end
+    gets none then; the rest fed again from there decodes."""
+    os.environ.pop("MK_EXACT", None)
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    h = new(L)
+    if not check(bool(h), "engine", L):
+        return False
+    text = reuse_text(150)
+    buf = (ctypes.c_int * (len(text) + 16))()
+    n = L.mk_tokenize(h, text, len(text), buf, len(text) + 16)
+    ok = check(n >= 2600, f"the text has {n} >= 2600 tokens", L)
+    n = 2600
+    a = (ctypes.c_int * 64)()
+    for cks, want in (((1024, 2048), [1024, 1500, 2048]), ((), [1500]), ((1500, 2048), [1500, 2048])):
+        L.mk_reset(h)
+        r = L.mk_prefill_cks(h, buf, n, (ctypes.c_int * max(1, len(cks)))(*cks), len(cks), 1500)
+        got = list(a[:max(0, L.mk_checkpoints(h, a, 64))])
+        ok &= check(r >= 0 and got == want, f"cks {list(cks)}, ck_exact 1500: checkpoints {got} ({want} expected)", L)
+        ok &= check(L.mk_rewind_to(h, 1500) == 0, "back to 1500", L)
+        rest = (ctypes.c_int * (n - 1500))(*buf[1500:n])
+        ok &= check(L.mk_prefill(h, rest, n - 1500) >= 0 and main_steps(L, h, 3), "the rest again from there, then 3 steps", L)
     L.mk_free(h)
     return ok
 

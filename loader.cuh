@@ -369,13 +369,15 @@ struct Uploader {
             return;
         }
         uint64_t seen = done;
-        auto t0 = lclk::now();
+        mkwd::WaitClock wc(wd_s);
         while (!pred()) {
+            const bool over = wc.over(); // (then the worker has one more round to report a copy that finished meanwhile)
             cvd.wait_for(l, std::chrono::milliseconds(250));
+            wc.poll();
             if (done != seen) {
                 seen = done;
-                t0 = lclk::now();
-            } else if (!pred() && lsec(t0) > wd_s) {
+                wc.restart();
+            } else if (!pred() && over) {
                 fprintf(stderr,
                         "[mk] watchdog: the weight upload finished no copy within %g s (%llu of %llu done). The device or its "
                         "driver is stuck: exiting with code 3.\n",

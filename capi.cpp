@@ -17,10 +17,12 @@
 #include <cuda_runtime.h>
 #include "host_pin.h" // (the pinned host allocations: cudaHostAlloc / cudaFreeHost, counted)
 
+#include "compat_win32.h" // (mk_win_sleep_us)
 #include "env_num.h"
 #include "llama.h"
 #include "qwen38_mk.h"
 #include "qwen38_mk_c.h"
+#include "watchdog.h"
 
 // the build's commit and engine flags for mk_build_info: written by the build into its output directory (Makefile:
 // build/, build.ps1: build_win\), which it puts on the include path of this file
@@ -39,17 +41,30 @@
 #define MK_STR(...) MK_STR2(__VA_ARGS__)
 
 namespace {
-// what() of the exception being handled, for the catch (...) of every C API call that runs engine or libllama code (nothing
-// may cross into the caller, ctypes: a throw there ends the process; guarded, vocab_call, caught or a try of its own)
-std::string exc_what() {
+thread_local std::string g_err; // mk_last_error's text
+
+// Every C API call that runs engine or libllama code ends in a catch (...) (guarded, vocab_call, caught or a try of its
+// own): nothing may cross into the caller, ctypes, where a throw ends the process. So nothing here throws either. (Windows:
+// build.ps1 compiles this file with /EHc-, without which MSVC drops the catches around libllama's extern "C" calls)
+// f(what() of the exception being handled)
+template <class F> void exc_what(F f) noexcept {
     try {
         throw;
     } catch (const std::exception & e) {
-        return e.what();
+        f(e.what());
     } catch (...) {
-        return "unknown exception";
+        f("unknown exception");
     }
 }
+// mk_last_error's text <- what; when there is no memory for it, a text that fits in the string itself
+void set_err(const char * what) noexcept {
+    try {
+        g_err = what;
+    } catch (...) {
+        g_err = "out of memory";
+    }
+}
+void set_err() noexcept { exc_what([](const char * w) { set_err(w); }); }
 
 // libllama's log during mk_new's vocabulary load: warnings and errors as they come; the rest (the GGUF's keys and token
 // lists, ~110 lines) with MK_VERBOSE only, or after a failed load (the load runs on a thread of its own: m orders it
@@ -110,8 +125,9 @@ class Warmer {
     using Clock = std::chrono::steady_clock;
 
   public:
-    // (a window over 1e9 s, inf included, is 1e9 s: about 31 years, which steady_clock's nanoseconds hold)
-    Warmer(double seconds, const WarmLoad & load) : seconds_(std::min(seconds, 1e9)), load_(load) {}
+    // (a window over 1e9 s, inf included, is 1e9 s: about 31 years, which steady_clock's nanoseconds hold). limit: the
+    // engine's watchdog for long waits (mkwd::limit_long; 0: none)
+    Warmer(double seconds, const WarmLoad & load, double limit) : seconds_(std::min(seconds, 1e9)), load_(load), limit_(limit) {}
     ~Warmer() {
         {
             std::lock_guard<std::mutex> lk(m_);
@@ -142,7 +158,8 @@ class Warmer {
         cv_.notify_all();
     }
 
-    // stops the load; returns once no warm kernel runs (the wait in microseconds)
+    // stops the load; returns once no warm kernel runs (the wait in microseconds). Every GPU call of the C API comes through
+    // here first, so a device that does not finish the kernel ends the process here (wait_kernel), not in the engine's waits
     double pause() {
         std::unique_lock<std::mutex> lk(m_);
         armed_ = false;
@@ -150,17 +167,44 @@ class Warmer {
         *stop_h_ = 1;
         const cudaEvent_t ev = ev_;
         lk.unlock();
-        // spin on the event (the warm thread itself waits with a blocking sync): no OS wake-up latency here. A query
+        // spin on the event (the warm thread itself sleeps between its polls): no OS wake-up latency here. A query
         // that finds the kernel running is not an engine error: clear it, unless an error was already pending.
         const auto t0 = Clock::now();
         const cudaError_t before = cudaPeekAtLastError();
-        while (cudaEventQuery(ev) == cudaErrorNotReady) {
-        }
+        wait_kernel(ev, 0.25, 0.0);
         if (before == cudaSuccess) cudaGetLastError();
         return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
     }
 
   private:
+    // Polls until the warm kernel recorded in ev has ended. After limit_ seconds the device or its driver is stuck (a
+    // kernel takes on_ms at most): the watchdog's message and exit code 3, as Impl::wait_event. Past the first spin_s
+    // seconds it sleeps between polls: 0.2 ms, or half of what is left of the kernel's ms (at most 5 ms)
+    void wait_kernel(cudaEvent_t ev, double spin_s, double ms) {
+        mkwd::WaitClock wc(limit_);
+        for (;;) {
+            const bool over = limit_ > 0.0 && wc.over(); // (before the query, as Impl::wait_event)
+            if (cudaEventQuery(ev) != cudaErrorNotReady) return;
+            if (over) {
+                fprintf(stderr,
+                        "[mk] watchdog: the GPU did not finish a keep-warm kernel within %g s. The device or its driver is stuck: "
+                        "exiting with code 3.\n",
+                        limit_);
+                fflush(stdout);
+                fflush(stderr);
+                std::_Exit(3);
+            }
+            const double s = wc.poll();
+            if (limit_ <= 0.0 || s <= spin_s) continue;
+            const unsigned us = (unsigned) (1000.0 * std::max(0.2, std::min(5.0, (ms - 1000.0 * s) / 2.0)));
+#ifdef _WIN32
+            mk_win_sleep_us(us);
+#else
+            std::this_thread::sleep_for(std::chrono::microseconds(us));
+#endif
+        }
+    }
+
     // CUDA resources and the thread, on the first arm (under m_); on a failure the warmer stays off
     bool start() {
         const cudaError_t before = cudaPeekAtLastError();
@@ -184,7 +228,7 @@ class Warmer {
         try {
             th_ = std::thread([this, dev] { run(dev); });
         } catch (...) { // (no thread to be had: this runs inside a C API call, nothing may escape it)
-            fprintf(stderr, "[mk] keep-warm: off (%s)\n", exc_what().c_str());
+            exc_what([](const char * w) { fprintf(stderr, "[mk] keep-warm: off (%s)\n", w); });
             failed_ = true;
             return false;
         }
@@ -202,9 +246,9 @@ class Warmer {
                 armed_ = false;
                 continue;
             }
-            const double left = std::chrono::duration<double, std::milli>(until_ - now).count();
+            const double left = std::chrono::duration<double, std::milli>(until_ - now).count(), ms = std::min(load_.on_ms, left);
             *stop_h_ = 0;
-            int e = MKEngine::warm_launch(st_, stop_d_, std::min(load_.on_ms, left), load_.blocks, load_.threads, load_.spin);
+            int e = MKEngine::warm_launch(st_, stop_d_, ms, load_.blocks, load_.threads, load_.spin);
             if (e == 0) e = (int) cudaEventRecord(ev_, st_);
             if (e != 0) {
                 fprintf(stderr, "[mk] keep-warm: off (%s)\n", cudaGetErrorString((cudaError_t) e));
@@ -214,7 +258,12 @@ class Warmer {
             }
             inflight_ = true; // (launched and recorded under m_: pause() either sees this or stops the next launch)
             lk.unlock();
-            cudaEventSynchronize(ev_);
+            if (limit_ > 0.0) {
+                wait_kernel(ev_, 0.0, ms);
+                if (cudaPeekAtLastError() == cudaErrorNotReady) cudaGetLastError(); // (a poll's: the next launch reports its own)
+            } else {
+                cudaEventSynchronize(ev_);
+            }
             lk.lock();
             inflight_ = false;
             if (load_.off_ms > 0.0)
@@ -224,6 +273,7 @@ class Warmer {
 
     const double seconds_;
     const WarmLoad load_;
+    const double limit_;
     std::mutex m_;
     std::condition_variable cv_;
     std::thread th_;
@@ -241,7 +291,6 @@ struct Handle {
     const llama_vocab * vocab = nullptr;
     Warmer * warm = nullptr; // MK_KEEP_WARM_S > 0
 };
-thread_local std::string g_err;
 
 // the engine of hp, after stopping the keep-warm load: every call that runs GPU work gets the engine through here
 MKEngine * gpu_engine(void * hp) {
@@ -267,7 +316,7 @@ template <class F> int guarded(void * hp, F f) {
     try {
         return f(gpu_engine(hp));
     } catch (const MKCudaError & e) {
-        g_err = e.what();
+        set_err(e.what());
         try {
             if (h->eng->side_active()) h->eng->side_drop(); // (a side request's kept sequence goes too: never restored over an undefined state)
             else h->eng->reset();
@@ -277,11 +326,11 @@ template <class F> int guarded(void * hp, F f) {
             reset_failed("unknown exception");
         }
         return -1;
-    } catch (const MKCancelled & e) { // (mk_cancel; the engine put its state back itself)
-        g_err = e.what();
+    } catch (const MKCancelled & e) { // (mk_cancel; the engine's sequence and state agree: no reset)
+        set_err(e.what());
         return -2;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -297,7 +346,7 @@ template <class R, class F> R caught(R fail, F f) {
     try {
         return f();
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return fail;
     }
 }
@@ -308,7 +357,7 @@ template <class F> int vocab_call(F f) {
     try {
         return f();
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return INT_MIN;
     }
 }
@@ -361,7 +410,7 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
             fprintf(stderr, "[mk] keep-warm: MK_KEEP_WARM_LOAD '%s' ignored (blocks,threads,on_ms,off_ms,spin)\n",
                     getenv("MK_KEEP_WARM_LOAD"));
         if (sec > 0.0) {
-            h->warm = new Warmer(sec, load);
+            h->warm = new Warmer(sec, load, mkwd::limit_long(mkwd::limit_env())); // (the engine's wd_long)
             if (mk_verbose())
                 fprintf(stderr, "[mk] keep-warm: %g s after each request (MK_KEEP_WARM_S; 0 = off), %d x %d threads, %g ms on / %g ms off%s\n",
                         h->warm->seconds(), load.blocks, load.threads, load.on_ms, load.off_ms, load.spin ? ", spinning" : "");
@@ -370,7 +419,7 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
         }
         return h;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         if (!h || !h->lm) fputs(vlog.held.c_str(), stderr); // (the vocabulary load failed: its whole log)
         if (h) { // (what was made before the failure, in mk_free's order)
             delete h->warm;
@@ -400,7 +449,7 @@ int mk_slots_open2(void * hp, int n, int ctx, int seg_tokens) {
     try {
         return gpu_engine(hp)->slots_open(n, ctx, seg_tokens);
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -413,7 +462,7 @@ int mk_slot_begin2(void * hp, int slot, const int * toks, int n, float temp, flo
     try {
         return gpu_engine(hp)->slot_begin(slot, vec(toks, n), temp, top_p, top_k, min_p, seed, share_len, pin != 0);
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -422,15 +471,15 @@ int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, floa
 }
 
 // feeds up to budget prompt tokens: returns how many remain (0: ready to step; -1: error; -2: mk_cancel stopped it, the
-// rest from the sequence's checkpoint on is queued again)
+// rest from the sequence's end on is queued again)
 int mk_slot_prefill(void * hp, int slot, int budget) {
     try {
         return gpu_engine(hp)->slot_prefill(slot, budget);
     } catch (const MKCancelled & e) {
-        g_err = e.what();
+        set_err(e.what());
         return -2;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -452,23 +501,23 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
         slots_out(gpu_engine(hp)->slots_step(vec(slots, n)), n, out, per, counts);
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
 
 // the next budget tokens of slot pslot's prompt, then mk_slots_step (a failed chunk steps nothing); *remain <- the
-// prompt tokens left
+// prompt tokens left (-1: no chunk was fed), whether the step after the chunk works or not
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts, int * remain) {
+    int rem = -1, r = 0;
     try {
-        int rem = 0;
         slots_out(gpu_engine(hp)->slots_step_mixed(pslot, budget, vec(slots, n), rem), n, out, per, counts);
-        *remain = rem;
-        return 0;
     } catch (...) {
-        g_err = exc_what();
-        return -1;
+        set_err();
+        r = -1;
     }
+    if (remain) *remain = rem;
+    return r;
 }
 
 // the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (0, or -1 for no such slot; long: 32 bits
@@ -481,7 +530,7 @@ int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * acc
         *accepted = (long) s.accepted;
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -494,7 +543,7 @@ int mk_slot_sequence(void * hp, int slot, int * out, int cap) {
             for (int i = 0; i < std::min(cap, (int) s.size()); i++) out[i] = s[i];
         return (int) s.size();
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -528,7 +577,7 @@ int mk_chat_template(void * hp, char * buf, int cap) {
         if (buf && cap > 0) memcpy(buf, t, std::min(n, cap));
         return n;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -577,7 +626,7 @@ int mk_set_sampling(void * hp, float temp, float top_p, int top_k, float min_p, 
         static_cast<Handle *>(hp)->eng->set_sampling(temp, top_p, top_k, min_p, seed);
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -588,7 +637,7 @@ int mk_set_penalty(void * hp, float presence, float frequency) {
         gpu_engine(hp)->set_penalty(presence, frequency); // (its counts are allocated at load)
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -599,7 +648,7 @@ int mk_set_policy(void * hp, const char * spec) {
         gpu_engine(hp)->set_policy(spec ? spec : "");
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -638,9 +687,9 @@ int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks
 int mk_n_embd() { return MKEngine::n_embd(); }
 
 // on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary and returns -2, with the
-// sequence back at the newest checkpoint the call neither saved nor evicted (MKEngine::cancel; a host flag, no GPU work,
-// never waits); 0 clears it (every prefill clears it when it returns). The server calls it when the client disconnects
-// during a long prompt.
+// sequence at that boundary under MK_EXACT, else back at the newest checkpoint the call neither saved nor evicted
+// (MKEngine::cancel; a host flag, no GPU work, never waits); 0 clears it (every prefill clears it when it returns). The
+// server calls it when the client disconnects during a long prompt.
 int mk_cancel(void * hp, int on) {
     return caught(-1, [&] {
         static_cast<Handle *>(hp)->eng->cancel(on != 0);
@@ -729,7 +778,7 @@ int mk_ck_pin(void * hp, const int * pos, int n) {
     try { // (host bookkeeping only: no GPU work)
         return static_cast<Handle *>(hp)->eng->ck_pin(vec(pos, n));
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }

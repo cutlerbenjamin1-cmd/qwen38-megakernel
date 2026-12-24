@@ -526,10 +526,11 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
     auto gap_mark = [&](int c, int k) {
         if (pf_gaps) CK(cudaEventRecord(pf_gev[4 * c + k], 0));
     };
+    SideJoin side_join{*this};
     std::vector<int> eix(erow ? (size_t) 2 * cap : 0); // (a chunk's image rows in emb_host's ring: emb_stage, a half per parity)
     for (int c0 = 0; c0 < N; c0 += cap) {
         // MKEngine::cancel: stop at this chunk boundary (a host flag, no device sync; the chunks already enqueued finish
-        // in the tail wait below). The caller (MKEngine::prefill) discards what they computed.
+        // in the tail wait below). The caller (MKEngine::prefill) keeps what they computed under MK_EXACT, else discards it.
         if (c0 > 0 && !pred && !sink && pf_cancel.load(std::memory_order_relaxed)) {
             pf_cancelled = true;
             pf_stop = n0 + c0;
@@ -849,6 +850,7 @@ std::vector<int> MKEngine::Impl::ck_positions(const std::vector<int> & cks, int 
     std::vector<int> v, pv;
     for (int P : cks)
         if ((P = at(P)) >= 0) v.push_back(P);
+    if (at(exact) >= 0) v.push_back(exact); // (listed in cks or not: its prefill makes no checkpoint at the prompt's end)
     for (int P : pins)
         if ((P = at(P)) >= 0) v.push_back(P), pv.push_back(P);
     std::sort(v.begin(), v.end());

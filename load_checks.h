@@ -1,6 +1,7 @@
 // The model load's checks of what a file declares that are not tensor shapes (gguf.h's File::get / shape_is): the
-// vocabulary's size, an f32 vector's count, a draft vocabulary file, F32 alpha / beta rows that are bf16. CPU only, so
-// tests/gguf_fuzz.cpp runs them on crafted files; loader.cu calls them with the compiled sizes.
+// vocabulary's size, an f32 key, an f32 vector's count, a draft vocabulary file, F32 alpha / beta rows that are bf16. CPU
+// only, so tests/gguf_fuzz.cpp runs them on crafted files (tests/test_ab_bf16.py: the alpha / beta rows); loader.cu calls
+// them with the compiled sizes.
 #pragma once
 
 #include "gguf.h"
@@ -15,6 +16,21 @@ inline void check_vocab(const gguf::File & f, uint64_t vocab) {
     if (n != vocab)
         throw std::runtime_error("the model's vocabulary has " + std::to_string(n) + " tokens (tokenizer.ggml.tokens), this kernel is built for " +
                                  std::to_string(vocab));
+}
+
+// the f32 value of `key`, which must be `want` (compiled into the kernels); false: the file has no such key. One stored as
+// an integer, a string or an array is refused like another value (an f64, which gguf.h does not keep, counts as no key)
+inline bool float_is(const gguf::File & f, const std::string & key, float want) {
+    char w[32], v[32];
+    snprintf(w, sizeof w, "%g", want);
+    const auto it = f.floats.find(key);
+    if (it == f.floats.end()) {
+        if (!f.ints.count(key) && !f.strs.count(key) && !f.arrs.count(key)) return false;
+        throw std::runtime_error("the model's " + key + " is not a 32-bit float, this kernel is built for " + w);
+    }
+    if (it->second == want) return true;
+    snprintf(v, sizeof v, "%g", it->second);
+    throw std::runtime_error("the model's " + key + " is " + v + ", this kernel is built for " + w);
 }
 
 // the values of an f32 tensor that must hold exactly `expect` of them (0: a reader without a size, refused)

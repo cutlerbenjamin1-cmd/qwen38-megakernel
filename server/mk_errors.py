@@ -31,4 +31,5 @@ DISCONNECTS = (ConnectionError, TimeoutError)
 
 
 class PrefillCancelled(Exception):
-    """the engine stopped a prefill at a chunk boundary (Engine.cancel_when); nothing of it was kept"""
+    """the engine stopped a prefill at a chunk boundary (Engine.cancel_when); an MK_EXACT engine keeps the chunks before
+    it, any other nothing of it"""

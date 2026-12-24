@@ -144,7 +144,7 @@ if (& $want "engine") {
     # the host side, same flags (the shared definitions must agree)
     $hostSrc = @("engine.cu", "ck_pool.cu", "loader.cu", "prefill_host.cu", "state_files.cu", "host_store.cu", "lanes.cu")
     $hostHdr = @("engine_impl.h", "env_num.h", "mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "load_checks.h", "compat_win32.h", "loader.cuh", "wv_host.cuh", "host_pin.h",
-                 "copy_index.h")
+                 "copy_index.h", "watchdog.h")
     foreach ($s in $hostSrc) { Build-Cu $s $hostHdr "" }
     $engineObj = @("build_win\qwen38_mk.obj") + ($hostSrc | ForEach-Object { "build_win\" + [IO.Path]::GetFileNameWithoutExtension($_) + ".obj" })
     Write-Def "capi.cpp" "mk_" "qwen38mk.dll" "build_win\qwen38mk.def"

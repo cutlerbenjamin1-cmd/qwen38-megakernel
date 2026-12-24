@@ -5,7 +5,8 @@ together with stubs of capi.cpp's definitions, which a changed signature fails).
 number of arguments and the same C type in each place (an int where the C side has a long long, a missing argument or a
 pointer where it takes a value would be memory the C side misreads). mk_engine.py's API_VERSION is the header's, and a
 library of another version is refused. The page-locked host memory book (host_pin.h) counts what it allocates and
-frees, and every pinned allocation of the library goes through it."""
+frees, and every pinned allocation of the library goes through it. An exception ends inside the call it came from, with
+mk_last_error's text, also when there is no memory for that text."""
 import ast
 import ctypes
 import importlib.util
@@ -480,6 +481,76 @@ class PinnedCallsTests(unittest.TestCase):
                         hits.append(f"{p.name}:{i}: {line.strip()}")
         self.assertEqual(hits, [])
         self.assertGreater(seen, 8)  # (the allocations are there, through the book)
+
+
+# capi.cpp's own error helpers (@ERR@) and caught(), with an operator new that can fail
+ERR_TU = r'''
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <new>
+#include <stdexcept>
+#include <string>
+static bool NO_MEM = false;
+void * operator new(size_t n) {
+    void * p = NO_MEM ? nullptr : malloc(n ? n : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void operator delete(void * p) noexcept { free(p); }
+void operator delete(void * p, size_t) noexcept { free(p); }
+@ERR@
+@CAUGHT@
+struct Odd {};
+// a call that ends in an exception with a text of n bytes (n < 0: not a std::exception), without memory from then on
+static int call(int n, bool no_mem) {
+    const std::string text(n < 0 ? 0 : n, 'x');
+    int r = 0;
+    try {
+        r = caught(-1, [&]() -> int {
+            if (n < 0) throw Odd{};
+            const std::runtime_error e(text);
+            NO_MEM = no_mem;
+            throw e;
+        });
+    } catch (...) {
+        r = 99; // (it would end the caller's process)
+    }
+    NO_MEM = false;
+    return r;
+}
+int main() {
+    for (int n : {100, -1, 3}) {
+        const int r = call(n, false);
+        printf("%d %zu %s\n", r, strlen(g_err.c_str()), g_err.substr(0, 20).c_str());
+    }
+    g_err = std::string();
+    g_err.shrink_to_fit();
+    const int r = call(4000, true);
+    printf("%d %s\n", r, g_err.substr(0, 20).c_str());
+}
+'''
+
+
+class ErrorTextTests(unittest.TestCase):
+    def test_no_memory_for_the_error_s_text(self) -> None:
+        src = (ROOT / "capi.cpp").read_text(encoding="utf-8")
+        a = src.index("\nnamespace {\n") + len("\nnamespace {\n")
+        b = src.index("\n// libllama's log during mk_new's", a)
+        c = src.index("\ntemplate <class R, class F> R caught(")
+        caught = src[c:src.index("\n}\n", c) + 3]
+        with tempfile.TemporaryDirectory(prefix="mk-capi-err-") as d:
+            cmd = compiler(d)
+            if cmd is None:
+                self.skipTest(NO_CXX)
+            t, exe = Path(d, "err.cpp"), Path(d, "err.exe")
+            t.write_text(ERR_TU.replace("@ERR@", src[a:b]).replace("@CAUGHT@", caught), encoding="utf-8")
+            r = subprocess.run(cmd(t, exe, shared=False), cwd=d, capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.splitlines(),
+                         ["-1 100 " + "x" * 20, "-1 17 unknown exception", "-1 3 xxx", "-1 out of memory"], r.stderr)
 
 
 class _Recorder:

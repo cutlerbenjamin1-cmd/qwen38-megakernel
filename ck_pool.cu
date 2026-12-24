@@ -3,6 +3,14 @@
 
 #include "engine_impl.h"
 
+bool MKEngine::Impl::ck_pin_first() {
+    if (!ck_first && mk_host_alloc(&ck_first, ck_block_bytes(), cudaHostAllocMapped) != cudaSuccess) {
+        cudaGetLastError();
+        ck_first = nullptr;
+    }
+    return ck_first != nullptr;
+}
+
 void MKEngine::Impl::ck_alloc() {
     bool ck_dev = mkenv::env_int("MK_CK_DEVICE", 0) != 0;
     const bool ck_dev_env = ck_dev; // (MK_CK_DEVICE: ck_dev also turns on below when there is no pinned host memory)
@@ -11,7 +19,10 @@ void MKEngine::Impl::ck_alloc() {
     const size_t nf = CK_NS + CK_NC + CK_NH;
     for (int i = 0; i < (ck_dev ? 1 : nslots); i++) {
         CkSlot s;
-        if (!ck_dev && mk_host_alloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
+        if (!ck_dev && i == 0 && ck_first) {
+            s.mem = ck_first;
+            ck_first = nullptr;
+        } else if (!ck_dev && mk_host_alloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
             cudaGetLastError();
             s.mem = nullptr;
             if (i > 0) {
@@ -67,6 +78,8 @@ void MKEngine::Impl::ck_alloc() {
                 d++;
                 continue;
             }
+            // (pf_run waits for a restore's groups at the DeltaNet layers only)
+            if (d == 0) throw std::runtime_error("MK_EXACT with MK_KV_WIN: an attention layer before the first DeltaNet layer");
             int g = 0;
             while (g + 1 < CK_NG && ck_gb[g + 1] <= d - 1) g++;
             ring_grp[L / 4] = g;
@@ -242,10 +255,11 @@ void MKEngine::Impl::ck_wait_restore(int dl) {
     if (ck_rs_next >= CK_NG) ck_rs_src = -1; // (stream 0 waited for all of it)
 }
 
-void MKEngine::Impl::ck_save_end(int si) {
+void MKEngine::Impl::ck_save_end(int si, bool rings) {
     ck_wait_restore();
     CkSlot & s = ck[si];
     const auto t0 = std::chrono::steady_clock::now();
+    if (rings && ring_bytes_ck > 0) ring_snap_begin(1, &si); // (on ck_sv before the copies below: s.ev covers them)
     if (s.dmem) { // device checkpoint: stream-ordered device copies
         CK(cudaMemcpyAsync(s.dstate, hb.dstate, CK_NS * 4, cudaMemcpyDeviceToDevice, 0));
         CK(cudaMemcpyAsync(s.conv, hb.conv, CK_NC * 4, cudaMemcpyDeviceToDevice, 0));
@@ -272,7 +286,7 @@ void MKEngine::Impl::ck_save_end(int si) {
     s.ctl = hctl;
     s.pos = hctl.dn_c;
     s.pin = false;
-    s.ring_ok = false; // (no KV window rings: a restore refills them)
+    s.ring_ok = rings && s.ring != nullptr; // (without the KV window rings a restore refills them)
     ck_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (memlog)
         fprintf(stderr, "[mk-mem] checkpoint save at %d enqueued in %.2f ms (%s)\n", s.pos, ck_ms,
@@ -283,6 +297,7 @@ void MKEngine::Impl::ck_restore(int si) {
     ck_wait_restore(); // (a previous restore not yet waited for: normally none)
     const auto t0 = std::chrono::steady_clock::now();
     ck_rs_slot = si; // issued by the next pf_run after its token upload, or by whatever touches the state first
+    live_void = false; // (the state, and MK_EXACT's window rings, are this checkpoint's)
     const CkSlot & s = ck[si];
     hctl = s.ctl;
     hctl.mtp_valid = std::min(hctl.mtp_valid, s.pos);
@@ -354,24 +369,36 @@ std::vector<int> MKEngine::Impl::ck_assign(const std::vector<int> & want, int ke
     constexpr int RECENT = 4;
     const int n = (int) ck.size(), nr = std::min(RECENT, n / 2);
     const double bound = E - (double) E / (n - nr + 1); // (positions after it: the recent part)
+    const int last = want.empty() ? -2 : (int) (std::max_element(want.begin(), want.end()) - want.begin());
     while ((int) c.size() > n) {
         int nrec = 0;
         for (const C & x : c) nrec += x.pos > bound;
         const bool old_first = (int) c.size() - nrec > n - std::min(nrec, nr);
-        int best = -1;
-        for (int pass = 0; pass < 2 && best < 0; pass++)
+        // the one to drop (-1: none may go); rs: not the slot being restored from; nl: not the last new one
+        const auto pick = [&](bool rs, bool nl) {
+            int best = -1;
             for (int t = 0; t < 2 && best < 0; t++) {
                 const bool old = old_first == (t == 0);
                 double bs = 1e300;
                 for (int i = 0; i < (int) c.size(); i++) {
                     if ((c[i].pos <= bound) != old) continue;
                     if (c[i].wi >= 0 ? c[i].pos == keep || (c[i].wi < (int) wpin.size() && wpin[c[i].wi]) : ck[c[i].slot].pin) continue;
-                    if (!pass && c[i].slot >= 0 && (c[i].slot == ck_rs_src || c[i].slot == ck_rs_slot)) continue;
+                    if (rs && c[i].slot >= 0 && (c[i].slot == ck_rs_src || c[i].slot == ck_rs_slot)) continue;
+                    if (nl && c[i].wi == last) continue;
                     const double prev = i ? c[i - 1].pos : 0, next = i + 1 < (int) c.size() ? c[i + 1].pos : E;
                     const double sc = old ? next - prev : (next - prev) / std::max(1.0, E - prev);
                     if (sc < bs) bs = sc, best = i;
                 }
             }
+            return best;
+        };
+        int best = pick(true, false);
+        if (best < 0) {
+            best = pick(false, false);
+        } else if (c[best].wi == last) { // (it went only because the others are spared: the next prompt resumes there)
+            const int o = pick(false, true);
+            if (o >= 0) best = o;
+        }
         if (best < 0) break;
         c.erase(c.begin() + best);
     }

@@ -96,6 +96,7 @@ struct MKEngine { struct Impl {
     };
 @BLOB@
     size_t hs_chunk = 64, hs_budget = 0, hs_alloc = 0;
+@CAP@
     std::vector<char *> hs_free;
     void shadow_drop() {} // (no shadow here: tests/test_park_copies.py)
     char * hs_take();
@@ -109,6 +110,7 @@ struct MKEngine { struct Impl {
     std::vector<CkSlot> ck;
     int ck_rs_slot = -1, ck_rs_src = -1, kv_top = 0, attn_s8 = 1;
     bool sw_on = false, sw_broken = false, memlog = false, stale_replay = false, stale_pcnt = false, put_ok = true;
+    bool keep_live = true, live_void = false;
     int sw_hi = 0, sw_rhi = 0, sw_top = 0;
     double sw_ms_out = 0;
     Blob sw_blob;
@@ -133,12 +135,16 @@ struct MKEngine { struct Impl {
     void ck_guard_state() { note("ck_guard_state"); }
     void stg_drain() { note("stg_drain"); }
     void ring_snap_guard() { note("ring_snap_guard"); }
+    size_t ck_block_bytes() const { return (CK_NS + CK_NC + CK_NH) * 4; }
+    void * ck_first = nullptr;
+    bool ck_pin_first();
     void ck_alloc();
     void ck_issue_restore();
     void sw_need(int X, bool rings_all = false);
     void reset();
     void s8_read();
 }; };
+@FIRST@
 @ALLOC@
 @RESTORE@
 @RESET@
@@ -170,6 +176,18 @@ EXPORT int mkt_ck_alloc(int host, char * err, int cap) {
     return (int) I.ck.size();
 }
 EXPORT int mkt_ck_dmem(int i) { return I.ck[i].dmem; }
+// the load's order: the first block ahead of the KV fit check (its answer: 1 pinned, 0 the check counts a device slot), then
+// ck_alloc; `host` pinned allocations succeed before the fit check, `later` after it. Returns the answer * 100 + the slots
+EXPORT int mkt_ck_load(int host, int later) {
+    I = MKEngine::Impl{};
+    host_left = host;
+    const bool pinned = I.ck_pin_first();
+    const void * first = I.ck_first;
+    host_left = later;
+    I.ck_alloc();
+    if (I.ck_first || (pinned && I.ck[0].mem != first)) return -1; // (ck_alloc takes that block)
+    return pinned * 100 + (int) I.ck.size();
+}
 // a side request's state: the kept sequence's top row, the window ring's slots (0: no ring), rows / slots saved so far
 EXPORT void mkt_side(int on, int top, int kvrc, int hi, int rhi) {
     I = MKEngine::Impl{};
@@ -189,9 +207,11 @@ EXPORT int mkt_restore(int ring_ok) {
 EXPORT void mkt_reset() {
     I.kv_top = 77;
     I.ck_rs_slot = 3;
+    I.live_void = true;
     I.reset();
 }
-EXPORT int mkt_after_reset() { return I.kv_top == 0 && I.ck_rs_slot == -1; }
+EXPORT int mkt_after_reset() { return I.kv_top == 0 && I.ck_rs_slot == -1 && !I.live_void; }
+EXPORT void mkt_keep_live(int on) { I.keep_live = on != 0; }
 // a host store of chunks of `chunk` bytes, `budget` of them at most, and an empty blob
 static MKEngine::Impl::Blob B;
 EXPORT void mkt_store(int chunk, int budget) {
@@ -263,6 +283,8 @@ def _tu():
     alloc = alloc[:alloc.rindex("\n    pin_max = ")] + "\n}"  # (the slots: the loop and what comes before it)
     return (TU.replace("@ENVNUM@", (ROOT / "env_num.h").read_text(encoding="utf-8"))
             .replace("@BLOB@", blob.group(0))
+            .replace("@CAP@", "\n".join(re.findall(r"^ *size_t hs_(?:most =|cap\(\)).*$", impl, re.M)))
+            .replace("@FIRST@", _cut(pool, "bool MKEngine::Impl::ck_pin_first() {", "ck_pool.cu"))
             .replace("@ALLOC@", alloc)
             .replace("@RESTORE@", _cut(pool, "void MKEngine::Impl::ck_issue_restore() {", "ck_pool.cu", upto="    ring_snap_guard();"))
             .replace("@STORE@", store)
@@ -326,6 +348,17 @@ class EngineHost(unittest.TestCase):
         # pinned memory for two: those two, on the host
         self.assertEqual(self.alloc(host=2)[:2], (2, [0, 0]))
 
+    def test_the_fit_check_knows_a_device_checkpoint_before_it_is_made(self):
+        self.env(MK_CK_DEVICE=None, MK_CK_SLOTS="3", MK_EXACT=None)
+        big = 1 << 30
+        for host, later, want, dmem in ((big, big, 103, 0), (1, 0, 101, 0), (0, 0, 1, 1), (0, big, 3, 0)):
+            self.assertEqual(self.L.mkt_ck_load(host, later), want, (host, later))
+            self.assertEqual(self.L.mkt_ck_dmem(0), dmem)
+        src = (ROOT / "loader.cu").read_text(encoding="utf-8")
+        at = [src.index(s) for s in ("const bool ckd = mkenv::env_int(\"MK_CK_DEVICE\", 0) != 0 || !ck_pin_first();",
+                                     "(ckd ? ck_block_bytes() + 16 : 0)", "CK(cudaMemGetInfo(&fr, &tt));", "\n        ck_alloc();")]
+        self.assertEqual(at, sorted(at))
+
     def test_a_malformed_setting_stops_the_load(self):
         for v in ("1x", "yes", "0.5"):
             n, _, err = self.alloc(MK_CK_DEVICE=v)
@@ -369,6 +402,16 @@ class EngineHost(unittest.TestCase):
         self.L.mkt_side(1, 5000, 2048, 0, 0)
         self.L.mkt_restore(0)  # (a slot without rings: nothing to save)
         self.assertEqual(self.log(), ["ring_snap_guard"])
+
+    def test_a_kept_sequence_without_its_live_state_saves_no_ring_slot(self):
+        # (MK_STORE_LIVE=0: it comes back at a checkpoint, which holds the rings)
+        self.L.mkt_side(1, 5000, 2048, 0, 0)
+        self.L.mkt_keep_live(0)
+        self.L.mkt_sw_need(100, 0)
+        self.assertEqual(self.log(), ["kv_put", "0", "1024", "ring_put", "0", "0"])
+        self.assertEqual(self.L.mkt_restore(1), 0)
+        self.assertEqual(self.log(), ["ring_snap_guard"])
+        self.assertEqual((self.L.mkt_saved(0), self.L.mkt_saved(1)), (1024, 0))
 
     # ---- the host store ----
     def blob(self):

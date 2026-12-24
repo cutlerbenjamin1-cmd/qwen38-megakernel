@@ -387,6 +387,32 @@ class MegakernelVisionTests(unittest.TestCase):
         self.assertEqual(reused, 10)
         self.assertEqual(srv.eng.calls[-3:-1], [("rewind", 10), ("images", ((2, 4, 4),))])
 
+    def test_a_stopped_prefill_s_images_are_known_to_the_next_request(self) -> None:
+        """a client that left stopped the prefill: an MK_EXACT engine holds the prompt up to there, so the same prompt sent
+        again resumes there (inside the second image, which is fed again) and another second image is not taken for it; an
+        engine that kept nothing starts over"""
+        m = self.mk.MEDIA_MARKER
+        for exact, again, reused in ((True, b"B", 30), (True, b"C", 22), (False, b"B", 0)):
+            images_by = {k: _FakeImage(k.decode().lower(), 4, 4) for k in (b"A", b"B", b"C")}
+            srv = self._server(images_by)
+            eng = srv.eng
+            eng.exact, srv.live_gen = exact, 7
+            toks, images = srv.tokenize_prompt(f"x{m}yz{m}w", [b"A", b"B"])
+            self.assertEqual([p for p, _ in images], [2, 22])
+
+            def stopped(toks, ck_at=-1, cks=(), images=()):
+                if exact:  # (30 positions were done; the checkpoints on the way and the one there)
+                    eng.seq, eng.dn_c, eng.cks = list(toks[:30]), 30, [22, 30]
+                raise self.mk.PrefillCancelled("test")
+            with mock.patch.object(eng, "prefill", stopped), self.assertRaises(self.mk.PrefillCancelled):
+                srv.load_prompt(toks, images)
+            self.assertEqual(srv.img_spans, [(2, 16, "a"), (22, 16, "b")] if exact else [])
+            self.assertEqual(srv.live_gen, -1 if exact else 7)  # (no generation prompt in what is kept)
+            toks2, images2 = srv.tokenize_prompt(f"x{m}yz{m}w", [b"A", again])
+            self.assertEqual(srv.load_prompt(toks2, images2)[1], reused, (exact, again))
+            fed = [c for c in eng.calls if c[0] == "images"][-1][1]
+            self.assertEqual([i[0] for i in fed], [2, 22] if not exact else [22])
+
     def test_the_gpu_is_kept_warm_across_an_image_encode(self) -> None:
         """the engine stops its keep-warm load at the request's first GPU call; an image encoded on the CPU afterwards
         re-arms it first, so the GPU's clocks are up when the prefill launches (and only then: a cached image does not)"""
@@ -2950,6 +2976,66 @@ class HostCacheTests(_HttpCase):
         self.assertEqual([o[:2] for o in eng.ops], [("park", 1), ("drop", 1), ("park", 2)], log)
         self.assertIn("evicted the parked conversation of", log)
         self.assertEqual(self.metrics(http_)["megakernel:park_evictions_total"], "1")
+
+    def _parked(self, srv, eng, *sizes):
+        """parked conversations of these many tokens, least recently parked first"""
+        for i, n in enumerate(sizes):
+            eng.entries[100 + i] = ([5] * n, n, [], n * eng.PT)
+            srv.parked[100 + i] = self.mk.Parked(100 + i, [5] * n, [], n, [], -1, n * eng.PT)
+
+    def test_a_conversation_that_cannot_fit_evicts_nothing(self) -> None:
+        eng = _StoreEngine(["a", "b"])
+        srv, _ = self.serve_store(eng, side_max=0, park_mib=1)
+        srv.rid, srv.cache_s = 1, 0.0
+        self._parked(srv, eng, 200, 200, 200)
+        eng.seq, eng.dn_c, eng.cks = [6] * 500, 500, [100, 400]
+        # (one entry is coming back and stays: evicting the two others leaves 848,576 bytes, 501,500 needed: they go)
+        log = self.quiet(lambda: self.assertIsNotNone(srv.park_live(eng.seq, "test", keep=100)))
+        self.assertEqual([o[:2] for o in eng.ops], [("drop", 101), ("park", 1)], log)
+        eng.ops.clear()
+        eng.seq = [7] * 900
+        log = self.quiet(lambda: self.assertIsNone(srv.park_live(eng.seq, "test", keep=1)))
+        self.assertEqual((eng.ops, sorted(srv.parked)), ([], [1, 100, 102]), log)  # (not even all others would make the room)
+        self.assertIn("not parked: no room in the host store", log)
+        eng.seq = [7] * 1100
+        log = self.quiet(lambda: self.assertIsNone(srv.park_live(eng.seq, "test")))
+        self.assertEqual(eng.ops, [], log)
+        self.assertIn("of host memory (--park-mib 1)", log)
+
+    def test_a_conversation_that_fits_with_fewer_checkpoints_is_parked_with_those(self) -> None:
+        eng = _StoreEngine(["a", "b"])
+        eng.CK = 100000
+        srv, _ = self.serve_store(eng, side_max=0, park_mib=1, park_cks=3)
+        srv.rid, srv.cache_s = 1, 0.0
+        eng.seq, eng.dn_c, eng.cks = [6] * 800, 800, [100, 400, 700]  # (801,000 bytes and 100,000 a checkpoint: two fit)
+        log = self.quiet(lambda: self.assertIsNotNone(srv.park_live(eng.seq, "test")))
+        self.assertEqual((srv.parked[1].cks, eng.entries[1][2], srv.parked[1].nbytes), ([400, 700], [400, 700], 1001000), log)
+
+    def test_a_host_that_gives_the_store_less_memory_than_its_budget(self) -> None:
+        """page-locked memory runs out below --park-mib: the engine then reports what its store holds as the budget, and the
+        park (or side request) that found out is tried again with room made within that"""
+        for what in ("park", "side"):
+            eng = _StoreEngine(["a", "b"])
+            srv, _ = self.serve_store(eng, side_max=200, park_mib=4)
+            srv.rid, srv.cache_s = 1, 0.0
+            self._parked(srv, eng, 300, 300)
+            eng.seq, eng.dn_c, eng.cks = [6] * 500, 500, [400]
+            real = (eng.park, eng.side_begin)
+
+            def short(call, *a, eng=eng):  # (the store holds 1 MB, whatever its budget says)
+                if eng.store_info()["used"] + 500000 > 1000000:
+                    eng.budget = 1000000
+                    eng.ops.append(("short",))
+                    return None if a else False
+                return call(*a)
+            eng.park, eng.side_begin = lambda k: short(real[0], k), lambda: short(real[1])
+            if what == "park":
+                log = self.quiet(lambda: self.assertIsNotNone(srv.park_live(eng.seq, "test")))
+                self.assertEqual([o[0] for o in eng.ops], ["short", "drop", "park"], log)
+            else:
+                log = self.quiet(lambda: srv.side_start(eng.seq, 50, 8))
+                self.assertEqual([o[0] for o in eng.ops], ["short", "drop", "side_begin"], log)
+                self.assertIsNotNone(srv.side)
 
     def test_the_environment_can_turn_the_host_cache_off(self) -> None:
         import os

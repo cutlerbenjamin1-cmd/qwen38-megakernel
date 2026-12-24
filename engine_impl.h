@@ -3,11 +3,14 @@
 #pragma once
 
 #include <array>
+#include <deque>
+#include <exception>
 #include "env_num.h"
 #include "mk_shared.cuh"
 #include "mk_launch.h"
 #include "host_pin.h" // (every pinned host allocation: mk_host_alloc / mk_host_free)
 #include "copy_index.h"
+#include "watchdog.h" // (before loader.cuh, which uses it inside namespace mk)
 
 using namespace mk;
 
@@ -46,6 +49,17 @@ struct MKEngine::Impl {
     // launch rewrites them; stale_pcnt: the response's penalty counts (pcnt), until its next prefill restarts them.
     // step_live refuses a step that would read them; a prefill rebuilds all of it (it refeeds from dn_c).
     bool stale_replay = false, stale_pcnt = false;
+    // keep_live: the host copy of a parked or set-aside sequence holds its live recurrent state and window rings, so a
+    // prefill can go on from its end. MK_EXACT with MK_STORE_LIVE=0: it does not, for a caller that resumes such a sequence
+    // only at a checkpoint, whose restore overwrites both (the exact-reuse server). live_void: a sequence came back that
+    // way (book_set), and the device's state and rings are not its own until rewind_to or reset; live_ok refuses what
+    // would read them
+    bool keep_live = true, live_void = false;
+    void live_ok(const char * what) const {
+        if (live_void)
+            throw std::runtime_error(std::string(what) + ": this conversation came back without its recurrent state "
+                                                         "(MK_STORE_LIVE=0): rewind to a checkpoint or reset first");
+    }
     // draft-depth policy (MKEngine::set_policy). Default: up to n_draft drafts, the on-device gate on the running
     // product c_k of the MTP's own top-1 probabilities stops drafting after draft k >= 2 when c_k < 0.4 and drops
     // the deepest draft when its c_k < 0.4 (at depth 4: the 4th, the T = 5 verify row; thresholds tuned on replayed
@@ -115,14 +129,15 @@ struct MKEngine::Impl {
     // everything after it down by nx * ny - max(nx, ny). Attention stays causal in sequence order (llama.cpp's 2D mask
     // over (t, h, w) orders a span's rows by raster position, which is their sequence order). Only hb.rope changes: its
     // row n holds the (cos, sin) of position n's rope angles, so the decode and prefill kernels index it by sequence
-    // position (as for text). rope_base keeps the plain table (row p = position p): every rewritten row is a gather from it.
+    // position (as for text). rope_base is the plain table (row p = position p; the load's, made again by the first image's
+    // rope_sync): every rewritten row is a gather from it.
     struct Span {
         int pos, nx, ny;
         bool operator==(const Span & o) const { return pos == o.pos && nx == o.nx && ny == o.ny; }
         int n() const { return nx * ny; }
     };
     std::vector<Span> spans;      // the images in seq (ascending, disjoint)
-    std::vector<Span> rope_spans; // the spans hb.rope's rows reflect
+    std::vector<Span> rope_spans; // the spans hb.rope's rows reflect (an empty one: its rows from pos on are undefined)
     std::vector<float2> rope_base;
     // the plain RoPE table of `rows` positions: row p, pair i = (cos, sin) of the double angle p * ROPE_BASE^(-2i / 64).
     // The 32 frequencies once (pow at run time, as per element), the rows on the loader's threads: the same values.
@@ -209,7 +224,8 @@ struct MKEngine::Impl {
     // - the MK_KV_WIN ring / main split is taken per query tile (PBufs::wsrow), as decode takes it per row,
     // - checkpoints sit on the absolute 32-token scan grid (ck_exact is snapped like the others; callers restore only
     //   checkpoints of a prefill that started on the grid, which every restore and a prefill from 0 do) and are only
-    //   saved inside the batched prefill (no end-of-prompt save: the prompt's last row runs through the megakernel),
+    //   saved inside the batched prefill or where a cancelled one stopped (no end-of-prompt save: the prompt's last row
+    //   runs through the megakernel),
     // - with MK_KV_WIN, a checkpoint also keeps the q8 window rings as of its position (a restore then needs no
     //   lossy refill from the low-bit main buffer); pinned host, ~NKV * kvrc * 272 B per ring side and slot.
     // The caller (mk_server --exact-reuse) never appends to decoded rows: it restores the last checkpoint at or
@@ -245,6 +261,10 @@ struct MKEngine::Impl {
     // Allocated at construction: cudaHostAlloc of 0.17 GB takes 0.1-0.5 s under WSL2, which would otherwise land
     // in the first prompt's time. A pinned slot that fails to allocate ends the pool there (the first: one device slot).
     void ck_alloc();
+    // the first slot's pinned block, ahead of ck_alloc, which takes it. false: there is no pinned memory for it, so that
+    // slot will be in device memory (the KV fit check counts it)
+    void * ck_first = nullptr;
+    bool ck_pin_first();
     void ck_free();
     // end-save snapshot plan over the prefill scratch buffers (after pf_init; empty when they are too small) and
     // the staging slots in hp.xm
@@ -268,8 +288,9 @@ struct MKEngine::Impl {
     void ck_issue_restore();
     // stream 0: wait for the restore groups up to the one holding DeltaNet layer dl (-1: all of them)
     void ck_wait_restore(int dl = -1);
-    // checkpoint at the end of a prompt into slot si (prefill read ctl back after its last launch: hctl is the device's)
-    void ck_save_end(int si);
+    // checkpoint at the end of a prompt into slot si (prefill read ctl back after its last launch: hctl is the device's);
+    // rings (MK_EXACT, a batched part that stopped: MKEngine::cancel): with the KV window rings as they are
+    void ck_save_end(int si, bool rings = false);
     void ck_restore(int si);
     // MK_KV_WIN: the sequence goes back to position P (checkpoint restore, truncate). The abandoned positions P .. kv_top - 1
     // (kv_top: every launch's rows, draft rows included) occupied the ring slots of the window rows P - kvrc .. kv_top - kvrc - 1,
@@ -295,8 +316,9 @@ struct MKEngine::Impl {
     void pin_set(int si, unsigned t);
     // Slots for checkpoints at the new positions `want` (ascending): free ones, else evicting by coverage. While
     // there are more checkpoints (existing + new) than slots, one is dropped (not `keep`; the slot of a restore whose
-    // copies may still run only if nothing else is left). With nr = min(4, slots / 2), the last E / (slots - nr + 1)
-    // positions are the recent part: there the one dropped leaves the smallest gap relative to its distance from the
+    // copies are still to run only if nothing else but the last new one is left: a save into it waits for them,
+    // stg_flush and ring_snap_begin; that last one only if nothing else at all is).
+    // With nr = min(4, slots / 2), the last E / (slots - nr + 1) positions are the recent part: there the one dropped leaves the smallest gap relative to its distance from the
     // end E, (next - prev) / (E - prev), so they stay dense near the end. Before it the one dropped leaves the smallest
     // gap, next - prev, so those stay evenly spaced. The older part gives one up while it holds more than slots - nr
     // (more when the recent part has fewer than nr), else the recent part does; checkpoints age into the older part as
@@ -352,15 +374,16 @@ struct MKEngine::Impl {
     // checkpoint, park and side request copies get at least 120 s, wd_long(); 0 = the runtime's plain blocking waits).
     // The CUDA runtime's own waits never time out: after a GPU / driver fault the WSL2 guest is not told about (nvlddmkm
     // event 153 on the Windows side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
-    // The watchdog turns that into a message and exit code 3. The first wd_spin_s of a wait spin (a decode launch
+    // The watchdog turns that into a message and exit code 3. Its seconds are those the wait polled for (mkwd::WaitClock):
+    // time this process was stopped or the PC slept does not count. The first wd_spin_s of a wait spin (a decode launch
     // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls. Teardown, the test and debug
     // helpers, MK_KV_EMU builds, the state-file warm-up (MK_STATE_WARM_MS long) and the short synchronous copies of
     // control words and ids use the runtime's blocking waits.
     cudaEvent_t wd_ev = nullptr;
-    double wd_limit = 60.0, wd_spin_s = 0.25;
+    double wd_limit = mkwd::LIMIT, wd_spin_s = 0.25;
     int wd_T = 0, wd_mode = -1;
     // the limit of the waits for work that may take longer than a decode launch: MK_WATCHDOG, at least 120 s (0: none)
-    double wd_long() const { return wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; }
+    double wd_long() const { return mkwd::limit_long(wd_limit); }
     void wait_device(const char * what, double limit);
     // the same deadline for an event recorded elsewhere (the checkpoint copy stream)
     void wait_event(cudaEvent_t ev, const char * what, double limit);
@@ -384,6 +407,7 @@ struct MKEngine::Impl {
     size_t wbytes = 0;
     bool profiling = false;
     bool prof_seq = false; // MK_PROFILE_SEQ (with MK_PROFILE, read with it)
+    long prof_dump_at = 0, prof_dump_n = 1; // MK_PROF_DUMP, MK_PROF_DUMP_N (the same: a bad value refuses the load)
     std::vector<double> ph_ns = std::vector<double>(PH_COUNT, 0.0);
     std::vector<long> ph_n = std::vector<long>(PH_COUNT, 0);
     double launch_ns = 0;
@@ -563,6 +587,13 @@ struct MKEngine::Impl {
     int hs_i = 0;
     Uploader upl;
     HSet & hset();
+    // an upload of n bytes whose source is the file's mapping (or own_keep) needs no buffer set, so nothing else holds the
+    // loader back: once more than UPL_LEAD bytes of them are queued it waits for the oldest. The pages they read were
+    // brought in ahead of the loader (Prefetch's 3 GiB window) and must be copied before memory pressure evicts them
+    static constexpr size_t UPL_LEAD = (size_t) 1 << 30;
+    std::deque<std::pair<uint64_t, size_t>> lead_q; // (its number in upl, its bytes)
+    size_t lead_n = 0;                              // (their sum)
+    void lead(uint64_t seq, size_t n);
     void put(void * d, const void * s, size_t n, HSet * S = nullptr);
     // device buffer of n bytes holding s (the weight allocations are recorded for MK_WDIGEST)
     template <class T> T * dput(const void * s, size_t n_elem, HSet * S = nullptr) {
@@ -591,11 +622,13 @@ struct MKEngine::Impl {
     uint64_t relay_seq = 0;      // the last device re-layout queued
     std::vector<void *> wv_tabs; // the probes' gather tables (cudaMalloc)
     int wv_dev_n = 0;
-    void wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8_t * meta, size_t meta_n, HSet & S);
+    // (S: the buffer set that w and meta are in; null: they stay valid until the load ends, and only a re-layout on the
+    // host takes a set)
+    void wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8_t * meta, size_t meta_n, HSet * S);
     // after the weights: the staging buffer and the gather tables go back (before the KV cache is allocated)
     void wv_dev_done();
 
-    QBuf qbuf(int U);
+    QBuf qbuf(int U, int meta_fill = 1); // (meta_fill: dalloc's fill of the scales)
 
     // MK_FAULT=cuda:<n> | sticky:<n> (tests of the error path only): the n-th prefill (1-based) fails half-way
     // through the batched layers, with a rejected CUDA call (non-sticky: an invalid memcpy direction; the state is
@@ -691,14 +724,16 @@ struct MKEngine::Impl {
     // pf_cap_def as the KV fit check picks it (fits(c): c tokens' scratch leaves the margin beside the cache): 2048, but
     // with MK_PF_CAP unset (!set; set, pf_cap_req reads it instead), an MK_KV_WIN window (win), MK_EXACT (ex) and more
     // than 96k positions (where the launchers give q8_0 1024) 1280 when there are rings and it fits, else 1024 when it
-    // fits, else 512, so that a cache that fits only beside the smallest scratch still loads (the check refuses when 512
-    // does not fit either). MK_EXACT runs a ring cache's prefill attention in pieces that end at multiples of ATT_BUCKET:
-    // 1280 = 2 ATT_BUCKET reads a prompt from a bucket's start in whole ones (~2.4% faster prefill at 258k than 1024).
+    // fits, else (rings) 640 when it fits, else 512, so that a cache that fits only beside the smallest scratch still
+    // loads (the check refuses when 512 does not fit either). MK_EXACT runs a ring cache's prefill attention in pieces that
+    // end at multiples of ATT_BUCKET: 1280 = 2 ATT_BUCKET reads a prompt from a bucket's start in whole ones (~2.4% faster
+    // prefill at 258k than 1024), and so does 640, where 512 cuts every bucket in two.
     // MK_EXACT's rows do not depend on the chunk: no output changes with it
     template <class Fits> static int pf_cap_fit(bool set, int ctx, bool win, bool ex, bool rings, Fits fits) {
         if (set || !win || !ex || ctx <= 96000) return 2048;
         if (rings && fits(1280)) return 1280;
-        return fits(1024) ? 1024 : 512;
+        if (fits(1024)) return 1024;
+        return rings && fits(640) ? 640 : 512;
     }
     void pf_kernel_attrs();                   // the prefill GEMMs' attributes (pf_init; before the KV cache too)
     size_t pf_scratch_bytes(int cap, bool ex); // the device bytes pf_init's scratch takes (the KV fit check)
@@ -813,6 +848,20 @@ struct MKEngine::Impl {
     bool k8_ab = false;
     cudaStream_t pf_s2 = nullptr;
     cudaEvent_t pf_e0 = nullptr, pf_e1 = nullptr;
+    // pf_run's guard: an exception between a side stream's launch and its join leaves that stream's kernels running, and
+    // nothing later waits for them (reset, the next prefill, which writes the same scratch). It makes up the join: stream 0
+    // goes on behind them. (No host wait; an error of its own calls is dropped, the exception tells what failed)
+    struct SideJoin {
+        Impl & p;
+        const int n0 = std::uncaught_exceptions();
+        ~SideJoin() {
+            if (std::uncaught_exceptions() <= n0) return;
+            const std::pair<cudaStream_t, cudaEvent_t> side[] = {{p.pf_s2, p.pf_e1}, {p.pf_s3, p.pf_e2}};
+            for (const auto & q : side)
+                if (q.first && (cudaEventRecord(q.second, q.first) != cudaSuccess || cudaStreamWaitEvent(0, q.second, 0) != cudaSuccess))
+                    cudaGetLastError();
+        }
+    };
     // pk_norm_quant1 / pk_dn_prep_t over the chunk's T rows
     void pf_norm_quant(const float * src, const float * w, int T);
     void pf_dn_prep(int T, int n, int dl, const LayerW & W);
@@ -863,9 +912,9 @@ struct MKEngine::Impl {
                 int first = 0, const std::vector<Snap> * snaps = nullptr, const int * erow = nullptr);
 
     // Checkpoint positions for a batched part n0 .. hend - 1 (pf_run chunks of hp.cap from n0): the requested P with
-    // n0 < P <= hend, `exact` as it is (saved by a side scan), every other one moved down onto the DeltaNet scan's
-    // 32-token grid from its chunk's start; ascending, without duplicates or existing checkpoints, at most stg_n per
-    // chunk (one less with `exact`, whose side scan may need a staging slot; dropping the earliest).
+    // n0 < P <= hend, and `exact` in cks or not: as it is (saved by a side scan), every other one moved down onto the
+    // DeltaNet scan's 32-token grid from its chunk's start; ascending, without duplicates or existing checkpoints, at most
+    // stg_n per chunk (one less with `exact`, whose side scan may need a staging slot; dropping the earliest).
     // pins: pin requests (pin_req) to save too, dropped only from a chunk that has nothing else left to drop; *vpin marks
     // their positions in the result.
     std::vector<int> ck_positions(const std::vector<int> & cks, int exact, int n0, int hend, const std::vector<int> & pins = {},
@@ -920,6 +969,8 @@ struct MKEngine::Impl {
     // its pieces by byte offset instead (Parked; blob_room, blob_at).
     size_t hs_chunk = (size_t) std::max(1, mkenv::env_int("MK_STORE_CHUNK_MIB", 32)) << 20;
     size_t hs_budget = 0, hs_alloc = 0;
+    size_t hs_most = SIZE_MAX; // the bytes the store held when a pinned allocation failed: it takes no more (store_budget: again)
+    size_t hs_cap() const { return std::min(hs_budget, hs_most); } // the budget in effect
     std::vector<char *> hs_free;
     double hs_ms = 0;      // the last side / park operation: wall time
     size_t hs_bytes = 0;   // ... bytes it copied
@@ -999,7 +1050,7 @@ struct MKEngine::Impl {
     // bytes the store can still hand out (free chunks, the shadow's, then new ones within the budget)
     size_t hs_room() const {
         return (hs_free.size() + (shadow_on ? shadow.blob.chunks.size() : 0)) * hs_chunk +
-               (hs_budget > hs_alloc ? (hs_budget - hs_alloc) / hs_chunk * hs_chunk : 0);
+               (hs_cap() > hs_alloc ? (hs_cap() - hs_alloc) / hs_chunk * hs_chunk : 0);
     }
     // Parked conversations (MKEngine::park): a snapshot of everything above, plus up to max_cks of the newest checkpoints
     // and the pinned ones, placed by byte offset in blob (its items unused): the window rings and the recurrent state at
@@ -1045,9 +1096,9 @@ struct MKEngine::Impl {
     struct HsPiece { char * p; size_t off, n; }; // memory at p, bytes off .. off + n - 1 of an entry
     // rows x .. y - 1 of every KV range of kv, as kv_put lays a range's rows (device address, offset, bytes)
     std::vector<HsPiece> kv_pieces(const std::vector<KvRange> & kv, int x, int y) const;
-    // the window rings (each side's values, then its scales), then the recurrent state, from byte off
+    // the window rings (each side's values, then its scales), then the recurrent state, from byte off (keep_live; else none)
     std::vector<HsPiece> live_pieces(size_t off) const;
-    size_t live_bytes() const { return ring_bytes() + ck_block_bytes(); }
+    size_t live_bytes() const { return keep_live ? ring_bytes() + ck_block_bytes() : 0; }
     size_t ck_item_bytes(bool ring_ok) const { return ck_block_bytes() + (ring_ok ? ring_bytes_ck : 0); }
     // park_entry over the shadow: e's layout in the shadow's chunks (taken into e), in rows the KV rows to copy, in held
     // the checkpoints whose blocks the shadow holds as their slots do (not copied); false (nothing changed): the shadow
@@ -1086,7 +1137,8 @@ struct MKEngine::Impl {
         Ctl hctl{};
         int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0, dv_n = 0;
         bool all_acc = true;
-        bool stale_replay = false, stale_pcnt = false; // (never set for a lane: swapped so the own sequence keeps its)
+        bool stale_replay = false, stale_pcnt = false, live_void = false; // (never set for a lane: swapped so the own
+                                                                          // sequence keeps its)
         float smp_temp = 0.f, smp_top_p = 1.f, smp_min_p = 0.f;
         int smp_top_k = TOPK_MAX;
         unsigned long long smp_seed = 0;
@@ -1097,7 +1149,7 @@ struct MKEngine::Impl {
         std::vector<CkSlot> ck;
         std::vector<CkChunk> ck_plan;
         std::vector<RingSide> rsides[N_ATT_SLOTS]; // MK_EXACT + MK_KV_WIN: its window rings as its checkpoints copy them
-        std::vector<int> prompt; // slot_begin's prompt (a cancelled chunk queues the rest again from it)
+        std::vector<int> prompt; // slot_begin's prompt (a cancelled call queues the rest again from it)
         std::vector<int> pend;   // prompt tokens slot_begin queued, not prefilled yet
         std::vector<int> dv_ids; // its draft vocabulary (swapped with Impl's dv_* by lane_swap, as hb)
         std::vector<uint8_t> dv_in;
@@ -1163,15 +1215,20 @@ struct MKEngine::Impl {
     // so at most lanes.size() <= NSEQ of them, what Launch::ln holds
     void slots_ok(const std::vector<int> & slots);
     // a slot call's body f on lanes ks (the slot it leaves live stays so: own_live); an MKCudaError marks every lane in
-    // ks dead on its way to the caller (MKCancelled does not: the prefill put the state back itself)
+    // ks dead on its way to the caller (MKCancelled does not: the prefill left a state the next one goes on from)
     template <class F> void lanes_call(const std::vector<int> & ks, F f) {
         try {
             f();
         } catch (const MKCudaError & e) {
+            sticky_check();
             for (int k : ks) lane_dead(k, e.what());
             throw;
         }
     }
+    // After a failed slot call: a device that refuses a new call too, twice with the error cleared before each, is lost, and
+    // the process exits with code 4 as mk_cuda_fail's sticky errors (which it tells by their code; the reset after a failed
+    // call on the own sequence finds the others, but no reset follows a slot's)
+    void sticky_check() noexcept;
     // frees ck_new_slots' slots (events, pinned blocks, ring copies; nothing may still use them)
     void ck_slots_free(std::vector<CkSlot> & v) noexcept;
     // slots_open failing part way (allocs had na entries, alloc_bytes ab): its lanes and every device / pinned
@@ -1222,6 +1279,18 @@ struct MKEngine::Impl {
     void lanes_gates(Launch & L, int nl, int top) const;
     // one solo decode step of the live sequence (MKEngine::step's body): appends the emitted tokens to out
     int step_live(std::vector<int> & out);
+    // f, the host's part of a decode step once its launch has run (or side_restore): the device is ahead of the host until
+    // f is done, so what fails in it (host memory) leaves the sequences undefined as a failed device call does and is
+    // reported as one (the C API then resets the sequence, a slot call fails its slots)
+    template <class F> static void after_launch(F f, const char * what = "decode step") {
+        try {
+            f();
+        } catch (const MKCudaError &) {
+            throw;
+        } catch (const std::exception & e) {
+            throw MKCudaError(std::string(what) + " stopped part way: " + e.what() + " (the sequence needs a reset)");
+        }
+    }
 
     void reset();
 };

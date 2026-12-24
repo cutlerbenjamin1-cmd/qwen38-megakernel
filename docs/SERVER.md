@@ -273,8 +273,9 @@ console) and nothing is evicted for it. The one exception is the conversation a 
 replaced: its low priority waits for that request's answer, so it is parked like any conversation.
 
 What a parked conversation costs: its rows (36,992 bytes per token with the q8_0 cache, 26,112 with preset D), the
-recurrent state (174 MiB) and its checkpoints (174 or 288 MiB each). A 38k-token conversation with the q8_0 cache and
-two checkpoints takes 1.9 GB.
+recurrent state (174 MiB; with exact reuse none, since the conversation resumes at a checkpoint: `MK_STORE_LIVE`) and
+its checkpoints (174 or 288 MiB each). A 38k-token conversation with the q8_0 cache and two checkpoints takes 1.9 GB
+(1.8 GB with exact reuse).
 
 Park and restore against reading the conversation again (WSL2, q8_0 cache, memory already allocated):
 
@@ -292,8 +293,9 @@ first park of a large conversation is slower, because page-locked memory is allo
 The table is the full copy. Switches back and forth copy less: a restore copies only the KV rows the conversations
 between wrote over the parked one (a short sub-agent's rows, say), and parking a conversation that was restored copies
 only the rows written since it came back (its host copy is kept while it is the cached one, and freed first when the
-budget needs the room). A checkpoint moves only when its slot in the pool was rewritten meanwhile; window rings and
-the recurrent state are copied every time. The `MiB copied` on the park / restore lines (`-v`) counts what moved.
+budget needs the room). A checkpoint moves only when its slot in the pool was rewritten meanwhile; without exact reuse
+the window rings and the recurrent state are copied every time. The `MiB copied` on the park / restore lines (`-v`)
+counts what moved.
 
 In practice: with OpenCode 2.0.32 on native Windows (230,000-token context, preset D), two coding sessions running at
 the same time finished in 110 s with ~72k prompt tokens prefilled, against 242 s and ~232k tokens with the store off.
@@ -313,16 +315,17 @@ engine and the next real turn would wait for it to come back. The server runs th
   beside a conversation whose last request had tools in the same way.
 - **What happens:** the engine keeps the cached sequence aside and runs the request from position 0, as a reset engine
   would (its reply is the one a fresh server gives). Only what the side request would overwrite is copied to host
-  memory: the recurrent state at once, the KV and window-ring rows just before a launch would overwrite them, 1,024
-  rows at a time; the cached sequence's checkpoints are hidden, and a slot the side request needs is copied out first.
+  memory: the KV rows just before a launch would overwrite them, 1,024 rows at a time (without exact reuse the recurrent
+  state at once and the window-ring rows too); the cached sequence's checkpoints are hidden, and a slot the side request
+  needs is copied out first.
   After the reply, also after a disconnect or an error, everything is copied back and the cached conversation is bit
   for bit as before.
 - **Cost:** ~10-20 ms each way under WSL2 for a 2.7k-8k-token side prompt, whatever the length of the cached
   conversation.
 - **Room:** before it starts, the server makes room in the host store (other side conversations go first) for the rows
-  of its prompt and reply: `max_tokens`, or 8,192 tokens when the request sets none. If the store still runs out, or
-  the engine fails, the cached sequence is dropped and the next prompt is prefilled in full (logged; never a corrupt
-  cache).
+  of its prompt and of up to 1,024 tokens of its reply, and for 1,024 more each time a longer reply reaches them. If the
+  store still runs out, or the engine fails, the cached sequence is dropped and the next prompt is prefilled in full
+  (logged; never a corrupt cache).
 - **Side conversations:** with parking on, the side request's own conversation is parked after its reply, with one
   checkpoint (its generation prompt). A later request that continues it and would be a side request but for its earlier
   turns runs as a side request again, resumed from there, while the long conversation stays on the GPU: a chat without
@@ -349,7 +352,9 @@ Parked conversations, side requests and the checkpoint pool live in page-locked 
 out. Three server options size it:
 
 - `--park-mib` [8192]: the budget. On the replayed client traffic ([below](#measured-on-real-client-traffic)), both
-  mixed sequences filled 8 GiB.
+  mixed sequences filled 8 GiB. A conversation is parked with fewer checkpoints when only that fits, and evicts nothing
+  when it cannot fit at all. If the machine runs out of page-locked memory below the budget (a warning on the console),
+  the store works with what it has.
 - `--park-cks` [2]: checkpoints kept per parked conversation besides its pins. With exact reuse any checkpoint gives
   the same bits, so fewer only cost re-prefill after an edit. With 1, less is copied (47.9 instead of
   62.0 GiB over the two mixed sequences), but a parked conversation cannot resume before its last turn: 7% more
@@ -490,8 +495,8 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   longer than its own feed takes. The order changes no output (each slot's rows do not depend on what runs beside it).
   A stop string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of the next cycle; a
   client that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed stops it at the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot
-  decoding), the engine's next 1,024-token chunk inside the call (`mk_cancel`), the slot back at the newest checkpoint
-  the call neither saved nor evicted. A prompt fed whole holds the scheduler until it is read: requests that arrive
+  decoding), the engine's next 1,024-token chunk inside the call (`mk_cancel`). The slot keeps what was fed, so the same
+  prompt sent again goes on from there. A prompt fed whole holds the scheduler until it is read: requests that arrive
   meanwhile wait for it.
 - **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
   (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
@@ -1156,10 +1161,11 @@ the rest:
   it. A machine that sleeps longer than that loses a reply that is not streamed. During the
   prefill a watcher thread checks every 50 ms and asks the engine to stop at its next prefill chunk (a host flag read
   between chunks of `MK_PF_CAP` tokens, no device sync); the chunk running and the one queued behind it finish, so the
-  engine is free 1-2 chunks later. Nothing of a stopped prefill
-  counts: the engine drops the checkpoints it saved and those it evicted for them, and goes back to the newest
-  checkpoint the call neither saved nor evicted (or resets),
-  with the draft vocabulary as it was at that position, so the next request answers as on a server that never saw it. A
+  engine is free 1-2 chunks later. With exact reuse the chunks that were done stay, with the checkpoints saved on the way
+  and one where the prefill stopped: the same prompt sent again, or one that continues it, resumes there, and answers as
+  on a server that never saw the stopped one. Without exact reuse nothing of a stopped prefill counts: the engine drops
+  the checkpoints it saved and those it evicted for them, and goes back to the newest checkpoint the call neither saved
+  nor evicted (or resets), with the draft vocabulary as it was at that position. A
   client that leaves during decoding leaves what was generated in the cache, as after a reply cut by `max_tokens`, and
   the next request reuses or rewinds it as usual. A disconnect during a side request brings the kept conversation back
   like a finished one. (On Windows an aborted client connection raises a different error than on Linux; both are counted

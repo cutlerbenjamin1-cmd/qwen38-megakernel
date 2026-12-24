@@ -268,6 +268,92 @@ class CkPool(unittest.TestCase):
         self.assertNotIn(victim, self.held())
         self.assertIn(8000, self.held())
 
+    def test_the_last_new_one_goes_only_when_nothing_else_can(self):
+        # the restored slot is spared, so the last new one would be the only recent one left: the restored one goes
+        self.pool(2, have=(2976, 14976))
+        self.L.mkt_rs(-1, 1)  # (ck_restore's, before the copies are issued)
+        self.assertEqual(self.assign([16480], E=16500), [1])
+        self.assertEqual(self.held(), [2976, 16480])
+        self.pool(2, have=(2976, 14976))
+        self.L.mkt_rs(1, -1)  # (and while they run)
+        self.assertEqual(self.assign([16480], E=16500), [1])
+        # one slot (a device checkpoint), the restored one in the older part
+        self.pool(1, have=(3000,))
+        self.L.mkt_rs(-1, 0)
+        self.assertEqual(self.assign([9984], E=10000), [0])
+        # the recent ones pinned: an older one goes
+        self.pool(4, have=(500, 8000, 8100, 1000), pins=(8000, 8100))
+        self.assertGreaterEqual(self.assign([9984], E=10000)[0], 0)
+        self.assertEqual(len({8000, 8100, 9984} & set(self.held())), 3)
+        # everything else pinned: it goes
+        self.pool(2, have=(3000, 14976), pins=(3000, 14976))
+        self.assertEqual(self.assign([16480], E=16500), [-1])
+
+    def test_a_slots_two_checkpoints_follow_the_conversation(self):
+        # MK_EXACT, two slots (a parallel slot's pool): every turn resumes at the newest checkpoint and saves one before its
+        # last token, so a turn feeds what is new
+        for steps in ([3000, 12000] + [1500] * 12, [5000] + [1500] * 12, [40, 40, 90000] + [700] * 9):
+            with self.subTest(steps=steps):
+                self.pool(2)
+                n = 0
+                for d in steps:
+                    at = max(self.L.mkt_pos(i) for i in range(2))
+                    self.L.mkt_rs(-1, [self.L.mkt_pos(i) for i in range(2)].index(at) if at >= 0 else -1)
+                    self.assertLess(n - max(at, 0), 64, "more than the last turn's end is fed again")
+                    n += d
+                    g = (n - 1) // 32 * 32
+                    self.assertGreaterEqual(self.assign([g], E=n)[0], 0)
+                    self.L.mkt_rs(-1, -1)
+
+    def test_other_choices_are_those_of_the_two_passes(self):
+        # against the rule without the exception above: pools of 1 to 12 slots, pins, a restored slot, one to three new
+        # positions. They differ only where that rule drops the last new one while an unpinned older one is there
+        def plain(have, pins, rs, want, keep, E, n):
+            c = sorted([(p, p in pins, p == rs, False) for p in have] + [(w, w == keep, False, w == want[-1]) for w in want])
+            nr, hit = min(4, n // 2), False
+            bound = E - E / (n - nr + 1)
+            while len(c) > n:
+                nrec = sum(p > bound for p, *_ in c)
+                old_first = len(c) - nrec > n - min(nrec, nr)
+                best = None
+                for spare in (True, False):
+                    for old in (old_first, not old_first):
+                        s = []
+                        for i, (p, held, restored, _) in enumerate(c):
+                            if (p <= bound) != old or held or (spare and restored):
+                                continue
+                            prev, nxt = c[i - 1][0] if i else 0, c[i + 1][0] if i + 1 < len(c) else E
+                            s.append(((nxt - prev) / (1 if old else max(1.0, E - prev)), i))
+                        if s and best is None:
+                            best = min(s)[1]
+                if best is None:
+                    break
+                hit |= c[best][3] and any(not held for i, (_, held, _, _) in enumerate(c) if i != best)
+                del c[best]
+            return [p for p, *_ in c], hit
+
+        rnd, hits = random.Random(11), {n: 0 for n in (1, 2, 4, 8, 12)}
+        for _ in range(6000):
+            n = rnd.choice(list(hits))
+            E = rnd.randint(2000, 200000)
+            k = rnd.randint(1, 3)
+            ps = sorted(rnd.sample(range(1, E), min(n, rnd.randint(1, n + 3)) + k))
+            have, want = ps[:-k], ps[-k:]
+            pins = set(rnd.sample(have, min(len(have), rnd.randint(0, n // 4))))
+            rs = have[-1] if rnd.random() < 0.8 else rnd.choice(have)
+            keep = want[-1] if rnd.random() < 0.3 else -1
+            self.pool(n, have=tuple(have), pins=pins)
+            self.L.mkt_rs(-1, have.index(rs))
+            self.assign(want, keep=keep, E=E)
+            held, hit = plain(have, pins, rs, want, keep, E, n)
+            hits[n] += hit
+            if hit:
+                self.assertIn(want[-1], self.held())
+            else:
+                self.assertEqual(self.held(), held)
+        self.assertGreater(hits[2], 100)
+        self.assertEqual((hits[8], hits[12]), (0, 0))  # (the engine's own pool: no choice changes)
+
     def test_a_side_request_takes_slots_without_kept_checkpoints_first(self):
         # slot 0 holds a kept checkpoint, slot 1 a kept pinned one, slots 2 and 3 none: a new checkpoint goes to 2, the
         # next to 3, then 0 (its block saved first: sw_ck_take), then 1
@@ -317,6 +403,13 @@ class CkPool(unittest.TestCase):
         self.pool(4)
         got, _ = self.positions([3000, 2100, 1100, 2024, 2100], exact=3000, n0=1000, hend=5000, cap=1024)
         self.assertEqual(got, [1096, 2024, 2088, 3000])
+
+    def test_positions_hold_exact_when_cks_does_not_list_it(self):
+        # (ck_exact alone keeps the prompt's end from being saved, so it must be saved itself)
+        self.pool(4, have=(2500,))
+        for cks, exact, want in (([1024, 2048], 1500, [1024, 1500, 2048]), ([], 1500, [1500]), ([1500], 1500, [1500]), ([], 4000, [4000]),
+                                 ([1024], 4001, [1024]), ([1024], 0, [1024]), ([1024], -1, [1024]), ([1024], 2500, [1024])):
+            self.assertEqual(self.positions(cks, exact=exact, n0=0, hend=4000)[0], want, (cks, exact))
 
     def test_positions_outside_the_part_or_on_a_checkpoint_are_left_out(self):
         self.pool(4, have=(2024,))

@@ -14,10 +14,14 @@ char * MKEngine::Impl::hs_take() { // a chunk: from the free list, else a new on
 }
 
 char * MKEngine::Impl::hs_new() {
-    if (hs_alloc + hs_chunk > hs_budget) return nullptr;
+    if (hs_alloc + hs_chunk > hs_cap()) return nullptr;
+    hs_free.reserve(hs_alloc / hs_chunk + 1); // (room for every chunk of the store: giving chunks back allocates nothing)
     char * c = nullptr;
     if (mk_host_alloc(reinterpret_cast<void **>(&c), hs_chunk, cudaHostAllocDefault) != cudaSuccess) {
         cudaGetLastError();
+        hs_most = hs_alloc; // (callers make room within it from now on, instead of failing at every copy)
+        fprintf(stderr, "[mk] warning: no more page-locked host memory for parked conversations and side requests: the store "
+                        "stays at %.0f MiB of its budget of %.0f MiB\n", hs_alloc / 1048576.0, hs_budget / 1048576.0);
         return nullptr;
     }
     hs_alloc += hs_chunk;
@@ -42,6 +46,7 @@ void MKEngine::Impl::hs_trim() { // (free chunks above the budget: after a budge
 bool MKEngine::Impl::blob_put(Blob & b, const void * src, size_t n, bool host) {
     const char * s = static_cast<const char *>(src);
     b.items.push_back({const_cast<char *>(s), n, host});
+    b.chunks.reserve((b.used + n + hs_chunk - 1) / hs_chunk); // (a chunk taken always has its place)
     for (size_t done = 0; done < n;) {
         const size_t ci = b.used / hs_chunk, off = b.used % hs_chunk;
         if (ci == b.chunks.size()) {
@@ -78,6 +83,7 @@ void MKEngine::Impl::blob_get(const Blob & b) {
 }
 
 bool MKEngine::Impl::blob_room(Blob & b, size_t n) {
+    b.chunks.reserve((n + hs_chunk - 1) / hs_chunk); // (as blob_put)
     while (b.chunks.size() * hs_chunk < n) {
         char * c = hs_take();
         if (!c) return false;
@@ -124,6 +130,7 @@ auto MKEngine::Impl::kv_pieces(const std::vector<KvRange> & kv, int x, int y) co
 
 auto MKEngine::Impl::live_pieces(size_t off) const -> std::vector<HsPiece> {
     std::vector<HsPiece> v;
+    if (!keep_live) return v;
     auto add = [&](void * p, size_t n) {
         v.push_back({static_cast<char *>(p), off, n});
         off += n;
@@ -251,15 +258,17 @@ void MKEngine::Impl::book_set(const Book & k) {
     demoted = k.demoted;
     all_acc = k.all_acc;
     stale_replay = stale_pcnt = true; // (kvgb, dq, pcnt are not part of a Book: the next prefill rebuilds them)
+    live_void = !keep_live;           // (nor, then, of the copy: the state and the rings)
 }
 
 void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
     if (dv_in.empty()) return;
     dv_truncate(dv_base);
     for (size_t i = dv_base; i < ids.size(); i++) {
-        dv_in[ids[i]] = 1;
         dv_ids.push_back(ids[i]);
+        dv_in[ids[i]] = 1;
     }
+    if (dv_ids.size() & 1) dv_ids.push_back(dv_ids.back()); // (rows in pairs, as dv_add: a Book's list has its pad)
     const int k = (int) dv_ids.size() - dv_base;
     if (k > 0) CK(cudaMemcpy(dv_dev + dv_base, dv_ids.data() + dv_base, k * 4, cudaMemcpyHostToDevice));
     const int rows = (int) dv_ids.size();
@@ -284,7 +293,7 @@ void MKEngine::Impl::sw_need(int X, bool rings_all) {
     if (!sw_on || sw_broken) return;
     const int up = X > 0 ? (X + MAXD + SW_BLK - 1) / SW_BLK * SW_BLK : 0; // (X 0: a writer of ring slots only)
     const int want = std::max(sw_hi, std::min(sw_top, up)),
-              rwant = hb.kvwin > 0 ? std::max(sw_rhi, rings_all ? hb.kvrc : std::min(hb.kvrc, up)) : 0;
+              rwant = hb.kvwin > 0 && keep_live ? std::max(sw_rhi, rings_all ? hb.kvrc : std::min(hb.kvrc, up)) : 0;
     if (want <= sw_hi && rwant <= sw_rhi) return;
     const auto t0 = std::chrono::steady_clock::now();
     // (nothing still writing those rows; the copies then run before the next kernel)
@@ -418,8 +427,8 @@ int MKEngine::Impl::park_entry(int max_cks) {
     if (memlog)
         fprintf(stderr, "[mk-mem] park: %d positions, KV rows %.1f of %.1f MB copied (%s)\n", e.top, kvn / 1e6,
                 kv_token_bytes() * (double) e.top / 1e6, over ? "the rest kept from its unpark" : "all");
+    parked.try_emplace(id).first->second = std::move(e); // (its node first: what throws leaves the chunks to rel)
     rel.keep = true;
-    parked.emplace(id, std::move(e));
     return id;
 }
 
@@ -443,7 +452,7 @@ bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t f
     std::vector<KvRange> kv;
     for (const KvRange & r : s.kv)
         if (r.a < T) kv.push_back(r);
-    if (kv.empty()) return false;
+    if (kv.empty() || kv[0].a != 0) return false; // (every row below T needs its place: the ranges begin at row 0)
     size_t tail = s.live_off + live_bytes();
     for (const KvRange & r : kv) tail = std::max(tail, r.off + ktb * (size_t) (r.b - r.a));
     const size_t none = ~(size_t) 0;
@@ -479,14 +488,7 @@ bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t f
     }
     const auto chunks = [&](size_t b) { return (b + hs_chunk - 1) / hs_chunk; };
     if (kv.size() > PARK_RANGES || chunks(tail) > chunks(fresh)) return false;
-    e.blob = std::move(s.blob);
-    while (e.blob.chunks.size() > chunks(tail)) { // (past the end: back to the free list)
-        hs_free.push_back(e.blob.chunks.back());
-        e.blob.chunks.pop_back();
-    }
-    e.blob.items.clear();
-    e.blob.used = 0;
-    e.live_off = s.live_off;
+    // (every allocation before the shadow's chunks move into e: one that throws leaves the shadow whole)
     e.kv = kv;
     for (size_t k = 0; k < cs.size(); k++) {
         const CkSlot & c = ck[cs[k]];
@@ -494,6 +496,14 @@ bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t f
     }
     rows = cp;
     end = tail;
+    e.live_off = s.live_off;
+    e.blob = std::move(s.blob);
+    while (e.blob.chunks.size() > chunks(tail)) { // (past the end: back to the free list, which has room: hs_new)
+        hs_free.push_back(e.blob.chunks.back());
+        e.blob.chunks.pop_back();
+    }
+    e.blob.items.clear();
+    e.blob.used = 0;
     shadow_on = false;
     shadow = Parked();
     return true;
@@ -584,6 +594,7 @@ static double ms_since(std::chrono::steady_clock::time_point t0) {
 
 void MKEngine::store_budget(size_t bytes) {
     p_->hs_budget = bytes;
+    p_->hs_most = SIZE_MAX;
     p_->hs_trim();
 }
 
@@ -598,7 +609,7 @@ void MKEngine::store_reserve(size_t bytes) {
 
 MKEngine::StoreInfo MKEngine::store_info() const {
     StoreInfo s;
-    s.budget = p_->hs_budget;
+    s.budget = p_->hs_cap();
     s.allocated = p_->hs_alloc;
     s.used = p_->hs_used();
     s.parked = (int) p_->parked.size();
@@ -634,7 +645,12 @@ bool MKEngine::side_begin() {
     I.sw_hi = I.sw_rhi = 0;
     I.sw_broken = false;
     I.sw_on = true; // (from here a CUDA error drops the kept sequence: the C API calls side_drop)
-    const bool ok = I.live_put(I.sw_blob);
+    bool ok = false;
+    try {
+        // (no live state to copy: the first chunk of sw_need's copies, so that a store without room refuses here)
+        ok = I.keep_live ? I.live_put(I.sw_blob) : I.blob_room(I.sw_blob, 1);
+    } catch (const std::bad_alloc &) { // (no host memory for the blob's lists: as a full store)
+    }
     I.wait_device("side request copies", I.wd_long());
     if (!ok) { // (the store is full: nothing changed)
         I.sw_on = false;
@@ -656,7 +672,7 @@ int MKEngine::side_end() {
         side_drop();
         return 0;
     }
-    I.side_restore();
+    Impl::after_launch([&] { I.side_restore(); }, "side_end");
     I.hs_ms = ms_since(t0);
     return 1;
 }
@@ -683,7 +699,13 @@ int MKEngine::side_end_park(int max_checkpoints, int * id) {
         }
         t0 = std::chrono::steady_clock::now();
     }
-    I.side_restore();
+    try {
+        Impl::after_launch([&] { I.side_restore(); }, "side_end_park");
+    } catch (...) { // (the caller gets no id with an error: the entry would stay in the store for good)
+        park_drop(*id);
+        *id = 0;
+        throw;
+    }
     I.hs_ms = ms_since(t0);
     return 1;
 }
@@ -701,7 +723,7 @@ int MKEngine::side_unpark(int id) {
     if (!I.sw_broken) { // room for what the kept sequence moves out first (else nothing changes)
         const int rows = std::min(I.sw_top, (top + MAXD + Impl::SW_BLK - 1) / Impl::SW_BLK * Impl::SW_BLK) - I.sw_hi;
         size_t need = I.kv_token_bytes() * (size_t) std::max(0, rows) + 2 * I.hs_chunk; // (+ the last chunks' slack)
-        if (I.hb.kvwin > 0) need += I.ring_bytes() / I.hb.kvrc * (size_t) (I.hb.kvrc - I.sw_rhi);
+        if (I.hb.kvwin > 0 && I.keep_live) need += I.ring_bytes() / I.hb.kvrc * (size_t) (I.hb.kvrc - I.sw_rhi);
         for (const auto & c : e.cks)
             if (I.sw_ck_held(c.slot)) need += I.ck_block_bytes() + (I.sw_ck[c.slot].ring_ok ? I.ring_bytes_ck : 0);
         if (need > I.hs_room()) return 0;
@@ -792,7 +814,7 @@ size_t MKEngine::park_need(int max_checkpoints) const {
     const Impl::OwnPeek own(*p_);
     const Impl & I = *p_;
     if (I.seq.empty()) return 0;
-    size_t n = I.kv_token_bytes() * (size_t) I.seq_top() + I.ring_bytes() + I.ck_block_bytes();
+    size_t n = I.kv_token_bytes() * (size_t) I.seq_top() + I.live_bytes();
     for (int si : I.park_cks(max_checkpoints)) n += I.ck_block_bytes() + (I.ck[si].ring_ok ? I.ring_bytes_ck : 0);
     return (n + I.hs_chunk - 1) / I.hs_chunk * I.hs_chunk;
 }

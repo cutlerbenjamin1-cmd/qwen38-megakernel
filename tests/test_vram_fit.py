@@ -4,8 +4,9 @@ library (a C++ compiler on PATH) whose device allocations fail once the KV cache
 the CUDA sysmem fallback, Linux): the request allocates nothing, so it succeeds. And the fit check counts the scoring
 launches' logits buffer, the one the first scoring launch allocates (logits_alloc), before reading the free memory.
 The prefill chunk the fit check picks without MK_PF_CAP (engine_impl.h's pf_cap_fit, prefill_host.cu's pf_cap_req and
-pf_cap_eff, cut out the same way): 1280 for an MK_EXACT window cache above 96k when it fits, else 1024, else 512; 2048
-elsewhere; MK_PF_CAP as set whatever fits, and the ring clamp after either."""
+pf_cap_eff, cut out the same way): 1280 for an MK_EXACT window cache above 96k when it fits, else 1024, else 640,
+else 512; 2048 elsewhere; MK_PF_CAP as set whatever fits, and the ring clamp after either. The load's MK_KV_WIN rings
+(loader.cu, cut out the same way): a window whose every side has 8 bits makes none and is no window."""
 import ctypes
 import os
 import re
@@ -150,7 +151,7 @@ struct MKEngine { struct Impl {
 }; };
 @REQ@
 @EFF@
-static int asked = 0; // (fits' calls: a bit per chunk asked, 1280 / 1024 / 512 / other)
+static int asked = 0; // (fits' calls: a bit per chunk asked, 1280 / 1024 / 640 / other)
 EXPORT int mkt_setenv(const char * name, const char * value) { // (the library's own environment: a static runtime has one)
 #ifdef _WIN32
     return _putenv_s(name, value ? value : "");
@@ -167,7 +168,7 @@ EXPORT int mkt_chunk(int ctx, int win, int ex, int rings, int room, int kvrc) {
         MKEngine::Impl I;
         I.pf_cap_def = MKEngine::Impl::pf_cap_fit(mkenv::opt_int("MK_PF_CAP").has_value(), ctx, win != 0, ex != 0, rings != 0,
                                                   [&](int c) {
-                                                      asked |= c == 1280 ? 1 : c == 1024 ? 2 : c == 512 ? 4 : 8;
+                                                      asked |= c == 1280 ? 1 : c == 1024 ? 2 : c == 640 ? 4 : 8;
                                                       return c <= room;
                                                   });
         return I.pf_cap_eff(ex && rings, kvrc);
@@ -232,12 +233,14 @@ class PfCapChoice(unittest.TestCase):
         self.assertEqual(self.chunk(ctx=96001), (1280, 1))
         self.assertEqual(self.chunk(cap=""), (1280, 1))  # (empty: unset, as the launchers and env_num.h read it)
 
-    def test_else_1024_else_512(self):
+    def test_else_1024_else_640_else_512(self):
         self.assertEqual(self.chunk(room=1279), (1024, 3))
         self.assertEqual(self.chunk(room=1024), (1024, 3))
-        self.assertEqual(self.chunk(room=1023), (512, 3))
-        self.assertEqual(self.chunk(room=0), (512, 3))  # (nothing fits: the check refuses at 512, the -c hint is 512's)
-        # a window but no ring (every side q8_0): no pieces to keep whole, so 1024 first
+        self.assertEqual(self.chunk(room=1023), (640, 7))
+        self.assertEqual(self.chunk(room=640), (640, 7))
+        self.assertEqual(self.chunk(room=639), (512, 7))
+        self.assertEqual(self.chunk(room=0), (512, 7))  # (nothing fits: the check refuses at 512, the -c hint is 512's)
+        # a window but no ring (every side q8_0): no pieces to keep whole, so 1024 first and no 640
         self.assertEqual(self.chunk(rings=0), (1024, 2))
         self.assertEqual(self.chunk(rings=0, room=600), (512, 2))
 
@@ -258,6 +261,80 @@ class PfCapChoice(unittest.TestCase):
         self.assertEqual(self.chunk(ctx=32768, kvrc=1312), (1280, 0))  # (the default 2048, clamped as before)
         self.assertEqual(self.chunk(kvrc=1312), (1280, 1))
         self.assertEqual(self.chunk(cap="2048", kvrc=1312, ex=0), (2048, 0))
+
+
+RING_TU = EXPORT + r'''
+#include <cstdint>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+typedef short __half;
+constexpr int N_ATT_SLOTS = 17, NKV = 4, HD = 256, MAXD = 8, ATP = 32, ATT_BUCKET = 640;
+struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
+namespace mkenv { static int all = 0; static int env_int(const char *, int) { return all; } }
+static std::string OUT;
+static bool mk_verbose() { return false; }
+#define fprintf(f, ...) (OUT = "said", std::fprintf(f, __VA_ARGS__))
+static size_t bytes = 0;
+template <class T> static T * dalloc(size_t n) {
+    static T x;
+    bytes += n * sizeof(T);
+    return &x;
+}
+static struct { int kvwin, kvrc, kvb[2][N_ATT_SLOTS]; int8_t * kvrp[2][N_ATT_SLOTS]; __half * kvrs[2][N_ATT_SLOTS]; } hb;
+// the rings of a cache of these bits per side (kb: K, vb: V; slot5: K's bits of slot 5) with MK_KV_WIN = kv_win; out: kvwin,
+// kvrc, the sides with a ring, whether the load said something, the bytes counted and taken
+EXPORT void mkt_rings(int kv_win, int kb, int vb, int slot5, int win_all, long long * out) {
+    hb = {};
+    bytes = 0;
+    OUT.clear();
+    mkenv::all = win_all;
+    for (int s = 0; s < N_ATT_SLOTS; s++) hb.kvb[0][s] = s == 5 ? slot5 : kb, hb.kvb[1][s] = vb;
+    const int kv_slots = N_ATT_SLOTS;
+    size_t ring_bytes = 0;
+    const auto kv_oom = [&](const MKCudaError & e, const char *) { return e; };
+@RINGS@
+    long long n = 0;
+    for (int w = 0; w < 2; w++)
+        for (int s = 0; s < N_ATT_SLOTS; s++) n += hb.kvrp[w][s] != nullptr;
+    out[0] = hb.kvwin, out[1] = hb.kvrc, out[2] = n, out[3] = !OUT.empty(), out[4] = (long long) ring_bytes, out[5] = (long long) bytes;
+}
+'''
+
+
+class WindowRings(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dir = tempfile.mkdtemp(prefix="mk-rings-")
+        cls.addClassCleanup(shutil.rmtree, cls.dir, True)
+        cmd = compiler(cls.dir)
+        if cmd is None:
+            raise unittest.SkipTest(NO_CXX)
+        src = Path(cls.dir, "rings.cpp")
+        src.write_text(RING_TU.replace("@RINGS@", _cut("loader.cu", "        if (kv_win > 0) {\n            hb.kvwin = kv_win;")),
+                       encoding="utf-8")
+        lib = Path(cls.dir, "rings.dll" if os.name == "nt" else "rings.so")
+        r = subprocess.run(cmd(src.name, lib.name), cwd=cls.dir, capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            raise RuntimeError(f"{' '.join(cmd(src.name, lib.name))} failed:\n{r.stdout}{r.stderr}")
+        cls.L = ctypes.CDLL(str(lib))
+        cls.addClassCleanup(unload, cls.L)
+
+    def rings(self, win, kb, vb, slot5=None, win_all=0):
+        out = (ctypes.c_longlong * 6)()
+        self.L.mkt_rings(win, kb, vb, kb if slot5 is None else slot5, win_all, out)
+        self.assertEqual(out[4], out[5], "the rings' bytes as counted and as allocated")
+        return list(out[:4])
+
+    def test_a_window_without_a_low_bit_side_is_no_window(self):
+        self.assertEqual(self.rings(2048, 8, 8), [0, 0, 0, 1])  # (and the load says that it ignores MK_KV_WIN)
+
+    def test_a_low_bit_side_has_its_ring(self):
+        self.assertEqual(self.rings(2048, 5, 5), [2048, 3232, 34, 0])
+        self.assertEqual(self.rings(640, 8, 5), [640, 1312, 17, 0])
+        self.assertEqual(self.rings(2048, 8, 8, slot5=4), [2048, 3232, 1, 0])
+        self.assertEqual(self.rings(2048, 8, 8, win_all=1), [2048, 3232, 34, 0])  # (MK_KV_WIN_ALL: the q8 sides too)
+        self.assertEqual(self.rings(0, 5, 5), [0, 0, 0, 0])
 
 
 class FitCheck(unittest.TestCase):
