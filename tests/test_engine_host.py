@@ -29,6 +29,7 @@ TU = EXPORT + r'''
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>

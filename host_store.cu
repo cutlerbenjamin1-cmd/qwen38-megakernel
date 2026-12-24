@@ -299,7 +299,11 @@ void MKEngine::Impl::sw_need(int X, bool rings_all) {
     // (nothing still writing those rows; the copies then run before the next kernel)
     wait_all("the work before side request copies", wd_long());
     const size_t u0 = sw_blob.used;
-    const bool ok = kv_put(sw_blob, sw_hi, want) && ring_put(sw_blob, sw_rhi, rwant);
+    bool ok = false;
+    try {
+        ok = kv_put(sw_blob, sw_hi, want) && ring_put(sw_blob, sw_rhi, rwant);
+    } catch (const std::bad_alloc &) { // (no host memory for the blob's lists: as a full store)
+    }
     wait_device("side request copies", wd_long());
     sw_hi = want;
     sw_rhi = rwant;
@@ -316,8 +320,12 @@ bool MKEngine::Impl::sw_ck_take(int i) {
     if (!sw_ck_held(i)) return true;
     const auto t0 = std::chrono::steady_clock::now();
     const size_t items = sw_blob.items.size(), used = sw_blob.used;
-    const bool ok = blob_put(sw_blob, ck[i].mem, ck_block_bytes(), !ck[i].dmem) &&
-                    (!sw_ck[i].ring_ok || blob_put(sw_blob, ck[i].ring, ring_bytes_ck, true));
+    bool ok = false;
+    try {
+        ok = blob_put(sw_blob, ck[i].mem, ck_block_bytes(), !ck[i].dmem) &&
+             (!sw_ck[i].ring_ok || blob_put(sw_blob, ck[i].ring, ring_bytes_ck, true));
+    } catch (const std::bad_alloc &) { // (as sw_need)
+    }
     if (ck[i].dmem) wait_device("side request copies", wd_long()); // (device block: copies on stream 0)
     sw_ms_out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!ok) { // (the partial item goes; its chunks stay with the blob)

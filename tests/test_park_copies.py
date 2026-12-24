@@ -5,7 +5,8 @@ entry the device does not hold (kv_note / kv_fold), and every entry still restor
 gives: through random sequences of writes, rewinds, checkpoints, parks, unparks, drops, side requests and budget cuts, for
 q8 and fp16 KV, window rings, checkpoints with rings, device checkpoints and small store chunks. A write the engine did not
 note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row. A host allocation
-that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold.
+that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold;
+one that fails in the copies a side request makes is a full store.
 Without the live state in the copies (MK_STORE_LIVE=0) the KV rows and the checkpoints come back as before."""
 import ctypes
 import os
@@ -436,7 +437,7 @@ EXPORT int mkt_ck(int si, int pos, int pin) { // a checkpoint saved into slot si
     c.pos = pos, c.pin = pin != 0;
     return 1;
 }
-static long ARM = 0; // (mkt_park's, mkt_side_begin's and mkt_side_end's FAIL_NEW for the engine's call)
+static long ARM = 0; // (FAIL_NEW for the engine's call of mkt_park, mkt_side_begin, mkt_need, mkt_take and mkt_side_end)
 static bool FIRED = false;
 struct Failing {
     Failing() { FAIL_NEW = ARM; }
@@ -489,6 +490,24 @@ EXPORT int mkt_side_begin() {
     try {
         const Failing f;
         return E.side_begin();
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
+}
+// (in a side request) what a launch that writes rows < w copies aside: 1, -3 an error
+EXPORT int mkt_need(int w) {
+    try {
+        const Failing f;
+        I.sw_need(w);
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
+    return 1;
+}
+EXPORT int mkt_take(int i) { // the kept checkpoint in slot i goes aside: 1, 0 no room, -3 an error
+    try {
+        const Failing f;
+        return I.sw_ck_take(i);
     } catch (const std::exception & x) {
         return ERR = x.what(), -3;
     }
@@ -1025,6 +1044,25 @@ class ParkCopies(_Case):
             self.assertEqual(self.L.mkt_side_begin(), 1, f"allocation {n}: {self.err()}")
             self.L.mkt_write(0, 60, 0)
             self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, f"allocation {n}: {self.err()}")
+
+    def test_copies_aside_that_run_out_of_host_memory_count_as_a_full_store(self):
+        # (an item listed without its bytes would come back as other bytes: the kept sequence goes instead, and a kept
+        # checkpoint stays in its slot, which the side request then leaves alone)
+        def start(**kw):
+            self.init(**kw)
+            self.L.mkt_write(0, 300, 0)
+            self.L.mkt_ck(0, 100, 0)
+            self.assertEqual(self.L.mkt_side_begin(), 1, self.err())
+
+        pid = ctypes.c_int()
+        for n, r in self.failing(lambda: start(chunk=4096), lambda: self.L.mkt_need(60)):
+            self.assertEqual(r, 1, f"allocation {n}: {self.err()}")  # (the side request goes on)
+            self.L.mkt_write(0, 60, 0)
+            self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(pid)), 0, f"allocation {n}: {self.err()}")
+        for n, r in self.failing(start, lambda: self.L.mkt_take(0)):
+            self.assertEqual(r, 0, f"allocation {n}: {self.err()}")
+            self.L.mkt_write(0, 60, 0)
+            self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(pid)), 1, f"allocation {n}: {self.err()}")
 
     def test_a_side_request_whose_end_fails_leaves_no_entry(self):
         pid = ctypes.c_int()
