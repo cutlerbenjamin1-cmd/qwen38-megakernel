@@ -305,7 +305,7 @@ class SlotServer(Server):
                                f"(rebuild it)")
         args.ctx = self.eng.slots_open(args.agents, args.ctx)
         self.lock = NoLock()
-        self.sched = SlotScheduler(self.eng, args.agents, args.ctx)
+        self.sched = SlotScheduler(self.eng, args.agents, args.ctx, self.asst_marker)
         s = self.sched
         kv = " ".join(f"{k}={os.environ[k]}" for k in ("MK_KV", "MK_KV_WIN") if os.environ.get(k))
         if s.mix:

@@ -487,7 +487,9 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   of its prompt, less what that discards of the slot's last prompt. A slot can reuse a prompt up to one of its
   checkpoints, which lie at the ends of its last prompts, so a conversation's next turn goes back to its own slot, and a
   new conversation takes an empty slot before it evicts another one, however long the system prompt and tools they
-  share. While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
+  share. A conversation whose client changed its earlier history (a tool result cleared, a block moved) keeps its slot
+  too, though it may start over there: the prompt still holds the slot's last message and a reply to it.
+  While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
   (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
   while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`: tokens per call). When
   several wait, the one with the fewest tokens left goes first (a short request does not wait for a long prompt's whole

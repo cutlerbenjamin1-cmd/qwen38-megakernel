@@ -102,6 +102,24 @@ def common_prefix(a, b):
     return n
 
 
+EDIT_TAIL = 32  # tokens right before a reply that tell which message it answers (SlotScheduler.answered)
+
+
+def reply_starts(toks, marker):
+    """the positions of the assistant messages in a prompt, its generation prompt included (marker: the tokens each starts
+    with; (): unknown, none)"""
+    out, k = [], 0
+    try:
+        while marker:
+            k = toks.index(marker[0], k)
+            if tuple(toks[k:k + len(marker)]) == marker:
+                out.append(k)
+            k += 1
+    except ValueError:
+        pass
+    return out
+
+
 class SlotJob:
     """a request in the slot scheduler (--agents): its prompt, sampling and token limit go in; each engine cycle's tokens
     come out through q (a list per cycle; []: the reply cannot go on, its slot's context is full; an exception: the
@@ -192,7 +210,8 @@ class SlotScheduler:
     the tokens of its cycles through its SlotJob. Requests wait for a free slot in arrival order and take the one that can
     start the prompt furthest in (restorable), less what that discards of the slot's last prompt (a conversation's next
     turn goes back to its own slot and prefills only its new tokens; an empty slot goes before another conversation's, also
-    when the two share a long system prompt: a slot has no checkpoint inside it).
+    when the two share a long system prompt: a slot has no checkpoint inside it). A conversation whose client changed its
+    history stays in its slot too (answered): what it discards there is its own old copy.
     While slots decode, a waiting prompt is fed in chunks, one per cycle right before their step (a failed chunk fails
     only its own request: the step is a call of its own; MK_PF_MIX rows, default 256; MK_PF_MIX=0: MK_PF_CHUNK tokens
     between the cycles, default 512, 0: the whole prompt), so they keep decoding while a long prompt is read; while none decodes,
@@ -217,8 +236,9 @@ class SlotScheduler:
     The engine's keep-warm load (MK_KEEP_WARM_S) is armed when the scheduler goes idle and stopped before its next GPU
     work (each slot call that runs GPU work stops it too: capi.cpp's gpu_engine)."""
 
-    def __init__(self, eng, n, ctx):
+    def __init__(self, eng, n, ctx, asst=()):
         self.eng, self.n, self.ctx = eng, n, ctx
+        self.asst = asst  # the tokens an assistant message starts with (Server.asst_marker)
         self.exact = bool(getattr(eng, "exact", False))
         self.mix = env_int("MK_PF_MIX", 256, 0)
         self.chunk = env_int("MK_PF_CHUNK", 512, 0)
@@ -282,6 +302,25 @@ class SlotScheduler:
         if match == len(self.seq[slot]) and (not self.exact or match <= self.held[slot]):
             return match
         return max((p for p in self.cks[slot] if p <= match), default=0)
+
+    def answered(self, slot, toks, match, replies):
+        """where the prompt (its assistant messages at `replies`) has the reply to the last message of the slot's last
+        prompt, 0: nowhere. With one the slot holds this conversation as it was before that reply, however early the
+        client has changed its history since. A fork from an earlier turn has none, nor has another conversation that
+        starts with the same messages; a request that quotes the conversation under a system prompt of its own is told
+        by the match, which ends before the first reply"""
+        if not replies or match < replies[0] + len(self.asst):
+            return 0
+        last = reply_starts(self.seq[slot][:self.held[slot]], self.asst)[-1:]
+        tail = [self.seq[slot][max(0, k - EDIT_TAIL):k] for k in last]
+        return next((k for k in reversed(replies[:-1]) if toks[max(0, k - EDIT_TAIL):k] in tail), 0)
+
+    def score(self, slot, toks, match, replies):
+        """the slot choice takes the highest: twice the tokens the slot saves, less its last prompt, which another
+        conversation's prompt discards. Its own conversation discards nothing anyone comes back for: no charge, and it
+        goes before an empty slot (of two copies of it, the later one)"""
+        saved, own = 2 * self.restorable(slot, match), self.answered(slot, toks, match, replies)
+        return (saved, own) if own else (saved - self.held[slot], 0)
 
     def _end(self, job):
         job.state = "done"
@@ -396,7 +435,8 @@ class SlotScheduler:
                 # last prompt (open-jet counts its reply too, which the conversation's own next turn re-renders: then a
                 # long reply could send that turn to another conversation's slot)
                 match = {s: common_prefix(self.seq[s], job.toks) for s in self.free}
-                slot = max(self.free, key=lambda s: 2 * self.restorable(s, match[s]) - self.held[s])
+                replies = reply_starts(job.toks, self.asst)
+                slot = max(self.free, key=lambda s: self.score(s, job.toks, match[s], replies))
                 self.free.remove(slot)
                 admit.append((slot, job, match[slot]))
         if self.warm:
