@@ -187,7 +187,7 @@ static cudaError_t cudaEventCreateWithFlags(cudaEvent_t * e, unsigned) {
 static cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
 static void cudaEventDestroy(cudaEvent_t) {}
 static void cudaStreamDestroy(cudaStream_t) {}
-static std::string exc_what() { return "exception"; }
+template <class F> static void exc_what(F f) { f("exception"); }
 @WARM@
 #undef steady_clock
 #undef sleep_for

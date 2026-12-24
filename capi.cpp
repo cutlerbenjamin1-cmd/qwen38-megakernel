@@ -41,17 +41,30 @@
 #define MK_STR(...) MK_STR2(__VA_ARGS__)
 
 namespace {
-// what() of the exception being handled, for the catch (...) of every C API call that runs engine or libllama code (nothing
-// may cross into the caller, ctypes: a throw there ends the process; guarded, vocab_call, caught or a try of its own)
-std::string exc_what() {
+thread_local std::string g_err; // mk_last_error's text
+
+// Every C API call that runs engine or libllama code ends in a catch (...) (guarded, vocab_call, caught or a try of its
+// own): nothing may cross into the caller, ctypes, where a throw ends the process. So nothing here throws either. (Windows:
+// build.ps1 compiles this file with /EHc-, without which MSVC drops the catches around libllama's extern "C" calls)
+// f(what() of the exception being handled)
+template <class F> void exc_what(F f) noexcept {
     try {
         throw;
     } catch (const std::exception & e) {
-        return e.what();
+        f(e.what());
     } catch (...) {
-        return "unknown exception";
+        f("unknown exception");
     }
 }
+// mk_last_error's text <- what; when there is no memory for it, a text that fits in the string itself
+void set_err(const char * what) noexcept {
+    try {
+        g_err = what;
+    } catch (...) {
+        g_err = "out of memory";
+    }
+}
+void set_err() noexcept { exc_what([](const char * w) { set_err(w); }); }
 
 // libllama's log during mk_new's vocabulary load: warnings and errors as they come; the rest (the GGUF's keys and token
 // lists, ~110 lines) with MK_VERBOSE only, or after a failed load (the load runs on a thread of its own: m orders it
@@ -215,7 +228,7 @@ class Warmer {
         try {
             th_ = std::thread([this, dev] { run(dev); });
         } catch (...) { // (no thread to be had: this runs inside a C API call, nothing may escape it)
-            fprintf(stderr, "[mk] keep-warm: off (%s)\n", exc_what().c_str());
+            exc_what([](const char * w) { fprintf(stderr, "[mk] keep-warm: off (%s)\n", w); });
             failed_ = true;
             return false;
         }
@@ -278,7 +291,6 @@ struct Handle {
     const llama_vocab * vocab = nullptr;
     Warmer * warm = nullptr; // MK_KEEP_WARM_S > 0
 };
-thread_local std::string g_err;
 
 // the engine of hp, after stopping the keep-warm load: every call that runs GPU work gets the engine through here
 MKEngine * gpu_engine(void * hp) {
@@ -304,7 +316,7 @@ template <class F> int guarded(void * hp, F f) {
     try {
         return f(gpu_engine(hp));
     } catch (const MKCudaError & e) {
-        g_err = e.what();
+        set_err(e.what());
         try {
             if (h->eng->side_active()) h->eng->side_drop(); // (a side request's kept sequence goes too: never restored over an undefined state)
             else h->eng->reset();
@@ -315,10 +327,10 @@ template <class F> int guarded(void * hp, F f) {
         }
         return -1;
     } catch (const MKCancelled & e) { // (mk_cancel; the engine's sequence and state agree: no reset)
-        g_err = e.what();
+        set_err(e.what());
         return -2;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -334,7 +346,7 @@ template <class R, class F> R caught(R fail, F f) {
     try {
         return f();
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return fail;
     }
 }
@@ -345,7 +357,7 @@ template <class F> int vocab_call(F f) {
     try {
         return f();
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return INT_MIN;
     }
 }
@@ -407,7 +419,7 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
         }
         return h;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         if (!h || !h->lm) fputs(vlog.held.c_str(), stderr); // (the vocabulary load failed: its whole log)
         if (h) { // (what was made before the failure, in mk_free's order)
             delete h->warm;
@@ -437,7 +449,7 @@ int mk_slots_open2(void * hp, int n, int ctx, int seg_tokens) {
     try {
         return gpu_engine(hp)->slots_open(n, ctx, seg_tokens);
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -450,7 +462,7 @@ int mk_slot_begin2(void * hp, int slot, const int * toks, int n, float temp, flo
     try {
         return gpu_engine(hp)->slot_begin(slot, vec(toks, n), temp, top_p, top_k, min_p, seed, share_len, pin != 0);
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -464,10 +476,10 @@ int mk_slot_prefill(void * hp, int slot, int budget) {
     try {
         return gpu_engine(hp)->slot_prefill(slot, budget);
     } catch (const MKCancelled & e) {
-        g_err = e.what();
+        set_err(e.what());
         return -2;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -489,7 +501,7 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
         slots_out(gpu_engine(hp)->slots_step(vec(slots, n)), n, out, per, counts);
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -503,7 +515,7 @@ int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int
         *remain = rem;
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -518,7 +530,7 @@ int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * acc
         *accepted = (long) s.accepted;
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -531,7 +543,7 @@ int mk_slot_sequence(void * hp, int slot, int * out, int cap) {
             for (int i = 0; i < std::min(cap, (int) s.size()); i++) out[i] = s[i];
         return (int) s.size();
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -565,7 +577,7 @@ int mk_chat_template(void * hp, char * buf, int cap) {
         if (buf && cap > 0) memcpy(buf, t, std::min(n, cap));
         return n;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -614,7 +626,7 @@ int mk_set_sampling(void * hp, float temp, float top_p, int top_k, float min_p, 
         static_cast<Handle *>(hp)->eng->set_sampling(temp, top_p, top_k, min_p, seed);
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -625,7 +637,7 @@ int mk_set_penalty(void * hp, float presence, float frequency) {
         gpu_engine(hp)->set_penalty(presence, frequency); // (its counts are allocated at load)
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -636,7 +648,7 @@ int mk_set_policy(void * hp, const char * spec) {
         gpu_engine(hp)->set_policy(spec ? spec : "");
         return 0;
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
@@ -766,7 +778,7 @@ int mk_ck_pin(void * hp, const int * pos, int n) {
     try { // (host bookkeeping only: no GPU work)
         return static_cast<Handle *>(hp)->eng->ck_pin(vec(pos, n));
     } catch (...) {
-        g_err = exc_what();
+        set_err();
         return -1;
     }
 }
