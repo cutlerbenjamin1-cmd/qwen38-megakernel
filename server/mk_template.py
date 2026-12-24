@@ -70,6 +70,37 @@ def effort_high(template):
     return "xhigh" if not takes("high") and takes("xhigh") else "high"
 
 
+def joined_system(messages):
+    """messages with the plain system messages at their start as one: their trimmed texts, the empty ones left out, a line
+    break between"""
+    lead = 0
+    for m in messages:
+        if m.keys() != {"role", "content"} or m["role"] != "system" or not isinstance(m["content"], str):
+            break
+        lead += 1
+    if lead < 2:
+        return messages
+    texts = [t for t in (m["content"].strip() for m in messages[:lead]) if t]
+    return [{"role": "system", "content": "\n".join(texts)}, *messages[lead:]]
+
+
+def joins_system(template):
+    """whether the template renders joined_system(messages) as it renders messages (Unsloth's Qwen3.8 template joins them
+    this way, copying the whole text so far for each one: 10,000 system messages take it seconds)"""
+    lead = [{"role": "system", "content": t} for t in ("  One\n", "", "\tTwo\n\n2  ", " \n", "Three")]
+    turns = [{"role": "user", "content": "U"}, {"role": "assistant", "content": "A"}, {"role": "user", "content": "V"}]
+    tools = [{"type": "function", "function": {"name": "f", "description": "", "parameters": {"type": "object", "properties": {}}}}]
+    try:
+        for msgs in (lead + turns, lead[:4] + turns[:1], lead[1::2] + turns[:1]):
+            for kw in ({}, {"tools": tools}, {"enable_thinking": False}):
+                if template.render(messages=msgs, add_generation_prompt=True, **kw) != template.render(
+                        messages=joined_system(msgs), add_generation_prompt=True, **kw):
+                    return False
+    except Exception:  # (Qwen's original template: a second system message is an error)
+        return False
+    return True
+
+
 def chat_template_source(kind, value):
     """the chat template of --chat-template-file PATH (kind "file": the file's text, UTF-8; CRLF line ends are read as
     LF, as llama-server on Windows reads it, and a byte-order mark is dropped) or --chat-template TEMPLATE (kind

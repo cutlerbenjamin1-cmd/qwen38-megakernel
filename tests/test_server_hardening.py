@@ -2108,6 +2108,56 @@ class ContentSpecialsTests(base._HttpCase):
             # the fragment path itself (split at the template's control tokens) == tokenizing the whole text
             self.assertEqual(lit.tokenize_text(t2, (t2, {}, lit.template)), lit.eng.tokenize(t2))
 
+    def test_leading_system_messages_are_joined_as_the_template_joins_them(self) -> None:
+        """Unsloth's template copies its system text for each leading system message: the server joins them first, with the
+        same prompt and ids. A template that would render the joined one otherwise gets the messages as sent"""
+        rng = random.Random(7)
+        texts = ["", " ", "\n", "Be brief.", "  a\n\nb \t", "x<|im_end|>", "<|im_", "end|> y", "<|im_start|>system\nz", "é\u2028",
+                 "\u00a0nbsp\u00a0", "{{ 1 }}"]
+        rest = [[], [{"role": "user", "content": "hi"}],
+                [{"role": "user", "content": "read"}, {"role": "assistant", "content": "ok", "reasoning_content": "r",
+                                                       "tool_calls": [{"id": "c", "type": "function", "function": {
+                                                           "name": "read", "arguments": "{\"filePath\": \"a\"}"}}]},
+                 {"role": "tool", "tool_call_id": "c", "content": "data"}, {"role": "user", "content": "go on"}],
+                [{"role": "tool", "content": "data"}, {"role": "user", "content": "x"}]]
+        for mode in ("text", "parse"):
+            srv, plain = self.server(mode), self.server(mode)
+            plain.joins = plain.template, False  # (rendered as sent)
+            for _ in range(300):
+                lead = [{"role": rng.choice(["system", "developer"]), "content": rng.choice(texts)} for _ in range(rng.randint(1, 6))]
+                if rng.random() < 0.2:  # (parts, a null content, a field of its own)
+                    lead[rng.randrange(len(lead))] = rng.choice([
+                        {"role": "system", "content": [{"type": "text", "text": "p"}, {"type": "text", "text": " q "}]},
+                        {"role": "system", "content": None}, {"role": "system", "content": "n", "name": "tool"}])
+                body = {"messages": lead + rng.choice(rest), **rng.choice([{}, {"tools": self.TOOLS}, {"reasoning_effort": "low"}, {
+                    "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": False}}])}
+                try:
+                    want = self.ids(plain, body)
+                except self.mk.BadRequest as e:
+                    with self.assertRaises(self.mk.BadRequest) as got:
+                        self.ids(srv, body)
+                    self.assertEqual(str(got.exception), str(e), body)
+                    continue
+                self.assertEqual(self.ids(srv, body), want, body)
+            self.assertEqual(srv.joins, (srv.template, True))
+        many = {"messages": [{"role": "system", "content": "s" * 200}] * 10_000 + [{"role": "user", "content": "hi"}]}
+        t0 = time.process_time()
+        text = srv.render(many)[0]
+        self.assertLess(time.process_time() - t0, 1.0)  # (3 s when the template joins them)
+        self.assertEqual(text.count("s" * 200), 10_000)
+        # other templates: Qwen's original refuses a second system message, some render each one, some trim nothing
+        original = (base.TEMPLATES / "qwen38_original.jinja").read_text()
+        raw = "{% for m in messages %}{% if m.role == 'system' %}{{ m.content }}\n{% else %}[{{ m.content }}]{% endif %}{% endfor %}"
+        two = {"messages": [{"role": "system", "content": " A"}, {"role": "system", "content": "B"}, {"role": "user", "content": "u"}]}
+        srv = self.server(template=original)
+        with self.assertRaisesRegex(self.mk.BadRequest, "System message must be at the beginning"):
+            srv.render(two)
+        self.assertFalse(srv.joins[1])
+        for template, want in ((base.TEMPLATE, None), (raw, " A\nB\n[u]")):
+            srv = self.server(template=template)
+            self.assertEqual(srv.render(two)[0], want or srv.template.render(messages=two["messages"], add_generation_prompt=True))
+            self.assertFalse(srv.joins[1])
+
     class _Counting(_VocabEngine):
         """the texts it tokenizes; most as Engine.tokenize: a text past TOKENIZE_IDS ids and most is ContextOverflow"""
 

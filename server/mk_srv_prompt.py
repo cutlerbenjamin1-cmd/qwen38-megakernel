@@ -17,7 +17,7 @@ from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 from mk_log import CON, secs
 from mk_media import VideoBytes
 from mk_slots import common_prefix
-from mk_template import LiteralTemplate, Prompt
+from mk_template import LiteralTemplate, Prompt, joined_system, joins_system
 
 PIN_MIN = 1024  # a shared prefix shorter than this is not pinned (Server.ck_pins: it is prefilled again in under ~0.5 s)
 # a prompt whose shared prefix with the cached sequence is at least this long but reuses none of it: "CACHE MISS" on its
@@ -89,6 +89,7 @@ class TokenMemo:
 class PromptMixin:
     effort_high = "high"  # what a request's reasoning_effort high is rendered with (mk_template.effort_high, at load)
     token_bytes = 0  # the byte length of the vocabulary's longest token piece (Engine.longest_piece, at load; 0: unknown)
+    joins = None, False  # (a chat template, joins_system of it), asked at the first request with several system messages
 
     def prompt_tokens(self, body, hold=None):
         """the token count of the request's prompt (rendered with the chat template, images as their tokens), without
@@ -147,6 +148,11 @@ class PromptMixin:
             for m in msgs:  # without GPT-OSS's channels has no developer role, so OpenAI's newer name for system is one)
                 if m.get("role") == "developer":
                     m["role"] = "system"
+        if len(joined_system(msgs[:2])) < len(msgs[:2]):  # (several leading system messages: the template joins them slowly)
+            if self.joins[0] is not self.template:
+                self.joins = self.template, joins_system(self.template)
+            if self.joins[1]:
+                msgs = joined_system(msgs)
         ctx = dict(messages=msgs, add_generation_prompt=True)
         for key, msg in notes:
             self.warn_once(key, msg)
