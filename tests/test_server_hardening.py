@@ -2259,11 +2259,13 @@ class ContentSpecialsTests(base._HttpCase):
             for most in (None, 4096, 50):
                 got = []
                 for srv in (old, lit):
+                    eng.texts = []
                     try:
                         got.append(srv.tokenize_text(text, None, most))
                     except self.mk.ContextOverflow as e:
                         got.append((e.n_prompt, e.n_ctx, str(e)))
                 self.assertEqual(got[0], got[1], most)
+                self.assertEqual(eng.texts == [], most is not None)  # (its pieces are known: never the whole text again)
             self.assertEqual(got[0][:2], (len(eng.tokenize(text)), 50))  # (refused, with the whole count)
         memo = self.mk.TokenMemo(cap=400)
         for i in range(20):  # (least recently used out past its bound)

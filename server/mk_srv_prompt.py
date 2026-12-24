@@ -283,13 +283,14 @@ class PromptMixin:
             if not isinstance(lt, LiteralTemplate):
                 return self.tokenize_piece(text, True, most, hold)
             # (split at the template's control tokens as a lit prompt is, so its pieces are memoized: llama.cpp tokenizes
-            # the text between special tokens on its own, the whole text's ids are its pieces'. A text over
-            # TOKENIZE_IDS ids, which most may refuse, is tokenized whole)
+            # the text between special tokens on its own, the whole text's ids are its pieces')
             try:
                 toks = self.tokenize_text(text, (text, {}, lt), most, hold)
-            except ContextOverflow:  # (a piece past TOKENIZE_IDS ids that most refuses)
+            except ContextOverflow:  # (a piece past TOKENIZE_IDS ids that most refuses: the whole text's count)
                 return self.tokenize_piece(text, True, most)
-            return self.tokenize_piece(text, True, most) if most is not None and len(toks) > TOKENIZE_IDS else toks
+            if most is not None and len(toks) > max(most, TOKENIZE_IDS):  # (as the whole text's first pass refuses it)
+                raise ContextOverflow(len(toks), most)
+            return toks
         _, back, lt = lit
         # (the texts put back by a regex over the placeholders, as LiteralTemplate.render does: a piece that holds one is
         # a string of plane 16 characters, and str.translate of such a string takes a per-character path)
@@ -311,8 +312,8 @@ class PromptMixin:
     def tokenize_piece(self, text, special, most, hold=None):
         """Engine.tokenize(text), or (text, special=False); with most (Engine.tokenize's) for a text long enough for the
         tokenizer's second pass only (a shorter one's ids fit the first pass's buffer: TOKENIZE_IDS, at most 4 UTF-8
-        bytes a character, 16 ids spare). The ids of a text of at most TOKENIZE_IDS ids, which most never refuses, are
-        kept in the server's TokenMemo. hold (prompt_tokens'): called for the ids, by Engine.tokenize before a second pass"""
+        bytes a character, 16 ids spare: most refuses none of those, the caller counts them). The ids of a text of at
+        most TOKENIZE_IDS ids are kept in the server's TokenMemo. hold (prompt_tokens'): called for the ids, by Engine.tokenize before a second pass"""
         memo = self.__dict__.get("token_memo") or self.__dict__.setdefault("token_memo", TokenMemo())
         ids = memo.get((text, special))
         if ids is None:
