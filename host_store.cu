@@ -14,11 +14,14 @@ char * MKEngine::Impl::hs_take() { // a chunk: from the free list, else a new on
 }
 
 char * MKEngine::Impl::hs_new() {
-    if (hs_alloc + hs_chunk > hs_budget) return nullptr;
+    if (hs_alloc + hs_chunk > hs_cap()) return nullptr;
     hs_free.reserve(hs_alloc / hs_chunk + 1); // (room for every chunk of the store: giving chunks back allocates nothing)
     char * c = nullptr;
     if (mk_host_alloc(reinterpret_cast<void **>(&c), hs_chunk, cudaHostAllocDefault) != cudaSuccess) {
         cudaGetLastError();
+        hs_most = hs_alloc; // (callers make room within it from now on, instead of failing at every copy)
+        fprintf(stderr, "[mk] warning: no more page-locked host memory for parked conversations and side requests: the store "
+                        "stays at %.0f MiB of its budget of %.0f MiB\n", hs_alloc / 1048576.0, hs_budget / 1048576.0);
         return nullptr;
     }
     hs_alloc += hs_chunk;
@@ -590,6 +593,7 @@ static double ms_since(std::chrono::steady_clock::time_point t0) {
 
 void MKEngine::store_budget(size_t bytes) {
     p_->hs_budget = bytes;
+    p_->hs_most = SIZE_MAX;
     p_->hs_trim();
 }
 
@@ -604,7 +608,7 @@ void MKEngine::store_reserve(size_t bytes) {
 
 MKEngine::StoreInfo MKEngine::store_info() const {
     StoreInfo s;
-    s.budget = p_->hs_budget;
+    s.budget = p_->hs_cap();
     s.allocated = p_->hs_alloc;
     s.used = p_->hs_used();
     s.parked = (int) p_->parked.size();
@@ -642,7 +646,8 @@ bool MKEngine::side_begin() {
     I.sw_on = true; // (from here a CUDA error drops the kept sequence: the C API calls side_drop)
     bool ok = false;
     try {
-        ok = I.keep_live ? I.live_put(I.sw_blob) : I.hs_room() > 0; // (no copy now: sw_need's follow)
+        // (no live state to copy: the first chunk of sw_need's copies, so that a store without room refuses here)
+        ok = I.keep_live ? I.live_put(I.sw_blob) : I.blob_room(I.sw_blob, 1);
     } catch (const std::bad_alloc &) { // (no host memory for the blob's lists: as a full store)
     }
     I.wait_device("side request copies", I.wd_long());

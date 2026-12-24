@@ -76,7 +76,7 @@ class GenerateMixin:
         """processes the prompt (load_prompt): (the reply's first token, the prompt tokens reused, the engine cycle: a
         function returning the next tokens). SlotServer: in a slot, by the slot scheduler's thread"""
         tok, reused = self.load_prompt(toks, images, gone, first_turn, asked, tools)
-        return tok, reused, self.eng.step
+        return tok, reused, self.eng.step if self.side is None else self.side_step
 
     def eng_stats(self):
         """the engine's (decode cycles, drafted, accepted) counters, or None. They move in its decode cycles only and

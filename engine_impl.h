@@ -935,6 +935,8 @@ struct MKEngine::Impl {
     // its pieces by byte offset instead (Parked; blob_room, blob_at).
     size_t hs_chunk = (size_t) std::max(1, mkenv::env_int("MK_STORE_CHUNK_MIB", 32)) << 20;
     size_t hs_budget = 0, hs_alloc = 0;
+    size_t hs_most = SIZE_MAX; // the bytes the store held when a pinned allocation failed: it takes no more (store_budget: again)
+    size_t hs_cap() const { return std::min(hs_budget, hs_most); } // the budget in effect
     std::vector<char *> hs_free;
     double hs_ms = 0;      // the last side / park operation: wall time
     size_t hs_bytes = 0;   // ... bytes it copied
@@ -1014,7 +1016,7 @@ struct MKEngine::Impl {
     // bytes the store can still hand out (free chunks, the shadow's, then new ones within the budget)
     size_t hs_room() const {
         return (hs_free.size() + (shadow_on ? shadow.blob.chunks.size() : 0)) * hs_chunk +
-               (hs_budget > hs_alloc ? (hs_budget - hs_alloc) / hs_chunk * hs_chunk : 0);
+               (hs_cap() > hs_alloc ? (hs_cap() - hs_alloc) / hs_chunk * hs_chunk : 0);
     }
     // Parked conversations (MKEngine::park): a snapshot of everything above, plus up to max_cks of the newest checkpoints
     // and the pinned ones, placed by byte offset in blob (its items unused): the window rings and the recurrent state at

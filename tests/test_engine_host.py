@@ -96,6 +96,7 @@ struct MKEngine { struct Impl {
     };
 @BLOB@
     size_t hs_chunk = 64, hs_budget = 0, hs_alloc = 0;
+@CAP@
     std::vector<char *> hs_free;
     void shadow_drop() {} // (no shadow here: tests/test_park_copies.py)
     char * hs_take();
@@ -266,6 +267,7 @@ def _tu():
     alloc = alloc[:alloc.rindex("\n    pin_max = ")] + "\n}"  # (the slots: the loop and what comes before it)
     return (TU.replace("@ENVNUM@", (ROOT / "env_num.h").read_text(encoding="utf-8"))
             .replace("@BLOB@", blob.group(0))
+            .replace("@CAP@", "\n".join(re.findall(r"^ *size_t hs_(?:most =|cap\(\)).*$", impl, re.M)))
             .replace("@ALLOC@", alloc)
             .replace("@RESTORE@", _cut(pool, "void MKEngine::Impl::ck_issue_restore() {", "ck_pool.cu", upto="    ring_snap_guard();"))
             .replace("@STORE@", store)

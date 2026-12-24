@@ -6,6 +6,7 @@ import json
 import re
 import threading
 
+import mk_limits
 from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
 
 # the C API version this binding is written for: qwen38_mk_c.h's QWEN38_MK_API_VERSION (tests/test_engine_capi.py checks
@@ -165,6 +166,8 @@ class Engine:
                 f = getattr(L, name)
                 f.restype, f.argtypes = res, args
         # a side request's own conversation parked after it, and continued inside a later one (libraries before: neither)
+        # (MK_STORE_LIVE=0 on an MK_EXACT engine: the copies hold no live recurrent state and window rings)
+        self.store_live = not self.exact or mk_limits.env_int("MK_STORE_LIVE", 1, 0) != 0
         self.side_keep = self.store and hasattr(L, "mk_side_end_park") and hasattr(L, "mk_side_unpark")
         if self.side_keep:
             L.mk_side_end_park.restype, L.mk_side_end_park.argtypes = ctypes.c_int, [vp, ctypes.c_int, ip]

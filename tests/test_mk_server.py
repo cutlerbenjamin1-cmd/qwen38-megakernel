@@ -2867,6 +2867,66 @@ class HostCacheTests(_HttpCase):
         self.assertIn("evicted the parked conversation of", log)
         self.assertEqual(self.metrics(http_)["megakernel:park_evictions_total"], "1")
 
+    def _parked(self, srv, eng, *sizes):
+        """parked conversations of these many tokens, least recently parked first"""
+        for i, n in enumerate(sizes):
+            eng.entries[100 + i] = ([5] * n, n, [], n * eng.PT)
+            srv.parked[100 + i] = self.mk.Parked(100 + i, [5] * n, [], n, [], -1, n * eng.PT)
+
+    def test_a_conversation_that_cannot_fit_evicts_nothing(self) -> None:
+        eng = _StoreEngine(["a", "b"])
+        srv, _ = self.serve_store(eng, side_max=0, park_mib=1)
+        srv.rid, srv.cache_s = 1, 0.0
+        self._parked(srv, eng, 200, 200, 200)
+        eng.seq, eng.dn_c, eng.cks = [6] * 500, 500, [100, 400]
+        # (one entry is coming back and stays: evicting the two others leaves 848,576 bytes, 501,500 needed: they go)
+        log = self.quiet(lambda: self.assertIsNotNone(srv.park_live(eng.seq, "test", keep=100)))
+        self.assertEqual([o[:2] for o in eng.ops], [("drop", 101), ("park", 1)], log)
+        eng.ops.clear()
+        eng.seq = [7] * 900
+        log = self.quiet(lambda: self.assertIsNone(srv.park_live(eng.seq, "test", keep=1)))
+        self.assertEqual((eng.ops, sorted(srv.parked)), ([], [1, 100, 102]), log)  # (not even all others would make the room)
+        self.assertIn("not parked: no room in the host store", log)
+        eng.seq = [7] * 1100
+        log = self.quiet(lambda: self.assertIsNone(srv.park_live(eng.seq, "test")))
+        self.assertEqual(eng.ops, [], log)
+        self.assertIn("of host memory (--park-mib 1)", log)
+
+    def test_a_conversation_that_fits_with_fewer_checkpoints_is_parked_with_those(self) -> None:
+        eng = _StoreEngine(["a", "b"])
+        eng.CK = 100000
+        srv, _ = self.serve_store(eng, side_max=0, park_mib=1, park_cks=3)
+        srv.rid, srv.cache_s = 1, 0.0
+        eng.seq, eng.dn_c, eng.cks = [6] * 800, 800, [100, 400, 700]  # (801,000 bytes and 100,000 a checkpoint: two fit)
+        log = self.quiet(lambda: self.assertIsNotNone(srv.park_live(eng.seq, "test")))
+        self.assertEqual((srv.parked[1].cks, eng.entries[1][2], srv.parked[1].nbytes), ([400, 700], [400, 700], 1001000), log)
+
+    def test_a_host_that_gives_the_store_less_memory_than_its_budget(self) -> None:
+        """page-locked memory runs out below --park-mib: the engine then reports what its store holds as the budget, and the
+        park (or side request) that found out is tried again with room made within that"""
+        for what in ("park", "side"):
+            eng = _StoreEngine(["a", "b"])
+            srv, _ = self.serve_store(eng, side_max=200, park_mib=4)
+            srv.rid, srv.cache_s = 1, 0.0
+            self._parked(srv, eng, 300, 300)
+            eng.seq, eng.dn_c, eng.cks = [6] * 500, 500, [400]
+            real = (eng.park, eng.side_begin)
+
+            def short(call, *a, eng=eng):  # (the store holds 1 MB, whatever its budget says)
+                if eng.store_info()["used"] + 500000 > 1000000:
+                    eng.budget = 1000000
+                    eng.ops.append(("short",))
+                    return None if a else False
+                return call(*a)
+            eng.park, eng.side_begin = lambda k: short(real[0], k), lambda: short(real[1])
+            if what == "park":
+                log = self.quiet(lambda: self.assertIsNotNone(srv.park_live(eng.seq, "test")))
+                self.assertEqual([o[0] for o in eng.ops], ["short", "drop", "park"], log)
+            else:
+                log = self.quiet(lambda: srv.side_start(eng.seq, 50, 8))
+                self.assertEqual([o[0] for o in eng.ops], ["short", "drop", "side_begin"], log)
+                self.assertIsNotNone(srv.side)
+
     def test_the_environment_can_turn_the_host_cache_off(self) -> None:
         import os
         with mock.patch.dict(os.environ, {"MK_SIDE_MAX": "0", "MK_MAX_BODY_MB": "0"}):

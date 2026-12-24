@@ -194,7 +194,9 @@ class SideConversationTests(base._HttpCase):
         self.quiet(lambda: self.assertTrue(srv.make_room(100000, 1 << 20)))
         self.assertEqual(list(srv.parked), [1, 3, 4])  # (side entry 2 first, though 1 is older)
         self.quiet(lambda: self.assertFalse(srv.make_room(700000, 1 << 20, side_only=True)))
-        self.assertEqual(list(srv.parked), [1, 3])  # (side entry 4 went; the others are not side entries)
+        self.assertEqual(list(srv.parked), [1, 3, 4])  # (side entry 4 alone would not make that room: nothing goes)
+        self.quiet(lambda: self.assertFalse(srv.make_room(700000, 1 << 20, side_only=True, partly=True)))
+        self.assertEqual(list(srv.parked), [1, 3])  # (partly: it goes; the others are not side entries)
         self.quiet(lambda: self.assertTrue(srv.make_room(700000, 1 << 20, keep=1)))
         self.assertEqual(list(srv.parked), [1])
 

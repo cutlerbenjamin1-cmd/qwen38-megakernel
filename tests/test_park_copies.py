@@ -59,7 +59,10 @@ enum { cudaSuccess = 0, cudaErrorMemoryAllocation = 2, cudaHostAllocDefault = 0,
 #define CK(x) (void) (x)
 typedef uint16_t __half;
 static size_t D2H = 0, H2D = 0; // (bytes of the copies on stream 0)
+static long HOST_LEFT = -1; // (pinned allocations that succeed before they fail: -1 all)
 static cudaError_t mk_host_alloc(void ** p, size_t n, unsigned) {
+    if (HOST_LEFT == 0) return cudaErrorMemoryAllocation;
+    if (HOST_LEFT > 0) HOST_LEFT--;
     *p = malloc(n);
     return *p ? cudaSuccess : cudaErrorMemoryAllocation;
 }
@@ -131,6 +134,7 @@ struct MKEngine::Impl {
 @RINGVB@
 @RINGSB@
     size_t hs_chunk = 64, hs_budget = 0, hs_alloc = 0;
+@CAP@
     std::vector<char *> hs_free;
     double hs_ms = 0;
     size_t hs_bytes = 0;
@@ -502,6 +506,8 @@ EXPORT int mkt_side_end(int park, int * id) {
     if (r == 1 && !same(KEPT, "side_end")) return -1; // (its checkpoints: those it still has)
     return store_ok() ? r : -1;
 }
+EXPORT void mkt_host(int allocs) { HOST_LEFT = allocs; }
+EXPORT long long mkt_store(int what) { return (long long) (what == 0 ? I.hs_cap() : what == 1 ? I.hs_room() : I.hs_alloc) / I.hs_chunk; }
 EXPORT void mkt_budget(int chunks) { E.store_budget(I.hs_chunk * (size_t) chunks); }
 // [0] KV bytes copied to the host, [1] to the device, [2] the last park / unpark's bytes, [3] shadow on, [4] its gap's
 // first row, [5] its gap's end, [6] its top, [7] store bytes in use, [8] allocated
@@ -645,6 +651,8 @@ def _tu():
         "@RINGVB@": _one(impl, r"^ *size_t ring_vb\(\) const \{[^\n]*\}$", "ring_vb"),
         "@RINGSB@": _one(impl, r"^ *size_t ring_sb\(\) const \{[^\n]*\}$", "ring_sb"),
         "@BLOB@": _one(impl, r"^(( *)struct Blob \{\n.*?^\2\};)", "struct Blob"),
+        "@CAP@": (_one(impl, r"^ *size_t hs_most = [^\n]*$", "hs_most") + "\n" +
+                  _one(impl, r"^ *size_t hs_cap\(\) const \{[^\n]*$", "hs_cap")),
         "@SWCK@": _one(impl, r"^(( *)struct SwCk \{\n.*?^\2\};)", "struct SwCk"),
         "@HELD@": _one(impl, r"^ *bool sw_ck_held\(int i\) const \{[^\n]*\}$", "sw_ck_held"),
         "@ROOM@": _one(impl, r"^(( *)size_t hs_room\(\) const \{\n.*?^\2\})", "hs_room"),
@@ -768,7 +776,7 @@ class ParkCopies(_Case):
         self.unpark(a)
         self.assertEqual(self.stats()["copied"], 0)  # (the device and the slot held them)
         self.assertEqual(self.L.mkt_side_begin(), 1)
-        self.assertEqual(self.stats()["used"], 0)  # (rows go aside when the side request writes them)
+        self.assertEqual(self.stats()["used"], 256)  # (one chunk; rows go aside when the side request writes them)
         self.L.mkt_write(0, 50, 0)
         self.assertEqual(self.stats()["d2h"], 300 * self.ktb)  # (no window ring row)
         self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, self.err())
@@ -916,6 +924,25 @@ class ParkCopies(_Case):
         self.L.mkt_ckgen(1)
         self.assertEqual(self.L.mkt_park(2), -2)
         self.assertIn("checkpoint block differs", self.err())
+
+    def test_a_store_that_page_locked_memory_runs_out_for_keeps_what_it_has(self):
+        self.init()
+        self.addCleanup(self.L.mkt_host, -1)
+        self.L.mkt_store.restype = ctypes.c_longlong
+        self.L.mkt_write(0, 200, 0)
+        a = self.park()
+        n = self.L.mkt_store(2)
+        self.assertEqual((self.L.mkt_store(0), self.L.mkt_store(1)), (100000, 100000 - n))
+        self.L.mkt_host(3)  # (three more chunks)
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 200, 0)
+        self.assertEqual(self.L.mkt_park(1), -1, self.err())
+        self.assertEqual([self.L.mkt_store(k) for k in range(3)], [n + 3, 3, n + 3])  # (the budget in effect, its room)
+        self.L.mkt_drop(a)
+        self.park(1)  # (within what it holds)
+        self.L.mkt_host(-1)
+        self.L.mkt_budget(100000)  # (a budget set again: it grows again)
+        self.assertEqual(self.L.mkt_store(0), 100000)
 
     def failing(self, start, call):
         """start(), then call() with its n-th host allocation failing, for n = 1, 2, .. until none does: yields (n, its result)"""

@@ -122,9 +122,9 @@ int mk_state_digest(void * hp, unsigned long long * out, int cap);
 int mk_store_budget(void * hp, long long bytes);
 /* allocates host-store chunks now until bytes are free (within the budget) */
 int mk_store_reserve(void * hp, long long bytes);
-/* out[0..9]: budget, allocated, used bytes, parked entries, the last side_end / park / unpark's bytes and microseconds,
- * the side request's copy-out microseconds, bytes per KV token, the last side_end_park's bytes and microseconds; the
- * count written (up to cap) */
+/* out[0..9]: budget (once a page-locked allocation failed: what the store holds), allocated, used bytes, parked entries,
+ * the last side_end / park / unpark's bytes and microseconds, the side request's copy-out microseconds, bytes per KV
+ * token, the last side_end_park's bytes and microseconds; the count written (up to cap) */
 int mk_store_info(void * hp, long long * out, int cap);
 /* bytes per KV token, of the window rings, of the recurrent state, of one checkpoint */
 void mk_kv_sizes(void * hp, long long * per_token, long long * rings, long long * state, long long * checkpoint);

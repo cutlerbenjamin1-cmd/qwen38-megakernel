@@ -322,9 +322,9 @@ engine and the next real turn would wait for it to come back. The server runs th
 - **Cost:** ~10-20 ms each way under WSL2 for a 2.7k-8k-token side prompt, whatever the length of the cached
   conversation.
 - **Room:** before it starts, the server makes room in the host store (other side conversations go first) for the rows
-  of its prompt and reply: `max_tokens`, or 8,192 tokens when the request sets none. If the store still runs out, or
-  the engine fails, the cached sequence is dropped and the next prompt is prefilled in full (logged; never a corrupt
-  cache).
+  of its prompt and of up to 1,024 tokens of its reply, and for 1,024 more each time a longer reply reaches them. If the
+  store still runs out, or the engine fails, the cached sequence is dropped and the next prompt is prefilled in full
+  (logged; never a corrupt cache).
 - **Side conversations:** with parking on, the side request's own conversation is parked after its reply, with one
   checkpoint (its generation prompt). A later request that continues it and would be a side request but for its earlier
   turns runs as a side request again, resumed from there, while the long conversation stays on the GPU: a chat without
@@ -351,7 +351,9 @@ Parked conversations, side requests and the checkpoint pool live in page-locked 
 out. Three server options size it:
 
 - `--park-mib` [8192]: the budget. On the replayed client traffic ([below](#measured-on-real-client-traffic)), both
-  mixed sequences filled 8 GiB.
+  mixed sequences filled 8 GiB. A conversation is parked with fewer checkpoints when only that fits, and evicts nothing
+  when it cannot fit at all. If the machine runs out of page-locked memory below the budget (a warning on the console),
+  the store works with what it has.
 - `--park-cks` [2]: checkpoints kept per parked conversation besides its pins. With exact reuse any checkpoint gives
   the same bits, so fewer only cost re-prefill after an edit. With 1, less is copied (47.9 instead of
   62.0 GiB over the two mixed sequences), but a parked conversation cannot resume before its last turn: 7% more
