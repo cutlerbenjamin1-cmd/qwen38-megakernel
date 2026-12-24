@@ -78,6 +78,8 @@ void MKEngine::Impl::ck_alloc() {
                 d++;
                 continue;
             }
+            // (pf_run waits for a restore's groups at the DeltaNet layers only)
+            if (d == 0) throw std::runtime_error("MK_EXACT with MK_KV_WIN: an attention layer before the first DeltaNet layer");
             int g = 0;
             while (g + 1 < CK_NG && ck_gb[g + 1] <= d - 1) g++;
             ring_grp[L / 4] = g;
