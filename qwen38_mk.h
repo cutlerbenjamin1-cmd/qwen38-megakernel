@@ -55,6 +55,8 @@ class MKEngine {
     MKEngine(const std::string & gguf_path, int ctx, int n_draft, const std::string & draft_vocab = "", int kv_mode = -1,
              const std::string & mtp = "");
     ~MKEngine();
+    MKEngine(const MKEngine &) = delete; // (it owns the device's buffers)
+    MKEngine & operator=(const MKEngine &) = delete;
 
     // Clears all sequence state (KV, recurrent state, positions).
     void reset();
