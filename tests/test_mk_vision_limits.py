@@ -219,6 +219,13 @@ class DecodeLimitsTests(unittest.TestCase):
         self.assertEqual(self.scans(good[:-15]), 4)  # (the last scan's header cut short)
         # (an upper bound: a scan stb_image never reaches, here one before the frame header, still counts)
         self.assertEqual(self.scans(b"\xff\xd8\xff\xda\x00\x08" + good[2:]), 6)
+        # a second picture behind one without its EOI: the end of a baseline one's decode, but a progressive one is only
+        # finished at an EOI (the second's scans count, and code the first's coefficients again: refused)
+        prog = jpeg(1)
+        base = prog.replace(b"\xff\xc2", b"\xff\xc0")
+        for one, n, twice in ((base, 1, 0), (prog, 2, 1)):
+            two = one[:-2] + one
+            self.assertEqual((self.scans(two), self.L.mkt_jpeg_twice(two, len(two))), (n, twice))
 
     def test_a_valid_gif_frame_costs_its_pixels(self) -> None:
         for w, h in ((1, 1), (37, 23), (200, 150), (5, 400)):

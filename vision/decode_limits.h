@@ -34,6 +34,9 @@ inline long long gif_steps_limit(long long frame_pixels) { return 2 * frame_pixe
 // EOI, walking the marker segments by their lengths and the bytes between them as entropy-coded data (stuffed FF 00,
 // fill bytes and RSTn skipped). stb_image reads the same markers, or stops earlier (a segment it does not know, a bad
 // length, junk where it expects a marker), so it never decodes more scans than this counts. Counting stops past most.
+// A second picture behind a baseline one without EOI is not walked: its SOI ends stb_image's decode, which has the
+// first picture by then (a progressive one it only finishes at an EOI: there the walk goes on, and finds the second
+// picture's scans coding the same coefficients).
 // *twice (optional): whether a scan codes a coefficient of a component anew (Ah = 0; every scan of a file that is not
 // progressive: all 64) that an earlier scan coded. The format allows it once; later scans may only refine it (Ah > 0)
 inline long long jpeg_scans(const unsigned char * p, size_t n, long long most, bool * twice = nullptr) {
@@ -52,8 +55,8 @@ inline long long jpeg_scans(const unsigned char * p, size_t n, long long most, b
         if (j >= n) break;
         const unsigned char m = p[j];
         i = j + 1;
+        if (m == 0xD9 || (m == 0xD8 && scans > 0 && !progressive)) break; // EOI, a second picture's SOI: the decode ends here
         if (m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD8)) continue; // stuffed byte, TEM, RSTn, SOI: no length
-        if (m == 0xD9) break;                                             // EOI: stb_image's decode ends here
         if (n - i < 2) break;
         const size_t len = (size_t) p[i] << 8 | p[i + 1];
         if (len < 2) break; // (stb_image refuses such a segment of every kind)
