@@ -1,5 +1,6 @@
 """The request gate: Host (DNS rebinding) and Origin checks, CORS, the API key."""
 import hmac
+import http.client
 import io
 import ipaddress
 import json
@@ -301,6 +302,15 @@ def malformed(lines):
     return any(not FIELD_LINE.fullmatch(ln) for ln in lines[:-1])
 
 
+class Fields(http.client.HTTPMessage):
+    """a request's header fields. The stdlib parses them as an e-mail's, and at a multipart Content-Type goes on to its
+    MIME parameters, before the gate has seen the request: some raise, and 64 KiB of them take a second. A header section
+    has no body parts: to the parser every one is plain text (nothing here reads the type; the field itself stays)"""
+
+    def get_content_type(self):
+        return "text/plain"
+
+
 class GatedHandler(BaseHTTPRequestHandler):
     """the handlers' base: the server's Gate decides on each request before it is handled (and before a 100 Continue);
     a refused one gets a 403 and the connection closes (its body is not read). An admitted browser origin gets
@@ -310,6 +320,7 @@ class GatedHandler(BaseHTTPRequestHandler):
     (behind a proxy: a smuggled one)."""
     protocol_version = "HTTP/1.1"
     server_version = "mk-server"  # (the Server header, without the stdlib's Python version: version_string)
+    MessageClass = Fields
     cors = None  # the request's admitted Origin: CORS headers on the response
     admitted = None  # the gate's verdict on the request (None: not asked yet)
     BODY_METHODS = ("POST",)  # the methods whose handlers read the request body

@@ -1557,6 +1557,28 @@ class TransportTests(_GateCase):
         assert isinstance(o["error"]["code"], int), o
         return "llama", o["error"]["type"]
 
+    def test_a_multipart_content_type_is_a_field_like_any_other(self) -> None:
+        """a multipart Content-Type reaches the gate as any other does: its MIME parameters are never parsed (some raise in
+        the stdlib's e-mail parser: no answer and a traceback; 64 KiB of them take it a second)"""
+        values = ["multipart/form-data; boundary*=a; boundary*0=b", "multipart/x; boundary*=idna''%ff",
+                  "multipart/x; boundary*=undefined''a", "multipart/x; boundary*=a%00b''x", "multipart/form-data; boundary=x"]
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}).encode()
+        for gate, headers, want in (({}, [], 200), ({"api_key": "k"}, [], 401), ({}, [("Origin", "http://evil.example")], 403)):
+            _, http_ = self.gated(**gate)
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+                for v in values:
+                    st, _, out = self.ask(http_, "POST", "/v1/chat/completions", [("Content-Type", v), *headers], body)
+                    self.assertEqual(st, want, (v, out[:200]))
+            self.assertNotIn("Traceback", err.getvalue(), want)
+        # the parser alone, on a section just under the limit
+        for v in ('multipart/x;"' + ";" * 60000, "multipart/x; boundary*=punycode''" + "9" * 60000):
+            t0 = time.process_time()
+            h = http.client.parse_headers(io.BytesIO(b"Host: x\r\nContent-Type: " + v.encode() + b"\r\nX-A: 1\r\n\r\n"),
+                                          _class=self.mk.GatedHandler.MessageClass)
+            self.assertLess(time.process_time() - t0, 0.1, v[:40])
+            self.assertEqual((h["Content-Type"], h["X-A"], h.get_all("Host")), (v, "1", ["x"]))
+
     def test_refusals_before_the_body_take_the_routes_error_shape(self) -> None:
         srv, http_ = self.gated(api_key="k")
         key = ("x-api-key", "k")
