@@ -1259,8 +1259,8 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 
 - **Bodies:** a request body needs a `Content-Length` (411 without one; 400 when malformed) or `Transfer-Encoding:
   chunked` (Node's `fetch` with a stream body, Go clients, proxies that do not buffer; as llama-server). Chunks are
-  decoded into a buffer of at most `MK_MAX_BODY_MB` (413 as soon as a chunk would pass it); extensions and trailers are
-  dropped; a malformed size line (not hex, over 16 digits, no CRLF within 4,096 bytes, a control character but tab in an
+  decoded into a buffer of at most `MK_MAX_BODY_MB` (413 as soon as a chunk would pass it, or at more chunks than one
+  for every 64 bytes of that limit: 2,097,152 by default); extensions and trailers are dropped; a malformed size line (not hex, over 16 digits, no CRLF within 4,096 bytes, a control character but tab in an
   extension), chunk data without its CRLF, a trailer line that is no `name: value` field or more than 64 of them is a
   400 that closes the connection; another transfer coding is a 501, and a `Content-Length` next to it a 400. A chunked
   HTTP/1.0 request is read, then the connection closes (RFC 9112 6.1). Only spaces and tabs around a `Transfer-Encoding`

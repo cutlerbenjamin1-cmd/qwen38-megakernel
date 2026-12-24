@@ -211,11 +211,13 @@ def make_handler(srv):
 
         def _read_chunked(self):
             """a Transfer-Encoding: chunked body (RFC 9112 7.1), decoded into a buffer of at most MK_MAX_BODY_MB (413 as
-            soon as a chunk would pass it); a malformed size line (not hex, over 16 digits, no CRLF, a control character
+            soon as a chunk would pass it, or at more chunks than that many bytes in 64-byte ones: a chunk costs ~2 us
+            whatever it holds, minutes for a body sent a byte at a time); a malformed size line (not hex, over 16 digits, no CRLF, a control character
             in its extensions), data without its CRLF or a malformed trailer section (a line that is no header field)
             is a 400, as a malformed header section is; trailers are read and dropped. Both close the connection (the
             lingering close drains what the client still sends). None: answered, or the client left mid-body"""
             cap, buf, refuse = mk_limits.MAX_BODY_MB << 20, bytearray(), self._refuse
+            left = cap >> 6
             while True:
                 line = self.rfile.readline(self.CHUNK_LINE + 1)
                 if not line:  # (the client closed the connection mid-body)
@@ -234,6 +236,9 @@ def make_handler(srv):
                     break
                 if len(buf) + n > cap:
                     return refuse(413, f"chunked request body over the limit of {mk_limits.MAX_BODY_MB} MB (MK_MAX_BODY_MB)")
+                left -= 1
+                if left < 0:
+                    return refuse(413, f"chunked request body in more than {cap >> 6:,} chunks (MK_MAX_BODY_MB / 64 bytes)")
                 if not self._read_into(buf, n):
                     return None
                 end = self.rfile.read(2)

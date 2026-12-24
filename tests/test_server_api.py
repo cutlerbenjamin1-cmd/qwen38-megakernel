@@ -1355,6 +1355,19 @@ class ChunkedBodyTests(_HttpCase):
                             timeout=20)
             self.assertNotEqual(self._status(raw), 413, raw[:300])  # (under the limit: read whole)
 
+    def test_the_chunk_limit(self) -> None:
+        """a chunk costs the same whatever it holds: at most one for every 64 bytes of MK_MAX_BODY_MB"""
+        _, http_ = self.serve(_ScriptEngine(["ok"]))
+        most = (1 << 20) // 64
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}).encode()
+        with mock.patch.object(self.mk, "MAX_BODY_MB", 1):
+            for n, code in ((most, 200), (most + 1, 413)):  # (one-byte chunks: JSON and blanks after it)
+                raw = http_.raw(self.HEAD + b"Transfer-Encoding: chunked\r\n\r\n" + self.chunks(body.ljust(n), [1] * n),
+                                until=b"}", timeout=20)
+                self.assertEqual(self._status(raw), code, (n, raw[:300]))
+            self.assertIn(b"in more than 16,384 chunks", raw)
+            self.assertIn(b"Connection: close", raw)
+
     def test_a_client_that_leaves_mid_body(self) -> None:
         srv, http_ = self.serve(_ScriptEngine(["ok"]))
         with socket.create_connection(("127.0.0.1", http_.port), timeout=5) as s:
