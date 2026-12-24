@@ -186,8 +186,8 @@ def normalize_messages(messages, media=None, notes=None, marker=MEDIA_MARKER):
 
 # Qwen's XML tool calls: <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>.
 # A call counts only with both closing tags: one cut by max_tokens (or left open) is not a call. A <tool_call> may hold
-# several <function=NAME>...</function>, each a call: </function> and the head of the next one, of an offered function, end
-# one too. A value runs to the first </parameter> that more of the call follows (ToolCallParser._ends), so it may hold any
+# several <function=NAME>...</function>, each a call: </function> and the head of the next one, whatever its NAME, end one
+# too. A value runs to the first </parameter> that more of the call follows (ToolCallParser._ends), so it may hold any
 # other markup, <tool_call> and </parameter> included.
 TOOL_OPEN = "<tool_call>"
 VALUE_END = "</parameter>"
@@ -196,6 +196,7 @@ VALUE_END = "</parameter>"
 AFTER_VALUE = {"": ("</function>", "<parameter=", "</tool_call>", TOOL_OPEN, VALUE_END),
                "</function>": ("</tool_call>", TOOL_OPEN, "<function="), "</tool_call>": (TOOL_OPEN,),
                TOOL_OPEN: ("<function=",)}
+NEXT_HEAD = "</function><function="  # (ToolCallParser._ends: the second of these tags, right after the first)
 # the tags around a call, read a piece at a time (ToolCallParser): <tool_call>\s*<function=NAME>, <parameter=NAME>,
 # </function>\s*</tool_call>, </function>\s*<function=NAME>, NAME one or more characters up to the first > (a newline
 # first: not a tag)
@@ -374,8 +375,9 @@ class ToolCallParser:
     string, JSON (the text itself when it is not JSON); only string, the text; string and others, JSON when the whole
     value is one of the others (an object, an array, a number, true / false, null), else the text, decided at the
     value's end unless its first character already rules the others out.
-    one (parallel_tool_calls false): no call is started in the stream after a complete one. Decisions do not depend on
-    how the text is split into pieces: a tag that may still be completing waits for more text."""
+    one (parallel_tool_calls false): no call is started in the stream after a complete one. A call that follows another in
+    its <tool_call>, to a function that is not one of tools, is sent whole once it is complete. Decisions do not depend
+    on how the text is split into pieces: a tag that may still be completing waits for more text."""
 
     def __init__(self, tools, events=False, one=False):
         self.schemas = {}  # a tool's (parameter schemas, its parameters schema: the root of their $refs)
@@ -471,19 +473,24 @@ class ToolCallParser:
         self._begin(self.start, name, end, out)
         return True
 
-    def _begin(self, start, name, end, out):
-        """a call to `name` begins at start, its head ends at end"""
+    def _begin(self, start, name, end, out, hold=False):
+        """a call to `name` begins at start, its head ends at end. hold: its events go out once it is complete (it counts
+        as started then; one that never completes is text to the stream too)"""
         self.cur = c = {"start": start, "name": name, "id": "call_" + uuid.uuid4().hex[:24], "args": {}, "n": 0,
-                        "index": None, "carried": not (self.one and self.calls), "extra": []}
+                        "index": None, "carried": not (self.one and self.calls), "extra": [], "held": [] if hold else None}
         if self.events and c["carried"]:
-            c["index"], self.started = self.started, self.started + 1
-            out.append(("start", c["index"], c["id"], name))
+            c["index"] = self.started
+            self.started += not hold
+            (c["held"] if hold else out).append(("start", c["index"], c["id"], name))
         self.pos, self.state = end, "between"
 
     def _complete(self, end, out):
         """the call being read is complete, its closing tags end at end"""
         c = self.cur
         self._arg("}" if c["n"] else "{}", out)
+        if c["held"]:
+            out += c["held"]
+            self.started += 1
         self.calls.append({"id": c["id"], "type": "function", "function": {
             "name": c["name"], "arguments": json.dumps(c["args"], ensure_ascii=False)}})
         self.spans.append((c["start"], end))
@@ -522,13 +529,13 @@ class ToolCallParser:
                 self._complete(k + len("</tool_call>"), out)
                 return True
             name, end = read_head(t, k, n)
-            if name is not None and self._offered(name):
+            if name is not None:  # (to a function that was not offered: held, as one before the first call)
                 self._complete(j + 11, out)
-                self._begin(k, name, end, out)
+                self._begin(k, name, end, out, not self._offered(name))
                 return True
-            if name is None and end is None and len(t) - k < 12 and "</tool_call>".startswith(t[k:]):
+            if end is None and len(t) - k < 12 and "</tool_call>".startswith(t[k:]):
                 end = k, 0
-            if name is None and end and not final:
+            if end and not final:
                 self.pos, self.wait = j, (j, tag, end)
                 return False
             self.pos = j + 11
@@ -577,10 +584,10 @@ class ToolCallParser:
         """whether the </parameter> at hand (self.after) ends its value. True: </function></tool_call>, a <parameter=NAME>
         (any NAME: one the schema does not list is the model's own parameter, which the client can refuse; read as the
         value's text it would change the argument before it), </function> and the head of the next call in the same
-        <tool_call>, or a new <tool_call>'s head follows it (that one, also after one closing tag of this call, leaves
-        this call open: _between drops it), also with more </parameter>s before it (cur["vend"]: where the last of those
-        in a row ends). False: anything else does, they are the value's text. None: the text so far may still become one
-        of those"""
+        <tool_call> (any NAME too), or the head of a new <tool_call>, to an offered function, follows it (that one, also
+        after one closing tag of this call, leaves this call open: _between drops it), also with more </parameter>s
+        before it (cur["vend"]: where the last of those in a row ends). False: anything else does, they are the value's
+        text. None: the text so far may still become one of those"""
         t, (tag, start, j) = self.text, self.after
         while tag in AFTER_VALUE:
             j = SPACE_RE.match(t, j).end()
@@ -590,7 +597,8 @@ class ToolCallParser:
                 return None if len(t) - j < 12 and any(x.startswith(t[j:]) for x in AFTER_VALUE[tag]) else False
             if tag == "</function>" and new == "</tool_call>":
                 return True
-            tag, start = new, j + len(new)
+            # (NEXT_HEAD: a <function= in the same <tool_call>)
+            tag, start = NEXT_HEAD if tag == "</function>" and new == "<function=" else new, j + len(new)
             j = start
             if new == VALUE_END:
                 tag, self.cur["vend"] = "", start
@@ -600,7 +608,7 @@ class ToolCallParser:
             return None
         if e.group() != ">" or e.start() == start:
             return False
-        return tag == "<parameter=" or self._offered(t[start:e.start()].strip())
+        return tag in ("<parameter=", NEXT_HEAD) or self._offered(t[start:e.start()].strip())
 
     def _value(self, final, out):
         t, c = self.text, self.cur
@@ -668,14 +676,15 @@ class ToolCallParser:
         c["args"][c["key"]] = val
 
     def _arg(self, frag, out):
-        if self.cur["index"] is not None:
-            out.append(("args", self.cur["index"], frag))
+        c = self.cur
+        if c["index"] is not None:
+            (out if c["held"] is None else c["held"]).append(("args", c["index"], frag))
 
     def _drop(self):
         """the call being read is not a call: a new <tool_call> before its closing tags, or (returns False: the end)
         left open at the end of the text, whose unclosed value or tag may hold anything (no call is looked for in it)"""
         self.broken += self.cur["carried"]
-        if self.cur["index"] is not None:
+        if self.cur["index"] is not None and self.cur["held"] is None:
             self.open.append(self.cur["start"])
         if not self.text.startswith(TOOL_OPEN, self.cur["start"]):
             self.loose.append(self.cur["start"])
@@ -724,8 +733,8 @@ def closing_calls(text, tools):
 
 def own_tags(call):
     """the parameters of a complete call whose text holds tags that may be the call's own, not the value's (OWN_TAGS_RE: a
-    <function=NAME> right after a </parameter>, or of a function that is not offered). A value read as JSON is left out:
-    the tags are inside one of its strings"""
+    <function= right after a </parameter>, or after a </function> that no </parameter> comes before). A value read as
+    JSON is left out: the tags are inside one of its strings"""
     args = call["function"]["arguments"]
     if VALUE_END not in args and "</function>" not in args:
         return []

@@ -708,9 +708,10 @@ Tool calls are parsed as the model writes them:
   answer that there is no such tool. Any other `<tool_call>` before that, one quoted in prose or a call to another
   function left open, is `content` like the text around it. A stream holds a call to another function back until its
   closing tags, a new `<tool_call>` or the reply's end decides which it is.
-- A `<tool_call>` may hold several `<function=NAME>`...`</function>`: each is a call of its own. A call is complete at
-  `</function>` and `</tool_call>`, or at `</function>` and the `<function=NAME>` of an offered function, the next call's
-  (whitespace allowed between).
+- A `<tool_call>` may hold several `<function=NAME>`...`</function>`: each is a call of its own, to an offered function or
+  not. A call is complete at `</function>` and `</tool_call>`, or at `</function>` and the next call's `<function=NAME>`
+  (whitespace allowed between). A stream holds such a next call back until it is complete when its function was not
+  offered.
 - A parameter's value ends at a `</parameter>` that more of its call follows: the end of the call, or any
   `<parameter=NAME>`, whitespace allowed between. NAME need not be in the function's schema: a parameter the model makes
   up is an argument of its own, which the client can refuse, and the one before it stays as written. Any other
