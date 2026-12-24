@@ -677,8 +677,10 @@ a free slot) sends nothing until its prompt starts.
 Tool calls are parsed as the model writes them:
 
 - The calls start at the first `<tool_call>` whose `<function=NAME>` names an offered function (whitespace allowed
-  between). Any other `<tool_call>` before that, one quoted in prose or a call to a function that was not offered, is
-  `content` like the text around it.
+  between), or any other function when the call is complete, with both closing tags: the client gets the call and can
+  answer that there is no such tool. Any other `<tool_call>` before that, one quoted in prose or a call to another
+  function left open, is `content` like the text around it. A stream holds a call to another function back until its
+  closing tags, a new `<tool_call>` or the reply's end decides which it is.
 - A parameter's value ends at a `</parameter>` that more of its call follows: both closing tags (`</function>`,
   `</tool_call>`), or `<parameter=NAME>` with a NAME of the function's schema (any NAME when the schema lists no
   parameters or may take others: `additionalProperties`, `patternProperties`, `$ref`, `allOf`, `anyOf`, `oneOf`),

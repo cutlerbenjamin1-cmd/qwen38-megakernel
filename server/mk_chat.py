@@ -381,6 +381,7 @@ class ToolCallParser:
         self.end = 0  # where the last complete call ends in text
         self.started = 0  # calls started in the stream
         self.open = []  # where the calls started in the stream that did not complete begin
+        self.left = None  # where the first <tool_call> is that left the call before it open
         # calls the reply would carry that were started (their function name read) and never completed: left open at
         # the end, or a new <tool_call> before their closing tags
         self.broken = 0
@@ -473,6 +474,7 @@ class ToolCallParser:
         self.wait = None
         if tag == TOOL_OPEN:  # (a new call before this one's closing tags: this one was left open)
             self._drop()
+            self.left = j if self.left is None else self.left
             self.pos, self.state = j, "seek"
             return True
         if tag == "</function>":  # (</function>, blanks, </tool_call>: the call's end)
@@ -890,9 +892,10 @@ class StopMatcher:
 
 
 class OutputParser:
-    """Splits the generated text into reasoning (before </think>), content and tool calls (ToolCallParser, from the first
-    <tool_call> whose <function=NAME> names one of tools: any other <tool_call> is text). calls: the tool calls' stream
-    events too, as ("tool_call", delta) with delta in the shape of an OpenAI stream's delta.tool_calls[] entry; one:
+    """Splits the generated text into reasoning (before </think>), content and tool calls (ToolCallParser). The calls start
+    at the first <tool_call> whose <function=NAME> names one of tools, or any function when the call is complete (the
+    client answers that there is no such tool); any other <tool_call> is text. calls: the tool calls' stream events too,
+    as ("tool_call", delta) with delta in the shape of an OpenAI stream's delta.tool_calls[] entry; one:
     parallel_tool_calls false. inline (reasoning_format): "only" (none): the thinking block stays in the content as
     generated, with the <think> the prompt opened it with; "both" (deepseek-legacy): there and as reasoning. A call inside
     the thinking is reasoning text; only when the model ends the reply there, right after a complete call (closing_call),
@@ -906,6 +909,9 @@ class OutputParser:
         self.buf = ""
         self.blank = []  # (the pieces of) the whitespace after the content so far, held until text follows it
         self.head = None  # in mode "head", at a <tool_call>: how far its call's head was read (read_head)
+        # in mode "head", at the head of a call to a function that is not one of tools: the parser that looks for its
+        # closing tags, how much of buf it has
+        self.trial = None
         self.tool_sep = ""  # the whitespace between the content and the first tool call
         self.content_seen = False
         self.thought = []  # (with tools) the pieces of the reasoning so far, for closing_call
@@ -967,17 +973,32 @@ class OutputParser:
                 self.mode, self.head = "head", (len(TOOL_OPEN), 0)
                 continue
             if self.mode == "head":
-                name, more = read_head(self.buf, *self.head)
-                if name is None and more and not final:
-                    self.head = more
-                    break
+                if self.trial is None:
+                    name, more = read_head(self.buf, *self.head)
+                    if name is None and more and not final:
+                        self.head = more
+                        break
+                    # (a head the reply's end cuts: ToolCallParser returns it as it returns a call cut later)
+                    call = name in self.tc.schemas if name is not None else bool(more)
+                    if name is not None and not call:
+                        self.trial = ToolCallParser(self.tools), 0
+                        continue
+                    text = len(TOOL_OPEN)  # (not a call: the tag is text)
+                else:
+                    call, text = self._held_call(final)
+                    if call is None:
+                        break
+                    self.trial = None
                 blank, self.blank = "".join(self.blank), []
-                # (a head the reply's end cuts: ToolCallParser returns it as it returns a call cut later)
-                if (name in self.tc.schemas) if name is not None else more:
+                if call:
                     self.tool_sep, self.mode = blank, "tools"
-                else:  # (the tag is text)
-                    out.append(("content", blank + TOOL_OPEN))
-                    self.buf, self.mode = self.buf[len(TOOL_OPEN):], "content"
+                    continue
+                self.mode, t, self.buf = "content", self.buf[:text], self.buf[text:]
+                # (blanks before the next <tool_call> wait as those after any content; at the reply's end all of it goes out)
+                body = t.rstrip() if self.buf else t
+                out.append(("content", blank + body))
+                if len(body) < len(t):
+                    self.blank.append(t[len(body):])
                 continue
             # tools: everything from the first tool call
             for ev in self.tc.feed(self.buf, final):
@@ -991,6 +1012,20 @@ class OutputParser:
         out = [(k, t) for k, t in out if t]
         self.content_seen = self.content_seen or any(k == "content" for k, _ in out)
         return out
+
+    def _held_call(self, final):
+        """the call at the start of buf, to a function that is not one of tools, once it is decided: (True, 0) when it has
+        both closing tags, (False, n) when it was left open and its n characters are text, up to a new <tool_call> or the
+        reply's end; (None, 0) before that. No call is looked for in the text of one left open: its unclosed value may
+        hold anything"""
+        p, seen = self.trial
+        p.feed(self.buf[seen:], final)
+        self.trial = p, len(self.buf)
+        if p.spans and p.spans[0][0] == 0:
+            return True, 0
+        if p.left is not None or final:
+            return False, len(self.buf) if p.left is None else p.left
+        return None, 0
 
     def _think(self, out, text, end):
         """reasoning text (end: up to its </think>)"""

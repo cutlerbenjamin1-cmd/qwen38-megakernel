@@ -202,10 +202,11 @@ class ToolCallParserTests(unittest.TestCase):
         return "".join(t for k, t in evs if k == "content") + p.unparsed(streamed=True), p
 
     def test_a_quoted_tag_is_text(self) -> None:
-        # (only the head of a call to an offered function starts the calls: prose about the format stays whole and streams)
+        # (a tag without the head of a call, or with one that a new <tool_call> or the reply's end leaves open: prose about
+        # the format stays whole)
         for quoted in ("`<tool_call>`", "<tool_call>", "<tool_call>\n<function>", "<tool_call>\n\n<func", "<tool_call>\n<function=>",
-                       "<tool_call> <function=NAME>\n</function>\n</tool_call>", _call("other", path="p"), "<tool_call><tool_call>",
-                       "<tool_call>\n<function=wri\nte>", "<tool_call><function=<tool_call>"):
+                       "<tool_call><tool_call>", "<tool_call>\n<function=wri\nte>", "<tool_call><function=<tool_call>",
+                       "`<tool_call> <function=NAME>`", "<tool_call>\n<function=a> \n <tool_call>\n<function=b>\n</function>"):
             prose = f"Calls start with {quoted} in this format.\n\nNow I write."
             for text, n in ((prose, 0), (prose + "\n\n" + _call("write", path="p"), 1)):
                 for pieces in [[text]] + [_pieces(text, k) for k in range(1, 9)] + [[text[:i], text[i:]] for i in range(len(text))]:
@@ -219,6 +220,52 @@ class ToolCallParserTests(unittest.TestCase):
         for tail in ("<tool_call>", "<tool_call>\n", "<tool_call>\n<function=wri"):
             for pieces in (["Ok.\n\n" + tail], _pieces("Ok.\n\n" + tail, 1)):
                 self.assertEqual(self._out(pieces)[0], "Ok.\n\n" + tail)
+
+    def _every_way(self, text, tools=WRITE):
+        """(content, calls as (name, arguments), dropped text, calls left open) of text through OutputParser: the same not
+        streamed, in pieces of 1 to 8 characters and in two cut anywhere, streamed or not"""
+        want = None
+        for pieces in [[text]] + [_pieces(text, n) for n in range(1, 9)] + [[text[:i], text[i:]] for i in range(1, len(text))]:
+            for stream in (False, True):
+                p = self.mk.OutputParser(False, tools, calls=stream)
+                evs = [ev for piece in pieces for ev in p.feed(piece)] + p.feed("", final=True)
+                content = "".join(t for k, t in evs if k == "content") + p.unparsed(streamed=stream)
+                calls = [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in p.calls]
+                got = content, calls, p.stray(), p.broken
+                want = want or got
+                self.assertEqual(got, want, (pieces, stream))
+                if stream:
+                    sent, _ = _accumulate([t for k, t in evs if k == "tool_call"])
+                    self.assertEqual([c["function"] for c in sent], [c["function"] for c in p.calls], (pieces, evs))
+        return want
+
+    def test_a_complete_call_to_a_function_not_offered_is_a_call(self) -> None:
+        # (the client answers that there is no such tool, and the model corrects itself; as text the reply would end there)
+        other, args = _call("other", path="p", n=1), {"path": "p", "n": 1}
+        for text, want in ((other, ("", [("other", args)], [], 0)),
+                           ("I look.\n\n" + other, ("I look.", [("other", args)], [], 0)),
+                           ("<tool_call><function=other></function></tool_call>", ("", [("other", {})], [], 0)),
+                           (other + "\n" + _call("write", path="q") + "\n" + _call("more"), (
+                               "", [("other", args), ("write", {"path": "q"}), ("more", {})], [], 0)),
+                           (_call("write", path="q") + "\n" + other, ("", [("write", {"path": "q"}), ("other", args)], [], 0)),
+                           (other + "\ndone", ("", [("other", args)], ["done"], 0)),
+                           # (one left open before it, or a quoted tag, is text; its blanks go as those before any call)
+                           ("A <tool_call>\n<function=x>\n" + other, ("A <tool_call>\n<function=x>", [("other", args)], [], 0)),
+                           ("The `<tool_call>` tag. \n" + other, ("The `<tool_call>` tag.", [("other", args)], [], 0)),
+                           ("A <tool_call><function=x> b\n" + _call("write", path="q"), (
+                               "A <tool_call><function=x> b", [("write", {"path": "q"})], [], 0))):
+            self.assertEqual(self._every_way(text), want, text)
+        # it counts once both closing tags are there: cut anywhere before, all of it is text
+        for lead in ("", "I look.\n\n"):
+            for n in range(len("<tool_call>"), len(other)):
+                self.assertEqual(self._every_way(lead + other[:n]), (lead + other[:n], [], [], 0), n)
+        # an unclosed value may hold anything: no call is looked for in it
+        text = "<tool_call>\n<function=other>\n<parameter=doc>\nlike <tool_call><function=write></function></tool_call>\n"
+        self.assertEqual(self._every_way(text), (text, [], [], 0))
+        # text of the reply goes out as it comes, the undecided call when it is decided
+        p = self.mk.OutputParser(False, WRITE, calls=True)
+        self.assertEqual("".join(t for piece in _pieces("I look.\n" + other[:-1]) for _, t in p.feed(piece)), "I look.")
+        self.assertEqual([t["function"] for _, t in p.feed(">")][0], {"name": "other", "arguments": ""})
 
     def test_a_tag_still_completing_is_read_once(self) -> None:
         # (degenerate output: a name or a blank run that does not end. Each piece reads only its new text, so such a
@@ -243,6 +290,7 @@ class ToolCallParserTests(unittest.TestCase):
                      "<tool_call>\n<function=write>\n<parameter=content>\n</parameter>" + "\n" * n,
                      "<tool_call>\n<function=write>\n<parameter=content>\n</parameter><parameter=" + "y" * n,
                      "<tool_call>\n<function=write>\n<parameter=content>\n" + "</parameter>" * (n // 12),
+                     "<tool_call><function=other><parameter=content>" + "v" * n, "<tool_call><function=o>" * (n // 23),
                      "x" + "<tool_call>" * (n // 11), "x" + "\n" * (8 * n)):  # (blanks after the content wait for more text)
             self.assertLess(took(text), (4 * value + 0.05) * max(1, len(text) // n), text[:40])
 
@@ -379,6 +427,38 @@ class ToolCallStreamTests(_HttpCase):
         self.assertEqual((finish, content), ("tool_calls", ""))
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"content": doc})
         self.assertEqual(calls[0]["function"], whole["message"]["tool_calls"][0]["function"])
+
+    def test_a_call_to_a_function_not_offered_reaches_the_client(self) -> None:
+        """on each API, streamed or not: a tool call by its name, finish as for any other; cut or left open, its text"""
+        call, params = _call("other", path="p"), WRITE[0]["function"]["parameters"]
+        user = [{"role": "user", "content": "go"}]
+        for text, n, finish in (("I look.\n\n" + call, 900, "tool_calls"), ("I look.\n\n" + call[:-3], 900, "stop"),
+                                ("I look.\n\n" + call, 20, "length")):
+            pieces = _pieces(text)
+            shown = "I look." if finish == "tool_calls" else "".join(pieces[:n])
+            whole, _, tcs, content, end = self._openai(pieces, {"max_tokens": n})
+            sent = [c["function"] for c in _accumulate(tcs)[0]]
+            self.assertEqual((end, whole["finish_reason"], content, whole["message"]["content"]), (finish, finish, shown, shown))
+            self.assertEqual(sent, [c["function"] for c in whole["message"].get("tool_calls") or []])
+            self.assertEqual(sent, [{"name": "other", "arguments": '{"path": "p"}'}] if finish == "tool_calls" else [])
+            _, http_ = self.serve(_ScriptEngine(pieces))
+            anth = {"max_tokens": n, "messages": user, "tools": [{"name": "write", "input_schema": params}]}
+            resp = {"max_output_tokens": n, "input": "go", "tools": [{"type": "function", "name": "write", "parameters": params}]}
+            o = json.loads(_post(http_.port, "/v1/messages", anth)[1])
+            self.assertEqual([(b["type"], b.get("text"), b.get("name"), b.get("input")) for b in o["content"]],
+                             [("text", shown, None, None)] + [("tool_use", None, "other", {"path": "p"})] * len(sent))
+            self.assertEqual(o["stop_reason"], {"tool_calls": "tool_use", "stop": "end_turn", "length": "max_tokens"}[finish])
+            ev = [json.loads(ln[6:]) for ln in _post(http_.port, "/v1/messages", {**anth, "stream": True})[1].decode().split("\n")
+                  if ln.startswith("data: ")]
+            self.assertEqual([(e["content_block"]["type"], e["content_block"].get("name")) for e in ev
+                              if e["type"] == "content_block_start"], [("text", None)] + [("tool_use", "other")] * len(sent))
+            self.assertEqual("".join(e["delta"].get("text", "") for e in ev if e["type"] == "content_block_delta"), shown)
+            last = [json.loads(ln[6:]) for ln in _post(http_.port, "/v1/responses", {**resp, "stream": True})[1].decode().split("\n")
+                    if ln.startswith("data: ")][-1]["response"]
+            for o in (json.loads(_post(http_.port, "/v1/responses", resp)[1]), last):
+                self.assertEqual([(i["type"], i.get("name"), i.get("arguments")) for i in o["output"]],
+                                 [("message", None, None)] + [("function_call", "other", '{"path": "p"}')] * len(sent))
+                self.assertEqual(o["output"][0]["content"][0]["text"], shown)
 
     def test_text_after_a_call_is_dropped_and_logged(self) -> None:
         # (Qwen's template tells the model not to write after a call; when it does, the reply carries the calls only)
