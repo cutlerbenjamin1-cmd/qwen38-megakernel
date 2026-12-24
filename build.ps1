@@ -117,14 +117,16 @@ if (& $want "engine") {
     $nvBase = @("-O3", "-std=c++17") + $nvArch + @("-Xptxas", "-dlcm=cg", "-Xptxas", "-v", "-Xcompiler", $hostFlags) + $trim +
               @("-Xcudafe", "--diag_suppress=177", "-Xcudafe", "--diag_suppress=550") +
               ($MkFlags -split "\s+" | Where-Object { $_ }) + $llInc
-    # an object is rebuilt unless it is newer than its sources (the Makefile's lists) and was built with these flags: a
-    # change on the host side does not redo the device TU's 20-minute compile
+    # an object is rebuilt unless it is newer than its sources (the Makefile's lists) and was built with these flags by this
+    # nvcc: a change on the host side does not redo the device TU's 20-minute compile
+    $nvVersion = & $nvcc --version | Select-Object -Last 1
     function Build-Cu([string] $src, [string[]] $deps, [string] $log) {
         $name = [IO.Path]::GetFileNameWithoutExtension($src)
         $obj, $stamp = "build_win\$name.obj", "build_win\$name.flags"
         $nv = $nvBase + @("-c", $src, "-o", $obj)
+        $built = ($nv -join " ") + " | " + $nvVersion
         $newest = (Get-Item (@($src) + $deps) | Measure-Object -Property LastWriteTime -Maximum).Maximum
-        $fresh = (Test-Path $obj) -and (Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq ($nv -join " ")) -and
+        $fresh = (Test-Path $obj) -and (Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq $built) -and
                  ((Get-Item $obj).LastWriteTime -gt $newest)
         if ($fresh) {
             Write-Host "$name.obj is up to date"
@@ -133,7 +135,7 @@ if (& $want "engine") {
         Remove-Item $stamp -ErrorAction SilentlyContinue
         $t0 = Get-Date
         Run $nvcc $nv $log
-        Set-Content -Encoding ascii $stamp ($nv -join " ")
+        Set-Content -Encoding ascii $stamp $built
         Write-Host ("$src compiled in {0:n0} s" -f ((Get-Date) - $t0).TotalSeconds)
     }
     # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log (as with make)

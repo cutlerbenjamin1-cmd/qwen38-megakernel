@@ -49,8 +49,10 @@ fi
 
 # the GPU code the build holds (Makefile ARCH: the first GPU's, unless given)
 CUOBJDUMP="$(dirname "$NVCC")/cuobjdump"
-ARCHS="$("$CUOBJDUMP" --list-elf libqwen38mk.so | grep -oE 'sm_[0-9]+[a-z]?' | sort -u | paste -sd- - || true)"
+archs() { "$CUOBJDUMP" --list-elf "$1" | grep -oE 'sm_[0-9]+[a-z]?' | sort -u | paste -sd- - || true; }
+ARCHS="$(archs libqwen38mk.so)"
 [ -n "$ARCHS" ] || { echo "no GPU code found in libqwen38mk.so (cuobjdump --list-elf)" >&2; exit 1; }
+[ "$(archs qwen38_mk)" = "$ARCHS" ] || { echo "qwen38_mk is built for '$(archs qwen38_mk)', libqwen38mk.so for '$ARCHS': run make again" >&2; exit 1; }
 # machine code only (make RELEASE=1): the default build's PTX copy of the device code, never compiled for a GPU the
 # engine accepts, adds 63 MB and names this tree's files inside the compressed fatbinary
 for f in qwen38_mk libqwen38mk.so; do
@@ -72,8 +74,9 @@ for l in libllama libggml libggml-base libggml-cpu libmtmd; do
     [ -n "$f" ] || { echo "missing $LLAMA/build/bin/$l.so.N" >&2; exit 1; }
     cp -L "$f" "$STAGE/"; LIBS+=("$(basename "$f")")
 done
-for f in "${ELF_ROOT[@]}" "${LIBS[@]}"; do patchelf --set-rpath '$ORIGIN' "$STAGE/$f"; done
-for f in "${ELF_TOOLS[@]}"; do patchelf --set-rpath '$ORIGIN/..' "$STAGE/$f"; done
+# (an RPATH, not a RUNPATH: an LD_LIBRARY_PATH with another llama.cpp does not replace the package's libraries)
+for f in "${ELF_ROOT[@]}" "${LIBS[@]}"; do patchelf --force-rpath --set-rpath '$ORIGIN' "$STAGE/$f"; done
+for f in "${ELF_TOOLS[@]}"; do patchelf --force-rpath --set-rpath '$ORIGIN/..' "$STAGE/$f"; done
 
 cp server/*.py "$STAGE/server/"
 cp scripts/serve.sh scripts/exactness.py "${L2[@]}" "$STAGE/scripts/"

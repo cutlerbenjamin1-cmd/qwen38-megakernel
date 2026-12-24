@@ -80,13 +80,14 @@ tools/vit_check: vision/vit_check.cpp vision/vit_cpu.o
 tools/vision_ref: tools/vision_ref.cpp logit_stats.h
 	g++ -O2 -std=c++17 -pthread $(VISION_INC) $< $(VISION_LIBS) -o $@
 
-# the engine's compile flags, rewritten only when they change: another MKFLAGS or ARCH rebuilds the engine's objects
+# the engine's compile flags and nvcc's version, rewritten only when they change: another MKFLAGS, ARCH or toolkit
+# rebuilds the engine's objects
 build/nvflags: FORCE
 	@mkdir -p build
 	@v=$$($(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\),.*/\1 \2/p'); set -- $$v; \
 		[ $$# != 2 ] || [ $$1 -gt 13 ] || { [ $$1 = 13 ] && [ $$2 -ge 2 ]; } || \
 		echo "warning: $(NVCC) is CUDA $$1.$$2; the engine is built and tested with CUDA 13.2 (docs/BUILDING.md)" >&2
-	@echo '$(NVCC) $(NVFLAGS)' > $@.tmp
+	@{ echo '$(NVCC) $(NVFLAGS)'; $(NVCC) --version 2>/dev/null | tail -n1; } > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log
@@ -152,7 +153,7 @@ bench/wv_ref.cuh: FORCE
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 bench/wvgemm_bench: bench/wvgemm_bench.cu bench/wv_ref.cuh wv_host.cuh
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -DWV_TILEMAJ=2 -DWV_PF=0 -DWV_Q6FM=4 -DWV_Q6HP=1 $< -o $@
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -lineinfo -DWV_TILEMAJ=2 -DWV_PF=0 -DWV_Q6FM=4 -DWV_Q6HP=1 $< -o $@
 
 # kvattn_bench with both of its cuts the working tree's (its A/B use is by hand: the top of the file)
 build/kvattn/kvattn_new.inc: FORCE
