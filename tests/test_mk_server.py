@@ -2127,6 +2127,44 @@ class ChatTemplateOptionTests(_HttpCase):
         self.assertEqual(status, 400, o)
         self.assertIn("chat template: TypeError", o["error"]["message"])
 
+    def test_preserve_thinking_and_a_null_effort(self) -> None:
+        """preserve_thinking is true, false or null (another value: a 400, a startup error), and a null of it or of
+        reasoning_effort is the key left out: the earlier turns' thinking stays, the effort is the default under it"""
+        srv, http_ = self._server(self.UNSLOTH)
+        turns = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b", "reasoning_content": "earlier"},
+                 {"role": "user", "content": "c"}]
+        anth = [turns[0], {"role": "assistant", "content": [{"type": "thinking", "thinking": "earlier", "signature": ""},
+                                                            {"type": "text", "text": "b"}]}, turns[2]]
+        for v in ("false", "true", 0, 1, 0.5, [], {}):
+            kw = {"chat_template_kwargs": {"preserve_thinking": v}}
+            for path, body in (("/v1/chat/completions", {"messages": turns, **kw}), ("/apply-template", {"messages": turns, **kw}),
+                               ("/v1/chat/completions/input_tokens", {"messages": turns, **kw}),
+                               ("/v1/messages", {"max_tokens": 5, "messages": anth, **kw}), ("/v1/responses", {"input": "hi", **kw})):
+                status, o = self._post(http_, path, body)
+                self.assertEqual(status, 400, (path, v, o))
+                self.assertIn("chat_template_kwargs.preserve_thinking must be true, false or null, not a", o["error"]["message"])
+
+        def prompt(**body):
+            status, o = self._post(http_, "/apply-template", {"messages": turns, **body})
+            self.assertEqual(status, 200, o)
+            return o["prompt"]
+        absent = prompt()
+        self.assertIn("<think>\nearlier\n</think>", absent)
+        self.assertNotIn("earlier", prompt(chat_template_kwargs={"preserve_thinking": False}))
+        for kw in ({"preserve_thinking": None}, {"reasoning_effort": None}, {"preserve_thinking": None, "reasoning_effort": None,
+                                                                             "enable_thinking": None}, {"preserve_thinking": True}):
+            self.assertEqual(prompt(chat_template_kwargs=kw), absent, kw)
+        self.assertEqual(prompt(chat_template_kwargs={"reasoning_effort": None}, reasoning_effort="low"), prompt(reasoning_effort="low"))
+        srv.args.chat_template_kwargs = {"preserve_thinking": False, "reasoning_effort": "low"}  # (--chat-template-kwargs)
+        self.assertEqual(prompt(chat_template_kwargs={"preserve_thinking": None, "reasoning_effort": None}), prompt())
+        for v in ('"false"', "0"):
+            code, err, _ = self._main("--chat-template-kwargs", '{"preserve_thinking": %s}' % v)
+            self.assertEqual(code, 2, v)
+            self.assertIn("--chat-template-kwargs: preserve_thinking must be true, false or null, not a", err)
+        with mock.patch.object(self.mk, "log") as log:
+            self.assertEqual(self._main("--chat-template-kwargs", '{"preserve_thinking": null, "reasoning_effort": null}')[0], None)
+        self.assertIn(mock.call("chat template kwargs: {} (under each request's)"), log.call_args_list)
+
     def test_enable_thinking_is_true_false_or_null(self) -> None:
         """chat_template_kwargs' enable_thinking of another type ("false", 0, ...: Qwen3.8's template would think without
         the effort's instruction) is a 400 naming the field on every route that renders, and in --chat-template-kwargs /

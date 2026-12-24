@@ -36,25 +36,28 @@ def text_bytes(text):
 
 
 def thinking_flag_error(kw):
-    """what is wrong with chat_template_kwargs' enable_thinking (a request's, or --chat-template-kwargs'), else None.
-    true and false are taken, and null, which the server reads as the key left out (drop_null_thinking; llama-server
-    v1.0.0 refuses a string). Any other value would reach the template, where it fails both of Qwen3.8's tests
-    `enable_thinking is true` and `is false`: thinking on without the reasoning effort's instruction, a prompt no
-    boolean renders."""
-    v = kw.get("enable_thinking")
-    if v is None or isinstance(v, bool):
-        return None
-    kind = ("a string" if isinstance(v, str) else "a number" if isinstance(v, (int, float)) else
-            "an array" if isinstance(v, list) else "an object")
-    return f"enable_thinking must be true, false or null, not {kind}"
+    """what is wrong with chat_template_kwargs' enable_thinking or preserve_thinking (a request's, or
+    --chat-template-kwargs'), else None. true and false are taken, and null, which the server reads as the key left out
+    (drop_null_thinking; llama-server v1.0.0 refuses a string enable_thinking). Any other value would reach the template,
+    where it fails Qwen3.8's tests `is true` and `is false`: an enable_thinking then turns thinking on without the
+    reasoning effort's instruction, a prompt no boolean renders, and a preserve_thinking drops the earlier turns' thinking."""
+    for key in ("enable_thinking", "preserve_thinking"):
+        v = kw.get(key)
+        if v is not None and not isinstance(v, bool):
+            kind = ("a string" if isinstance(v, str) else "a number" if isinstance(v, (int, float)) else
+                    "an array" if isinstance(v, list) else "an object")
+            return f"{key} must be true, false or null, not {kind}"
+    return None
 
 
 def drop_null_thinking(kw):
-    """kw (a chat_template_kwargs dict, changed in place) without an enable_thinking of null: null is the key left out,
-    so the defaults under it decide (--chat-template-kwargs, reasoning_effort none, a soft switch, Anthropic's thinking)
-    and the template never reads null as thinking on without its effort line"""
-    if "enable_thinking" in kw and kw["enable_thinking"] is None:
-        del kw["enable_thinking"]
+    """kw (a chat_template_kwargs dict, changed in place) without the template's keys of null: null is the key left out,
+    so the defaults under it decide (--chat-template-kwargs, and for thinking reasoning_effort none, a soft switch,
+    Anthropic's thinking) and the template never sees a null, which it reads as thinking on without its effort line, as
+    earlier thinking dropped, or as an effort it does not know"""
+    for key in TEMPLATE_KWARGS:
+        if key in kw and kw[key] is None:
+            del kw[key]
     return kw
 
 
