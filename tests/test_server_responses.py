@@ -265,6 +265,11 @@ class RequestMappingTests(unittest.TestCase):
             self.assertIsNone(mk.reasoning_open(bad["encrypted_content"], budget))
             self.assertLessEqual(budget[0], (1 << 20) - (6 << 17))
 
+    def test_the_reasoning_budget_does_not_follow_a_gguf_past_a_real_one(self) -> None:
+        f = self.mk.reasoning_max_bytes
+        self.assertEqual((f(262144, 256, 32768), f(None, None, 32768), f(4096, 12, 32768)), (262144 * 256, 32768 * 256, 32768 * 12))
+        self.assertEqual((f(1 << 40, 1 << 50, 32768), f(1 << 20, 1 << 10, 8)), (1 << 30, 1 << 30))
+
     def test_gguf_text_limits(self) -> None:
         mk = self.mk
 

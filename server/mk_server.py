@@ -119,6 +119,13 @@ def gguf_text_limits(path):
     return (ctxs.get(f"{arch}.context_length") if arch else None), longest
 
 
+def reasoning_max_bytes(n_train, longest, ctx):
+    """what all of a request's encrypted_content may inflate to: the model's full context x its longest token
+    (gguf_text_limits), neither taken past what a real one has (the engine's own context limit, 1 KiB a token), as both
+    are the GGUF's word and a request alone is held to nothing else"""
+    return max(min(n_train or 0, 1 << 20), ctx) * min(longest or 256, 1 << 10)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-m", "--model", required=True)
@@ -366,7 +373,7 @@ def main():
     mk_limits.MAX_IMAGES = env_int("MK_MAX_IMAGES", mk_limits.MAX_IMAGES)
     mk_limits.MAX_VIDEO_FRAMES = env_int("MK_MAX_VIDEO_FRAMES", mk_limits.MAX_VIDEO_FRAMES)
     n_train, longest = gguf_text_limits(args.model)
-    mk_limits.REASONING_MAX_BYTES = max(n_train or 0, args.ctx) * (longest or 256)
+    mk_limits.REASONING_MAX_BYTES = reasoning_max_bytes(n_train, longest, args.ctx)
     if args.mmproj:  # (the vision library checks images against it; the video decoder, frames)
         mk_limits.IMAGE_MAX_PIXELS = env_int("MK_IMAGE_MAX_PIXELS", mk_limits.IMAGE_MAX_PIXELS)
     if args.exact_reuse:
