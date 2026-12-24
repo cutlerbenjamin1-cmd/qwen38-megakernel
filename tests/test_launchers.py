@@ -21,7 +21,7 @@ print("STUB " + json.dumps({"argv": sys.argv, "env": {k: v for k, v in os.enviro
 
 # serve.bat's lines that set or test what the server gets (the validity checks, the interpreter's PATH search, the
 # banner and the console log left out), as ServeBatTests last ran them on Windows: a change here needs that run again
-BAT_VARS = ("PORT", "CTX", "MK_MODEL", "MK_HOST", "MK_DRAFT", "MK_KV", "MK_KV_WIN", "MK_PF_CAP", "MK_DRAFT_Q4", "KVF", "PFA",
+BAT_VARS = ("PORT", "CTX", "MK_MODEL", "MK_HOST", "MK_DRAFT", "MK_KV", "MK_KV_WIN", "MK_PF_CAP", "MK_DRAFT_Q4", "KVF", "KVW", "PFA",
             "XR", "MK_EXACT_REUSE", "MK_MMPROJ", "VA", "CT", "SA")
 BAT_BANNER = ("DQ", "KVT", "KVS", "PFC", "XS", "VS", "CTS")
 BAT_CONFIG = [
@@ -40,7 +40,10 @@ BAT_CONFIG = [
     'if not defined MK_KV_WIN set "MK_KV_WIN=2048"',
     'set "KVF=1"',
     'set "PFA="',
-    'if defined MK_KV if defined MK_KV_WIN if not "%MK_KV_WIN%"=="0" if not "%MK_EXACT_REUSE%"=="0" set "PFA=1"',
+    'set "KVW="',
+    'if defined MK_KV_WIN for /f "tokens=* delims=0+ " %%A in ("%MK_KV_WIN%") do set "KVW=%%A"',
+    'if defined KVW if "%KVW:~0,1%"=="-" set "KVW="',
+    'if defined MK_KV if defined KVW if not "%MK_EXACT_REUSE%"=="0" set "PFA=1"',
     'if %CTX% GTR 240000 if not defined KVF if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=512"',
     'if %CTX% GTR 240000 if not defined KVF if not defined MK_DRAFT_Q4 set "MK_DRAFT_Q4=0"',
     'if %CTX% GTR 96000 if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=1024"',
@@ -123,6 +126,12 @@ class Launcher:
         """the value after flag name in argv, None without it"""
         return argv[argv.index(name) + 1] if name in argv else None
 
+    def check_windows(self):
+        """the launcher leaves the chunk to the engine exactly when the engine opens a window (loader.cu: a number above 0)"""
+        for win, cap in (("2048", None), ("02048", None), ("+640", None), ("0", "1024"), ("00", "1024"), ("-1", "1024")):
+            env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN=win)[1]
+            self.assertEqual((env["MK_KV_WIN"], env.get("MK_PF_CAP")), (win, cap))
+
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "serve.sh: bash (Linux / WSL2 / macOS)")
 class ServeShTests(Launcher, unittest.TestCase):
@@ -170,6 +179,9 @@ class ServeShTests(Launcher, unittest.TestCase):
         self.assertEqual(env.get("MK_PF_CAP"), "1024")
         env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_PF_CAP="1024")[1]
         self.assertEqual(env.get("MK_PF_CAP"), "1024")
+
+    def test_a_window_is_a_number_above_0(self) -> None:
+        self.check_windows()
 
     def test_exact_reuse(self) -> None:
         self.assertNotIn("--exact-reuse", self.start(MK_EXACT_REUSE="0")[0])
@@ -272,6 +284,17 @@ class ServeBatTests(Launcher, unittest.TestCase):
         self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_PF_CAP="1024"))
         env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN="2048")[1]
         self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="2048"))
+
+    def test_a_window_is_a_number_above_0(self) -> None:
+        self.check_windows()
+
+    def test_a_quote_in_a_compared_setting_is_refused(self) -> None:
+        for name in ("MK_KV_WIN", "MK_EXACT_REUSE", "MK_DRAFT_Q4"):
+            r = subprocess.run(self.command(("8080",)), capture_output=True, text=True, timeout=60,
+                               env=self.environ({name: '0" & echo ran & "'}), stdin=subprocess.DEVNULL)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(f"{name} holds a quote character", r.stdout)
+            self.assertNotIn("ran", r.stdout.split())
 
     def test_exact_reuse(self) -> None:
         self.assertNotIn("--exact-reuse", self.start(MK_EXACT_REUSE="0")[0])

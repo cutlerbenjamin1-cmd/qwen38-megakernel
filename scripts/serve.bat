@@ -71,6 +71,14 @@ for /f "delims=0123456789" %%A in ("!NUM!") do (
     echo the port, the context and MK_DRAFT must be whole numbers: "!PORT!" "!CTX!" "!MK_DRAFT!"
     exit /b 2
 )
+REM (these are compared as text below, where a quote inside one would end the comparison)
+for %%V in (MK_KV_WIN MK_EXACT_REUSE MK_DRAFT_Q4) do if defined %%V (
+    set "NUM=!%%V:"=!"
+    if not "!NUM!"=="!%%V!" (
+        echo %%V holds a quote character
+        exit /b 2
+    )
+)
 endlocal
 REM (a leading 0 would make the comparisons below read the context as octal)
 for /f "tokens=* delims=0" %%A in ("%CTX%") do set "CTX=%%A"
@@ -116,7 +124,11 @@ if %CTX% GTR 176000 if not defined MK_KV (
 REM the prefill chunk above 96k: 1024, unless the engine picks it (an MK_KV_WIN window with exact reuse: 1280 when it
 REM fits beside the cache, else 1024 or 512)
 set "PFA="
-if defined MK_KV if defined MK_KV_WIN if not "%MK_KV_WIN%"=="0" if not "%MK_EXACT_REUSE%"=="0" set "PFA=1"
+REM (a window: a number above 0, as the engine reads MK_KV_WIN)
+set "KVW="
+if defined MK_KV_WIN for /f "tokens=* delims=0+ " %%A in ("%MK_KV_WIN%") do set "KVW=%%A"
+if defined KVW if "%KVW:~0,1%"=="-" set "KVW="
+if defined MK_KV if defined KVW if not "%MK_EXACT_REUSE%"=="0" set "PFA=1"
 if %CTX% GTR 240000 if not defined KVF if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=512"
 if %CTX% GTR 240000 if not defined KVF if not defined MK_DRAFT_Q4 set "MK_DRAFT_Q4=0"
 if %CTX% GTR 96000 if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=1024"

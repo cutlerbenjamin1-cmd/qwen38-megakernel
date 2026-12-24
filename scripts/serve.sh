@@ -88,7 +88,8 @@ fi
 # the prefill chunk above 96k: 1024, unless the engine picks it (an MK_KV_WIN window with exact reuse: 1280 when it fits
 # beside the cache, else 1024 or 512)
 PFA=
-[ -n "${MK_KV:-}" ] && [ -n "${MK_KV_WIN:-}" ] && [ "$MK_KV_WIN" != 0 ] && [ "${MK_EXACT_REUSE:-1}" != 0 ] && PFA=1
+# (a window: a number above 0, as the engine reads MK_KV_WIN)
+[ -n "${MK_KV:-}" ] && [[ ${MK_KV_WIN:-} =~ ^[[:space:]]*[+]?0*[1-9][0-9]*$ ]] && [ "${MK_EXACT_REUSE:-1}" != 0 ] && PFA=1
 if [ "$CTX" -gt 96000 ] && [ -z "$PFA" ]; then export MK_PF_CAP="${MK_PF_CAP:-1024}"; fi
 PFC="${MK_PF_CAP:-2048}"
 [ -z "${MK_PF_CAP:-}" ] && [ -n "$PFA" ] && [ "$CTX" -gt 96000 ] && PFC="1280 if it fits"
