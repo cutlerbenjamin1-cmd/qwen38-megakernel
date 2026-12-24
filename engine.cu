@@ -1045,7 +1045,7 @@ void MKEngine::reset() {
     p_->spans_cut(0);
     for (auto & k : p_->ck) k.pos = -1;
     p_->dv_reset();
-    stats = MKStats();
+    if (p_->live < 0) stats = MKStats(); // (the own sequence's: a slot's reset, in slot_begin, leaves them)
 }
 
 void MKEngine::cancel(bool on) { p_->pf_cancel.store(on ? 1 : 0); }

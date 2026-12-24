@@ -413,6 +413,8 @@ EXPORT const char * mkt_msg() { return msg.c_str(); }
 EXPORT int mkt_rewind(int pos) { return E.rewind_to(pos); }
 EXPORT void mkt_reset() { E.reset(); }
 EXPORT void mkt_live(int k) { I->live = k; }
+EXPORT void mkt_stats(int cycles) { E.stats.cycles = cycles; }
+EXPORT int mkt_cycles() { return (int) E.stats.cycles; }
 EXPORT void mkt_reply(int n) { // (n tokens emitted and processed by the decode kernels, one more emitted)
     for (int k = 0; k < n; k++) {
         CTL.tok[0] = I->seq.back();
@@ -678,6 +680,17 @@ class PrefillCancel(unittest.TestCase):
         self.assertEqual(want[0], 40, self.L.mkt_msg())
         self.L.mkt_stopped()
         self.assertEqual(self.score(p.toks, 0, 0), want, self.L.mkt_msg())
+
+    # ---- the decode counters ----
+    def test_a_slots_reset_leaves_the_own_sequences_counters(self):
+        self.open()
+        self.L.mkt_stats(7)
+        self.L.mkt_live(0)
+        self.L.mkt_reset()  # (as slot_begin starts a slot from scratch)
+        self.assertEqual(self.L.mkt_cycles(), 7)
+        self.L.mkt_live(-1)
+        self.L.mkt_reset()
+        self.assertEqual(self.L.mkt_cycles(), 0)
 
     # ---- the first image ----
     def test_no_memory_for_the_first_images_rope_table_refuses_its_prompt_only(self):
