@@ -188,10 +188,10 @@ struct MKEngine::Impl {
     //   prefill has uploaded its tokens (ck_issue_restore: nothing on stream 0 then queues behind it on the copy
     //   engine); stream 0 waits for a group's event only before the first kernel that reads that group's state
     //   (pf_run: dn_prep of the group's first layer). Same bytes, same order of use: bit-identical.
-    // If the scratch is too small for the end snapshot (MK_PF_CAP below 640, below 768 with every gate / up pair fused),
-    // the end save copies straight from the state and stream 0 waits for it before the state is next modified; below
-    // 384 there are too few staging slots too: only ck_exact is saved inside a prompt, by two pf_runs around it
-    // (MK_EXACT: no checkpoint inside it).
+    // If the scratch is too small for the end snapshot (MK_PF_CAP below 640; with every gate / up pair fused below 768,
+    // below 896 with MK_EXACT), the end save copies straight from the state and stream 0 waits for it before the state is
+    // next modified; below 384 there are too few staging slots too: only ck_exact is saved inside a prompt, by two
+    // pf_runs around it (MK_EXACT: no checkpoint inside it).
     static constexpr size_t CK_SL = (size_t) NVH * 128 * 128, CK_CL = (size_t) CONV_RING * QKV; // floats per DeltaNet layer
     static constexpr size_t CK_NS = 48 * CK_SL, CK_NC = 48 * CK_CL, CK_NH = (size_t) H_RING * D;
     static constexpr int CK_NG = 5;

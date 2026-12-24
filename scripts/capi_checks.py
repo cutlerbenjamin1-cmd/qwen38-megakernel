@@ -30,7 +30,7 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step",
-         "api_guards", "cancel", "cancel_F", "ck_exact", "api", "slots_own")
+         "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -1489,15 +1489,15 @@ def case_digest_W1024(L):
     return ok
 
 
-def cancel_keeps(L, env):
+def cancel_keeps(L, env, cap=1024):
     """A prefill stopped by mk_cancel under MK_EXACT keeps the chunks it had done (MKEngine::cancel: what a client leaving
     during a long prompt runs). With the flag set before the call it stops at its first chunk boundary and returns -2, the
     sequence there with a checkpoint: the state is bitwise that of a fresh prefill gone back to a checkpoint at the same
     position, and the rest fed again, from the live state or from that checkpoint, gives the fresh prefill's state, bitwise,
-    and its next 64 greedy ids (MK_PF_CAP 1024: the stopped part spans several chunks). The same with an image that the
+    and its next 64 greedy ids (MK_PF_CAP cap: the stopped part spans several chunks). The same with an image that the
     boundary cuts, passed again with the rest. A slot's prefill (mk_slot_prefill -2, the --agents path; no images there)
     likewise: fed on, its next 64 greedy ids are those of a slot fed whole."""
-    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_PF_CAP": "1024", **env})
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_PF_CAP": str(cap), **env})
     L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
     L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
     L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
@@ -1564,7 +1564,7 @@ def cancel_keeps(L, env):
 
     ok = check(N > 5120 + 3 * 1024, f"the prompt ({N} tokens) goes on for more than three prefill chunks past 5120")
     for image, n0 in ((False, 5120), (True, 0)):
-        what, at = "with an image, " if image else "", n0 + 1024
+        what, at = "with an image, " if image else "", n0 + cap
         L.mk_reset(h)
         first = prefill(toks, grid, image)
         assert first >= 0, err(L)
@@ -1602,9 +1602,9 @@ def cancel_keeps(L, env):
     L.mk_cancel(h, 0)
     ok &= check(r == -2, f"slot 0 with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L)
     got = slot_seq(L, h, 0)
-    ok &= check(got == toks[:1024], f"slot 0 keeps its first chunk ({len(got)} tokens, 1024 expected)")
+    ok &= check(got == toks[:cap], f"slot 0 keeps its first chunk ({len(got)} tokens, {cap} expected)")
     r = L.mk_slot_begin2(h, 0, arr, N, 0.0, 1.0, 20, 0.0, 1, 0, 0)
-    ok &= check(r == 1024, f"slot 0: the prompt again reuses it (reused {r})", L)
+    ok &= check(r == cap, f"slot 0: the prompt again reuses it (reused {r})", L)
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: the rest fed on", L)
     got = [slot_ids(L, h, s, 64) for s in (0, 1)]
     ok &= check(got[0] is not None and got[0] == got[1], "slot 0 after the stop and slot 1 fed whole: the same 64 greedy ids", L)
@@ -1618,6 +1618,12 @@ def case_cancel(L):
 
 def case_cancel_F(L):
     return cancel_keeps(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def case_cancel_F640(L):
+    """cancel_F with the chunk the engine takes when 1024 tokens' scratch does not fit beside the cache. With every gate / up
+    pair fused (plain Q4_K_M) that scratch cannot hold the stop's checkpoint: it is copied straight from the live state"""
+    return cancel_keeps(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}, 640)
 
 
 def case_ck_exact(L):
