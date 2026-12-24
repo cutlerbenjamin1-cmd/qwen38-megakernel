@@ -128,7 +128,8 @@ class Launcher:
 
     def check_windows(self):
         """the launcher leaves the chunk to the engine exactly when the engine opens a window (loader.cu: a number above 0)"""
-        for win, cap in (("2048", None), ("02048", None), ("+640", None), ("0", "1024"), ("00", "1024"), ("-1", "1024")):
+        for win, cap in (("2048", None), ("02048", None), ("+640", None), (" 2048 ", None), ("0", "1024"), ("00", "1024"),
+                         ("-1", "1024")):
             env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN=win)[1]
             self.assertEqual((env["MK_KV_WIN"], env.get("MK_PF_CAP")), (win, cap))
 
