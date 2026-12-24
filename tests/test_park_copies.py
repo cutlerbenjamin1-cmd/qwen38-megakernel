@@ -4,7 +4,8 @@ conversation an unpark brought back copies only the KV rows written since (the s
 entry the device does not hold (kv_note / kv_fold), and every entry still restores exactly the bytes a full copy
 gives: through random sequences of writes, rewinds, checkpoints, parks, unparks, drops, side requests and budget cuts, for
 q8 and fp16 KV, window rings, checkpoints with rings, device checkpoints and small store chunks. A write the engine did not
-note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row."""
+note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row. A host allocation
+that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold."""
 import ctypes
 import os
 import re
@@ -29,6 +30,7 @@ TU = EXPORT + r'''
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -41,6 +43,15 @@ TU = EXPORT + r'''
 #define MK_TEST_PARK_FLIP 0
 #endif
 #define MK_TEST_NAN 0
+// the library's allocations (vectors, map nodes): number FAIL_NEW from now on (1: the next; 0: none) throws std::bad_alloc
+static long FAIL_NEW = 0;
+void * operator new(size_t n) {
+    if (FAIL_NEW > 0 && --FAIL_NEW == 0) throw std::bad_alloc();
+    if (void * p = malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void * p) noexcept { free(p); }
+void operator delete(void * p, size_t) noexcept { free(p); }
 typedef int cudaError_t;
 enum { cudaSuccess = 0, cudaErrorMemoryAllocation = 2, cudaHostAllocDefault = 0, cudaMemcpyHostToDevice = 1,
        cudaMemcpyDeviceToHost = 2 };
@@ -411,12 +422,21 @@ EXPORT int mkt_ck(int si, int pos, int pin) { // a checkpoint saved into slot si
     c.pos = pos, c.pin = pin != 0;
     return 1;
 }
+static long ARM = 0; // (mkt_park's and mkt_side_begin's FAIL_NEW for the engine's call)
+static bool FIRED = false;
+struct Failing {
+    Failing() { FAIL_NEW = ARM; }
+    ~Failing() { FIRED = ARM > 0 && FAIL_NEW == 0, FAIL_NEW = 0; }
+};
+EXPORT void mkt_arm(int n) { ARM = n; }
+EXPORT int mkt_fired() { return FIRED; }
 // park: its id (0 empty, -1 no room) after the checks (the entry holds the device's bytes, no more chunks than a fresh copy)
 EXPORT int mkt_park(int k) {
     const size_t need = E.park_need(k);
     const Snap s = snap(I.park_cks(k));
     int id;
     try {
+        const Failing f;
         id = E.park(k);
     } catch (const std::exception & x) {
         return ERR = x.what(), -3;
@@ -452,8 +472,14 @@ EXPORT int mkt_drop(int id) {
 static Snap KEPT;
 EXPORT int mkt_side_begin() {
     KEPT = snap(held());
-    return E.side_begin();
+    try {
+        const Failing f;
+        return E.side_begin();
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
 }
+EXPORT int mkt_store_ok() { return store_ok(); }
 EXPORT int mkt_side_unpark(int id) { // (right after side_begin) 1: the side request continues entry id
     if (!SN.count(id)) return -1;
     const Snap s = SN[id];
@@ -868,6 +894,52 @@ class ParkCopies(_Case):
         self.L.mkt_ckgen(1)
         self.assertEqual(self.L.mkt_park(2), -2)
         self.assertIn("checkpoint block differs", self.err())
+
+    def failing(self, start, call):
+        """start(), then call() with its n-th host allocation failing, for n = 1, 2, .. until none does: yields (n, its result)"""
+        for n in range(1, 500):
+            start()
+            self.L.mkt_arm(n)
+            r = call()
+            self.L.mkt_arm(0)
+            if not self.L.mkt_fired():
+                self.assertGreater(n, 5, "the failing allocation is not the library's: no fault was injected")
+                return
+            yield n, r
+        self.fail("no end of the call's allocations")
+
+    def test_a_park_that_runs_out_of_host_memory_changes_nothing(self):
+        def start():
+            self.init()
+            self.L.mkt_write(0, 300, 0)
+            self.L.mkt_ck(0, 100, 1)
+            self.L.mkt_ck(1, 200, 0)
+            self.unpark(self.park())  # (the next park goes over the shadow)
+            self.L.mkt_rewind(290)
+            self.L.mkt_write(290, 320, 0)
+
+        for n, r in self.failing(start, lambda: self.L.mkt_park(2)):
+            self.assertIn(r, (-1, -3), f"allocation {n}: {self.err()}")
+            self.assertTrue(self.L.mkt_store_ok(), f"allocation {n}: {self.err()}")
+            a = self.L.mkt_park(2)  # (again, with memory: whole, over the shadow or fresh)
+            self.assertGreater(a, 0, f"allocation {n}: {self.err()}")
+            self.L.mkt_reset()
+            self.L.mkt_write(0, 330, 0)  # (another conversation in all of its rows)
+            self.assertEqual(self.L.mkt_unpark(a), 1, f"allocation {n}: {self.err()}")
+
+    def test_a_side_request_that_runs_out_of_host_memory_does_not_start(self):
+        def start():
+            self.init()
+            self.L.mkt_write(0, 300, 0)
+            self.L.mkt_ck(0, 100, 0)
+
+        for n, r in self.failing(start, self.L.mkt_side_begin):
+            self.assertIn(r, (0, -3), f"allocation {n}")
+            self.assertTrue(self.L.mkt_store_ok(), f"allocation {n}: {self.err()}")
+            self.assertGreater(self.L.mkt_park(1), 0, f"allocation {n}: {self.err()}")  # (no side request runs)
+            self.assertEqual(self.L.mkt_side_begin(), 1, f"allocation {n}: {self.err()}")
+            self.L.mkt_write(0, 60, 0)
+            self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, f"allocation {n}: {self.err()}")
 
     def test_a_side_request_gives_the_shadow_back(self):
         self.init()

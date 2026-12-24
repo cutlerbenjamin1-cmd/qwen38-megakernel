@@ -15,6 +15,7 @@ char * MKEngine::Impl::hs_take() { // a chunk: from the free list, else a new on
 
 char * MKEngine::Impl::hs_new() {
     if (hs_alloc + hs_chunk > hs_budget) return nullptr;
+    hs_free.reserve(hs_alloc / hs_chunk + 1); // (room for every chunk of the store: giving chunks back allocates nothing)
     char * c = nullptr;
     if (mk_host_alloc(reinterpret_cast<void **>(&c), hs_chunk, cudaHostAllocDefault) != cudaSuccess) {
         cudaGetLastError();
@@ -42,6 +43,7 @@ void MKEngine::Impl::hs_trim() { // (free chunks above the budget: after a budge
 bool MKEngine::Impl::blob_put(Blob & b, const void * src, size_t n, bool host) {
     const char * s = static_cast<const char *>(src);
     b.items.push_back({const_cast<char *>(s), n, host});
+    b.chunks.reserve((b.used + n + hs_chunk - 1) / hs_chunk); // (a chunk taken always has its place)
     for (size_t done = 0; done < n;) {
         const size_t ci = b.used / hs_chunk, off = b.used % hs_chunk;
         if (ci == b.chunks.size()) {
@@ -78,6 +80,7 @@ void MKEngine::Impl::blob_get(const Blob & b) {
 }
 
 bool MKEngine::Impl::blob_room(Blob & b, size_t n) {
+    b.chunks.reserve((n + hs_chunk - 1) / hs_chunk); // (as blob_put)
     while (b.chunks.size() * hs_chunk < n) {
         char * c = hs_take();
         if (!c) return false;
@@ -418,8 +421,8 @@ int MKEngine::Impl::park_entry(int max_cks) {
     if (memlog)
         fprintf(stderr, "[mk-mem] park: %d positions, KV rows %.1f of %.1f MB copied (%s)\n", e.top, kvn / 1e6,
                 kv_token_bytes() * (double) e.top / 1e6, over ? "the rest kept from its unpark" : "all");
+    parked.try_emplace(id).first->second = std::move(e); // (its node first: what throws leaves the chunks to rel)
     rel.keep = true;
-    parked.emplace(id, std::move(e));
     return id;
 }
 
@@ -479,14 +482,7 @@ bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t f
     }
     const auto chunks = [&](size_t b) { return (b + hs_chunk - 1) / hs_chunk; };
     if (kv.size() > PARK_RANGES || chunks(tail) > chunks(fresh)) return false;
-    e.blob = std::move(s.blob);
-    while (e.blob.chunks.size() > chunks(tail)) { // (past the end: back to the free list)
-        hs_free.push_back(e.blob.chunks.back());
-        e.blob.chunks.pop_back();
-    }
-    e.blob.items.clear();
-    e.blob.used = 0;
-    e.live_off = s.live_off;
+    // (every allocation before the shadow's chunks move into e: one that throws leaves the shadow whole)
     e.kv = kv;
     for (size_t k = 0; k < cs.size(); k++) {
         const CkSlot & c = ck[cs[k]];
@@ -494,6 +490,14 @@ bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t f
     }
     rows = cp;
     end = tail;
+    e.live_off = s.live_off;
+    e.blob = std::move(s.blob);
+    while (e.blob.chunks.size() > chunks(tail)) { // (past the end: back to the free list, which has room: hs_new)
+        hs_free.push_back(e.blob.chunks.back());
+        e.blob.chunks.pop_back();
+    }
+    e.blob.items.clear();
+    e.blob.used = 0;
     shadow_on = false;
     shadow = Parked();
     return true;
@@ -634,7 +638,11 @@ bool MKEngine::side_begin() {
     I.sw_hi = I.sw_rhi = 0;
     I.sw_broken = false;
     I.sw_on = true; // (from here a CUDA error drops the kept sequence: the C API calls side_drop)
-    const bool ok = I.live_put(I.sw_blob);
+    bool ok = false;
+    try {
+        ok = I.live_put(I.sw_blob);
+    } catch (const std::bad_alloc &) { // (no host memory for the blob's lists: as a full store)
+    }
     I.wait_device("side request copies", I.wd_long());
     if (!ok) { // (the store is full: nothing changed)
         I.sw_on = false;
