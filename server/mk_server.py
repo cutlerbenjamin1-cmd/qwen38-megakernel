@@ -371,6 +371,7 @@ def main():
         mk_limits.IMAGE_MAX_PIXELS = env_int("MK_IMAGE_MAX_PIXELS", mk_limits.IMAGE_MAX_PIXELS)
     if args.exact_reuse:
         os.environ["MK_EXACT"] = "1"  # read by the engine at construction
+        os.environ.setdefault("MK_STORE_LIVE", "0")  # (a parked conversation resumes at a checkpoint: Server.load_prompt)
     if args.lookup:  # (the engine reads MK_POLICY at construction)
         os.environ["MK_POLICY"] = lookup_policy(os.environ.get("MK_POLICY", ""))
         log(f"lookup drafts on (MK_POLICY {os.environ['MK_POLICY']})"

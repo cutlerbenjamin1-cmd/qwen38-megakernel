@@ -5,7 +5,8 @@ entry the device does not hold (kv_note / kv_fold), and every entry still restor
 gives: through random sequences of writes, rewinds, checkpoints, parks, unparks, drops, side requests and budget cuts, for
 q8 and fp16 KV, window rings, checkpoints with rings, device checkpoints and small store chunks. A write the engine did not
 note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row. A host allocation
-that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold."""
+that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold.
+Without the live state in the copies (MK_STORE_LIVE=0) the KV rows and the checkpoints come back as before."""
 import ctypes
 import os
 import re
@@ -122,6 +123,7 @@ struct MKEngine::Impl {
     unsigned long long ck_wgen = 0;
     std::vector<CkSlot> ck;
     struct Book { std::vector<int> seq; Ctl ctl{}; std::vector<int> spans; int kv_top = 0; };
+    bool keep_live = true;
     std::vector<int> seq, lanes;
     int kv_top = 0, live = -1;
     Ctl hctl{};
@@ -300,7 +302,7 @@ static std::vector<int> held() {
 }
 static bool same(const Snap & s, const char * what) { // the device holds s (its rows, rings and state, its checkpoints)
     if (rows(0, s.top) != s.kv) return ERR = std::string(what) + ": KV rows differ", false;
-    if (live_bytes() != s.live) return ERR = std::string(what) + ": rings / state differ", false;
+    if (I.keep_live && live_bytes() != s.live) return ERR = std::string(what) + ": rings / state differ", false;
     for (const auto & c : s.cks)
         if (I.ck[c.first].pos >= 0 && ck_bytes(c.first) != c.second) return ERR = std::string(what) + ": checkpoint block differs", false;
     return true;
@@ -389,6 +391,7 @@ EXPORT void mkt_init(int q8, int ctx, int chunk, int budget, int kvrc, int exact
         if (I.ring_bytes_ck) c.ring = dev(I.ring_bytes_ck);
     }
 }
+EXPORT void mkt_keep_live(int on) { I.keep_live = on != 0; }
 EXPORT void mkt_seed(unsigned s) { RNG.seed(s), BYTE = s * 2654435761u + 1; }
 EXPORT void mkt_note(int on) { NOTE = on != 0; }
 EXPORT void mkt_ckgen(int on) { CKGEN = on != 0; }
@@ -701,8 +704,9 @@ class _Case(unittest.TestCase):
     def err(self):
         return self.L.mkt_err().decode()
 
-    def init(self, q8=1, ctx=400, chunk=256, budget=100000, kvrc=16, exact=1, ncks=4, dmem=0):
+    def init(self, q8=1, ctx=400, chunk=256, budget=100000, kvrc=16, exact=1, ncks=4, dmem=0, live=1):
         self.L.mkt_init(q8, ctx, chunk, budget, kvrc, exact, ncks, dmem)
+        self.L.mkt_keep_live(live)
         self.L.mkt_seed(1)
         self.ktb = self.L.mkt_token_bytes()
         self.ckb = self.L.mkt_ck_bytes()
@@ -721,7 +725,8 @@ class ParkCopies(_Case):
         # (q8 / fp16 KV, window rings with or without rings in the checkpoints, device checkpoints, chunks smaller than a
         # row's bytes and larger than an entry, budgets that evict the shadow and refuse parks)
         configs = [dict(), dict(q8=0), dict(kvrc=0, exact=0), dict(exact=0), dict(dmem=1, kvrc=0, exact=0, ncks=1),
-                   dict(chunk=61), dict(chunk=4096), dict(budget=500), dict(budget=1000, chunk=97)]
+                   dict(chunk=61), dict(chunk=4096), dict(budget=500), dict(budget=1000, chunk=97), dict(live=0),
+                   dict(live=0, kvrc=0, chunk=61), dict(live=0, budget=500)]
         total = [0] * 11
         for cfg in configs:
             for seed in range(1, 5):
@@ -752,6 +757,23 @@ class ParkCopies(_Case):
         st = self.stats()
         self.assertEqual(st["d2h"], self.L.mkt_live_bytes() + 32 * self.ktb, st)  # (rows 290 .. 321 and the state)
         self.assertEqual(st["shadow"], 0, st)  # (it became the entry)
+
+    def test_without_the_live_state_only_rows_and_checkpoints_are_copied(self):
+        self.init(live=0)
+        self.L.mkt_write(0, 300, 0)
+        self.L.mkt_ck(0, 200, 0)
+        self.stats()
+        a = self.park()
+        self.assertEqual(self.stats()["copied"], 300 * self.ktb + self.ckb)
+        self.unpark(a)
+        self.assertEqual(self.stats()["copied"], 0)  # (the device and the slot held them)
+        self.assertEqual(self.L.mkt_side_begin(), 1)
+        self.assertEqual(self.stats()["used"], 0)  # (rows go aside when the side request writes them)
+        self.L.mkt_write(0, 50, 0)
+        self.assertEqual(self.stats()["d2h"], 300 * self.ktb)  # (no window ring row)
+        self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, self.err())
+        self.L.mkt_budget(0)
+        self.assertEqual(self.L.mkt_side_begin(), 0)  # (no store: refused)
 
     def test_an_unpark_copies_only_the_rows_another_conversation_wrote(self):
         self.init()

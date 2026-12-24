@@ -127,6 +127,7 @@ auto MKEngine::Impl::kv_pieces(const std::vector<KvRange> & kv, int x, int y) co
 
 auto MKEngine::Impl::live_pieces(size_t off) const -> std::vector<HsPiece> {
     std::vector<HsPiece> v;
+    if (!keep_live) return v;
     auto add = [&](void * p, size_t n) {
         v.push_back({static_cast<char *>(p), off, n});
         off += n;
@@ -254,6 +255,7 @@ void MKEngine::Impl::book_set(const Book & k) {
     demoted = k.demoted;
     all_acc = k.all_acc;
     stale_replay = stale_pcnt = true; // (kvgb, dq, pcnt are not part of a Book: the next prefill rebuilds them)
+    live_void = !keep_live;           // (nor, then, of the copy: the state and the rings)
 }
 
 void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
@@ -287,7 +289,7 @@ void MKEngine::Impl::sw_need(int X, bool rings_all) {
     if (!sw_on || sw_broken) return;
     const int up = X > 0 ? (X + MAXD + SW_BLK - 1) / SW_BLK * SW_BLK : 0; // (X 0: a writer of ring slots only)
     const int want = std::max(sw_hi, std::min(sw_top, up)),
-              rwant = hb.kvwin > 0 ? std::max(sw_rhi, rings_all ? hb.kvrc : std::min(hb.kvrc, up)) : 0;
+              rwant = hb.kvwin > 0 && keep_live ? std::max(sw_rhi, rings_all ? hb.kvrc : std::min(hb.kvrc, up)) : 0;
     if (want <= sw_hi && rwant <= sw_rhi) return;
     const auto t0 = std::chrono::steady_clock::now();
     // (nothing still writing those rows; the copies then run before the next kernel)
@@ -640,7 +642,7 @@ bool MKEngine::side_begin() {
     I.sw_on = true; // (from here a CUDA error drops the kept sequence: the C API calls side_drop)
     bool ok = false;
     try {
-        ok = I.live_put(I.sw_blob);
+        ok = I.keep_live ? I.live_put(I.sw_blob) : I.hs_room() > 0; // (no copy now: sw_need's follow)
     } catch (const std::bad_alloc &) { // (no host memory for the blob's lists: as a full store)
     }
     I.wait_device("side request copies", I.wd_long());
@@ -709,7 +711,7 @@ int MKEngine::side_unpark(int id) {
     if (!I.sw_broken) { // room for what the kept sequence moves out first (else nothing changes)
         const int rows = std::min(I.sw_top, (top + MAXD + Impl::SW_BLK - 1) / Impl::SW_BLK * Impl::SW_BLK) - I.sw_hi;
         size_t need = I.kv_token_bytes() * (size_t) std::max(0, rows) + 2 * I.hs_chunk; // (+ the last chunks' slack)
-        if (I.hb.kvwin > 0) need += I.ring_bytes() / I.hb.kvrc * (size_t) (I.hb.kvrc - I.sw_rhi);
+        if (I.hb.kvwin > 0 && I.keep_live) need += I.ring_bytes() / I.hb.kvrc * (size_t) (I.hb.kvrc - I.sw_rhi);
         for (const auto & c : e.cks)
             if (I.sw_ck_held(c.slot)) need += I.ck_block_bytes() + (I.sw_ck[c.slot].ring_ok ? I.ring_bytes_ck : 0);
         if (need > I.hs_room()) return 0;
@@ -800,7 +802,7 @@ size_t MKEngine::park_need(int max_checkpoints) const {
     const Impl::OwnPeek own(*p_);
     const Impl & I = *p_;
     if (I.seq.empty()) return 0;
-    size_t n = I.kv_token_bytes() * (size_t) I.seq_top() + I.ring_bytes() + I.ck_block_bytes();
+    size_t n = I.kv_token_bytes() * (size_t) I.seq_top() + I.live_bytes();
     for (int si : I.park_cks(max_checkpoints)) n += I.ck_block_bytes() + (I.ck[si].ring_ok ? I.ring_bytes_ck : 0);
     return (n + I.hs_chunk - 1) / I.hs_chunk * I.hs_chunk;
 }

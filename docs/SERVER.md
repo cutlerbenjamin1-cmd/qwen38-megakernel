@@ -272,8 +272,9 @@ console) and nothing is evicted for it. The one exception is the conversation a 
 replaced: its low priority waits for that request's answer, so it is parked like any conversation.
 
 What a parked conversation costs: its rows (36,992 bytes per token with the q8_0 cache, 26,112 with preset D), the
-recurrent state (174 MiB) and its checkpoints (174 or 288 MiB each). A 38k-token conversation with the q8_0 cache and
-two checkpoints takes 1.9 GB.
+recurrent state (174 MiB; with exact reuse none, since the conversation resumes at a checkpoint: `MK_STORE_LIVE`) and
+its checkpoints (174 or 288 MiB each). A 38k-token conversation with the q8_0 cache and two checkpoints takes 1.9 GB
+(1.8 GB with exact reuse).
 
 Park and restore against reading the conversation again (WSL2, q8_0 cache, memory already allocated):
 
@@ -291,8 +292,9 @@ first park of a large conversation is slower, because page-locked memory is allo
 The table is the full copy. Switches back and forth copy less: a restore copies only the KV rows the conversations
 between wrote over the parked one (a short sub-agent's rows, say), and parking a conversation that was restored copies
 only the rows written since it came back (its host copy is kept while it is the cached one, and freed first when the
-budget needs the room). A checkpoint moves only when its slot in the pool was rewritten meanwhile; window rings and
-the recurrent state are copied every time. The `MiB copied` on the park / restore lines (`-v`) counts what moved.
+budget needs the room). A checkpoint moves only when its slot in the pool was rewritten meanwhile; without exact reuse
+the window rings and the recurrent state are copied every time. The `MiB copied` on the park / restore lines (`-v`)
+counts what moved.
 
 In practice: with OpenCode 2.0.32 on native Windows (230,000-token context, preset D), two coding sessions running at
 the same time finished in 110 s with ~72k prompt tokens prefilled, against 242 s and ~232k tokens with the store off.
@@ -312,8 +314,9 @@ engine and the next real turn would wait for it to come back. The server runs th
   beside a conversation whose last request had tools in the same way.
 - **What happens:** the engine keeps the cached sequence aside and runs the request from position 0, as a reset engine
   would (its reply is the one a fresh server gives). Only what the side request would overwrite is copied to host
-  memory: the recurrent state at once, the KV and window-ring rows just before a launch would overwrite them, 1,024
-  rows at a time; the cached sequence's checkpoints are hidden, and a slot the side request needs is copied out first.
+  memory: the KV rows just before a launch would overwrite them, 1,024 rows at a time (without exact reuse the recurrent
+  state at once and the window-ring rows too); the cached sequence's checkpoints are hidden, and a slot the side request
+  needs is copied out first.
   After the reply, also after a disconnect or an error, everything is copied back and the cached conversation is bit
   for bit as before.
 - **Cost:** ~10-20 ms each way under WSL2 for a 2.7k-8k-token side prompt, whatever the length of the cached

@@ -284,6 +284,7 @@ void MKEngine::Impl::ck_restore(int si) {
     ck_wait_restore(); // (a previous restore not yet waited for: normally none)
     const auto t0 = std::chrono::steady_clock::now();
     ck_rs_slot = si; // issued by the next pf_run after its token upload, or by whatever touches the state first
+    live_void = false; // (the state, and MK_EXACT's window rings, are this checkpoint's)
     const CkSlot & s = ck[si];
     hctl = s.ctl;
     hctl.mtp_valid = std::min(hctl.mtp_valid, s.pos);

@@ -1649,6 +1649,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         auto _ = lc.scope("checkpoint pool (pinned host)");
         ck_alloc();
     }
+    // (without MK_EXACT the server goes on from a restored conversation's end)
+    keep_live = !exact || mkenv::env_int("MK_STORE_LIVE", 1) != 0;
     {
         auto _ = lc.scope("prefill scratch");
         const size_t ab = alloc_bytes;

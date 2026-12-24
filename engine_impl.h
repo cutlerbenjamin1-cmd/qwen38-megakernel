@@ -47,6 +47,17 @@ struct MKEngine::Impl {
     // launch rewrites them; stale_pcnt: the response's penalty counts (pcnt), until its next prefill restarts them.
     // step_live refuses a step that would read them; a prefill rebuilds all of it (it refeeds from dn_c).
     bool stale_replay = false, stale_pcnt = false;
+    // keep_live: the host copy of a parked or set-aside sequence holds its live recurrent state and window rings, so a
+    // prefill can go on from its end. MK_EXACT with MK_STORE_LIVE=0: it does not, for a caller that resumes such a sequence
+    // only at a checkpoint, whose restore overwrites both (the exact-reuse server). live_void: a sequence came back that
+    // way (book_set), and the device's state and rings are not its own until rewind_to or reset; live_ok refuses what
+    // would read them
+    bool keep_live = true, live_void = false;
+    void live_ok(const char * what) const {
+        if (live_void)
+            throw std::runtime_error(std::string(what) + ": this conversation came back without its recurrent state "
+                                                         "(MK_STORE_LIVE=0): rewind to a checkpoint or reset first");
+    }
     // draft-depth policy (MKEngine::set_policy). Default: up to n_draft drafts, the on-device gate on the running
     // product c_k of the MTP's own top-1 probabilities stops drafting after draft k >= 2 when c_k < 0.4 and drops
     // the deepest draft when its c_k < 0.4 (at depth 4: the 4th, the T = 5 verify row; thresholds tuned on replayed
@@ -1049,9 +1060,9 @@ struct MKEngine::Impl {
     struct HsPiece { char * p; size_t off, n; }; // memory at p, bytes off .. off + n - 1 of an entry
     // rows x .. y - 1 of every KV range of kv, as kv_put lays a range's rows (device address, offset, bytes)
     std::vector<HsPiece> kv_pieces(const std::vector<KvRange> & kv, int x, int y) const;
-    // the window rings (each side's values, then its scales), then the recurrent state, from byte off
+    // the window rings (each side's values, then its scales), then the recurrent state, from byte off (keep_live; else none)
     std::vector<HsPiece> live_pieces(size_t off) const;
-    size_t live_bytes() const { return ring_bytes() + ck_block_bytes(); }
+    size_t live_bytes() const { return keep_live ? ring_bytes() + ck_block_bytes() : 0; }
     size_t ck_item_bytes(bool ring_ok) const { return ck_block_bytes() + (ring_ok ? ring_bytes_ck : 0); }
     // park_entry over the shadow: e's layout in the shadow's chunks (taken into e), in rows the KV rows to copy, in held
     // the checkpoints whose blocks the shadow holds as their slots do (not copied); false (nothing changed): the shadow
@@ -1090,7 +1101,8 @@ struct MKEngine::Impl {
         Ctl hctl{};
         int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0, dv_n = 0;
         bool all_acc = true;
-        bool stale_replay = false, stale_pcnt = false; // (never set for a lane: swapped so the own sequence keeps its)
+        bool stale_replay = false, stale_pcnt = false, live_void = false; // (never set for a lane: swapped so the own
+                                                                          // sequence keeps its)
         float smp_temp = 0.f, smp_top_p = 1.f, smp_min_p = 0.f;
         int smp_top_k = TOPK_MAX;
         unsigned long long smp_seed = 0;

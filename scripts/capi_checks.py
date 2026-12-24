@@ -28,7 +28,8 @@ import time
 
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
-         "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_step",
+         "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
+         "park_step",
          "api_guards", "cancel", "cancel_F", "ck_exact", "api", "slots_own")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
@@ -1297,6 +1298,109 @@ def case_park_D(L):
 
 def case_park_F(L):
     return park_reuse(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def park_checkpoints(L, env):
+    """MK_STORE_LIVE=0 (what --exact-reuse servers run with): a park, an unpark and a side request leave the live recurrent
+    state and window rings out of their copies. The conversation that comes back refuses a prefill, a step and a digest until
+    it is rewound to a checkpoint or reset; from the checkpoint, the rest fed again gives the fresh prefill's state,
+    bitwise, and its next 64 greedy ids."""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_STORE_LIVE": "0", **env})
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_store_info.argtypes = [vp, ctypes.POINTER(ctypes.c_longlong), ctypes.c_int]
+    L.mk_park.argtypes = [vp, ctypes.c_int]
+    L.mk_unpark.argtypes = [vp, ctypes.c_int]
+    L.mk_side_begin.argtypes = [vp]
+    L.mk_side_end.argtypes = [vp]
+    L.mk_kv_sizes.argtypes = [vp] + [ctypes.POINTER(ctypes.c_longlong)] * 4
+    L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+    h = new(L, 32768)
+    if not check(bool(h), "the engine starts", L):
+        return False
+    sizes = [ctypes.c_longlong() for _ in range(4)]
+    L.mk_kv_sizes(h, *[ctypes.byref(x) for x in sizes])
+    token, rings, state, ck = (x.value for x in sizes)
+    if env and not check(rings > 0, "the preset took effect: the window rings exist"):
+        L.mk_free(h)
+        return False
+    L.mk_store_budget(h, 8 * GiB)
+    L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)
+    text = reuse_text(400)
+    buf = (ctypes.c_int * (len(text) + 16))()
+    N = L.mk_tokenize(h, text, len(text), buf, len(text) + 16)
+    assert N > 0, err(L)
+    toks = list(buf[:N])
+    P = (N - 1) // 1024 * 1024
+
+    def feed(t, cks=()):
+        arr = (ctypes.c_int * len(t))(*t)
+        return L.mk_prefill_cks(h, arr, len(t), (ctypes.c_int * max(len(cks), 1))(*cks), len(cks), -1)
+
+    def digest():
+        n = L.mk_state_digest(h, None, 0)
+        assert n > 0, err(L)
+        a = (ctypes.c_ulonglong * n)()
+        L.mk_state_digest(h, a, n)
+        return list(a)
+
+    def decode(first, n=64):
+        out, got = (ctypes.c_int * 16)(), [first]
+        while len(got) < n:
+            k = L.mk_step(h, out, 16)
+            assert k > 0, err(L)
+            got += list(out[:k])
+        return got[:n]
+
+    def copied():  # (the last park / unpark's bytes)
+        out = (ctypes.c_longlong * 10)()
+        L.mk_store_info(h, out, 10)
+        return out[4]
+
+    def comes_back(what):
+        one, out = (ctypes.c_int * 1)(toks[0]), (ctypes.c_int * 16)()
+        ok = check(L.mk_prefill(h, one, 1) == -1 and "MK_STORE_LIVE=0" in err(L), f"{what}: a prefill at its end is refused", L)
+        ok &= check(L.mk_step(h, out, 16) == -1 and "MK_STORE_LIVE=0" in err(L), "and a step", L)
+        ok &= check(L.mk_state_digest(h, None, 0) == -1 and "MK_STORE_LIVE=0" in err(L), "and a digest", L)
+        ok &= check(L.mk_rewind_to(h, P) == 0, f"back to its checkpoint at {P}", L)
+        first = feed(toks[P:])
+        ok &= check(first >= 0 and digest() == fresh, "the rest again: state bitwise equal to the fresh prefill", L)
+        return ok & check(first >= 0 and decode(first) == ids0, "and the next 64 greedy ids equal")
+
+    first = feed(toks, (1024, P))
+    assert first >= 0, err(L)
+    fresh, ids0 = digest(), decode(first)
+    pid = L.mk_park(h, 1)
+    ok = check(pid > 0, f"parked (id {pid})", L)
+    n = L.mk_sequence(h, None, 0)
+    ok &= check(copied() <= token * (n + 64) + ck, f"{copied() / MiB:.0f} MiB copied: its rows and one checkpoint, no live state "
+                                                   f"({(rings + state) / MiB:.0f} MiB)")
+    L.mk_reset(h)
+    other = feed(toks[:700] + toks[900:1500])
+    ok &= check(other >= 0, "another conversation in its rows", L)
+    ok &= check(L.mk_unpark(h, pid) == 0, "unparked", L)
+    ok &= comes_back("the unparked conversation")
+    ok &= check(L.mk_side_begin(h) == 0, "kept aside for a side request", L)
+    side = feed(toks[:700] + toks[900:1500], (640,))
+    ok &= check(side >= 0 and len(decode(side, 16)) == 16, "the side request ran", L)
+    ok &= check(L.mk_side_end(h) == 1, "the conversation is back", L)
+    ok &= comes_back("the conversation kept aside")
+    L.mk_reset(h)
+    ok &= check(feed(toks, (1024, P)) == first and digest() == fresh, "a reset and the prompt again: the same state", L)
+    L.mk_free(h)
+    return ok
+
+
+def case_park_ck_q8(L):
+    return park_checkpoints(L, {})
+
+
+def case_park_ck_F(L):
+    return park_checkpoints(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
 def case_digest_W1024(L):

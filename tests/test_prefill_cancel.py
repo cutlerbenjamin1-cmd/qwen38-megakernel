@@ -179,7 +179,8 @@ struct MKEngine {
         bool fault_now = false;
         void pcnt_clear() {}
         int nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0;
-        bool all_acc = false, stale_replay = false, stale_pcnt = false;
+        bool all_acc = false, stale_replay = false, stale_pcnt = false, live_void = false;
+        void live_ok(const char *) const {}
         int depth_top(int) const { return 3; }
         void launch(int mode, int T, int last);
         void pf_run(const std::vector<int> & toks, int n0, std::vector<int> * pred, const void * sink, int first,

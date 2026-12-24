@@ -874,7 +874,7 @@ void MKEngine::Impl::reset() {
     memset(&hctl, 0, sizeof(hctl));
     CK(cudaMemcpy(hb.ctl, &hctl, sizeof(Ctl), cudaMemcpyHostToDevice));
     CK(cudaMemset(hb.cnt, 0, 16));
-    stale_replay = stale_pcnt = false;
+    stale_replay = stale_pcnt = live_void = false;
 }
 
 
@@ -1102,6 +1102,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         ~PinClear() { p->pin_req.clear(); }
     } pin_clear{p_};
     if (tokens.empty()) throw std::runtime_error("empty prompt");
+    p_->live_ok("prefill");
     check_ids(tokens, p_->seq.size());
     std::vector<int> cks = cks_in;
     if (p_->exact && ck_exact >= 0) { // MK_EXACT: on the scan grid like the others (a side scan's state is not on it)
@@ -1616,6 +1617,7 @@ int MKEngine::step(std::vector<int> & out) {
 int MKEngine::Impl::step_live(std::vector<int> & out) {
     Ctl & c = hctl;
     if (c.n + MAXD + 2 >= ctx) throw std::runtime_error("context full"); // (rows past ctx: KV_PAD)
+    live_ok("step");
     // (after book_set: kvgb is read for accepted drafts not folded in, dq to verify sampled drafts, pcnt for penalties)
     if ((stale_replay && (c.dn_c < c.n || (nd_avail > 0 && c.dsmp && smp_temp > 0.f))) ||
         (stale_pcnt && (pen_pres != 0.f || pen_freq != 0.f)))
@@ -1734,6 +1736,7 @@ void MKEngine::Impl::cp_put(const int * d, int k) {
 
 std::vector<float> MKEngine::last_hidden() {
     p_->own_live();
+    p_->live_ok("last_hidden");
     const int pos = p_->hctl.dn_c - 1;
     if (pos < 0) throw std::runtime_error("last_hidden: no position processed yet");
     std::vector<float> h(D);
@@ -1780,6 +1783,7 @@ static unsigned long long dg_hash(const void * p, size_t nb, unsigned long long 
 std::vector<unsigned long long> MKEngine::state_digest() {
     p_->own_live();
     Impl & I = *p_;
+    I.live_ok("state_digest");
     I.ck_wait_restore();
     I.ring_snap_guard();
     CK(cudaDeviceSynchronize());

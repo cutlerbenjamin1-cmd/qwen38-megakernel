@@ -109,6 +109,7 @@ struct MKEngine { struct Impl {
     std::vector<CkSlot> ck;
     int ck_rs_slot = -1, ck_rs_src = -1, kv_top = 0, attn_s8 = 1;
     bool sw_on = false, sw_broken = false, memlog = false, stale_replay = false, stale_pcnt = false, put_ok = true;
+    bool keep_live = true, live_void = false;
     int sw_hi = 0, sw_rhi = 0, sw_top = 0;
     double sw_ms_out = 0;
     Blob sw_blob;
@@ -189,9 +190,11 @@ EXPORT int mkt_restore(int ring_ok) {
 EXPORT void mkt_reset() {
     I.kv_top = 77;
     I.ck_rs_slot = 3;
+    I.live_void = true;
     I.reset();
 }
-EXPORT int mkt_after_reset() { return I.kv_top == 0 && I.ck_rs_slot == -1; }
+EXPORT int mkt_after_reset() { return I.kv_top == 0 && I.ck_rs_slot == -1 && !I.live_void; }
+EXPORT void mkt_keep_live(int on) { I.keep_live = on != 0; }
 // a host store of chunks of `chunk` bytes, `budget` of them at most, and an empty blob
 static MKEngine::Impl::Blob B;
 EXPORT void mkt_store(int chunk, int budget) {
@@ -369,6 +372,16 @@ class EngineHost(unittest.TestCase):
         self.L.mkt_side(1, 5000, 2048, 0, 0)
         self.L.mkt_restore(0)  # (a slot without rings: nothing to save)
         self.assertEqual(self.log(), ["ring_snap_guard"])
+
+    def test_a_kept_sequence_without_its_live_state_saves_no_ring_slot(self):
+        # (MK_STORE_LIVE=0: it comes back at a checkpoint, which holds the rings)
+        self.L.mkt_side(1, 5000, 2048, 0, 0)
+        self.L.mkt_keep_live(0)
+        self.L.mkt_sw_need(100, 0)
+        self.assertEqual(self.log(), ["kv_put", "0", "1024", "ring_put", "0", "0"])
+        self.assertEqual(self.L.mkt_restore(1), 0)
+        self.assertEqual(self.log(), ["ring_snap_guard"])
+        self.assertEqual((self.L.mkt_saved(0), self.L.mkt_saved(1)), (1024, 0))
 
     # ---- the host store ----
     def blob(self):

@@ -114,7 +114,10 @@ int mk_ck_pinned(void * hp, int * out, int cap);
 /* test helper: 64-bit digests of the sequence state (up to cap words): their count */
 int mk_state_digest(void * hp, unsigned long long * out, int cap);
 
-/* ---- conversation state in host memory: side requests, parked conversations ---- */
+/* ---- conversation state in host memory: side requests, parked conversations ----
+ * A conversation comes back (mk_unpark, mk_side_unpark, mk_side_end) as it was, so a prefill goes on from its end. An
+ * engine loaded with MK_EXACT=1 and MK_STORE_LIVE=0 leaves its live recurrent state and window rings out of the copies:
+ * mk_rewind_to one of its checkpoints, or mk_reset, comes first then (a prefill or step before that is an error) */
 /* the host store's budget in bytes (0: off, the default) */
 int mk_store_budget(void * hp, long long bytes);
 /* allocates host-store chunks now until bytes are free (within the budget) */
