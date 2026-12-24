@@ -816,14 +816,22 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
 }
 
 // the next chunk of slot pslot's prompt, then the step (separate launches; the chunk first: a failure in it leaves the
-// decoding slots unstepped, so no emitted token is lost with the call's error)
+// decoding slots unstepped, so no emitted token is lost with the call's error). pslot listed in slots steps too once its
+// prompt is fed, and emits nothing before that. remain is set as soon as the chunk is in
 std::vector<std::vector<int>> MKEngine::slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain) {
     p_->lane_ok(pslot); // (a dead slot, or one listed twice, fails the call before anything changes)
     p_->slots_ok(slots);
-    for (int s : slots) // (a listed slot whose prompt is not fed fails it before pslot's chunk too; pslot's after it)
+    for (int s : slots) // (another listed slot whose prompt is not fed fails it before pslot's chunk too)
         if (s != pslot && p_->lanes[s].first < 0) p_->lane_fed(s);
     remain = slot_prefill(pslot, budget);
-    return slots_step(slots);
+    const size_t at = std::find(slots.begin(), slots.end(), pslot) - slots.begin();
+    if (remain == 0 || at == slots.size()) return slots_step(slots);
+    std::vector<std::vector<int>> out(slots.size());
+    std::vector<int> rest = slots;
+    rest.erase(rest.begin() + at);
+    std::vector<std::vector<int>> r = slots_step(rest);
+    for (size_t i = 0; i < r.size(); i++) out[i + (i >= at)] = std::move(r[i]);
+    return out;
 }
 
 std::vector<int> MKEngine::slot_sequence(int slot) {

@@ -12,6 +12,11 @@
  * too, whose load starts on the device of the thread that first arms it) must come from a thread whose current device is
  * that one. Choose the GPU with CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=1 for the second one), the supported way.
  *
+ * Threads: one engine call at a time. While one runs, another thread may call only mk_cancel, mk_prefill_progress,
+ * mk_stats2 and the tokenizer (from mk_chat_template to mk_n_vocab below). The calls that only read or set something
+ * (mk_committed, mk_checkpoint_pos, mk_checkpoints, mk_ck_pin, mk_ck_pinned, mk_park_need, mk_set_sampling) are no
+ * exception: while a slot's state is in the engine they swap the engine's own sequence in and out.
+ *
  * Errors: a call that fails returns the value its comment names (mostly -1, NULL, INT_MIN for the tokenizer) and
  * mk_last_error() says why (per thread). A CUDA error inside a call that runs the engine's own sequence resets that
  * sequence (the next prompt is prefilled in full); a slot call fails its slots instead (mk_slots_open2), as does a
@@ -162,7 +167,9 @@ int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, floa
 int mk_slot_prefill(void * hp, int slot, int budget);
 /* one step of the n slots: out[i * per + j] the j-th token slot i emitted, counts[i] how many (0: its context is full) */
 int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int * counts);
-/* slot pslot's next budget prompt tokens, then mk_slots_step; *remain the prompt tokens left */
+/* slot pslot's next budget prompt tokens, then mk_slots_step; *remain the prompt tokens left, also when the step after
+ * the chunk failed (-1: no chunk was fed). pslot may be among the slots: it steps once its prompt is fed (counts 0 while
+ * *remain > 0) */
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts,
                         int * remain);
 /* the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (long: 32 bits on Windows) */

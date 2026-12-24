@@ -339,6 +339,21 @@ def case_slots_dup(L):
     ok &= check(len(slot_seq(L, h, 0)) == fed and slot_seq(L, h, 1) == s1, "the refused steps changed no slot")
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: its prompt still prefills", L)
     ok &= check(slot_steps(L, h, [0, 1, 2, 3], 2), "slots 0-3: 2 more batched steps", L)
+    # the slot whose prompt is fed may be listed too: it emits nothing while tokens are left. They are reported also when
+    # the step after the chunk fails (here: a buffer of no tokens per slot)
+    more = (list(toks) * (300 // n + 1))[::-1]
+    ok &= check(L.mk_slot_begin2(h, 0, (ctypes.c_int * len(more))(*more), len(more), 0.0, 1.0, 20, 0.0, 1, 0, 0) >= 0,
+                f"slot 0: begin another prompt of {len(more)} tokens", L)
+    sa, out, cnt = arrays([1, 0, 2])
+    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 3, out, 16, cnt, ctypes.byref(left)) == 0 and left.value > 0 and
+                cnt[1] == 0 and cnt[0] > 0 and cnt[2] > 0, "mixed step (slot 0's chunk) of [1, 0, 2]: slots 1 and 2 step", L)
+    was = left.value
+    sa, out, cnt = arrays([1])
+    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 1, out, 0, cnt, ctypes.byref(left)) == -1 and 0 < left.value < was,
+                "mixed step whose tokens do not fit: refused, the prompt tokens left reported", L)
+    sa, out, cnt = arrays([1, 0])
+    ok &= check(L.mk_slots_step_mixed(h, 0, 1 << 30, sa, 2, out, 16, cnt, ctypes.byref(left)) == 0 and left.value == 0 and
+                cnt[0] > 0 and cnt[1] == 1, "mixed step with the prompt's last chunk: slot 0 emits its first token", L)
     ok &= check(L.mk_slot_begin2(h, 0, toks, n, 0.0, 1.0, 20, 0.0, 1, 0, 0) >= 0 and L.mk_slot_prefill(h, 0, 0) == 0,
                 "slot 0: begin a prompt, abandon it", L)
     sa, out, cnt = arrays([0, 1])

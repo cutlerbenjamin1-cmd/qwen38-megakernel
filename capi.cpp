@@ -507,17 +507,17 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
 }
 
 // the next budget tokens of slot pslot's prompt, then mk_slots_step (a failed chunk steps nothing); *remain <- the
-// prompt tokens left
+// prompt tokens left (-1: no chunk was fed), whether the step after the chunk works or not
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts, int * remain) {
+    int rem = -1, r = 0;
     try {
-        int rem = 0;
         slots_out(gpu_engine(hp)->slots_step_mixed(pslot, budget, vec(slots, n), rem), n, out, per, counts);
-        *remain = rem;
-        return 0;
     } catch (...) {
         set_err();
-        return -1;
+        r = -1;
     }
+    if (remain) *remain = rem;
+    return r;
 }
 
 // the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (0, or -1 for no such slot; long: 32 bits
