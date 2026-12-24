@@ -93,7 +93,7 @@ scripts/serve.sh                                                # 127.0.0.1:8080
 scripts/serve.sh 8081 64000                                     # port 8081, 64k context
 scripts/serve.sh 8080 262144                                    # the model's full context (preset F above 176k)
 MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 240000   # preset D (~250k fit beside a desktop)
-MK_HOST=0.0.0.0 MK_ALLOW_HOSTS=gpu-box MK_API_KEY=<a secret> scripts/serve.sh   # the LAN, reached as http://gpu-box:8080
+MK_HOST=0.0.0.0 MK_ALLOW_HOSTS=gpu-box MK_API_KEY=change-me scripts/serve.sh   # the LAN, reached as http://gpu-box:8080
 MK_CHAT_TEMPLATE_KWARGS='{"enable_thinking": false}' scripts/serve.sh   # thinking off unless a request asks
 MK_PARK_MIB=4096 MK_KEEP_WARM_S=0 scripts/serve.sh              # less host memory, no keep-warm
 MK_WATCHDOG_SPIN=0 scripts/serve.sh                             # no CPU core held at 100% while it generates
@@ -374,7 +374,7 @@ the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: e
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_KV` | empty: q8_0 everywhere | per-layer K / V formats on top of the q8_0 cache ([presets, syntax](#kv-cache-presets)) | changes (lossy, KL-gated) | opt-in |
-| `MK_KV_WIN` | `0`: no window | with `MK_KV`: the most recent W positions of every low-bit side also kept as q8_0 in a ring (W up to 2^30, a bound of the ring arithmetic; without `MK_KV` the load says it is ignored) | changes (closer to q8_0) | opt-in |
+| `MK_KV_WIN` | `0`: no window | with `MK_KV`: the most recent W positions of every low-bit side also kept as q8_0 in a ring (W up to 2^30, a bound of the ring arithmetic; without `MK_KV`, or when every side of it has 8 bits, the load says it is ignored) | changes (closer to q8_0) | opt-in |
 | `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 31: the window starts on a 32-position tile). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s | drafts only | slower |
 
 ### Exact reuse and checkpoints
@@ -612,7 +612,7 @@ of them stops the build with an error that names it.
 | `GLIBC_TUNABLES` (make, exported) | `glibc.malloc.hugetlb=1` | lets ptxas's malloc use transparent huge pages: the Linux build runs ~20% faster, same machine code (needs THP in `madvise` or `always` mode; glibc 2.35+) |
 
 `build.ps1` skips the engine's compile when its object is newer than every engine source and was built
-with the same flags. Make targets: `all` (the default: CLI, engine library, tools, and the vision library when
+with the same flags and nvcc version. Make targets: `all` (the default: CLI, engine library, tools, and the vision library when
 llama.cpp's build has libmtmd), `vision`, `check` (the kernel benches' self-checks, no model), `exactness` and `gate`
 (`scripts/exactness.py` and `scripts/gate.sh` on the build, with `MK_MODEL=<gguf>`;
 [BUILDING.md](BUILDING.md#checking-a-build)), `tools/vit_check`, `tests/gguf_fuzz`, `clean`. `NVFLAGS`, `VISION_INC`,
