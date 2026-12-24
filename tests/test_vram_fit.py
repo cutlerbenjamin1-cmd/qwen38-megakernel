@@ -4,9 +4,9 @@ library (a C++ compiler on PATH) whose device allocations fail once the KV cache
 the CUDA sysmem fallback, Linux): the request allocates nothing, so it succeeds. And the fit check counts the scoring
 launches' logits buffer, the one the first scoring launch allocates (logits_alloc), before reading the free memory.
 The prefill chunk the fit check picks without MK_PF_CAP (engine_impl.h's pf_cap_fit, prefill_host.cu's pf_cap_req and
-pf_cap_eff, cut out the same way): 1280 for an MK_EXACT window cache above 96k when it fits, else 1024, else 512; 2048
-elsewhere; MK_PF_CAP as set whatever fits, and the ring clamp after either. The load's MK_KV_WIN rings (loader.cu, cut out
-the same way): a window whose every side has 8 bits makes none and is no window."""
+pf_cap_eff, cut out the same way): 1280 for an MK_EXACT window cache above 96k when it fits, else 1024, else 640,
+else 512; 2048 elsewhere; MK_PF_CAP as set whatever fits, and the ring clamp after either. The load's MK_KV_WIN rings
+(loader.cu, cut out the same way): a window whose every side has 8 bits makes none and is no window."""
 import ctypes
 import os
 import re
@@ -151,7 +151,7 @@ struct MKEngine { struct Impl {
 }; };
 @REQ@
 @EFF@
-static int asked = 0; // (fits' calls: a bit per chunk asked, 1280 / 1024 / 512 / other)
+static int asked = 0; // (fits' calls: a bit per chunk asked, 1280 / 1024 / 640 / other)
 EXPORT int mkt_setenv(const char * name, const char * value) { // (the library's own environment: a static runtime has one)
 #ifdef _WIN32
     return _putenv_s(name, value ? value : "");
@@ -168,7 +168,7 @@ EXPORT int mkt_chunk(int ctx, int win, int ex, int rings, int room, int kvrc) {
         MKEngine::Impl I;
         I.pf_cap_def = MKEngine::Impl::pf_cap_fit(mkenv::opt_int("MK_PF_CAP").has_value(), ctx, win != 0, ex != 0, rings != 0,
                                                   [&](int c) {
-                                                      asked |= c == 1280 ? 1 : c == 1024 ? 2 : c == 512 ? 4 : 8;
+                                                      asked |= c == 1280 ? 1 : c == 1024 ? 2 : c == 640 ? 4 : 8;
                                                       return c <= room;
                                                   });
         return I.pf_cap_eff(ex && rings, kvrc);
@@ -233,12 +233,14 @@ class PfCapChoice(unittest.TestCase):
         self.assertEqual(self.chunk(ctx=96001), (1280, 1))
         self.assertEqual(self.chunk(cap=""), (1280, 1))  # (empty: unset, as the launchers and env_num.h read it)
 
-    def test_else_1024_else_512(self):
+    def test_else_1024_else_640_else_512(self):
         self.assertEqual(self.chunk(room=1279), (1024, 3))
         self.assertEqual(self.chunk(room=1024), (1024, 3))
-        self.assertEqual(self.chunk(room=1023), (512, 3))
-        self.assertEqual(self.chunk(room=0), (512, 3))  # (nothing fits: the check refuses at 512, the -c hint is 512's)
-        # a window but no ring (every side q8_0): no pieces to keep whole, so 1024 first
+        self.assertEqual(self.chunk(room=1023), (640, 7))
+        self.assertEqual(self.chunk(room=640), (640, 7))
+        self.assertEqual(self.chunk(room=639), (512, 7))
+        self.assertEqual(self.chunk(room=0), (512, 7))  # (nothing fits: the check refuses at 512, the -c hint is 512's)
+        # a window but no ring (every side q8_0): no pieces to keep whole, so 1024 first and no 640
         self.assertEqual(self.chunk(rings=0), (1024, 2))
         self.assertEqual(self.chunk(rings=0, room=600), (512, 2))
 
