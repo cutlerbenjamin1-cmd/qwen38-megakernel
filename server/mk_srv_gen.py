@@ -169,7 +169,8 @@ class GenerateMixin:
         todo = {id(im): im for _, im in images if im.encode_s is None}  # (an image the request has twice encodes once)
         first_turn = not any(isinstance(m, dict) and m.get("role") == "assistant" for m in body.get("messages") or [])
         try:
-            tok, reused, step = self.start_reply(toks, max_new, images, gone, first_turn, asked, bool(tools))
+            most = 0 if route == "messages" and body.get("prewarm") else asked  # (0: a cache pre-warm, for cache_switch)
+            tok, reused, step = self.start_reply(toks, max_new, images, gone, first_turn, most, bool(tools))
         except PrefillCancelled as e:  # (e says what the engine kept of it)
             log(f"#{rid} the client disconnected during the prefill of {len(toks):,} tok: stopped after "
                 f"{secs(time.time() - t0)} ({e})")

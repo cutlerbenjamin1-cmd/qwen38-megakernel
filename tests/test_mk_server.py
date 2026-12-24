@@ -2771,6 +2771,9 @@ class _StoreEngine(_ScriptEngine):
     def store_budget(self, nbytes):
         self.budget = nbytes
 
+    def store_reserve(self, nbytes):
+        pass
+
     def store_info(self):
         used = sum(e[3] for e in self.entries.values())
         return {"budget": self.budget, "allocated": used, "used": used, "parked": len(self.entries), "last_bytes": 0,
@@ -3002,6 +3005,9 @@ class HostCacheTests(_HttpCase):
         log = self.quiet(lambda: self.assertIsNone(srv.park_live(eng.seq, "test")))
         self.assertEqual(eng.ops, [], log)
         self.assertIn("of host memory (--park-mib 1)", log)
+        srv.args.park_mib = 4  # (the host gave the store less than its budget: the option is not what is short)
+        log = self.quiet(lambda: self.assertIsNone(srv.park_live(eng.seq, "test")))
+        self.assertIn("of host memory (the store holds 1 MiB of --park-mib 4: the host had no more page-locked memory)", log)
 
     def test_a_conversation_that_fits_with_fewer_checkpoints_is_parked_with_those(self) -> None:
         eng = _StoreEngine(["a", "b"])
@@ -3037,6 +3043,33 @@ class HostCacheTests(_HttpCase):
                 log = self.quiet(lambda: srv.side_start(eng.seq, 50, 8))
                 self.assertEqual([o[0] for o in eng.ops], ["short", "drop", "side_begin"], log)
                 self.assertIsNotNone(srv.side)
+
+    def test_a_side_request_finds_the_store_short_before_the_kept_sequence_is_moved(self) -> None:
+        """side_begin takes one chunk of the store and the copies the rest as the reply grows: the memory for them is
+        allocated first, and a host without it shows while a parked conversation can still make room"""
+        for grow in (False, True):
+            eng = _StoreEngine(["a"] * 40)
+            srv, _ = self.serve_store(eng, side_max=200, park_mib=4)
+            srv.rid, srv.cache_s = 1, 0.0
+            self._parked(srv, eng, 300, 300)
+            eng.seq, eng.dn_c, eng.cks = [6] * 500, 500, [400]
+            most = [10**9 if grow else 700000]  # (the bytes the host gives)
+
+            def reserve(n, eng=eng, most=most):
+                if eng.store_info()["used"] + n > most[0]:
+                    eng.budget = min(eng.budget, most[0])
+                    eng.ops.append(("short",))
+            eng.store_reserve = reserve
+            with mock.patch.object(self.mk, "SIDE_REPLY_ROOM", 16), mock.patch.object(self.mk, "SIDE_ROWS", 8):
+                log = self.quiet(lambda: srv.side_start(eng.seq, 50, -1))
+                if grow:
+                    self.assertEqual([o[0] for o in eng.ops], ["side_begin"], log)
+                    most[0] = 610000
+                    srv.side_n = srv.side_rows  # (the reply has reached the rows room was made for)
+                    self.quiet(srv.side_step)
+                    self.assertEqual([o[0] for o in eng.ops], ["side_begin", "short", "drop"])
+                else:
+                    self.assertEqual([o[0] for o in eng.ops], ["short", "drop", "side_begin"], log)
 
     def test_the_environment_can_turn_the_host_cache_off(self) -> None:
         import os

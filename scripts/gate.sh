@@ -61,7 +61,7 @@ stale=$(find "$REPO" -maxdepth 1 \( -name '*.cu' -o -name '*.cuh' -o -name '*.h'
 # (the vision library, which exactness's image leg and tools/mkv_test load: against its own sources, when it is built)
 VLIB=$REPO/libqwen38vision.so
 if [ -f "$VLIB" ]; then
-    stale=$(find "$REPO/vision" -maxdepth 1 \( -name 'mk_vision.*' -o -name 'vit_cpu.*' \) -newer "$VLIB" | head -3)
+    stale=$(find "$REPO/vision" -maxdepth 1 \( -name 'mk_vision.*' -o -name 'vit_cpu.*' -o -name decode_limits.h \) -newer "$VLIB" | head -3)
     [ -z "$stale" ] || die "libqwen38vision.so is older than $(printf '%s\n' "$stale" | sed 's|.*/||' | tr '\n' ' ')- run make vision"
 fi
 if [ -n "$REC" ]; then

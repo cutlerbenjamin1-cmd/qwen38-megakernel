@@ -206,7 +206,7 @@ class _CkSlotEngine(_SlotEngine):
 
     def __init__(self, exact=True, **kw):
         super().__init__(**kw)
-        self.exact, self.cks, self.done = exact, {}, {}
+        self.exact, self.cks, self.done, self.start = exact, {}, {}, {}
 
     def slot_begin(self, slot, toks, temp, top_p, top_k, min_p, seed):
         seq, cks = self.seqs.get(slot, []), self.cks.get(slot, [])
@@ -221,6 +221,7 @@ class _CkSlotEngine(_SlotEngine):
         self.seqs[slot], self.pend[slot], self.first[slot] = list(toks[:c]), list(toks[c:]), None
         self.sp[slot] = (temp, seed)
         self.done.pop(slot, None)
+        self.start[slot] = c
         self.calls.append(("begin", slot, c))
         return c
 
@@ -229,7 +230,9 @@ class _CkSlotEngine(_SlotEngine):
         if budget > 0 and not left:
             self.done[slot] = self.plen[slot]
             p = self.plen[slot] - 1
-            self.cks[slot] = (self.cks[slot] + [p // 32 * 32 if self.exact else p])[-2:]
+            p = p // 32 * 32 if self.exact else p
+            if p > self.start[slot]:  # (none where the prompt goes on from)
+                self.cks[slot] = (self.cks[slot] + [p])[-2:]
         return left
 
 
@@ -334,6 +337,14 @@ def _reply_of(path, body, status, data):
 def _chat(text, **kw):
     return {"messages": [{"role": "system", "content": "You are a test."}, {"role": "user", "content": text}],
             "max_tokens": 400, "temperature": 0, **kw}
+
+
+IM, END, NL, SYSTEM, USER, ASSISTANT = range(900, 906)  # a chat template's tokens, for prompts given as token ids
+
+
+def _prompt(*msgs):
+    """(role, content tokens) messages and the generation prompt, as a chat template renders them"""
+    return [t for role, body in msgs for t in (IM, role, NL, *body, END, NL)] + [IM, ASSISTANT, NL]
 
 
 class CommonPrefixTests(unittest.TestCase):
@@ -619,6 +630,239 @@ class AgentsTests(unittest.TestCase):
                     self.assertEqual(turn(common + [7] * 300), (short, 0))
                     # (the checkpoints the choice goes by are the slots')
                     self.assertEqual(srv.sched.cks, [eng.cks[s] for s in range(n)])
+
+    def slots_of_chats(self, n, exact=True, marker=(IM, ASSISTANT)):
+        """n slots that go back to checkpoints only (_CkSlotEngine), for prompts of _prompt: turn(tokens) runs a request
+        alone and returns (its slot, the tokens it reused)"""
+        eng = _CkSlotEngine(exact=exact, delay=0.0, ctx=8192)
+        with unittest.mock.patch.object(self.mk.SlotServer, "asst_marker", marker):
+            srv = _slot_server(self.mk, eng, n=n, ctx=8192)
+
+        def turn(toks):
+            job = srv.sched.submit(toks, (0.0, 1.0, 32, 0.0, 1), 4)
+            try:
+                reused = job.prompt(lambda: False)[1]
+                while job.step():
+                    pass
+                return job.slot, reused
+            finally:
+                job.close()
+                self.idle(srv)
+        turn.sched = srv.sched
+        return turn
+
+    @staticmethod
+    def body(k, n):
+        return list(range(1000 + 100 * k, 1000 + 100 * k + n))
+
+    def agent(self):
+        """an agent's conversation: its messages (the first one the system prompt), three tool results, each answered"""
+        b = self.body
+        return [(SYSTEM, b(0, 600)), (USER, b(10, 100)), (ASSISTANT, b(20, 60)), (USER, b(30, 1500)), (ASSISTANT, b(50, 60)),
+                (USER, b(60, 900)), (ASSISTANT, b(80, 60)), (USER, b(90, 60))]
+
+    def run_agent(self, turn, msgs):
+        """the conversation's requests so far, one per user message; returns the slot of the last"""
+        for n in range(2, len(msgs) + 1, 2):
+            slot, _ = turn(_prompt(*msgs[:n]))
+        return slot
+
+    def test_a_conversation_with_its_history_edited_stays_in_its_slot(self) -> None:
+        """a client changes an earlier message, before the slot's checkpoints: the prompt starts over in any slot, so it
+        takes the one with its own old copy, not an empty one and not another conversation's (which would then come back
+        and evict it in turn)"""
+        b, x = self.body, self.agent()
+        more = [(ASSISTANT, b(100, 60)), (USER, b(110, 60))]
+        edits = {"a tool result cleared: shorter": x[:3] + [(USER, [7])] + x[4:] + more,
+                 "a block dropped, a long result added": x[:3] + [(USER, b(30, 1400))] + x[4:] + more[:1] + [
+                     (USER, b(120, 900))],
+                 "the first reply without its thinking": x[:2] + [(ASSISTANT, b(20, 60)[40:])] + x[3:] + more}
+        for name, x2 in edits.items():
+            for n in (2, 4):
+                for exact in (True, False):
+                    why, turn = (name, n, exact), self.slots_of_chats(n, exact)
+                    own = self.run_agent(turn, x)
+                    y = [(SYSTEM, b(0, 600)), (USER, b(200, 400))]
+                    other, _ = turn(_prompt(*y))
+                    self.assertNotEqual(own, other, why)
+                    self.assertEqual(turn(_prompt(*x2)), (own, 0), why)
+                    for r in range(3):  # (each goes on in its own slot, from its last prompt)
+                        for k, (msgs, slot) in enumerate(((y, other), (x2, own))):
+                            last = len(_prompt(*msgs)) - 1
+                            msgs += [(ASSISTANT, b(210 + 10 * r + 5 * k, 50)), (USER, b(250 + 10 * r + 5 * k, 50))]
+                            self.assertEqual(turn(_prompt(*msgs)), (slot, last // 32 * 32 if exact else last), (why, r, k))
+
+    def test_an_edited_conversation_goes_to_the_later_of_two_copies(self) -> None:
+        """two slots hold the conversation, one a turn further (its last request sent again beside its next turn): with an
+        early message edited both match alike, and the later copy makes room"""
+        b, x = self.body, self.agent()
+        turn = self.slots_of_chats(2)
+        own = self.run_agent(turn, x)
+        x2 = x + [(ASSISTANT, b(100, 60)), (USER, b(110, 60))]
+        sched = turn.sched
+        with sched.cv:  # (both wait before a slot is given out)
+            jobs = [sched.submit(_prompt(*m), (0.0, 1.0, 32, 0.0, 1), 4) for m in (x, x2)]
+        for job in jobs:
+            job.prompt(lambda: False)
+            while job.step():
+                pass
+        self.assertEqual([j.slot for j in jobs], [own, 1 - own])
+        x3 = x2[:3] + [(USER, [7])] + x2[4:] + [(ASSISTANT, b(120, 60)), (USER, b(130, 60))]
+        self.assertEqual(turn(_prompt(*x3)), (1 - own, 0))
+
+    def test_a_prompt_that_only_shares_a_beginning_takes_an_empty_slot(self) -> None:
+        """a prompt that shares the first messages of a slot's conversation without being its continuation takes an empty
+        slot, and both go on in theirs: neither evicts the other"""
+        b, x = self.body, self.agent()
+        others = {"a fork from an early turn": x[:3] + [(USER, b(300, 50))],
+                  "a longer fork": x[:3] + [(USER, b(300, 50)), (ASSISTANT, b(310, 60)), (USER, b(320, 3000)),
+                                            (ASSISTANT, b(360, 60)), (USER, b(370, 60))],
+                  "the same first message, another reply": x[:2] + [(ASSISTANT, b(300, 50)), (USER, b(310, 50))],
+                  "the same first message, sent again": x[:2],
+                  "another first message": x[:1] + [(USER, b(300, 100))],
+                  "its messages quoted under another system prompt": [(SYSTEM, b(300, 50))] + x[1:] + [
+                      (ASSISTANT, b(310, 60)), (USER, b(320, 40))]}
+        for name, z in others.items():
+            for n in (2, 4):
+                turn = self.slots_of_chats(n)
+                own = self.run_agent(turn, x)
+                slot, reused = turn(_prompt(*z))
+                self.assertNotEqual(slot, own, (name, n))
+                self.assertEqual(reused, 0, (name, n))
+                msgs, z = list(x), list(z)
+                for r in range(3):
+                    for k, (m, at) in enumerate(((msgs, own), (z, slot))):
+                        last = len(_prompt(*m)) - 1
+                        m += [(ASSISTANT, b(400 + 10 * r + 5 * k, 50)), (USER, b(440 + 10 * r + 5 * k, 50))]
+                        self.assertEqual(turn(_prompt(*m)), (at, last // 32 * 32), (name, n, r, k))
+
+    def idle_slots(self, n, *convs):
+        """n slots and a clock the test sets: (turn, now, slots), each (messages, seconds) of convs run in turn and idle
+        that long now"""
+        turn, now = self.slots_of_chats(n), [1000.0]
+        turn.sched.clock = lambda: now[0]
+        end, slots = 1000.0 + max((s for _, s in convs), default=0), []
+        for msgs, idle in convs:
+            now[0] = end - idle
+            slots.append(turn(_prompt(*msgs))[0])
+        self.assertEqual(sorted(slots), list(range(len(convs))))
+        now[0] = end
+        return turn, now, slots
+
+    def chat_of(self, k, n):
+        """a first request of its own under the shared system prompt: n tokens beside that prompt"""
+        return [(SYSTEM, self.body(0, 600)), (USER, list(range(5000 + 5000 * k, 5000 + 5000 * k + n)))]
+
+    def test_a_long_conversation_that_waits_outlasts_finished_short_ones(self) -> None:
+        """an agent's main conversation waits minutes for its subagents: a new one takes the slot of a finished one, a
+        minute old, not the main conversation's"""
+        for idle in (60, 600, 1200):  # (4.6 times as long, it lasts until 300 + its seconds are 4.6 times 300 + 60)
+            main = self.chat_of(1, 5000)
+            turn, now, (own, done) = self.idle_slots(2, (main, idle), (self.chat_of(3, 600), 60))
+            self.assertEqual(turn(_prompt(*self.chat_of(4, 600))), (done, 0), idle)
+            now[0] += 60
+            self.assertEqual(turn(_prompt(*self.chat_of(5, 600))), (done, 0), idle)
+            last = len(_prompt(*main)) - 1
+            main += [(ASSISTANT, [7] * 40), (USER, [8] * 40)]
+            self.assertEqual(turn(_prompt(*main)), (own, last // 32 * 32), idle)
+
+    def test_a_long_conversation_nobody_continues_makes_room_in_the_end(self) -> None:
+        """two short conversations in use beside it: the one of them that is due does not evict the other"""
+        dead, a = self.chat_of(1, 5000), self.chat_of(3, 600)
+        turn, now, (old, slot) = self.idle_slots(2, (dead, 3600), (a, 5))
+        self.assertEqual(turn(_prompt(*self.chat_of(4, 600))), (old, 0))
+        now[0] += 5
+        last = len(_prompt(*a)) - 1
+        self.assertEqual(turn(_prompt(*a, (ASSISTANT, [7] * 40), (USER, [8] * 40))), (slot, last // 32 * 32))
+
+    def test_of_conversations_idle_equally_long_the_shorter_makes_room(self) -> None:
+        for idle in (0, 60, 7200):
+            for sizes in ((900, 400, 700), (400, 900, 700)):
+                turn, _, slots = self.idle_slots(3, *((self.chat_of(k + 1, n), idle) for k, n in enumerate(sizes)))
+                self.assertEqual(turn(_prompt(*self.chat_of(5, 300))), (slots[sizes.index(400)], 0), (idle, sizes))
+
+    def test_idle_time_counts_only_when_a_conversation_has_to_go(self) -> None:
+        """a prompt that could resume at a checkpoint of a conversation idle for hours: an empty slot and the prompt's own
+        go before it. Without either, what it saves counts beside what is lost"""
+        b = self.body
+        head = [(SYSTEM, b(0, 600)), (USER, b(10, 1000))]  # (a request of its own: a checkpoint at its end)
+        cut = (len(_prompt(*head)) - 1) // 32 * 32
+        parent = head + [(ASSISTANT, b(30, 60)), (USER, b(40, 2500))]
+        fork = head + [(ASSISTANT, b(30, 60)), (USER, b(80, 300))]
+        turn, now, (at,) = self.idle_slots(2, (head, 0))
+        self.assertEqual(turn(_prompt(*parent)), (at, cut))
+        now[0] += 7200
+        self.assertEqual(turn(_prompt(*fork)), (1 - at, 0))  # (an empty slot)
+        # the prompt's own slot, its history edited before its checkpoints
+        own = head + [(ASSISTANT, b(100, 60)), (USER, b(110, 500)), (ASSISTANT, b(120, 60)), (USER, b(130, 60))]
+        turn, now, (at,) = self.idle_slots(2, (own[:4], 0))
+        self.assertEqual(turn(_prompt(*own))[0], at)
+        self.assertEqual(turn(_prompt(*head)), (1 - at, 0))
+        self.assertEqual(turn(_prompt(*parent)), (1 - at, cut))
+        now[0] += 7200
+        edited = own[:3] + [(USER, [7])] + own[4:] + [(ASSISTANT, b(140, 60)), (USER, b(150, 60))]
+        self.assertEqual(turn(_prompt(*edited)), (at, 0))
+        # neither: 1,600 tokens saved for 2,600 lost, or none for 900
+        for idle, want in ((0, "short"), (7200, "parent")):
+            turn, now, (at,) = self.idle_slots(2, (head, 0))
+            self.assertEqual(turn(_prompt(*parent)), (at, cut))
+            self.assertEqual(turn(_prompt(*self.chat_of(5, 300))), (1 - at, 0))
+            now[0] += idle
+            self.assertEqual(turn(_prompt(*fork)), (at, cut) if want == "parent" else (1 - at, 0), idle)
+
+    def test_idle_time_starts_when_a_reply_or_an_abandoned_prompt_ends(self) -> None:
+        with unittest.mock.patch.dict("os.environ", {"MK_PF_SOLO": "320"}):
+            eng = _CkSlotEngine(delay=0.0, prefill_delay=0.02)
+            srv = _slot_server(self.mk, eng, n=1)
+        sched, now = srv.sched, [10.0]
+        sched.clock = lambda: now[0]
+        for left, at in ((False, 20.0), (True, 30.0)):
+            job = sched.submit(list(range(1000, 3000)) if left else [5] * 40, (0.0, 1.0, 32, 0.0, 1), 4)
+            t0 = time.time()
+            while job.state == "queued":
+                self.assertLess(time.time() - t0, 10)
+                time.sleep(0.001)
+            now[0] = at  # (its prompt is being fed)
+            if left:
+                job.close()
+            self.idle(srv)
+            self.assertEqual(sched.since, [at])
+
+    def test_without_the_assistant_tokens_the_slot_choice_goes_by_reuse_alone(self) -> None:
+        """a vocabulary or template without <|im_start|>assistant: an edited conversation is taken for another one, and the
+        shortest makes room"""
+        b, x = self.body, self.agent()
+        turn = self.slots_of_chats(2, marker=())
+        own = self.run_agent(turn, x)
+        other, _ = turn(_prompt((SYSTEM, b(0, 600)), (USER, b(200, 400))))
+        self.assertNotEqual(own, other)
+        x2 = x[:3] + [(USER, [7])] + x[4:] + [(ASSISTANT, b(100, 60)), (USER, b(110, 60))]
+        self.assertEqual(turn(_prompt(*x2)), (other, 0))
+
+    def test_the_slot_choice_knows_which_prompts_save_a_checkpoint(self) -> None:
+        """a prompt abandoned at a grid point, then sent with up to 32 more tokens: the engine saves no checkpoint at the
+        position it goes on from, and the slot choice counts on none"""
+        with unittest.mock.patch.dict("os.environ", {"MK_PF_SOLO": "320"}):
+            eng = _CkSlotEngine(delay=0.0, prefill_delay=0.02)
+            srv = _slot_server(self.mk, eng, n=1)
+        sched, sp, prompt = srv.sched, (0.0, 1.0, 32, 0.0, 1), list(range(1000, 3000))
+        job = sched.submit(prompt, sp, 4)
+        t0 = time.time()
+        while job.left == len(prompt):
+            self.assertLess(time.time() - t0, 10)
+            time.sleep(0.001)
+        job.close()
+        self.idle(srv)
+        kept = sched.held[0]
+        self.assertTrue(0 < kept < len(prompt) and kept % 320 == 0, kept)
+        for n, cks in ((kept + 20, []), (kept + 100, [(kept + 99) // 32 * 32])):
+            job = sched.submit(prompt[:n], sp, 4)
+            job.prompt(lambda: False)
+            while job.step():
+                pass
+            job.close()
+            self.idle(srv)
+            self.assertEqual((sched.cks[0], eng.cks[0]), (cks, cks), n)
 
     def test_the_first_token_goes_out_when_the_prompt_is_in(self) -> None:
         """a prompt fed beside a decoding slot: its first token goes out right after its last chunk, before the slots' next

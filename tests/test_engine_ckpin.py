@@ -3,6 +3,8 @@
 resumes there although the pool thinned the conversation's older checkpoints or the conversation was parked; a parked
 conversation restored only for its system prompt stays parked. Fake engines and the test server come from
 test_mk_server.py / test_engine_side.py."""
+import http.client
+import json
 import os
 import sys
 import unittest
@@ -190,6 +192,51 @@ class PinnedCheckpointTests(base._HttpCase):
         self.assertGreaterEqual(self.cached(out["a"]), out["a_len"] - 1, log)
         a_entry = [o for o in eng.ops if o[0] == "park" and o[2] == out["a_len"]]
         self.assertEqual(len(a_entry), 2, log)  # (parked when the other client came, again when B took its prefix)
+
+    def messages(self, http_, task, max_tokens, tools=False, system=SYS):
+        """a /v1/messages request with one user message: its reply"""
+        body = {"model": "m", "max_tokens": max_tokens, "system": system, "messages": [{"role": "user", "content": task}]}
+        if tools:
+            body["tools"] = [{"name": "read_file", "description": "", "input_schema": {"type": "object", "properties": {}}}]
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=20)
+        c.request("POST", "/v1/messages", json.dumps(body), {"Content-Type": "application/json"})
+        r = c.getresponse()
+        data = json.loads(r.read())
+        c.close()
+        self.assertEqual(r.status, 200, data)
+        return data
+
+    def test_a_pre_warm_beside_a_longer_conversation_serves_the_next_request(self) -> None:
+        """max_tokens 0 with a system prompt and any user text, beside a longer live conversation: the real request that
+        follows resumes at the system prompt's end, and the conversation finds its next turn cached. One that cannot be
+        parked stays live"""
+        first = self.session("task one: " + "fix the bug " * 250, system="another client. " * 80)
+        for tools in (True, False):
+            for park_mib, want in ((8, self.anchor()), (2, 0)):
+                eng = _PinEngine(["a", "b"])
+                srv, http_ = self.serve_pin(eng, park_mib=park_mib)
+                srv.args.side_max, out = 8192, {}
+
+                def run():
+                    ra = self.chat(http_, first, tools=base.TOOLS)
+                    kept = list(eng.seq)
+                    out["warm"] = self.messages(http_, "warmup", 0, tools)
+                    out["ops"], out["live"] = [o[0] for o in eng.ops], eng.seq == kept
+                    out["low"] = [e.low for e in srv.parked.values() if len(e.seq) == len(kept)] + [bool(srv.live_low)]
+                    if want:
+                        out["real"] = self.messages(http_, "a real question", 2000, tools)
+                    out["a2"] = self.chat(http_, self.follow_up(first, ra), tools=base.TOOLS)
+                    return kept
+                kept = []
+                log = self.quiet(lambda: kept.extend(run()))
+                why = (tools, park_mib, log)
+                self.assertEqual((out["warm"]["content"], out["warm"]["usage"]["output_tokens"]), ([], 0), why)
+                self.assertGreaterEqual(self.cached(out["a2"]), len(kept) - 10, why)
+                if want:
+                    self.assertEqual((out["ops"], out["low"]), (["park"], [False, False]), why)
+                    self.assertEqual(out["real"]["usage"]["cache_read_input_tokens"], want, why)
+                else:  # (a side request, as any short prompt beside a conversation too large to park)
+                    self.assertEqual((out["ops"][0], out["live"]), ("side_begin", True), why)
 
     def test_a_low_priority_conversation_parked_again_for_a_new_session_stays_low(self) -> None:
         eng = _PinEngine(["a", "b"])

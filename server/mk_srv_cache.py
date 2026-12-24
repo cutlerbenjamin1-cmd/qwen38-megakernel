@@ -58,17 +58,21 @@ class CacheMixin:
         (0 < max_tokens <= SIDE_REPLY_MAX); its own conversation is parked after it (side_finish), so a chat without
         tools continues as side requests, and any request without tools that would displace a conversation with tools
         runs beside it too. A new agent session's first turn (tools, a long reply) parks the live conversation like any
-        conversation, so its next turns find it cached."""
+        conversation, so its next turns find it cached; so does a cache pre-warm (max_tokens 0), whose next request
+        resumes at the end of the system prompt they share: a side request keeps no checkpoint there. Where the live
+        conversation cannot be parked, the pre-warm is a side request: it never costs that conversation."""
         eng, a = self.eng, self.args
         self.cache_pre, self.next_low, self.debris = "", "", None
         seq = eng.sequence()
         live = self.resume_point(seq, eng.committed(), eng.checkpoints(), self.img_spans, toks, spans)
         lost = len(seq) - live[2]  # cached positions the normal path would discard
         cont = self.live_gen >= 0 and live[0] >= self.live_gen  # (diverges in the live one's generation prompt / reply)
+        prewarm = max_tokens == 0
+        one_shot = not self.parkable() if prewarm and a.park_mib > 0 else not tools or 0 < max_tokens <= SIDE_REPLY_MAX
         # a side request's own conversation that this one-shot prompt continues (it matches up to that conversation's
         # generation prompt): a side request again, resumed there, while the live conversation stays aside
         side_ok = (a.side_max > 0 and len(toks) <= a.side_max and not cont and lost >= max(2 * len(toks), a.park_min)
-                   and (a.park_mib <= 0 or not tools or 0 < max_tokens <= SIDE_REPLY_MAX))
+                   and (a.park_mib <= 0 or one_shot))
         if side_ok and self.side_keep() and self.parked:
             best = None
             for e in self.parked.values():
@@ -121,7 +125,7 @@ class CacheMixin:
             # that quote a conversation (titles, tags) look the same until they answer: the replaced conversation's mark
             # holds only for a summary's answer (debris_finish); the one-shot's own conversation stays low either
             # way, and takes no room from a conversation of normal priority when it is parked (park_live)
-            debris = "" if tools or not self.live_tools else "replaced by a request without tools"
+            debris = "" if tools or prewarm or not self.live_tools else "replaced by a request without tools"
             mark = bool(debris) and not self.live_low  # (provisional: debris_finish may take it back)
             e = self.park_live(seq, "a new conversation", low=self.live_low or debris, provisional=mark)
             self.debris = e if mark else None
@@ -154,13 +158,21 @@ class CacheMixin:
         """budget (bytes), or what the engine's store holds at most once the host had no more page-locked memory for it"""
         return min(budget, self.eng.store_info().get("budget", budget))
 
+    def room_for(self, need, budget, keep=None, side_only=False):
+        """make_room could make the room"""
+        return self.eng.store_info()["used"] + need <= budget + sum(e.nbytes for p, e in self.parked.items()
+                                                                   if p != keep and (e.side or e.low or not side_only))
+
+    def parkable(self):
+        """park_live would park the live conversation, with one checkpoint if not more"""
+        return self.room_for(self.eng.park_need(min(self.args.park_cks, 1)), self.store_limit(self.args.park_mib << 20),
+                             side_only=bool(self.live_low))
+
     def make_room(self, need, budget, keep=None, side_only=False, partly=False):
         """evicts parked conversations, side requests' own ones and low-priority ones first, each tier least recently
         parked first (never `keep`, the one about to be restored; side_only: only those), until `need` more bytes fit in
         `budget`; False: they do not, and nothing was evicted (partly: all that could be, for a need that is an estimate)"""
-        used = self.eng.store_info()["used"]
-        if not partly and used + need > budget + sum(e.nbytes for p, e in self.parked.items()
-                                                     if p != keep and (e.side or e.low or not side_only)):
+        if not partly and not self.room_for(need, budget, keep, side_only):
             return False
         while self.eng.store_info()["used"] + need > budget:
             pid = next((p for p, e in self.parked.items() if p != keep and (e.side or e.low)), None)
@@ -202,8 +214,9 @@ class CacheMixin:
                     continue
                 need = eng.park_need(min(a.park_cks, 1))
                 if need > budget:
-                    log(f"#{self.rid} not parked: the cached {len(seq):,} tok need {mib(need)} of host memory "
-                        f"(--park-mib {a.park_mib:,})")
+                    most = (f"--park-mib {a.park_mib:,}" if budget >= a.park_mib << 20 else
+                            f"the store holds {mib(budget)} of --park-mib {a.park_mib:,}: the host had no more page-locked memory")
+                    log(f"#{self.rid} not parked: the cached {len(seq):,} tok need {mib(need)} of host memory ({most})")
                 elif side_only:
                     log(f"#{self.rid} not parked: the cached {len(seq):,} tok ({mib(need)}) have low priority ({low}) and "
                         f"do not fit in the host store without evicting a conversation of normal priority")
@@ -263,9 +276,13 @@ class CacheMixin:
         live = state + rings if getattr(eng, "store_live", True) else 0
         self.side_n = n + 1  # (the sequence after its prefill)
         self.side_rows = self.side_reach(n + (min(max_tokens, SIDE_REPLY_ROOM) if max_tokens > 0 else SIDE_REPLY_ROOM))
+        slack = 0
+        if resume is not None:  # (side_unpark: the rows of its whole conversation, which can be longer than the prompt
+            # that continues it, and two chunks more than it copies, beside the one side_begin takes)
+            self.side_rows = max(self.side_rows, self.side_reach(len(resume.seq)))
+            slack = 3 * getattr(eng, "store_chunk", 0)
         for _ in range(2):  # (again when the engine finds less page-locked memory than the budget: store_limit)
-            self.make_room(live + pt * min(len(seq), self.side_rows) + ck, self.store_limit(self.store_mib << 20),
-                           keep=resume.id if resume else None, partly=True)
+            self.side_room(live + pt * min(len(seq), self.side_rows) + ck + slack, keep=resume.id if resume else None)
             if eng.side_begin():
                 break
         else:
@@ -286,6 +303,17 @@ class CacheMixin:
             self.count(side_resumed=1)
             self.cache_pre += f"its parked conversation ({len(resume.seq):,} tok) restored in {info['last_ms']:.0f} ms; "
 
+    def side_room(self, need, keep=None):
+        """has the store hold `need` free bytes for a side request (evicting for them: make_room; an estimate), allocated
+        now: where the host has less page-locked memory than the budget, room is made within what it gave, before a copy
+        fails and the kept sequence is lost"""
+        for _ in range(2):
+            limit = self.store_limit(self.store_mib << 20)
+            self.make_room(need, limit, keep=keep, partly=True)
+            self.eng.store_reserve(need)
+            if self.store_limit(self.store_mib << 20) >= limit:
+                break
+
     @staticmethod
     def side_reach(n):
         """the kept sequence's rows a side request of n positions has copied out: its launches write up to 2 x 16 rows past
@@ -300,7 +328,7 @@ class CacheMixin:
             kept, rows = self.side[0], self.side_reach(self.side_n + SIDE_REPLY_ROOM)
             more = min(kept, rows) - min(kept, self.side_rows)
             if more > 0:
-                self.make_room(eng.kv_sizes()[0] * more, self.store_limit(self.store_mib << 20), partly=True)
+                self.side_room(eng.kv_sizes()[0] * more)
             self.side_rows = rows
         out = eng.step()
         self.side_n += len(out)
@@ -324,7 +352,8 @@ class CacheMixin:
                     own = (list(eng.sequence()), sorted(eng.checkpoints())[-SIDE_PARK_CKS:], eng.committed(), self.img_spans,
                            self.live_gen, eng.park_need(SIDE_PARK_CKS))
                     # (no room: other kinds of parked conversations are not evicted for it)
-                    room = own[5] <= a.park_mib << 20 and self.make_room(own[5], a.park_mib << 20, side_only=True)
+                    budget = self.store_limit(a.park_mib << 20)
+                    room = own[5] <= budget and self.make_room(own[5], budget, side_only=True)
                 if own is not None and room:
                     ok, pid = eng.side_end_park(SIDE_PARK_CKS)
                 else:

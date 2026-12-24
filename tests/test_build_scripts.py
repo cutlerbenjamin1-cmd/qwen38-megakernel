@@ -288,17 +288,21 @@ class GateScript(unittest.TestCase):
         # (exactness's image leg and tools/mkv_test load it: a library older than its sources is not this tree's)
         vision = os.path.join(self.tmp, "repo", "vision")
         os.makedirs(vision)
-        for f in ("mk_vision.cpp", "mkv_test.cpp"):
+        for f in ("mk_vision.cpp", "decode_limits.h", "mkv_test.cpp"):
             open(os.path.join(vision, f), "w").close()
         lib = os.path.join(self.tmp, "repo", "libqwen38vision.so")
         open(lib, "w").close()
         os.utime(os.path.join(vision, "mkv_test.cpp"), (2e9, 2e9))  # (a test's source: not the library's)
         r = self.run_gate(os.path.join(self.tmp, "fresh"))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # (it ran, with nothing to check)
-        os.utime(os.path.join(vision, "mk_vision.cpp"), (2e9, 2e9))
-        r = self.run_gate(os.path.join(self.tmp, "stale"))
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("libqwen38vision.so is older than mk_vision.cpp - run make vision", r.stderr)
+        for f in ("mk_vision.cpp", "decode_limits.h"):
+            src = os.path.join(vision, f)
+            was = os.stat(src).st_mtime
+            os.utime(src, (2e9, 2e9))
+            r = self.run_gate(os.path.join(self.tmp, "stale"))
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(f"libqwen38vision.so is older than {f} - run make vision", r.stderr)
+            os.utime(src, (was, was))
 
     def test_out_takes_an_earlier_gate_run_and_a_new_directory(self):
         earlier = os.path.join(self.tmp, "gate-out")

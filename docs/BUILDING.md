@@ -192,7 +192,7 @@ python -m venv .venv; .venv\Scripts\pip install -r requirements.txt huggingface_
   needs no CUDA compile); `-Arch sm_86` overrides the GPU architecture (default: the first GPU's); `-Llama` points at
   another llama.cpp build; `-Cuda` at the toolkit; `-Release` is the packages' build (as `make RELEASE=1`, and source
   file names without this folder or llama.cpp's). An engine object that is newer than the sources and was built with
-  the same flags is reused.
+  the same flags and nvcc version is reused.
 - **The Windows-only files** are `compat_win32.h` / `.cpp` and `vision/win32.h` / `.cpp` (POSIX / Win32 shims); the
   Linux build does not compile them.
 

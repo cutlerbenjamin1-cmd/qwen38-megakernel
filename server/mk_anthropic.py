@@ -271,7 +271,7 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
         kw["enable_thinking"] = on
     if is_prewarm(body):
         _check_prewarm(body, think)
-        out["max_tokens"] = 1
+        out["max_tokens"], out["prewarm"] = 1, True  # (prewarm: for Server._generate)
     eff = EFFORT.get(oc.get("effort")) if isinstance(oc, dict) else None
     if eff and kw["enable_thinking"]:  # (over chat_template_kwargs' reasoning_effort, as on the chat route: render)
         out["reasoning_effort"] = eff

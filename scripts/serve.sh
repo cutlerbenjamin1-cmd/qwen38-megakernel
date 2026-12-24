@@ -89,7 +89,7 @@ fi
 # beside the cache, else 1024, 640 or 512)
 PFA=
 # (a window: a number above 0, as the engine reads MK_KV_WIN)
-[ -n "${MK_KV:-}" ] && [[ ${MK_KV_WIN:-} =~ ^[[:space:]]*[+]?0*[1-9][0-9]*$ ]] && [ "${MK_EXACT_REUSE:-1}" != 0 ] && PFA=1
+[ -n "${MK_KV:-}" ] && [[ ${MK_KV_WIN:-} =~ ^[[:space:]]*[+]?0*[1-9][0-9]*[[:space:]]*$ ]] && [ "${MK_EXACT_REUSE:-1}" != 0 ] && PFA=1
 if [ "$CTX" -gt 96000 ] && [ -z "$PFA" ]; then export MK_PF_CAP="${MK_PF_CAP:-1024}"; fi
 PFC="${MK_PF_CAP:-2048}"
 [ -z "${MK_PF_CAP:-}" ] && [ -n "$PFA" ] && [ "$CTX" -gt 96000 ] && PFC="1280 if it fits"

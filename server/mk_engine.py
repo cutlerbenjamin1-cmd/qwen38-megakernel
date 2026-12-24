@@ -3,6 +3,7 @@ import array
 import contextlib
 import ctypes
 import json
+import os
 import re
 import threading
 
@@ -168,6 +169,8 @@ class Engine:
         # a side request's own conversation parked after it, and continued inside a later one (libraries before: neither)
         # (MK_STORE_LIVE=0 on an MK_EXACT engine: the copies hold no live recurrent state and window rings)
         self.store_live = not self.exact or mk_limits.env_int("MK_STORE_LIVE", 1, 0) != 0
+        # (the host store grows by this many bytes; the engine has checked the value)
+        self.store_chunk = max(1, int(os.environ.get("MK_STORE_CHUNK_MIB", "").strip() or 32)) << 20
         self.side_keep = self.store and hasattr(L, "mk_side_end_park") and hasattr(L, "mk_side_unpark")
         if self.side_keep:
             L.mk_side_end_park.restype, L.mk_side_end_park.argtypes = ctypes.c_int, [vp, ctypes.c_int, ip]
@@ -466,6 +469,12 @@ class Engine:
     # ---- host store: side requests, parked conversations (MKEngine::store_budget, side_begin, park) ----
     def store_budget(self, nbytes):
         if self.L.mk_store_budget(self.h, nbytes) < 0:
+            raise self._err("host store")
+
+    def store_reserve(self, nbytes):
+        """allocates the store's memory until nbytes are free, as far as its budget and the host's page-locked memory go
+        (store_info's budget is lower afterwards when the latter ran out)"""
+        if self.L.mk_store_reserve(self.h, nbytes) < 0:
             raise self._err("host store")
 
     def store_info(self):

@@ -487,7 +487,15 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   of its prompt, less what that discards of the slot's last prompt. A slot can reuse a prompt up to one of its
   checkpoints, which lie at the ends of its last prompts, so a conversation's next turn goes back to its own slot, and a
   new conversation takes an empty slot before it evicts another one, however long the system prompt and tools they
-  share. While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
+  share. A conversation whose client changed its earlier history (a tool result cleared, a block moved) keeps its slot
+  too, though it may start over there: the prompt still holds the slot's last message and a reply to it.
+  When every free slot holds another conversation, the one that is cheapest to lose makes room: the tokens it would have
+  to read again, times 300 / (300 + the seconds since its last reply). After five minutes a conversation counts half,
+  after an hour a thirteenth: one five times as long as another that finished a minute ago outlasts it for up to 25
+  minutes of waiting. An agent's main conversation that waits for its subagents is safe only while another slot is free
+  and empty or cheaper to lose, so give `--agents` a slot for it, one for each subagent that runs at once, and one more
+  for clients' short requests (titles).
+  While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
   (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
   while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`: tokens per call). When
   several wait, the one with the fewest tokens left goes first (a short request does not wait for a long prompt's whole
@@ -586,7 +594,9 @@ them; the request is translated to a chat request, as llama-server does.
 - **Generation:** `max_tokens` [4096, as llama-server], `temperature` / `top_p` / `top_k`, `stop_sequences` (matched
   outside the thinking only, as Anthropic's API does; the chat route's `stop` matches in the reasoning too, as
   llama-server). `max_tokens` 0 processes the prompt for the cache and returns an empty reply (Anthropic's cache
-  pre-warming; a 400 with `stream`, `thinking` `enabled` or an output format).
+  pre-warming; a 400 with `stream`, `thinking` `enabled` or an output format). The next request with the same system
+  prompt and tools resumes at their end; a longer conversation that was cached is parked meanwhile (one that
+  `--park-mib` has no room for stays, and the pre-warm then leaves nothing to resume).
 - **Thinking:** `thinking` `enabled` or `adaptive` turns it on; `disabled`, `between_tools` or absent turns it off
   (absent: as Claude 4.8 and earlier; later Claude models think by default); `chat_template_kwargs` win. So
   `--chat-template-kwargs '{"enable_thinking": ...}'` and Qwen's soft switches do not reach `/v1/messages`
