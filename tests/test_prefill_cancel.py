@@ -6,7 +6,8 @@ prompt's last token hash differently (the megakernel's), and without MK_EXACT so
 
 With MK_EXACT a stopped prefill leaves exactly what a prefill of the chunks it had done leaves, and prompts that go on from
 there, or back to any checkpoint, end as they do sent fresh; without it the engine is back where it was. A stopped
-score_logits says so. A cancel ends with the prompt it was for, also when that is refused."""
+score_logits says so. A cancel ends with the prompt it was for, also when that is refused. An image prompt without host
+memory for the RoPE table is refused before anything changes."""
 import ctypes
 import os
 import random
@@ -38,6 +39,7 @@ TU = EXPORT + r'''
 #include <cstring>
 #include <functional>
 #include <map>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -68,6 +70,7 @@ static int cudaEventRecord(cudaEvent_t, cudaStream_t) { return 0; }
 static int cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, int) { return 0; }
 static int cudaGetLastError() { return 0; }
 static ModelW cWdev;
+static bool no_rope = false; // (there is no host memory for the RoPE table)
 namespace mkl {
 static int set_cW(const void * s, size_t n, size_t off) { return memcpy(reinterpret_cast<char *>(&cWdev) + off, s, n), 0; }
 static int set_cW_async(const void * s, size_t n, size_t off, int, int) { return set_cW(s, n, off); }
@@ -103,6 +106,7 @@ struct MKEngine {
         std::vector<float2> rope_base;
         std::vector<const float *> emb_src;
         static std::vector<float2> rope_table(int rows) { // (each row its own: tests/test_rope_table.py has the angles)
+            if (no_rope) throw std::bad_alloc();
             std::vector<float2> t((size_t) rows * 32);
             for (int p = 0; p < rows; p++)
                 for (int i = 0; i < 32; i++) t[(size_t) p * 32 + i] = {(float) p, (float) (i + 1)};
@@ -315,6 +319,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
 // an engine: MK_EXACT or not, window rings or not, checkpoint slots, a draft vocabulary of 10 ids, staging slots (< 2: no
 // checkpoint inside a prefill)
 EXPORT void mkt_open(int exact, int rings, int nck, int stg_n) {
+    no_rope = false;
     delete I;
     I = new MKEngine::Impl;
     E = MKEngine{};
@@ -402,6 +407,7 @@ EXPORT int mkt_score(const int * t, int n, int mk_from, int first, int stop, u32
     return got;
 }
 EXPORT void mkt_cancel() { I->pf_cancel.store(1); }
+EXPORT void mkt_no_rope(int on) { no_rope = on != 0; }
 EXPORT const char * mkt_msg() { return msg.c_str(); }
 EXPORT int mkt_rewind(int pos) { return E.rewind_to(pos); }
 EXPORT void mkt_reset() { E.reset(); }
@@ -663,6 +669,25 @@ class PrefillCancel(unittest.TestCase):
             self.assertIn(f"score_logits cancelled at {stop * CAP}; the sequence is empty", self.L.mkt_msg().decode())
             self.assertEqual((self.seq(), self.L.mkt_n()), ([], 0))
             self.assertEqual(self.score(p.toks, 512, 600), (100, want))
+
+    # ---- the first image ----
+    def test_no_memory_for_the_first_images_rope_table_refuses_its_prompt_only(self):
+        images = [(600, 5, 8, 1)]
+        p = Prompt.make(random.Random(12), 900, images)
+        for exact in (1, 0):
+            def run(fail):
+                self.open(exact=exact, rings=exact)
+                self.assertGreaterEqual(self.feed(p.upto(500), cks=[256]), 0, self.L.mkt_msg())
+                self.assertEqual(self.L.mkt_rewind(256), 1)
+                if fail:
+                    before = (self.seq(), self.state(), self.cks())
+                    self.L.mkt_no_rope(1)
+                    self.assertEqual(self.feed(p, 256, cks=[512]), ERROR)
+                    self.L.mkt_no_rope(0)
+                    self.assertNotIn("needs a reset", self.L.mkt_msg().decode())
+                    self.assertEqual((self.seq(), self.state(), self.cks()), before)
+                return self.feed(p, 256, cks=[512]), self.state()
+            self.assertEqual(run(True), run(False))
 
     # ---- MK_EXACT ----
     def test_the_chunks_that_were_done_stay_as_a_prefill_of_them_leaves_them(self):

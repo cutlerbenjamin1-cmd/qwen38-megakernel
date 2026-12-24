@@ -52,7 +52,7 @@ void MKEngine::Impl::launch_failed() {
 
 void MKEngine::Impl::rope_sync() {
     if (spans == rope_spans) return;
-    if (rope_base.empty()) rope_base = rope_table(hb.ctx); // (the first image: 29-64 MiB that text alone never needs)
+    if (rope_base.empty()) rope_base = rope_table(hb.ctx); // (score_logits' first image; prefill makes it before it changes anything)
     size_t k = 0;
     while (k < spans.size() && k < rope_spans.size() && spans[k] == rope_spans[k]) k++;
     const int nr = hb.ctx; // the table's rows (KV_PAD past ctx)
@@ -1171,6 +1171,9 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         if (cut && !cut_ok)
             throw std::runtime_error("the sequence was rewound to " + std::to_string(n0) + ", inside the image at " +
                                      std::to_string(cut->pos) + ": pass that image again");
+        // (the first image: 29-64 MiB that text alone never needs. No memory for them refuses this prompt; in rope_sync,
+        // below, it would cost the sequence)
+        if (p_->rope_base.empty()) p_->rope_base = Impl::rope_table(p_->hb.ctx);
         p_->emb_reserve();
         p_->emb_src.assign(rows, nullptr);
         erow.assign((size_t) (end - (rows_only ? 0 : 1) - n0), -1); // (a row per position of the batched part)
