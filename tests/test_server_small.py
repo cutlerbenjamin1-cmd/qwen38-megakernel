@@ -7,6 +7,7 @@ import http.client
 import http.server
 import json
 import os
+import socket
 import sys
 import time
 import unittest
@@ -31,6 +32,12 @@ class PortTests(base._HttpCase):
         self.assertIn(f"cannot listen on 127.0.0.1:{port}", str(cm.exception.code))
         self.assertIn("another server is using the port", str(cm.exception.code))
         self.assertEqual(first.allow_reuse_address, os.name != "nt")
+
+    def test_no_name_lookup_between_bind_and_listen(self) -> None:
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("a DNS lookup")):
+            httpd = self.mk.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+        self.addCleanup(httpd.server_close)
+        self.assertEqual((httpd.server_name, httpd.server_port), httpd.server_address)
 
 
 class ConsoleTests(base._HttpCase):

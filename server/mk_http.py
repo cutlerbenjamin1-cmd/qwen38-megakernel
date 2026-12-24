@@ -12,6 +12,7 @@ import time
 import traceback
 import uuid
 from http.server import ThreadingHTTPServer
+from socketserver import TCPServer
 from urllib.parse import parse_qs
 
 import mk_limits
@@ -1198,7 +1199,10 @@ class HTTPServer(ThreadingHTTPServer):
     def server_bind(self):
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # (not http.server's, which asks DNS for the address's domain name between bind and listen: nothing uses it, and
+        # a name server that does not answer would hold the start)
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address):
         """a client that resets its connection (an idle keep-alive one at the end of its session), or whose machine is gone
