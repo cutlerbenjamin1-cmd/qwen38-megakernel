@@ -584,6 +584,7 @@ class PrefillCancel(unittest.TestCase):
         cls.L = ctypes.CDLL(str(lib))
         cls.addClassCleanup(unload, cls.L)
         cls.L.mkt_state.restype = cls.L.mkt_msg.restype = ctypes.c_char_p
+        cls.L.mkt_reset.restype = None  # (a void function: as an int it returns what a register holds)
 
     # ---- the library's calls ----
     def open(self, exact=1, rings=1, nck=8, stg_n=4):
