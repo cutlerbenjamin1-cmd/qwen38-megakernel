@@ -516,6 +516,8 @@ EXPORT void mkt_stats(long long * o) {
     o[5] = I.shadow.ghi, o[6] = I.shadow.top, o[7] = (long long) I.hs_used(), o[8] = (long long) I.hs_alloc;
     D2H = H2D = 0;
 }
+// the shadow's first range from row a on (no code makes such a one)
+EXPORT void mkt_shadow_from(int a) { I.shadow.kv.at(0).off += I.kv_token_bytes() * (size_t) a, I.shadow.kv[0].a = a; }
 EXPORT long long mkt_token_bytes() { return (long long) I.kv_token_bytes(); }
 EXPORT long long mkt_live_bytes() { return (long long) I.live_bytes(); }
 EXPORT long long mkt_ck_bytes() { return (long long) I.ck_item_bytes(I.ring_bytes_ck > 0); }
@@ -816,6 +818,18 @@ class ParkCopies(_Case):
         self.stats()
         self.unpark(b)
         self.assertEqual(self.stats()["h2d"], self.L.mkt_live_bytes() + 26 * self.ktb)
+
+    def test_a_shadow_that_does_not_begin_at_row_0_is_not_built_on(self):
+        self.init()
+        self.L.mkt_write(0, 300, 0)
+        self.unpark(self.park())
+        self.L.mkt_shadow_from(5)
+        self.stats()
+        a = self.park()
+        self.assertEqual(self.stats()["d2h"], self.L.mkt_live_bytes() + 300 * self.ktb)  # (a full copy)
+        self.L.mkt_reset()
+        self.L.mkt_write(0, 300, 0)
+        self.unpark(a)
 
     def test_an_unpark_copies_only_the_checkpoints_their_slots_lost(self):
         self.init()

@@ -265,9 +265,10 @@ void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
     if (dv_in.empty()) return;
     dv_truncate(dv_base);
     for (size_t i = dv_base; i < ids.size(); i++) {
-        dv_in[ids[i]] = 1;
         dv_ids.push_back(ids[i]);
+        dv_in[ids[i]] = 1;
     }
+    if (dv_ids.size() & 1) dv_ids.push_back(dv_ids.back()); // (rows in pairs, as dv_add: a Book's list has its pad)
     const int k = (int) dv_ids.size() - dv_base;
     if (k > 0) CK(cudaMemcpy(dv_dev + dv_base, dv_ids.data() + dv_base, k * 4, cudaMemcpyHostToDevice));
     const int rows = (int) dv_ids.size();
@@ -451,7 +452,7 @@ bool MKEngine::Impl::park_plan(Parked & e, const std::vector<int> & cs, size_t f
     std::vector<KvRange> kv;
     for (const KvRange & r : s.kv)
         if (r.a < T) kv.push_back(r);
-    if (kv.empty()) return false;
+    if (kv.empty() || kv[0].a != 0) return false; // (every row below T needs its place: the ranges begin at row 0)
     size_t tail = s.live_off + live_bytes();
     for (const KvRange & r : kv) tail = std::max(tail, r.off + ktb * (size_t) (r.b - r.a));
     const size_t none = ~(size_t) 0;
