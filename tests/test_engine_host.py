@@ -2,8 +2,8 @@
 small library (a C++ compiler on PATH) with recording stubs for the CUDA calls: ck_pool.cu's ck_alloc (the checkpoint
 slots' memory kind, MK_CK_DEVICE / MK_CK_SLOTS through env_num.h) and ck_issue_restore up to its first copy, host_store.cu's
 sw_need (the side request's copies of the kept sequence) and its store of pinned chunks (blob_put / blob_get, a put the
-budget stops, chunks returned and trimmed), engine.cu's reset (after a prefill cut short) and prefill_host.cu's MK_ATTN_S8
-reader."""
+budget stops, chunks returned and trimmed), engine.cu's reset (after a prefill cut short) and emb_reserve (no page-locked
+memory for the image rows) and prefill_host.cu's MK_ATTN_S8 reader."""
 import ctypes
 import os
 import re
@@ -29,6 +29,7 @@ TU = EXPORT + r'''
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -83,6 +84,13 @@ static cudaError_t mk_host_free(void * p) noexcept {
     free(p);
     return cudaSuccess;
 }
+struct PBufs { int cap = 128; float * emb = nullptr; };
+namespace mkl {
+static cudaError_t set_cP(const void *, size_t) {
+    note("set_cP");
+    return cudaSuccess;
+}
+}
 constexpr int MAXD = 8, D = 64, H_RING = 16, NVH = 2;
 struct Ctl { int n, tok[MAXD]; };
 struct MKEngine { struct Impl {
@@ -136,6 +144,11 @@ struct MKEngine { struct Impl {
     void stg_drain() { note("stg_drain"); }
     void ring_snap_guard() { note("ring_snap_guard"); }
     size_t ck_block_bytes() const { return (CK_NS + CK_NC + CK_NH) * 4; }
+    PBufs hp{};
+    float * emb_host = nullptr;
+    size_t emb_cap = 0;
+    void pf_init() {}
+    void emb_reserve();
     void * ck_first = nullptr;
     bool ck_pin_first();
     void ck_alloc();
@@ -148,6 +161,7 @@ struct MKEngine { struct Impl {
 @ALLOC@
 @RESTORE@
 @RESET@
+@EMB@
 @STORE@
 void MKEngine::Impl::s8_read() {
 @S8@
@@ -212,6 +226,21 @@ EXPORT void mkt_reset() {
 }
 EXPORT int mkt_after_reset() { return I.kv_top == 0 && I.ck_rs_slot == -1 && !I.live_void; }
 EXPORT void mkt_keep_live(int on) { I.keep_live = on != 0; }
+EXPORT void mkt_emb_open() {
+    I = MKEngine::Impl{};
+    LOG.clear();
+}
+// an image prompt's buffer with `host` pinned allocations left: its floats (-1: refused, the message in err)
+EXPORT int mkt_emb(int host, char * err, int cap) {
+    host_left = host;
+    try {
+        I.emb_reserve();
+    } catch (const std::exception & e) {
+        snprintf(err, (size_t) cap, "%s", e.what());
+        return -1;
+    }
+    return (int) I.emb_cap;
+}
 // a host store of chunks of `chunk` bytes, `budget` of them at most, and an empty blob
 static MKEngine::Impl::Blob B;
 EXPORT void mkt_store(int chunk, int budget) {
@@ -283,12 +312,14 @@ def _tu():
     alloc = alloc[:alloc.rindex("\n    pin_max = ")] + "\n}"  # (the slots: the loop and what comes before it)
     return (TU.replace("@ENVNUM@", (ROOT / "env_num.h").read_text(encoding="utf-8"))
             .replace("@BLOB@", blob.group(0))
-            .replace("@CAP@", "\n".join(re.findall(r"^ *size_t hs_(?:most =|cap\(\)).*$", impl, re.M)))
+            .replace("@CAP@", "\n".join(re.findall(r"^ *[^/\n]*\b(?:hs_most =|HS_AGAIN\{|hs_again\{|hs_short\(\) const|hs_cap\(\) const).*$",
+                                                   impl, re.M)))
             .replace("@FIRST@", _cut(pool, "bool MKEngine::Impl::ck_pin_first() {", "ck_pool.cu"))
             .replace("@ALLOC@", alloc)
             .replace("@RESTORE@", _cut(pool, "void MKEngine::Impl::ck_issue_restore() {", "ck_pool.cu", upto="    ring_snap_guard();"))
             .replace("@STORE@", store)
             .replace("@RESET@", _cut(eng, "void MKEngine::Impl::reset() {", "engine.cu"))
+            .replace("@EMB@", _cut(eng, "void MKEngine::Impl::emb_reserve() {", "engine.cu"))
             .replace("@S8@", _cut(pre, '    if (const auto e = mkenv::opt_int("MK_ATTN_S8")) {', "prefill_host.cu")))
 
 
@@ -311,6 +342,7 @@ class EngineHost(unittest.TestCase):
         cls.L.mkt_env.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
         cls.L.mkt_ck_alloc.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
         cls.L.mkt_s8.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        cls.L.mkt_emb.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
 
     def env(self, **kw):
         for k, v in kw.items():
@@ -412,6 +444,18 @@ class EngineHost(unittest.TestCase):
         self.assertEqual(self.L.mkt_restore(1), 0)
         self.assertEqual(self.log(), ["ring_snap_guard"])
         self.assertEqual((self.L.mkt_saved(0), self.L.mkt_saved(1)), (1024, 0))
+
+    # ---- emb_reserve ----
+    def test_no_page_locked_memory_for_the_image_rows_is_a_refusal(self):
+        # (a failed device call would make the C API reset the sequence; nothing of it has changed here)
+        err = ctypes.create_string_buffer(512)
+        self.L.mkt_emb_open()
+        self.assertEqual(self.L.mkt_emb(0, err, len(err)), -1)
+        self.assertIn("no page-locked host memory for the image rows", err.value.decode())
+        self.assertEqual(self.log(), [])
+        self.assertEqual(self.L.mkt_emb(1, err, len(err)), 2 * 128 * 64)  # (the next image prompt asks again)
+        self.assertEqual(self.log(), ["set_cP"])
+        self.assertEqual(self.L.mkt_emb(0, err, len(err)), 2 * 128 * 64)  # (kept)
 
     # ---- the host store ----
     def blob(self):

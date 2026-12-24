@@ -25,6 +25,7 @@ TU = EXPORT + r'''
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <new>
@@ -32,9 +33,10 @@ TU = EXPORT + r'''
 #include <string>
 #include <utility>
 #include <vector>
-constexpr int MAXD = 8, RMAX = 16;
+constexpr int MAXD = 8, RMAX = 16, MODE_DECODE = 0;
 struct uint2 { unsigned x, y; };
 struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct MKCancelled : std::runtime_error { using std::runtime_error::runtime_error; };
 struct MKStats { long long cycles = 0, drafted = 0, accepted = 0; };
 struct Ctl { int n = 0, dn_c = 0, n_out = 0, out[MAXD] = {}, n_acc = 0, nd_prod = 0; };
 typedef int cudaError_t;
@@ -99,6 +101,14 @@ struct MKEngine {
         void lane_in(int k) {
             if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot");
         }
+        Lane & lane_ok(int k) {
+            if (k < 0 || k >= (int) lanes.size() || lanes[k].dead) throw std::runtime_error("no such slot, or it failed");
+            return lanes[k];
+        }
+        struct { int v = 0; void store(int x) { v = x; } } pf_cancel; // (no atomic: mkt_open assigns the Impl)
+        bool pf_mid = false;
+        int live = -1; // (every slot's state is in its Lane here)
+        size_t slot_chunk(int k, int budget) const;
         void lane_out_nothrow() noexcept {}
         void lane_dead(int k, const std::string & why);
         void launch_failed();
@@ -120,10 +130,21 @@ struct MKEngine {
 @BATCH@);
             return out;
         }
+        // launch's and lanes_step's MK_PROFILE lines, once their launch has run, with no memory for the stamps
+        bool profiling = true;
+        void prof_collect(int) { throw std::bad_alloc(); }
+        void prof_solo(int mode, int T) {
+@PROFS@
+        }
+        void prof_batch() {
+@PROFB@
+        }
     };
     Impl * p_;
     int slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p, unsigned long long seed,
                    int share_len, bool pin);
+    int slot_prefill(int slot, int budget);
+    int prefill(const std::vector<int> & toks, int = -1) { return p_->seq.insert(p_->seq.end(), toks.begin(), toks.end()), 5; }
     void set_sampling(float temp, float, int top_k, float, unsigned long long) {
         if (temp > 0.f && top_k <= 0) throw std::runtime_error("sampling needs 1 <= top_k");
         p_->temp = temp;
@@ -137,6 +158,7 @@ struct MKEngine {
 @STICKY@
 @GUARD@
 @BEGIN@
+@FILL@
 static MKEngine::Impl I;
 static MKEngine E{&I};
 static std::string msg;
@@ -183,6 +205,7 @@ EXPORT int mkt_batch(int n, int fail_at) {
     for (int k = 0; k < n; k++) ks.push_back(k);
     return run([&] { I.lanes_call(ks, [&] { I.lanes_end(ks); }); });
 }
+EXPORT int mkt_prof(int batch) { return run([&] { batch ? I.prof_batch() : I.prof_solo(MODE_DECODE, 4); }); }
 EXPORT int mkt_call(int cuda, int errs, int stream_busy) { // a slot call that throws, on a device whose next errs calls fail
     dev_errs = errs, busy = stream_busy, queries = 0;
     return run([&] {
@@ -208,6 +231,12 @@ EXPORT int mkt_last_err() { return last_err; }
 EXPORT int mkt_begin(int slot, int n, float temp, int top_k) {
     I.seq = slot < (int) I.lanes.size() ? I.lanes[slot].seq : std::vector<int>();
     return run([&] { E.slot_begin(slot, std::vector<int>(n, 5), temp, 1.f, top_k, 0.f, 0, 0, false); });
+}
+// slot_prefill with the cancel flag set before it: its end, or -1 when the flag is still set
+EXPORT int mkt_fill(int slot, int budget) {
+    I.pf_cancel.store(1);
+    const int r = run([&] { E.slot_prefill(slot, budget); });
+    return I.pf_cancel.v ? -1 : r;
 }
 // lane k: 0 dead, 1 its first token, 2 queued tokens, 3 sequence length, 4 hctl.n, 5 the sampling temperature (x 100)
 EXPORT int mkt_lane(int k, int what) {
@@ -254,6 +283,13 @@ def _macro(path, head):
     return m.group(0)
 
 
+def _line(path, pattern):
+    m = re.findall(pattern, _src(path), re.M)
+    if len(m) != 1:
+        raise LookupError(f"{path}: {pattern!r}: {len(m)} matches: update tests/test_step_errors.py")
+    return m[0]
+
+
 def _after(path, func):
     """the after_launch call at the end of func: `    after_launch([&] { ... }` without its closing parenthesis"""
     src = _src(path)
@@ -270,12 +306,15 @@ def _tu():
         "@AFTER@": _cut("engine_impl.h", "    template <class F> static void after_launch("),
         "@SOLO@": _after("engine.cu", "int MKEngine::Impl::step_live("),
         "@BATCH@": _after("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step("),
+        "@PROFS@": _line("engine.cu", r"^    if \(profiling\b.*\bprof_collect\(T\).*$"),
+        "@PROFB@": _line("lanes.cu", r"^    if \(profiling\b.*\bprof_collect\(0\).*$"),
         "@DEAD@": _cut("lanes.cu", "void MKEngine::Impl::lane_dead("),
         "@FAILED@": _cut("engine.cu", "void MKEngine::Impl::launch_failed() {"),
         # (noexcept in the engine: the stand-in for the process's end is an exception)
         "@STICKY@": "#define _exit mkt_exit\n" + _cut("lanes.cu", "void MKEngine::Impl::sticky_check() ").replace(" noexcept {", " {", 1),
         "@GUARD@": _macro("lanes.cu", "#define MK_LANE_OUT()"),
         "@BEGIN@": _cut("lanes.cu", "int MKEngine::slot_begin("),
+        "@FILL@": (_cut("lanes.cu", "size_t MKEngine::Impl::slot_chunk(") + "\n" + _cut("lanes.cu", "int MKEngine::slot_prefill(")),
     }
     t = TU
     for k, v in cuts.items():
@@ -326,6 +365,10 @@ class StepErrors(unittest.TestCase):
             self.assertEqual(self.L.mkt_batch(3, at), CUDA)
             self.assertEqual([self.lane(k)["dead"] for k in range(3)], [1, 1, 1], f"no memory at slot {at - 1}")
 
+    def test_a_profiled_launch_without_memory_for_its_stamps_fails_as_one(self):
+        self.L.mkt_open(1)
+        self.assertEqual([self.L.mkt_prof(b) for b in (0, 1)], [CUDA, CUDA])
+
     # ---- slot_begin ----
     def test_a_refused_prompt_leaves_the_slot_as_it_was(self):
         for n, temp, top_k, what in ((93, 0.0, 0, "exceeds the slot's context"), (20, 0.5, 0, "top_k"), (93, 0.5, 0, "exceeds")):
@@ -337,6 +380,15 @@ class StepErrors(unittest.TestCase):
         self.L.mkt_open(2)
         self.assertEqual(self.L.mkt_begin(1, 92, 0.5, 4), 0)  # (the longest prompt that fits)
         self.assertEqual(self.lane(1), {"dead": 0, "first": -1, "pend": 92 - 9, "seq": 11, "n": 10, "temp": 50})
+
+    # ---- slot_prefill ----
+    def test_a_cancel_ends_with_a_slot_prefill_that_feeds_nothing(self):
+        self.L.mkt_open(2)
+        self.assertEqual(self.L.mkt_fill(7, 5), RUNTIME)  # (no such slot)
+        self.assertEqual(self.L.mkt_call(1, 0, 0), CUDA)  # (slot 0 fails)
+        self.assertEqual(self.L.mkt_fill(0, 5), RUNTIME)
+        self.assertEqual((self.lane(1)["pend"], self.L.mkt_fill(1, 0), self.lane(1)["pend"]), (3, 0, 0))  # (abandoned)
+        self.assertEqual(self.L.mkt_fill(1, 5), 0)  # (nothing queued)
 
     # ---- launch_failed ----
     def test_a_launch_without_a_finite_logit_clears_the_scales(self):

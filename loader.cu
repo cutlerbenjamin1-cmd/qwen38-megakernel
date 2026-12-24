@@ -363,7 +363,7 @@ void MKEngine::Impl::lead(uint64_t seq, size_t n) {
     lead_q.push_back({seq, n});
     lead_n += n;
     if (lead_n <= UPL_LEAD) return;
-    auto _ = lc.scope("upload stall (host buffer set busy)");
+    auto _ = lc.scope("upload stall (file bytes queued)");
     while (lead_n > UPL_LEAD) {
         upl.wait(lead_q.front().first);
         lead_n -= lead_q.front().second;
@@ -1727,7 +1727,8 @@ void MKEngine::Impl::load_report(double pf_wait, size_t pf_bytes) {
                         "other %.2f (device allocs %.2f of it), upload stalls %.2f | uploads %.2f GB, %.2f s in copies (worker thread)\n",
                 tot, g("CUDA context"), pf_wait, pf_bytes / 1e9, rep, g("wv re-layout"), g("MTP Q4_K requant (wait for the background thread)"),
                 rq_s, g("token_embd (pinned table)"), g("checkpoint pool (pinned host)"), g("prefill scratch"), g("upload tail (wait)"),
-                tot - known, dalloc_s, g("upload stall (host buffer set busy)"), upl.bytes / 1e9, upl.busy_s);
+                tot - known, dalloc_s, g("upload stall (host buffer set busy)") + g("upload stall (file bytes queued)"), upl.bytes / 1e9,
+                upl.busy_s);
     if (mkenv::env_int("MK_LOADLOG", 0) != 0)
         for (const auto & p : lc.ph) fprintf(stderr, "[mk-load] %-52s %7.3f s\n", p.first.c_str(), p.second);
 }

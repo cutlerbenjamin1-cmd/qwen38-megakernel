@@ -354,7 +354,7 @@ out. Three server options size it:
 - `--park-mib` [8192]: the budget. On the replayed client traffic ([below](#measured-on-real-client-traffic)), both
   mixed sequences filled 8 GiB. A conversation is parked with fewer checkpoints when only that fits, and evicts nothing
   when it cannot fit at all. If the machine runs out of page-locked memory below the budget (a warning on the console),
-  the store works with what it has.
+  the store works with what it has and tries for more again after 5 minutes.
 - `--park-cks` [2]: checkpoints kept per parked conversation besides its pins. With exact reuse any checkpoint gives
   the same bits, so fewer only cost re-prefill after an edit. With 1, less is copied (47.9 instead of
   62.0 GiB over the two mixed sequences), but a parked conversation cannot resume before its last turn: 7% more
@@ -871,7 +871,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   PNM) are refused with a 400: their loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149).
 - **Decoding:** a file whose decode would cost more time or memory than its header's size allows is refused (400): a
   JPEG of more than 40 scans or whose scans code the same data twice, a GIF whose first frame's data expands past its
-  pixels, a decode that needs more memory than an image of its size ([Limits](#limits)). A client that disconnects gets none of its remaining images decoded
+  pixels, a decode that needs more memory than an image of its size ([Limits](#limits)). So is a progressive JPEG that is
+  cut off before its end marker (it has no pixels until then). A client that disconnects gets none of its remaining images decoded
   (an image being decoded or encoded finishes first).
 - **Aspect ratio:** an image or video frame whose long side is more than 200 times its short side is refused (400)
   from its size, before it is decoded or resized, as Hugging Face's Qwen-VL processor refuses it (llama-server v1.0.0

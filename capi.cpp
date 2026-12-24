@@ -40,6 +40,10 @@
 #define MK_STR2(...) #__VA_ARGS__
 #define MK_STR(...) MK_STR2(__VA_ARGS__)
 
+namespace mkslots {
+int & per(); // (lanes.cu: the tokens per slot that the buffer of this thread's slot call takes)
+}
+
 namespace {
 thread_local std::string g_err; // mk_last_error's text
 
@@ -335,11 +339,29 @@ template <class F> int guarded(void * hp, F f) {
     }
 }
 
+// guarded for a call that prefills: mk_cancel's flag ends with the call, also when its arguments are refused before the
+// engine's prefill, which clears it too, runs
+template <class F> int guarded_prefill(void * hp, F f) {
+    return guarded(hp, [&](MKEngine * e) {
+        struct ClearCancel {
+            MKEngine * e;
+            ~ClearCancel() { e->cancel(false); }
+        } clear_cancel{e};
+        return f(e);
+    });
+}
+
 // a caller's array of n ints (n <= 0: none; a null array of n > 0 is refused)
 std::vector<int> vec(const int * p, int n) {
     if (n > 0 && !p) throw std::runtime_error("a null array of " + std::to_string(n) + " items");
     return n > 0 ? std::vector<int>(p, p + n) : std::vector<int>();
 }
+
+// a slot step's buffer of n tokens per slot, for the engine's check before anything runs
+struct SlotsPer {
+    explicit SlotsPer(int n) { mkslots::per() = n; }
+    ~SlotsPer() { mkslots::per() = INT_MAX; }
+};
 
 // f()'s result; an exception (bad_alloc of a result, a mutex's system_error, ...) becomes `fail` with mk_last_error
 template <class R, class F> R caught(R fail, F f) {
@@ -485,9 +507,9 @@ int mk_slot_prefill(void * hp, int slot, int budget) {
 }
 
 // one step of the n slots: out[i * per + j] = the j-th token slot i emitted, counts[i] how many (0: its context is full);
-// a slot listed twice fails the call (-1) before anything runs
+// a slot listed twice, or one that could emit more than per tokens, fails the call (-1) before anything runs
 static void slots_out(const std::vector<std::vector<int>> & em, int n, int * out, int per, int * counts) {
-    for (int i = 0; i < n; i++) // (as mk_step: a token dropped here would leave the caller's sequence behind the slot's)
+    for (int i = 0; i < n; i++) // (the engine refuses such a step before it runs, Impl::slots_fit: a last check before the copy)
         if ((int) em[i].size() > per)
             throw std::runtime_error("mk_slots_step: a slot emitted " + std::to_string(em[i].size()) + " tokens, the buffer holds " +
                                      std::to_string(per) + " per slot");
@@ -498,6 +520,7 @@ static void slots_out(const std::vector<std::vector<int>> & em, int n, int * out
 }
 int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int * counts) {
     try {
+        const SlotsPer limit(per);
         slots_out(gpu_engine(hp)->slots_step(vec(slots, n)), n, out, per, counts);
         return 0;
     } catch (...) {
@@ -507,14 +530,17 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
 }
 
 // the next budget tokens of slot pslot's prompt, then mk_slots_step (a failed chunk steps nothing); *remain <- the
-// prompt tokens left (-1: no chunk was fed), whether the step after the chunk works or not
+// prompt tokens left (-1: the chunk was refused, failed or stopped by mk_cancel, which may leave a part of it fed), whether
+// the step after the chunk works or not
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts, int * remain) {
     int rem = -1, r = 0;
     try {
+        const SlotsPer limit(per);
         slots_out(gpu_engine(hp)->slots_step_mixed(pslot, budget, vec(slots, n), rem), n, out, per, counts);
     } catch (...) {
         set_err();
         r = -1;
+        if (rem < 0) static_cast<Handle *>(hp)->eng->cancel(false); // (no chunk: mk_cancel's flag was for this one)
     }
     if (remain) *remain = rem;
     return r;
@@ -655,18 +681,18 @@ int mk_set_policy(void * hp, const char * spec) {
 
 // appends tokens to the sequence; returns the first generated token (negative on error)
 int mk_prefill(void * hp, const int * toks, int n) {
-    return guarded(hp, [&](MKEngine * e) { return e->prefill(vec(toks, n)); });
+    return guarded_prefill(hp, [&](MKEngine * e) { return e->prefill(vec(toks, n)); });
 }
 
 // mk_prefill with the rewind checkpoint saved at absolute position ck_at (inside this prompt) instead of its end
 int mk_prefill_ck(void * hp, const int * toks, int n, int ck_at) {
-    return guarded(hp, [&](MKEngine * e) { return e->prefill(vec(toks, n), ck_at); });
+    return guarded_prefill(hp, [&](MKEngine * e) { return e->prefill(vec(toks, n), ck_at); });
 }
 
 // mk_prefill with checkpoints at the absolute positions cks[0..ncks) (ck_exact: the one kept exact, or -1;
 // MKEngine::prefill(tokens, cks, ck_exact))
 int mk_prefill_cks(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact) {
-    return guarded(hp, [&](MKEngine * e) {
+    return guarded_prefill(hp, [&](MKEngine * e) {
         return e->prefill(vec(toks, n), vec(cks, ncks), ck_exact);
     });
 }
@@ -675,7 +701,7 @@ int mk_prefill_cks(void * hp, const int * toks, int n, const int * cks, int ncks
 // rows embd[i] ([nx[i] * ny[i]][mk_n_embd()] fp32); MKEngine::prefill(tokens, cks, ck_exact, images)
 int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact, const int * pos,
                    const int * nx, const int * ny, const float * const * embd, int nimg) {
-    return guarded(hp, [&](MKEngine * e) {
+    return guarded_prefill(hp, [&](MKEngine * e) {
         if (nimg > 0 && (!pos || !nx || !ny || !embd)) throw std::runtime_error("mk_prefill_img: a null image array");
         std::vector<MKImage> im;
         for (int i = 0; i < nimg; i++) im.push_back({pos[i], nx[i], ny[i], embd[i]});
@@ -687,7 +713,7 @@ int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks
 int mk_n_embd() { return MKEngine::n_embd(); }
 
 // on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary and returns -2, with the
-// sequence at that boundary under MK_EXACT, else back at the newest checkpoint the call neither saved nor evicted
+// sequence at that boundary under MK_EXACT (from the scan grid), else back at the newest checkpoint it neither saved nor evicted
 // (MKEngine::cancel; a host flag, no GPU work, never waits); 0 clears it (every prefill clears it when it returns). The
 // server calls it when the client disconnects during a long prompt.
 int mk_cancel(void * hp, int on) {
@@ -869,7 +895,8 @@ int mk_side_end_park(void * hp, int max_checkpoints, int * id) {
     return r;
 }
 // right after mk_side_begin: the side request continues parked conversation id (the engine becomes it, the entry is
-// freed; the kept sequence stays aside): 0, 1 (no room in the store: nothing changed), -1 (no such entry / error)
+// freed; the kept sequence stays aside): 0, 1 (no room in the store: nothing changed), -1 (no such entry / error: the side
+// request is still empty; a CUDA error drops both)
 int mk_side_unpark(void * hp, int id) {
     return guarded(hp, [&](MKEngine * e) {
         const int r = e->side_unpark(id);

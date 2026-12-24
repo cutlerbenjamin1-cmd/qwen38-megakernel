@@ -541,16 +541,24 @@ void MKEngine::Impl::lanes_gates(Launch & L, int nl, int top) const {
     if (on && top >= 1) L.gate_drop[top - 1] = std::max(L.gate_drop[top - 1], pol.drop_last);
 }
 
+int MKEngine::Impl::lanes_tcap(int nl) const {
+    // rows per lane: the lanes' slots (lane_slot: T <= 5, or 8 rows) share RMAX rows (par_wide) or MAXT. Two lanes: both in
+    // one MAXT-row pass (3 drafts each) are faster than a wide pass with deeper drafts (the wide passes are faster at 3 and
+    // 4 lanes)
+    const int rmax = par_wide ? RMAX : MAXT;
+    return nl == 2 ? MAXT / 2 : rmax / nl >= MAXT ? MAXT : std::min(5, rmax / nl);
+}
+
+int MKEngine::Impl::lane_T(int n, int nda, int tcap) {
+    const int T = att_cap_T(n, std::min(tcap, 1 + nda));
+    return T > 5 && att_cap_T(n, MAXT) < MAXT ? 5 : T; // (an 8-row slot lies in one attention partition, as solo_T's)
+}
+
 std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> & ks) {
     lane_out_nothrow(); // (the slot the last call left live: a failure marks it dead)
     const int nl = (int) ks.size();
     std::vector<std::vector<int>> out(nl);
-    // rows per lane: the lanes' slots (lane_slot: T <= 5, or 8 rows) share RMAX rows (par_wide) or MAXT
-    const int rmax = par_wide ? RMAX : MAXT;
-    int tcap = rmax / nl >= MAXT ? MAXT : std::min(5, rmax / nl);
-    // two lanes: both in one MAXT-row pass (3 drafts each) are faster than a wide pass with deeper drafts (the
-    // wide passes are faster at 3 and 4 lanes)
-    if (nl == 2) tcap = MAXT / 2;
+    const int tcap = lanes_tcap(nl);
     Launch L{};
     L.mode = MODE_DECODE;
     L.nl = 0;
@@ -560,8 +568,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         Lane & l = lanes[ks[i]];
         const Ctl & c = l.hctl;
         if (c.n + MAXD + 2 >= l.ctx) continue; // (context full: no tokens; step_live's test, for the one lane left below)
-        int T = att_cap_T(c.n, std::min(tcap, 1 + l.nd_avail));
-        if (T > 5 && att_cap_T(c.n, MAXT) < MAXT) T = 5; // (an 8-row slot lies in one attention partition, as step_live's)
+        const int T = lane_T(c.n, l.nd_avail, tcap);
         int d = std::min(depth_top(c.n), tcap - 1);
         if (pol.depth == 0) d = (!l.all_acc && d > 3) ? d - 1 : d;
         else if (pol.depth == 2) d = std::min(d, std::max(std::min(pol.dmin, d), 1 + l.last_acc));
@@ -637,7 +644,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     wait_device("a batched decode launch", wd_limit);
     if (err_host[0] | err_host[1]) launch_failed();
     launches_seen++;
-    if (profiling) prof_collect(0);
+    if (profiling) after_launch([&] { prof_collect(0); }); // (as launch)
     after_launch([&] { // (a lane whose turn did not come would step on from its old tokens: every lane of the call fails)
         for (int i = 0; i < nl; i++) {
             if (li[i] < 0) continue;
@@ -658,6 +665,65 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         }
     });
     return out;
+}
+
+// The tokens per slot that the running C API call's buffer takes (mk_slots_step's per; INT_MAX: a C++ caller, whose vectors
+// take any number). capi.cpp declares it too: as an argument of slots_step it would be in qwen38_mk.h, which the device
+// object is built from
+namespace mkslots {
+int & per() {
+    thread_local int v = INT_MAX;
+    return v;
+}
+} // namespace mkslots
+
+size_t MKEngine::Impl::slot_chunk(int k, int budget) const {
+    const Lane & l = lanes[k];
+    const bool on = live == k; // (then its state is the Impl's members)
+    const size_t left = l.pend.size();
+    size_t n = std::min(left, (size_t) budget);
+    // MK_EXACT: a chunk before the last ends on the 32-token scan grid (the next grid point if the budget reaches none)
+    if (exact && n < left) {
+        const size_t s = on ? seq.size() : l.seq.size(), e = (s + n) / 32 * 32;
+        n = e > s ? e - s : std::min(left, (s / 32 + 1) * 32 - s);
+        // a last chunk of <= 32 tokens from a grid point would save no checkpoint (ck_positions snaps it down onto the
+        // chunk's start): this one takes the rest, up to 32 over the budget (fed from the grid, batched: the same rows)
+        const char * mode = getenv("MK_PREFILL");
+        if (left - n <= 32 && (on ? hctl : l.hctl).dn_c % 32 == 0 && !(mode && std::string(mode) == "mk")) n = left;
+    }
+    return n;
+}
+
+void MKEngine::Impl::slots_fit(const std::vector<int> & slots, int pslot, int budget) const {
+    const int per = mkslots::per();
+    if (per >= MAXD) return; // (no step emits more)
+    int most = 0;
+    std::vector<int> ks; // the slots that decode, as slots_step hands them on
+    for (int s : slots) {
+        const Lane & l = lanes[s];
+        if (s == pslot && !l.pend.empty()) { // (its chunk comes first: it emits its first token if that ends the prompt)
+            if (budget > 0 && slot_chunk(s, budget) == l.pend.size()) most = std::max(most, 1);
+        } else if (l.first >= 0) {
+            most = std::max(most, 1);
+        } else {
+            ks.push_back(s);
+        }
+    }
+    // one slot alone, or the one of several whose context is not full, steps solo; else each takes its share of a batch
+    const auto full = [&](int k) { return (live == k ? hctl.n : lanes[k].hctl.n) + MAXD + 2 >= (live == k ? ctx : lanes[k].ctx); };
+    const int nl = (int) ks.size(), run = nl - (int) std::count_if(ks.begin(), ks.end(), full);
+    for (int k : ks) {
+        if (full(k)) continue; // (no tokens)
+        const Lane & l = lanes[k];
+        const bool on = live == k;
+        const Ctl & c = on ? hctl : l.hctl;
+        const int nda = on ? nd_avail : l.nd_avail;
+        most = std::max(most, run > 1 ? lane_T(c.n, nda, lanes_tcap(nl))
+                                      : solo_T(c, nda, true, on ? ndraft : l.ndraft, on ? smp_temp : l.smp_temp));
+    }
+    if (most > per)
+        throw std::runtime_error("a slot can emit " + std::to_string(most) + " tokens in this step, the buffer holds " +
+                                 std::to_string(per) + " per slot: nothing has run (n_draft + 1 per slot are always enough)");
 }
 
 // ---- parallel slots (open-jet's slot API over lanes, see Impl::Lane) ----
@@ -724,6 +790,10 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
 
 int MKEngine::slot_prefill(int slot, int budget) {
     Impl & I = *p_;
+    struct ClearCancel { // (MKEngine::cancel is for this call, also when it refuses the slot or has nothing to feed)
+        Impl * p;
+        ~ClearCancel() { p->pf_cancel.store(0); }
+    } clear_cancel{p_};
     MK_LANE_OUT();
     Impl::Lane & L = I.lane_ok(slot);
     int left = 0;
@@ -734,16 +804,7 @@ int MKEngine::slot_prefill(int slot, int budget) {
             return;
         }
         if (L.pend.empty()) return;
-        size_t n = std::min<size_t>(L.pend.size(), (size_t) budget);
-        // MK_EXACT: a chunk before the last ends on the 32-token scan grid (the next grid point if the budget reaches none)
-        if (I.exact && n < L.pend.size()) {
-            const size_t s = I.seq.size(), e = (s + n) / 32 * 32;
-            n = e > s ? e - s : std::min(L.pend.size(), (s / 32 + 1) * 32 - s);
-            // a last chunk of <= 32 tokens from a grid point would save no checkpoint (ck_positions snaps it down onto the
-            // chunk's start): this one takes the rest, up to 32 over the budget (fed from the grid, batched: the same rows)
-            const char * mode = getenv("MK_PREFILL");
-            if (L.pend.size() - n <= 32 && I.hctl.dn_c % 32 == 0 && !(mode && std::string(mode) == "mk")) n = L.pend.size();
-        }
+        const size_t n = I.slot_chunk(slot, budget);
         const std::vector<int> chunk(L.pend.begin(), L.pend.begin() + n);
         L.pend.erase(L.pend.begin(), L.pend.begin() + n);
         try {
@@ -790,6 +851,7 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
         ks.push_back(slots[i]);
         at.push_back((int) i);
     }
+    I.slots_fit(slots, -1, 0);
     I.lanes_call(ks, [&] {
         if (ks.size() == 1) {
             I.lane_in(ks[0], false); // (step_live launches mk_cycle alone, on its Launch::view)
@@ -823,6 +885,7 @@ std::vector<std::vector<int>> MKEngine::slots_step_mixed(int pslot, int budget, 
     p_->slots_ok(slots);
     for (int s : slots) // (another listed slot whose prompt is not fed fails it before pslot's chunk too)
         if (s != pslot && p_->lanes[s].first < 0) p_->lane_fed(s);
+    p_->slots_fit(slots, pslot, budget);
     remain = slot_prefill(pslot, budget);
     const size_t at = std::find(slots.begin(), slots.end(), pslot) - slots.begin();
     if (remain == 0 || at == slots.size()) return slots_step(slots);

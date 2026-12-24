@@ -19,11 +19,14 @@ char * MKEngine::Impl::hs_new() {
     char * c = nullptr;
     if (mk_host_alloc(reinterpret_cast<void **>(&c), hs_chunk, cudaHostAllocDefault) != cudaSuccess) {
         cudaGetLastError();
-        hs_most = hs_alloc; // (callers make room within it from now on, instead of failing at every copy)
+        hs_most = hs_alloc; // (callers make room within it meanwhile, instead of failing at every copy)
+        hs_again = std::chrono::steady_clock::now() + HS_AGAIN;
         fprintf(stderr, "[mk] warning: no more page-locked host memory for parked conversations and side requests: the store "
-                        "stays at %.0f MiB of its budget of %.0f MiB\n", hs_alloc / 1048576.0, hs_budget / 1048576.0);
+                        "stays at %.0f MiB of its budget of %.0f MiB (it tries again in %d minutes)\n", hs_alloc / 1048576.0,
+                hs_budget / 1048576.0, (int) HS_AGAIN.count());
         return nullptr;
     }
+    hs_most = SIZE_MAX;
     hs_alloc += hs_chunk;
     return c;
 }
@@ -299,7 +302,11 @@ void MKEngine::Impl::sw_need(int X, bool rings_all) {
     // (nothing still writing those rows; the copies then run before the next kernel)
     wait_all("the work before side request copies", wd_long());
     const size_t u0 = sw_blob.used;
-    const bool ok = kv_put(sw_blob, sw_hi, want) && ring_put(sw_blob, sw_rhi, rwant);
+    bool ok = false;
+    try {
+        ok = kv_put(sw_blob, sw_hi, want) && ring_put(sw_blob, sw_rhi, rwant);
+    } catch (const std::bad_alloc &) { // (no host memory for the blob's lists: as a full store)
+    }
     wait_device("side request copies", wd_long());
     sw_hi = want;
     sw_rhi = rwant;
@@ -316,8 +323,12 @@ bool MKEngine::Impl::sw_ck_take(int i) {
     if (!sw_ck_held(i)) return true;
     const auto t0 = std::chrono::steady_clock::now();
     const size_t items = sw_blob.items.size(), used = sw_blob.used;
-    const bool ok = blob_put(sw_blob, ck[i].mem, ck_block_bytes(), !ck[i].dmem) &&
-                    (!sw_ck[i].ring_ok || blob_put(sw_blob, ck[i].ring, ring_bytes_ck, true));
+    bool ok = false;
+    try {
+        ok = blob_put(sw_blob, ck[i].mem, ck_block_bytes(), !ck[i].dmem) &&
+             (!sw_ck[i].ring_ok || blob_put(sw_blob, ck[i].ring, ring_bytes_ck, true));
+    } catch (const std::bad_alloc &) { // (as sw_need)
+    }
     if (ck[i].dmem) wait_device("side request copies", wd_long()); // (device block: copies on stream 0)
     sw_ms_out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!ok) { // (the partial item goes; its chunks stay with the blob)
@@ -633,6 +644,13 @@ bool MKEngine::side_begin() {
     if (I.sw_on) throw std::runtime_error("side_begin: a side request is already running");
     // (a slot call swaps a lane's rows and checkpoints in, which the side request would keep aside as its own)
     if (!I.lanes.empty()) throw std::runtime_error("side_begin: parallel slots are open");
+    // a capped store whose next try is due: here, where the caller can still make room for the copies within the cap (the
+    // side request's own copies would drop the kept sequence when it fails)
+    if (I.hs_most != SIZE_MAX && !I.hs_short() && I.hs_alloc + I.hs_chunk <= I.hs_budget) {
+        char * c = I.hs_new();
+        if (!c) return false;
+        I.hs_free.push_back(c);
+    }
     const auto t0 = std::chrono::steady_clock::now();
     I.hs_quiesce();
     I.kv_fold(); // (the shadow's gap as the side request finds it, which side_restore gives it back)
@@ -731,8 +749,17 @@ int MKEngine::side_unpark(int id) {
     I.sw_need(top, true); // (the entry's rows, every ring slot)
     for (const auto & c : e.cks)
         if (!I.sw_ck_take(c.slot)) I.sw_ck[c.slot].pos = -1; // (no room after all: the kept sequence loses that checkpoint)
-    I.hs_bytes = I.entry_get(e);
-    I.book_set(e.book);
+    try {
+        I.hs_bytes = I.entry_get(e);
+        I.book_set(e.book);
+    } catch (const MKCudaError &) {
+        throw;
+    } catch (...) {
+        // no host memory part way, the entry's state on the device: the side request is empty again, as side_begin left it
+        // (the kept sequence stays aside, the entry parked)
+        reset();
+        throw;
+    }
     for (const auto & c : e.cks) {
         Impl::CkSlot & s = I.ck[c.slot];
         s.pos = c.pos;
@@ -780,8 +807,10 @@ bool MKEngine::unpark(int id) {
     I.hs_quiesce();
     I.shadow_drop(); // (and the shadow of it: the device takes this entry's rows)
     Impl::Parked & e = it->second;
-    I.hs_bytes = I.entry_get(e);
-    I.book_set(e.book);
+    Impl::after_launch([&] { // (the device has the entry's state before the host has its sequence)
+        I.hs_bytes = I.entry_get(e);
+        I.book_set(e.book);
+    }, "unpark");
     for (const auto & c : e.cks) {
         Impl::CkSlot & s = I.ck[c.slot];
         s.pos = c.pos;

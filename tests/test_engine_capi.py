@@ -6,7 +6,8 @@ number of arguments and the same C type in each place (an int where the C side h
 pointer where it takes a value would be memory the C side misreads). mk_engine.py's API_VERSION is the header's, and a
 library of another version is refused. The page-locked host memory book (host_pin.h) counts what it allocates and
 frees, and every pinned allocation of the library goes through it. An exception ends inside the call it came from, with
-mk_last_error's text, also when there is no memory for that text."""
+mk_last_error's text, also when there is no memory for that text. A cancel ends with the prefill call it was for, also when
+the C API refuses that call's arguments, and a slot step's buffer size reaches the engine for that call only."""
 import ast
 import ctypes
 import importlib.util
@@ -551,6 +552,106 @@ class ErrorTextTests(unittest.TestCase):
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout.splitlines(),
                          ["-1 100 " + "x" * 20, "-1 17 unknown exception", "-1 3 xxx", "-1 out of memory"], r.stderr)
+
+
+# capi.cpp's prefill calls (@CALLS@) over an engine whose own prefills clear the cancel flag, as MKEngine's do
+CANCEL_TU = r'''
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <vector>
+struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct MKCancelled : std::runtime_error { using std::runtime_error::runtime_error; };
+struct MKImage { int pos, nx, ny; const float * embd; };
+struct llama_model;
+struct llama_vocab;
+struct Warmer { double pause() { return 0.0; } };
+static int flag = 0, ran = 0, held = 0; // (the cancel flag; the engine's calls; the buffer the last slot step saw)
+namespace mkslots {
+static int & per() {
+    static int v = INT_MAX;
+    return v;
+}
+}
+struct MKEngine {
+    int done() { return ran++, flag = 0, 5; }
+    int prefill(const std::vector<int> &, int = -1) { return done(); }
+    int prefill(const std::vector<int> &, const std::vector<int> &, int) { return done(); }
+    int prefill(const std::vector<int> &, const std::vector<int> &, int, const std::vector<MKImage> &) { return done(); }
+    // (the chunk, which clears the flag; another thread sets it again, for the next chunk; the step fails)
+    std::vector<std::vector<int>> slots_step_mixed(int, int, const std::vector<int> &, int & remain) {
+        remain = 3, done(), flag = 1, held = mkslots::per();
+        throw std::runtime_error("the step");
+    }
+    std::vector<std::vector<int>> slots_step(const std::vector<int> & s) {
+        held = mkslots::per();
+        return std::vector<std::vector<int>>(s.size(), std::vector<int>(2, 7)); // (two tokens each, whatever the buffer)
+    }
+    void cancel(bool on) { flag = on; }
+    bool side_active() const { return false; }
+    void side_drop() {}
+    void reset() {}
+};
+@ERR@
+@GUARDED@
+@CALLS@
+static void show(int r) { // (the call's result, the flag after it, the engine's calls)
+    printf("%d %d %d\n", r, flag, ran);
+    flag = 1, ran = 0;
+}
+int main() {
+    MKEngine e;
+    Handle h;
+    h.eng = &e;
+    int t[2] = {1, 2}, out[8], counts[1], remain = 0;
+    flag = 1;
+    show(mk_prefill(&h, nullptr, 2));
+    show(mk_prefill_ck(&h, nullptr, 2, 1));
+    show(mk_prefill_cks(&h, t, 2, nullptr, 3, -1));
+    show(mk_prefill_img(&h, t, 2, nullptr, 0, -1, nullptr, nullptr, nullptr, nullptr, 1));
+    show(mk_slots_step_mixed(&h, 0, 4, nullptr, 1, out, 8, counts, &remain));
+    show(mk_prefill(&h, t, 2));
+    show(mk_slots_step_mixed(&h, 0, 4, t, 1, out, 8, counts, &remain));
+    // the engine sees each slot step's buffer, and only during that call; slots_out holds what the engine let through
+    printf("%d %d\n", held, mkslots::per() == INT_MAX);
+    for (int per : {5, 1}) {
+        const int r = mk_slots_step(&h, t, 1, out, per, counts);
+        printf("%d %d %d\n", r, held, mkslots::per() == INT_MAX);
+    }
+}
+'''
+
+
+class CancelFlagTests(unittest.TestCase):
+    def test_a_cancel_ends_with_a_refused_prefill_and_a_slot_step_s_buffer_reaches_the_engine(self) -> None:
+        src = (ROOT / "capi.cpp").read_text(encoding="utf-8")
+        a = src.index("\nnamespace {\n") + len("\nnamespace {\n")
+        err = src[a:src.index("\n// libllama's log during mk_new's", a)]
+        a = src.index("\nstruct Handle {\n")
+        guarded = src[a:src.index("\n// f()'s result; an exception", a)]
+        calls = []
+        for head in ("static void slots_out(", "int mk_slots_step(", "int mk_slots_step_mixed(", "int mk_prefill(",
+                     "int mk_prefill_ck(", "int mk_prefill_cks(", "int mk_prefill_img("):
+            a = src.index("\n" + head)
+            calls.append(src[a:src.index("\n}\n", a) + 3])
+        tu = CANCEL_TU.replace("@ERR@", err).replace("@GUARDED@", guarded).replace("@CALLS@", "".join(calls))
+        with tempfile.TemporaryDirectory(prefix="mk-capi-cancel-") as d:
+            cmd = compiler(d)
+            if cmd is None:
+                self.skipTest(NO_CXX)
+            t, exe = Path(d, "cancel.cpp"), Path(d, "cancel.exe")
+            t.write_text(tu, encoding="utf-8")
+            r = subprocess.run(cmd(t, exe, shared=False), cwd=d, capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        # (null arrays: refused, the engine not called, no flag left for the next prompt; then a prefill that runs, and a
+        # mixed step that fails after its chunk: the flag set meanwhile stays)
+        self.assertEqual(r.stdout.splitlines(), ["-1 0 0"] * 5 + ["5 0 1", "-1 1 1", "8 1", "0 5 1", "-1 1 1"], r.stderr)
 
 
 class _Recorder:

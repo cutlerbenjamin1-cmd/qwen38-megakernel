@@ -30,7 +30,7 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step",
-         "api_guards", "cancel", "cancel_F", "ck_exact", "api", "slots_own")
+         "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -339,18 +339,40 @@ def case_slots_dup(L):
     ok &= check(len(slot_seq(L, h, 0)) == fed and slot_seq(L, h, 1) == s1, "the refused steps changed no slot")
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: its prompt still prefills", L)
     ok &= check(slot_steps(L, h, [0, 1, 2, 3], 2), "slots 0-3: 2 more batched steps", L)
-    # the slot whose prompt is fed may be listed too: it emits nothing while tokens are left. They are reported also when
-    # the step after the chunk fails (here: a buffer of no tokens per slot)
+    # the slot whose prompt is fed may be listed too: it emits nothing while tokens are left
     more = (list(toks) * (300 // n + 1))[::-1]
     ok &= check(L.mk_slot_begin2(h, 0, (ctypes.c_int * len(more))(*more), len(more), 0.0, 1.0, 20, 0.0, 1, 0, 0) >= 0,
                 f"slot 0: begin another prompt of {len(more)} tokens", L)
     sa, out, cnt = arrays([1, 0, 2])
     ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 3, out, 16, cnt, ctypes.byref(left)) == 0 and left.value > 0 and
                 cnt[1] == 0 and cnt[0] > 0 and cnt[2] > 0, "mixed step (slot 0's chunk) of [1, 0, 2]: slots 1 and 2 step", L)
-    was = left.value
+    # a step that could emit more than the buffer holds is refused before anything runs, a mixed one before its chunk: the
+    # same call with room then gives the tokens. The least `per` it takes is what the step can emit: 1 + the drafts it
+    # verifies on a slot
+    was, seqs = left.value, [slot_seq(L, h, s) for s in range(4)]
     sa, out, cnt = arrays([1])
-    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 1, out, 0, cnt, ctypes.byref(left)) == -1 and 0 < left.value < was,
-                "mixed step whose tokens do not fit: refused, the prompt tokens left reported", L)
+    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 1, out, 0, cnt, ctypes.byref(left)) == -1 and left.value == -1 and
+                "nothing has run" in err(L), "mixed step without room for a token: refused", L)
+    ok &= check([slot_seq(L, h, s) for s in range(4)] == seqs, "the refused mixed step fed no prompt chunk and changed no slot")
+    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 1, out, 16, cnt, ctypes.byref(left)) == 0 and 0 < left.value < was and
+                cnt[0] > 0 and slot_seq(L, h, 1) == seqs[1] + out[:cnt[0]], "the same step with room: the chunk is fed, no token lost", L)
+    lp = ctypes.POINTER(ctypes.c_long)
+    L.mk_slot_stats.argtypes = [vp, ctypes.c_int, lp, lp, lp]
+
+    def drafted(s):
+        c = [ctypes.c_long() for _ in range(3)]
+        L.mk_slot_stats(h, s, *[ctypes.byref(x) for x in c])
+        return c[1].value
+    for slots in ([1], [1, 2], [3, 1, 2]):
+        sa, out, cnt = arrays(slots)
+        seqs, d0, per, same = [slot_seq(L, h, s) for s in slots], [drafted(s) for s in slots], 0, True
+        while per < 16 and L.mk_slots_step(h, sa, len(slots), out, per, cnt) != 0:
+            same &= "nothing has run" in err(L) and [slot_seq(L, h, s) for s in slots] == seqs
+            per += 1
+        most = 1 + max(drafted(s) - d for s, d in zip(slots, d0))
+        ok &= check(same and per == most, f"step {slots}: refused below {per} tokens per slot, the most it could emit ({most})", L)
+        ok &= check([slot_seq(L, h, s) for s in slots] == [q + out[i * per:i * per + cnt[i]] for i, q in enumerate(seqs)],
+                    f"step {slots}: no token lost to the refused calls ({list(cnt)} emitted)")
     sa, out, cnt = arrays([1, 0])
     ok &= check(L.mk_slots_step_mixed(h, 0, 1 << 30, sa, 2, out, 16, cnt, ctypes.byref(left)) == 0 and left.value == 0 and
                 cnt[0] > 0 and cnt[1] == 1, "mixed step with the prompt's last chunk: slot 0 emits its first token", L)
@@ -1489,15 +1511,15 @@ def case_digest_W1024(L):
     return ok
 
 
-def cancel_keeps(L, env):
+def cancel_keeps(L, env, cap=1024):
     """A prefill stopped by mk_cancel under MK_EXACT keeps the chunks it had done (MKEngine::cancel: what a client leaving
     during a long prompt runs). With the flag set before the call it stops at its first chunk boundary and returns -2, the
     sequence there with a checkpoint: the state is bitwise that of a fresh prefill gone back to a checkpoint at the same
     position, and the rest fed again, from the live state or from that checkpoint, gives the fresh prefill's state, bitwise,
-    and its next 64 greedy ids (MK_PF_CAP 1024: the stopped part spans several chunks). The same with an image that the
+    and its next 64 greedy ids (MK_PF_CAP cap: the stopped part spans several chunks). The same with an image that the
     boundary cuts, passed again with the rest. A slot's prefill (mk_slot_prefill -2, the --agents path; no images there)
     likewise: fed on, its next 64 greedy ids are those of a slot fed whole."""
-    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_PF_CAP": "1024", **env})
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_PF_CAP": str(cap), **env})
     L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
     L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
     L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
@@ -1564,7 +1586,7 @@ def cancel_keeps(L, env):
 
     ok = check(N > 5120 + 3 * 1024, f"the prompt ({N} tokens) goes on for more than three prefill chunks past 5120")
     for image, n0 in ((False, 5120), (True, 0)):
-        what, at = "with an image, " if image else "", n0 + 1024
+        what, at = "with an image, " if image else "", n0 + cap
         L.mk_reset(h)
         first = prefill(toks, grid, image)
         assert first >= 0, err(L)
@@ -1602,9 +1624,9 @@ def cancel_keeps(L, env):
     L.mk_cancel(h, 0)
     ok &= check(r == -2, f"slot 0 with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L)
     got = slot_seq(L, h, 0)
-    ok &= check(got == toks[:1024], f"slot 0 keeps its first chunk ({len(got)} tokens, 1024 expected)")
+    ok &= check(got == toks[:cap], f"slot 0 keeps its first chunk ({len(got)} tokens, {cap} expected)")
     r = L.mk_slot_begin2(h, 0, arr, N, 0.0, 1.0, 20, 0.0, 1, 0, 0)
-    ok &= check(r == 1024, f"slot 0: the prompt again reuses it (reused {r})", L)
+    ok &= check(r == cap, f"slot 0: the prompt again reuses it (reused {r})", L)
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: the rest fed on", L)
     got = [slot_ids(L, h, s, 64) for s in (0, 1)]
     ok &= check(got[0] is not None and got[0] == got[1], "slot 0 after the stop and slot 1 fed whole: the same 64 greedy ids", L)
@@ -1618,6 +1640,12 @@ def case_cancel(L):
 
 def case_cancel_F(L):
     return cancel_keeps(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def case_cancel_F640(L):
+    """cancel_F with the chunk the engine takes when 1024 tokens' scratch does not fit beside the cache. With every gate / up
+    pair fused (plain Q4_K_M) that scratch cannot hold the stop's checkpoint: it is copied straight from the live state"""
+    return cancel_keeps(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}, 640)
 
 
 def case_ck_exact(L):

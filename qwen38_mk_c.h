@@ -2,10 +2,11 @@
  * behind an opaque handle, for C callers and ctypes (server/mk_engine.py). Every export is declared here with its exact
  * signature; capi.cpp includes this header, so a definition that differs from its declaration does not compile.
  *
- * Version: mk_api_version() returns QWEN38_MK_API_VERSION of the header the library was built with. It changes when an
- * export changes its signature or meaning or is removed; a new export leaves it as it is (a caller looks a newer name
- * up, e.g. with dlsym / GetProcAddress, as mk_engine.py does with hasattr). The server refuses a library of another
- * version; a library without mk_api_version (older than it) is served with what its exports offer.
+ * Version: mk_api_version() returns QWEN38_MK_API_VERSION of the header the library was built with. It changes when a
+ * caller written for the old version would break: an export with another signature, a removed one, or a changed meaning
+ * that caller relies on. A new export leaves it as it is (a caller looks a newer name up, e.g. with dlsym /
+ * GetProcAddress, as mk_engine.py does with hasattr). The server refuses a library of another version; a library without
+ * mk_api_version (older than it) is served with what its exports offer.
  *
  * Device: the engine is built on the CUDA device current in the thread that calls mk_new (device 0 unless the caller set
  * another). No later call selects a device: each runs on its calling thread's current device, so every call (mk_keep_warm
@@ -13,9 +14,10 @@
  * that one. Choose the GPU with CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=1 for the second one), the supported way.
  *
  * Threads: one engine call at a time. While one runs, another thread may call only mk_cancel, mk_prefill_progress,
- * mk_stats2 and the tokenizer (from mk_chat_template to mk_n_vocab below). The calls that only read or set something
- * (mk_committed, mk_checkpoint_pos, mk_checkpoints, mk_ck_pin, mk_ck_pinned, mk_park_need, mk_set_sampling) are no
- * exception: while a slot's state is in the engine they swap the engine's own sequence in and out.
+ * mk_stats2, mk_keep_warm(hp, 0) and the tokenizer (from mk_chat_template to mk_n_vocab below). The calls that only read
+ * or set something (mk_committed, mk_checkpoint_pos, mk_checkpoints, mk_ck_pin, mk_ck_pinned, mk_park_need,
+ * mk_set_sampling) are no exception: while a slot's state is in the engine they swap the engine's own sequence in and
+ * out.
  *
  * Errors: a call that fails returns the value its comment names (mostly -1, NULL, INT_MIN for the tokenizer) and
  * mk_last_error() says why (per thread). A CUDA error inside a call that runs the engine's own sequence resets that
@@ -88,10 +90,12 @@ int mk_prefill_cks(void * hp, const int * toks, int n, const int * cks, int ncks
  * ([nx[i] * ny[i]][mk_n_embd()] fp32) */
 int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact, const int * pos,
                    const int * nx, const int * ny, const float * const * embd, int nimg);
-/* on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary (-2); 0 clears it. With
- * MK_EXACT the sequence then holds the positions before that boundary (the engine's own also a checkpoint there), else it
- * is back at the newest checkpoint the call neither saved nor evicted: mk_sequence's length says where, and a prefill of
- * the rest goes on from it. A host flag: callable from any thread */
+/* on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary (-2); 0 clears it, and so
+ * does every prefill call (mk_slot_prefill and a mixed step's chunk too) when it ends or is refused. With MK_EXACT and a
+ * prefill that started on the 32-token grid (as from an empty sequence or a checkpoint, not after a decoded reply) the
+ * sequence then holds the positions before that boundary (the engine's own also a checkpoint there), else it is back at
+ * the newest checkpoint the call neither saved nor evicted: mk_sequence's length says where, and a prefill of the rest
+ * goes on from it. A host flag: callable from any thread */
 int mk_cancel(void * hp, int on);
 /* the running prefill's progress: *done of the *total positions of its batched part (any thread) */
 void mk_prefill_progress(void * hp, int * done, int * total);
@@ -127,9 +131,10 @@ int mk_state_digest(void * hp, unsigned long long * out, int cap);
 int mk_store_budget(void * hp, long long bytes);
 /* allocates host-store chunks now until bytes are free (within the budget) */
 int mk_store_reserve(void * hp, long long bytes);
-/* out[0..9]: budget (once a page-locked allocation failed: what the store holds), allocated, used bytes, parked entries,
- * the last side_end / park / unpark's bytes and microseconds, the side request's copy-out microseconds, bytes per KV
- * token, the last side_end_park's bytes and microseconds; the count written (up to cap) */
+/* out[0..9]: budget (after a page-locked allocation failed: what the store held then, for 5 minutes and while a side
+ * request runs), allocated, used bytes, parked entries, the last side_end / park / unpark's bytes and microseconds, the
+ * side request's copy-out microseconds, bytes per KV token, the last side_end_park's bytes and microseconds; the count
+ * written (up to cap) */
 int mk_store_info(void * hp, long long * out, int cap);
 /* bytes per KV token, of the window rings, of the recurrent state, of one checkpoint */
 void mk_kv_sizes(void * hp, long long * per_token, long long * rings, long long * state, long long * checkpoint);
@@ -139,13 +144,15 @@ int mk_side_begin(void * hp);
 int mk_side_end(void * hp);
 /* mk_side_end with the side request's own conversation parked first: *id its entry (0: not parked) */
 int mk_side_end_park(void * hp, int max_checkpoints, int * id);
-/* right after mk_side_begin: continue parked conversation id: 0, 1 (no room: nothing changed), -1 (no such entry) */
+/* right after mk_side_begin: continue parked conversation id: 0, 1 (no room: nothing changed), -1 (no such entry, or an
+ * error: the side request is still empty and the kept sequence aside; a CUDA error drops both, mk_side_active is 0) */
 int mk_side_unpark(void * hp, int id);
 int mk_side_drop(void * hp);
 int mk_side_active(void * hp);
 /* parks a snapshot of the sequence: its id (> 0), 0 (empty sequence), -3 (no room in the store), -1 error */
 int mk_park(void * hp, int max_checkpoints);
-/* the engine becomes parked conversation id (the entry is freed): 0, or -1; continue with a prefill */
+/* the engine becomes parked conversation id (the entry is freed): 0, or -1 (no such entry; an error part way leaves the
+ * sequence empty and the entry parked); continue with a prefill */
 int mk_unpark(void * hp, int id);
 int mk_park_drop(void * hp, int id);
 /* the bytes mk_park would take now (-1: error) */
@@ -165,11 +172,15 @@ int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, floa
                   unsigned long long seed);
 /* feeds up to budget prompt tokens: how many remain (0: ready; -1: error; -2: mk_cancel stopped it) */
 int mk_slot_prefill(void * hp, int slot, int budget);
-/* one step of the n slots: out[i * per + j] the j-th token slot i emitted, counts[i] how many (0: its context is full) */
+/* one step of the n slots: out[i * per + j] the j-th token slot i emitted, counts[i] how many (0: its context is full).
+ * per: when one of these slots could emit more tokens than that in this step, the call is refused (-1) before anything
+ * runs. Nothing has changed then: call again with a larger buffer. 1 + the n_draft the engine was loaded with is always
+ * enough */
 int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int * counts);
 /* slot pslot's next budget prompt tokens, then mk_slots_step; *remain the prompt tokens left, also when the step after
- * the chunk failed (-1: no chunk was fed). pslot may be among the slots: it steps once its prompt is fed (counts 0 while
- * *remain > 0) */
+ * the chunk failed (-1: the chunk was refused or failed, or mk_cancel stopped it, which returns -1 here, not -2, and may
+ * leave a part of it fed: mk_slot_sequence's length says how much). pslot may be among the slots: it steps once its
+ * prompt is fed (counts 0 while *remain > 0). A per too small for the step is refused before the chunk is fed */
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts,
                         int * remain);
 /* the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (long: 32 bits on Windows) */

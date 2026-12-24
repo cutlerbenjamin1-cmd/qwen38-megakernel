@@ -1,6 +1,7 @@
 """The image decoder's limits (vision/decode_limits.h) without stb_image or llama.cpp: the header built alone as a small
 library with the first C++17 compiler on PATH (tests/cxx_probe.py; none: a skip). A JPEG's scans counted as stb_image
-reads its markers (metadata, data after EOI and entropy-coded bytes not counted), a GIF's LZW string steps as
+reads its markers (metadata, data after EOI and entropy-coded bytes not counted), a progressive one without its EOI
+found and no other, a GIF's LZW string steps as
 stb_image's decoder walks them (a valid stream: its frame's pixels, once each), and the allocator's budget (blocks
 counted while a Budget is in scope, refusals past it, blocks of other scopes left alone). vision/mkv_test.cpp checks the
 same limits through stb_image itself."""
@@ -26,6 +27,11 @@ EXPORT int mkt_jpeg_twice(const unsigned char * p, size_t n) {
     bool twice = false;
     decode_limits::jpeg_scans(p, n, 1000, &twice);
     return twice;
+}
+EXPORT int mkt_jpeg_cut(const unsigned char * p, size_t n) {
+    bool twice = false, cut = false;
+    decode_limits::jpeg_scans(p, n, 1000, &twice, &cut);
+    return cut;
 }
 EXPORT long long mkt_max_jpeg_scans() { return decode_limits::MAX_JPEG_SCANS; }
 EXPORT long long mkt_gif_steps(const unsigned char * p, size_t n, long long * px) { return decode_limits::gif_lzw_steps(p, n, px); }
@@ -152,7 +158,7 @@ class DecodeLimitsTests(unittest.TestCase):
         cls.addClassCleanup(unload, L)
         sz, ll, vp, cp = ctypes.c_size_t, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_char_p
         for name, res, args in (("mkt_jpeg_scans", ll, [cp, sz, ll]), ("mkt_max_jpeg_scans", ll, []),
-                                ("mkt_jpeg_twice", ctypes.c_int, [cp, sz]),
+                                ("mkt_jpeg_twice", ctypes.c_int, [cp, sz]), ("mkt_jpeg_cut", ctypes.c_int, [cp, sz]),
                                 ("mkt_gif_steps", ll, [cp, sz, ctypes.POINTER(ll)]), ("mkt_gif_limit", ll, [ll]),
                                 ("mkt_budget_bytes", sz, [ll, sz]), ("mkt_budget_new", vp, [sz]),
                                 ("mkt_budget_delete", None, [vp]), ("mkt_budget_state", None, [vp, ctypes.POINTER(sz)]),
@@ -219,6 +225,36 @@ class DecodeLimitsTests(unittest.TestCase):
         self.assertEqual(self.scans(good[:-15]), 4)  # (the last scan's header cut short)
         # (an upper bound: a scan stb_image never reaches, here one before the frame header, still counts)
         self.assertEqual(self.scans(b"\xff\xd8\xff\xda\x00\x08" + good[2:]), 6)
+        for one in (jpeg(1), self.baseline(jpeg(1))):  # (a second picture behind one without its EOI)
+            two = one[:-2] + one
+            self.assertEqual((self.scans(two), self.L.mkt_jpeg_twice(two, len(two))), (1, 0))
+
+    @staticmethod
+    def baseline(b):
+        return b.replace(b"\xff\xc2", b"\xff\xc0")
+
+    def test_a_progressive_jpeg_without_its_end_is_cut(self) -> None:
+        def cut(b):
+            return self.L.mkt_jpeg_cut(b, len(b))
+        data = b"\x12\xff\x00\x34\xff\xd0\x56"
+        whole = jpeg(3, between=data)
+        # complete: also with fill bytes before the EOI, a restart marker or junk between the last scan and it, anything after
+        # it, and a cut JPEG (a thumbnail) in its metadata
+        for b in (whole, whole[:-2] + b"\xff\xff\xff\xd9", whole[:-2] + b"\xff\xd7\xff\xd9", whole[:-2] + b"junk\xff\x00\xff\xd9",
+                  whole + b"junk", whole + whole[:-2], jpeg(3, app=b"Exif\x00\x00" + jpeg(1)[:-2])):
+            self.assertEqual(cut(b), 0, b[-12:])
+        # cut anywhere from the frame header on: only the last two bytes gone, or one, inside a scan, a table or a header; with
+        # junk after the last scan; an EOI only in its thumbnail; a second picture (whose EOI is not the first one's)
+        start = whole.index(b"\xff\xc2") + 4
+        for n in range(start, len(whole)):
+            self.assertEqual(cut(whole[:n]), 1, n)
+        for b in (whole[:-2] + b"junk", whole[:-2] + b"\xff\x00\xd9", whole[:-1] + b"\x00", whole[:-2] + whole,
+                  jpeg(2, app=b"Exif\x00\x00" + jpeg(1))[:-2]):
+            self.assertEqual(cut(b), 1, b[-12:])
+        # a baseline one never is (stb_image has its pixels), also when bytes behind its scan look like a progressive header
+        one = self.baseline(jpeg(1, between=data))
+        for b in (one, one[:-2], one[:-9], one[:-2] + seg(0xC2, bytes(9)) + b"junk"):
+            self.assertEqual(cut(b), 0, b[-12:])
 
     def test_a_valid_gif_frame_costs_its_pixels(self) -> None:
         for w, h in ((1, 1), (37, 23), (200, 150), (5, 400)):

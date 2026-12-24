@@ -52,7 +52,7 @@ void MKEngine::Impl::launch_failed() {
 
 void MKEngine::Impl::rope_sync() {
     if (spans == rope_spans) return;
-    if (rope_base.empty()) rope_base = rope_table(hb.ctx); // (the first image: 29-64 MiB that text alone never needs)
+    if (rope_base.empty()) rope_base = rope_table(hb.ctx); // (score_logits' first image; prefill makes it before it changes anything)
     size_t k = 0;
     while (k < spans.size() && k < rope_spans.size() && spans[k] == rope_spans[k]) k++;
     const int nr = hb.ctx; // the table's rows (KV_PAD past ctx)
@@ -146,10 +146,12 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
 
 void MKEngine::Impl::dv_point() {
     if (dv_in.empty() || (hw.draft_ids == dv_dev && hw.head_d.N == (int) dv_ids.size())) return;
+    const int rows = (int) dv_ids.size();
+    hw.draft_ids = nullptr; // (no list's until both copies are in: after one that fails the next call makes them again)
+    CK(mkl::set_cW(&dv_dev, sizeof(dv_dev), offsetof(ModelW, draft_ids)));
+    CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     hw.draft_ids = dv_dev;
-    hw.head_d.N = (int) dv_ids.size();
-    CK(mkl::set_cW(&hw.draft_ids, sizeof(hw.draft_ids), offsetof(ModelW, draft_ids)));
-    CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    hw.head_d.N = rows;
 }
 
 void MKEngine::Impl::dv_reset() {
@@ -397,7 +399,12 @@ void MKEngine::Impl::emb_reserve() {
     if (emb_host) CK(mk_host_free(emb_host));
     emb_host = nullptr;
     emb_cap = 0;
-    CK(mk_host_alloc(reinterpret_cast<void **>(&emb_host), floats * sizeof(float), cudaHostAllocMapped));
+    // (none left refuses the image prompt, before anything of the sequence changes; a CUDA error would reset the sequence)
+    if (mk_host_alloc(reinterpret_cast<void **>(&emb_host), floats * sizeof(float), cudaHostAllocMapped) != cudaSuccess) {
+        cudaGetLastError();
+        emb_host = nullptr;
+        throw std::runtime_error("no page-locked host memory for the image rows (" + std::to_string((floats * sizeof(float)) >> 20) + " MiB)");
+    }
     emb_cap = floats;
     float * dev = nullptr;
     CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev), emb_host, 0));
@@ -470,7 +477,7 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only)
     launches_seen++;
     if (memlog && launches_seen == 1) mem_mark("first mk_cycle launch");
     if (launches_seen == 1) vram_check("first mk_cycle launch");
-    if (profiling && mode == MODE_DECODE) prof_collect(T);
+    if (profiling && mode == MODE_DECODE) after_launch([&] { prof_collect(T); }); // (its tables take host memory)
 
 }
 
@@ -1043,7 +1050,7 @@ void MKEngine::reset() {
     p_->spans_cut(0);
     for (auto & k : p_->ck) k.pos = -1;
     p_->dv_reset();
-    stats = MKStats();
+    if (p_->live < 0) stats = MKStats(); // (the own sequence's: a slot's reset, in slot_begin, leaves them)
 }
 
 void MKEngine::cancel(bool on) { p_->pf_cancel.store(on ? 1 : 0); }
@@ -1171,6 +1178,9 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         if (cut && !cut_ok)
             throw std::runtime_error("the sequence was rewound to " + std::to_string(n0) + ", inside the image at " +
                                      std::to_string(cut->pos) + ": pass that image again");
+        // (the first image: 29-64 MiB that text alone never needs. No memory for them refuses this prompt; in rope_sync,
+        // below, it would cost the sequence)
+        if (p_->rope_base.empty()) p_->rope_base = Impl::rope_table(p_->hb.ctx);
         p_->emb_reserve();
         p_->emb_src.assign(rows, nullptr);
         erow.assign((size_t) (end - (rows_only ? 0 : 1) - n0), -1); // (a row per position of the batched part)
@@ -1574,7 +1584,8 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
     if (mk_from > 0)
         p_->pf_run(std::vector<int>(tokens.begin(), tokens.begin() + mk_from), 0, nullptr, first < mk_from ? &sink : nullptr, first,
                    nullptr, erow.empty() ? nullptr : erow.data());
-    if (p_->pf_cancelled) { // (MKEngine::cancel, which pf_run obeys without a sink: the rows below need all of these)
+    // (MKEngine::cancel, which pf_run obeys without a sink: the rows below need all of these; no pf_run: an earlier call's)
+    if (mk_from > 0 && p_->pf_cancelled) {
         p_->pf_cancelled = false;
         p_->pf_cancel.store(0);
         reset();
@@ -1623,6 +1634,37 @@ int MKEngine::step(std::vector<int> & out) {
     return c.n_out;
 }
 
+int MKEngine::Impl::solo_T(const Ctl & c, int drafts, bool mtp, int made, float temp) const {
+    // verify the previous launch's drafts, minus any that would put this launch's rows across an
+    // attention-partition boundary (once per ATT_BUCKET positions; keeps greedy output depth-independent)
+    // T >= 6 runs as one MAXT-row pass (padding rows): the whole n + 1 .. n + MAXT must lie in one partition, else at most 5
+    int T = att_cap_T(c.n, 1 + drafts);
+#if MK_MAXD > 8
+    if (T > MAXT && pol.tier > 0.f && mtp) { // the deep pass only when MTP drafts MAXT.. are worth it (Policy::tier)
+        float cp = 1.f, e = 0.f;
+        if (c.dsmp && temp > 0.f) {
+            // sampled drafts, sampled verify: dconf[k >= MAXT] (pass k is fed draft k) and the draft count follow
+            // draft MAXT's own value, and verifying drafts MAXT.. by them biases the output (as chain=2's drop gates:
+            // launch). Only what was fixed before draft MAXT was drawn: dconf[0 .. MAXT - 1], the last repeated up to
+            // the drafting launch's depth
+            for (int k = 0; k < MAXT; k++) cp *= c.dconf[k];
+            for (int k = MAXT - 1; k < made; k++, cp *= c.dconf[MAXT - 1]) e += cp;
+        } else {
+            for (int k = 0; k < T - 1; k++) {
+                cp *= c.dconf[k];
+                if (k >= MAXT - 1) e += cp;
+            }
+        }
+        if (!(e >= pol.tier)) T = MAXT; // (a NaN draft confidence: no deep pass)
+    }
+#else
+    (void) mtp, (void) made, (void) temp;
+#endif
+    if (T > MAXT && att_cap_T(c.n, MAXD) < MAXD) T = MAXT; // (the deep pass: n + 1 .. n + MAXD in one partition)
+    if (T > 5 && att_cap_T(c.n, MAXT) < MAXT) T = 5;
+    return T;
+}
+
 // MKEngine::step's body on the live sequence; returns the launch's T
 int MKEngine::Impl::step_live(std::vector<int> & out) {
     Ctl & c = hctl;
@@ -1638,34 +1680,10 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     if (seq.size() != (size_t) c.n + 1 || c.dn_c > c.n)
         throw std::runtime_error("step: the sequence does not end where the device decodes next (a truncate, rewind, reset "
                                  "or cancelled prefill since the last prefill or step): prefill first");
-    // verify the previous launch's drafts, minus any that would put this launch's rows across an
-    // attention-partition boundary (once per ATT_BUCKET positions; keeps greedy output depth-independent)
-    // T >= 6 runs as one MAXT-row pass (padding rows): the whole n + 1 .. n + MAXT must lie in one partition, else at most 5
-    // (lookup drafts, cp_plan, replace them when there are any)
+    // (lookup drafts, cp_plan, replace the previous launch's when there are any)
     int lkd[MAXD];
     const CopyPlan lk = cp_plan(c.n, lkd);
-    int T = att_cap_T(c.n, 1 + (lk.k > 0 ? lk.k : nd_avail));
-#if MK_MAXD > 8
-    if (T > MAXT && pol.tier > 0.f && lk.k == 0) { // the deep pass only when MTP drafts MAXT.. are worth it (Policy::tier)
-        float cp = 1.f, e = 0.f;
-        if (c.dsmp && smp_temp > 0.f) {
-            // sampled drafts, sampled verify: dconf[k >= MAXT] (pass k is fed draft k) and the draft count follow
-            // draft MAXT's own value, and verifying drafts MAXT.. by them biases the output (as chain=2's drop gates:
-            // launch). Only what was fixed before draft MAXT was drawn: dconf[0 .. MAXT - 1], the last repeated up to
-            // the drafting launch's depth
-            for (int k = 0; k < MAXT; k++) cp *= c.dconf[k];
-            for (int k = MAXT - 1; k < ndraft; k++, cp *= c.dconf[MAXT - 1]) e += cp;
-        } else {
-            for (int k = 0; k < T - 1; k++) {
-                cp *= c.dconf[k];
-                if (k >= MAXT - 1) e += cp;
-            }
-        }
-        if (!(e >= pol.tier)) T = MAXT; // (a NaN draft confidence: no deep pass)
-    }
-#endif
-    if (T > MAXT && att_cap_T(c.n, MAXD) < MAXD) T = MAXT; // (the deep pass: n + 1 .. n + MAXD in one partition)
-    if (T > 5 && att_cap_T(c.n, MAXT) < MAXT) T = 5;
+    const int T = solo_T(c, lk.k > 0 ? lk.k : nd_avail, lk.k == 0, ndraft, smp_temp);
     // Draft depth (an upper bound: the on-device gate may stop drafting earlier), by Policy::depth (default 1: the
     // full depth). Depth 0: after a cycle that rejected a draft, draft one token less (but at least 3), since a deeper
     // draft is then unlikely to be accepted; the full depth again after a fully accepted cycle.

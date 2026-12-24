@@ -5,7 +5,8 @@ entry the device does not hold (kv_note / kv_fold), and every entry still restor
 gives: through random sequences of writes, rewinds, checkpoints, parks, unparks, drops, side requests and budget cuts, for
 q8 and fp16 KV, window rings, checkpoints with rings, device checkpoints and small store chunks. A write the engine did not
 note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row. A host allocation
-that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold.
+that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold;
+one that fails in the copies a side request makes is a full store, and one in an unpark leaves an empty sequence.
 Without the live state in the copies (MK_STORE_LIVE=0) the KV rows and the checkpoints come back as before."""
 import ctypes
 import os
@@ -436,7 +437,7 @@ EXPORT int mkt_ck(int si, int pos, int pin) { // a checkpoint saved into slot si
     c.pos = pos, c.pin = pin != 0;
     return 1;
 }
-static long ARM = 0; // (mkt_park's, mkt_side_begin's and mkt_side_end's FAIL_NEW for the engine's call)
+static long ARM = 0; // (FAIL_NEW for the engine's call of mkt_park, mkt_unpark, mkt_need, mkt_take and the mkt_side_ calls)
 static bool FIRED = false;
 struct Failing {
     Failing() { FAIL_NEW = ARM; }
@@ -463,13 +464,29 @@ EXPORT int mkt_park(int k) {
     return store_ok() ? id : -2;
 }
 EXPORT void mkt_live(int k) { I.live = k; } // (k >= 0: as if a parallel slot's state were in the Impl)
-// unpark id: 1 brought back as parked (and the rows past it untouched), 0 no such entry, -1 a check failed
+// after an MKCudaError the C API drops the side request, else resets the sequence (guarded); any other error changes nothing
+static int cuda_error(const MKCudaError & x) {
+    ERR = x.what();
+    if (I.sw_on) E.side_drop();
+    else E.reset();
+    return -4;
+}
+// the live sequence is empty and the recurrent state zero, as a reset or side_begin leaves them
+EXPORT int mkt_empty() {
+    const char * d = reinterpret_cast<const char *>(I.hb.dstate);
+    return I.seq.empty() && I.hctl.dn_c == 0 && I.kv_top == 0 && std::all_of(d, d + Impl::CK_NS * 4, [](char c) { return c == 0; });
+}
+// unpark id: 1 brought back as parked (and the rows past it untouched), 0 no such entry, -1 a check failed, -3 an error, -4 an
+// MKCudaError
 EXPORT int mkt_unpark(int id) {
     if (!SN.count(id)) return E.unpark(id) ? (ERR = "unpark: an unknown entry", -1) : 0;
     const Snap s = SN[id];
     const std::string above = rows(s.top, I.hb.ctx);
     try {
+        const Failing f;
         if (!E.unpark(id)) return ERR = "unpark: refused", -1;
+    } catch (const MKCudaError & x) {
+        return cuda_error(x);
     } catch (const std::exception & x) {
         return ERR = x.what(), -3;
     }
@@ -493,13 +510,39 @@ EXPORT int mkt_side_begin() {
         return ERR = x.what(), -3;
     }
 }
+// (in a side request) what a launch that writes rows < w copies aside: 1, -3 an error
+EXPORT int mkt_need(int w) {
+    try {
+        const Failing f;
+        I.sw_need(w);
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
+    return 1;
+}
+EXPORT int mkt_take(int i) { // the kept checkpoint in slot i goes aside: 1, 0 no room, -3 an error
+    try {
+        const Failing f;
+        return I.sw_ck_take(i);
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
+}
 EXPORT void mkt_fail_wait(int what) { I.fail_wait = what; }
 EXPORT int mkt_entries() { return (int) I.parked.size(); }
 EXPORT int mkt_store_ok() { return store_ok(); }
-EXPORT int mkt_side_unpark(int id) { // (right after side_begin) 1: the side request continues entry id
+EXPORT int mkt_side_unpark(int id) { // (right after side_begin) 1: the side request continues entry id; -3, -4: as mkt_unpark
     if (!SN.count(id)) return -1;
     const Snap s = SN[id];
-    const int r = E.side_unpark(id);
+    int r;
+    try {
+        const Failing f;
+        r = E.side_unpark(id);
+    } catch (const MKCudaError & x) {
+        return cuda_error(x);
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
     if (r == 1) {
         SN.erase(id);
         if (!same(s, "side_unpark")) return -1;
@@ -516,10 +559,7 @@ EXPORT int mkt_side_end(int park, int * id) {
         const Failing f;
         r = park < 0 ? E.side_end() : E.side_end_park(park, id);
     } catch (const MKCudaError & x) {
-        ERR = x.what();
-        if (I.sw_on) E.side_drop();
-        else E.reset();
-        return -4;
+        return cuda_error(x);
     } catch (const std::exception & x) {
         return ERR = x.what(), -3;
     }
@@ -528,6 +568,7 @@ EXPORT int mkt_side_end(int park, int * id) {
     return store_ok() ? r : -1;
 }
 EXPORT void mkt_host(int allocs) { HOST_LEFT = allocs; }
+EXPORT void mkt_later() { I.hs_again = {}; } // (HS_AGAIN is over since the last pinned allocation that failed)
 EXPORT long long mkt_store(int what) { return (long long) (what == 0 ? I.hs_cap() : what == 1 ? I.hs_room() : I.hs_alloc) / I.hs_chunk; }
 EXPORT void mkt_budget(int chunks) { E.store_budget(I.hs_chunk * (size_t) chunks); }
 // [0] KV bytes copied to the host, [1] to the device, [2] the last park / unpark's bytes, [3] shadow on, [4] its gap's
@@ -674,8 +715,11 @@ def _tu():
         "@RINGVB@": _one(impl, r"^ *size_t ring_vb\(\) const \{[^\n]*\}$", "ring_vb"),
         "@RINGSB@": _one(impl, r"^ *size_t ring_sb\(\) const \{[^\n]*\}$", "ring_sb"),
         "@BLOB@": _one(impl, r"^(( *)struct Blob \{\n.*?^\2\};)", "struct Blob"),
-        "@CAP@": (_one(impl, r"^ *size_t hs_most = [^\n]*$", "hs_most") + "\n" +
-                  _one(impl, r"^ *size_t hs_cap\(\) const \{[^\n]*$", "hs_cap")),
+        "@CAP@": "\n".join((_one(impl, r"^ *size_t hs_most = [^\n]*$", "hs_most"),
+                            _one(impl, r"^ *static constexpr std::chrono::minutes HS_AGAIN[^\n]*$", "HS_AGAIN"),
+                            _one(impl, r"^ *std::chrono::steady_clock::time_point hs_again[^\n]*$", "hs_again"),
+                            _one(impl, r"^ *bool hs_short\(\) const \{[^\n]*$", "hs_short"),
+                            _one(impl, r"^ *size_t hs_cap\(\) const \{[^\n]*$", "hs_cap"))),
         "@SWCK@": _one(impl, r"^(( *)struct SwCk \{\n.*?^\2\};)", "struct SwCk"),
         "@HELD@": _one(impl, r"^ *bool sw_ck_held\(int i\) const \{[^\n]*\}$", "sw_ck_held"),
         "@ROOM@": _one(impl, r"^(( *)size_t hs_room\(\) const \{\n.*?^\2\})", "hs_room"),
@@ -903,7 +947,7 @@ class ParkCopies(_Case):
         self.L.mkt_reset()
         self.L.mkt_write(0, 40, 0)
         self.L.mkt_live(0)
-        self.assertEqual(self.L.mkt_unpark(a), -3)
+        self.assertEqual(self.L.mkt_unpark(a), -4)
         self.assertIn("parallel slot", self.err())
         self.L.mkt_live(-1)
         self.L.mkt_write(0, 40, 0)  # (the refused unpark reset the live sequence: unpark's first step)
@@ -980,6 +1024,38 @@ class ParkCopies(_Case):
         self.L.mkt_budget(100000)  # (a budget set again: it grows again)
         self.assertEqual(self.L.mkt_store(0), 100000)
 
+    def test_a_capped_store_tries_page_locked_memory_again_later(self):
+        self.init()
+        self.addCleanup(self.L.mkt_host, -1)
+        self.L.mkt_store.restype = ctypes.c_longlong
+        self.L.mkt_write(0, 200, 0)
+        a = self.park()
+        n = self.L.mkt_store(2)
+        self.L.mkt_host(0)
+        self.assertEqual(self.L.mkt_park(1), -1, self.err())
+        self.L.mkt_host(-1)  # (there is memory again)
+        self.assertEqual((self.L.mkt_park(1), self.L.mkt_store(0)), (-1, n))  # (not tried at every call)
+        self.L.mkt_later()
+        self.assertEqual(self.L.mkt_store(0), 100000)  # (its callers count with the budget again)
+        b = self.park(1)
+        self.assertGreater(self.L.mkt_store(2), n)
+        self.assertEqual(self.L.mkt_store(0), 100000)
+        # a side request: a try that is due comes before it starts, and the cap that try finds holds while it runs
+        n = self.L.mkt_store(2)
+        self.L.mkt_host(0)
+        self.assertEqual(self.L.mkt_side_begin(), 0)  # (no free chunk: refused)
+        self.L.mkt_drop(a)
+        self.L.mkt_drop(b)
+        self.L.mkt_later()
+        self.assertEqual((self.L.mkt_side_begin(), self.L.mkt_store(0)), (0, n))  # (the caller makes room within the cap)
+        self.assertEqual(self.L.mkt_side_begin(), 1, self.err())
+        self.L.mkt_later()
+        self.assertEqual(self.L.mkt_store(0), n)
+        self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, self.err())
+        self.L.mkt_host(-1)
+        self.assertEqual((self.L.mkt_side_begin(), self.L.mkt_store(2)), (1, n + 1), self.err())
+        self.assertEqual(self.L.mkt_store(0), 100000)
+
     def failing(self, start, call):
         """start(), then call() with its n-th host allocation failing, for n = 1, 2, .. until none does: yields (n, its result)"""
         for n in range(1, 500):
@@ -1025,6 +1101,68 @@ class ParkCopies(_Case):
             self.assertEqual(self.L.mkt_side_begin(), 1, f"allocation {n}: {self.err()}")
             self.L.mkt_write(0, 60, 0)
             self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, f"allocation {n}: {self.err()}")
+
+    def test_copies_aside_that_run_out_of_host_memory_count_as_a_full_store(self):
+        # (an item listed without its bytes would come back as other bytes: the kept sequence goes instead, and a kept
+        # checkpoint stays in its slot, which the side request then leaves alone)
+        def start(**kw):
+            self.init(**kw)
+            self.L.mkt_write(0, 300, 0)
+            self.L.mkt_ck(0, 100, 0)
+            self.assertEqual(self.L.mkt_side_begin(), 1, self.err())
+
+        pid = ctypes.c_int()
+        for n, r in self.failing(lambda: start(chunk=4096), lambda: self.L.mkt_need(60)):
+            self.assertEqual(r, 1, f"allocation {n}: {self.err()}")  # (the side request goes on)
+            self.L.mkt_write(0, 60, 0)
+            self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(pid)), 0, f"allocation {n}: {self.err()}")
+        for n, r in self.failing(start, lambda: self.L.mkt_take(0)):
+            self.assertEqual(r, 0, f"allocation {n}: {self.err()}")
+            self.L.mkt_write(0, 60, 0)
+            self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(pid)), 1, f"allocation {n}: {self.err()}")
+
+    def test_an_unpark_that_runs_out_of_host_memory_leaves_an_empty_sequence(self):
+        # (the entry's recurrent state is on the device before the host has its sequence: reported as a failed device call,
+        # or the next prompt would be fed from position 0 on that state)
+        def start():
+            self.init()
+            self.L.mkt_write(0, 300, 0)
+            self.L.mkt_ck(0, 100, 0)
+            self.a = self.park()
+            self.L.mkt_reset()
+            self.L.mkt_write(0, 50, 0)
+
+        for n, r in self.failing(start, lambda: self.L.mkt_unpark(self.a)):
+            self.assertEqual(r, -4, f"allocation {n}: {self.err()}")
+            self.assertIn("unpark stopped part way: ", self.err())
+            self.assertTrue(self.L.mkt_empty(), f"allocation {n}")
+            self.assertTrue(self.L.mkt_store_ok(), f"allocation {n}: {self.err()}")
+            self.L.mkt_write(0, 40, 0)
+            self.unpark(self.a)  # (the entry is still there, and still right)
+
+    def test_a_side_unpark_that_runs_out_of_host_memory_leaves_the_side_request_empty(self):
+        # (the kept sequence stays aside and comes back; the C API drops it only after an MKCudaError)
+        def start():
+            self.init(chunk=4096)
+            self.L.mkt_write(0, 300, 0)
+            self.L.mkt_ck(0, 100, 0)
+            self.a = self.park()
+            self.L.mkt_reset()
+            self.L.mkt_write(0, 200, 0)
+            self.L.mkt_ck(0, 150, 0)  # (the kept one's checkpoint in the slot of the entry's)
+            self.assertEqual(self.L.mkt_side_begin(), 1, self.err())
+
+        pid, seen = ctypes.c_int(), set()
+        for n, r in self.failing(start, lambda: self.L.mkt_side_unpark(self.a)):
+            self.assertIn(r, (1, -3), f"allocation {n}: {self.err()}")  # (1: it failed in the copies aside)
+            self.assertEqual(self.L.mkt_empty(), r == -3, f"allocation {n}")
+            self.L.mkt_write(0, 40, 0)  # (the side request goes on, from its start)
+            end = self.L.mkt_side_end(-1, ctypes.byref(pid))
+            self.assertIn(end, (0, 1) if r == 1 else (1,), f"allocation {n}: {self.err()}")
+            seen.add((r, end))
+            if r == -3:
+                self.unpark(self.a)
+        self.assertEqual(seen, {(1, 0), (1, 1), (-3, 1)})
 
     def test_a_side_request_whose_end_fails_leaves_no_entry(self):
         pid = ctypes.c_int()

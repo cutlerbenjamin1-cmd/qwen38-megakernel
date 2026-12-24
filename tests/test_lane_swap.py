@@ -95,6 +95,7 @@ struct MKEngine {
         void sticky_check() noexcept {} // (the device works: tests/test_step_errors.py)
         Lane & lane_ok(int k);
         void lane_fed(int) const {}
+        void slots_fit(const std::vector<int> &, int, int) const {} // (tests/test_slot_buffers.py)
         void slots_ok(const std::vector<int> & slots) {
             for (int s : slots) lane_ok(s);
         }

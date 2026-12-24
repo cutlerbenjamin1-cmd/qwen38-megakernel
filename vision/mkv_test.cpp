@@ -365,6 +365,21 @@ int main(int argc, char ** argv) {
         check(rows_of(c, mkv_image_load(c, b.data(), b.size())).size() == 64 * 32, "JPEG 256 x 256 of 40 scans decoded");
         b = jpeg_scans(8192, 8192, 3, 2, true);
         check(refused(mkv_image_load(c, b.data(), b.size()), "same coefficients twice"), "JPEG 8192 x 8192 coded twice refused");
+        // a progressive JPEG has its pixels at its end marker only: without it (the last two bytes gone, or junk in their
+        // place) it is refused, with junk after it decoded. A baseline one is decoded without it too, to the same rows
+        const std::vector<unsigned char> whole = jpeg_scans(256, 256, 3, 2), junk = {'j', 'u', 'n', 'k'};
+        b.assign(whole.begin(), whole.end() - 2);
+        check(refused(mkv_image_load(c, b.data(), b.size()), "cut off"), "progressive JPEG without its last two bytes refused");
+        b.insert(b.end(), junk.begin(), junk.end());
+        check(refused(mkv_image_load(c, b.data(), b.size()), "cut off"), "progressive JPEG with junk for an end marker refused");
+        b = whole;
+        b.insert(b.end(), junk.begin(), junk.end());
+        check(rows_of(c, mkv_image_load(c, b.data(), b.size())).size() == 64 * 32, "progressive JPEG with junk after its end marker decoded");
+        b = jpeg_scans(256, 256, 3, 1, true);
+        b[72] = 0xC0; // (its frame header, behind SOI and the quantization table: SOF2 -> SOF0)
+        const std::vector<float> rows = rows_of(c, mkv_image_load(c, b.data(), b.size()));
+        b.resize(b.size() - 2);
+        check(rows.size() == 64 * 32 && rows == rows_of(c, mkv_image_load(c, b.data(), b.size())), "baseline JPEG without its last two bytes decoded");
         b = jpeg_index_255();
         mkv_image * im = mkv_image_load(c, b.data(), b.size());
         check(im || *mkv_last_error(), "JPEG of " + std::to_string(b.size()) + " bytes with a code of index 255: decoded or refused");

@@ -129,8 +129,8 @@ struct MKEngine::Impl {
     // everything after it down by nx * ny - max(nx, ny). Attention stays causal in sequence order (llama.cpp's 2D mask
     // over (t, h, w) orders a span's rows by raster position, which is their sequence order). Only hb.rope changes: its
     // row n holds the (cos, sin) of position n's rope angles, so the decode and prefill kernels index it by sequence
-    // position (as for text). rope_base is the plain table (row p = position p; the load's, made again by the first image's
-    // rope_sync): every rewritten row is a gather from it.
+    // position (as for text). rope_base is the plain table (row p = position p; the load's, made again for the first image):
+    // every rewritten row is a gather from it.
     struct Span {
         int pos, nx, ny;
         bool operator==(const Span & o) const { return pos == o.pos && nx == o.nx && ny == o.ny; }
@@ -188,10 +188,10 @@ struct MKEngine::Impl {
     //   prefill has uploaded its tokens (ck_issue_restore: nothing on stream 0 then queues behind it on the copy
     //   engine); stream 0 waits for a group's event only before the first kernel that reads that group's state
     //   (pf_run: dn_prep of the group's first layer). Same bytes, same order of use: bit-identical.
-    // If the scratch is too small for the end snapshot (MK_PF_CAP below 640, below 768 with every gate / up pair fused),
-    // the end save copies straight from the state and stream 0 waits for it before the state is next modified; below
-    // 384 there are too few staging slots too: only ck_exact is saved inside a prompt, by two pf_runs around it
-    // (MK_EXACT: no checkpoint inside it).
+    // If the scratch is too small for the end snapshot (MK_PF_CAP below 640; with every gate / up pair fused below 768,
+    // below 896 with MK_EXACT), the end save copies straight from the state and stream 0 waits for it before the state is
+    // next modified; below 384 there are too few staging slots too: only ck_exact is saved inside a prompt, by two
+    // pf_runs around it (MK_EXACT: no checkpoint inside it).
     static constexpr size_t CK_SL = (size_t) NVH * 128 * 128, CK_CL = (size_t) CONV_RING * QKV; // floats per DeltaNet layer
     static constexpr size_t CK_NS = 48 * CK_SL, CK_NC = 48 * CK_CL, CK_NH = (size_t) H_RING * D;
     static constexpr int CK_NG = 5;
@@ -377,9 +377,10 @@ struct MKEngine::Impl {
     // event 153 on the Windows side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
     // The watchdog turns that into a message and exit code 3. Its seconds are those the wait polled for (mkwd::WaitClock):
     // time this process was stopped or the PC slept does not count. The first wd_spin_s of a wait spin (a decode launch
-    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls. Teardown, the test and debug
-    // helpers, MK_KV_EMU builds, the state-file warm-up (MK_STATE_WARM_MS long) and the short synchronous copies of
-    // control words and ids use the runtime's blocking waits.
+    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls. No limit (the runtime's blocking
+    // waits): the load outside its weight uploads (Uploader::wait_done has one), teardown, a failed park's or side
+    // request's copies (park_entry, side_drop), a failed slots_open, the test and debug helpers, MK_KV_EMU builds, the
+    // state-file warm-up (MK_STATE_WARM_MS long) and the short synchronous copies of control words and ids.
     cudaEvent_t wd_ev = nullptr;
     double wd_limit = mkwd::LIMIT, wd_spin_s = 0.25;
     int wd_T = 0, wd_mode = -1;
@@ -970,8 +971,14 @@ struct MKEngine::Impl {
     // its pieces by byte offset instead (Parked; blob_room, blob_at).
     size_t hs_chunk = (size_t) std::max(1, mkenv::env_int("MK_STORE_CHUNK_MIB", 32)) << 20;
     size_t hs_budget = 0, hs_alloc = 0;
-    size_t hs_most = SIZE_MAX; // the bytes the store held when a pinned allocation failed: it takes no more (store_budget: again)
-    size_t hs_cap() const { return std::min(hs_budget, hs_most); } // the budget in effect
+    // hs_most: the bytes the store held when a pinned allocation failed (SIZE_MAX: none did, or one worked since). It takes no
+    // more until hs_again, HS_AGAIN later (store_budget: at once), and not while a side request runs, whose caller made room
+    // within that (side_begin makes a try that is due first)
+    size_t hs_most = SIZE_MAX;
+    static constexpr std::chrono::minutes HS_AGAIN{5};
+    std::chrono::steady_clock::time_point hs_again{};
+    bool hs_short() const { return hs_most != SIZE_MAX && (sw_on || std::chrono::steady_clock::now() < hs_again); }
+    size_t hs_cap() const { return hs_short() ? std::min(hs_budget, hs_most) : hs_budget; } // the budget in effect
     std::vector<char *> hs_free;
     double hs_ms = 0;      // the last side / park operation: wall time
     size_t hs_bytes = 0;   // ... bytes it copied
@@ -1278,11 +1285,24 @@ struct MKEngine::Impl {
     // 3 drafts each) take the 8-row pass as soon as they hold 6 rows, which the default gates' 2 drafts a lane already
     // make: a gate there only removes drafts the pass verifies for nothing
     void lanes_gates(Launch & L, int nl, int top) const;
+    // The rows T that a decode step verifies on a sequence: its last token and the drafts made for it, fewer near a
+    // partition boundary. The step emits at most T tokens (every draft accepted), and T is known before the launch
+    // (slots_fit reads it). solo_T: a step alone, of the sequence with control block c and `drafts` drafts (mtp: the last
+    // launch's, which was asked for `made` of them at temperature temp; else lookup drafts). lane_T: in a batch, at position
+    // n with nda drafts and at most tcap rows, lanes_tcap of the batch's nl lanes
+    int solo_T(const Ctl & c, int drafts, bool mtp, int made, float temp) const;
+    static int lane_T(int n, int nda, int tcap);
+    int lanes_tcap(int nl) const;
+    // the tokens of slot k's queued prompt that slot_prefill(k, budget) feeds (some are queued, budget > 0)
+    size_t slot_chunk(int k, int budget) const;
+    // refused (std::runtime_error, nothing changed) when one of these slots can emit more tokens in the step that comes next
+    // than the C API caller's buffer takes (lanes.cu's mkslots::per); pslot (-1: none) gets a chunk of budget tokens first
+    void slots_fit(const std::vector<int> & slots, int pslot, int budget) const;
     // one solo decode step of the live sequence (MKEngine::step's body): appends the emitted tokens to out
     int step_live(std::vector<int> & out);
-    // f, the host's part of a decode step once its launch has run (or side_restore): the device is ahead of the host until
-    // f is done, so what fails in it (host memory) leaves the sequences undefined as a failed device call does and is
-    // reported as one (the C API then resets the sequence, a slot call fails its slots)
+    // f, the host's part of a decode step once its launch has run (or a store restore: side_restore, unpark's): the device
+    // is ahead of the host until f is done, so what fails in it (host memory) leaves the sequences undefined as a failed
+    // device call does and is reported as one (the C API then resets the sequence, a slot call fails its slots)
     template <class F> static void after_launch(F f, const char * what = "decode step") {
         try {
             f();
