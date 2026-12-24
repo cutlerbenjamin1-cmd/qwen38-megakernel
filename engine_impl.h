@@ -1267,16 +1267,16 @@ struct MKEngine::Impl {
     void lanes_gates(Launch & L, int nl, int top) const;
     // one solo decode step of the live sequence (MKEngine::step's body): appends the emitted tokens to out
     int step_live(std::vector<int> & out);
-    // f, the host's part of a decode step once its launch has run: the device is a cycle ahead of the host until f is
-    // done, so what fails in it (host memory) leaves the sequences undefined as a failed device call does and is reported
-    // as one (the C API then resets the sequence, a slot call fails its slots)
-    template <class F> static void after_launch(F f) {
+    // f, the host's part of a decode step once its launch has run (or side_restore): the device is ahead of the host until
+    // f is done, so what fails in it (host memory) leaves the sequences undefined as a failed device call does and is
+    // reported as one (the C API then resets the sequence, a slot call fails its slots)
+    template <class F> static void after_launch(F f, const char * what = "decode step") {
         try {
             f();
         } catch (const MKCudaError &) {
             throw;
         } catch (const std::exception & e) {
-            throw MKCudaError(std::string("decode step stopped part way: ") + e.what() + " (the sequence needs a reset)");
+            throw MKCudaError(std::string(what) + " stopped part way: " + e.what() + " (the sequence needs a reset)");
         }
     }
 

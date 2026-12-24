@@ -83,6 +83,7 @@ static cudaError_t cudaMemcpy(void * d, const void * s, size_t n, int) {
 }
 constexpr int MAXD = 8, NKV = 2, HD = 64, N_ATT_SLOTS = 3;
 struct Ctl { int n = 0, dn_c = 0, mtp_valid = 0; };
+struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct MKEngine {
     struct Impl;
     Impl * p_ = nullptr;
@@ -99,6 +100,7 @@ struct MKEngine {
     void store_budget(size_t bytes);
 };
 struct MKEngine::Impl {
+@AFTER@
     struct {
         int ctx = 0, kvq8 = 1, kvwin = 0, kvrc = 0;
         int kvb[2][N_ATT_SLOTS] = {};
@@ -161,7 +163,12 @@ struct MKEngine::Impl {
     void hs_quiesce() {}
     double wd_long() const { return 0.0; }
     void wait_all(const char *, double) {}
-    void wait_device(const char *, double) {}
+    int fail_wait = 0; // (the wait for the kept sequence's copies: 1 a failed device call, 2 another failure)
+    void wait_device(const char * what, double) {
+        if (!fail_wait || strcmp(what, "side request copies")) return;
+        if (fail_wait == 1) throw MKCudaError("a failed copy");
+        throw std::runtime_error("no more");
+    }
     void rope_own_check() const {}
     void own_live() {} // (a parallel slot left live put away first: never live here, live < 0)
     struct OwnPeek {
@@ -429,7 +436,7 @@ EXPORT int mkt_ck(int si, int pos, int pin) { // a checkpoint saved into slot si
     c.pos = pos, c.pin = pin != 0;
     return 1;
 }
-static long ARM = 0; // (mkt_park's and mkt_side_begin's FAIL_NEW for the engine's call)
+static long ARM = 0; // (mkt_park's, mkt_side_begin's and mkt_side_end's FAIL_NEW for the engine's call)
 static bool FIRED = false;
 struct Failing {
     Failing() { FAIL_NEW = ARM; }
@@ -486,6 +493,8 @@ EXPORT int mkt_side_begin() {
         return ERR = x.what(), -3;
     }
 }
+EXPORT void mkt_fail_wait(int what) { I.fail_wait = what; }
+EXPORT int mkt_entries() { return (int) I.parked.size(); }
 EXPORT int mkt_store_ok() { return store_ok(); }
 EXPORT int mkt_side_unpark(int id) { // (right after side_begin) 1: the side request continues entry id
     if (!SN.count(id)) return -1;
@@ -497,11 +506,23 @@ EXPORT int mkt_side_unpark(int id) { // (right after side_begin) 1: the side req
     }
     return store_ok() ? r : -1;
 }
-// side_end (park < 0) or side_end_park(park): 1 the kept sequence came back (checked), 0 it was dropped; *id its own entry
+// side_end (park < 0) or side_end_park(park): 1 the kept sequence came back (checked), 0 it was dropped; *id its own entry;
+// -4: an MKCudaError, after which the C API drops the side request (side_drop)
 EXPORT int mkt_side_end(int park, int * id) {
     *id = 0;
     const Snap own = snap(I.park_cks(std::max(park, 0)));
-    const int r = park < 0 ? E.side_end() : E.side_end_park(park, id);
+    int r;
+    try {
+        const Failing f;
+        r = park < 0 ? E.side_end() : E.side_end_park(park, id);
+    } catch (const MKCudaError & x) {
+        ERR = x.what();
+        if (I.sw_on) E.side_drop();
+        else E.reset();
+        return -4;
+    } catch (const std::exception & x) {
+        return ERR = x.what(), -3;
+    }
     if (*id > 0) SN[*id] = own;
     if (r == 1 && !same(KEPT, "side_end")) return -1; // (its checkpoints: those it still has)
     return store_ok() ? r : -1;
@@ -668,6 +689,7 @@ def _tu():
         "@CKITEM@": _one(impl, r"^ *size_t ck_item_bytes\(bool ring_ok\) const \{[^\n]*\}$", "ck_item_bytes"),
         "@SEQTOP@": _one(impl, r"^ *int seq_top\(\) const \{[^\n]*\}$", "seq_top"),
         "@CKBLOCK@": _one(impl, r"^ *size_t ck_block_bytes\(\) const \{[^\n]*\}$", "ck_block_bytes"),
+        "@AFTER@": _one(impl, r"^(( *)template <class F> static void after_launch\([^\n]*\{\n.*?^\2\})", "after_launch"),
         "@STORE@": "\n".join(_cut(store, head, "host_store.cu") for head in STORE),
     }
     tu = TU
@@ -1003,6 +1025,25 @@ class ParkCopies(_Case):
             self.assertEqual(self.L.mkt_side_begin(), 1, f"allocation {n}: {self.err()}")
             self.L.mkt_write(0, 60, 0)
             self.assertEqual(self.L.mkt_side_end(-1, ctypes.byref(ctypes.c_int())), 1, f"allocation {n}: {self.err()}")
+
+    def test_a_side_request_whose_end_fails_leaves_no_entry(self):
+        pid = ctypes.c_int()
+        for fail, text in ((1, "a failed copy"), (2, "side_end_park stopped part way: no more (the sequence needs a reset)")):
+            self.init()
+            self.L.mkt_write(0, 300, 0)
+            self.assertEqual(self.L.mkt_side_begin(), 1, self.err())
+            self.L.mkt_write(0, 60, 0)
+            self.L.mkt_fail_wait(fail)  # (the wait for the kept sequence's copies: the side request's entry is made by then)
+            self.assertEqual(self.L.mkt_side_end(1, ctypes.byref(pid)), -4)
+            self.L.mkt_fail_wait(0)
+            self.assertEqual(self.err(), text)
+            self.assertEqual((pid.value, self.L.mkt_entries()), (0, 0))  # (an entry nobody has the id of would stay)
+            self.assertTrue(self.L.mkt_store_ok(), self.err())
+            self.L.mkt_write(0, 40, 0)  # (both conversations are gone, the engine and its store work on)
+            self.assertEqual(self.L.mkt_side_begin(), 1, self.err())
+            self.L.mkt_write(0, 60, 0)
+            self.assertEqual(self.L.mkt_side_end(1, ctypes.byref(pid)), 1, self.err())
+            self.assertEqual(self.L.mkt_entries(), 1)
 
     def test_a_side_request_gives_the_shadow_back(self):
         self.init()

@@ -672,7 +672,7 @@ int MKEngine::side_end() {
         side_drop();
         return 0;
     }
-    I.side_restore();
+    Impl::after_launch([&] { I.side_restore(); }, "side_end");
     I.hs_ms = ms_since(t0);
     return 1;
 }
@@ -699,7 +699,13 @@ int MKEngine::side_end_park(int max_checkpoints, int * id) {
         }
         t0 = std::chrono::steady_clock::now();
     }
-    I.side_restore();
+    try {
+        Impl::after_launch([&] { I.side_restore(); }, "side_end_park");
+    } catch (...) { // (the caller gets no id with an error: the entry would stay in the store for good)
+        park_drop(*id);
+        *id = 0;
+        throw;
+    }
     I.hs_ms = ms_since(t0);
     return 1;
 }
