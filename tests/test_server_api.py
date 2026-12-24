@@ -187,6 +187,31 @@ class ToolCallParserTests(unittest.TestCase):
                         with self.assertRaises(ValueError):  # (a call left open never has valid JSON)
                             json.loads(frags[i])
 
+    def _out(self, pieces, tools=WRITE):
+        """OutputParser over pieces, streamed: (the content with the unparsed markup, the parser)"""
+        p = self.mk.OutputParser(False, tools, calls=True)
+        evs = [ev for piece in pieces for ev in p.feed(piece)] + p.feed("", final=True)
+        return "".join(t for k, t in evs if k == "content") + p.unparsed(streamed=True), p
+
+    def test_a_quoted_tag_is_text(self) -> None:
+        # (only the head of a call to an offered function starts the calls: prose about the format stays whole and streams)
+        for quoted in ("`<tool_call>`", "<tool_call>", "<tool_call>\n<function>", "<tool_call>\n\n<func", "<tool_call>\n<function=>",
+                       "<tool_call> <function=NAME>\n</function>\n</tool_call>", _call("other", path="p"), "<tool_call><tool_call>",
+                       "<tool_call>\n<function=wri\nte>", "<tool_call><function=<tool_call>"):
+            prose = f"Calls start with {quoted} in this format.\n\nNow I write."
+            for text, n in ((prose, 0), (prose + "\n\n" + _call("write", path="p"), 1)):
+                for pieces in [[text]] + [_pieces(text, k) for k in range(1, 9)] + [[text[:i], text[i:]] for i in range(len(text))]:
+                    got, p = self._out(pieces)
+                    self.assertEqual((got, len(p.calls), p.stray(), p.broken), (prose, n, [], 0), (text, pieces))
+        # the text after a quoted tag goes out as it comes, not at the reply's end
+        p = self.mk.OutputParser(False, WRITE, calls=True)
+        sent = "".join(t for piece in _pieces("Use `<tool_call>` then " + "word " * 20) for _, t in p.feed(piece))
+        self.assertGreater(len(sent), 100)
+        # a reply that ends inside a head: all of its text, as for a call cut later
+        for tail in ("<tool_call>", "<tool_call>\n", "<tool_call>\n<function=wri"):
+            for pieces in (["Ok.\n\n" + tail], _pieces("Ok.\n\n" + tail, 1)):
+                self.assertEqual(self._out(pieces)[0], "Ok.\n\n" + tail)
+
     def test_a_tag_still_completing_is_read_once(self) -> None:
         # (degenerate output: a name or a blank run that does not end. Each piece reads only its new text, so such a
         # reply costs about what a string value of its length does, not time growing with the square of its length:
@@ -209,8 +234,9 @@ class ToolCallParserTests(unittest.TestCase):
                      "<tool_call>\n<function=write>\n<parameter=" + "y" * n,
                      "<tool_call>\n<function=write>\n<parameter=content>\n</parameter>" + "\n" * n,
                      "<tool_call>\n<function=write>\n<parameter=content>\n</parameter><parameter=" + "y" * n,
-                     "<tool_call>\n<function=write>\n<parameter=content>\n" + "</parameter>" * (n // 12)):
-            self.assertLess(took(text), 4 * value + 0.05, text[:40])
+                     "<tool_call>\n<function=write>\n<parameter=content>\n" + "</parameter>" * (n // 12),
+                     "x" + "<tool_call>" * (n // 11), "x" + "\n" * (8 * n)):  # (blanks after the content wait for more text)
+            self.assertLess(took(text), (4 * value + 0.05) * max(1, len(text) // n), text[:40])
 
     def test_strings_stream_typed_values_come_whole(self) -> None:
         text = _call("write", content="z" * 60, mode=12345)

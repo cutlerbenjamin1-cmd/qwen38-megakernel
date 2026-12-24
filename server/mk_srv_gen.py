@@ -246,7 +246,7 @@ class GenerateMixin:
                 if emit(kind, delta) is False:
                     aborted = True
                     break
-            phase["thinking" if mode0 == "reasoning" else "tool call" if parser.mode == "tools" else "answer"] += 1
+            phase["thinking" if mode0 == "reasoning" else "tool call" if parser.mode in ("head", "tools") else "answer"] += 1
             if stopper.word is not None:
                 # a stop string: the reply ends at it, and the tokens after this one (the rest of the cycle's accepted
                 # drafts) are dropped. The engine's sequence keeps them, as after max_tokens: the next request finds

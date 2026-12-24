@@ -197,7 +197,23 @@ AFTER_VALUE = {"": ("</function>", "<parameter=", "</tool_call>", TOOL_OPEN), "<
 # </function>\s*</tool_call>, NAME one or more characters up to the first > (a newline first: not a tag)
 NAME_END_RE = re.compile(r"[>\n]")
 SPACE_RE = re.compile(r"\s*")
-CALL_HEAD_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>")
+CALL_HEAD_RE = re.compile(r"<tool_call>(?=\s*<function=([^>\n]+)>)")
+
+
+def read_head(t, j, k=0):
+    """the rest of a call's head, blanks and <function=NAME>, in t from the end of its <tool_call> (j): (NAME, where the
+    head ends); (None, (j, k)) while it may still complete, to go on from with more text; (None, None): not a call"""
+    j = SPACE_RE.match(t, j).end()
+    if t.startswith("<function=", j):
+        e = NAME_END_RE.search(t, max(k, j + 10))
+        if e is None:
+            return None, (j, len(t))
+        if e.group() == ">" and e.start() > j + 10:
+            return t[j + 10:e.start()].strip(), e.end()
+    elif len(t) - j < 10 and "<function=".startswith(t[j:]):
+        return None, (j, 0)
+    return None, None
+
 
 # A parameter's value is typed by the JSON types its schema allows, as llama.cpp's qwen3-coder parser types it
 # (common/parsers/qwen3-coder.cpp, the types from common/json-schema.cpp's value_types): one bit per type
@@ -415,19 +431,9 @@ class ToolCallParser:
 
     def _head(self, final, out):
         """at a <tool_call>: a call when blanks and <function=NAME> follow"""
-        t, (j, k) = self.text, self.head
-        j = SPACE_RE.match(t, j).end()
-        name = None
-        if t.startswith("<function=", j):
-            e = NAME_END_RE.search(t, max(k, j + 10))
-            if e is None:
-                if not final:
-                    self.head = (j, len(t))
-                    return False  # (it may still become a call)
-            elif e.group() == ">" and e.start() > j + 10:
-                name, end = t[j + 10:e.start()].strip(), e.end()
-        elif not final and len(t) - j < 10 and "<function=".startswith(t[j:]):
-            self.head = (j, 0)
+        name, end = read_head(self.text, *self.head)
+        if name is None and end and not final:
+            self.head = end
             return False  # (it may still become a call)
         self.head = None
         if name is None:
@@ -872,12 +878,13 @@ class StopMatcher:
 
 
 class OutputParser:
-    """Splits the generated text into reasoning (before </think>), content and tool calls (from the first <tool_call>:
-    ToolCallParser). calls: the tool calls' stream events too, as ("tool_call", delta) with delta in the shape of an
-    OpenAI stream's delta.tool_calls[] entry; one: parallel_tool_calls false. inline (reasoning_format): "only" (none):
-    the thinking block stays in the content as generated, with the <think> the prompt opened it with; "both"
-    (deepseek-legacy): there and as reasoning. A call inside the thinking is reasoning text; only when the model ends the
-    reply there, right after a complete call (closing_call), is that one returned too, after the text."""
+    """Splits the generated text into reasoning (before </think>), content and tool calls (ToolCallParser, from the first
+    <tool_call> whose <function=NAME> names one of tools: any other <tool_call> is text). calls: the tool calls' stream
+    events too, as ("tool_call", delta) with delta in the shape of an OpenAI stream's delta.tool_calls[] entry; one:
+    parallel_tool_calls false. inline (reasoning_format): "only" (none): the thinking block stays in the content as
+    generated, with the <think> the prompt opened it with; "both" (deepseek-legacy): there and as reasoning. A call inside
+    the thinking is reasoning text; only when the model ends the reply there, right after a complete call (closing_call),
+    is that one returned too, after the text."""
 
     def __init__(self, thinking, tools, calls=False, one=False, inline=None):
         self.mode = "reasoning" if thinking else "content_start"
@@ -885,7 +892,9 @@ class OutputParser:
         self.tools = tools
         self.tc = ToolCallParser(tools, calls, one) if tools else None
         self.buf = ""
-        self.tool_sep = ""  # the whitespace between the content and the first <tool_call>
+        self.blank = []  # (the pieces of) the whitespace after the content so far, held until text follows it
+        self.head = None  # in mode "head", at a <tool_call>: how far its call's head was read (read_head)
+        self.tool_sep = ""  # the whitespace between the content and the first tool call
         self.content_seen = False
         self.thought = []  # (with tools) the pieces of the reasoning so far, for closing_call
         self.late = None  # the name of the call a reply that ended inside its thinking is returned with
@@ -904,7 +913,10 @@ class OutputParser:
         """returns [(kind, text)] with kind in {reasoning, content}, and ("tool_call", delta) (calls). ended (with final):
         the model ended the reply itself (not a limit or a stop string)"""
         out = []
-        self.buf += text
+        # (grown in place through a local, as in ToolCallParser.feed)
+        b, self.buf = self.buf, ""
+        b += text
+        self.buf = b
         while True:
             if self.mode == "reasoning":
                 i = self.buf.find("</think>")
@@ -927,29 +939,35 @@ class OutputParser:
                 self.mode = "content"
                 continue
             if self.mode == "content":
-                if self.tools:
-                    i = self.buf.find("<tool_call>")
-                    if i >= 0:
-                        head = self.buf[:i].rstrip()
-                        out.append(("content", head))
-                        self.tool_sep = self.buf[len(head):i]
-                        self.buf = self.buf[i:]
-                        self.mode = "tools"
-                        continue
-                    keep = 0 if final else len("<tool_call>") - 1
-                else:
-                    keep = 0
-                if final:
-                    out.append(("content", self.buf.rstrip()))
-                    self.buf = ""
-                elif len(self.buf) > keep:
-                    # trailing whitespace waits for more text: it is dropped before a tool call or the end
-                    seg = self.buf[:len(self.buf) - keep]
-                    head = seg.rstrip()
-                    out.append(("content", head))
-                    self.buf = seg[len(head):] + self.buf[len(self.buf) - keep:]
-                break
-            # tools: everything from the first <tool_call>
+                i = self.buf.find(TOOL_OPEN) if self.tools else -1
+                keep = 0 if final or not self.tools else len(TOOL_OPEN) - 1
+                seg = self.buf[:i if i >= 0 else max(0, len(self.buf) - keep)]
+                self.buf = self.buf[len(seg):]
+                # trailing whitespace waits for more text: it is dropped before a tool call or the end
+                body = seg.rstrip()
+                if body:
+                    out.append(("content", "".join(self.blank) + body))
+                    self.blank.clear()
+                if len(body) < len(seg):
+                    self.blank.append(seg[len(body):])
+                if i < 0:
+                    break
+                self.mode, self.head = "head", (len(TOOL_OPEN), 0)
+                continue
+            if self.mode == "head":
+                name, more = read_head(self.buf, *self.head)
+                if name is None and more and not final:
+                    self.head = more
+                    break
+                blank, self.blank = "".join(self.blank), []
+                # (a head the reply's end cuts: ToolCallParser returns it as it returns a call cut later)
+                if (name in self.tc.schemas) if name is not None else more:
+                    self.tool_sep, self.mode = blank, "tools"
+                else:  # (the tag is text)
+                    out.append(("content", blank + TOOL_OPEN))
+                    self.buf, self.mode = self.buf[len(TOOL_OPEN):], "content"
+                continue
+            # tools: everything from the first tool call
             for ev in self.tc.feed(self.buf, final):
                 if ev[0] == "start":
                     out.append(("tool_call", {"index": ev[1], "id": ev[2], "type": "function",
