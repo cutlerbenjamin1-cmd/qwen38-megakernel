@@ -66,17 +66,17 @@ python3 server/mk_server.py -m Qwen3.8-27B-UD-Q4_K_XL.gguf -c 120000 --kv q8 -d 
 
 Side requests, parking, checkpoints and keep-warm use the server's defaults in both cases.
 
-The port opens before the model loads: until the load is done every request gets llama-server's 503 `Loading model`
-(`/health` answers 200 `{"status": "ok"}` once ready), and a port that is already taken fails at once instead of after
-the load. With the model on a local disk the server is ready in about 12 s under WSL2 (model on ext4) and about 7 s
-natively on Windows (NVMe). Under WSL2, keep the GGUF on the Linux filesystem: files on `/mnt/c` load several times
-slower. Before it answers requests, the server runs one prefill and one decode cycle, so a context too large for the
-card fails at startup rather than on the first request: the engine refuses a KV cache that does not fit, naming the
-`-c` that fits (with `MK_VRAM_OVERCOMMIT=1` it loads anyway, with a warning, and on a driver with the CUDA sysmem
-fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A startup line gives the page-locked
-(pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table and the `MK_CK_SLOTS`
-checkpoints of ~0.17 GB each) and, with the host cache on, how much more it can pin as it fills; `/props` has the
-current total. There is no overall cap: those settings bound it.
+The port opens before the model loads: until the load is done every request gets llama-server's 503 `Loading model`, in
+the error shape of its API (`/health` answers 200 `{"status": "ok"}` once ready), and a port that is already taken
+fails at once instead of after the load. With the model on a local disk the server is ready in about 12 s under WSL2
+(model on ext4) and about 7 s natively on Windows (NVMe). Under WSL2, keep the GGUF on the Linux filesystem: files on
+`/mnt/c` load several times slower. Before it answers requests, the server runs one prefill and one decode cycle, so a
+context too large for the card fails at startup rather than on the first request: the engine refuses a KV cache that
+does not fit, naming the `-c` that fits (with `MK_VRAM_OVERCOMMIT=1` it loads anyway, with a warning, and on a driver
+with the CUDA sysmem fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A startup line gives
+the page-locked (pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table and the
+`MK_CK_SLOTS` checkpoints of ~0.17 GB each) and, with the host cache on, how much more it can pin as it fills; `/props`
+has the current total. There is no overall cap: those settings bound it.
 
 Ctrl+C (SIGINT) ends the server with exit code 0 and SIGTERM with 143, during the load, a prefill or a decode alike:
 the port closes, the console is given back and the process ends without waiting for the engine call in flight (a call
@@ -603,7 +603,8 @@ them; the request is translated to a chat request, as llama-server does.
   the template states the effort at the start of the prompt, so another level would process all of it again.
 - **Message threads** (a beta; the SDKs' thread helper and tool runner use them): the server stores no conversations. A
   request that creates a thread is answered as any other; one that continues a thread, which holds only the new
-  messages, is Anthropic's 404 `thread_not_found`, on which the SDKs send the whole conversation again.
+  messages, is Anthropic's 404 `thread_not_found`, on which the SDKs send the whole conversation again. That 404 is
+  routine, one for each later turn: it has no console line, and `/metrics` counts it as a request, not as a bad one.
 - **Fields the server does not act on:** `output_format`, `output_config`'s format, `context_management` and
   `container` are accepted with a one-time console warning (clients send some of them on every request): a
   structured-output request gets plain text here, where `response_format` on the chat route is a 400.
@@ -619,9 +620,12 @@ them; the request is translated to a chat request, as llama-server does.
   `text_delta`, and `input_json_delta` pieces of each tool call's input as it is generated) / `content_block_stop`,
   `message_delta`, `message_stop`; an error after the start is an `error` event.
 - **Errors** in Anthropic's shape: `{"type": "error", "error": {"type": "invalid_request_error", ...}, "request_id":
-  ...}`. Every answer on `/v1/messages` has its id in the `request-id` header.
+  ...}`, on `/v1/messages` and on `GET /v1/models` with an `anthropic-version` header, the 503 while the model loads
+  included. Every answer to these requests has its id in the `request-id` header. The one exception is the 503 past
+  `MK_MAX_CONNECTIONS`: it goes out before the request is read, in llama-server's shape and without an id.
 - **`GET /v1/models`** and `/v1/models/<id>` with an `anthropic-version` header (the Anthropic SDKs send it): the one
-  model as Anthropic's Models API describes it, with `max_input_tokens` (the context) and `capabilities`.
+  model as Anthropic's Models API describes it, with `max_input_tokens` (the context) and `capabilities`. The list is
+  empty for the page after or before that model (`after_id`, `before_id`) and for `lifecycle[]` values without `active`.
 
 ### OpenAI Responses API
 
@@ -1141,7 +1145,7 @@ the rest:
 | `llamacpp:requests_processing`, `llamacpp:requests_deferred` | the running request; requests waiting for the engine |
 | `megakernel:prompt_tokens_reused_total` | prompt tokens reused from the cache |
 | `megakernel:decode_cycles_total`, `megakernel:draft_tokens_total`, `megakernel:draft_tokens_accepted_total` | engine cycles, MTP drafts made and accepted |
-| `megakernel:requests_total`, `..._bad_total`, `..._failed_total`, `..._cancelled_total` | generation requests: received, answered 4xx, failed 5xx, client disconnected |
+| `megakernel:requests_total`, `..._bad_total`, `..._failed_total`, `..._cancelled_total` | generation requests: received, answered 4xx (but a message thread's routine 404), failed 5xx, client disconnected |
 | `megakernel:side_requests_total`, `megakernel:side_requests_dropped_total` | side requests; those after which the cached conversation was lost |
 | `megakernel:side_conversations_parked_total`, `megakernel:side_conversations_resumed_total` | side conversations kept; continued as side requests |
 | `megakernel:parks_total`, `megakernel:park_restores_total`, `megakernel:park_evictions_total` | conversations parked, brought back, evicted |

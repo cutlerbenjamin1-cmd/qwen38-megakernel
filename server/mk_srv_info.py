@@ -203,7 +203,8 @@ class InfoMixin:
             ("megakernel:draft_tokens_total", "counter", "MTP draft tokens produced.", drafted),
             ("megakernel:draft_tokens_accepted_total", "counter", "MTP draft tokens accepted.", accepted),
             ("megakernel:requests_total", "counter", "Generation requests received.", m["requests"]),
-            ("megakernel:requests_bad_total", "counter", "Generation requests answered with a 4xx.", m["requests_bad"]),
+            ("megakernel:requests_bad_total", "counter", "Generation requests answered with a 4xx (but a message "
+             "thread's routine 404).", m["requests_bad"]),
             ("megakernel:requests_failed_total", "counter", "Generation requests that failed (5xx).",
              m["requests_failed"]),
             ("megakernel:requests_cancelled_total", "counter", "Generation requests whose client disconnected.",

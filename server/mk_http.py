@@ -302,8 +302,8 @@ def make_handler(srv):
             path, _, query = self.path.partition("?")
             if path in ("/health", "/v1/health"):
                 self._json(200, {"status": "ok"})
-            elif path.startswith("/v1/models") and self.headers.get("anthropic-version"):  # (Anthropic's clients send it)
-                self._anthropic_models(path)
+            elif path.startswith("/v1/models") and self.anthropic_api():
+                self._anthropic_models(path, parse_qs(query))
             elif path in ("/v1/models", "/models"):
                 self._json(200, srv.models())
             elif path == "/props":
@@ -317,7 +317,7 @@ def make_handler(srv):
                 self._text(200, srv.metrics_text(), "text/plain; version=0.0.4",
                            [("Process-Start-Time-Unix", str(int(srv.t_start)))])
             else:
-                self._error(404, "not found")
+                self._error(404, "not found", api_shape(path))
 
         head_sent = False  # the running POST's status line and headers are out (a stream's: its body follows)
         waited = 0.0  # seconds the running request's reply has waited for its client to read (_timed_write)
@@ -413,7 +413,9 @@ def make_handler(srv):
             except Exception as e:
                 bad = isinstance(e, BadRequest)
                 CON.event("arrive", rid, route=route, waiting=False)
-                srv.count(requests=1, **{"requests_bad" if bad else "requests_failed": 1})
+                srv.count(requests=1)
+                if not isinstance(e, ThreadNotFound):  # (that one is routine: the client sends the whole conversation next)
+                    srv.count(**{"requests_bad" if bad else "requests_failed": 1})
                 try:  # (the "end" follows the "arrive" whatever the write does: a client gone first included)
                     if bad:
                         self._bad(e, anth, rid)
@@ -493,11 +495,11 @@ def make_handler(srv):
                     srv.count(deferred=-1, requests_failed=1)
                     CON.event("end", rid, how="error")
 
-        def _error(self, code, message, anthropic=False, rid=None, kind=None, extra=None):
+        def _error(self, code, message, anthropic=False, rid=None, kind=None, extra=None, quiet=False):
             """answers with an error (OpenAI / llama-server's shape with its code, Anthropic's, or with anthropic
             "responses" the OpenAI API's: code a string or null); a 4xx is also logged (a 5xx was logged with its
-            exception). kind: the type instead of the code's; extra: more fields"""
-            if code < 500:  # (the message can hold a client's text: on one line, cut; a refusal's line, rate-limited)
+            exception), quiet: it is not. kind: the type instead of the code's; extra: more fields"""
+            if code < 500 and not quiet:  # (the message can hold a client's text: one line, cut; rate-limited as a refusal)
                 if rid:
                     self.refused(f"#{rid} {code}: {one_line(message)}")
                 else:
@@ -530,9 +532,10 @@ def make_handler(srv):
 
         def _bad(self, e, anthropic=False, rid=None):
             """answers a BadRequest (400); a prompt longer than the context in llama-server's / Anthropic's shape; a
-            message thread's continuation is Anthropic's 404"""
+            message thread's continuation is Anthropic's 404, routine and so without a console line"""
             if isinstance(e, ThreadNotFound):
-                return self._error(404, str(e), anthropic, rid, extra={"details": {"error_code": "thread_not_found"}})
+                return self._error(404, str(e), anthropic, rid, quiet=True,
+                                   extra={"details": {"error_code": "thread_not_found"}})
             if not isinstance(e, ContextOverflow):
                 return self._error(400, str(e), anthropic, rid)
             extra = {"n_prompt_tokens": e.n_prompt, "n_ctx": e.n_ctx}
@@ -604,12 +607,15 @@ def make_handler(srv):
             return {"input_tokens": srv.prompt_tokens(self._anthropic_chat(body), self._hold_ids())}
 
         # ---- Anthropic Messages ----
-        def _anthropic_models(self, path):
-            """GET /v1/models (a list of one) and /v1/models/ID in Anthropic's shape"""
+        def _anthropic_models(self, path, query):
+            """GET /v1/models (a list of one, empty when the query asks for the page before or after that model, or for
+            lifecycle stages without active) and /v1/models/ID in Anthropic's shape"""
             m = anthropic_model(srv.model_id, srv.args.ctx, srv.t_start, srv.vision is not None)
-            self.anthropic_id()  # (each of these answers has the header)
             if path == "/v1/models":
-                self._json(200, {"data": [m], "has_more": False, "first_id": m["id"], "last_id": m["id"]})
+                past = m["id"] in query.get("after_id", []) + query.get("before_id", [])
+                data = [] if past or m["lifecycle"] not in query.get("lifecycle[]", [m["lifecycle"]]) else [m]
+                ends = data[0]["id"] if data else None
+                self._json(200, {"data": data, "has_more": False, "first_id": ends, "last_id": ends})
             elif unquote(path) == f"/v1/models/{m['id']}":
                 self._json(200, m)
             else:
@@ -1114,11 +1120,11 @@ def make_handler(srv):
 
 def make_loading_handler():
     """the handler while the model loads (the port opens first, as llama-server's does): every request gets llama-server's
-    503 "Loading model" and the connection closes (a request body is not read: the lingering close drains it); the gate
-    and CORS preflights as in the real handler"""
+    503 "Loading model", in the shape of its API (early_error), and the connection closes (a request body is not read: the
+    lingering close drains it); the gate and CORS preflights as in the real handler"""
     class Loading(GatedHandler):
         def _loading(self):
-            data = json.dumps({"error": {"code": 503, "message": "Loading model", "type": "unavailable_error"}}).encode()
+            data = json.dumps(self.early_error(self.path.split("?")[0], 503, "Loading model", "unavailable_error")).encode()
             self.send_response(503)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))

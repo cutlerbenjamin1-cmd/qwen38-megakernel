@@ -859,6 +859,21 @@ class AnthropicApiTests(_HttpCase):
                                  (404, "not_found_error", {"error_code": "thread_not_found"}))
         self.assertEqual(self.srv.counters()["requests_failed"], 0)
 
+    def test_a_threads_404_is_routine(self) -> None:
+        """one for each later turn: a request, but not a bad one, and none of the refusals the console shows a minute"""
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        more = {**self.ASK, "thread": {"type": "continue", "previous_message_id": "msg_1"}}
+        lines = []
+        with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))), \
+                mock.patch.object(self.mk, "REFUSAL_LINES", 2):
+            for path in ("/v1/messages", "/v1/messages/count_tokens") * 2:
+                self.assertEqual(_post(http_.port, path, more)[0], 404)
+            self.assertEqual(lines, [])
+            self.assertEqual({k: srv.counters()[k] for k in ("requests", "requests_bad", "requests_failed")},
+                             {"requests": 2, "requests_bad": 0, "requests_failed": 0})
+            self.assertEqual(_post(http_.port, "/v1/messages", {**self.ASK, "messages": 5})[0], 400)  # (a real refusal)
+        self.assertEqual((sum(" 400: messages" in ln for ln in lines), srv.counters()["requests_bad"]), (1, 1), lines)
+
     def test_every_answer_has_a_request_id(self) -> None:
         for body in (self.ASK, {**self.ASK, "stream": True}, {**self.ASK, "messages": 5}):
             status, headers, o = self.ask(["ok"], body)
@@ -906,6 +921,15 @@ class AnthropicApiTests(_HttpCase):
         self.assertEqual((status, o["type"], o["error"]["type"], "claude-x" in o["error"]["message"]),
                          (404, "error", "not_found_error", True))
         self.assertEqual(self.ask([], None, "/v1/models", None, "GET")[2]["object"], "list")  # (OpenAI's shape)
+        # the page past the one model, and the lifecycle stages it is not in, are empty
+        mid = m["id"]
+        for query, n in ((f"after_id={mid}", 0), (f"before_id={mid}&limit=1", 0), ("lifecycle[]=retired", 0),
+                         ("lifecycle%5B%5D=retired&lifecycle%5B%5D=deprecated", 0), ("lifecycle[]=retired&lifecycle[]=active", 1),
+                         ("after_id=claude-x", 1), ("after_id=", 1), (f"after_id={mid}&lifecycle[]=active", 0)):
+            status, _, o = self.ask([], None, "/v1/models?" + query, v, "GET")
+            ends = mid if n else None
+            self.assertEqual((status, [d["id"] for d in o["data"]], o["has_more"], o["first_id"], o["last_id"]),
+                             (200, [mid] * n, False, ends, ends), query)
 
 
 def _post(port, path, body, headers=None):

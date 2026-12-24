@@ -1672,6 +1672,41 @@ class TransportTests(_GateCase):
             self.assertEqual(got, {c: (kinds[path], k) for c, k in codes.items()}, path)
         self.assertEqual(srv.eng.calls, [])
 
+    def test_anthropics_clients_get_its_error_shape_and_an_id(self) -> None:
+        """outside the route's handler too: while the model loads, on a GET of /v1/messages, and on a GET of /v1/models with
+        the anthropic-version header that the gate or the route refuses; other clients' answers keep their shape"""
+        loading = self.mk.HTTPServer(("127.0.0.1", 0), self.mk.make_loading_handler())
+        threading.Thread(target=loading.serve_forever, daemon=True).start()
+        self.addCleanup(loading.server_close)
+        self.addCleanup(loading.shutdown)
+        loads = types.SimpleNamespace(port=loading.server_address[1])
+        _, http_ = self.gated(api_key="k")
+        key, version = ("x-api-key", "k"), ("anthropic-version", "2023-06-01")
+        far = ("Host", "rebound.example")
+        for to, method, path, headers, status, kind in (
+                (loads, "POST", "/v1/messages", [], 503, "overloaded_error"),
+                (loads, "GET", "/v1/models", [version], 503, "overloaded_error"),
+                (http_, "GET", "/v1/messages", [key], 404, "not_found_error"),
+                (http_, "GET", "/v1/models", [version], 401, "authentication_error"),
+                (http_, "GET", "/v1/models?limit=5", [far, version], 403, "permission_error"),
+                (http_, "GET", "/v1/models/none", [key, version], 404, "not_found_error")):
+            st, h, body = self.ask(to, method, path, headers, b"{}" if method == "POST" else None)
+            self.assertEqual((st, self.shape("/v1/messages", body)), (status, ("anthropic", kind)), (path, body))
+            self.assertEqual(json.loads(body)["request_id"], h["request-id"], path)
+        for to, method, path, headers, status in (
+                (loads, "POST", "/v1/chat/completions", [version], 503), (loads, "GET", "/health", [], 503),
+                (loads, "GET", "/v1/models", [], 503), (http_, "GET", "/v1/models", [], 401),
+                (http_, "GET", "/nope", [key, version], 404), (http_, "POST", "/v1/models", [key, version], 404)):
+            st, h, body = self.ask(to, method, path, headers, b"{}" if method == "POST" else None)
+            self.assertEqual((st, self.shape(path, body)[0], h["request-id"]), (status, "llama", None), (path, body))
+            self.assertEqual(json.loads(body)["error"]["code"], status)
+        for to, method, path in ((loads, "POST", "/v1/responses"), (http_, "GET", "/v1/responses/resp_1")):
+            self.assertEqual(self.shape("/v1/responses", self.ask(to, method, path, [key], b"")[2])[0], "responses")
+        # a connection's next request, refused before its header fields are known, has nothing of the one before it
+        out = http_.raw(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: k\r\nanthropic-version: 2023-06-01\r\n\r\n"
+                        b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nX: " + b"x" * 70000 + b"\r\n\r\n", timeout=10)
+        self.assertEqual((out.count(b"HTTP/1.1 200 "), out.count(b"HTTP/1.1 431 "), out.count(b"request-id: ")), (1, 1, 1), out[-600:])
+
     def test_a_header_section_is_read_up_to_its_limit(self) -> None:
         cap = self.mk.HEADER_MAX_BYTES
         f, lines = io.BytesIO((b"X-Pad: " + b"p" * 64990 + b"\r\n") * 98), []
