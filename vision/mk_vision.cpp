@@ -41,7 +41,8 @@
 // ffmpeg decodes), never stbi_load_gif_from_memory, the multi-frame path of CVE-2026-5185 (stb_image 2.30, still the
 // vendored version in llama.cpp v1.0.0). stb's own limit of a side (2^24 pixels) applies; at the default pixel cap the
 // header checks (the cap, an aspect ratio of at most 200) refuse any side over ~141,000 pixels before it. Its
-// allocations go through decode_limits' (the memory budget of a decode)
+// allocations go through decode_limits' (the memory budget of a decode). Its asserts are off: a crafted JPEG fails one
+// (a Huffman code of index 255, which the fast table reads as "not here"), and abort() would end the server
 #define MKV_MAX_PIXELS_DEFAULT 100000000
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
@@ -52,6 +53,7 @@
 #define STBI_MALLOC(sz) decode_limits::alloc(sz)
 #define STBI_REALLOC(p, newsz) decode_limits::grow(p, newsz)
 #define STBI_FREE(p) decode_limits::release(p)
+#define STBI_ASSERT(x) ((void) 0)
 #include "stb/stb_image.h"
 
 namespace {

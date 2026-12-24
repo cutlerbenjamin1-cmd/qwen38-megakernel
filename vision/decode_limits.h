@@ -209,6 +209,7 @@ struct Budget {
     Budget * prev;
 };
 
+// zeroed: a JPEG scan that ends early is a success to stb_image, and the blocks it never reached are pixels too
 inline void * alloc(size_t n) {
     Budget * b = detail::state().cur;
     if (n > SIZE_MAX - sizeof(detail::Head)) return nullptr;
@@ -216,7 +217,7 @@ inline void * alloc(size_t n) {
         b->hit = true;
         return nullptr;
     }
-    auto * h = static_cast<detail::Head *>(malloc(sizeof(detail::Head) + n));
+    auto * h = static_cast<detail::Head *>(calloc(1, sizeof(detail::Head) + n));
     if (!h) return nullptr;
     h->size = n;
     h->owner = b ? b->id : 0;

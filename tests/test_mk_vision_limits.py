@@ -235,6 +235,15 @@ class DecodeLimitsTests(unittest.TestCase):
         self.assertEqual(self.L.mkt_budget_bytes(-5, 0), 16 * mib)
         self.assertEqual(self.L.mkt_budget_bytes(1 << 62, 10), ctypes.c_size_t(-1).value)  # (saturates)
 
+    def test_a_block_starts_zeroed(self) -> None:
+        for n in (64, 1000, 5000):  # (sizes the heap hands out again at once)
+            p = self.L.mkt_alloc(n)
+            ctypes.memset(p, 0xAA, n)
+            self.L.mkt_release(p)
+            p = self.L.mkt_alloc(n)
+            self.assertEqual(ctypes.string_at(p, n), bytes(n))
+            self.L.mkt_release(p)
+
     def test_a_budget_counts_its_blocks_and_refuses_past_it(self) -> None:
         L = self.L
         outside = L.mkt_alloc(1000)  # (no budget in scope: not counted anywhere)

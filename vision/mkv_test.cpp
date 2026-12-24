@@ -167,6 +167,18 @@ std::vector<unsigned char> jpeg_scans(int w, int h, int comps, int scans) {
     return b;
 }
 
+// a baseline grey JPEG whose DC table has 255 codes of 8 bits and one of 9, and whose first code is the 9-bit one: its
+// index, 255, is the value stb_image's fast table uses for "not here"
+std::vector<unsigned char> jpeg_index_255() {
+    std::vector<unsigned char> b = {0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xC4};
+    be16(b, 2 + 17 + 256);
+    b.push_back(0);
+    for (int bits = 1; bits <= 16; bits++) b.push_back(bits == 8 ? 255 : bits == 9 ? 1 : 0);
+    for (int i = 0; i < 256; i++) b.push_back((unsigned char) i);
+    b.insert(b.end(), {0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0xFF, 0, 0, 0, 0, 0xFF, 0xD9});
+    return b;
+}
+
 // bits least significant first (GIF's LZW codes, deflate's fields); huff: a Huffman code, most significant bit first
 struct Bits {
     std::vector<unsigned char> b;
@@ -342,6 +354,10 @@ int main(int argc, char ** argv) {
         check(refused(mkv_image_load(c, b.data(), b.size()), "more than 100 scans"), "JPEG 8192 x 8192 of 101 empty scans refused");
         b = jpeg_scans(256, 256, 3, 100);
         check(rows_of(c, mkv_image_load(c, b.data(), b.size())).size() == 64 * 32, "JPEG 256 x 256 of 100 scans decoded");
+        b = jpeg_index_255();
+        mkv_image * im = mkv_image_load(c, b.data(), b.size());
+        check(im || *mkv_last_error(), "JPEG of " + std::to_string(b.size()) + " bytes with a code of index 255: decoded or refused");
+        mkv_image_free(im);
         b = gif(16, 16, true, 11000);
         check(refused(mkv_image_load(c, b.data(), b.size()), "LZW data"), "GIF 16 x 16 whose LZW codes expand to ~25M pixels refused (" +
                                                                           std::to_string(b.size()) + " bytes)");
