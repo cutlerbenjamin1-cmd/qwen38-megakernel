@@ -637,7 +637,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     wait_device("a batched decode launch", wd_limit);
     if (err_host[0] | err_host[1]) launch_failed();
     launches_seen++;
-    if (profiling) prof_collect(0);
+    if (profiling) after_launch([&] { prof_collect(0); }); // (as launch)
     after_launch([&] { // (a lane whose turn did not come would step on from its old tokens: every lane of the call fails)
         for (int i = 0; i < nl; i++) {
             if (li[i] < 0) continue;

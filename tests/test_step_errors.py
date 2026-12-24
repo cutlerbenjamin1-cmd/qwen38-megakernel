@@ -32,7 +32,7 @@ TU = EXPORT + r'''
 #include <string>
 #include <utility>
 #include <vector>
-constexpr int MAXD = 8, RMAX = 16;
+constexpr int MAXD = 8, RMAX = 16, MODE_DECODE = 0;
 struct uint2 { unsigned x, y; };
 struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct MKStats { long long cycles = 0, drafted = 0, accepted = 0; };
@@ -120,6 +120,15 @@ struct MKEngine {
 @BATCH@);
             return out;
         }
+        // launch's and lanes_step's MK_PROFILE lines, once their launch has run, with no memory for the stamps
+        bool profiling = true;
+        void prof_collect(int) { throw std::bad_alloc(); }
+        void prof_solo(int mode, int T) {
+@PROFS@
+        }
+        void prof_batch() {
+@PROFB@
+        }
     };
     Impl * p_;
     int slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p, unsigned long long seed,
@@ -183,6 +192,7 @@ EXPORT int mkt_batch(int n, int fail_at) {
     for (int k = 0; k < n; k++) ks.push_back(k);
     return run([&] { I.lanes_call(ks, [&] { I.lanes_end(ks); }); });
 }
+EXPORT int mkt_prof(int batch) { return run([&] { batch ? I.prof_batch() : I.prof_solo(MODE_DECODE, 4); }); }
 EXPORT int mkt_call(int cuda, int errs, int stream_busy) { // a slot call that throws, on a device whose next errs calls fail
     dev_errs = errs, busy = stream_busy, queries = 0;
     return run([&] {
@@ -254,6 +264,13 @@ def _macro(path, head):
     return m.group(0)
 
 
+def _line(path, pattern):
+    m = re.findall(pattern, _src(path), re.M)
+    if len(m) != 1:
+        raise LookupError(f"{path}: {pattern!r}: {len(m)} matches: update tests/test_step_errors.py")
+    return m[0]
+
+
 def _after(path, func):
     """the after_launch call at the end of func: `    after_launch([&] { ... }` without its closing parenthesis"""
     src = _src(path)
@@ -270,6 +287,8 @@ def _tu():
         "@AFTER@": _cut("engine_impl.h", "    template <class F> static void after_launch("),
         "@SOLO@": _after("engine.cu", "int MKEngine::Impl::step_live("),
         "@BATCH@": _after("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step("),
+        "@PROFS@": _line("engine.cu", r"^    if \(profiling\b.*\bprof_collect\(T\).*$"),
+        "@PROFB@": _line("lanes.cu", r"^    if \(profiling\b.*\bprof_collect\(0\).*$"),
         "@DEAD@": _cut("lanes.cu", "void MKEngine::Impl::lane_dead("),
         "@FAILED@": _cut("engine.cu", "void MKEngine::Impl::launch_failed() {"),
         # (noexcept in the engine: the stand-in for the process's end is an exception)
@@ -325,6 +344,10 @@ class StepErrors(unittest.TestCase):
             self.L.mkt_open(3)
             self.assertEqual(self.L.mkt_batch(3, at), CUDA)
             self.assertEqual([self.lane(k)["dead"] for k in range(3)], [1, 1, 1], f"no memory at slot {at - 1}")
+
+    def test_a_profiled_launch_without_memory_for_its_stamps_fails_as_one(self):
+        self.L.mkt_open(1)
+        self.assertEqual([self.L.mkt_prof(b) for b in (0, 1)], [CUDA, CUDA])
 
     # ---- slot_begin ----
     def test_a_refused_prompt_leaves_the_slot_as_it_was(self):

@@ -470,7 +470,7 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only)
     launches_seen++;
     if (memlog && launches_seen == 1) mem_mark("first mk_cycle launch");
     if (launches_seen == 1) vram_check("first mk_cycle launch");
-    if (profiling && mode == MODE_DECODE) prof_collect(T);
+    if (profiling && mode == MODE_DECODE) after_launch([&] { prof_collect(T); }); // (its tables take host memory)
 
 }
 
