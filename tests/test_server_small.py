@@ -1,13 +1,16 @@
 """Tests of server/mk_server.py's smaller behaviours without a GPU: an exclusive listening port (Windows), a console
 line per token-count request, no decode rate for a one-token reply, Codex's reasoning efforts max / ultra, and Qwen3's
-soft switches (/no_think, /think, an empty <think></think>). Fake engines and the test server come from
-test_mk_server.py."""
+soft switches (/no_think, /think, an empty <think></think>), how a failed stream is counted. Fake engines and the test
+server come from test_mk_server.py."""
+import contextlib
 import http.client
 import http.server
 import json
 import os
 import sys
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_mk_server as base  # noqa: E402  (its helpers; its test cases are not collected from here)
@@ -88,6 +91,43 @@ class DisconnectTests(base._HttpCase):
         self.assertNotIn(" error: ", log)
         m = self.metrics(http_)
         self.assertEqual((m["megakernel:requests_cancelled_total"], m["megakernel:requests_failed_total"]), ("1", "0"))
+
+    def test_a_request_that_fails_after_its_stream_started_counts_as_failed(self) -> None:
+        """a failure in the decode loop, streamed or not, on each API: one failed (or bad) request in /metrics and an "end"
+        that says so to the console's view"""
+        user = [{"role": "user", "content": "hi"}]
+        routes = (("/v1/chat/completions", {"messages": user}), ("/v1/messages", {"messages": user, "max_tokens": 30}),
+                  ("/v1/responses", {"input": "hi"}))
+        for exc, key, how in ((RuntimeError("decode: no finite logit (test)"), "requests_failed", "error"),
+                              (self.mk.BadRequest("too late (test)"), "requests_bad", "refused")):
+            for path, body in routes:
+                for stream, gone in ((True, False), (False, False), (True, True)):
+                    eng = base._ScriptEngine(["a"] * 40)
+                    eng.step = mock.Mock(side_effect=exc)
+                    srv, http_ = self.serve(eng)
+                    con, ends = self.mk.Console(), []
+                    con.view = mock.Mock(event=lambda kind, rid, **kw: ends.append(kw["how"]) if kind == "end" else None)
+                    # (gone: the client leaves before the stream's error event is written, whose text failure_text makes)
+                    gone = gone and how == "error"
+                    left = mock.patch.object(self.mk, "failure_text", side_effect=BrokenPipeError())
+                    with mock.patch.object(self.mk, "CON", con), left if gone else contextlib.nullcontext():
+                        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
+                        c.request("POST", path, json.dumps({**body, "stream": stream}), {"Content-Type": "application/json"})
+                        r = c.getresponse()
+                        self.assertEqual(r.status, 200 if stream else 500 if how == "error" else 400)
+                        try:
+                            out = r.read().decode()
+                        except http.client.HTTPException:  # (no error event: the stream ends short)
+                            out = ""
+                        c.close()
+                        end = time.monotonic() + 5
+                        while not ends and time.monotonic() < end:
+                            time.sleep(0.01)
+                    if not gone:
+                        self.assertIn("(test)", out)
+                    got = {k: srv.counters()[k] for k in ("requests", "requests_failed", "requests_bad", "requests_cancelled")}
+                    self.assertEqual((got, ends), ({"requests": 1, "requests_failed": 0, "requests_bad": 0, "requests_cancelled": 0,
+                                                    key: 1}, [how]), (path, stream, gone))
 
 
 class ThinkingTests(base._HttpCase):

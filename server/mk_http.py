@@ -438,7 +438,7 @@ def make_handler(srv):
                     self.close_connection = True
                     return
                 srv.rid, srv.req = rid, (route, body.get("model"), time.time())
-                how = "done"  # (for a full-screen console: how the request ended)
+                self.outcome = "done"  # (for a full-screen console: how the request ended)
                 try:
                     if route == "messages":
                         self._anthropic(body, conv)
@@ -449,22 +449,19 @@ def make_handler(srv):
                     else:
                         self._complete(body)
                 except BadRequest as e:
-                    srv.count(requests_bad=1)
-                    how = "refused"
+                    self._ended("refused")
                     if self.head_sent:  # (a stream's status and part of its body are out: no second response in it)
                         self.refused(f"#{rid} 400 after the stream started: {one_line(e)}; closing the connection")
                         self.close_connection = True
                     else:
                         self._bad(e, anth, rid)
                 except (*DISCONNECTS, ClientGone) as e:
-                    srv.count(requests_cancelled=1)
-                    how = "gone"
+                    self._ended("gone")
                     self.close_connection = True
                     if not isinstance(e, ClientGone):  # (generate reports the disconnects it notices itself)
                         log(f"#{rid} the client disconnected ({type(e).__name__})")
                 except Exception as e:  # engine failure: report it, keep serving
-                    srv.count(requests_failed=1)
-                    how = "error"
+                    self._ended("error")
                     log(f"#{rid} error:", with_trace(e))
                     if self.head_sent:  # (as above: the client sees the stream end without its last chunk)
                         log(f"#{rid} the stream had started: closing the connection")
@@ -475,7 +472,7 @@ def make_handler(srv):
                         except Exception:
                             pass
                 finally:
-                    CON.event("end", rid, how=how)
+                    CON.event("end", rid, how=self.outcome)
                     srv.request_done()
 
         def _error(self, code, message, anthropic=False, rid=None, kind=None, extra=None):
@@ -497,6 +494,21 @@ def make_handler(srv):
             else:
                 kind = kind or {400: "invalid_request_error", 404: "not_found_error", 501: "not_supported"}.get(code, "server_error")
                 self._json(code, {"error": {"code": code, "message": message, "type": kind, **(extra or {})}})
+
+        def _ended(self, how):
+            """the generation request did not end as done: counted by how it did (refused, gone, error), once: a failed
+            stream's error event may fail too, or meet a client that has left"""
+            if self.outcome == "done":
+                self.outcome = how
+                srv.count(**{{"refused": "requests_bad", "gone": "requests_cancelled", "error": "requests_failed"}[how]: 1})
+
+        def _stream_failed(self, e):
+            """a generation that failed after its stream started, which its route ends with an error event and then returns
+            as after any other: counted and logged here. True: a bad request"""
+            bad = isinstance(e, BadRequest)
+            self._ended("refused" if bad else "error")
+            log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+            return bad
 
         def _bad(self, e, anthropic=False, rid=None):
             """answers a BadRequest (400); a prompt longer than the context in llama-server's / Anthropic's shape"""
@@ -749,8 +761,7 @@ def make_handler(srv):
             except Exception as e:
                 if not st["started"] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise
-                bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                bad = self._stream_failed(e)
                 event("error", {"type": "error", "error": {"type": "invalid_request_error" if bad else "api_error",
                                                          "message": str(e) if bad else failure_text(self.server, e)}},
                       last=True)
@@ -935,8 +946,7 @@ def make_handler(srv):
             except Exception as e:
                 if not st["started"] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise  # nothing sent yet: do_POST answers with a status (400 / 500)
-                bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                bad = self._stream_failed(e)
                 event({"type": "response.failed", "response": response("failed", error={
                     "code": "invalid_prompt" if bad else "server_error",
                     "message": str(e) if bad else failure_text(self.server, e)})}, last=True)
@@ -1048,8 +1058,7 @@ def make_handler(srv):
                 if not started[0] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise  # nothing sent yet: do_POST answers with a status (400 / 500)
                 # the status (200) and part of the reply are out: the error is the stream's last event, OpenAI style
-                bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                bad = self._stream_failed(e)
                 err = {"message": str(e) if bad else failure_text(self.server, e),
                        "type": "invalid_request_error" if bad else "server_error", "code": 400 if bad else 500}
                 send(b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\n")
