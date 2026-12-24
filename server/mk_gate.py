@@ -183,7 +183,8 @@ def any_host_warning(gate):
 class BodyBudget:
     """the bytes of request bodies in memory, over all connections (MK_MAX_INFLIGHT_MB): a body counts as it arrives, not
     by the size it declares, until its request ends, and so does the reasoning a Responses request's encrypted_content
-    inflates to. It bounds the JSON parsed from them too (24 times the bytes at worst, measured: [[],[],...])"""
+    inflates to and what the routes without generation make of theirs. It bounds the JSON parsed from them too (44 times
+    the bytes at worst, measured: one-element arrays nested to JSON_DEPTH)"""
 
     def __init__(self, cap):
         self.cap, self.used, self.lock = cap, 0, threading.Lock()
