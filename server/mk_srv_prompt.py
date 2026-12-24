@@ -24,7 +24,7 @@ PIN_MIN = 1024  # a shared prefix shorter than this is not pinned (Server.ck_pin
 # prompt line (shorter ones share a chat template's opening, not work: "nothing reused")
 MISS_MIN = 256
 UTF8_SLICE = 1 << 20  # characters text_bytes encodes at a time
-TOKEN_MEMO_BYTES = 32 << 20  # TokenMemo's bound: its texts and ids (a 232k-token conversation's pieces take ~2 MB)
+TOKEN_MEMO_BYTES = 32 << 20  # TokenMemo's bound (a 232k-token conversation's pieces take ~2 MB)
 
 
 def text_bytes(text):
@@ -64,7 +64,9 @@ def drop_null_thinking(kw):
 class TokenMemo:
     """the token ids of the prompt texts tokenized before (PromptMixin.tokenize_piece), by (text, parse_special): a
     conversation's next turn renders its whole prompt again, and only its new pieces reach the tokenizer. The least
-    recently used go past TOKEN_MEMO_BYTES (their text and ids)"""
+    recently used go past TOKEN_MEMO_BYTES (their text, their ids and what an entry itself takes)"""
+
+    ENTRY = 300  # bytes an entry holds besides its text and ids: the dict's node, two tuples, the array, the size
 
     def __init__(self, cap=TOKEN_MEMO_BYTES):
         self.cap, self.used, self.d, self.lock = cap, 0, collections.OrderedDict(), threading.Lock()
@@ -78,7 +80,7 @@ class TokenMemo:
         return list(hit[0])
 
     def put(self, key, ids):
-        size = sys.getsizeof(key[0]) + 4 * len(ids)
+        size = sys.getsizeof(key[0]) + 4 * len(ids) + self.ENTRY
         if size > self.cap // 4:  # (one text does not push out most of the others)
             return
         with self.lock:

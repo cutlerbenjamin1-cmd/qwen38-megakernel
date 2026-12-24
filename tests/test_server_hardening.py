@@ -2267,15 +2267,26 @@ class ContentSpecialsTests(base._HttpCase):
                 self.assertEqual(got[0], got[1], most)
                 self.assertEqual(eng.texts == [], most is not None)  # (its pieces are known: never the whole text again)
             self.assertEqual(got[0][:2], (len(eng.tokenize(text)), 50))  # (refused, with the whole count)
-        memo = self.mk.TokenMemo(cap=400)
+        memo = self.mk.TokenMemo(cap=4000)
         for i in range(20):  # (least recently used out past its bound)
             memo.put((f"piece {i}", True), [i] * 10)
             self.assertEqual(memo.get(("piece 0", True)), [0] * 10)  # (kept: used each time)
-        self.assertLessEqual(memo.used, 400)
+        self.assertLessEqual(memo.used, 4000)
         self.assertIsNone(memo.get(("piece 1", True)))
         self.assertEqual(memo.get(("piece 19", True)), [19] * 10)
-        memo.put(("x" * 200, True), [1])  # (over a quarter of the bound: not kept)
-        self.assertIsNone(memo.get(("x" * 200, True)))
+        memo.put(("x" * 800, True), [1])  # (over a quarter of the bound: not kept)
+        self.assertIsNone(memo.get(("x" * 800, True)))
+        # the bound holds for many small pieces, whose entries take more than their text and ids
+        tracemalloc.start()
+        try:
+            memo = self.mk.TokenMemo(cap=1 << 20)
+            for i in range(20_000):
+                memo.put((f"user\n{i:07d}", True), [i, i + 1, i + 2])
+            held = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        self.assertGreater(len(memo.d), 2000)
+        self.assertLess(held, 1.3 * (1 << 20))
 
     def test_a_forged_turn_is_text(self) -> None:
         lit, old = self.server("text"), self.server("parse")
