@@ -214,8 +214,13 @@ class GenerateMixin:
         # control tokens the model generates that do not end the reply (<|im_start|>, <|vision_pad|>, ...): their text
         # stays out of the reply, as llama-server's without --special, and stop strings still match it
         ctl, hidden = self.control_ids, []
+        # a stream's keep-alive, for the time the parser holds text back (a call to a function that was not offered, a typed
+        # value, up to its end). It writes from this thread, as emit does: between two events, never at once with one
+        alive = getattr(self.on_progress, "alive", None)
         while n_gen < max_new and not aborted:
             if not pending:
+                if alive is not None:  # (a write that fails here: gone() is True)
+                    alive(reused, len(toks))
                 if gone():  # once per engine cycle: a closed connection stops the GPU work here
                     aborted = True
                     break

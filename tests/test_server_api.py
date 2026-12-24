@@ -1589,6 +1589,112 @@ class StreamOpeningTests(_HttpCase):
                 self.assertNotIn(b"text/event-stream", raw)
 
 
+class HeldTextKeepAliveTests(_HttpCase):
+    """while the decode loop holds text back (a call to a function that was not offered, a value that goes out whole at its
+    end), each stream gets the keep-alive it gets during a prefill; one that sends gets none, and none follows its end"""
+
+    USER = [{"role": "user", "content": "go"}]
+    PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+
+    def body(self, path, custom=False):
+        fn = WRITE[0]["function"]
+        if path == "/v1/responses":
+            tool = {"type": "custom", "name": "write"} if custom else {"type": "function", **fn}
+            return {"input": "go", "tools": [tool], "stream": True}
+        tools = WRITE if path == "/v1/chat/completions" else [{"name": "write", "input_schema": fn["parameters"]}]
+        return {"messages": self.USER, "max_tokens": 900, "tools": tools, "stream": True}
+
+    def frames(self, http_, path, **kw):
+        """the stream's pieces, each one HTTP chunk: whole events or comments"""
+        data = json.dumps(self.body(path, **kw)).encode()
+        raw = http_.raw(b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s"
+                        % (path.encode(), len(data), data), until=b"\r\n0\r\n\r\n", timeout=10)
+        body, out, pos = raw.partition(b"\r\n\r\n")[2], [], 0
+        while True:
+            eol = body.index(b"\r\n", pos)
+            n = int(body[pos:eol], 16)
+            if n == 0:
+                self.assertEqual(body[pos:], b"0\r\n\r\n", path)  # (nothing after the end)
+                return out
+            out.append(body[eol + 2:eol + 2 + n].decode())
+            self.assertTrue(out[-1].endswith("\n\n"), out[-1])
+            pos = eol + 4 + n
+
+    @staticmethod
+    def alive(path, frame):
+        return frame.startswith({"/v1/chat/completions": ": keep-alive\n\n", "/v1/messages": "event: ping\n",
+                                 "/v1/responses": "event: response.in_progress\n"}[path])
+
+    def plain(self, path, frames):
+        """the events that are no keep-alives, without what differs between two runs (ids, times, sequence numbers)"""
+        ids, out = {}, []
+
+        def norm(v, key=""):
+            if isinstance(v, dict):
+                return {k: norm(x, k) for k, x in v.items() if k not in (
+                    "created", "created_at", "completed_at", "timings", "sequence_number")}
+            if isinstance(v, list):
+                return [norm(x) for x in v]
+            return ids.setdefault(v, len(ids)) if key in ("id", "item_id", "call_id") and v else v
+        for f in frames:
+            if not self.alive(path, f):
+                data = f.partition("data: ")[2].strip()
+                out.append(norm(json.loads(data)) if data != "[DONE]" else data)
+        return out
+
+    def test_a_stream_whose_text_is_held_back_keeps_alive(self) -> None:
+        held = {"a call to a function not offered": _call("other", content="v" * 120),
+                "a value sent whole": _call("write", opts={"a": "v" * 120}), "a custom tool's input": _call("write", input="v" * 120)}
+        for what, call in held.items():
+            for path in self.PATHS if "custom" not in what else self.PATHS[2:]:
+                kw = {"custom": True} if "custom" in what else {}
+                pieces = ["I ", "look.\n\n"] + _pieces(call)
+                want = self.frames(self.serve(_ScriptEngine(pieces))[1], path, **kw)
+                opening = sum(self.alive(path, f) for f in want)  # (message_start's ping, response.created's in_progress)
+                self.assertEqual(opening, path != "/v1/chat/completions", (what, path))
+                _, http_ = self.serve(_ScriptEngine(pieces, delay=0.03))  # (~50 tokens, two a cycle: ~0.7 s held)
+                t0 = time.monotonic()
+                with mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.15):
+                    got = self.frames(http_, path, **kw)
+                took = time.monotonic() - t0
+                self.assertEqual(self.plain(path, got), self.plain(path, want), (what, path))
+                at = [i for i, f in enumerate(got) if self.alive(path, f)][opening:]
+                self.assertGreaterEqual(len(at), 2, (what, path, got))
+                self.assertLessEqual(len(at), took / 0.15, (what, path, got))  # (one per interval, not one per cycle)
+                self.assertTrue(any('"I' in f for f in got[:at[0]]), (what, path, got))  # (behind the text before the call)
+                self.assertLess(at[-1], len(got) - 1, (what, path))
+                if path == "/v1/responses":
+                    evs = [json.loads(f.partition("data: ")[2]) for f in got]
+                    self.assertEqual([e["sequence_number"] for e in evs], list(range(len(evs))))
+                    self.assertEqual({evs[i]["response"]["status"] for i in at}, {"in_progress"})
+                    self.assertTrue(all(evs[i]["response"]["output"] for i in at))  # (the message before the call)
+
+    def test_a_stream_that_sends_gets_none(self) -> None:
+        pieces = _pieces("Some text goes out in every cycle. " * 3 + "\n\n" + _call("write", content="v" * 120))
+        for path in self.PATHS:
+            _, http_ = self.serve(_ScriptEngine(pieces, delay=0.02))  # (~1 s)
+            with mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.5):
+                got = self.frames(http_, path)
+            self.assertEqual(sum(self.alive(path, f) for f in got), path != "/v1/chat/completions", (path, got))
+
+    def test_a_client_that_left_while_text_was_held_back_stops_the_generation(self) -> None:
+        for path in self.PATHS:
+            eng = _ScriptEngine(["I look.\n", "<tool_call>\n<function=other>\n<parameter=content>\n"], eog=False, delay=0.01)
+            srv, http_ = self.serve(eng)
+            data, lines = json.dumps(self.body(path)).encode(), []
+            with mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.02), \
+                    mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+                with socket.create_connection(("127.0.0.1", http_.port)) as s:
+                    s.sendall(b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (path.encode(), len(data), data))
+                    end = time.monotonic() + 5
+                    while eng.cycles < 10 and time.monotonic() < end:
+                        time.sleep(0.01)
+                with srv.lock.turn(lambda: False):  # (free once the request has ended)
+                    c = eng.cycles
+                self.assertLess(c, 200, path)
+                self.assertEqual(["the client disconnected after" in ln for ln in lines], [True], (path, lines))
+
+
 class ChunkedBodyTests(_HttpCase):
     """Transfer-Encoding: chunked request bodies (Node fetch with a stream body, Go, proxies), decoded into a buffer
     capped at MK_MAX_BODY_MB; malformed framing is a 400 and the connection closes"""

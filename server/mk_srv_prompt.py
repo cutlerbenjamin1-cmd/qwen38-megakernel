@@ -391,11 +391,11 @@ class PromptMixin:
 
     @contextlib.contextmanager
     def encode_progress(self, todo, cached, total):
-        """the todo image encodes before the prefill of toks[cached:total]: a request's on_progress.encoding(cached,
+        """the todo image encodes before the prefill of toks[cached:total]: a request's on_progress.alive(cached,
         total) (a stream's opening and keep-alive), when it has one and todo > 0, is called as they start and from a
         watcher thread every 0.5 s while they run (the encoder's C call releases the GIL). The watcher is joined before
         the prefill (prompt_progress), so the two never write to the client at once."""
-        cb = getattr(getattr(self, "on_progress", None), "encoding", None)
+        cb = getattr(getattr(self, "on_progress", None), "alive", None)
         if cb is None or not todo:
             yield
             return

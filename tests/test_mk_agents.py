@@ -457,6 +457,29 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual(self.run_all(http_, reqs), ref)
         self.idle(srv)
 
+    def test_a_stream_whose_text_is_held_back_keeps_alive_beside_one_that_sends(self) -> None:
+        """a call to a function that was not offered goes out at its end: its stream gets keep-alives meanwhile, its
+        neighbour's, which sends in every cycle, none"""
+        eng = _SlotEngine(delay=0.03)
+        _, http_ = self.serve(eng)
+        other = [{"type": "function", "function": {**TOOLS[0]["function"], "name": "other"}}]
+        bodies, out = [_chat("use the tool", tools=other, stream=True), _chat("a long question", stream=True)], [None, None]
+
+        def one(i):
+            out[i] = http_.post(bodies[i])
+        with unittest.mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.3):  # (the call: ~50 cycles, 1.5 s)
+            th = [threading.Thread(target=one, args=(i,)) for i in range(2)]
+            for t in th:
+                t.start()
+            for t in th:
+                t.join(60)
+        held, sends = (data.count(b": keep-alive\n\n") for _, data in out)
+        self.assertGreaterEqual(held, 2, out[0])
+        self.assertEqual(sends, 0, out[1])
+        self.assertEqual(_reply_of("/v1/chat/completions", bodies[0], *out[0]),
+                         ("Let me look.", 'read_file{"path": "/etc/hostname"}', "tool_calls"))
+        self.assertGreaterEqual(eng.max_batch, 2)
+
     def test_arrival_mid_decode(self) -> None:
         """a request arriving while another decodes: its prompt rides along with the other's cycles (a chunk right before
         each step), both replies as alone"""
