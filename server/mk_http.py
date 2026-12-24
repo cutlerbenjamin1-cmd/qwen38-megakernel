@@ -1186,9 +1186,11 @@ class HTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
     def handle_error(self, request, client_address):
-        """a client that resets its connection (an idle keep-alive one at the end of its session) is not an error; other
-        exceptions are reported as the base class does, on the console"""
-        if isinstance(sys.exc_info()[1], (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        """a client that resets its connection (an idle keep-alive one at the end of its session), or whose machine is gone
+        (TCP keepalive), is not an error; other exceptions are reported as the base class does, on the console"""
+        e = sys.exc_info()[1]
+        if isinstance(e, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)) or isinstance(e, OSError) and (
+                e.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH)):
             return
         log(f"error on the connection from {client_address}:\n{traceback.format_exc().rstrip()}")
 

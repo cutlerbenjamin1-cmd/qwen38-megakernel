@@ -35,6 +35,10 @@ MAX_VIDEO_FRAMES = 256  # MK_MAX_VIDEO_FRAMES: video frames per request (all of 
 IMAGE_MAX_PIXELS = 100_000_000  # MK_IMAGE_MAX_PIXELS (the vision library's too): larger video frames are not decoded
 VIDEO_DECODE_S = 300  # a video's ffmpeg decode is stopped after this many seconds (400)
 TIMEOUT_S = 600  # MK_TIMEOUT_S: a read or write stalled this long closes the connection (llama-server's --timeout)
+# TCP keepalive on each connection: probes after this long without traffic, this far apart, this many unanswered end it.
+# A client whose machine is gone (powered off, off the network) sends no close, and would keep its place in the queue or
+# the engine; one that only sleeps loses a reply that is not streamed, hence minutes
+KEEPALIVE_IDLE_S, KEEPALIVE_EVERY_S, KEEPALIVE_PROBES = 600, 30, 4
 # a reply whose writes have waited this long in all for its client to read, streamed or not: the client is gone
 # (MK_TIMEOUT_S would hold the engine, and every request waiting for it, that long per write)
 STREAM_WRITE_S = 60

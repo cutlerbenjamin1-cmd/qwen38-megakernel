@@ -1143,7 +1143,10 @@ the rest:
   hide its close from that check until a write of the reply fails; Linux sees the close behind them.) A request
   waiting for the engine checks every 0.5 s: one whose client left gives its place in the line up and frees its body
   at once. A client that stops reading its reply (streamed or not), or reads it only a little now and
-  then, counts as a disconnect once the reply's writes have waited for it 60 s in all ([Limits](#limits)). During the
+  then, counts as a disconnect once the reply's writes have waited for it 60 s in all ([Limits](#limits)). A client on
+  another machine that vanishes without closing (powered off, off the network) counts as one after about 12 minutes:
+  each connection has TCP keepalive, a probe after 10 minutes without traffic, then every 30 s, four unanswered ones end
+  it. A machine that sleeps longer than that loses a reply that is not streamed. During the
   prefill a watcher thread checks every 50 ms and asks the engine to stop at its next prefill chunk (a host flag read
   between chunks of `MK_PF_CAP` tokens, no device sync); the chunk running and the one queued behind it finish, so the
   engine is free 1-2 chunks later. Nothing of a stopped prefill

@@ -1,6 +1,7 @@
 """Tests of server/mk_server.py without a GPU: request parsing, prompt reuse and image handling against fake engines."""
 import base64
 import contextlib
+import errno
 import http.client
 import io
 import json
@@ -2565,7 +2566,8 @@ class ConsoleTests(unittest.TestCase):
                 except Exception:
                     httpd.handle_error(None, ("127.0.0.1", 5))
             return err.getvalue()
-        for e in (ConnectionResetError(10054, "reset"), ConnectionAbortedError(), BrokenPipeError()):
+        for e in (ConnectionResetError(10054, "reset"), ConnectionAbortedError(), BrokenPipeError(),
+                  OSError(errno.EHOSTUNREACH, "No route to host")):  # (what a keepalive's failure reads as on a LAN)
             self.assertEqual(report(e), "", e)
         out = report(ValueError("boom"))
         self.assertIn("error on the connection from ('127.0.0.1', 5)", out)

@@ -1605,6 +1605,20 @@ class TransportTests(_GateCase):
             self.assertLess(time.process_time() - t0, 0.1, v[:40])
             self.assertEqual((h["Content-Type"], h["X-A"], h.get_all("Host")), (v, "1", ["x"]))
 
+    def test_connections_have_tcp_keepalive(self) -> None:
+        """each accepted connection is probed after 10 minutes without traffic: a client whose machine is gone sends no close"""
+        _, http_ = self.gated()
+        accepted, handle = [], http_.httpd.process_request
+        with mock.patch.object(http_.httpd, "process_request", lambda s, a: (accepted.append(s), handle(s, a))):
+            with socket.create_connection(("127.0.0.1", http_.port), timeout=10) as c:
+                c.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                self.assertTrue(c.recv(4096).startswith(b"HTTP/1.1 200"))
+                s = accepted[0]
+                self.assertTrue(s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+                for name, want in (("TCP_KEEPIDLE", 600), ("TCP_KEEPINTVL", 30), ("TCP_KEEPCNT", 4)):
+                    if hasattr(socket, name):
+                        self.assertEqual(s.getsockopt(socket.IPPROTO_TCP, getattr(socket, name)), want, name)
+
     def test_refusals_before_the_body_take_the_routes_error_shape(self) -> None:
         srv, http_ = self.gated(api_key="k")
         key = ("x-api-key", "k")

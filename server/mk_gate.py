@@ -357,6 +357,11 @@ class GatedHandler(BaseHTTPRequestHandler):
         super().setup()
         try:  # (a stream's small events go out as they are written, not held for the client's delayed ACK: Nagle)
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for name, v in (("TCP_KEEPIDLE", mk_limits.KEEPALIVE_IDLE_S), ("TCP_KEEPINTVL", mk_limits.KEEPALIVE_EVERY_S),
+                            ("TCP_KEEPCNT", mk_limits.KEEPALIVE_PROBES)):
+                if hasattr(socket, name):
+                    self.connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), v)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         except OSError:  # (not a TCP socket)
             pass
         self.rfile.close()
