@@ -29,7 +29,8 @@ The server's console during the 2026-11-29 benchmark run: one request decoding a
 
 Against llama.cpp's `llama-server` (b13360, tuned, q8_0 KV cache, at 4 MTP drafts), same session, same client, prompts
 and model file. RTX 3090, unsloth's UD-Q4_K_XL, 120k context, this engine's release v2026.12.14 at its default 7 drafts,
-with the q8_0 KV cache and with [preset F](#the-full-262k-context-on-24-gb).
+with the q8_0 KV cache and with [preset F](#the-full-262k-context-on-24-gb). The card ran at its 480 W power limit with
+fans at 100%; each rate is the mean of its requests' rates.
 
 | | llama.cpp | qwen38-megakernel, q8_0 | qwen38-megakernel, preset F |
 |---|---|---|---|
@@ -167,7 +168,8 @@ Not bit-identical, by design:
 - **`MK_EXACT_REUSE=0`**, which makes follow-up turns faster by appending to the previous reply instead of reading it
   again.
 - **Sampled replies beside other requests with `--agents`**: they keep their distribution but not their tokens. Greedy
-  replies are the same beside others as alone.
+  replies are the same beside others as alone, but for a rare tie beside a sampled one
+  ([SERVER.md](docs/SERVER.md#several-agents-at-once---agents)).
 
 Evidence and the tests behind each line: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#exactness).
 
@@ -209,15 +211,15 @@ same request sent fresh would.
 
 | prompt time | llama.cpp | qwen38-megakernel |
 |---|---|---|
-| follow-up turn in an 11.8k-token chat | 209 ms | **169 ms** |
-| edit an earlier message in an 11.7k-token chat | 268 ms | **70 ms** |
-| edit the end of a 9.1k-token system prompt | 891 ms | **82 ms** |
+| follow-up turn in an 11.8k-token chat | 224 ms | **169 ms** |
+| edit an earlier message in an 11.7k-token chat | 275 ms | **69 ms** |
+| edit the end of a 9.1k-token system prompt | 868 ms | **82 ms** |
 
 - **Follow-ups and edits** resume from DeltaNet checkpoints, one at every message start and every 4,096 tokens. The
   follow-up turn re-reads the previous reply, which is what keeps it exact.
 - **New sessions** of the same client resume after its system prompt and tools, whose checkpoint is pinned. A new
   Claude Code session starts with 8,288 of its 11,850 prompt tokens already cached, a new Codex CLI session with 8,672
-  of 8,847.
+  of 8,847 (preset D at a 131,072-token context).
 - **Several conversations** take turns: the inactive ones are parked in host memory. A 120k-token conversation comes
   back in 0.18 s instead of the 98 s it takes to read it again (2026-10-19).
 - **Title, tag and summary requests** run beside the session (side requests) instead of throwing its cache away.
@@ -257,7 +259,7 @@ also need the context window set by hand, some the image flag or the thinking le
 - **DeltaNet rollback by lazy replay.** The recurrent state commits only through the surely-accepted token; rejected
   drafts cost no state snapshots.
 - **Attention straight from the q8_0 cache:** a software-pipelined decode kernel, and Q K^T on int8 tensor cores in
-  prefill. The batched tensor-core prefill reads a 101.6k-token prompt in 68.5 s.
+  prefill. The batched tensor-core prefill reads a 101.6k-token prompt in 68.3 s.
 
 The full tour: [docs/ENGINE.md](docs/ENGINE.md).
 

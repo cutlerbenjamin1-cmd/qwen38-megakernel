@@ -41,7 +41,8 @@ MK_HOST=0.0.0.0 MK_API_KEY=<a secret> scripts/serve.sh   # reachable from other 
 
 ```bat
 set MK_MODEL=D:\models\Qwen3.8-27B-UD-Q4_K_XL.gguf
-scripts\serve.bat                    :: native Windows, the same defaults and settings
+:: native Windows, the same defaults and settings
+scripts\serve.bat
 ```
 
 `MK_MODEL` names the GGUF; the settings each launcher reads are listed at its top and in
@@ -203,7 +204,7 @@ prompt that changes deep in a long conversation (a client that drops old images,
 it) resumes within about E / (slots - 3) tokens of the change, E the conversation's length: ~36k in a 180k-token
 conversation with 8 slots, ~20k with `MK_CK_SLOTS=12`. A new session resumes after the system prompt through pinning
 (below). A checkpoint holds 174 MiB with the q8_0 cache and 288 MiB with preset D (the server prints the size at
-startup).
+startup with `-v`).
 
 ### New sessions: pinned prefix checkpoints
 
@@ -441,7 +442,7 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 `-c 131072 -np 4` is `-c 32768 -np 4` here.
 
 - **Context:** with `--agents`, `-c` is each slot's context, and its default is 0: the most that fits next to
-  `MK_SLOT_RESERVE_MIB` [1536] of working memory. On an RTX 3090 (24 GB):
+  `MK_SLOT_RESERVE_MIB` [1536] of working memory. On an RTX 3090 (24 GB), 2026-10-28:
 
   | model | KV cache | `--agents 2` | `--agents 4` |
   |---|---|---|---|
@@ -514,7 +515,7 @@ and open-jet's own server running the same engine library measures the same with
 [BENCHMARKS.md](BENCHMARKS.md#parallel-agents).
 
 A prompt that arrives while others decode is fed beside their cycles (`MK_PF_MIX`), so they keep going: a ~20k-token
-prompt got its first token after 13.1 s while the other request decoded at 13.3 tok/s. Feeding it whole instead
+prompt got its first token after 13.2 s while the other request decoded at 14.5 tok/s. Feeding it whole instead
 (`MK_PF_MIX=0 MK_PF_CHUNK=0`) gets the first token about 30% sooner, but the other request all but stops meanwhile
 (0.6 tok/s).
 
@@ -1308,11 +1309,11 @@ another C API version (`mk_api_version`) stops the server before the model loads
 ## Windows
 
 - `scripts\serve.bat` takes the same settings as `scripts/serve.sh` (`set MK_KV=K*=6,V*=5` and `set MK_KV_WIN=2048` for
-  preset D, `MK_HOST=0.0.0.0` for the LAN, `MK_MMPROJ=off` for no images); images are on when `mmproj-BF16.gguf` sits
+  preset D, `MK_HOST=0.0.0.0` with an `MK_API_KEY` for the LAN, `MK_MMPROJ=off` for no images); images are on when `mmproj-BF16.gguf` sits
   next to the model or `MK_MMPROJ` names it. Set `MK_PYTHON` to a Python with the server's requirements.
 - The Windows build gives the same replies as the Linux build, bit for bit: text, thinking, images and follow-up turns.
-  Every release is checked for it, side-request and parked-conversation gates under q8_0 and preset D included
-  ([BENCHMARKS.md](BENCHMARKS.md#windows-and-linux)).
+  v2026.12.14 passed every exactness check natively with results identical to the Linux build's; earlier releases were
+  checked in part ([BENCHMARKS.md](BENCHMARKS.md#windows-and-linux)).
 - The port is bound exclusively, so a second server cannot share it silently: it fails at startup with a message.
 - A client inside WSL2 with NAT networking does not reach a server running natively on Windows at `127.0.0.1`; run the
   client on Windows, or the server inside WSL2.

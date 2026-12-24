@@ -11,7 +11,7 @@ REM   MK_VIDEO_FPS        video input (input_video parts, with the mmproj; needs
 REM                       pip install imageio-ffmpeg): frames sampled per second (default 2, Qwen3-VL's)
 REM   MK_VIDEO_MAX_TOKENS tokens per video frame pair (default: the image limit); fewer fit longer clips
 REM   MK_FFMPEG           the ffmpeg executable (or its directory) for video input
-REM   MK_HOST             listen address (default 127.0.0.1; 0.0.0.0 for other machines on the LAN)
+REM   MK_HOST             listen address (default 127.0.0.1; 0.0.0.0 for other machines on the LAN: set MK_API_KEY too)
 REM   MK_ALLOW_HOSTS      host names clients use besides localhost, IP addresses and MK_HOST (comma-separated; * = any)
 REM   MK_CORS_ORIGINS     web origins whose pages may call the server (comma-separated; see scripts/serve.sh)
 REM   MK_API_KEY          require this key on every request but a GET or HEAD of /health (/v1/health) and an OPTIONS

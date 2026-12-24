@@ -83,8 +83,8 @@ MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options o
   CUDA 13.2; it links the CUDA runtime statically, so at run time only the driver is needed.
 - **OS:** Linux, WSL2, or Windows 10 / 11 x64.
 - **RAM to compile:** most of the build is ptxas on the megakernel (`qwen38_mk.cu`, the device code), one thread with a
-  large heap. For the served configuration it peaks at 21.9 GiB on Linux / WSL2 (a 12.5-minute
-  `make -j6 RELEASE=1 all vision`, 2026-12-05),
+  large heap. For the served configuration it peaks at 19.7 GiB on Linux / WSL2 (a 13-minute
+  `make -j6 RELEASE=1 all vision`, 2026-12-15),
   the [deep-pass build](EXPERIMENTAL.md#the-deep-pass) at 21.1 GiB, int8 decode attention
   ([`-DMK_ATT_I8=1`](EXPERIMENTAL.md#int8-decode-attention)) 26.1 GiB in 17 minutes of ptxas; natively on Windows
   expect about the same. A change to the host side alone (`engine.cu`, `engine_impl.h` and the other host files)
@@ -201,7 +201,8 @@ Run (cmd):
 ```bat
 set MK_MODEL=D:\models\Qwen3.8-27B-UD-Q4_K_XL.gguf
 set MK_PYTHON=%CD%\.venv\Scripts\python.exe
-scripts\serve.bat                 :: http://127.0.0.1:8080, 120k context, q8_0 KV, 7 drafts
+:: http://127.0.0.1:8080, 120k context, q8_0 KV, 7 drafts
+scripts\serve.bat
 ```
 
 `scripts\serve.bat` takes the same settings as `scripts/serve.sh` ([CONFIGURATION.md](CONFIGURATION.md)). Images are
@@ -235,7 +236,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 | any other quantization | refused at load, naming the first tensor it cannot read (use llama.cpp) |
 
 - **Tensor types:** every projection of the trunk and the MTP layer can be Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, Q3_K, IQ3_S
-  or IQ4_NL; `token_embd` Q4_K, Q6_K or Q8_0; `output` Q6_K or Q8_0. How each is read, and the few other cases:
+  or IQ4_NL; `token_embd` Q4_K, Q6_K or Q8_0; `output` Q6_K, Q8_0 or Q4_0. How each is read, and the few other cases:
   [ENGINE.md](ENGINE.md#the-gguf).
 - **The MTP layer** (`blk.64`) is what the engine drafts with. Some conversions drop it. Without one the engine loads
   with a notice and decodes without drafting (depth 0, about a third of the drafted speed), with no MTP weights and no
@@ -317,10 +318,11 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
   `python scripts\exactness.py -m <gguf>`) checks the README's [exact output](../README.md#exact-output) claims on the
   GPU: greedy ids identical at 0, 4 and 7 drafts and without the MTP
-  layer, over up to 2,048 tokens at no drafts and 7, and under eleven draft policies (the defaults, with `MK_POLICY`
-  empty whatever the caller set, and ten `MK_POLICY` settings); the exact-reuse state digest and ids
+  layer, over up to 2,048 tokens at no drafts and 7, and under thirteen draft policies (the defaults, with `MK_POLICY`
+  empty whatever the caller set, and twelve `MK_POLICY` settings); the exact-reuse state digest and ids
   independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a warm server's
-  follow-up, edited and sampled replies equal to a fresh server's, at 32k and at ~100k with the launchers' settings;
+  follow-up, edited and sampled replies equal to a fresh server's, at 32k and at ~100k with the launchers' settings (there also the first
+  reply without drafts);
   parked conversations, a side request and resumed sessions equal to a fresh server's; a follow-up at ~255k on preset
   F; with `--agents 1` a prompt fed in slot prefill chunks of 100 tokens (the server's line must name them) getting
   the greedy reply it gets fed whole; and with `--agents 2` two requests at once, one prefilled between the other's

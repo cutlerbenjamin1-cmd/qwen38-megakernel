@@ -46,10 +46,11 @@ build, and its support for the low-bit KV presets is on the list.
   pass.
 - **Output:** the default build's. Greedy output at 0, 7 and 15 drafts, and a seeded sampled run, matched the default
   build's at 7 drafts on short prompts and on a 40.5k-token prompt (512 tokens), also with every cycle forced through
-  the 16-row pass (2026-11-03). `MK_POLICY=stop=0,drop=0,droplast=0,tier=0 scripts/exactness.py -m <gguf> --depths
-  0,7,15 --presets q8` runs the [exactness checks](BUILDING.md#checking-a-build) that way: every cycle at 15 drafts
-  then takes the 16-row pass (q8_0 only: the presets' legs would run at 15 drafts too, which a preset refuses); every
-  check passed that way again on 2026-12-07.
+  the 16-row pass (2026-11-03). `scripts/exactness.py -m <gguf> --depths 0,7,15 --presets q8` runs the
+  [exactness checks](BUILDING.md#checking-a-build) on such a build (q8_0 only: the presets' legs would run at 15 drafts
+  too, which a preset refuses); its policy check forces the 16-row pass in every cycle
+  (`stop=0,drop=0,droplast=0,tier=0`). On 2026-12-07 every check passed with that policy set for all of them; the script
+  drops the shell's `MK_POLICY`.
 - **Speed:** [below](#speed).
 - **With lookup drafts:** the build that [lookup drafts](#lookup-drafts) pay in: `--lookup` at `-d` 15 fills the
   16-row pass with copied tokens on replies that copy their prompt, and with `ctail=2` leaves agent turns as they were
@@ -130,8 +131,9 @@ is off by default in every build: `--lookup` turns it on (the server and the CLI
   agent sessions spent 79% of their time in prefill: no decode setting moved them by more than 1.5% end to end.
   `cmin` 16 was best of 8 / 12 / 16 / 64 on the copy suite (24 higher on one reply only), `cmiss` 2 / 4 / 6 within
   noise, and an idle lookup costs nothing measurable. Greedy ids are the same across every configuration, and the KV
-  rows too (`--digest`); `scripts/exactness.py` passes with lookup on (policy, reuse and image checks on q8 / D / F;
-  depth and long at 0 / 7 / 15 drafts in a deep-pass build).
+  rows too (`--digest`); `scripts/exactness.py` passed with lookup on (policy, reuse and image checks on q8 / D / F;
+  depth and long at 0 / 7 / 15 drafts in a deep-pass build; 2026-12-07). The script drops the shell's `MK_LOOKUP`; its
+  policy check runs two lookup policies.
 
 ## Int8 decode attention
 

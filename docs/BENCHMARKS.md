@@ -65,7 +65,7 @@ and 28.4 against 41.0 at 101.6k context ([without drafts](#without-drafts)).
 | 4 parallel agents (`--agents 4`, Q4_K_M, q8_0 KV, sampled) | 457.5 tok/s in total on short prompts, 384.5 with a ~23k-token context each; llama.cpp b13360's `llama-server --parallel 4` in the same session: 308.1 and 215.8 | 2026-12-15 | [parallel agents](#parallel-agents) |
 | q8_0 at a 250 W limit | greedy 130.3 tok/s on short prompts, decode at 38k 94.5, the 282 questions 230 right in 2,237 s; 2.33 J per token on short prompts against 3.47 at 480 W and llama.cpp's 6.96 | 2026-11-06 | [at a 250 W limit](#at-a-250-w-limit) |
 | upstream open-jet 72ba4a7, its own scripts (Q4_K_M, 4 drafts each) | writing code 163.8 against 132.6 tok/s; with 30k tokens of code in context 118.1 against 86.9; prefill 1,878 against 1,528 tok/s | 2026-10-25 | [Q4_K_M and upstream's scripts](#q4_k_m-and-upstreams-scripts) |
-| accuracy against llama.cpp generating token by token | top token agrees on 98.737% of positions, mean KL 0.00119 nats (llama.cpp's own batched run: 98.489%, 0.00166) | 2026-10-17, unchanged through v2026.11.11 | [against llama.cpp](#against-llamacpp) |
+| accuracy against llama.cpp generating token by token | top token agrees on 98.737% of positions, mean KL 0.00119 nats (llama.cpp's own batched run: 98.489%, 0.00166) | 2026-10-17, unchanged through v2026.12.14 | [against llama.cpp](#against-llamacpp) |
 | KV presets D / F: KL at 100k context | 0.00226 / 0.00218, against q8_0's 0.00217 | 2026-10-25 | [KV cache presets](#kv-cache-presets) |
 | the same formats without the 8-bit ring: KL at 100k context | 0.00254 / 0.00281 (4-bit K and V: 0.00469) | 2026-11-02 | [without the ring](#without-the-ring) |
 | the full 262,144-token context, preset F | a 260,896-token prompt in 262.2 s, decode at that depth 80.2 tok/s | 2026-12-15 (v2026.12.14) | [full run](#full-run-2026-12-15), [the full context](#the-full-context) |
@@ -681,7 +681,7 @@ either.
     window: identical
     (`scripts/exactness.py`, the long check);
   - the same essay under five draft policies, from no gates to tight gates: identical to no drafts (the policy check of
-    that release; the script's has eleven: [BUILDING.md](BUILDING.md#checking-a-build)).
+    that release; the script's has thirteen: [BUILDING.md](BUILDING.md#checking-a-build)).
 - **llama.cpp's greedy output depends on drafting.** Its greedy answers to the 282 questions (b12024, 2026-11-06) differ
   from its own at no drafts on 113 at 4 drafts and 113 at 7; 72 of the 113 at 4 drafts are under 1,000 tokens. It repeats
   itself: a fresh no-draft server gave the first 120 questions' answers back byte for byte, the 73 of them that differ from
@@ -769,7 +769,7 @@ scored after a 1,024-token prompt each; [the text](#reproducing)), with the 256 
 | this engine, prefill then decode kernels (`mixed`), q8_0 KV (2026-10-17) | 98.737% | 0.00119 | 2.8085 |
 | this engine, prefill kernels only, q8_0 KV (2026-10-17) | 98.744% | 0.00124 | 2.8073 |
 
-The `mixed` report is byte-identical from 2026-10-15 through v2026.11.05, and on the native Windows builds. Most
+The `mixed` report is byte-identical from 2026-10-15 through v2026.12.14, and on the native Windows builds. Most
 disagreements are near-ties: the median lead of llama.cpp's token over the engine's is 0.043 nats (llama.cpp batched:
 0.051), and 1 of the 168 disagreements exceeds 0.5 nats. At long context (same reference setup, q8_0 KV): 99.121% /
 0.00219 over 4,094 positions of 2 sequences at ~32k (2026-10-17), 99.267% / 0.00163 over 4,095 positions of one 64k
@@ -792,7 +792,8 @@ file, 2026-10-16:
 
 Releases are checked natively too: v2026.10.30 the same way, with the side-request and parked-conversation scenarios
 under q8_0 and preset D and the title scenario under preset D (all identical to the Linux build); v2026.12.05 by its
-greedy ids at 7 and 0 drafts and its `--kld` report (identical) and a server reply. The machine code of v2026.12.05's
+greedy ids at 7 and 0 drafts and its `--kld` report (identical) and a server reply; v2026.12.14 by the whole
+`scripts/exactness.py` (78 of 78 checks, its 140 results identical to the Linux build's). The machine code of v2026.12.05's
 two builds, compared function by function (`scripts/cubin_cmp.py`), is byte-identical in 149 of its 150 device
 functions; in the decode kernel `mk_cycle` ptxas allocates registers differently in one MTP pass (the Linux build
 spills one value there), which the ptxas report above, of entry functions only, does not show. These comparisons are

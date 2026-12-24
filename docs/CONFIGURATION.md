@@ -65,7 +65,7 @@ on when the vision projector is found. These are the settings worth knowing:
 | KV cache preset | `MK_KV`, `MK_KV_WIN` | (engine) | q8_0 | [preset D](#kv-cache-presets) frees ~1.1 GB at 120k; on 24 GB it fits ~250k beside a desktop, the full 262,144 on a card without one; near-lossless, not bit-identical. Above 176k the launchers use preset F unless `MK_KV` is set |
 | Drafts per cycle | `MK_DRAFT` | `-d` | 7 | 0 turns speculation off; 8-15 only with the opt-in [deep-pass build](EXPERIMENTAL.md#the-deep-pass) and no `MK_KV` preset (so not above 176k with the launchers, which pick preset F there) |
 | Lookup (copy) drafts | `MK_LOOKUP=1` | `--lookup` | off | replies that copy their prompt (a file returned with an edit, quoted lines); in the default build it slows agent turns, so it is meant for the opt-in [deep-pass build](EXPERIMENTAL.md#lookup-drafts) |
-| Listen address | `MK_HOST` | `--host` | 127.0.0.1 | `0.0.0.0` for other machines on the LAN (then also `MK_ALLOW_HOSTS`) |
+| Listen address | `MK_HOST` | `--host` | 127.0.0.1 | `0.0.0.0` for other machines on the LAN (then also `MK_API_KEY` and `MK_ALLOW_HOSTS`) |
 | Host names, web pages | `MK_ALLOW_HOSTS`, `MK_CORS_ORIGINS` | `--allow-host`, `--cors-origin` | none | a LAN name or a reverse proxy; a browser UI on another origin |
 | API key | `MK_API_KEY` | `--api-key` | none | other machines on the LAN: clients then send it as their API key (listening beyond this machine without one: a warning at startup) |
 | Images and video | `MK_MMPROJ` | `--mmproj` | `mmproj-BF16.gguf` next to the model | another projector file, or images off |
@@ -93,7 +93,7 @@ scripts/serve.sh                                                # 127.0.0.1:8080
 scripts/serve.sh 8081 64000                                     # port 8081, 64k context
 scripts/serve.sh 8080 262144                                    # the model's full context (preset F above 176k)
 MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 240000   # preset D (~250k fit beside a desktop)
-MK_HOST=0.0.0.0 MK_ALLOW_HOSTS=gpu-box scripts/serve.sh         # the LAN, reached as http://gpu-box:8080
+MK_HOST=0.0.0.0 MK_ALLOW_HOSTS=gpu-box MK_API_KEY=<a secret> scripts/serve.sh   # the LAN, reached as http://gpu-box:8080
 MK_CHAT_TEMPLATE_KWARGS='{"enable_thinking": false}' scripts/serve.sh   # thinking off unless a request asks
 MK_PARK_MIB=4096 MK_KEEP_WARM_S=0 scripts/serve.sh              # less host memory, no keep-warm
 MK_WATCHDOG_SPIN=0 scripts/serve.sh                             # no CPU core held at 100% while it generates
@@ -178,7 +178,7 @@ head. Numbers: [BENCHMARKS.md](BENCHMARKS.md#preset-f).
 - It needs the q8_0 cache: `--kv q8`, or `--kv auto`, which picks q8_0 whenever `MK_KV` is set; `--kv f16` refuses it.
 - `MK_KV_WIN=W` (only with a non-empty `MK_KV`) keeps every low-bit side's most recent W or more positions as q8_0 in
   a ring (sized in steps of 640 positions). With exact reuse, every checkpoint also holds the rings as of its position
-  in pinned host memory (preset D': +106 MiB per checkpoint slot), and a prefill chunk is at most the ring's length:
+  in pinned host memory (preset D': +107 MiB per checkpoint slot), and a prefill chunk is at most the ring's length:
   the engine lowers `MK_PF_CAP` to 1,280 for W up to 640 and to 1,920 up to 1,280 (the presets' 2,048 is not lowered).
 - With exact reuse on, a reused or restored conversation under a preset continues bit for bit as the same request sent
   fresh under that preset (`scripts/exactness.py` and the state digest of `scripts/capi_checks.py`, on q8_0, D and F).
@@ -199,8 +199,9 @@ noise floor of the 32k test set; at 1,024 they were still near-lossless, but mea
   and the MTP layer: 34 rings) it takes 46 / 69 / 114 / 182 MiB at `MK_KV_WIN` 512 / 1024 / 2048 / 4096, at 32k context
   or at 262k; preset C (V only) half of that. The presets' savings
   ([BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side)) are net of it. A smaller window saves tens of MiB at a
-  measurable cost in accuracy. Larger windows were not measured: at 2,048 preset D already read at the noise floor of
-  the 32k set in the emulator.
+  measurable cost in accuracy. Larger windows gain nothing: at 2,048 preset D already read at the noise floor of
+  the 32k set in the emulator, and F reads the same from 2,048 to
+  4,608 ([BENCHMARKS.md](BENCHMARKS.md#preset-f)).
 - **The window is rounded up to steps of 640 positions**, the attention kernel's tile partition (which also keeps
   greedy output independent of the draft depth): `MK_KV_WIN=2048` keeps the last 2,561 to 3,200 positions at 8 bits,
   and any value from 1,921 to 2,560 gives the same ring. The startup line `[mk] KV recent window: ...` (the server's
@@ -235,7 +236,7 @@ These variables are read by the launchers themselves and turned into options:
 | Variable | Default | What it does |
 |---|---|---|
 | `MK_MODEL` | `$HOME/models/Qwen3.8-27B-UD-Q4_K_XL.gguf`; Windows `%USERPROFILE%\models\Qwen3.8-27B-UD-Q4_K_XL.gguf` | the GGUF (`-m`). Under WSL2 keep it on the Linux filesystem: files on a Windows drive (`/mnt/c/...`) load several times slower |
-| `MK_HOST` | `127.0.0.1` | listen address (`--host`); `0.0.0.0` for the LAN |
+| `MK_HOST` | `127.0.0.1` | listen address (`--host`); `0.0.0.0` for the LAN, with `MK_API_KEY` |
 | `MK_DRAFT` | `7` | drafts per cycle (`-d`); 8-15 need a [deep-pass build](EXPERIMENTAL.md#the-deep-pass) and no `MK_KV`, so with the launchers above 176,000 (preset F) such a load fails |
 | `MK_EXACT_REUSE` | on | `0` leaves out `--exact-reuse`; any other value keeps it |
 | `MK_MMPROJ` | serve.sh: the first of `<model folder>/mmproj-BF16.gguf`, `$HOME/models/mmproj-BF16.gguf`, `$HOME/models/mmproj-Qwen3.8-27B-BF16.gguf` that exists; serve.bat: `<model folder>\mmproj-BF16.gguf` | the vision projector (`--mmproj`). Images are on when the file and the vision library (`libqwen38vision.so` / `qwen38vision.dll`) exist. Off: `MK_MMPROJ=` (set and empty) in serve.sh, `MK_MMPROJ=off` in serve.bat |
@@ -259,7 +260,7 @@ launcher: `MK_KV`, `MK_KV_WIN`, `MK_KEEP_WARM_S`, `MK_DRAFT_Q4`, `MK_MTP`, `MK_N
 `scripts/serve.sh`) and every engine variable below.
 
 The launchers do not pass `--park-min`, `--park-cks`, `--ck-every`, `--ck-msgs`, `--ck-pin`, `--image-min-tokens`,
-`--image-cache`, `--video-cache`, `--vision-threads`, `--vision-backend`, `--chat-template`, `--lib`, `--vision-lib`
+`--video-cache`, `--vision-threads`, `--vision-backend`, `--chat-template`, `--lib`, `--vision-lib`
 or `--draft-vocab`: those keep the server's defaults unless the server is started directly.
 
 ## Server options
@@ -348,9 +349,9 @@ Read by the server only (there is no option for them):
 | `MK_PF_SOLO` | `0` | `--agents`: prompt tokens fed per call while no slot decodes (`0`: the whole prompt); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX`. With `-v` the server names it at start (`[mk] slot prefill chunk: 100 tokens (MK_PF_SOLO 100)`) |
 | `MK_IMAGE_MAX_PIXELS` | `100000000` | largest image or video frame in pixels, checked from the file header before decoding; also read by the vision library. The server reads it only with `--mmproj`. An image's decode is held to its header's size by fixed limits (no setting: a JPEG's scans, a GIF's LZW strings, the decode's memory at 32 bytes a pixel), which no valid file reaches ([SERVER.md](SERVER.md#limits)) |
 
-`MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`, `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_MAX_VIDEO_FRAMES` and
-`MK_IMAGE_MAX_PIXELS` must be positive integers, the three `MK_PF_*` integers >= 0: anything else ends the server at
-startup with a message. `MK_SIDE_MAX`, `MK_PARK_MIB`, `MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`,
+`MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`, `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_MAX_VIDEO_FRAMES` and (with
+`--mmproj`) `MK_IMAGE_MAX_PIXELS` must be positive integers, the three `MK_PF_*` (with `--agents`) integers >= 0: anything
+else ends the server at startup with a message. `MK_SIDE_MAX`, `MK_PARK_MIB`, `MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`,
 `MK_CK_EVERY`, `MK_TIMEOUT_S` and `MK_REQUEST_TIMEOUT_S` accept `0` (off).
 The server sets `MK_EXACT=1` for the engine when `--exact-reuse` is given, and
 with `--agents` sets `MK_EXACT=1`, `MK_PF_CAP=1024` and `MK_CK_SLOTS=1` unless they are set, and `MK_AGENTS` to the
@@ -411,8 +412,8 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `drop` | none (the deepest draft: `droplast`) | drop a draft whose running product falls below this (every draft) |
 | `stopK`, `dropK` | - | the same for draft K alone (K = 1-7; 1-15 in a deep-pass build), e.g. `drop4=0.4` |
 | `droplast` | `0.4` | drop the deepest draft below this |
-| `g7` | `1` | the gates for depths above 5: stop after drafts 2-4 below 0.25, drop draft 5 below 0.3, stop after drafts 5-6 below 0.3, never drop the deepest draft. Any explicit `stop` / `drop` key turns it off. +2.0% at 38k and +4.1% at 101.6k greedy, together with `MK_MTP_KVC` |
-| `dstop` | `0.5` | [deep-pass build](EXPERIMENTAL.md#the-deep-pass) at depths above 7, with `g7`: stop after drafts 8 and later below this |
+| `g7` | `1` | the gates for depths above 5: stop after drafts 2-4 below 0.25, drop draft 5 below 0.3, stop after drafts 5-6 below 0.3, never drop the deepest draft. Any explicit `stop` / `drop` key turns it off, unless `g7=1` follows it. +2.0% at 38k and +4.1% at 101.6k greedy, together with `MK_MTP_KVC` |
+| `dstop` | `0.5` | [deep-pass build](EXPERIMENTAL.md#the-deep-pass) at depths above 7, with `g7`: stop after drafts 8 and later below this (after draft 7 below `stop`'s 0.4) |
 | `tier` | `3` | deep-pass build: a cycle verifies its drafts past the 7th (the 16-row pass) only when the sum of the running products of their MTP probabilities, the MTP's own estimate of how many of them will be accepted, is at least this; else up to 7 drafts. `0`: no such condition. With sampled drafts verified by sampling (`h1=1`), the sum uses only what is known before the 8th draft is drawn: the running product through the 8th draft's probability, then that probability again for each further draft up to the depth (choosing by the later drafts' own probabilities which drafts get verified would bias the output) |
 | `dctx` | off | from position N on, at most 4 drafts |
 | `chain` | `1` | what the gates compare: `1` the running product of the top-1 probabilities, `0` each draft's own top-1 probability, `2` with sampled drafts the product of the drafted tokens' own probabilities (drop gates off) |
@@ -435,7 +436,7 @@ Parallel slots (`--agents`): a launch that decodes exactly two slots together ru
 
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
-| `MK_PF_CAP` | `2048`; above 96k context the launchers use `1024`, and for an `MK_KV` cache with `MK_KV_WIN` and exact reuse (`MK_EXACT`) the engine picks it: `1280` when its scratch fits beside the cache with `MK_VRAM_MARGIN` to spare, else `1024`, else `512` (the load's KV cache line names it); otherwise `serve.bat` `512` above 240k with your own `MK_KV` | tokens per prefill chunk, 128-2048 in steps of 128. A larger chunk is not always faster (the cost follows how the GEMMs' blocks fill the GPU's SMs): a q8_0 prefill of 101k tokens took 3.1% longer at 896 and 1.4% longer at 1152 than at 1024, and 0.7% less at 1536 (the same rows at each). The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse a window cache's prefill attention runs in pieces that end at multiples of 640 positions, which a 1280 chunk keeps whole: prefill 2.3-2.4% faster than at 1024 at 240k-258k (presets D and F), for 61 MiB more scratch. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load. With `MK_VERBOSE` the load names the chunk it runs and the one asked for (`[mk] prefill chunk: 1280 tokens (MK_PF_CAP 2048)`) | same with exact reuse; not checked without | served |
+| `MK_PF_CAP` | `2048`; above 96k context the launchers use `1024`, and for an `MK_KV` cache with `MK_KV_WIN` and exact reuse (`MK_EXACT`) the engine picks it: `1280` when its scratch fits beside the cache with `MK_VRAM_MARGIN` to spare, else `1024`, else `512` (the load's KV cache line names it); otherwise `serve.bat` `512` above 240k with your own `MK_KV` | tokens per prefill chunk, 128-2048 in steps of 128. A larger chunk is not always faster (the cost follows how the GEMMs' blocks fill the GPU's SMs): a q8_0 prefill of 101k tokens took 3.1% longer at 896 and 1.4% longer at 1152 than at 1024, and 0.7% less at 1536 (the same rows at each). The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL. With exact reuse a window cache's prefill attention runs in pieces that end at multiples of 640 positions, which a 1280 chunk keeps whole in a prefill that starts on such a multiple, as a fresh prompt's does: prefill 2.3-2.4% faster than at 1024 at 240k-258k (presets D and F), for 61 MiB more scratch. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load. With `MK_VERBOSE` the load names the chunk it runs and the one asked for (`[mk] prefill chunk: 1280 tokens (MK_PF_CAP 2048)`) | same with exact reuse; not checked without | served |
 | `MK_ATTN_S8` | `1` | q8_0 cache, prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `0` fp16 tensor cores. Another value stops the load (one Q scale per row, +5% in the kernel with 1.6 times the Q rounding noise, is not in the build) | changes | served (`1`) |
 | `MK_PREFILL` | batched | `mk`: prompts go through the decode megakernel instead of the batched prefill kernels; slower even at 42 tokens (460 vs 404 ms) | changes | earlier path (upstream's) |
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
@@ -458,7 +459,7 @@ Parallel slots (`--agents`): a launch that decodes exactly two slots together ru
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_STORE_CHUNK_MIB` | `32` | chunk size of the host store that holds parked conversations and side requests: pinned chunks allocated on first use and reused | - | option |
-| `MK_STACK_LIMIT` | `0` | a CUDA per-thread stack limit in bytes above the megakernel's frame. For a nearly full GPU the engine sets the limit to the larger of the two right after the CUDA context is made (before the weights) and keeps it, and loads the kernels' code (loaded on first use) before the KV cache, so neither is placed last. The driver reserves local memory for every thread slot (1,536 per SM) by the larger of the limit and the kernels' own frames: on an RTX 3090 the megakernel's 720-byte frame (736 in the deep-pass build) reserves ~86 MiB, the driver's 1 KB default would reserve ~123 MiB | - | option |
+| `MK_STACK_LIMIT` | `0` | a CUDA per-thread stack limit in bytes above the megakernel's frame. For a nearly full GPU the engine sets the limit to the larger of the two right after the CUDA context is made (before the weights) and keeps it, and loads the kernels' code (loaded on first use) before the KV cache, so neither is placed last. The driver reserves local memory for every thread slot (1,536 per SM) by the larger of the limit and the kernels' own frames: on an RTX 3090 the megakernel's 880-byte frame reserves ~106 MiB, the driver's 1 KB default would reserve ~123 MiB | - | option |
 | `MK_VRAM_MARGIN` | `384` | MiB that the KV fit check keeps free past what it counts. Before the KV cache is allocated it is checked against the free device memory: its bytes plus the RoPE table, the prefill scratch, the scoring launches' logits and this margin must fit, else the load stops with the `-c` that fits; at load end and after the first launch a full device is reported (the CUDA sysmem fallback of Windows / WSL2 then keeps part of the process in system memory: slower decode that varies per process). The margin covers the memory pool's overshoot (~100 MiB at a full cache) and the free figure's movement with the desktop's own use (up to ~150 MiB between processes on WSL2) | same | option |
 | `MK_VRAM_OVERCOMMIT` | `0` | `1`: the KV fit check warns instead of stopping the load | same | option |
 | `MK_EMBD_DEVICE` | `0` | `1`: token_embd in device memory (+0.72 GB of VRAM) instead of mapped pinned host memory, whose rows the kernels fetch over PCIe (no measurable time difference) | not checked (the same rows) | debug |
@@ -782,6 +783,7 @@ code:
 | `MK_VIEW_INIT` | macro at the entry of every device kernel but the megakernel (which takes it from its launch): the block reads which buffer view (`cView`) it runs on |
 | `MK_LANE_OUT` | macro in `lanes.cu`: a slot call's scope guard (its slot stays live for the next call on it; a failed call puts it away at once) |
 | `MK_STR`, `MK_STR2` | stringify helpers |
+| `MK_RC` | `scripts/serve.bat`'s own variable: the server's exit code, checked after it ends |
 | `MTP_KVC` | derived: not `MK_KV_EMU` (the K / V-only MTP catch-up rows are compiled in) |
 | `MK_STATE`, `MK_LOAD_` | prefixes in the state-file key's list of ignored variables (`MK_STATE_WARM_MS`, the `MK_LOAD_*` family) |
 | `environ` | a Windows compatibility name (`compat_win32.h`) |

@@ -130,7 +130,7 @@ items already answered under the label), and takes set names to run only some se
 totals. `speed_client.py --mode edit` repeats only the warm-up and the prompt-edit requests, for re-running those rows.
 
 Each 120k server needs a 24 GB card (whole-card VRAM at idle on the reference machine on 2026-11-06: 21.2 GB with q8_0,
-20.1 GB with preset D, 19.8 GB with preset F, 0.6 GB of it the desktop's); preset F's 262,144-token server reached 23.0 GB.
+20.1 GB with preset D, 19.8 GB with preset F, 0.6 GB of it the desktop's); preset F's 262,144-token server reached 23.3 GB.
 `maxctx_client.py --ctx` must be the server's context: it decides which items fit (the smallest needle item needs
 190,191 tokens).
 

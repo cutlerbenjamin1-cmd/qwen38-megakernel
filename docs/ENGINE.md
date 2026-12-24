@@ -66,8 +66,8 @@ build, so the rates sit below [the current ones](BENCHMARKS.md#headline-numbers)
 | copying text verbatim, short / at 38k | 7 | 257.7 / 235.3 | 95.1% / 97.9% | 7.51 | 29.1 / 31.9 |
 
 A cycle that verifies 8 rows took ~29.1 ms against 22.3 ms for 1 row (short context), so the gain comes from accepted
-drafts. Without drafts on either side the engine still decodes faster than llama.cpp: 48.7 against 44.6 tok/s on short
-prompts and 45.2 against 37.0 at 38k ([BENCHMARKS.md](BENCHMARKS.md#without-drafts)).
+drafts. Without drafts on either side the engine still decodes faster than llama.cpp: 49.1 against 45.8 tok/s on short
+prompts and 45.7 against 37.4 at 38k ([BENCHMARKS.md](BENCHMARKS.md#without-drafts)).
 
 ## Correctness
 
@@ -158,10 +158,11 @@ the MTP block, the prefill `gemm` for all), so every projection of the trunk and
 
 `token_embd` can be Q4_K, Q6_K or Q8_0: it stays in mapped pinned host memory (not in VRAM) as stored, and each lookup
 (the decode embed phase, the MTP block's input, the prefill embed kernels) stages the token's row and dequantizes it the
-way ggml does. `output` can be Q6_K or Q8_0 (Q8_0: ~0.3 GB more VRAM; lm_head and the draft head switch on the type
+way ggml does. `output` can be Q6_K, Q8_0 or Q4_0 (re-encoded to Q8_0; Q8_0: ~0.3 GB more VRAM; lm_head and the draft head switch on the type
 around the row reader). Q8_0 `ssm_alpha` /
 `ssm_beta` (UD) stay int8 with their block scales and the kernels apply the norm weight on the fly; other types are
-dequantized to F32 at load and folded with the norm weight into fp32 rows (the same values). The exact re-encode keeps
+dequantized to F32 at load and folded with the norm weight into fp32 rows (the same values), or kept as bf16 rows when
+every value is one. The exact re-encode keeps
 every weight's value (both formats store a small integer times the same fp16 `d`), and the loader checks each
 re-encoded row (Q4_0 to Q8_0) and each native Q3_K / IQ3_S row
 bit for bit against ggml's dequantization of the original. The other re-layouts (Q6_K, Q8_0, IQ4_XS, IQ4_NL, the
@@ -197,8 +198,8 @@ The MTP draft block (`blk.64.*`, `nextn.eh_proj`) is the one lossy exception: it
 load (`ggml_quantize_chunk`, ~2.5 s of CPU for UD-Q4_K_XL, on a background thread during the load), so every MTP pass
 streams less (a Q4_0 MTP block too, and IQ4_NL). Only the drafts change: they are
 verified by the unchanged main model, so greedy output and the sampled output distribution stay exact. On
-UD-Q4_K_XL it saves 107 MiB of VRAM and moves acceptance by under a point. `MK_MTP_Q4=0` (the stored types) and `ab`
-(both, switched by the policy key `mtpq`) are refused: every main-layer matrix of those types is in the tensor-core
+UD-Q4_K_XL it saves 107 MiB of VRAM and moves acceptance by under a point. `MK_MTP_Q4=0` (the stored types), `ab` (both)
+and the policy key `mtpq` that switched between them are refused: every main-layer matrix of those types is in the tensor-core
 layout, so only the MTP block would reach dp4a kernels for them, and the engine does not compile them; a matrix of a
 type its dp4a kernels do not read is refused at load.
 
@@ -213,7 +214,7 @@ or MTP KV slot (1/17 of the KV cache), and the prefill skips the MTP block's K /
 engine's at depth 0 bit for bit (checked on UD-Q4_K_XL).
 
 The draft head gets the same treatment (`MK_DRAFT_Q4`, on by default; `MK_DRAFT_Q4=0` turns it off and saves its 91 MiB
-of VRAM): the 33,280 rows of the draft vocabulary are re-quantized from `output`'s Q6_K to a Q4_K copy at load (0.8 s),
+of VRAM): the 33,280 rows of the draft vocabulary are re-quantized from `output`'s rows to a Q4_K copy at load (0.8 s),
 which every draft pass reads instead of the shared lm_head rows (0.69x the bytes, contiguous). Tokens added to the draft
 vocabulary on the fly still come from lm_head. Greedy output and the sampled distribution are unchanged (the main head
 verifies); the policy key `dq4=0|1` switches it at run time. It adds ~2% to greedy decode on short prompts (the same
@@ -290,9 +291,10 @@ and `tests/test_engine_capi.py` checks the ctypes declarations of the server, `s
   and shows it in `/props` (`engine.pinned_host_mib`).
 - **Build info:** `mk_build_info()`'s JSON has `maxd`, the most tokens of one decode verify pass (8; 16 in the
   deep-pass build), which the server's reply reserve follows (for a library without it: the `-DMK_MAXD` in its flags).
-- **Open-jet's names** stay as compatibility forms of the newer calls: `mk_new2`, `mk_slots_open`, `mk_slot_begin`,
-  `mk_slots_step_mixed`.
-- **Device:** the engine runs on device 0 of the process (the C API selects no device): choose the GPU with
+- **Open-jet's names** stay: `mk_new2`, `mk_slots_open` and `mk_slot_begin` as compatibility forms of the newer calls,
+  and `mk_slots_step_mixed`.
+- **Device:** the engine is built on the CUDA device current in the thread that calls `mk_new` (device 0 unless the caller
+  set another), and every later call must come from a thread whose current device is that one. Choose the GPU with
   `CUDA_VISIBLE_DEVICES`, e.g. `CUDA_VISIBLE_DEVICES=1` for the second one.
 
 ## KV cache
@@ -340,7 +342,7 @@ at any context) and the engine takes its output rows in the batched prefill. `ma
   `+ max(nx, ny)`): rows of the RoPE table are rewritten for the image spans (gathered from the plain table), so the
   attention kernels have no image path and a text-only prompt is unaffected (KLD logs byte-identical).
   Checkpoints, rewinds and exact reuse work across images; a rewind into an image re-feeds it. The rows reach the
-  kernels through a pinned, mapped ring of two prefill chunks' rows (~42 MB at a 1024-token chunk), refilled from the
+  kernels through a pinned, mapped ring of two prefill chunks' rows (80 MiB at the default 2,048-token chunk, half that at 1,024), refilled from the
   caller's rows chunk by chunk, so pinned memory does not grow with the images of a prompt.
 - **Encoder** (`vision/mk_vision.h`, `--vision-backend auto|cpu|mtmd`): `cpu` = `vision/vit_cpu.cpp`, the tower in fp32
   with AVX2 / FMA kernels (packed 6x16 FMA GEMM micro-kernel, attention on the same kernel with an online softmax,

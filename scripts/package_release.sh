@@ -132,7 +132,7 @@ qwen38-megakernel: Qwen3.8-27B on one 24 GB NVIDIA GPU, with an OpenAI / Anthrop
 3. Run:            export MK_PYTHON=$PWD/.venv/bin/python   # the venv's Python, for the lines below
                    scripts/serve.sh                     # http://127.0.0.1:8080, 120k context
                    scripts/serve.sh 8080 64000          # port, context
-                   MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 262144   # the full 262k context (preset D)
+                   scripts/serve.sh 8080 262144         # the full 262k context (preset F above 176k)
                    MK_MODEL=/path/to/model.gguf scripts/serve.sh
 
 Under WSL2 keep the model on the Linux filesystem (not /mnt/c). Client settings: docs/CLIENTS.md. Every setting:
