@@ -1266,6 +1266,19 @@ class CallInsideThinkingTests(_HttpCase):
             self.assertEqual(sum("ended its reply inside its thinking, right after a complete call to write: returned as a "
                                  "tool call" in ln for ln in self.lines), 2, self.lines)
 
+    def test_the_calls_right_before_it_are_counted_on_the_console(self) -> None:
+        other = _call("write", path="/one")
+        for text, n in ((self.CALL, 0), (other + "\n" + self.CALL, 1), (other + other + " \n" + self.CALL + "\n", 2),
+                        (_call("unknown") + "\n" + self.CALL, 1),
+                        # (a draft the thinking went on from)
+                        (other + "\nNo.\n" + self.CALL, 0), (other + "\nNo.\n" + other + "\n" + self.CALL, 1)):
+            self.lines.clear()
+            for got in self._chat(self._serve("Go.\n" + text)):
+                self.assertEqual((got[2], got[3]), ([("write", self.ARGS)], "tool_calls"), text)
+            late = [ln for ln in self.lines if "right after a complete call to write: returned as a tool call" in ln]
+            want = f"tool call; not returned, so not run: {n} complete call{'s' * (n > 1)} right before it" if n else "tool call"
+            self.assertEqual([ln.endswith(want) for ln in late], [True, True], (text, self.lines))
+
     def test_a_draft_never_runs(self) -> None:
         for text in (self.CALL + "\nNo, wrong path.", self.CALL + ".", self.CALL + "\n```", self.CALL + "\n</thi",
                      self.CALL[:-len("\n</tool_call>")], self.CALL[:-1], self.CALL + "\n" + self.CALL[:60],

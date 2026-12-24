@@ -656,18 +656,22 @@ def parse_tool_calls(text, tools):
 
 
 def closing_call(text, tools):
-    """the call that ends text, the thinking of a reply the model ended there: complete, to one of tools, only whitespace
-    after it; else None. A call the text goes on from is a draft and never returned. Nor is one whose span holds another
-    call's head: a value that quotes a call reads the same as a draft left open before the call"""
+    """(the call that ends text, the thinking of a reply the model ended there: complete, to one of tools, only whitespace
+    after it; else None, how many complete calls come right before it: not returned either). A call the text goes on from
+    is a draft and never returned. Nor is one whose span holds another call's head: a value that quotes a call reads the
+    same as a draft left open before the call"""
     if not tools or not text.rstrip().endswith("</tool_call>"):
-        return None
+        return None, 0
     p = ToolCallParser(tools)
     p.feed(text, final=True)
     if not p.calls or text[p.end:].strip() or p.calls[-1]["function"]["name"] not in p.schemas:
-        return None
+        return None, 0
     if any(m.group(1).strip() in p.schemas for m in CALL_HEAD_RE.finditer(text, p.spans[-1][0] + len(TOOL_OPEN))):
-        return None
-    return p.calls[-1]
+        return None, 0
+    n = 0
+    while n + 1 < len(p.spans) and not text[p.spans[-n - 2][1]:p.spans[-n - 1][0]].strip():
+        n += 1
+    return p.calls[-1], n
 
 
 def own_tags(call):
@@ -944,6 +948,7 @@ class OutputParser:
         self.content_seen = False
         self.thought = []  # (with tools) the pieces of the reasoning so far, for closing_call
         self.late = None  # the name of the call a reply that ended inside its thinking is returned with
+        self.late_before = 0  # how many complete calls right before that one are not returned
 
     @property
     def calls(self):
@@ -1070,7 +1075,7 @@ class OutputParser:
 
     def _close_thinking(self, out):
         """the model ended the reply inside its thinking: the call that ends it, if one does (closing_call)"""
-        c = closing_call("".join(self.thought), self.tools)
+        c, self.late_before = closing_call("".join(self.thought), self.tools)
         if c is None:
             return
         self.tc.calls.append(c)

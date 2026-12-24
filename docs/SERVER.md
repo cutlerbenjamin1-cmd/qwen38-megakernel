@@ -750,9 +750,10 @@ Tool calls are parsed as the model writes them:
 - A call the model writes inside its thinking is a draft: it stays reasoning text and is not returned as a call. One
   exception, on all three APIs: the model ends its reply without a `</think>`, right after a complete call to an offered
   function (only whitespace after it). That call, the last one, is returned after the reasoning (in a stream too, where
-  its markup has already gone out as reasoning), with the `finish_reason` of any tool call, and the console logs it. A
-  reply that `max_tokens`, `t_max_predict_ms` or a stop string ends there has no such call, nor has one where the call's
-  text holds the head of another call to an offered function (a quoted call cannot be told from a draft left open).
+  its markup has already gone out as reasoning), with the `finish_reason` of any tool call, and the console logs it, with
+  the number of complete calls right before it, which are not returned. A reply that `max_tokens`, `t_max_predict_ms` or
+  a stop string ends there has no such call, nor has one where the call's text holds the head of another call to an
+  offered function (a quoted call cannot be told from a draft left open).
 - `parallel_tool_calls: false`: no call is started after the first complete one. `tool_choice: "none"`: the tools stay
   in the prompt and calls come back as text, as in llama-server.
 

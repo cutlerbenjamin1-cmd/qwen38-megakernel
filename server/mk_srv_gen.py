@@ -281,8 +281,9 @@ class GenerateMixin:
                 log(f"#{rid} dropped {plural(len(parser.calls) - 1, 'complete tool call')} after the first "
                     "(parallel_tool_calls false)")
         if parser.late:
+            n = parser.late_before
             log(f"#{rid} the model ended its reply inside its thinking, right after a complete call to {parser.late}: returned "
-                "as a tool call")
+                "as a tool call" + (f"; not returned, so not run: {plural(n, 'complete call')} right before it" if n else ""))
         odd = [f"{one_line(c['function']['name'], 80)}.{one_line(k, 80)}" for c in calls for k in own_tags(c)]
         if odd:  # (the arguments go out as parsed; their text stays off the console)
             log(f"#{rid} tool-call tags inside {plural(len(odd), 'returned argument')} ({', '.join(odd[:4])}"
