@@ -107,6 +107,8 @@ struct MKEngine {
         }
         struct { int v = 0; void store(int x) { v = x; } } pf_cancel; // (no atomic: mkt_open assigns the Impl)
         bool pf_mid = false;
+        int live = -1; // (every slot's state is in its Lane here)
+        size_t slot_chunk(int k, int budget) const;
         void lane_out_nothrow() noexcept {}
         void lane_dead(int k, const std::string & why);
         void launch_failed();
@@ -312,7 +314,7 @@ def _tu():
         "@STICKY@": "#define _exit mkt_exit\n" + _cut("lanes.cu", "void MKEngine::Impl::sticky_check() ").replace(" noexcept {", " {", 1),
         "@GUARD@": _macro("lanes.cu", "#define MK_LANE_OUT()"),
         "@BEGIN@": _cut("lanes.cu", "int MKEngine::slot_begin("),
-        "@FILL@": _cut("lanes.cu", "int MKEngine::slot_prefill("),
+        "@FILL@": (_cut("lanes.cu", "size_t MKEngine::Impl::slot_chunk(") + "\n" + _cut("lanes.cu", "int MKEngine::slot_prefill(")),
     }
     t = TU
     for k, v in cuts.items():

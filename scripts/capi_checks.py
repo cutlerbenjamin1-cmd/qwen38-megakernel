@@ -339,18 +339,40 @@ def case_slots_dup(L):
     ok &= check(len(slot_seq(L, h, 0)) == fed and slot_seq(L, h, 1) == s1, "the refused steps changed no slot")
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: its prompt still prefills", L)
     ok &= check(slot_steps(L, h, [0, 1, 2, 3], 2), "slots 0-3: 2 more batched steps", L)
-    # the slot whose prompt is fed may be listed too: it emits nothing while tokens are left. They are reported also when
-    # the step after the chunk fails (here: a buffer of no tokens per slot)
+    # the slot whose prompt is fed may be listed too: it emits nothing while tokens are left
     more = (list(toks) * (300 // n + 1))[::-1]
     ok &= check(L.mk_slot_begin2(h, 0, (ctypes.c_int * len(more))(*more), len(more), 0.0, 1.0, 20, 0.0, 1, 0, 0) >= 0,
                 f"slot 0: begin another prompt of {len(more)} tokens", L)
     sa, out, cnt = arrays([1, 0, 2])
     ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 3, out, 16, cnt, ctypes.byref(left)) == 0 and left.value > 0 and
                 cnt[1] == 0 and cnt[0] > 0 and cnt[2] > 0, "mixed step (slot 0's chunk) of [1, 0, 2]: slots 1 and 2 step", L)
-    was = left.value
+    # a step that could emit more than the buffer holds is refused before anything runs, a mixed one before its chunk: the
+    # same call with room then gives the tokens. The least `per` it takes is what the step can emit: 1 + the drafts it
+    # verifies on a slot
+    was, seqs = left.value, [slot_seq(L, h, s) for s in range(4)]
     sa, out, cnt = arrays([1])
-    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 1, out, 0, cnt, ctypes.byref(left)) == -1 and 0 < left.value < was,
-                "mixed step whose tokens do not fit: refused, the prompt tokens left reported", L)
+    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 1, out, 0, cnt, ctypes.byref(left)) == -1 and left.value == -1 and
+                "nothing has run" in err(L), "mixed step without room for a token: refused", L)
+    ok &= check([slot_seq(L, h, s) for s in range(4)] == seqs, "the refused mixed step fed no prompt chunk and changed no slot")
+    ok &= check(L.mk_slots_step_mixed(h, 0, 64, sa, 1, out, 16, cnt, ctypes.byref(left)) == 0 and 0 < left.value < was and
+                cnt[0] > 0 and slot_seq(L, h, 1) == seqs[1] + out[:cnt[0]], "the same step with room: the chunk is fed, no token lost", L)
+    lp = ctypes.POINTER(ctypes.c_long)
+    L.mk_slot_stats.argtypes = [vp, ctypes.c_int, lp, lp, lp]
+
+    def drafted(s):
+        c = [ctypes.c_long() for _ in range(3)]
+        L.mk_slot_stats(h, s, *[ctypes.byref(x) for x in c])
+        return c[1].value
+    for slots in ([1], [1, 2], [3, 1, 2]):
+        sa, out, cnt = arrays(slots)
+        seqs, d0, per, same = [slot_seq(L, h, s) for s in slots], [drafted(s) for s in slots], 0, True
+        while per < 16 and L.mk_slots_step(h, sa, len(slots), out, per, cnt) != 0:
+            same &= "nothing has run" in err(L) and [slot_seq(L, h, s) for s in slots] == seqs
+            per += 1
+        most = 1 + max(drafted(s) - d for s, d in zip(slots, d0))
+        ok &= check(same and per == most, f"step {slots}: refused below {per} tokens per slot, the most it could emit ({most})", L)
+        ok &= check([slot_seq(L, h, s) for s in slots] == [q + out[i * per:i * per + cnt[i]] for i, q in enumerate(seqs)],
+                    f"step {slots}: no token lost to the refused calls ({list(cnt)} emitted)")
     sa, out, cnt = arrays([1, 0])
     ok &= check(L.mk_slots_step_mixed(h, 0, 1 << 30, sa, 2, out, 16, cnt, ctypes.byref(left)) == 0 and left.value == 0 and
                 cnt[0] > 0 and cnt[1] == 1, "mixed step with the prompt's last chunk: slot 0 emits its first token", L)

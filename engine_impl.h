@@ -1285,6 +1285,19 @@ struct MKEngine::Impl {
     // 3 drafts each) take the 8-row pass as soon as they hold 6 rows, which the default gates' 2 drafts a lane already
     // make: a gate there only removes drafts the pass verifies for nothing
     void lanes_gates(Launch & L, int nl, int top) const;
+    // The rows T that a decode step verifies on a sequence: its last token and the drafts made for it, fewer near a
+    // partition boundary. The step emits at most T tokens (every draft accepted), and T is known before the launch
+    // (slots_fit reads it). solo_T: a step alone, of the sequence with control block c and `drafts` drafts (mtp: the last
+    // launch's, which was asked for `made` of them at temperature temp; else lookup drafts). lane_T: in a batch, at position
+    // n with nda drafts and at most tcap rows, lanes_tcap of the batch's nl lanes
+    int solo_T(const Ctl & c, int drafts, bool mtp, int made, float temp) const;
+    static int lane_T(int n, int nda, int tcap);
+    int lanes_tcap(int nl) const;
+    // the tokens of slot k's queued prompt that slot_prefill(k, budget) feeds (some are queued, budget > 0)
+    size_t slot_chunk(int k, int budget) const;
+    // refused (std::runtime_error, nothing changed) when one of these slots can emit more tokens in the step that comes next
+    // than the C API caller's buffer takes (lanes.cu's mkslots::per); pslot (-1: none) gets a chunk of budget tokens first
+    void slots_fit(const std::vector<int> & slots, int pslot, int budget) const;
     // one solo decode step of the live sequence (MKEngine::step's body): appends the emitted tokens to out
     int step_live(std::vector<int> & out);
     // f, the host's part of a decode step once its launch has run (or a store restore: side_restore, unpark's): the device

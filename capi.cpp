@@ -40,6 +40,10 @@
 #define MK_STR2(...) #__VA_ARGS__
 #define MK_STR(...) MK_STR2(__VA_ARGS__)
 
+namespace mkslots {
+int & per(); // (lanes.cu: the tokens per slot that the buffer of this thread's slot call takes)
+}
+
 namespace {
 thread_local std::string g_err; // mk_last_error's text
 
@@ -353,6 +357,12 @@ std::vector<int> vec(const int * p, int n) {
     return n > 0 ? std::vector<int>(p, p + n) : std::vector<int>();
 }
 
+// a slot step's buffer of n tokens per slot, for the engine's check before anything runs
+struct SlotsPer {
+    explicit SlotsPer(int n) { mkslots::per() = n; }
+    ~SlotsPer() { mkslots::per() = INT_MAX; }
+};
+
 // f()'s result; an exception (bad_alloc of a result, a mutex's system_error, ...) becomes `fail` with mk_last_error
 template <class R, class F> R caught(R fail, F f) {
     try {
@@ -497,10 +507,9 @@ int mk_slot_prefill(void * hp, int slot, int budget) {
 }
 
 // one step of the n slots: out[i * per + j] = the j-th token slot i emitted, counts[i] how many (0: its context is full);
-// a slot listed twice fails the call (-1) before anything runs, more than per tokens from one (per under n_draft + 1)
-// after it ran
+// a slot listed twice, or one that could emit more than per tokens, fails the call (-1) before anything runs
 static void slots_out(const std::vector<std::vector<int>> & em, int n, int * out, int per, int * counts) {
-    for (int i = 0; i < n; i++) // (as mk_step: a token dropped here would leave the caller's sequence behind the slot's)
+    for (int i = 0; i < n; i++) // (the engine refuses such a step before it runs, Impl::slots_fit: a last check before the copy)
         if ((int) em[i].size() > per)
             throw std::runtime_error("mk_slots_step: a slot emitted " + std::to_string(em[i].size()) + " tokens, the buffer holds " +
                                      std::to_string(per) + " per slot");
@@ -511,6 +520,7 @@ static void slots_out(const std::vector<std::vector<int>> & em, int n, int * out
 }
 int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int * counts) {
     try {
+        const SlotsPer limit(per);
         slots_out(gpu_engine(hp)->slots_step(vec(slots, n)), n, out, per, counts);
         return 0;
     } catch (...) {
@@ -525,6 +535,7 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts, int * remain) {
     int rem = -1, r = 0;
     try {
+        const SlotsPer limit(per);
         slots_out(gpu_engine(hp)->slots_step_mixed(pslot, budget, vec(slots, n), rem), n, out, per, counts);
     } catch (...) {
         set_err();

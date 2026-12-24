@@ -38,6 +38,7 @@ struct MKEngine { struct Impl {
     void lane_fed(int k) const;
     void lane_ok(int k) const { if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot"); }
     void slots_ok(const std::vector<int> & s) const { for (int k : s) lane_ok(k); }
+    void slots_fit(const std::vector<int> &, int, int) const {} // (tests/test_slot_buffers.py)
     std::vector<int> stepped; // (slots_step's slots)
     int fail = 0;             // (its calls throw)
 };
@@ -250,9 +251,12 @@ class GuardsAtEntry(unittest.TestCase):
 
     def test_slots_step(self):
         self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step(", "I.lane_fed(", "I.lanes_call(")
+        self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step(", "I.slots_fit(slots, -1, 0);", "I.lanes_call(")
 
     def test_slots_step_mixed(self):
         self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step_mixed(", "p_->lane_fed(", "slot_prefill(")
+        self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step_mixed(", "p_->slots_fit(slots, pslot, budget);",
+                   "slot_prefill(")
 
     def test_prefill_images(self):
         head = "int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact,\n"

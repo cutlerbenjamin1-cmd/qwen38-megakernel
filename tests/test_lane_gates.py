@@ -128,7 +128,7 @@ class LaneGates(unittest.TestCase):
 
     def test_lanes_step_sets_them(self):
         body = _cut("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> & ks) {")
-        steps = ["const int nl = (int) ks.size();", "if (nl == 2) tcap = MAXT / 2;", "L.ndraft = top;",
+        steps = ["const int nl = (int) ks.size();", "const int tcap = lanes_tcap(nl);", "L.ndraft = top;",
                  "lanes_gates(L, nl, top);", "if (L.gate_chain == 2 && L.spec_smp)", "cudaLaunchCooperativeKernel("]
         at = [body.find(s) for s in steps]
         for s, i in zip(steps, at):

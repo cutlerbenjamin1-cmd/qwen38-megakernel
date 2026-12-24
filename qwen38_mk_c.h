@@ -173,13 +173,14 @@ int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, floa
 /* feeds up to budget prompt tokens: how many remain (0: ready; -1: error; -2: mk_cancel stopped it) */
 int mk_slot_prefill(void * hp, int slot, int budget);
 /* one step of the n slots: out[i * per + j] the j-th token slot i emitted, counts[i] how many (0: its context is full).
- * per: at least 1 + the n_draft the engine was loaded with, the most a slot emits in a step. A slot that emits more than
- * per fails the call (-1) after the step: the slots are past those tokens, which mk_slot_sequence still gives */
+ * per: when one of these slots could emit more tokens than that in this step, the call is refused (-1) before anything
+ * runs. Nothing has changed then: call again with a larger buffer. 1 + the n_draft the engine was loaded with is always
+ * enough */
 int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int * counts);
 /* slot pslot's next budget prompt tokens, then mk_slots_step; *remain the prompt tokens left, also when the step after
  * the chunk failed (-1: the chunk was refused or failed, or mk_cancel stopped it, which returns -1 here, not -2, and may
  * leave a part of it fed: mk_slot_sequence's length says how much). pslot may be among the slots: it steps once its
- * prompt is fed (counts 0 while *remain > 0) */
+ * prompt is fed (counts 0 while *remain > 0). A per too small for the step is refused before the chunk is fed */
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts,
                         int * remain);
 /* the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (long: 32 bits on Windows) */

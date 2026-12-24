@@ -1634,6 +1634,37 @@ int MKEngine::step(std::vector<int> & out) {
     return c.n_out;
 }
 
+int MKEngine::Impl::solo_T(const Ctl & c, int drafts, bool mtp, int made, float temp) const {
+    // verify the previous launch's drafts, minus any that would put this launch's rows across an
+    // attention-partition boundary (once per ATT_BUCKET positions; keeps greedy output depth-independent)
+    // T >= 6 runs as one MAXT-row pass (padding rows): the whole n + 1 .. n + MAXT must lie in one partition, else at most 5
+    int T = att_cap_T(c.n, 1 + drafts);
+#if MK_MAXD > 8
+    if (T > MAXT && pol.tier > 0.f && mtp) { // the deep pass only when MTP drafts MAXT.. are worth it (Policy::tier)
+        float cp = 1.f, e = 0.f;
+        if (c.dsmp && temp > 0.f) {
+            // sampled drafts, sampled verify: dconf[k >= MAXT] (pass k is fed draft k) and the draft count follow
+            // draft MAXT's own value, and verifying drafts MAXT.. by them biases the output (as chain=2's drop gates:
+            // launch). Only what was fixed before draft MAXT was drawn: dconf[0 .. MAXT - 1], the last repeated up to
+            // the drafting launch's depth
+            for (int k = 0; k < MAXT; k++) cp *= c.dconf[k];
+            for (int k = MAXT - 1; k < made; k++, cp *= c.dconf[MAXT - 1]) e += cp;
+        } else {
+            for (int k = 0; k < T - 1; k++) {
+                cp *= c.dconf[k];
+                if (k >= MAXT - 1) e += cp;
+            }
+        }
+        if (!(e >= pol.tier)) T = MAXT; // (a NaN draft confidence: no deep pass)
+    }
+#else
+    (void) mtp, (void) made, (void) temp;
+#endif
+    if (T > MAXT && att_cap_T(c.n, MAXD) < MAXD) T = MAXT; // (the deep pass: n + 1 .. n + MAXD in one partition)
+    if (T > 5 && att_cap_T(c.n, MAXT) < MAXT) T = 5;
+    return T;
+}
+
 // MKEngine::step's body on the live sequence; returns the launch's T
 int MKEngine::Impl::step_live(std::vector<int> & out) {
     Ctl & c = hctl;
@@ -1649,34 +1680,10 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     if (seq.size() != (size_t) c.n + 1 || c.dn_c > c.n)
         throw std::runtime_error("step: the sequence does not end where the device decodes next (a truncate, rewind, reset "
                                  "or cancelled prefill since the last prefill or step): prefill first");
-    // verify the previous launch's drafts, minus any that would put this launch's rows across an
-    // attention-partition boundary (once per ATT_BUCKET positions; keeps greedy output depth-independent)
-    // T >= 6 runs as one MAXT-row pass (padding rows): the whole n + 1 .. n + MAXT must lie in one partition, else at most 5
-    // (lookup drafts, cp_plan, replace them when there are any)
+    // (lookup drafts, cp_plan, replace the previous launch's when there are any)
     int lkd[MAXD];
     const CopyPlan lk = cp_plan(c.n, lkd);
-    int T = att_cap_T(c.n, 1 + (lk.k > 0 ? lk.k : nd_avail));
-#if MK_MAXD > 8
-    if (T > MAXT && pol.tier > 0.f && lk.k == 0) { // the deep pass only when MTP drafts MAXT.. are worth it (Policy::tier)
-        float cp = 1.f, e = 0.f;
-        if (c.dsmp && smp_temp > 0.f) {
-            // sampled drafts, sampled verify: dconf[k >= MAXT] (pass k is fed draft k) and the draft count follow
-            // draft MAXT's own value, and verifying drafts MAXT.. by them biases the output (as chain=2's drop gates:
-            // launch). Only what was fixed before draft MAXT was drawn: dconf[0 .. MAXT - 1], the last repeated up to
-            // the drafting launch's depth
-            for (int k = 0; k < MAXT; k++) cp *= c.dconf[k];
-            for (int k = MAXT - 1; k < ndraft; k++, cp *= c.dconf[MAXT - 1]) e += cp;
-        } else {
-            for (int k = 0; k < T - 1; k++) {
-                cp *= c.dconf[k];
-                if (k >= MAXT - 1) e += cp;
-            }
-        }
-        if (!(e >= pol.tier)) T = MAXT; // (a NaN draft confidence: no deep pass)
-    }
-#endif
-    if (T > MAXT && att_cap_T(c.n, MAXD) < MAXD) T = MAXT; // (the deep pass: n + 1 .. n + MAXD in one partition)
-    if (T > 5 && att_cap_T(c.n, MAXT) < MAXT) T = 5;
+    const int T = solo_T(c, lk.k > 0 ? lk.k : nd_avail, lk.k == 0, ndraft, smp_temp);
     // Draft depth (an upper bound: the on-device gate may stop drafting earlier), by Policy::depth (default 1: the
     // full depth). Depth 0: after a cycle that rejected a draft, draft one token less (but at least 3), since a deeper
     // draft is then unlikely to be accepted; the full depth again after a fully accepted cycle.
