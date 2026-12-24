@@ -489,6 +489,10 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   new conversation takes an empty slot before it evicts another one, however long the system prompt and tools they
   share. A conversation whose client changed its earlier history (a tool result cleared, a block moved) keeps its slot
   too, though it may start over there: the prompt still holds the slot's last message and a reply to it.
+  When every free slot holds another conversation, the one that is cheapest to lose makes room: the tokens it would have
+  to read again, times 60 / (60 + the seconds since its last reply). After a minute a conversation counts half, after ten
+  an eleventh: one five times as long as another that finished a minute ago outlasts it for up to nine minutes of waiting.
+  A slot that is busy is never taken, so a conversation that waits is evicted when requests fill every other slot.
   While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
   (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
   while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`: tokens per call). When

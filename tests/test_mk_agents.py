@@ -736,6 +736,98 @@ class AgentsTests(unittest.TestCase):
                         m += [(ASSISTANT, b(400 + 10 * r + 5 * k, 50)), (USER, b(440 + 10 * r + 5 * k, 50))]
                         self.assertEqual(turn(_prompt(*m)), (at, last // 32 * 32), (name, n, r, k))
 
+    def idle_slots(self, n, *convs):
+        """n slots and a clock the test sets: (turn, now, slots), each (messages, seconds) of convs run in turn and idle
+        that long now"""
+        turn, now = self.slots_of_chats(n), [1000.0]
+        turn.sched.clock = lambda: now[0]
+        end, slots = 1000.0 + max((s for _, s in convs), default=0), []
+        for msgs, idle in convs:
+            now[0] = end - idle
+            slots.append(turn(_prompt(*msgs))[0])
+        self.assertEqual(sorted(slots), list(range(len(convs))))
+        now[0] = end
+        return turn, now, slots
+
+    def chat_of(self, k, n):
+        """a first request of its own under the shared system prompt: n tokens beside that prompt"""
+        return [(SYSTEM, self.body(0, 600)), (USER, list(range(5000 + 5000 * k, 5000 + 5000 * k + n)))]
+
+    def test_a_long_conversation_that_waits_outlasts_finished_short_ones(self) -> None:
+        """an agent's main conversation waits minutes for its subagents: a new one takes the slot of a finished one, a
+        minute old, not the main conversation's"""
+        for idle in (60, 300, 420):  # (4.6 times as long, it lasts until 60 + its seconds are 4.6 times 60 + 60)
+            main = self.chat_of(1, 5000)
+            turn, now, (own, done) = self.idle_slots(2, (main, idle), (self.chat_of(3, 600), 60))
+            self.assertEqual(turn(_prompt(*self.chat_of(4, 600))), (done, 0), idle)
+            now[0] += 60
+            self.assertEqual(turn(_prompt(*self.chat_of(5, 600))), (done, 0), idle)
+            last = len(_prompt(*main)) - 1
+            main += [(ASSISTANT, [7] * 40), (USER, [8] * 40)]
+            self.assertEqual(turn(_prompt(*main)), (own, last // 32 * 32), idle)
+
+    def test_a_long_conversation_nobody_continues_makes_room_in_the_end(self) -> None:
+        """two short conversations in use beside it: the one of them that is due does not evict the other"""
+        dead, a = self.chat_of(1, 5000), self.chat_of(3, 600)
+        turn, now, (old, slot) = self.idle_slots(2, (dead, 3600), (a, 5))
+        self.assertEqual(turn(_prompt(*self.chat_of(4, 600))), (old, 0))
+        now[0] += 5
+        last = len(_prompt(*a)) - 1
+        self.assertEqual(turn(_prompt(*a, (ASSISTANT, [7] * 40), (USER, [8] * 40))), (slot, last // 32 * 32))
+
+    def test_of_conversations_idle_equally_long_the_shorter_makes_room(self) -> None:
+        for idle in (0, 60, 7200):
+            for sizes in ((900, 400, 700), (400, 900, 700)):
+                turn, _, slots = self.idle_slots(3, *((self.chat_of(k + 1, n), idle) for k, n in enumerate(sizes)))
+                self.assertEqual(turn(_prompt(*self.chat_of(5, 300))), (slots[sizes.index(400)], 0), (idle, sizes))
+
+    def test_idle_time_counts_only_when_a_conversation_has_to_go(self) -> None:
+        """a prompt that could resume at a checkpoint of a conversation idle for hours: an empty slot and the prompt's own
+        go before it. Without either, what it saves counts beside what is lost"""
+        b = self.body
+        head = [(SYSTEM, b(0, 600)), (USER, b(10, 1000))]  # (a request of its own: a checkpoint at its end)
+        cut = (len(_prompt(*head)) - 1) // 32 * 32
+        parent = head + [(ASSISTANT, b(30, 60)), (USER, b(40, 2500))]
+        fork = head + [(ASSISTANT, b(30, 60)), (USER, b(80, 300))]
+        turn, now, (at,) = self.idle_slots(2, (head, 0))
+        self.assertEqual(turn(_prompt(*parent)), (at, cut))
+        now[0] += 7200
+        self.assertEqual(turn(_prompt(*fork)), (1 - at, 0))  # (an empty slot)
+        # the prompt's own slot, its history edited before its checkpoints
+        own = head + [(ASSISTANT, b(100, 60)), (USER, b(110, 500)), (ASSISTANT, b(120, 60)), (USER, b(130, 60))]
+        turn, now, (at,) = self.idle_slots(2, (own[:4], 0))
+        self.assertEqual(turn(_prompt(*own))[0], at)
+        self.assertEqual(turn(_prompt(*head)), (1 - at, 0))
+        self.assertEqual(turn(_prompt(*parent)), (1 - at, cut))
+        now[0] += 7200
+        edited = own[:3] + [(USER, [7])] + own[4:] + [(ASSISTANT, b(140, 60)), (USER, b(150, 60))]
+        self.assertEqual(turn(_prompt(*edited)), (at, 0))
+        # neither: 1,600 tokens saved for 2,600 lost, or none for 900
+        for idle, want in ((0, "short"), (7200, "parent")):
+            turn, now, (at,) = self.idle_slots(2, (head, 0))
+            self.assertEqual(turn(_prompt(*parent)), (at, cut))
+            self.assertEqual(turn(_prompt(*self.chat_of(5, 300))), (1 - at, 0))
+            now[0] += idle
+            self.assertEqual(turn(_prompt(*fork)), (at, cut) if want == "parent" else (1 - at, 0), idle)
+
+    def test_idle_time_starts_when_a_reply_or_an_abandoned_prompt_ends(self) -> None:
+        with unittest.mock.patch.dict("os.environ", {"MK_PF_SOLO": "320"}):
+            eng = _CkSlotEngine(delay=0.0, prefill_delay=0.02)
+            srv = _slot_server(self.mk, eng, n=1)
+        sched, now = srv.sched, [10.0]
+        sched.clock = lambda: now[0]
+        for left, at in ((False, 20.0), (True, 30.0)):
+            job = sched.submit(list(range(1000, 3000)) if left else [5] * 40, (0.0, 1.0, 32, 0.0, 1), 4)
+            t0 = time.time()
+            while job.state == "queued":
+                self.assertLess(time.time() - t0, 10)
+                time.sleep(0.001)
+            now[0] = at  # (its prompt is being fed)
+            if left:
+                job.close()
+            self.idle(srv)
+            self.assertEqual(sched.since, [at])
+
     def test_without_the_assistant_tokens_the_slot_choice_goes_by_reuse_alone(self) -> None:
         """a vocabulary or template without <|im_start|>assistant: an edited conversation is taken for another one, and the
         shortest makes room"""
