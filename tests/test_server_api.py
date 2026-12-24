@@ -290,6 +290,7 @@ class ToolCallParserTests(unittest.TestCase):
                  ("si", "[1]", "[1]"), ("si", " 42", " 42"), ("si", "42 ", "42 "), ("si", "42\n", "42\n"),
                  ("si", '"42"', '"42"'), ("si", "", ""), ("e", "1", "1"),
                  ("i", "7", 7), ("i", " 7", 7), ("i", "x", "x"), ("i", "NaN", "NaN"), ("i", "-Infinity", "-Infinity"),
+                 ("i", "1e400", "1e400"), ("any", "-1E999", "-1E999"), ("any", "[1, 2e308]", "[1, 2e308]"), ("any", "1e300", 1e300),
                  ("any", "12", 12), ("any", "true", True), ("any", "null", None), ("any", '{"a": [1]}', {"a": [1]}),
                  ("any", "text", "text"), ("any", '"q"', '"q"'), ("any", " 12", " 12"), ("any", "-Infinity", "-Infinity"),
                  ("zz", "5", 5), ("zz", "five", "five"), ("pt", '{"x": 1}', {"x": 1})]

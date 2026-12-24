@@ -698,7 +698,7 @@ Tool calls are parsed as the model writes them:
   without a schema, or one llama.cpp cannot read: any type): only a string, the text (an `Optional[str]` value `1234`
   stays `"1234"`); no string, JSON (the text when it is not JSON); a string or others, JSON only when the whole value
   is one of the others (an object, an array, a number, `true` / `false`, `null`; so `null` becomes null where the
-  schema allows it), else the text. `NaN` and `Infinity` are not JSON: text.
+  schema allows it), else the text. `NaN`, `Infinity` and a number past a float's range (`1e400`) are not JSON: text.
 - Streams send each call as it is generated, as OpenAI and llama-server do: a `delta.tool_calls` entry with `index`,
   `id`, `type` and `function.name` (`arguments` "") once the function name is complete, then entries with `index` and
   pieces of `function.arguments`. A string value goes out as it is generated (JSON-escaped), other values whole at

@@ -338,6 +338,14 @@ def _no_constant(name):
     raise ValueError(f"{name} is not JSON")  # (json.loads takes NaN and Infinity; JSON, and llama.cpp, do not)
 
 
+def _finite(text):
+    """a JSON number's value; one past a float's range (1e400: inf to float()) would be written back as Infinity"""
+    v = float(text)
+    if math.isinf(v):
+        raise ValueError(f"{text[:40]} is past a float's range")
+    return v
+
+
 class ToolCallParser:
     """Qwen's tool calls in the generated text (from its first <tool_call>), parsed as the text arrives. `calls`: the
     complete calls in OpenAI's shape. With events, feed() also returns each call as it is generated: ("start", index,
@@ -512,8 +520,8 @@ class ToolCallParser:
         """(True, the value) when text is JSON (strict: of one of the types `strict`, with no whitespace around it, as
         llama.cpp tries a value that may be a string), else (False, None)"""
         try:
-            v = json_loads(text, parse_constant=_no_constant)
-        except ValueError:  # (not JSON, an integer past the digit limit, nested past JSON_DEPTH)
+            v = json_loads(text, parse_constant=_no_constant, parse_float=_finite)
+        except ValueError:  # (not JSON, a number past the digit limit or a float's range, nested past JSON_DEPTH)
             return False, None
         if strict:  # (a number is one for an integer type too, as llama.cpp's json_number; a JSON string is not tried)
             got = _value_types(v)
