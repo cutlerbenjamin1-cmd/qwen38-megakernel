@@ -399,7 +399,12 @@ void MKEngine::Impl::emb_reserve() {
     if (emb_host) CK(mk_host_free(emb_host));
     emb_host = nullptr;
     emb_cap = 0;
-    CK(mk_host_alloc(reinterpret_cast<void **>(&emb_host), floats * sizeof(float), cudaHostAllocMapped));
+    // (none left refuses the image prompt, before anything of the sequence changes; a CUDA error would reset the sequence)
+    if (mk_host_alloc(reinterpret_cast<void **>(&emb_host), floats * sizeof(float), cudaHostAllocMapped) != cudaSuccess) {
+        cudaGetLastError();
+        emb_host = nullptr;
+        throw std::runtime_error("no page-locked host memory for the image rows (" + std::to_string((floats * sizeof(float)) >> 20) + " MiB)");
+    }
     emb_cap = floats;
     float * dev = nullptr;
     CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev), emb_host, 0));
