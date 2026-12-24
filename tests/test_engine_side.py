@@ -149,6 +149,55 @@ class SideConversationTests(base._HttpCase):
         self.assertEqual([o[0] for o in eng.ops], ["park", "side_begin", "side_end"], log)
         self.assertIn("its own conversation was not parked (no room in the host store)", log)
 
+    def test_a_side_conversation_makes_room_within_what_the_host_gave_the_store(self) -> None:
+        """the store holds less than --park-mib (the host had no more page-locked memory) and is full of side
+        conversations: the oldest goes for the next one"""
+        eng = _SideEngine(["a", "b"])
+        srv, http_ = self.serve_store(eng, park_mib=4)
+
+        def run():
+            self.chat(http_, [{"role": "user", "content": self.LONG[:200]}])
+            eng.budget = 1000000
+            n = (eng.budget - eng.STATE - eng.PT * len(eng.seq) - 10000) // (2 * eng.PT)
+            for pid in (101, 102):  # (beside the copies of the live conversation under 10,000 bytes stay free)
+                eng.entries[pid] = ([5] * n, n, [], n * eng.PT)
+                srv.parked[pid] = self.mk.Parked(pid, [5] * n, [], n, [], -1, n * eng.PT, side=True)
+            self.chat(http_, [{"role": "user", "content": "a title please"}], max_tokens=4)
+        log = self.quiet(run)
+        self.assertEqual([o[0] for o in eng.ops], ["side_begin", "drop", "park", "side_end_park"], log)
+        self.assertEqual((eng.ops[1], sorted(srv.parked)), (("drop", 101), [1, 102]), log)
+
+    def test_room_for_a_side_conversation_that_is_continued(self) -> None:
+        """what the engine asks for before it restores one (MKEngine::side_unpark): the kept rows under all of it, its
+        reply's too, which the continuing prompt may not repeat (thinking), two chunks more, and a checkpoint, beside the
+        chunk side_begin took. A conversation parked earlier makes that room"""
+        CHUNK, ROWS = 32000, 8
+
+        class Engine(_SideEngine):
+            store_live, store_chunk = False, CHUNK
+
+            def store_info(self):
+                d = base._StoreEngine.store_info(self)
+                d["used"] += CHUNK * (self.kept is not None)
+                return d
+
+            def side_unpark(self, pid):
+                rows = min(len(self.kept[0]), -(-(len(self.entries[pid][0]) + 16) // ROWS) * ROWS)
+                info = self.store_info()
+                return self.PT * rows + 2 * CHUNK + self.CK <= info["budget"] - info["used"] and super().side_unpark(pid)
+        eng = Engine(["a", "b"])
+        srv, _ = self.serve_store(eng, park_mib=4)
+        srv.rid, srv.cache_s, srv.cache_pre = 1, 0.0, ""
+        eng.budget = 2000000
+        for pid, n in ((101, 1500), (102, 300)):
+            eng.entries[pid] = ([5] * n, n, [50], n * eng.PT)
+            srv.parked[pid] = self.mk.Parked(pid, [5] * n, [50], n, [], 50, n * eng.PT, side=True)
+        eng.seq, eng.dn_c, eng.cks = [6] * 1000, 1000, [900]
+        with base.mock.patch.object(self.mk, "SIDE_ROWS", ROWS):
+            log = self.quiet(lambda: srv.side_start(eng.seq, 100, 8, resume=srv.parked[102]))  # (200,000 bytes free)
+        self.assertEqual([o[:2] for o in eng.ops], [("drop", 101), ("side_begin", 1000), ("side_unpark", 102)], log)
+        self.assertNotIn("no room", log)
+
     def test_parking_off_side_requests_off_or_an_old_library_give_the_previous_behaviour(self) -> None:
         for side_max, park_mib, cls, want in ((200, 0, _SideEngine, ["side_begin", "side_end"]),
                                               (0, 2, _SideEngine, []),

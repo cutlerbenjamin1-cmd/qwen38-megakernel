@@ -202,8 +202,9 @@ class CacheMixin:
                     continue
                 need = eng.park_need(min(a.park_cks, 1))
                 if need > budget:
-                    log(f"#{self.rid} not parked: the cached {len(seq):,} tok need {mib(need)} of host memory "
-                        f"(--park-mib {a.park_mib:,})")
+                    most = (f"--park-mib {a.park_mib:,}" if budget >= a.park_mib << 20 else
+                            f"the store holds {mib(budget)} of --park-mib {a.park_mib:,}: the host had no more page-locked memory")
+                    log(f"#{self.rid} not parked: the cached {len(seq):,} tok need {mib(need)} of host memory ({most})")
                 elif side_only:
                     log(f"#{self.rid} not parked: the cached {len(seq):,} tok ({mib(need)}) have low priority ({low}) and "
                         f"do not fit in the host store without evicting a conversation of normal priority")
@@ -263,9 +264,13 @@ class CacheMixin:
         live = state + rings if getattr(eng, "store_live", True) else 0
         self.side_n = n + 1  # (the sequence after its prefill)
         self.side_rows = self.side_reach(n + (min(max_tokens, SIDE_REPLY_ROOM) if max_tokens > 0 else SIDE_REPLY_ROOM))
+        slack = 0
+        if resume is not None:  # (side_unpark: the rows of its whole conversation, which can be longer than the prompt
+            # that continues it, and two chunks more than it copies, beside the one side_begin takes)
+            self.side_rows = max(self.side_rows, self.side_reach(len(resume.seq)))
+            slack = 3 * getattr(eng, "store_chunk", 0)
         for _ in range(2):  # (again when the engine finds less page-locked memory than the budget: store_limit)
-            self.make_room(live + pt * min(len(seq), self.side_rows) + ck, self.store_limit(self.store_mib << 20),
-                           keep=resume.id if resume else None, partly=True)
+            self.side_room(live + pt * min(len(seq), self.side_rows) + ck + slack, keep=resume.id if resume else None)
             if eng.side_begin():
                 break
         else:
@@ -286,6 +291,17 @@ class CacheMixin:
             self.count(side_resumed=1)
             self.cache_pre += f"its parked conversation ({len(resume.seq):,} tok) restored in {info['last_ms']:.0f} ms; "
 
+    def side_room(self, need, keep=None):
+        """has the store hold `need` free bytes for a side request (evicting for them: make_room; an estimate), allocated
+        now: where the host has less page-locked memory than the budget, room is made within what it gave, before a copy
+        fails and the kept sequence is lost"""
+        for _ in range(2):
+            limit = self.store_limit(self.store_mib << 20)
+            self.make_room(need, limit, keep=keep, partly=True)
+            self.eng.store_reserve(need)
+            if self.store_limit(self.store_mib << 20) >= limit:
+                break
+
     @staticmethod
     def side_reach(n):
         """the kept sequence's rows a side request of n positions has copied out: its launches write up to 2 x 16 rows past
@@ -300,7 +316,7 @@ class CacheMixin:
             kept, rows = self.side[0], self.side_reach(self.side_n + SIDE_REPLY_ROOM)
             more = min(kept, rows) - min(kept, self.side_rows)
             if more > 0:
-                self.make_room(eng.kv_sizes()[0] * more, self.store_limit(self.store_mib << 20), partly=True)
+                self.side_room(eng.kv_sizes()[0] * more)
             self.side_rows = rows
         out = eng.step()
         self.side_n += len(out)
@@ -324,7 +340,8 @@ class CacheMixin:
                     own = (list(eng.sequence()), sorted(eng.checkpoints())[-SIDE_PARK_CKS:], eng.committed(), self.img_spans,
                            self.live_gen, eng.park_need(SIDE_PARK_CKS))
                     # (no room: other kinds of parked conversations are not evicted for it)
-                    room = own[5] <= a.park_mib << 20 and self.make_room(own[5], a.park_mib << 20, side_only=True)
+                    budget = self.store_limit(a.park_mib << 20)
+                    room = own[5] <= budget and self.make_room(own[5], budget, side_only=True)
                 if own is not None and room:
                     ok, pid = eng.side_end_park(SIDE_PARK_CKS)
                 else:
