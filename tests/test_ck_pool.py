@@ -318,6 +318,13 @@ class CkPool(unittest.TestCase):
         got, _ = self.positions([3000, 2100, 1100, 2024, 2100], exact=3000, n0=1000, hend=5000, cap=1024)
         self.assertEqual(got, [1096, 2024, 2088, 3000])
 
+    def test_positions_hold_exact_when_cks_does_not_list_it(self):
+        # (ck_exact alone keeps the prompt's end from being saved, so it must be saved itself)
+        self.pool(4, have=(2500,))
+        for cks, exact, want in (([1024, 2048], 1500, [1024, 1500, 2048]), ([], 1500, [1500]), ([1500], 1500, [1500]), ([], 4000, [4000]),
+                                 ([1024], 4001, [1024]), ([1024], 0, [1024]), ([1024], -1, [1024]), ([1024], 2500, [1024])):
+            self.assertEqual(self.positions(cks, exact=exact, n0=0, hend=4000)[0], want, (cks, exact))
+
     def test_positions_outside_the_part_or_on_a_checkpoint_are_left_out(self):
         self.pool(4, have=(2024,))
         got, _ = self.positions([1000, 900, 2030, 5001, 1010], n0=1000, hend=5000)

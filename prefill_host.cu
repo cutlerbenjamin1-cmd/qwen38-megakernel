@@ -849,6 +849,7 @@ std::vector<int> MKEngine::Impl::ck_positions(const std::vector<int> & cks, int 
     std::vector<int> v, pv;
     for (int P : cks)
         if ((P = at(P)) >= 0) v.push_back(P);
+    if (at(exact) >= 0) v.push_back(exact); // (listed in cks or not: its prefill makes no checkpoint at the prompt's end)
     for (int P : pins)
         if ((P = at(P)) >= 0) v.push_back(P), pv.push_back(P);
     std::sort(v.begin(), v.end());

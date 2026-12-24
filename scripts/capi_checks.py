@@ -29,7 +29,7 @@ import time
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_step",
-         "api_guards", "cancel", "api", "slots_own")
+         "api_guards", "cancel", "ck_exact", "api", "slots_own")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -344,6 +344,15 @@ def case_slots_dup(L):
     ok &= check(L.mk_slots_step(h, sa, 2, out, 16, cnt) == -1 and "not fully prefilled" in err(L),
                 "step [0, 1] after slot 0's abandoned prompt: refused", L)
     ok &= check(begin(L, h, 0, toks, n) and slot_steps(L, h, [0, 1], 2), "slot 0: begin + prefill, then 2 batched steps", L)
+    # a prompt past the slot's context, or one with bad sampling values, is refused before anything of the slot changes: the
+    # first token of its last prompt is still to come
+    long = (ctypes.c_int * 4096)(*([toks[0]] * 4096))
+    ok &= check(begin(L, h, 2, toks, n) and begin(L, h, 3, toks, n), "slots 2, 3: begin + prefill", L)
+    ok &= check(L.mk_slot_begin2(h, 2, long, 4096, 0.0, 1.0, 20, 0.0, 1, 0, 0) == -1 and "exceeds the slot's context" in err(L),
+                "slot 2: a prompt of 4096 tokens: refused", L)
+    ok &= check(L.mk_slot_begin2(h, 2, toks, n, 0.5, 1.0, 0, 0.0, 1, 0, 0) == -1 and "top_k" in err(L), "slot 2: top_k 0: refused", L)
+    got = [slot_ids(L, h, s, 16) for s in (2, 3)]
+    ok &= check(got[0] is not None and got[0] == got[1], f"slots 2 and 3: the same 16 greedy ids after it ({got[0]} / {got[1]})", L)
     # the slots (4 x 4096 positions) read the engine's RoPE table (8192): an image on the engine's own sequence would
     # rewrite it under them, so it is refused before anything changes; the own sequence prefills as before
     rows = (ctypes.c_float * (4 * L.mk_n_embd()))()
@@ -1453,6 +1462,36 @@ def case_cancel(L):
     ok &= check(left == 0, "slot 0: the rest fed on", L)
     got = [slot_ids(L, h, s, 64) for s in (0, 1)]
     ok &= check(got[0] is not None and got[0] == got[1], "slot 0 after the stop and slot 1 fed whole: the same 64 greedy ids", L)
+    L.mk_free(h)
+    return ok
+
+
+def case_ck_exact(L):
+    """mk_prefill_cks saves its ck_exact, also when cks does not list it (without MK_EXACT, which moves it onto the scan
+    grid): the server's generation-prompt checkpoint with --ck-msgs 0, and a side request's with images. The prompt's end
+    gets none then; the rest fed again from there decodes."""
+    os.environ.pop("MK_EXACT", None)
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    h = new(L)
+    if not check(bool(h), "engine", L):
+        return False
+    text = reuse_text(150)
+    buf = (ctypes.c_int * (len(text) + 16))()
+    n = L.mk_tokenize(h, text, len(text), buf, len(text) + 16)
+    ok = check(n >= 2600, f"the text has {n} >= 2600 tokens", L)
+    n = 2600
+    a = (ctypes.c_int * 64)()
+    for cks, want in (((1024, 2048), [1024, 1500, 2048]), ((), [1500]), ((1500, 2048), [1500, 2048])):
+        L.mk_reset(h)
+        r = L.mk_prefill_cks(h, buf, n, (ctypes.c_int * max(1, len(cks)))(*cks), len(cks), 1500)
+        got = list(a[:max(0, L.mk_checkpoints(h, a, 64))])
+        ok &= check(r >= 0 and got == want, f"cks {list(cks)}, ck_exact 1500: checkpoints {got} ({want} expected)", L)
+        ok &= check(L.mk_rewind_to(h, 1500) == 0, "back to 1500", L)
+        rest = (ctypes.c_int * (n - 1500))(*buf[1500:n])
+        ok &= check(L.mk_prefill(h, rest, n - 1500) >= 0 and main_steps(L, h, 3), "the rest again from there, then 3 steps", L)
     L.mk_free(h)
     return ok
 

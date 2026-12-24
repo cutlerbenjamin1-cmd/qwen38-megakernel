@@ -865,9 +865,9 @@ struct MKEngine::Impl {
                 int first = 0, const std::vector<Snap> * snaps = nullptr, const int * erow = nullptr);
 
     // Checkpoint positions for a batched part n0 .. hend - 1 (pf_run chunks of hp.cap from n0): the requested P with
-    // n0 < P <= hend, `exact` as it is (saved by a side scan), every other one moved down onto the DeltaNet scan's
-    // 32-token grid from its chunk's start; ascending, without duplicates or existing checkpoints, at most stg_n per
-    // chunk (one less with `exact`, whose side scan may need a staging slot; dropping the earliest).
+    // n0 < P <= hend, and `exact` in cks or not: as it is (saved by a side scan), every other one moved down onto the
+    // DeltaNet scan's 32-token grid from its chunk's start; ascending, without duplicates or existing checkpoints, at most
+    // stg_n per chunk (one less with `exact`, whose side scan may need a staging slot; dropping the earliest).
     // pins: pin requests (pin_req) to save too, dropped only from a chunk that has nothing else left to drop; *vpin marks
     // their positions in the result.
     std::vector<int> ck_positions(const std::vector<int> & cks, int exact, int n0, int hend, const std::vector<int> & pins = {},
