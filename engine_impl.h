@@ -259,6 +259,10 @@ struct MKEngine::Impl {
     // Allocated at construction: cudaHostAlloc of 0.17 GB takes 0.1-0.5 s under WSL2, which would otherwise land
     // in the first prompt's time. A pinned slot that fails to allocate ends the pool there (the first: one device slot).
     void ck_alloc();
+    // the first slot's pinned block, ahead of ck_alloc, which takes it. false: there is no pinned memory for it, so that
+    // slot will be in device memory (the KV fit check counts it)
+    void * ck_first = nullptr;
+    bool ck_pin_first();
     void ck_free();
     // end-save snapshot plan over the prefill scratch buffers (after pf_init; empty when they are too small) and
     // the staging slots in hp.xm

@@ -3,6 +3,14 @@
 
 #include "engine_impl.h"
 
+bool MKEngine::Impl::ck_pin_first() {
+    if (!ck_first && mk_host_alloc(&ck_first, ck_block_bytes(), cudaHostAllocMapped) != cudaSuccess) {
+        cudaGetLastError();
+        ck_first = nullptr;
+    }
+    return ck_first != nullptr;
+}
+
 void MKEngine::Impl::ck_alloc() {
     bool ck_dev = mkenv::env_int("MK_CK_DEVICE", 0) != 0;
     const bool ck_dev_env = ck_dev; // (MK_CK_DEVICE: ck_dev also turns on below when there is no pinned host memory)
@@ -11,7 +19,10 @@ void MKEngine::Impl::ck_alloc() {
     const size_t nf = CK_NS + CK_NC + CK_NH;
     for (int i = 0; i < (ck_dev ? 1 : nslots); i++) {
         CkSlot s;
-        if (!ck_dev && mk_host_alloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
+        if (!ck_dev && i == 0 && ck_first) {
+            s.mem = ck_first;
+            ck_first = nullptr;
+        } else if (!ck_dev && mk_host_alloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
             cudaGetLastError();
             s.mem = nullptr;
             if (i > 0) {

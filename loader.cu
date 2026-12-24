@@ -1452,7 +1452,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                                      : (size_t) kv_slots * NKV * HD * 4) + 32 * sizeof(float2);
             fit_b = (q8 ? vbytes[0] + vbytes[1] + (size_t) 2 * rows * (HD / 32) * 2 + 64 : rows * HD * 4 + 32) + ring_b;
             const bool ex = mkenv::env_int("MK_EXACT", exact) != 0;
-            const bool ckd = mkenv::env_int("MK_CK_DEVICE", 0) != 0;
+            const bool ckd = mkenv::env_int("MK_CK_DEVICE", 0) != 0 || !ck_pin_first(); // (ck_alloc's device slot)
             // what is allocated after the cache with a prefill chunk of c tokens
             const auto post_at = [&](int c) {
                 return pf_scratch_bytes(c, ex) + (ckd ? ck_block_bytes() + 16 : 0) + LOGITS_BYTES + 16;
