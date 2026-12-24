@@ -316,7 +316,8 @@ struct MKEngine::Impl {
     void pin_set(int si, unsigned t);
     // Slots for checkpoints at the new positions `want` (ascending): free ones, else evicting by coverage. While
     // there are more checkpoints (existing + new) than slots, one is dropped (not `keep`; the slot of a restore whose
-    // copies may still run only if nothing else is left). With nr = min(4, slots / 2), the last E / (slots - nr + 1)
+    // copies are still to run only if nothing else but the last new one is left: a save into it waits for them,
+    // stg_flush and ring_snap_begin; that last one only if nothing else at all is). With nr = min(4, slots / 2), the last E / (slots - nr + 1)
     // positions are the recent part: there the one dropped leaves the smallest gap relative to its distance from the
     // end E, (next - prev) / (E - prev), so they stay dense near the end. Before it the one dropped leaves the smallest
     // gap, next - prev, so those stay evenly spaced. The older part gives one up while it holds more than slots - nr

@@ -713,7 +713,8 @@ class PrefillCancel(unittest.TestCase):
         rng = random.Random(9)
         for name, images in self.IMAGES.items():
             for trial in range(6):
-                self.open(nck=rng.choice((1, 2, 4, 8)), rings=trial % 2)
+                nck = rng.choice((1, 2, 4, 8))
+                self.open(nck=nck, rings=trial % 2)
                 images = [i for i in images if i[0] < 600]
                 first = Prompt.make(rng, 700, images)
                 # the conversation's next turn (its history up to `keep`), stopped, then a prompt that shares some of it
@@ -735,7 +736,8 @@ class PrefillCancel(unittest.TestCase):
                     got = (self.feed(q, ck, cks=[ck + 200]), self.state())
                     twin = self.other()
                     self.assertEqual(got, twin.fresh(q), (name, trial, share, ck))
-                    self.assertEqual(self.L.mkt_rewind(ck) if ck else self.L.mkt_reset() or 1, 1)
+                    if nck >= 4 or not ck or ck in self.cks():  # (a smaller pool gives its slot to the new checkpoint)
+                        self.assertEqual(self.L.mkt_rewind(ck) if ck else self.L.mkt_reset() or 1, 1)
 
     def test_pins_and_a_pool_of_one_slot(self):
         self.open(nck=8)
