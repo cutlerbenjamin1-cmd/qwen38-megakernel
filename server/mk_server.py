@@ -417,7 +417,7 @@ def main():
                 httpd.RequestHandlerClass = make_handler(srv)
             except BaseException as e:  # (the server exits: serve_forever returns)
                 box["error"] = e
-                traceback.print_exc()
+                CON.line(traceback.format_exc().rstrip())
                 httpd.shutdown()
 
         threading.Thread(target=load, name="mk-load", daemon=True).start()

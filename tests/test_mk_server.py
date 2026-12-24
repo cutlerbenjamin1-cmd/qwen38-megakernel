@@ -2534,6 +2534,47 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("ValueError: boom", out)
 
 
+class FailingLogTests(_HttpCase):
+    """a log write that fails (a full disk, the reader of a pipe gone, a closed stream) loses its line only"""
+
+    class Broken(io.StringIO):
+        def __init__(self, exc, tty):
+            super().__init__()
+            self.exc, self.tty, self.tries = exc, tty, 0
+
+        def isatty(self):
+            return self.tty
+
+        def write(self, s):
+            self.tries += 1
+            raise self.exc
+
+    def test_requests_are_answered_and_connections_accepted(self) -> None:
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}
+        for exc in (BrokenPipeError(32, "Broken pipe"), OSError(28, "No space left on device"), OSError(22, "Invalid argument"),
+                    ValueError("I/O operation on closed file")):
+            for tty in (False, True):
+                err = self.Broken(exc, tty)
+                srv, http_ = self.serve(_ScriptEngine(["ok"]))
+                with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+                    for _ in range(2):
+                        status, data = http_.post(body)
+                        self.assertEqual((status, json.loads(data)["choices"][0]["message"]["content"]), (200, "ok"), exc)
+                    self.assertTrue(http_.raw(_request({**body, "stream": True}), until=b"0\r\n\r\n").endswith(b"0\r\n\r\n"))
+                    self.assertEqual(http_.post({"messages": 5})[0], 400)
+                    # past MK_MAX_CONNECTIONS, and a connection without a thread: the accept loop logs and goes on
+                    full = types.SimpleNamespace(acquire=lambda blocking: False, release=lambda: None)
+                    slots, http_.httpd.slots = http_.httpd.slots, full
+                    self.assertIn(b" 503 ", http_.raw(b"").split(b"\r\n")[0])  # (answered as it is accepted)
+                    http_.httpd.slots = slots
+                    with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                        with self.assertRaises((ConnectionError, http.client.HTTPException)):
+                            http_.post(body)
+                    self.assertEqual(http_.post(body)[0], 200, exc)
+                self.assertGreater(err.tries, 5)
+                self.assertEqual(srv.counters()["requests_failed"], 0)
+
+
 class ConsoleHttpTests(_HttpCase):
     def _log(self, fn, stream=None):
         err = io.StringIO() if stream is None else stream

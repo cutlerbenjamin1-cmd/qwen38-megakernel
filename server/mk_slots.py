@@ -368,7 +368,7 @@ class SlotScheduler:
                 self.cycle()
             except Exception as e:  # (a fault of the scheduler's own: its requests get it, the next ones are served)
                 log(f"slot scheduler: {e!r}")
-                traceback.print_exc()
+                CON.line(traceback.format_exc().rstrip())
                 for s in list(self.filling):
                     self._fail(s, self.filling.pop(s), e)
                 for s in list(self.active):
