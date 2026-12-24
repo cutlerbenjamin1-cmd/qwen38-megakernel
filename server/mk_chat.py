@@ -695,11 +695,6 @@ SAMPLER_OFF = {"mirostat": _off(0), "typical_p": _off(1, True), "typ_p": _off(1,
 REASONING_FORMATS = ("auto", "deepseek", "deepseek-legacy", "none")
 # the chat_template_kwargs the server hands to the template
 TEMPLATE_KWARGS = ("enable_thinking", "preserve_thinking", "reasoning_effort")
-# /think and /no_think count as a word of their own: at the text's start or after whitespace (src/think, ./no_think or a
-# URL's /think are no switch), only whitespace after them
-SOFT_SWITCH = re.compile(r"((?<!\S)/no_think|(?<!\S)/think|<think>\s*</think>)\s*$")
-
-
 def soft_switch(messages):
     """Qwen3's soft switches as a client sends them (Qwen3.8's template ignores them, so the server applies them): the
     last user message's text, else the leading system / developer message's, ending in /no_think (or an empty
@@ -712,9 +707,15 @@ def soft_switch(messages):
             c = next((p["text"] for p in reversed(c) if isinstance(p, dict) and isinstance(p.get("text"), str)), None)
         return c if isinstance(c, str) else ""
 
-    def switch(s):
-        m = SOFT_SWITCH.search(s)
-        return None if m is None else m.group(1) == "/think"
+    def switch(s):  # (read from its end: a pattern would step through all of a long text)
+        s = s.rstrip()
+        if s.endswith("</think>"):
+            return False if s[:-len("</think>")].rstrip().endswith("<think>") else None
+        # (a word of its own: at the text's start or after whitespace; src/think, ./no_think or a URL's /think is none)
+        for word, on in (("/no_think", False), ("/think", True)):
+            if s.endswith(word) and (len(s) == len(word) or s[-len(word) - 1].isspace()):
+                return on
+        return None
     msgs = [m for m in messages if isinstance(m, dict)]
     if msgs and msgs[-1].get("role") == "assistant" and re.fullmatch(r"\s*<think>\s*</think>\s*", text(msgs[-1])):
         return False

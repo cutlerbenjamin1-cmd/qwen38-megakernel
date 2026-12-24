@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import random
 import re
 import socket
 import sys
@@ -82,7 +83,16 @@ class MegakernelServerParsingTests(unittest.TestCase):
             self.assertIs(self.mk.soft_switch([{"role": "user", "content": text}]), want, text)
         self.assertIsNone(self.mk.soft_switch([{"role": "system", "content": "rules in docs/no_think"},
                                                {"role": "user", "content": "hi"}]))
-
+        # (the rule as a pattern, on random endings)
+        rule = re.compile(r"((?<!\S)/no_think|(?<!\S)/think|<think>\s*</think>)\s*$")
+        rng, bits = random.Random(3), ["/no_think", "/think", "<think>", "</think>", " ", "\n", "\u00a0", "\u2028", "\x1c", "\x85", "x", "/", "<"]
+        for _ in range(30_000):
+            text = "".join(rng.choice(bits) for _ in range(rng.randint(0, 6)))
+            m = rule.search(text)
+            self.assertIs(self.mk.soft_switch([{"role": "user", "content": text}]), None if m is None else m[1] == "/think", repr(text))
+        t0 = time.process_time()
+        self.assertIsNone(self.mk.soft_switch([{"role": "user", "content": "some words of prose. " * 250_000}]))
+        self.assertLess(time.process_time() - t0, 0.05)  # (5M characters: the pattern steps through each)
 
 
 class _FakeEngine:
