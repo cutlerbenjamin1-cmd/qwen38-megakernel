@@ -1101,6 +1101,10 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
 
 int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact,
                       const std::vector<MKImage> & images_in) try {
+    struct ClearCancel { // (MKEngine::cancel is for this call, also when it refuses the prompt)
+        Impl * p;
+        ~ClearCancel() { p->pf_cancel.store(0); }
+    } clear_cancel{p_};
     p_->own_live();
     p_->pf_dirty = false;
     struct PinClear { // (ck_pin's requests are for this call only, whatever happens to it)
@@ -1203,10 +1207,6 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     // Otherwise the rows depend on where their prefill ends, so nothing of this call may count as processed. The
     // checkpoints it saved or evicted are dropped, the last earlier one is restored (KV rows before it were never
     // rewritten; without one: a reset), the draft vocabulary and the image spans go back to their state before the call.
-    struct ClearCancel {
-        Impl * p;
-        ~ClearCancel() { p->pf_cancel.store(0); }
-    } clear_cancel{p_};
     const std::vector<Span> spans0 = p_->spans;
     const size_t dv0 = p_->dv_ids.size();
     const int dvl0 = dv0 ? p_->dv_ids[dv0 - 1] : -1;
@@ -1576,6 +1576,12 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
     if (mk_from > 0)
         p_->pf_run(std::vector<int>(tokens.begin(), tokens.begin() + mk_from), 0, nullptr, first < mk_from ? &sink : nullptr, first,
                    nullptr, erow.empty() ? nullptr : erow.data());
+    if (p_->pf_cancelled) { // (MKEngine::cancel, which pf_run obeys without a sink: the rows below need all of these)
+        p_->pf_cancelled = false;
+        p_->pf_cancel.store(0);
+        reset();
+        throw MKCancelled("score_logits cancelled at " + std::to_string(p_->pf_stop) + "; the sequence is empty");
+    }
     Ctl & c = p_->hctl;
     CK(cudaMemcpy(&c, p_->hb.ctl, sizeof(Ctl), cudaMemcpyDeviceToHost));
     c.dn_c = mk_from;

@@ -1,11 +1,12 @@
-"""A prefill that MKEngine::cancel stops, without a GPU: engine.cu's MKEngine::prefill, rewind_to and reset with the checkpoint
-pool, RoPE, image span and draft vocabulary code they call, cut out of the sources into a small library (a C++ compiler on
+"""A prefill that MKEngine::cancel stops, without a GPU: engine.cu's MKEngine::prefill, score_logits, rewind_to and reset with
+the checkpoint pool, RoPE, image span and draft vocabulary code they call, cut out of the sources into a small library (a C++ compiler on
 PATH) around a stand-in model. Its "device" is host memory; a row's result is a hash of the state before it, its token or
 image row and its RoPE row, so any wrong row, position, ring, checkpoint or image shows in every later one. The rows of the
 prompt's last token hash differently (the megakernel's), and without MK_EXACT so does everything with the prefill's start.
 
 With MK_EXACT a stopped prefill leaves exactly what a prefill of the chunks it had done leaves, and prompts that go on from
-there, or back to any checkpoint, end as they do sent fresh; without it the engine is back where it was."""
+there, or back to any checkpoint, end as they do sent fresh; without it the engine is back where it was. A stopped
+score_logits says so. A cancel ends with the prompt it was for, also when that is refused."""
 import ctypes
 import os
 import random
@@ -21,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cxx_probe import EXPORT, NO_CXX, compiler, unload  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-CAP, KVRC, CTX = 128, 224, 3000  # (tokens per chunk, window ring rows, positions)
+CAP, KVRC, CTX, VOCAB = 128, 224, 3000, 1000  # (tokens per chunk, window ring rows, positions, token ids)
 
 TU = EXPORT + r'''
 #include <algorithm>
@@ -35,6 +36,7 @@ TU = EXPORT + r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <stdexcept>
@@ -42,7 +44,7 @@ TU = EXPORT + r'''
 #include <vector>
 typedef uint32_t u32;
 typedef uint64_t u64;
-constexpr int MAXD = 8, MAXT_PF = 5, D = 8, NVH = 48, VOCAB = 1000, N_ATT_SLOTS = 2, NKV = 1, HD = 32, H_RING = 16, CONV_RING = 16,
+constexpr int MAXD = 8, MAXT = 8, MAXT_PF = 5, D = 8, NVH = 48, VOCAB = @VOCAB@, N_ATT_SLOTS = 2, NKV = 1, HD = 32, H_RING = 16, CONV_RING = 16,
               QKV = 2, DV_EXTRA = 4096, MODE_PREFILL = 1, CTX = @CTX@;
 typedef unsigned short __half;
 struct float2 { float x, y; };
@@ -89,6 +91,7 @@ struct MKEngine {
             const float2 * rope = nullptr;
             Ctl * ctl = nullptr;
             int * cnt = nullptr;
+            float * logits = nullptr;
         } hb;
         struct { int cap = @CAP@; } hp;
         int ctx = CTX;
@@ -188,7 +191,8 @@ struct MKEngine {
         bool all_acc = false, stale_replay = false, stale_pcnt = false, live_void = false;
         void live_ok(const char *) const {}
         int depth_top(int) const { return 3; }
-        void launch(int mode, int T, int last);
+        void launch(int mode, int T, int last, int score = 0);
+        void logits_alloc() {}
         void pf_run(const std::vector<int> & toks, int n0, std::vector<int> * pred, const void * sink, int first,
                     const std::vector<Snap> * snaps, const int * erow);
         void row(int p, const u32 * x, int nx, u32 salt);
@@ -199,6 +203,8 @@ struct MKEngine {
     int prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact, const std::vector<MKImage> & images_in);
     bool rewind_to(int pos);
     void reset();
+    using LogitSink = std::function<void(int, int, const float *)>;
+    void score_logits(const std::vector<int> & tokens, int mk_from, int first, const LogitSink & sink, const std::vector<MKImage> & images);
 };
 @FUNCS@
 
@@ -209,6 +215,7 @@ static std::vector<u32> KV, MTPKV;                  // (one word per position)
 static std::vector<char> RQ[N_ATT_SLOTS], RS[N_ATT_SLOTS]; // (the window rings: values, scales)
 static std::vector<std::vector<char>> HOST;         // (the checkpoint slots' pinned blocks)
 static std::vector<int> DV, DVP;
+static std::vector<float> LOGITS;
 static Ctl CTL;
 static int CNT[4];
 static MKEngine::Impl * I = nullptr;
@@ -250,7 +257,8 @@ void MKEngine::Impl::row(int p, const u32 * x, int nx, u32 salt) {
     KV[p] = mix(word(DST[2]), in);
     ring_row(p, KV[p]);
 }
-void MKEngine::Impl::launch(int, int T, int last) { // (prefill mode: rows n .. n + T - 1; last: the first reply token)
+// (prefill mode: rows n .. n + T - 1; last: the first reply token; score 2: each row's logits, here one word of them)
+void MKEngine::Impl::launch(int, int T, int last, int score) {
     ck_wait_restore();
     ck_guard_state();
     ring_snap_guard();
@@ -258,6 +266,7 @@ void MKEngine::Impl::launch(int, int T, int last) { // (prefill mode: rows n .. 
     for (int t = 0; t < T; t++) {
         const u32 x = (u32) c.tok[t];
         row(c.n + t, &x, 1, 0x5a5a);
+        if (score == 2) put(LOGITS[(size_t) t * VOCAB], mix(word(DST[3]), 2) >> 2); // (a finite float)
     }
     kv_top = std::max(kv_top, c.n + T);
     c.n += T;
@@ -319,6 +328,7 @@ EXPORT void mkt_open(int exact, int rings, int nck, int stg_n) {
     memset(&CTL, 0, sizeof CTL);
     I->hb.dstate = DST.data(), I->hb.conv = CONV.data(), I->hb.h_hist = HH.data();
     I->hb.rope = ROPE.data(), I->hb.ctl = &CTL, I->hb.cnt = CNT;
+    LOGITS.assign((size_t) MAXT * VOCAB, 0.f), I->hb.logits = LOGITS.data();
     SIZE.clear();
     SIZE[DST.data()] = DST.size() * 4, SIZE[HH.data()] = HH.size() * 4;
     if (rings) {
@@ -373,6 +383,25 @@ EXPORT int mkt_prefill(const int * t, int n, const int * cks, int nc, int ck_exa
     if (I->pf_cancel.load()) msg = "the cancel flag stayed set", r = -4;
     return r;
 }
+// score_logits of n tokens (the ones before mk_from batched), the cancel flag set before chunk `stop` of its batched part:
+// out[p - first] the logits' word at p (0: none given); returns the positions given, -2 stopped, -3 another error
+EXPORT int mkt_score(const int * t, int n, int mk_from, int first, int stop, u32 * out) {
+    cancel_chunk = stop;
+    int got = 0;
+    try {
+        E.score_logits(std::vector<int>(t, t + n), mk_from, first, [&](int p, int k, const float * l) {
+            for (int i = 0; i < k; i++) out[p + i - first] = word(l[(size_t) i * VOCAB]);
+            got += k;
+        }, {});
+    } catch (const MKCancelled & e) {
+        msg = e.what(), got = -2;
+    } catch (const std::exception & e) {
+        msg = e.what(), got = -3;
+    }
+    if (I->pf_cancel.load()) msg = "the cancel flag stayed set", got = -4;
+    return got;
+}
+EXPORT void mkt_cancel() { I->pf_cancel.store(1); }
 EXPORT const char * mkt_msg() { return msg.c_str(); }
 EXPORT int mkt_rewind(int pos) { return E.rewind_to(pos); }
 EXPORT void mkt_reset() { E.reset(); }
@@ -495,12 +524,14 @@ def _tu():
         "@SAVEDECL@": _line(impl, r"^    void ck_save_end\(.*;$"),
         "@STOP@": _cut("prefill_host.cu", "        if (c0 > 0 && !pred && !sink && pf_cancel.load("),
         "@FUNCS@": "\n".join([_cut("ck_pool.cu", h) for h in POOL] + [_cut("engine.cu", h) for h in CORE] +
-                             [_cut("prefill_host.cu", "std::vector<int> MKEngine::Impl::ck_positions("), _prefill()]),
+                             [_cut("prefill_host.cu", "std::vector<int> MKEngine::Impl::ck_positions("), _prefill(),
+                              _cut("engine.cu", "void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int first, "
+                                                "const LogitSink & sink,\n")]),
     }
     t = TU
     for k, v in parts.items():
         t = t.replace(k, v)
-    return t.replace("@CTX@", str(CTX)).replace("@CAP@", str(CAP)).replace("@KVRC@", str(KVRC))
+    return t.replace("@CTX@", str(CTX)).replace("@VOCAB@", str(VOCAB)).replace("@CAP@", str(CAP)).replace("@KVRC@", str(KVRC))
 
 
 def _ints(v):
@@ -604,6 +635,34 @@ class PrefillCancel(unittest.TestCase):
         "an image before, across and after the stops": [(40, 5, 8, 1), (300, 12, 15, 2), (700, 6, 6, 3)],
         "images side by side": [(100, 9, 9, 4), (181, 20, 14, 5), (461, 1, 30, 6)],
     }
+
+    # ---- the cancel flag ----
+    def test_a_refused_prompt_ends_its_cancel(self):
+        self.open()
+        p = Prompt.make(random.Random(3), 600)
+        full = self.fresh(p)
+        for toks in ([], p.toks * 6, [5, VOCAB]):  # (no token, past the context, an id outside the vocabulary)
+            self.L.mkt_open(*self.cfg)
+            self.L.mkt_cancel()
+            self.assertEqual(self.feed(Prompt(toks)), ERROR, self.L.mkt_msg())
+            self.assertEqual(self.feed(p), full[0], self.L.mkt_msg())
+            self.assertEqual(self.state(), full[1])
+
+    def score(self, toks, mk_from, first, stop=-1):
+        out = (ctypes.c_uint32 * max(1, len(toks) - first))()
+        r = self.L.mkt_score(_ints(toks), len(toks), mk_from, first, stop, out)
+        return r, list(out)
+
+    def test_a_stopped_score_logits_says_so(self):
+        self.open()
+        p = Prompt.make(random.Random(4), 700)
+        n, want = self.score(p.toks, 512, 600)
+        self.assertEqual((n, 0 in want), (100, False), self.L.mkt_msg())
+        for stop in (1, 2, 3):
+            self.assertEqual(self.score(p.toks, 512, 600, stop), (STOPPED, [0] * 100))  # (no logits after missing rows)
+            self.assertIn(f"score_logits cancelled at {stop * CAP}; the sequence is empty", self.L.mkt_msg().decode())
+            self.assertEqual((self.seq(), self.L.mkt_n()), ([], 0))
+            self.assertEqual(self.score(p.toks, 512, 600), (100, want))
 
     # ---- MK_EXACT ----
     def test_the_chunks_that_were_done_stay_as_a_prefill_of_them_leaves_them(self):
