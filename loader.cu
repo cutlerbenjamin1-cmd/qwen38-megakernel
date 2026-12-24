@@ -1572,7 +1572,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                         ring_bytes += (size_t) NKV * hb.kvrc * (HD + HD / 16);
                         nr++;
                     }
-            if (mk_verbose())
+            if (nr == 0) { // (no ring: no window either, for the checkpoints' ring copies, the refills, the deep pass and the state key)
+                hb.kvwin = hb.kvrc = 0;
+                fprintf(stderr, "[mk] MK_KV_WIN ignored: the window is for MK_KV's low-bit sides (every side of MK_KV has 8 bits)\n");
+            } else if (mk_verbose())
                 fprintf(stderr, "[mk] KV recent window: the last %d..%d positions of %d low-bit sides stay q8 (MK_KV_WIN=%d; rings of %d rows per head, %.1f MiB)\n",
                         kvwr - ATT_BUCKET + 1, kvwr, nr, hb.kvwin, hb.kvrc, ring_bytes / 1048576.0);
         }
