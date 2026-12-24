@@ -2,6 +2,7 @@
 import collections
 import contextlib
 import itertools
+import os
 import queue
 import threading
 import time
@@ -188,9 +189,10 @@ class SlotScheduler:
     """--agents N: one thread owns the engine's parallel slots (MKEngine::slots_open: up to N conversations, each with
     its own KV cache and recurrent state) and decodes every admitted request together, one engine cycle for all of them
     (mk_slots_step: one batched launch; a lone slot runs the solo megakernel); each request thread (Server._generate) gets
-    the tokens of its cycles through its SlotJob. Requests wait for a free slot in arrival order and take the one whose
-    sequence shares the most with the prompt, less what that discards of the slot's last prompt (a conversation's next
-    turn goes back to its own slot and prefills only its new tokens; an empty slot goes before another conversation's).
+    the tokens of its cycles through its SlotJob. Requests wait for a free slot in arrival order and take the one that can
+    start the prompt furthest in (restorable), less what that discards of the slot's last prompt (a conversation's next
+    turn goes back to its own slot and prefills only its new tokens; an empty slot goes before another conversation's, also
+    when the two share a long system prompt: a slot has no checkpoint inside it).
     While slots decode, a waiting prompt is fed in chunks, one per cycle right before their step (a failed chunk fails
     only its own request: the step is a call of its own; MK_PF_MIX rows, default 256; MK_PF_MIX=0: MK_PF_CHUNK tokens
     between the cycles, default 512, 0: the whole prompt), so they keep decoding while a long prompt is read; while none decodes,
@@ -231,6 +233,11 @@ class SlotScheduler:
         self.filling, self.active = {}, {}  # slot -> job: its prompt is fed (the oldest first) / it decodes
         self.seq = [[] for _ in range(n)]  # each slot's tokens as the engine holds them (prompt, reply): the slot choice
         self.held = [0] * n  # the length of each slot's last prompt (what another conversation's prompt would discard)
+        # each slot's checkpoints as the slot choice sees them: the one each completed prompt saves before its last token,
+        # of the last MK_SLOT_CK prompts (slots_open has checked the value). An estimate: the engine may keep an older one
+        # instead of the second newest
+        self.cks = [[] for _ in range(n)]
+        self.n_cks = max(1, min(64, int(os.environ.get("MK_SLOT_CK", "").strip() or 2)))
         self.last = [None] * n  # each slot's latest job (GET /slots)
         self.warm = False  # the keep-warm load is armed
         self.cycles = 0
@@ -268,6 +275,14 @@ class SlotScheduler:
                         "n_decoded": j.n if j else 0, "n_past": len(self.seq[s])})
         return out
 
+    def restorable(self, slot, match):
+        """the prompt tokens the slot would not have to feed, of the `match` its sequence shares with the prompt: all of
+        them when the prompt goes on from the sequence's end (with exact reuse only if no decoded row is in it), else
+        those up to its newest checkpoint among them (0: none, it would start over)"""
+        if match == len(self.seq[slot]) and (not self.exact or match <= self.held[slot]):
+            return match
+        return max((p for p in self.cks[slot] if p <= match), default=0)
+
     def _end(self, job):
         job.state = "done"
         job.q.put([])  # (a request still waiting for tokens: the reply ends here)
@@ -282,13 +297,14 @@ class SlotScheduler:
         is matched against nothing)"""
         job.state = "done"
         job.q.put(e)
-        self.seq[slot], self.held[slot] = [], 0
+        self.seq[slot], self.held[slot], self.cks[slot] = [], 0, []
         self.free.append(slot)
 
     def _abandon(self, slot, job, kept):
         """the job's prompt is not fed further (its client left): the slot keeps `kept` (as the engine holds it)"""
         del self.filling[slot]
         self.seq[slot], self.held[slot] = list(kept), len(kept)
+        self.cks[slot] = [p for p in self.cks[slot] if p <= len(kept)]
         self.free.append(slot)
         self._end(job)
 
@@ -303,6 +319,9 @@ class SlotScheduler:
     def _prefilled(self, slot, job):
         """the job's prompt is in: it decodes from the next cycle on"""
         del self.filling[slot]
+        p = len(job.toks) - 1
+        p = p // 32 * 32 if self.exact else p  # (MK_EXACT: checkpoints are on the 32-token scan grid)
+        self.cks[slot] = ([q for q in self.cks[slot] if q < p] + [p])[-self.n_cks:]
         job.max_new = min(job.max_new, self.ctx - len(job.toks) - ContextOverflow.RESERVE)
         if job.max_new <= 0:
             self.free.append(slot)
@@ -347,11 +366,11 @@ class SlotScheduler:
             while self.pending and self.free:
                 job = self.pending.popleft()
                 # the slot holding this conversation; else the one whose loss costs least (an empty one before evicting
-                # another conversation for the few template tokens it shares): reused - discarded tokens of the slot's
+                # another conversation whose shared tokens no checkpoint covers): reused - discarded tokens of the slot's
                 # last prompt (open-jet counts its reply too, which the conversation's own next turn re-renders: then a
                 # long reply could send that turn to another conversation's slot)
                 match = {s: common_prefix(self.seq[s], job.toks) for s in self.free}
-                slot = max(self.free, key=lambda s: 2 * match[s] - self.held[s])
+                slot = max(self.free, key=lambda s: 2 * self.restorable(s, match[s]) - self.held[s])
                 self.free.remove(slot)
                 admit.append((slot, job, match[slot]))
         if self.warm:
@@ -371,6 +390,7 @@ class SlotScheduler:
                 continue
             job.slot, job.left, job.t_begin, job.state = slot, len(job.toks) - job.reused, time.time(), "prefill"
             self.seq[slot], self.held[slot], self.last[slot] = list(job.toks), len(job.toks), job
+            self.cks[slot] = [p for p in self.cks[slot] if p <= job.reused]  # (the later ones went with their rows)
             self.filling[slot] = job
         for slot in [s for s, j in self.active.items() if j.closed]:
             self._finish(slot)

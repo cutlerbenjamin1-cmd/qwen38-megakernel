@@ -477,10 +477,11 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   end of a 2,048-position slot beside three others gave the greedy reply it gets alone, and long prompts (3.8k-5.7k
   tokens) fed in 256-token chunks between other slots' cycles gave the replies of the same prompts fed whole, with q8_0
   and preset D', on Q4_K_M and UD-Q4_K_XL.
-- **Scheduling:** requests wait for a free slot in arrival order. A request takes the free slot whose cached sequence
-  shares the most with its prompt, less what that discards of the slot's last prompt: a conversation's next turn goes
-  back to its own slot, and a new conversation takes an empty slot before it evicts another one for the few template
-  tokens they share. While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
+- **Scheduling:** requests wait for a free slot in arrival order. A request takes the free slot that can reuse the most
+  of its prompt, less what that discards of the slot's last prompt. A slot can reuse a prompt up to one of its
+  checkpoints, which lie at the ends of its last prompts, so a conversation's next turn goes back to its own slot, and a
+  new conversation takes an empty slot before it evicts another one, however long the system prompt and tools they
+  share. While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
   (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
   while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`: tokens per call). When
   several wait, the one with the fewest tokens left goes first (a short request does not wait for a long prompt's whole

@@ -199,6 +199,40 @@ class _ChunkedSlotEngine(_SlotEngine):
             self._busy.release()
 
 
+class _CkSlotEngine(_SlotEngine):
+    """_SlotEngine whose slots go back as MKEngine::slot_begin takes them: a prompt that leaves the slot's sequence resumes
+    at a checkpoint (one before the last token of each of its last two prompts, with exact reuse on the 32-token grid),
+    else from scratch; only a prompt that goes on from the sequence's end keeps all of it"""
+
+    def __init__(self, exact=True, **kw):
+        super().__init__(**kw)
+        self.exact, self.cks, self.done = exact, {}, {}
+
+    def slot_begin(self, slot, toks, temp, top_p, top_k, min_p, seed):
+        seq, cks = self.seqs.get(slot, []), self.cks.get(slot, [])
+        c = 0
+        while c < len(seq) and c < len(toks) and seq[c] == toks[c]:
+            c += 1
+        if self.exact and slot in self.done and c >= self.done[slot]:
+            c = self.done[slot] - 1
+        if c < len(seq) or c == len(toks):
+            c = max((p for p in cks if p <= min(c, len(toks) - 1)), default=0)
+        self.cks[slot] = [p for p in cks if p <= c]
+        self.seqs[slot], self.pend[slot], self.first[slot] = list(toks[:c]), list(toks[c:]), None
+        self.sp[slot] = (temp, seed)
+        self.done.pop(slot, None)
+        self.calls.append(("begin", slot, c))
+        return c
+
+    def _feed(self, slot, budget):
+        left = super()._feed(slot, budget)
+        if budget > 0 and not left:
+            self.done[slot] = self.plen[slot]
+            p = self.plen[slot] - 1
+            self.cks[slot] = (self.cks[slot] + [p // 32 * 32 if self.exact else p])[-2:]
+        return left
+
+
 class _StatsSlotEngine(_SlotEngine):
     """with mk_slot_stats: each slot's decode cycles, drafted tokens (3 per cycle) and accepted ones (its tokens but one)"""
     slot_stats_ok = True
@@ -547,6 +581,44 @@ class AgentsTests(unittest.TestCase):
             self.assertEqual(out, self.alone(fresh, [("/v1/chat/completions", f) for f in follow]))
             bodies, replies = follow, out
         self.idle(srv)
+
+    def test_conversations_with_one_system_prompt_keep_their_slots(self) -> None:
+        """conversations that share a long system prompt, one request at a time: a slot has no checkpoint inside the shared
+        part, so a new one takes an empty slot (it would reuse nothing of another's), and each next turn reuses its own"""
+        sp, common = (0.0, 1.0, 32, 0.0, 1), list(range(1000, 1600))
+        for exact in (True, False):
+            for n, convs in ((4, 3), (2, 2), (4, 4)):
+                eng = _CkSlotEngine(exact=exact, delay=0.0)
+                srv = _slot_server(self.mk, eng, n=n)
+
+                def turn(toks):
+                    job = srv.sched.submit(toks, sp, 4)
+                    try:
+                        reused = job.prompt(lambda: False)[1]
+                        while job.step():
+                            pass
+                        return job.slot, reused
+                    finally:
+                        job.close()
+                        self.idle(srv)
+                prompts = [common + list(range(5000 * k, 5000 * k + 400)) for k in range(1, convs + 1)]
+                slots = []
+                for p in prompts:
+                    slot, reused = turn(p)
+                    self.assertEqual(reused, 0)
+                    slots.append(slot)
+                self.assertEqual(len(set(slots)), convs, (exact, n))
+                for r in range(1, 4):
+                    for k, slot in enumerate(slots):
+                        last = len(prompts[k])
+                        prompts[k] = prompts[k] + list(range(5000 * k + 500 * r, 5000 * k + 500 * r + 100))
+                        self.assertEqual(turn(prompts[k]), (slot, (last - 1) // 32 * 32 if exact else last - 1), (exact, n, r))
+                # every slot holds a conversation and none can start this one: the shortest makes room
+                if n == convs:
+                    short = min(range(n), key=lambda s: srv.sched.held[s])
+                    self.assertEqual(turn(common + [7] * 300), (short, 0))
+                    # (the checkpoints the choice goes by are the slots')
+                    self.assertEqual(srv.sched.cks, [eng.cks[s] for s in range(n)])
 
     def test_no_reuse_of_decoded_rows_without_exact(self) -> None:
         """MK_EXACT off: the follow-up's prompt goes to the engine at once (slot_begin appends to the decoded rows)"""
