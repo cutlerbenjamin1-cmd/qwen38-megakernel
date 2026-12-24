@@ -34,14 +34,16 @@ inline long long gif_steps_limit(long long frame_pixels) { return 2 * frame_pixe
 // EOI, walking the marker segments by their lengths and the bytes between them as entropy-coded data (stuffed FF 00,
 // fill bytes and RSTn skipped). stb_image reads the same markers, or stops earlier (a segment it does not know, a bad
 // length, junk where it expects a marker), so it never decodes more scans than this counts. Counting stops past most.
-// A second picture behind a baseline one without EOI is not walked: its SOI ends stb_image's decode, which has the
-// first picture by then (a progressive one it only finishes at an EOI: there the walk goes on, and finds the second
-// picture's scans coding the same coefficients).
+// A second picture behind one without EOI is not walked: its SOI ends stb_image's decode too.
 // *twice (optional): whether a scan codes a coefficient of a component anew (Ah = 0; every scan of a file that is not
 // progressive: all 64) that an earlier scan coded. The format allows it once; later scans may only refine it (Ah > 0)
-inline long long jpeg_scans(const unsigned char * p, size_t n, long long most, bool * twice = nullptr) {
+// *cut (optional): a progressive file without an EOI. stb_image turns its coefficients into pixels at the EOI only and
+// reports the decode that ends before it as a success: a flat picture. (A baseline file has the pixels of every block it
+// decoded.) stb_image reaches no EOI that this walk does not, so no file that it finishes is one
+inline long long jpeg_scans(const unsigned char * p, size_t n, long long most, bool * twice = nullptr, bool * cut = nullptr) {
     uint64_t coded[256] = {}; // by component id, a bit per coefficient
-    bool progressive = false;
+    int frame = 0;            // the first frame header's marker (stb_image's: SOF0, SOF1 or SOF2)
+    bool progressive = false, eoi = false;
     if (twice) *twice = false;
     long long scans = 0;
     size_t i = 0;
@@ -55,13 +57,14 @@ inline long long jpeg_scans(const unsigned char * p, size_t n, long long most, b
         if (j >= n) break;
         const unsigned char m = p[j];
         i = j + 1;
-        if (m == 0xD9 || (m == 0xD8 && scans > 0 && !progressive)) break; // EOI, a second picture's SOI: the decode ends here
+        eoi = m == 0xD9;
+        if (eoi || (m == 0xD8 && scans > 0)) break; // EOI, or a second picture's SOI: stb_image's decode ends here
         if (m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD8)) continue; // stuffed byte, TEM, RSTn, SOI: no length
         if (n - i < 2) break;
         const size_t len = (size_t) p[i] << 8 | p[i + 1];
         if (len < 2) break; // (stb_image refuses such a segment of every kind)
         if (m == 0xDA && ++scans > most) break;
-        if (m == 0xC2) progressive = true;
+        if (!frame && m >= 0xC0 && m <= 0xC2) frame = m, progressive = m == 0xC2;
         const size_t ns = m == 0xDA && len > 2 && n - i > 2 ? p[i + 2] : 0;
         if (twice && ns && ns <= 4 && len >= 6 + 2 * ns && n - i >= 6 + 2 * ns) {
             const unsigned char * q = p + i + 3 + 2 * ns; // (after the components' ids and tables: Ss, Se, Ah / Al)
@@ -77,6 +80,7 @@ inline long long jpeg_scans(const unsigned char * p, size_t n, long long most, b
         }
         i += len < n - i ? len : n - i; // the segment (SOS: its header; its entropy-coded data follows)
     }
+    if (cut) *cut = progressive && !eoi;
     return scans;
 }
 

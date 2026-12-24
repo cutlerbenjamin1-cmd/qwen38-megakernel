@@ -57,7 +57,8 @@ int mkv_backend(const mkv_ctx * ctx);
 // aspect ratio over 200 (as Hugging Face's Qwen-VL processor) is refused from its header, before decoding; one whose
 // decode would cost more than its header's size allows (decode_limits.h: a JPEG of more than 40 scans or
 // coded twice, a GIF whose first frame's LZW data expands past its pixels, more memory than an image of its size needs)
-// is refused before or while it decodes.
+// is refused before or while it decodes. So is a progressive JPEG that is cut off before its end marker, which stb_image
+// would decode to a flat picture; a baseline one is decoded as far as it goes.
 mkv_image * mkv_image_load(mkv_ctx * ctx, const unsigned char * data, size_t len);
 // Video: one frame, or a pair of consecutive frames (Qwen-VL's temporal patch of 2: llama.cpp's merged frame pair, one
 // grid of tokens for both), from raw RGB8 pixels (nx * ny * 3 bytes each, as ffmpeg's rgb24); rgb1 NULL: one frame,

@@ -132,15 +132,16 @@ std::string aspect_error(const char * what, int w, int h) {
 
 // both backends' check of an image file against the decoder's limits of work (decode_limits.h), before it decodes (an
 // empty string: fine): a JPEG of more than MAX_JPEG_SCANS scans, a GIF whose first frame's data expands to more pixels
-// than its size allows
+// than its size allows. And a progressive JPEG that is cut off, which stb_image decodes to a flat picture without an error
 std::string decode_limit_error(const unsigned char * data, size_t len) {
     if (data[0] == 0xFF) { // (a JPEG: no other format read here starts with it)
         const long long most = decode_limits::MAX_JPEG_SCANS;
-        bool twice = false;
-        if (decode_limits::jpeg_scans(data, len, most, &twice) > most)
+        bool twice = false, cut = false;
+        if (decode_limits::jpeg_scans(data, len, most, &twice, &cut) > most)
             return "JPEG image of more than " + std::to_string(most) + " scans: over the decoder's limit of " + std::to_string(most) +
                    " (encoders write at most about 20; each scan decodes the whole image again)";
         if (twice) return "JPEG image whose scans code the same coefficients twice (corrupt or hostile data)";
+        if (cut) return "JPEG image that is cut off: it is progressive and ends before its end marker (an incomplete download or upload?)";
     } else if (len >= 4 && memcmp(data, "GIF8", 4) == 0) {
         long long px = 0;
         const long long steps = decode_limits::gif_lzw_steps(data, len, &px), most = decode_limits::gif_steps_limit(px);
