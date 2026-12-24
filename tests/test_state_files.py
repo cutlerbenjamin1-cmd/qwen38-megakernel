@@ -104,6 +104,13 @@ class StateFileKey(unittest.TestCase):
         self.assertFalse(self.secret("MK_KV=KEY_TOKEN_SECRET"))  # (the value is not looked at)
         self.assertFalse(self.secret("MK_KV==KEY"))
 
+    def test_words_without_a_separator_mark_a_secret_too(self):
+        for w in ("APIKEY", "PASSWD", "PWD", "AUTH", "CREDENTIAL", "CREDENTIALS"):
+            for name in (f"MK_{w}", f"MK_X_{w}", f"MK_{w}_FILE", f"MK_X_{w.lower()}"):
+                self.assertTrue(self.secret(name + "=x"), name)
+        for name in ("MK_AUTHOR", "MK_APIKEYS", "MK_CWD", "MK_PWDS"):  # (whole words only)
+            self.assertFalse(self.secret(name + "=x"), name)
+
     def test_no_variable_the_engine_reads_is_left_out(self):
         hit = sorted(n for n in _engine_names() if self.secret(n + "=1"))
         self.assertEqual(hit, [], "engine variables the state-file key would leave out")

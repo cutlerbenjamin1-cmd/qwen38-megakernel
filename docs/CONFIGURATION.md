@@ -685,10 +685,11 @@ logging, timing or the load path: names starting with `MK_STATE`, `MK_POLICY`, `
 `MK_STORE_`, `MK_SLOT_RESERVE`, `MK_CUDAMALLOC`, `MK_VERBOSE`, `MK_AGENTS`, and the former `MK_K1`, `MK_K2`, `MK_K6`,
 `MK_DATTN`, `MK_PF_GLU_MIX`, `MK_K8_NT`, `MK_ATTN`, `MK_ATTN_SPLIT`, `MK_ATTN_PV16`, `MK_REENC3`, `MK_IQ4NL_Q8`,
 `MK_AB_F32`; nor any variable whose name marks a secret
-(`KEY`, `TOKEN`, `SECRET`, `PASS` or `PASSWORD` as one of the `_`-separated words of its name, as `MK_API_KEY` and
-`MK_CLIENT_KEY`: the key is stored in the file in clear text). Any other change saves a new file instead of restoring a
-stale one. A file is on the disk before it takes its name (on Linux readable by its owner only: `0600`, a new directory
-`0700`), and one whose contents fail their checksum (a crash during a save) is a miss: it is saved again.
+(`KEY`, `TOKEN`, `SECRET`, `PASS`, `PASSWORD`, `APIKEY`, `PASSWD`, `PWD`, `AUTH` or `CREDENTIAL(S)` as one of the
+`_`-separated words of its name, as `MK_API_KEY` and `MK_CLIENT_KEY`: the key is stored in the file in clear
+text). Any other change saves a new file instead of restoring a stale one. A file is on the disk before it takes its
+name (on Linux readable by its owner only: `0600`, a new directory `0700`), and one whose contents fail their checksum
+(a crash during a save) is a miss: it is saved again.
 
 ## Tools and benchmarks
 
