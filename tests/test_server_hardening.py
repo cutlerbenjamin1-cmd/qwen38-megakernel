@@ -1476,6 +1476,18 @@ class BadFieldTests(_GateCase):
                                                                          "tool_calls": [call]}]})
         self.assertIn("tool-call-arguments", self.srv.warned)
 
+    def test_a_number_past_a_floats_range_renders_as_it_was_written(self) -> None:
+        args = '{"n": 1e400, "m": -2E+999, "few": [1.5, 1e400], "x": 2.50, "i": 7, "s": "1e400"}'
+        msgs = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c", "type": "function", "function": {"name": "f", "arguments": args}}]}, {"role": "tool", "content": "ok"}]
+        for name in ("unsloth", "original"):
+            srv, _ = self.serve(base._ScriptEngine(["ok"]))
+            srv.template = self.mk.make_template((base.TEMPLATES / f"qwen38_{name}.jinja").read_text(encoding="utf-8"))
+            text = srv.render({"messages": msgs})[0]
+            for k, v in (("n", "1e400"), ("m", "-2E+999"), ("few", '[1.5, "1e400"]'), ("x", "2.5"), ("i", "7"), ("s", "1e400")):
+                self.assertIn(f"<parameter={k}>\n{v}\n</parameter>", text, name)
+            self.assertNotIn("Infinity", text, name)
+
 
 class ConsoleInputTests(_GateCase):
     """text from requests on the server's console"""

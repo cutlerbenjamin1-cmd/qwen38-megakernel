@@ -168,7 +168,7 @@ def normalize_messages(messages, media=None, notes=None, marker=MEDIA_MARKER):
                 args = given = fn.get("arguments")
                 if isinstance(args, str):
                     try:
-                        args = json_loads(args) if args.strip() else {}
+                        args = json_loads(args, parse_float=_float_or_text) if args.strip() else {}
                     except ValueError:  # (not JSON, an integer past the digit limit, nested past JSON_DEPTH)
                         args = None
                     if SURROGATE_TEXT.search(given):  # (a lone one has no UTF-8 form: the tokenizer would fail)
@@ -346,6 +346,15 @@ def _finite(text):
     if math.isinf(v):
         raise ValueError(f"{text[:40]} is past a float's range")
     return v
+
+
+def _float_or_text(text):
+    """a number in the arguments of a request's earlier tool call: past a float's range (1e400) its text, as the model wrote
+    it and as a reply returns it (a float would render as Infinity)"""
+    try:
+        return _finite(text)
+    except ValueError:
+        return text
 
 
 class ToolCallParser:
