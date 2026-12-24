@@ -13,9 +13,10 @@
  * that one. Choose the GPU with CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=1 for the second one), the supported way.
  *
  * Threads: one engine call at a time. While one runs, another thread may call only mk_cancel, mk_prefill_progress,
- * mk_stats2 and the tokenizer (from mk_chat_template to mk_n_vocab below). The calls that only read or set something
- * (mk_committed, mk_checkpoint_pos, mk_checkpoints, mk_ck_pin, mk_ck_pinned, mk_park_need, mk_set_sampling) are no
- * exception: while a slot's state is in the engine they swap the engine's own sequence in and out.
+ * mk_stats2, mk_keep_warm(hp, 0) and the tokenizer (from mk_chat_template to mk_n_vocab below). The calls that only read
+ * or set something (mk_committed, mk_checkpoint_pos, mk_checkpoints, mk_ck_pin, mk_ck_pinned, mk_park_need,
+ * mk_set_sampling) are no exception: while a slot's state is in the engine they swap the engine's own sequence in and
+ * out.
  *
  * Errors: a call that fails returns the value its comment names (mostly -1, NULL, INT_MIN for the tokenizer) and
  * mk_last_error() says why (per thread). A CUDA error inside a call that runs the engine's own sequence resets that
@@ -89,7 +90,8 @@ int mk_prefill_cks(void * hp, const int * toks, int n, const int * cks, int ncks
 int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact, const int * pos,
                    const int * nx, const int * ny, const float * const * embd, int nimg);
 /* on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary (-2); 0 clears it, and so
- * does every prefill call (mk_slot_prefill and a mixed step's chunk too) when it ends or is refused. With MK_EXACT the
+ * does every prefill call (mk_slot_prefill and a mixed step's chunk too) when it ends or is refused. With MK_EXACT and a
+ * prefill that started on the 32-token grid (as from an empty sequence or a checkpoint, not after a decoded reply) the
  * sequence then holds the positions before that boundary (the engine's own also a checkpoint there), else it is back at
  * the newest checkpoint the call neither saved nor evicted: mk_sequence's length says where, and a prefill of the rest
  * goes on from it. A host flag: callable from any thread */
@@ -169,11 +171,14 @@ int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, floa
                   unsigned long long seed);
 /* feeds up to budget prompt tokens: how many remain (0: ready; -1: error; -2: mk_cancel stopped it) */
 int mk_slot_prefill(void * hp, int slot, int budget);
-/* one step of the n slots: out[i * per + j] the j-th token slot i emitted, counts[i] how many (0: its context is full) */
+/* one step of the n slots: out[i * per + j] the j-th token slot i emitted, counts[i] how many (0: its context is full).
+ * per: at least 1 + the n_draft the engine was loaded with, the most a slot emits in a step. A slot that emits more than
+ * per fails the call (-1) after the step: the slots are past those tokens, which mk_slot_sequence still gives */
 int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int * counts);
 /* slot pslot's next budget prompt tokens, then mk_slots_step; *remain the prompt tokens left, also when the step after
- * the chunk failed (-1: no chunk was fed). pslot may be among the slots: it steps once its prompt is fed (counts 0 while
- * *remain > 0) */
+ * the chunk failed (-1: the chunk was refused or failed, or mk_cancel stopped it, which returns -1 here, not -2, and may
+ * leave a part of it fed: mk_slot_sequence's length says how much). pslot may be among the slots: it steps once its
+ * prompt is fed (counts 0 while *remain > 0) */
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts,
                         int * remain);
 /* the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (long: 32 bits on Windows) */

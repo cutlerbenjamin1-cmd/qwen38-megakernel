@@ -497,7 +497,8 @@ int mk_slot_prefill(void * hp, int slot, int budget) {
 }
 
 // one step of the n slots: out[i * per + j] = the j-th token slot i emitted, counts[i] how many (0: its context is full);
-// a slot listed twice fails the call (-1) before anything runs
+// a slot listed twice fails the call (-1) before anything runs, more than per tokens from one (per under n_draft + 1)
+// after it ran
 static void slots_out(const std::vector<std::vector<int>> & em, int n, int * out, int per, int * counts) {
     for (int i = 0; i < n; i++) // (as mk_step: a token dropped here would leave the caller's sequence behind the slot's)
         if ((int) em[i].size() > per)
@@ -519,7 +520,8 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
 }
 
 // the next budget tokens of slot pslot's prompt, then mk_slots_step (a failed chunk steps nothing); *remain <- the
-// prompt tokens left (-1: no chunk was fed), whether the step after the chunk works or not
+// prompt tokens left (-1: the chunk was refused, failed or stopped by mk_cancel, which may leave a part of it fed), whether
+// the step after the chunk works or not
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts, int * remain) {
     int rem = -1, r = 0;
     try {
@@ -700,7 +702,7 @@ int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks
 int mk_n_embd() { return MKEngine::n_embd(); }
 
 // on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary and returns -2, with the
-// sequence at that boundary under MK_EXACT, else back at the newest checkpoint the call neither saved nor evicted
+// sequence at that boundary under MK_EXACT (from the scan grid), else back at the newest checkpoint it neither saved nor evicted
 // (MKEngine::cancel; a host flag, no GPU work, never waits); 0 clears it (every prefill clears it when it returns). The
 // server calls it when the client disconnects during a long prompt.
 int mk_cancel(void * hp, int on) {

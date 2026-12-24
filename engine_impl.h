@@ -377,9 +377,10 @@ struct MKEngine::Impl {
     // event 153 on the Windows side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
     // The watchdog turns that into a message and exit code 3. Its seconds are those the wait polled for (mkwd::WaitClock):
     // time this process was stopped or the PC slept does not count. The first wd_spin_s of a wait spin (a decode launch
-    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls. Teardown, the test and debug
-    // helpers, MK_KV_EMU builds, the state-file warm-up (MK_STATE_WARM_MS long) and the short synchronous copies of
-    // control words and ids use the runtime's blocking waits.
+    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls. No limit (the runtime's blocking
+    // waits): the load outside its weight uploads (Uploader::wait_done has one), teardown, a failed park's or side
+    // request's copies (park_entry, side_drop), a failed slots_open, the test and debug helpers, MK_KV_EMU builds, the
+    // state-file warm-up (MK_STATE_WARM_MS long) and the short synchronous copies of control words and ids.
     cudaEvent_t wd_ev = nullptr;
     double wd_limit = mkwd::LIMIT, wd_spin_s = 0.25;
     int wd_T = 0, wd_mode = -1;
