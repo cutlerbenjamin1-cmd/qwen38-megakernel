@@ -19,6 +19,7 @@ from mk_anthropic import (
     takes_mid_system,
 )
 from mk_chat import check_params, json_loads, replace_surrogates
+from mk_engine import TOKENIZE_IDS
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS, Overloaded
 from mk_gate import (
     FIELD_LINE, NO_EMBED_HEADERS, BodyBudget, GatedHandler, RefusalLines, error_object, exposure_warning,
@@ -182,13 +183,31 @@ def make_handler(srv):
             return True
 
         def _hold(self, n):
-            """n more bytes held for the request (the reasoning its encrypted_content inflates to), charged to the server's
-            budget as its body is and released with it; past the budget an Overloaded (a 503), unless the request holds
-            all that is charged"""
+            """n more bytes held for the request (the reasoning its encrypted_content inflates to, the token ids and
+            pieces of a route without generation), charged to the server's budget as its body is and released with it;
+            past the budget an Overloaded (a 503), unless the request holds all that is charged"""
             if not self.server.bodies.charge(n, self.charged):
-                raise Overloaded(f"the server holds {self.server.bodies.cap >> 20} MB of request bodies and the reasoning "
-                                 "they inflate to at once (MK_MAX_INFLIGHT_MB): try again later")
+                raise Overloaded(f"the server holds {self.server.bodies.cap >> 20} MB of request bodies and what they "
+                                 "expand to at once (MK_MAX_INFLIGHT_MB): try again later")
             self.charged += n
+
+        # what the routes without generation hold until their answer is out, bytes (measured, rounded up): a token id (in
+        # the C array, the list, as an int, in the answer's JSON), one with its piece (a dict and a string more), a
+        # detokenized id (bytes.join's record of it) and a byte of its text (as str and JSON, a control character's \u0001)
+        ID_BYTES, PIECE_BYTES, JOIN_BYTES, TEXT_BYTES = 64, 384, 96, 6
+
+        def _hold_ids(self, each=ID_BYTES):
+            """hold(n): n more token ids are held, `each` bytes for one. Charged a READ_PIECE or more at a time (less
+            than one is not counted)"""
+            due = 0
+
+            def hold(n):
+                nonlocal due
+                due += n * each
+                if due >= self.READ_PIECE:
+                    n, due = due, 0
+                    self._hold(n)
+            return hold
 
         def _read_chunked(self):
             """a Transfer-Encoding: chunked body (RFC 9112 7.1), decoded into a buffer of at most MK_MAX_BODY_MB (413 as
@@ -496,24 +515,33 @@ def make_handler(srv):
             if not isinstance(content, list) or not all(isinstance(c, (str, int)) and not isinstance(c, bool) for c in content):
                 raise BadRequest("content: a string, or an array of strings and token ids")
 
-            def tok(i, c):  # (ids of the tokenizer's own, or ids given in the content: those only in the vocabulary get a piece)
-                if not isinstance(c, str):
-                    return [c]
+            pieces = body.get("with_pieces")
+            hold = self._hold_ids(self.PIECE_BYTES if pieces else self.ID_BYTES)
+            hold(sum(not isinstance(c, str) for c in content))
+
+            def tok(i, c):
                 first = add and i == 0
-                return srv.eng.tokenize(c) if special and not first else srv.eng.tokenize(c, special, first)
-            try:
-                toks = [(t, isinstance(c, str)) for i, c in enumerate(content) for t in tok(i, c)]
-            except ValueError as e:  # (a library without mk_tokenize2)
-                raise BadRequest(str(e))
-            if not body.get("with_pieces"):
-                return {"tokens": [t for t, _ in toks]}
+                long = {"hold": hold} if len(c) * 4 + 16 > TOKENIZE_IDS else {}
+                ids = srv.eng.tokenize(c, **long) if special and not first else srv.eng.tokenize(c, special, first, **long)
+                if len(ids) <= TOKENIZE_IDS:  # (more: Engine.tokenize called hold)
+                    hold(len(ids))
+                return ids
             out = []
-            for t, own in toks:
-                p = srv.eng.piece(t) if own or 0 <= t < srv.n_vocab() else b""
+            for i, c in enumerate(content):
+                own = isinstance(c, str)  # (ids given in the content: those only in the vocabulary get a piece)
                 try:
-                    out.append({"id": t, "piece": p.decode()})
-                except UnicodeDecodeError:
-                    out.append({"id": t, "piece": list(p)})
+                    ids = tok(i, c) if own else [c]
+                except ValueError as e:  # (a library without mk_tokenize2)
+                    raise BadRequest(str(e))
+                if not pieces:
+                    out += ids
+                    continue
+                for t in ids:
+                    p = srv.eng.piece(t) if own or 0 <= t < srv.n_vocab() else b""
+                    try:
+                        out.append({"id": t, "piece": p.decode()})
+                    except UnicodeDecodeError:
+                        out.append({"id": t, "piece": list(p)})
             return {"tokens": out}
 
         def _detokenize(self, body):
@@ -523,6 +551,8 @@ def make_handler(srv):
                 raise BadRequest("/detokenize needs a newer libqwen38mk (mk_n_vocab)")
             if not isinstance(toks, list) or not all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < nv for t in toks):
                 raise BadRequest(f"tokens: an array of token ids in [0, {nv})")
+            self._hold_ids(self.JOIN_BYTES)(len(toks))
+            self._hold_ids(self.TEXT_BYTES)(sum(len(srv.eng.piece(t)) for t in toks))
             return {"content": b"".join(srv.eng.piece(t) for t in toks).decode(errors="replace")}
 
         def _apply_template(self, body):
@@ -530,10 +560,10 @@ def make_handler(srv):
             return {"prompt": srv.render(body)[0]}
 
         def _input_tokens(self, body):  # (prompt_tokens refuses what the generation would: check_params)
-            return {"input_tokens": srv.prompt_tokens(body), "object": "response.input_tokens"}
+            return {"input_tokens": srv.prompt_tokens(body, self._hold_ids()), "object": "response.input_tokens"}
 
         def _count_tokens(self, body):
-            return {"input_tokens": srv.prompt_tokens(self._anthropic_chat(body))}
+            return {"input_tokens": srv.prompt_tokens(self._anthropic_chat(body), self._hold_ids())}
 
         # ---- Anthropic Messages ----
         def _anthropic_chat(self, body):
@@ -742,7 +772,8 @@ def make_handler(srv):
             return chat, info
 
         def _responses_input_tokens(self, body):
-            return {"object": "response.input_tokens", "input_tokens": srv.prompt_tokens(self._responses_chat(body)[0])}
+            return {"object": "response.input_tokens",
+                    "input_tokens": srv.prompt_tokens(self._responses_chat(body)[0], self._hold_ids())}
 
         def _responses(self, body, chat, info):
             rid, created = "resp_" + uuid.uuid4().hex, int(time.time())

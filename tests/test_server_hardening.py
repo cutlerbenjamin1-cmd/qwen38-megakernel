@@ -1099,6 +1099,65 @@ class RequestLimitTests(_GateCase):
         # (released in do_POST's finally, after the reply is written: the client may have it a moment before)
         self.until(lambda: budget.used == 0, "the release after the reply")
 
+    def test_what_the_token_routes_make_of_a_body_counts_too(self) -> None:
+        """/tokenize, /detokenize and the count routes: their ids, pieces and texts are charged to the budget with the body
+        (a 503 when they do not fit beside other requests' bytes) and released with it; alone a request gets its answer"""
+        srv, http_ = self.serve(base._PassEngine(self.mk, ["ok"]))
+        srv.eng.n_vocab, srv.eng.piece = 256, lambda t: bytes([t])
+        budget = http_.httpd.bodies = self.mk.BodyBudget(8 << 20)
+        user = lambda n: [{"role": "user", "content": "x" * n}]
+        two = self.mk.TOKENIZE_IDS + 100  # (ids that take Engine.tokenize's second pass, charged before it)
+        cases = [("/tokenize", {"content": "x" * 200_000}, 200_000 * 64),
+                 ("/tokenize", {"content": ["x" * 50_000] * 4}, 200_000 * 64),
+                 ("/tokenize", {"content": [5] * 200_000}, 200_000 * 64),
+                 ("/tokenize", {"content": "x" * 30_000, "with_pieces": True}, 30_000 * 384),
+                 ("/tokenize", {"content": "x" * two}, two * 64),
+                 ("/detokenize", {"tokens": [120] * 100_000}, 100_000 * 102),
+                 ("/v1/chat/completions/input_tokens", {"messages": user(200_000)}, 200_000 * 64),
+                 ("/v1/chat/completions/input_tokens", {"messages": user(two)}, two * 64),
+                 ("/v1/messages/count_tokens", {"messages": user(200_000)}, 200_000 * 64),
+                 ("/v1/responses/input_tokens", {"input": "x" * 200_000}, 200_000 * 64)]
+        for path, body, held in cases:
+            data = json.dumps(body).encode()
+            peak, charge = [0], budget.charge
+
+            def watch(n, held=None):
+                ok = charge(n, held)
+                peak[0] = max(peak[0], budget.used)
+                return ok
+            with mock.patch.object(budget, "charge", watch):
+                st, _, alone = self.ask(http_, "POST", path, [("Content-Type", "application/json")], data)
+            self.assertEqual(st, 200, (path, alone[:200]))
+            self.assertAlmostEqual(peak[0], len(data) + held, delta=1 << 20, msg=path)  # (up to 1 MiB is not counted)
+            self.until(lambda: budget.used == 0, "the release after the reply")
+            self.assertTrue(budget.charge(1))  # (another request's body)
+            passes = len(srv.eng.passes)
+            st, head, out = self.ask(http_, "POST", path, [("Content-Type", "application/json")], data)
+            self.assertEqual((st, "MK_MAX_INFLIGHT_MB" in out.decode(), dict(head).get("Retry-After")), (503, True, "5"), path)
+            if held == two * 64:  # (counted by the first pass: no second one for ids there is no room for)
+                self.assertEqual(len(srv.eng.passes), passes + 1, path)
+            self.until(lambda: budget.used == 1, "the release after the refusal")
+            budget.release(1)
+        # small ones are not charged: they are answered beside a full budget
+        self.assertTrue(budget.charge(budget.cap - 200))
+        for path, body in (("/tokenize", {"content": "hi"}), ("/detokenize", {"tokens": [104]})):
+            self.assertEqual(self.ask(http_, "POST", path, [("Content-Type", "application/json")], json.dumps(body).encode())[0], 200)
+
+    def test_tokenize_holds_one_list_of_ids(self) -> None:
+        srv = base._chat_server(self.mk, base._ScriptEngine(["ok"]))
+        H = self.mk.make_handler(srv)
+        h = object.__new__(H)
+        h.server, h.charged = types.SimpleNamespace(bodies=self.mk.BodyBudget(1 << 40)), 0
+        n, text = 100_000, "\u4e2d\u6587" * 50_000
+        tracemalloc.start()
+        try:
+            out = h._tokenize({"content": text})
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(out, {"tokens": [ord(c) for c in text]})
+        self.assertLess(peak / n, 80)  # (an id's int and its place in two lists)
+
     def test_one_body_of_the_largest_size_always_fits(self) -> None:
         with mock.patch.object(self.mk, "MAX_BODY_MB", 8), mock.patch.object(self.mk, "MAX_INFLIGHT_MB", 1):
             http_ = base._Http(self.mk, base._chat_server(self.mk, base._ScriptEngine(["ok"])))

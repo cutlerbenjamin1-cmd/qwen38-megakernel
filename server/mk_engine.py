@@ -248,11 +248,12 @@ class Engine:
         self.L.mk_chat_template(self.h, buf, n)
         return buf.raw[:n].decode()
 
-    def tokenize(self, text, special=True, add_special=False, most=None):
+    def tokenize(self, text, special=True, add_special=False, most=None, hold=None):
         """text -> token ids. special: the text of control tokens (<|im_start|>, ...) becomes those tokens, else plain text;
         add_special: the vocabulary's BOS / EOS where it adds them (llama_tokenize's parse_special / add_special;
         other than the defaults they need mk_tokenize2: ValueError without it). most: a text whose first pass counts
-        more tokens is ContextOverflow(count, most) there, without the second pass (a prompt that cannot fit)"""
+        more tokens is ContextOverflow(count, most) there, without the second pass (a prompt that cannot fit). hold: called
+        with that count before the second pass makes room for the ids"""
         b = text.encode()
         if len(b) > 2 ** 31 - 1:  # (the C API takes the length as an int)
             raise BadRequest(f"a prompt text of {len(b):,} bytes: the tokenizer takes at most 2 GiB")
@@ -270,6 +271,8 @@ class Engine:
         if -2 ** 31 < n < 0:  # (-count: a longer buffer; INT_MIN: an error)
             if most is not None and -n > most:
                 raise ContextOverflow(-n, most)
+            if hold is not None:
+                hold(-n)
             cap = -n
             out = (ctypes.c_int * cap)()
             n = run(out, cap)

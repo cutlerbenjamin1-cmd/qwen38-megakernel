@@ -1730,8 +1730,8 @@ class _PassEngine(_ScriptEngine):
             return nb
         self.L = types.SimpleNamespace(mk_tokenize=mk_tokenize)
 
-    def tokenize(self, text, special=True, add_special=False, most=None):
-        return self.mk.Engine.tokenize(self, text, special, add_special, **({} if most is None else {"most": most}))
+    def tokenize(self, text, special=True, add_special=False, **kw):  # (kw: most, hold)
+        return self.mk.Engine.tokenize(self, text, special, add_special, **kw)
 
 
 class PromptPastContextTests(_HttpCase):

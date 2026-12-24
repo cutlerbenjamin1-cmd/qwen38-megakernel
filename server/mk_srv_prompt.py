@@ -90,16 +90,17 @@ class PromptMixin:
     effort_high = "high"  # what a request's reasoning_effort high is rendered with (mk_template.effort_high, at load)
     token_bytes = 0  # the byte length of the vocabulary's longest token piece (Engine.longest_piece, at load; 0: unknown)
 
-    def prompt_tokens(self, body):
+    def prompt_tokens(self, body, hold=None):
         """the token count of the request's prompt (rendered with the chat template, images as their tokens), without
         generating: /v1/messages/count_tokens, /v1/chat/completions/input_tokens, /v1/responses/input_tokens. A request
-        generate refuses before rendering is refused here too (check_params)"""
+        generate refuses before rendering is refused here too (check_params). hold(n): called for n more token ids held
+        (the server's memory budget)"""
         check_params(body)
         text, _, media = self.render(body)
         if not media:
-            return len(self.tokenize_prompt(text, media, count=True)[0])
+            return len(self.tokenize_prompt(text, media, count=True, hold=hold)[0])
         with self.lock:  # (the image cache belongs to the running request too)
-            toks, images = self.tokenize_prompt(text, media, count=True)
+            toks, images = self.tokenize_prompt(text, media, count=True, hold=hold)
             self.vision.release([im for _, im in images])
         return len(toks)
 
@@ -179,14 +180,15 @@ class PromptMixin:
             text = shown
         return text, thinking, media or []
 
-    def tokenize_prompt(self, text, media, gone=None, count=False):
+    def tokenize_prompt(self, text, media, gone=None, count=False, hold=None):
         """the prompt's token ids and its images [(pos, Vision.Image)]: each MEDIA_MARKER becomes <|vision_start|>, the
         image's rows (<|image_pad|> placeholders, nx * ny of them), <|vision_end|>; the text between is tokenized piece
         by piece, as mtmd_tokenize does. A video's marker becomes its parts (Vision.video: texts, and frames / frame
         pairs each like an image). gone (the client left) is asked before each image decodes and after each frame pair
         of a video, and stops the request with ClientGone. The images are pinned
         (Vision.image / video): the caller releases them. Special-token text from the request's content (a Prompt of
-        LiteralTemplate) is tokenized as text (tokenize_text). count (the count routes): the text is counted whole.
+        LiteralTemplate) is tokenized as text (tokenize_text). count (the count routes): the text is counted whole, hold
+        (prompt_tokens') called for its ids.
         Otherwise (a generation route) a text that cannot fit the context is refused (ContextOverflow) before it is
         tokenized when its UTF-8 bytes say so (fits_text), else after the tokenizer's first pass of a piece that counts
         more than ctx tokens (tokenize_text's most)."""
@@ -195,7 +197,7 @@ class PromptMixin:
             self.fits_text(text, len(media))
         lit = getattr(text, "lit", None)
         if not media:
-            return self.tokenize_text(lit[0] if lit else text, lit, most), []
+            return self.tokenize_text(lit[0] if lit else text, lit, most, hold), []
         toks, images = [], []
         src, marker = getattr(text, "media", None) or (text, MEDIA_MARKER)
         segs = (lit[0] if lit else src).split(marker)  # (the same media markers: LiteralTemplate checked it)
@@ -213,7 +215,7 @@ class PromptMixin:
             for i, seg in enumerate(segs):
                 if seg:
                     try:
-                        toks += self.tokenize_text(seg, lit, most)
+                        toks += self.tokenize_text(seg, lit, most, hold)
                     except ContextOverflow as e:  # (that piece's count: the ones before it and the images add to it)
                         raise ContextOverflow(len(toks) + e.n_prompt, e.n_ctx, at_least=True) from None
                 if i < len(media):
@@ -257,7 +259,7 @@ class PromptMixin:
         if n > self.args.ctx * per:
             raise ContextOverflow(-(-n // per), self.args.ctx, at_least=True)
 
-    def tokenize_text(self, text, lit=None, most=None):
+    def tokenize_text(self, text, lit=None, most=None, hold=None):
         """the token ids of rendered prompt text (a piece between media). With lit (Prompt.lit) the text comes from the
         prompt rendered with the request content's special-token texts as placeholders: it is split at the template's
         own control tokens (kept), and each piece between them is tokenized with its texts put back, as plain text where
@@ -265,16 +267,17 @@ class PromptMixin:
         tokens, so those texts never become control tokens). Pieces without any, and every prompt without such text
         in its content, are tokenized with control-token text parsed as special tokens (Engine.tokenize's default).
         most (a generation route: the context): a piece the tokenizer's first pass counts more tokens of is refused
-        there (ContextOverflow: the count so far and that piece's, at least that many with lit), not tokenized again."""
+        there (ContextOverflow: the count so far and that piece's, at least that many with lit), not tokenized again.
+        hold: prompt_tokens'."""
         if not lit:
             lt = getattr(self, "template", None)
             if not isinstance(lt, LiteralTemplate):
-                return self.tokenize_piece(text, True, most)
+                return self.tokenize_piece(text, True, most, hold)
             # (split at the template's control tokens as a lit prompt is, so its pieces are memoized: llama.cpp tokenizes
             # the text between special tokens on its own, the whole text's ids are its pieces'. A text over
             # TOKENIZE_IDS ids, which most may refuse, is tokenized whole)
             try:
-                toks = self.tokenize_text(text, (text, {}, lt), most)
+                toks = self.tokenize_text(text, (text, {}, lt), most, hold)
             except ContextOverflow:  # (a piece past TOKENIZE_IDS ids that most refuses)
                 return self.tokenize_piece(text, True, most)
             return self.tokenize_piece(text, True, most) if most is not None and len(toks) > TOKENIZE_IDS else toks
@@ -288,7 +291,7 @@ class PromptMixin:
             if piece:
                 orig = put.sub(lambda p: back[ord(p.group())], piece) if put else piece
                 try:
-                    toks += self.tokenize_piece(orig, orig == piece, most)
+                    toks += self.tokenize_piece(orig, orig == piece, most, hold)
                 except ContextOverflow as e:
                     raise ContextOverflow(len(toks) + e.n_prompt, e.n_ctx, at_least=True) from None
             if m:
@@ -296,21 +299,24 @@ class PromptMixin:
                 pos = m.end()
         return toks
 
-    def tokenize_piece(self, text, special, most):
+    def tokenize_piece(self, text, special, most, hold=None):
         """Engine.tokenize(text), or (text, special=False); with most (Engine.tokenize's) for a text long enough for the
         tokenizer's second pass only (a shorter one's ids fit the first pass's buffer: TOKENIZE_IDS, at most 4 UTF-8
         bytes a character, 16 ids spare). The ids of a text of at most TOKENIZE_IDS ids, which most never refuses, are
-        kept in the server's TokenMemo"""
+        kept in the server's TokenMemo. hold (prompt_tokens'): called for the ids, by Engine.tokenize before a second pass"""
         memo = self.__dict__.get("token_memo") or self.__dict__.setdefault("token_memo", TokenMemo())
         ids = memo.get((text, special))
-        if ids is not None:
-            return ids
-        if most is not None and len(text) * 4 + 16 > TOKENIZE_IDS:
-            ids = self.eng.tokenize(text, special, most=most)
-        else:
-            ids = self.eng.tokenize(text) if special else self.eng.tokenize(text, special=False)
-        if len(ids) <= TOKENIZE_IDS:
+        if ids is None:
+            long = {k: v for k, v in (("most", most), ("hold", hold)) if v is not None}
+            if long and len(text) * 4 + 16 > TOKENIZE_IDS:
+                ids = self.eng.tokenize(text, special, **long)
+            else:
+                ids = self.eng.tokenize(text) if special else self.eng.tokenize(text, special=False)
+            if len(ids) > TOKENIZE_IDS:
+                return ids
             memo.put((text, special), ids)
+        if hold is not None:
+            hold(len(ids))
         return ids
 
     def ck_positions(self, toks, start):
