@@ -359,6 +359,18 @@ auto MKEngine::Impl::hset() -> HSet & {
     return S;
 }
 
+void MKEngine::Impl::lead(uint64_t seq, size_t n) {
+    lead_q.push_back({seq, n});
+    lead_n += n;
+    if (lead_n <= UPL_LEAD) return;
+    auto _ = lc.scope("upload stall (host buffer set busy)");
+    while (lead_n > UPL_LEAD) {
+        upl.wait(lead_q.front().first);
+        lead_n -= lead_q.front().second;
+        lead_q.pop_front();
+    }
+}
+
 void MKEngine::Impl::put(void * d, const void * s, size_t n, HSet * S) {
     const uint64_t q = upl.put(d, s, n);
     if (S && q) S->seq = q;
@@ -387,14 +399,9 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
     };
     if (t.type == gguf::Q4_K || t.type == gguf::Q5_K) {
         m.rb = (int) gguf::type_row_bytes(t.type, K);
-        if (wv_lay) {
-            HSet & S = hset();
-            wv_place(m, t.data, t.nbytes, nullptr, 0, S);
-        } else
-        {
-            m.w = dput<uint8_t>(t.data, t.nbytes);
-            keep(t);
-        }
+        keep(t); // (t.data stays where it is)
+        if (wv_lay) wv_place(m, t.data, t.nbytes, nullptr, 0, nullptr);
+        else m.w = dput<uint8_t>(t.data, t.nbytes);
     } else if (t.type == gguf::Q6_K) {
         // two streams (rows_q6k): 192 B of values per block, and per row a meta stream of 18 B per block in
         // pairs (sc even | sc odd | d even | d odd)
@@ -449,7 +456,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
         }
         // main layers: ffn_down's tile-major values and meta pairs, every Q6_K fragment-ordered with the meta inline
         // (one stream: no meta, m.d stays null)
-        if (wv_lay) wv_place(m, qd, qn, md, mn, S);
+        if (wv_lay) wv_place(m, qd, qn, md, mn, &S);
         else
         {
             m.w = dput<uint8_t>(qd, qn, &S);
@@ -466,7 +473,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
             auto _ = lc.scope("repack IQ4_XS");
             parallel_rows(N, [&](int64_t r) { repack_iq4xs(t.data + (size_t) r * nb * 136, qd + (size_t) r * m.rb, nb); });
         }
-        if (wv_lay) wv_place(m, qd, qn, nullptr, 0, S);
+        if (wv_lay) wv_place(m, qd, qn, nullptr, 0, &S);
         else
         m.w = dput<uint8_t>(qd, qn, &S);
     } else if (t.type == gguf::Q3_K || t.type == gguf::IQ3_S) {
@@ -506,7 +513,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
             });
         }
         if (!exact) throw std::runtime_error(name + ": native Q3_K / IQ3_S repack is not exact");
-        if (wv_lay && wv_fd) wv_place(m, qd, qn, md, mn, S); // main-layer ffn_down: tile-major values and meta
+        if (wv_lay && wv_fd) wv_place(m, qd, qn, md, mn, &S); // main-layer ffn_down: tile-major values and meta
         else
         {
             m.w = dput<uint8_t>(qd, qn, &S);
@@ -524,7 +531,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
             auto _ = lc.scope("repack IQ4_NL");
             parallel_rows(N, [&](int64_t r) { repack_iq4nl(t.data + (size_t) r * nb * 144, qd + (size_t) r * m.rb, nb); });
         }
-        if (wv_lay) wv_place(m, qd, qn, nullptr, 0, S);
+        if (wv_lay) wv_place(m, qd, qn, nullptr, 0, &S);
         else
         m.w = dput<uint8_t>(qd, qn, &S);
     } else if (t.type == gguf::Q8_0) {
@@ -554,7 +561,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
                 }
             });
         }
-        if (wv_lay) wv_place(m, qd, qn, md, mn, S);
+        if (wv_lay) wv_place(m, qd, qn, md, mn, &S);
         else
         {
             m.w = dput<uint8_t>(qd, qn, &S);
@@ -577,7 +584,7 @@ size_t MKEngine::Impl::wv_relay(Mat & m, const uint8_t * w, const uint8_t * meta
     return r;
 }
 
-void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8_t * meta, size_t meta_n, HSet & S) {
+void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8_t * meta, size_t meta_n, HSet * S) {
     const bool q6f = m.type == T_Q6K;
     const size_t on = q6f ? wn + meta_n : wn, omn = q6f ? 0 : meta_n;
     const size_t moff = (wn + 255) & ~(size_t) 255;
@@ -605,11 +612,12 @@ void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8
         }
     }
     if (!dev) {
-        uint8_t * o = S.o.get(on);
-        uint8_t * om = meta_n ? S.om.get(meta_n) : nullptr;
+        if (!S) S = &hset();
+        uint8_t * o = S->o.get(on);
+        uint8_t * om = meta_n ? S->om.get(meta_n) : nullptr;
         wv_relay(m, w, meta, meta_n, o, om);
-        m.w = dput<uint8_t>(o, on, &S);
-        if (omn) m.d = reinterpret_cast<const __half *>(dput<uint8_t>(om, omn, &S));
+        m.w = dput<uint8_t>(o, on, S);
+        if (omn) m.d = reinterpret_cast<const __half *>(dput<uint8_t>(om, omn, S));
         return;
     }
     uint8_t * dw = dalloc<uint8_t>(on, false);
@@ -622,7 +630,9 @@ void MKEngine::Impl::wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8
         return mkl::wv_dev_launch(type, N, K, rb, sw, sm, meta_n, dw, dm, st, pp ? pp->dtab : nullptr, pp ? (int) pp->tab.size() : 0,
                                   pp ? pp->G : 0, pp ? pp->seg : 0);
     });
-    if (q) S.seq = relay_seq = q;
+    relay_seq = q;
+    if (S) S->seq = q;
+    else lead(q, wn + meta_n);
     m.w = dw;
     if (omn) m.d = reinterpret_cast<const __half *>(dm);
     m.fm = 1;

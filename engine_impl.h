@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <deque>
 #include <exception>
 #include "env_num.h"
 #include "mk_shared.cuh"
@@ -585,6 +586,13 @@ struct MKEngine::Impl {
     int hs_i = 0;
     Uploader upl;
     HSet & hset();
+    // an upload of n bytes whose source is the file's mapping (or own_keep) needs no buffer set, so nothing else holds the
+    // loader back: once more than UPL_LEAD bytes of them are queued it waits for the oldest. The pages they read were
+    // brought in ahead of the loader (Prefetch's 3 GiB window) and must be copied before memory pressure evicts them
+    static constexpr size_t UPL_LEAD = (size_t) 1 << 30;
+    std::deque<std::pair<uint64_t, size_t>> lead_q; // (its number in upl, its bytes)
+    size_t lead_n = 0;                              // (their sum)
+    void lead(uint64_t seq, size_t n);
     void put(void * d, const void * s, size_t n, HSet * S = nullptr);
     // device buffer of n bytes holding s (the weight allocations are recorded for MK_WDIGEST)
     template <class T> T * dput(const void * s, size_t n_elem, HSet * S = nullptr) {
@@ -613,7 +621,9 @@ struct MKEngine::Impl {
     uint64_t relay_seq = 0;      // the last device re-layout queued
     std::vector<void *> wv_tabs; // the probes' gather tables (cudaMalloc)
     int wv_dev_n = 0;
-    void wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8_t * meta, size_t meta_n, HSet & S);
+    // (S: the buffer set that w and meta are in; null: they stay valid until the load ends, and only a re-layout on the
+    // host takes a set)
+    void wv_place(Mat & m, const uint8_t * w, size_t wn, const uint8_t * meta, size_t meta_n, HSet * S);
     // after the weights: the staging buffer and the gather tables go back (before the KV cache is allocated)
     void wv_dev_done();
 
