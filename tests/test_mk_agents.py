@@ -756,7 +756,7 @@ class AgentsTests(unittest.TestCase):
     def test_a_long_conversation_that_waits_outlasts_finished_short_ones(self) -> None:
         """an agent's main conversation waits minutes for its subagents: a new one takes the slot of a finished one, a
         minute old, not the main conversation's"""
-        for idle in (60, 300, 420):  # (4.6 times as long, it lasts until 60 + its seconds are 4.6 times 60 + 60)
+        for idle in (60, 600, 1200):  # (4.6 times as long, it lasts until 300 + its seconds are 4.6 times 300 + 60)
             main = self.chat_of(1, 5000)
             turn, now, (own, done) = self.idle_slots(2, (main, idle), (self.chat_of(3, 600), 60))
             self.assertEqual(turn(_prompt(*self.chat_of(4, 600))), (done, 0), idle)

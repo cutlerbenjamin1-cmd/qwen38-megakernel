@@ -103,7 +103,7 @@ def common_prefix(a, b):
 
 
 EDIT_TAIL = 32  # tokens right before a reply that tell which message it answers (SlotScheduler.answered)
-IDLE_HALF_S = 60  # a conversation idle this long counts half when a slot is needed: one in use sends its next turn sooner
+IDLE_HALF_S = 300  # when a slot is needed, a conversation idle this long counts half: an agent's waits minutes for its tools
 
 
 def reply_starts(toks, marker):
@@ -214,8 +214,8 @@ class SlotScheduler:
     when the two share a long system prompt: a slot has no checkpoint inside it). A conversation whose client changed its
     history stays in its slot too (answered): what it discards there is its own old copy. When every free slot holds
     another conversation, the one that is cheapest to lose makes room: the tokens it would have to read again, counting
-    less the longer it has been idle (IDLE_HALF_S), so a long one that waits a few minutes for its tools outlasts short
-    ones that just finished, and one nobody continues goes in the end.
+    less the longer it has been idle (IDLE_HALF_S), so a long one that waits for its tools outlasts short ones that
+    just finished, and one nobody continues goes in the end.
     While slots decode, a waiting prompt is fed in chunks, one per cycle right before their step (a failed chunk fails
     only its own request: the step is a call of its own; MK_PF_MIX rows, default 256; MK_PF_MIX=0: MK_PF_CHUNK tokens
     between the cycles, default 512, 0: the whole prompt), so they keep decoding while a long prompt is read; while none decodes,
