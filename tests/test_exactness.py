@@ -85,7 +85,8 @@ else:
 # and /v1/responses answer with thinking (STUB_BREAK=nothink: without); a request with an image to a server started
 # without --mmproj is refused; with --agents and -v the slot prefill chunk line (STUB_BREAK=slotchunk: 0 whatever
 # MK_PF_SOLO asks; noslotline: none), with -v the engine's prefill chunk line (STUB_BREAK=nochunkline: none).
-# STUB_BREAK=srvd0 changes the replies of a server started with -d 0. With --agents 2 a chat request takes 0.4 s and GET /slots shows the requests in
+# STUB_BREAK=srvd0 changes the replies of a server started with -d 0; its reply lines name drafts unless -d is 0 or
+# STUB_NO_DRAFTS=1. With --agents 2 a chat request takes 0.4 s and GET /slots shows the requests in
 # flight as decoding (STUB_BREAK=serial: one at a time; beside: a reply that had another beside it changes)
 STUB_SERVER = STUB_ENV + r'''
 import contextlib, hashlib, json, os, sys, threading, time
@@ -134,6 +135,8 @@ class H(BaseHTTPRequestHandler):
         served[0] += 1
         if served[0] > 1 and os.environ.get("STUB_BREAK") != "nolog":
             print("#2 parked the cached conversation\n#2 side request done", flush=True)
+        if drafts != "0" and not os.environ.get("STUB_NO_DRAFTS"):
+            print("#1 reply: 7 tok in 0.1 s | 2.33 tok/cycle, 50% of 1,024 drafts accepted | finish stop", flush=True)
         key = os.environ.get("STUB_SALT", "") + os.environ.get("MK_KV", "") + json.dumps(json.loads(body), sort_keys=True)
         text = hashlib.sha256(key.encode()).hexdigest()[:24]
         if os.environ.get("STUB_BREAK") == "warm" and served[0] > 1: text += "!"
@@ -236,6 +239,9 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertIn("chunk 1280: 0000000000000000", out)
         self.assertIn("FAIL chunks D: MK_EXACT state digest", out)  # (STUB_BREAK has no cache in it: every cache's chunks break)
         self.assertIn("FAIL chunks: greedy ids identical", out)
+        rc, out = self.run_script("cap640", "--legs", "chunks", "--presets", "q8", STUB_BREAK="cap640")
+        self.assertEqual(rc, 1, out)  # (the smallest chunk the engine picks)
+        self.assertIn("chunk 640: 0000000000000000", out)
 
     def test_a_chunk_size_that_did_not_take_effect_fails(self) -> None:
         rc, out = self.run_script("pfcap", "--legs", "chunks", "--presets", "q8", STUB_BREAK="pfcap")
@@ -319,11 +325,11 @@ class ExactnessScriptTests(unittest.TestCase):
         log = os.path.join(self.tmp.name, "env_left.log")
         shell = {"MK_EXACT": "0", "MK_PF_CAP": "512", "MK_PF_SOLO": "64", "MK_AGENTS": "2", "MK_NO_MTP": "1",
                  "MK_CHAT_TEMPLATE_KWARGS": '{"enable_thinking":false}', "MK_SIDE_MAX": "0", "MK_LOOKUP": "1",
-                 "MK_FAULT": "cuda:1", "MK_TIMEOUT_S": "900"}
+                 "MK_FAULT": "cuda:1", "MK_STORE_LIVE": "1", "MK_TIMEOUT_S": "900"}
         rc, out = self.run_script("env_left", *legs, STUB_ENV_LOG=log, **shell)
         self.assertEqual(rc, 0, out)
         self.assertIn("(this shell's MK_AGENTS, MK_CHAT_TEMPLATE_KWARGS, MK_EXACT, MK_FAULT, MK_LOOKUP, MK_NO_MTP, MK_PF_CAP, "
-                      "MK_PF_SOLO, MK_SIDE_MAX not used: ", out)
+                      "MK_PF_SOLO, MK_SIDE_MAX, MK_STORE_LIVE not used: ", out)
         with open(log, encoding="utf-8") as f:
             runs = [set(ln.split()) for ln in f]
         self.assertGreater(len(runs), 10)
@@ -370,6 +376,14 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL deep D: the first turn's greedy reply without drafts equals the drafted one", out)
         self.assertEqual(out.count("PASS deep D, "), 4, out)
+
+    def test_a_deep_first_turn_that_made_no_drafts_fails(self) -> None:
+        for out, args, env in (("deepnd", (), {"STUB_NO_DRAFTS": "1"}), ("deepz", ("--depths", "0"), {})):
+            rc, out = self.run_script(out, "--legs", "deep", "--presets", "q8", *args, **env)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("FAIL deep: the first turn's greedy reply without drafts equals the drafted one", out)
+            self.assertIn("the warm server's first reply made no drafts", out)
+            self.assertEqual(out.count("PASS deep, "), 4, out)
 
     def test_the_deep_and_full_checks_name_the_chunk_the_engine_picked(self) -> None:
         rc, out = self.run_script("picked", "--legs", "deep,full", "--presets", "q8,F")

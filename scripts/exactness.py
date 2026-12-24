@@ -35,7 +35,7 @@ MK_ATTN_S8 MK_ATT_I8 MK_EMBD_DEVICE MK_EXACT MK_EXACT_SEG MK_EXACT_SPLIT MK_K8 M
 MK_PF_CAP MK_PF_SYNC MK_PF_Y1 MK_PREFILL
 MK_COPY_ORACLE MK_DRAFT MK_DRAFT_Q4 MK_LOOKUP MK_MTP MK_MTP_KVC MK_MTP_Q4 MK_MTP_WIN MK_NO_MTP MK_POLICY
 MK_AGENTS MK_CK_DEVICE MK_CK_EVERY MK_CK_SLOTS MK_PARK_MIB MK_PAR_RMAX MK_PF_CHUNK MK_PF_MIX MK_PF_SOLO MK_SIDE_MAX
-MK_SLOT_CK MK_SLOT_SPILL
+MK_SLOT_CK MK_SLOT_SPILL MK_STORE_LIVE
 MK_CHAT_TEMPLATE_KWARGS MK_CONTENT_SPECIALS MK_REASONING_FORMAT
 MK_FAULT MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT
 """.split()))
@@ -55,7 +55,9 @@ GREEDY, SAMPLED_REQ = {"temperature": 0}, {"temperature": 1.0, "top_p": 0.95, "t
 PROMPTS = {"code": "Write a C++ function that parses a GGUF header.",
            "story": "Tell me a short story about a lighthouse keeper."}
 SAMPLED = ["--temp", "1", "--top-p", "0.95", "--top-k", "20", "--seed", "7"]
-CHUNKS = (2048, 1280, 1024, 768)  # MK_PF_CAP values: multiples of 128, all >= 640 (smaller caps take another end-snapshot path); 1024 is the launchers' above 96k
+# MK_PF_CAP values, multiples of 128: 1024 is the launchers' above 96k, 1280 and 640 are what the engine picks for a window
+# cache; at 640 the checkpoint at a prompt's end is copied straight from the live state
+CHUNKS = (2048, 1280, 1024, 768, 640)
 SOLO = (100, 0)  # MK_PF_SOLO values: slot prefill chunks of 100 tokens (not a multiple of 32), the whole prompt
 # the server checks' system message: with exact reuse a request resumes at a checkpoint (a 64-token grid and each message
 # start), so the first turn must span several of them for the follow-up to reuse anything, as an agent's system prompt does
@@ -794,6 +796,7 @@ class Check:
                 big, tokens = s.fit(self.a.deep_tokens)
                 first = [SYS, user(big)]
                 r1, _ = s.chat(first, GREEDY)
+                drafted = s.logged(r"% of [\d,]+ drafts accepted")  # (its reply line)
                 cases, warm, cached = self.turn_cases(first + [assistant(r1)]), {}, {}
                 # the last function but a few, so the divergence sits deep in the prompt
                 names = re.findall(r"def (step_\d+)\(", big)
@@ -807,8 +810,12 @@ class Check:
             with Server(self, f"deep_{preset}_d0", ["-d", "0"], env=env, ctx=120000) as s:
                 r0, _ = s.chat(first, GREEDY)
             label = "" if preset == "q8" else f" {preset}"
-            self.verdict(r0 == r1, f"deep{label}: the first turn's greedy reply without drafts equals the drafted one",
-                         f"without: {r0!r}\ndrafted: {r1!r}")
+            what = f"deep{label}: the first turn's greedy reply without drafts equals the drafted one"
+            if drafted:
+                self.verdict(r0 == r1, what, f"without: {r0!r}\ndrafted: {r1!r}")
+            else:
+                self.verdict(False, what, "the warm server's first reply made no drafts (no MTP layer in the model, or "
+                                          "--depths 0), so both sides ran plain decoding")
             self.against_fresh("deep", preset, cases, warm, cached, env_all, 120000, tokens // 2)
 
     def full(self):
