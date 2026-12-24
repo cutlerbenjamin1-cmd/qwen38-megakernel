@@ -4,10 +4,10 @@ import random
 import time
 
 import mk_limits
-from mk_chat import OutputParser, StopMatcher, check_params, stop_strings
+from mk_chat import OutputParser, StopMatcher, check_params, own_tags, stop_strings
 from mk_errors import BadRequest, ClientGone, ContextOverflow, PrefillCancelled
 from mk_limits import FLT_MAX, TOPK_MAX
-from mk_log import CON, log, plural, rlog, secs
+from mk_log import CON, log, one_line, plural, rlog, secs
 from mk_media import VideoBytes
 
 # prompt tokens below which the prompt line shows no rate: a few launches' latency (and with --agents the other slots'
@@ -215,8 +215,13 @@ class GenerateMixin:
         # control tokens the model generates that do not end the reply (<|im_start|>, <|vision_pad|>, ...): their text
         # stays out of the reply, as llama-server's without --special, and stop strings still match it
         ctl, hidden = self.control_ids, []
+        # a stream's keep-alive, for the time the parser holds text back (a call to a function that was not offered, a typed
+        # value, up to its end). It writes from this thread, as emit does: between two events, never at once with one
+        alive = getattr(self.on_progress, "alive", None)
         while n_gen < max_new and not aborted:
             if not pending:
+                if alive is not None:  # (a write that fails here: gone() is True)
+                    alive(reused, len(toks))
                 if gone():  # once per engine cycle: a closed connection stops the GPU work here
                     aborted = True
                     break
@@ -277,8 +282,20 @@ class GenerateMixin:
                 log(f"#{rid} dropped {plural(len(parser.calls) - 1, 'complete tool call')} after the first "
                     "(parallel_tool_calls false)")
         if parser.late:
-            log(f"#{rid} the model ended its reply inside its thinking, right after a complete call to {parser.late}: returned "
-                "as a tool call")
+            n, k = parser.late, parser.late_before
+            names = ", ".join(one_line(c["function"]["name"], 80) for c in parser.calls[:8]) + (", ..." if n > 8 else "")
+            log(f"#{rid} the model ended its reply inside its thinking, right after "
+                + (f"a complete call to {names}: " if n == 1 else f"{n} complete calls ({names}): ")
+                + ("returned as tool calls" if len(calls) > 1 else "returned as a tool call" if n == 1 else
+                   "the first returned as a tool call")
+                + (f"; not returned, so not run: {plural(k, 'complete call')} right before" if k else ""))
+        # (the arguments go out as parsed; the console names them, without their text)
+        for keys, what, why in ((own_tags, "tool-call tags inside", "a text that quotes one"),
+                                (parser.extra, "dropped a doubled </parameter> after", "a value that ends in the tag")):
+            odd = [f"{one_line(c['function']['name'], 80)}.{one_line(k, 80)}" for c in calls for k in keys(c)]
+            if odd:
+                log(f"#{rid} {what} {plural(len(odd), 'returned argument')} ({', '.join(odd[:4])}"
+                    f"{', ...' if len(odd) > 4 else ''}): a call the model wrote wrong, or {why}")
         rest = parser.unparsed()
         if hidden:  # (shown here, kept out of the reply)
             names = sorted({self.eng.piece(t).decode(errors="replace") for t in hidden})

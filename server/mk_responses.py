@@ -20,7 +20,7 @@ from mk_errors import BadRequest
 # base64. Not secret (the item has the text as reasoning_text content too): it brings the reasoning back for clients that
 # return only encrypted_content, so the next prompt renders the turn as it was generated
 RESP_REASONING = "mk-reasoning-1:"
-RESP_KEEPALIVE_S = 10.0  # a stream's response.in_progress events during a long prefill (clients time out idle streams)
+RESP_KEEPALIVE_S = 10.0  # a stream that sent nothing for this long gets a keep-alive (clients time out idle streams)
 INFLATE_STEP = 1 << 16  # reasoning_open's zlib output (and input) per call, charged to the budget before the call
 
 

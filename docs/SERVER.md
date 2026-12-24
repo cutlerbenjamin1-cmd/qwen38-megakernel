@@ -36,7 +36,7 @@ The launchers start the server with the recommended settings:
 scripts/serve.sh                     # Linux / WSL2: http://127.0.0.1:8080, 120,000-token context
 scripts/serve.sh 8080 64000          # port, context
 scripts/serve.sh 8080 262144         # the model's full context on 24 GB (preset F above 176k)
-MK_HOST=0.0.0.0 MK_API_KEY=<a secret> scripts/serve.sh   # reachable from other machines on the LAN, with a key
+MK_HOST=0.0.0.0 MK_API_KEY=change-me scripts/serve.sh   # reachable from other machines on the LAN, with a key of yours
 ```
 
 ```bat
@@ -66,17 +66,17 @@ python3 server/mk_server.py -m Qwen3.8-27B-UD-Q4_K_XL.gguf -c 120000 --kv q8 -d 
 
 Side requests, parking, checkpoints and keep-warm use the server's defaults in both cases.
 
-The port opens before the model loads: until the load is done every request gets llama-server's 503 `Loading model`
-(`/health` answers 200 `{"status": "ok"}` once ready), and a port that is already taken fails at once instead of after
-the load. With the model on a local disk the server is ready in about 12 s under WSL2 (model on ext4) and about 7 s
-natively on Windows (NVMe). Under WSL2, keep the GGUF on the Linux filesystem: files on `/mnt/c` load several times
-slower. Before it answers requests, the server runs one prefill and one decode cycle, so a context too large for the
-card fails at startup rather than on the first request: the engine refuses a KV cache that does not fit, naming the
-`-c` that fits (with `MK_VRAM_OVERCOMMIT=1` it loads anyway, with a warning, and on a driver with the CUDA sysmem
-fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A startup line gives the page-locked
-(pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table and the `MK_CK_SLOTS`
-checkpoints of ~0.17 GB each) and, with the host cache on, how much more it can pin as it fills; `/props` has the
-current total. There is no overall cap: those settings bound it.
+The port opens before the model loads: until the load is done every request gets llama-server's 503 `Loading model`, in
+the error shape of its API (`/health` answers 200 `{"status": "ok"}` once ready), and a port that is already taken
+fails at once instead of after the load. With the model on a local disk the server is ready in about 12 s under WSL2
+(model on ext4) and about 7 s natively on Windows (NVMe). Under WSL2, keep the GGUF on the Linux filesystem: files on
+`/mnt/c` load several times slower. Before it answers requests, the server runs one prefill and one decode cycle, so a
+context too large for the card fails at startup rather than on the first request: the engine refuses a KV cache that
+does not fit, naming the `-c` that fits (with `MK_VRAM_OVERCOMMIT=1` it loads anyway, with a warning, and on a driver
+with the CUDA sysmem fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A startup line gives
+the page-locked (pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table and the
+`MK_CK_SLOTS` checkpoints of ~0.17 GB each) and, with the host cache on, how much more it can pin as it fills; `/props`
+has the current total. There is no overall cap: those settings bound it.
 
 Ctrl+C (SIGINT) ends the server with exit code 0 and SIGTERM with 143, during the load, a prefill or a decode alike:
 the port closes, the console is given back and the process ends without waiting for the engine call in flight (a call
@@ -613,7 +613,8 @@ them; the request is translated to a chat request, as llama-server does.
   the template states the effort at the start of the prompt, so another level would process all of it again.
 - **Message threads** (a beta; the SDKs' thread helper and tool runner use them): the server stores no conversations. A
   request that creates a thread is answered as any other; one that continues a thread, which holds only the new
-  messages, is Anthropic's 404 `thread_not_found`, on which the SDKs send the whole conversation again.
+  messages, is Anthropic's 404 `thread_not_found`, on which the SDKs send the whole conversation again. That 404 is
+  routine, one for each later turn: it has no console line, and `/metrics` counts it as a request, not as a bad one.
 - **Fields the server does not act on:** `output_format`, `output_config`'s format, `context_management` and
   `container` are accepted with a one-time console warning (clients send some of them on every request): a
   structured-output request gets plain text here, where `response_format` on the chat route is a 400.
@@ -624,14 +625,17 @@ them; the request is translated to a chat request, as llama-server does.
   (with `stop_sequence`) or `tool_use`; `usage` with `input_tokens` (prefilled), `cache_read_input_tokens` (reused from
   the cache), `output_tokens` and `output_tokens_details.thinking_tokens`.
 - **Streams:** `message_start` and `ping` when the prefill starts (with images to encode, when they start encoding),
-  `ping` again every 10 s while they encode and while a long prefill runs ([Streaming](#streaming-and-tool-calls)),
+  `ping` again whenever nothing went out for 10 s ([Streaming](#streaming-and-tool-calls)),
   `content_block_start` / `content_block_delta` (`thinking_delta`, then `signature_delta` at the block's end,
   `text_delta`, and `input_json_delta` pieces of each tool call's input as it is generated) / `content_block_stop`,
   `message_delta`, `message_stop`; an error after the start is an `error` event.
 - **Errors** in Anthropic's shape: `{"type": "error", "error": {"type": "invalid_request_error", ...}, "request_id":
-  ...}`. Every answer on `/v1/messages` has its id in the `request-id` header.
+  ...}`, on `/v1/messages` and on `GET /v1/models` with an `anthropic-version` header, the 503 while the model loads
+  included. Every answer to these requests has its id in the `request-id` header. The one exception is the 503 past
+  `MK_MAX_CONNECTIONS`: it goes out before the request is read, in llama-server's shape and without an id.
 - **`GET /v1/models`** and `/v1/models/<id>` with an `anthropic-version` header (the Anthropic SDKs send it): the one
-  model as Anthropic's Models API describes it, with `max_input_tokens` (the context) and `capabilities`.
+  model as Anthropic's Models API describes it, with `max_input_tokens` (the context) and `capabilities`. The list is
+  empty for the page after or before that model (`after_id`, `before_id`) and for `lifecycle[]` values without `active`.
 
 ### OpenAI Responses API
 
@@ -672,11 +676,11 @@ request is translated to a chat request and generated by the same code, with the
   is used); what it inflates to counts toward `MK_MAX_INFLIGHT_MB` with the body (past it a 503 with `Retry-After`,
   unless no other request holds any).
 - **Streams:** `response.created` and `response.in_progress` when the prefill starts (a refused request gets its HTTP
-  status instead; with images or video to encode, when they start encoding), `response.in_progress` again every 10 s
-  while they encode and while a long prefill runs (clients drop a silent stream: Codex after 300 s), then per output
-  item `response.output_item.added`, `response.content_part.added`, its deltas
-  (`response.reasoning_text.delta`, `response.output_text.delta`, `response.function_call_arguments.delta` as the call
-  is generated; a custom tool's input whole at its end), the done events and `response.output_item.done`, and last
+  status instead; with images or video to encode, when they start encoding), `response.in_progress` again whenever
+  nothing went out for 10 s ([Streaming](#streaming-and-tool-calls)), then per output item
+  `response.output_item.added`, `response.content_part.added`, its deltas (`response.reasoning_text.delta`,
+  `response.output_text.delta`, `response.function_call_arguments.delta` as the call is generated; a custom tool's
+  input whole at its end), the done events and `response.output_item.done`, and last
   `response.completed` (or `response.incomplete`) with the usage; every event has its `sequence_number`. An error after
   the start is `response.failed` (code `server_error`; `invalid_prompt` for a request found invalid then).
 - **Errors** in OpenAI's shape: `{"error": {"message": ..., "type": "invalid_request_error", "param": null, "code":
@@ -697,37 +701,43 @@ the prompt exactly as a generation request would (template, tools, images as the
 Streams follow each API's event format (above). A stream opens (status 200, its headers and first event) when the
 prompt's images start encoding or its prefill begins, not at the first token: on `/v1/chat/completions` with the
 `{"role": "assistant", "content": null}` chunk, on `/v1/messages` with `message_start` and a `ping`, on `/v1/responses`
-with `response.created` and `response.in_progress`. While the prompt is processed (image encodes, a long prefill), a
-stream that has sent nothing for 10 s gets a keep-alive: an SSE comment line (`: keep-alive`) on chat (with
+with `response.created` and `response.in_progress`. A stream that has sent nothing for 10 s gets a keep-alive, while the
+prompt is processed (image encodes, a long prefill) and while generated text is held back (a call to a function that was
+not offered, a value that goes out whole at its end: below): an SSE comment line (`: keep-alive`) on chat (with
 `return_progress` the prefill's `prompt_progress` chunks come instead), a `ping` event on `/v1/messages`,
-`response.in_progress` on `/v1/responses`; clients and proxies with a read timeout drop a silent stream (Codex after
-300 s). The events from the first token on are those of a stream without them. What is refused before the opening (bad
-parameters, a prompt longer than the context, the 503s) is an HTTP error with its status; a failure after it is the
-stream's last event ([errors](#errors-cancels-and-disconnects)). A request waiting for the engine (with `--agents`, for
-a free slot) sends nothing until its prompt starts.
+`response.in_progress` on `/v1/responses` (with the output items so far); clients and proxies with a read timeout drop a
+silent stream (Codex after 300 s). The other events are those of a stream without them. What is refused before the
+opening (bad parameters, a prompt longer than the context, the 503s) is an HTTP error with its status; a failure after
+it is the stream's last event ([errors](#errors-cancels-and-disconnects)). A request waiting for the engine (with
+`--agents`, for a free slot) sends nothing until its prompt starts.
 
 Tool calls are parsed as the model writes them:
 
 - The calls start at the first `<tool_call>` whose `<function=NAME>` names an offered function (whitespace allowed
-  between), or any other function when the call is complete, with both closing tags: the client gets the call and can
+  between), or any other function when the call is complete (below): the client gets the call and can
   answer that there is no such tool. Any other `<tool_call>` before that, one quoted in prose or a call to another
   function left open, is `content` like the text around it. A stream holds a call to another function back until its
   closing tags, a new `<tool_call>` or the reply's end decides which it is.
-- A parameter's value ends at a `</parameter>` that more of its call follows: both closing tags (`</function>`,
-  `</tool_call>`), or `<parameter=NAME>` with a NAME of the function's schema (any NAME when the schema lists no
-  parameters or may take others: `additionalProperties`, `patternProperties`, `$ref`, `allOf`, `anyOf`, `oneOf`),
-  whitespace allowed between. Any other `</parameter>` is the value's text, so a file that contains tool-call markup
-  arrives whole. The format has no escape: a value that holds `</parameter>` right before one of those still ends there.
-  A new call's head (`<tool_call>` and the `<function=NAME>` of an offered function) after a `</parameter>`, or after
+- A `<tool_call>` may hold several `<function=NAME>`...`</function>`: each is a call of its own, to an offered function or
+  not. A call is complete at `</function>` and `</tool_call>`, or at `</function>` and the next call's `<function=NAME>`
+  (whitespace allowed between). A stream holds such a next call back until it is complete when its function was not
+  offered.
+- A parameter's value ends at a `</parameter>` that more of its call follows: the end of the call, or any
+  `<parameter=NAME>`, whitespace allowed between. NAME need not be in the function's schema: a parameter the model makes
+  up is an argument of its own, which the client can refuse, and the one before it stays as written. Any other
+  `</parameter>` is the value's text, so a file that holds the tag arrives whole. The format has no escape: a value that
+  holds `</parameter>` right before one of those still ends there. Of several `</parameter>` in a row there, the first
+  ends the value and the others are dropped: the console names the argument, as a value that really ends in the tag loses
+  it. A new call's head (`<tool_call>` and the `<function=NAME>` of an offered function) after a `</parameter>`, or after
   one of the closing tags behind it, ends the value too, and leaves its call open. A parameter given twice keeps its
-  last value.
-- A call counts only with both closing tags (`</function>`, `</tool_call>`): one cut by `max_tokens` or a stop string,
-  or left open at the end of the reply, is returned as text at the end of `content`. Complete calls before it are still
-  returned; `finish_reason` is "length" after `max_tokens`, and also when the reply has complete calls and a call that
-  was started (its function name written) and never completed, however the reply ended (the end of generation or a stop
-  string inside it, or a new `<tool_call>` before its closing tags), so a client that runs the complete calls sees that
-  the reply is cut (Anthropic `max_tokens`, Responses `incomplete`); else "tool_calls" after complete calls and "stop"
-  without them.
+  last value. The console also names each returned argument that still holds a closing tag right before a `<parameter=`
+  or `<function=`, without its text: a call the model wrote wrong, or a text that quotes one.
+- A call counts only when it is complete: one cut by `max_tokens` or a stop string, or left open at the end of the
+  reply, is returned as text at the end of `content`. Complete calls before it are still returned; `finish_reason` is
+  "length" after `max_tokens`, and also when the reply has complete calls and a call that was started (its function name
+  written) and never completed, however the reply ended (the end of generation or a stop string inside it, or a new
+  `<tool_call>` before its closing tags), so a client that runs the complete calls sees that the reply is cut (Anthropic
+  `max_tokens`, Responses `incomplete`); else "tool_calls" after complete calls and "stop" without them.
 - A parameter's value is typed by the JSON types its schema allows, as llama.cpp's qwen3-coder parser types it
   (`type`, a type list, `anyOf` / `oneOf`, `allOf`, `enum`, `const`, a `$ref` into the tool's `parameters`; a parameter
   without a schema, or one llama.cpp cannot read: any type): only a string, the text (an `Optional[str]` value `1234`
@@ -738,7 +748,7 @@ Tool calls are parsed as the model writes them:
   `id`, `type` and `function.name` (`arguments` "") once the function name is complete, then entries with `index` and
   pieces of `function.arguments`. A string value goes out as it is generated (JSON-escaped), other values whole at
   their end, decoded as in the non-streamed reply (a value that may be a string or another type: at its end, unless
-  its first character already rules the others out); the closing brace comes with the call's closing tags. The pieces
+  its first character already rules the others out); the closing brace comes when the call is complete. The pieces
   of a complete call add up to the non-streamed reply's `arguments` byte for byte (a parameter the model gives twice:
   both values are sent, and a JSON parser keeps the last, as the reply does).
 - A call the stream started that is then cut (`max_tokens`, a stop string) or left open keeps arguments that are not
@@ -751,11 +761,13 @@ Tool calls are parsed as the model writes them:
   carries the calls (Qwen3.8's template tells the model not to write there). The console logs how many characters were
   dropped.
 - A call the model writes inside its thinking is a draft: it stays reasoning text and is not returned as a call. One
-  exception, on all three APIs: the model ends its reply without a `</think>`, right after a complete call to an offered
-  function (only whitespace after it). That call, the last one, is returned after the reasoning (in a stream too, where
-  its markup has already gone out as reasoning), with the `finish_reason` of any tool call, and the console logs it. A
-  reply that `max_tokens`, `t_max_predict_ms` or a stop string ends there has no such call, nor has one where the call's
-  text holds the head of another call to an offered function (a quoted call cannot be told from a draft left open).
+  exception, on all three APIs: the model ends its reply without a `</think>`, right after complete calls to offered
+  functions (one or several in a row, with only whitespace between and after them). All of those are returned after the
+  reasoning (in a stream too, where their markup has already gone out as reasoning), with the `finish_reason` of any
+  tool call; the first of them only with `parallel_tool_calls: false`. A reply that `max_tokens`, `t_max_predict_ms` or a
+  stop string ends there has no such calls, and the row of returned calls starts behind one whose text holds the head of
+  another call to an offered function (a quoted call cannot be told from a draft left open). The console logs what was
+  returned, and how many complete calls right before were not.
 - `parallel_tool_calls: false`: no call is started after the first complete one. `tool_choice: "none"`: the tools stay
   in the prompt and calls come back as text, as in llama-server.
 
@@ -1149,7 +1161,7 @@ the rest:
 | `llamacpp:requests_processing`, `llamacpp:requests_deferred` | the running request; requests waiting for the engine |
 | `megakernel:prompt_tokens_reused_total` | prompt tokens reused from the cache |
 | `megakernel:decode_cycles_total`, `megakernel:draft_tokens_total`, `megakernel:draft_tokens_accepted_total` | engine cycles, MTP drafts made and accepted |
-| `megakernel:requests_total`, `..._bad_total`, `..._failed_total`, `..._cancelled_total` | generation requests: received, answered 4xx, failed 5xx, client disconnected |
+| `megakernel:requests_total`, `..._bad_total`, `..._failed_total`, `..._cancelled_total` | generation requests: received, answered 4xx (but a message thread's routine 404), failed 5xx, client disconnected |
 | `megakernel:side_requests_total`, `megakernel:side_requests_dropped_total` | side requests; those after which the cached conversation was lost |
 | `megakernel:side_conversations_parked_total`, `megakernel:side_conversations_resumed_total` | side conversations kept; continued as side requests |
 | `megakernel:parks_total`, `megakernel:park_restores_total`, `megakernel:park_evictions_total` | conversations parked, brought back, evicted |
@@ -1295,7 +1307,7 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | images per request, `MK_MAX_IMAGES` | 32 | 400 |
 | pixels per image or video frame, `MK_IMAGE_MAX_PIXELS` | 100,000,000 | 400, checked from the header before decoding |
 | aspect ratio of an image or video frame, long side / short side (fixed: Hugging Face's Qwen-VL processor's) | 200 | 400, checked from the size before decoding or resizing |
-| an image's decode, by its header's size (fixed) | a JPEG's scans: 100; a GIF's first frame: its LZW strings at most twice its pixels + 1,048,576; memory: 32 bytes per pixel + twice the file + 16 MiB | 400: scans and LZW strings counted before decoding, memory as the decode allocates it |
+| an image's decode, by its header's size (fixed) | a JPEG's scans: 40, and none that codes the same coefficients twice; a GIF's first frame: its LZW strings at most twice its pixels + 1,048,576; memory: 32 bytes per pixel + twice the file + 16 MiB | 400: scans and LZW strings counted before decoding, memory as the decode allocates it |
 | video frames per request, `MK_MAX_VIDEO_FRAMES` | 256 (128 s at 2 fps) | 400 as soon as the frame past it is decoded |
 | stop strings | 64, of at most 1,024 characters | 400 |
 | arrays and objects nested in a request body, or in a tool call's arguments (fixed) | 512 levels, on every Python (its own json stops where the version and the thread's stack let it) | 400 "the request body must be a JSON object"; arguments nested deeper count as not JSON |
@@ -1331,12 +1343,13 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
   means 4.8 GB of RGB per frame). Without the header check, a clip of 11000 x 10000 frames took 5.2 s, 0.66 GB in the
   server and 2 GB in ffmpeg before its frames were refused; with it, 0.05 s and ~50 MB.
 - **Why the decode limits:** stb_image bounds neither a decode's time nor its memory by the size the header declares.
-  A progressive JPEG can repeat empty 10-byte scans, each a pass over the whole image (~24 ms at 100 Mpx: a 1 MB file
-  ~40 minutes); a PNG's zlib data can inflate far past its header's size (a 407 KB 64 x 64 PNG to 400 MB); each LZW
-  code of a GIF costs its whole string, also past the frame's end (a 1 MB 16 x 16 GIF: 5.7 s); and a decode runs under
-  the engine's lock. With the limits such files are refused in milliseconds, and no valid file reaches them: encoders
-  write at most ~20 scans (libjpeg's progressive script: 10, 18 for CMYK), a valid LZW stream expands to its frame's
-  pixels once, and the costliest valid decode, a 16-bit RGBA interlaced PNG, peaks at 28 bytes a pixel.
+  A progressive JPEG can repeat empty 10-byte scans, each a pass over the whole image (25-150 ms at 100 Mpx, so 40
+  minutes or more for a 1 MB file; up to 3.7 s for a scan that codes coefficients anew); a PNG's zlib data can inflate
+  far past its header's size (a 407 KB 64 x 64 PNG to 400 MB); each LZW code of a GIF costs its whole string, also past
+  the frame's end (a 1 MB 16 x 16 GIF: 5.7 s); and a decode runs under the engine's lock. With the limits such files are
+  refused in milliseconds, and no valid file reaches them: encoders write at most ~20 scans (libjpeg's progressive
+  script: 10, 18 for CMYK), a valid LZW stream expands to its frame's pixels once, and the costliest valid decode, a
+  16-bit RGBA interlaced PNG, peaks at 28 bytes a pixel.
 - **Context:** no more images are decoded once the prompt cannot fit the context (see the 400 above).
 
 ## Engine calls behind the server
