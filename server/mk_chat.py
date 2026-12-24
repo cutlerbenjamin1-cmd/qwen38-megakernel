@@ -752,6 +752,8 @@ def check_params(body):
         raise BadRequest(f"{field}: {why}")
     if not isinstance(body.get("messages"), list):
         bad("messages", "an array of messages is required")
+    if body.get("stream") is not None and not isinstance(body["stream"], bool):  # ("false" would stream)
+        bad("stream", "true or false")
     for k in ("n", "n_cmpl"):
         if body.get(k) not in (None, 1):
             bad(k, "one choice per request (the engine runs one sequence): send several requests instead")

@@ -776,7 +776,8 @@ does: top_k, top_p, min_p and temperature in llama.cpp's default order (others i
 when one is set), e.g. the web UI's "edkypmxt". A body that is not a JSON object (or not in UTF-8: UTF-16 and UTF-32 are
 refused, as RFC 8259 asks), non-numeric sampling values and a missing `messages` array are 400s too, and so is a tool
 that is not an object whose function (wrapped or flat) is an object with a non-empty string `name` and `parameters`
-absent, null or an object (Anthropic: `input_schema`), checked before the prompt is rendered. A lone UTF-16 surrogate in
+absent, null or an object (Anthropic: `input_schema`), checked before the prompt is rendered, and a `stream` that is
+not `true`, `false` or `null`. A lone UTF-16 surrogate in
 a request body (a `\ud800`-`\udfff` escape without its pair, or its raw UTF-8 bytes: JS clients send them when they cut
 a string inside a pair) is replaced with U+FFFD, as a JS client's UTF-8 encoder would, and the request runs (a one-time
 console warning). The same goes for one written as an escape inside JSON text in a string (a tool call's `arguments` in

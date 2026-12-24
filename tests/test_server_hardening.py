@@ -1398,6 +1398,21 @@ class BadFieldTests(_GateCase):
                                   f'{{{self.MSG}, "max_tokens": 2, {extra}}}'.encode())
             self.assertEqual(st, 200, (extra, out[:200]))
 
+    def test_stream_is_a_boolean(self) -> None:
+        h = [("Content-Type", "application/json")]
+        msgs = [{"role": "user", "content": "hi"}]
+        routes = (("/v1/chat/completions", {"messages": msgs}), ("/v1/messages", {"messages": msgs}), ("/v1/responses", {"input": "hi"}),
+                  ("/v1/chat/completions/input_tokens", {"messages": msgs}))
+        for path, body in routes:
+            for v in ("false", "true", "", 0, 1, [], {}):
+                st, _, out = self.ask(self.http_, "POST", path, h, json.dumps({**body, "stream": v}).encode())
+                self.assertEqual((st, b"stream: true or false" in out), (400, True), (path, v, out[:300]))
+        self.assertEqual(self.srv.eng.calls, [])
+        for path, body in routes[:3]:
+            for v in (None, False, True):
+                st, head, out = self.ask(self.http_, "POST", path, h, json.dumps({**body, "max_tokens": 2, "stream": v}).encode())
+                self.assertEqual((st, dict(head)["Content-Type"]), (200, "text/event-stream" if v else "application/json"), (path, v))
+
     def test_content_parts_and_tool_calls_of_the_wrong_type(self) -> None:
         for content in ('["hi"]', '[1]', '[null]', '["hi", {"type": "text", "text": "x"}]', '[{"type": "text", "text": "x"}, "hi"]'):
             self.refused(f'{{"messages": [{{"role": "user", "content": {content}}}]}}', b"content part")
