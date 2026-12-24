@@ -242,10 +242,11 @@ void MKEngine::Impl::ck_wait_restore(int dl) {
     if (ck_rs_next >= CK_NG) ck_rs_src = -1; // (stream 0 waited for all of it)
 }
 
-void MKEngine::Impl::ck_save_end(int si) {
+void MKEngine::Impl::ck_save_end(int si, bool rings) {
     ck_wait_restore();
     CkSlot & s = ck[si];
     const auto t0 = std::chrono::steady_clock::now();
+    if (rings && ring_bytes_ck > 0) ring_snap_begin(1, &si); // (on ck_sv before the copies below: s.ev covers them)
     if (s.dmem) { // device checkpoint: stream-ordered device copies
         CK(cudaMemcpyAsync(s.dstate, hb.dstate, CK_NS * 4, cudaMemcpyDeviceToDevice, 0));
         CK(cudaMemcpyAsync(s.conv, hb.conv, CK_NC * 4, cudaMemcpyDeviceToDevice, 0));
@@ -272,7 +273,7 @@ void MKEngine::Impl::ck_save_end(int si) {
     s.ctl = hctl;
     s.pos = hctl.dn_c;
     s.pin = false;
-    s.ring_ok = false; // (no KV window rings: a restore refills them)
+    s.ring_ok = rings && s.ring != nullptr; // (without the KV window rings a restore refills them)
     ck_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (memlog)
         fprintf(stderr, "[mk-mem] checkpoint save at %d enqueued in %.2f ms (%s)\n", s.pos, ck_ms,

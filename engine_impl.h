@@ -210,7 +210,8 @@ struct MKEngine::Impl {
     // - the MK_KV_WIN ring / main split is taken per query tile (PBufs::wsrow), as decode takes it per row,
     // - checkpoints sit on the absolute 32-token scan grid (ck_exact is snapped like the others; callers restore only
     //   checkpoints of a prefill that started on the grid, which every restore and a prefill from 0 do) and are only
-    //   saved inside the batched prefill (no end-of-prompt save: the prompt's last row runs through the megakernel),
+    //   saved inside the batched prefill or where a cancelled one stopped (no end-of-prompt save: the prompt's last row
+    //   runs through the megakernel),
     // - with MK_KV_WIN, a checkpoint also keeps the q8 window rings as of its position (a restore then needs no
     //   lossy refill from the low-bit main buffer); pinned host, ~NKV * kvrc * 272 B per ring side and slot.
     // The caller (mk_server --exact-reuse) never appends to decoded rows: it restores the last checkpoint at or
@@ -269,8 +270,9 @@ struct MKEngine::Impl {
     void ck_issue_restore();
     // stream 0: wait for the restore groups up to the one holding DeltaNet layer dl (-1: all of them)
     void ck_wait_restore(int dl = -1);
-    // checkpoint at the end of a prompt into slot si (prefill read ctl back after its last launch: hctl is the device's)
-    void ck_save_end(int si);
+    // checkpoint at the end of a prompt into slot si (prefill read ctl back after its last launch: hctl is the device's);
+    // rings (MK_EXACT, a batched part that stopped: MKEngine::cancel): with the KV window rings as they are
+    void ck_save_end(int si, bool rings = false);
     void ck_restore(int si);
     // MK_KV_WIN: the sequence goes back to position P (checkpoint restore, truncate). The abandoned positions P .. kv_top - 1
     // (kv_top: every launch's rows, draft rows included) occupied the ring slots of the window rows P - kvrc .. kv_top - kvrc - 1,
@@ -1099,7 +1101,7 @@ struct MKEngine::Impl {
         std::vector<CkSlot> ck;
         std::vector<CkChunk> ck_plan;
         std::vector<RingSide> rsides[N_ATT_SLOTS]; // MK_EXACT + MK_KV_WIN: its window rings as its checkpoints copy them
-        std::vector<int> prompt; // slot_begin's prompt (a cancelled chunk queues the rest again from it)
+        std::vector<int> prompt; // slot_begin's prompt (a cancelled call queues the rest again from it)
         std::vector<int> pend;   // prompt tokens slot_begin queued, not prefilled yet
         std::vector<int> dv_ids; // its draft vocabulary (swapped with Impl's dv_* by lane_swap, as hb)
         std::vector<uint8_t> dv_in;
@@ -1165,7 +1167,7 @@ struct MKEngine::Impl {
     // so at most lanes.size() <= NSEQ of them, what Launch::ln holds
     void slots_ok(const std::vector<int> & slots);
     // a slot call's body f on lanes ks (the slot it leaves live stays so: own_live); an MKCudaError marks every lane in
-    // ks dead on its way to the caller (MKCancelled does not: the prefill put the state back itself)
+    // ks dead on its way to the caller (MKCancelled does not: the prefill left a state the next one goes on from)
     template <class F> void lanes_call(const std::vector<int> & ks, F f) {
         try {
             f();

@@ -506,6 +506,16 @@ class PromptMixin:
                     return eng.prefill(toks[start:], gen, cks, imgs), start
                 return eng.prefill(toks[start:], gen, cks), start
 
+        def resume(start):  # feed(start); a client that left: an MK_EXACT engine holds the prompt up to where it stopped
+            try:
+                return feed(start)
+            except PrefillCancelled:
+                if eng.exact:  # (with its images, without its generation prompt: the next request resumes there)
+                    n = len(eng.sequence())
+                    self.img_spans = [s for s in spans if s[0] < n]
+                    self.live_gen, self.live_tools, self.live_low = -1, tools, self.next_low
+                raise
+
         self.img_spans = []  # (until the prefill succeeds)
         had = f"the prompt matches {match:,} of the {len(seq):,} cached tok" + (
             f" (to the image at {img_cut:,}, which differs)" if img_cut is not None else "")
@@ -522,12 +532,12 @@ class PromptMixin:
             ck = max((p for p in eng.checkpoints() if 0 < p <= lcp), default=0)
             if ck and eng.rewind_to(ck):
                 self.cache_note = f"{had}: resumed at the checkpoint at {ck:,}"
-                r = feed(ck)
+                r = resume(ck)
             else:
                 eng.reset()
                 self.cache_note = ("nothing cached" if not seq else f"CACHE MISS: {had}, no checkpoint before that"
                                    if match >= MISS_MIN else f"nothing reused: {had}")
-                r = feed(0)
+                r = resume(0)
         self.img_spans = spans
         self.live_gen, self.live_tools, self.live_low = gen, tools, self.next_low
         self.side_ready = self.side is not None

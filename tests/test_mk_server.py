@@ -375,6 +375,32 @@ class MegakernelVisionTests(unittest.TestCase):
         self.assertEqual(reused, 10)
         self.assertEqual(srv.eng.calls[-3:-1], [("rewind", 10), ("images", ((2, 4, 4),))])
 
+    def test_a_stopped_prefill_s_images_are_known_to_the_next_request(self) -> None:
+        """a client that left stopped the prefill: an MK_EXACT engine holds the prompt up to there, so the same prompt sent
+        again resumes there (inside the second image, which is fed again) and another second image is not taken for it; an
+        engine that kept nothing starts over"""
+        m = self.mk.MEDIA_MARKER
+        for exact, again, reused in ((True, b"B", 30), (True, b"C", 22), (False, b"B", 0)):
+            images_by = {k: _FakeImage(k.decode().lower(), 4, 4) for k in (b"A", b"B", b"C")}
+            srv = self._server(images_by)
+            eng = srv.eng
+            eng.exact, srv.live_gen = exact, 7
+            toks, images = srv.tokenize_prompt(f"x{m}yz{m}w", [b"A", b"B"])
+            self.assertEqual([p for p, _ in images], [2, 22])
+
+            def stopped(toks, ck_at=-1, cks=(), images=()):
+                if exact:  # (30 positions were done; the checkpoints on the way and the one there)
+                    eng.seq, eng.dn_c, eng.cks = list(toks[:30]), 30, [22, 30]
+                raise self.mk.PrefillCancelled("test")
+            with mock.patch.object(eng, "prefill", stopped), self.assertRaises(self.mk.PrefillCancelled):
+                srv.load_prompt(toks, images)
+            self.assertEqual(srv.img_spans, [(2, 16, "a"), (22, 16, "b")] if exact else [])
+            self.assertEqual(srv.live_gen, -1 if exact else 7)  # (no generation prompt in what is kept)
+            toks2, images2 = srv.tokenize_prompt(f"x{m}yz{m}w", [b"A", again])
+            self.assertEqual(srv.load_prompt(toks2, images2)[1], reused, (exact, again))
+            fed = [c for c in eng.calls if c[0] == "images"][-1][1]
+            self.assertEqual([i[0] for i in fed], [2, 22] if not exact else [22])
+
     def test_the_gpu_is_kept_warm_across_an_image_encode(self) -> None:
         """the engine stops its keep-warm load at the request's first GPU call; an image encoded on the CPU afterwards
         re-arms it first, so the GPU's clocks are up when the prefill launches (and only then: a cached image does not)"""

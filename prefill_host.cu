@@ -529,7 +529,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
     std::vector<int> eix(erow ? (size_t) 2 * cap : 0); // (a chunk's image rows in emb_host's ring: emb_stage, a half per parity)
     for (int c0 = 0; c0 < N; c0 += cap) {
         // MKEngine::cancel: stop at this chunk boundary (a host flag, no device sync; the chunks already enqueued finish
-        // in the tail wait below). The caller (MKEngine::prefill) discards what they computed.
+        // in the tail wait below). The caller (MKEngine::prefill) keeps what they computed under MK_EXACT, else discards it.
         if (c0 > 0 && !pred && !sink && pf_cancel.load(std::memory_order_relaxed)) {
             pf_cancelled = true;
             pf_stop = n0 + c0;

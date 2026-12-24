@@ -758,8 +758,8 @@ int MKEngine::slot_prefill(int slot, int budget) {
                 if (prefill(chunk) >= 0) truncate((int) I.seq.size() - 1);
             }
         } catch (const MKCancelled &) {
-            // the sequence went back to a checkpoint before this call (or was reset): a prefix of the prompt, whose
-            // rest is pending again (the next slot_prefill continues there)
+            // the sequence keeps the chunks that were done (MK_EXACT), or went back to a checkpoint before this call or was
+            // reset: a prefix of the prompt, whose rest is pending again (the next slot_prefill continues there)
             const size_t s = I.seq.size();
             if (s <= L.prompt.size() && std::equal(I.seq.begin(), I.seq.end(), L.prompt.begin()))
                 L.pend.assign(L.prompt.begin() + s, L.prompt.end());

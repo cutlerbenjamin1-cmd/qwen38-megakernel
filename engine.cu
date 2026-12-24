@@ -1175,10 +1175,27 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
             r += n;
         }
     }
-    // MKEngine::cancel: a batched part stopped at a chunk boundary leaves a partial prefill in the KV rows, the recurrent
-    // state and its checkpoint slots, so nothing of this call may count as processed. The checkpoints this call saved or
-    // evicted are dropped, the last earlier one is restored (KV rows before it were never rewritten; without one: a
-    // reset), the draft vocabulary and the image spans go back to their state before the call.
+    // the checkpoints the batched part saves on its way: their positions, pool slots (-1: dropped) and pin requests
+    std::vector<int> want, slot;
+    std::vector<char> wpin;
+    auto cks_saved = [&](int upto) { // (those at positions <= upto are complete: the state after position want[k] - 1)
+        for (size_t k = 0; k < want.size(); k++) {
+            if (slot[k] < 0 || want[k] > upto) continue;
+            Impl::CkSlot & s = p_->ck[slot[k]];
+            s.ctl = c;
+            s.ctl.dn_c = s.ctl.mtp_valid = want[k];
+            s.pos = want[k];
+            s.pin = false;
+            if (wpin[k]) p_->pin_set(slot[k], p_->pin_stamp);
+        }
+    };
+    // MKEngine::cancel: the batched part stopped at a chunk boundary (pf_stop), its chunks before that are done.
+    // MK_EXACT, from the scan grid: the device holds what a prefill of the positions before pf_stop leaves (the same
+    // launches), so they stay as after rows_only's end, with the checkpoints up to there and one at pf_stop, where a prompt
+    // that continues them resumes (a parallel slot goes on from its state: none).
+    // Otherwise the rows depend on where their prefill ends, so nothing of this call may count as processed. The
+    // checkpoints it saved or evicted are dropped, the last earlier one is restored (KV rows before it were never
+    // rewritten; without one: a reset), the draft vocabulary and the image spans go back to their state before the call.
     struct ClearCancel {
         Impl * p;
         ~ClearCancel() { p->pf_cancel.store(0); }
@@ -1192,6 +1209,23 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     auto stop_if_cancelled = [&] {
         if (!p_->pf_cancelled) return;
         p_->pf_cancelled = false;
+        const std::string what = "prefill of positions " + std::to_string(n0) + ".." + std::to_string(end - 1) + " cancelled at " +
+                                 std::to_string(p_->pf_stop) + "; the sequence ";
+        if (p_->exact && p_->pf_stop % 32 == 0) {
+            const int at = p_->pf_stop;
+            cks_saved(at);
+            seq.resize((size_t) at);
+            p_->cix.cut(at);
+            p_->spans_cut(at);
+            p_->dv_rebuild(at, p_->spans); // (as a fresh prefill of seq[0, at) has it)
+            c.n = c.dn_c = c.mtp_valid = at;
+            CK(cudaMemcpy(p_->hb.ctl, &c, sizeof(Ctl), cudaMemcpyHostToDevice));
+            if (p_->live < 0 && p_->ck_find(at) < 0) {
+                const int si = p_->ck_assign({at}, at, at)[0];
+                if (si >= 0) p_->ck_save_end(si, true);
+            }
+            throw MKCancelled(what + "keeps the positions before that");
+        }
         int best = -1;
         for (size_t k = 0; k < p_->ck.size(); k++) {
             Impl::CkSlot & s = p_->ck[k];
@@ -1212,8 +1246,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         } else {
             reset();
         }
-        throw MKCancelled("prefill of positions " + std::to_string(n0) + ".." + std::to_string(end - 1) + " cancelled at " +
-                          std::to_string(p_->pf_stop) + "; the sequence is back at position " + std::to_string(back));
+        throw MKCancelled(what + "is back at position " + std::to_string(back));
     };
     p_->pcnt_clear(); // a new response: the penalties count its generated tokens only
     if (p_->fault_at && ++p_->fault_seen == p_->fault_at) p_->fault_now = true;
@@ -1288,24 +1321,15 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
             std::vector<int> pins; // (pin requests no checkpoint covers yet: this prefill saves them)
             for (int P : p_->pin_req)
                 if (p_->pin_slot(P) < 0) pins.push_back(P);
-            std::vector<char> wpin;
-            const std::vector<int> want = p_->ck_positions(cks, ck_exact, n0, hend, pins, &wpin);
-            const std::vector<int> slot = p_->ck_assign(want, ck_exact, (int) seq.size(), wpin);
+            want = p_->ck_positions(cks, ck_exact, n0, hend, pins, &wpin);
+            slot = p_->ck_assign(want, ck_exact, (int) seq.size(), wpin);
             std::vector<Impl::Snap> snaps;
             for (size_t k = 0; k < want.size(); k++)
                 if (slot[k] >= 0) snaps.push_back({want[k], slot[k]});
             const auto t0 = std::chrono::steady_clock::now();
             p_->pf_run(head, n0, nullptr, nullptr, 0, &snaps, er);
             stop_if_cancelled();
-            for (size_t k = 0; k < want.size(); k++) { // (the state after position want[k] - 1)
-                if (slot[k] < 0) continue;
-                Impl::CkSlot & s = p_->ck[slot[k]];
-                s.ctl = c;
-                s.ctl.dn_c = s.ctl.mtp_valid = want[k];
-                s.pos = want[k];
-                s.pin = false;
-                if (wpin[k]) p_->pin_set(slot[k], p_->pin_stamp);
-            }
+            cks_saved(hend);
             if (p_->memlog && !snaps.empty()) {
                 fprintf(stderr, "[mk-mem] prefill %d..%d with %zu checkpoints (", n0, hend, snaps.size());
                 for (const auto & q : snaps) fprintf(stderr, " %d%s", q.pos, p_->ck[q.slot].pin ? " (pinned)" : "");
@@ -1360,7 +1384,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     p_->slog_prompt(n0);
 #endif
     return c.out[0];
-} catch (const MKCancelled &) { // (the state is back where it was: stop_if_cancelled)
+} catch (const MKCancelled &) { // (the sequence and its state agree: stop_if_cancelled)
     throw;
 } catch (const MKCudaError &) {
     throw;

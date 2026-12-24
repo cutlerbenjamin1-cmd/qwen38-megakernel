@@ -83,8 +83,10 @@ int mk_prefill_cks(void * hp, const int * toks, int n, const int * cks, int ncks
  * ([nx[i] * ny[i]][mk_n_embd()] fp32) */
 int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact, const int * pos,
                    const int * nx, const int * ny, const float * const * embd, int nimg);
-/* on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary (-2), the sequence back
- * at the newest checkpoint the call neither saved nor evicted; 0 clears it. A host flag: callable from any thread */
+/* on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary (-2); 0 clears it. With
+ * MK_EXACT the sequence then holds the positions before that boundary (the engine's own also a checkpoint there), else it
+ * is back at the newest checkpoint the call neither saved nor evicted: mk_sequence's length says where, and a prefill of
+ * the rest goes on from it. A host flag: callable from any thread */
 int mk_cancel(void * hp, int on);
 /* the running prefill's progress: *done of the *total positions of its batched part (any thread) */
 void mk_prefill_progress(void * hp, int * done, int * total);

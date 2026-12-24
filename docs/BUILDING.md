@@ -263,8 +263,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   3.8k-5.7k-token prompts with the MTP window engaged, a 5.7k-token prompt prefilled in 256-token chunks between the
   others' steps on q8_0 and on preset F, 2 slots on preset F with its window as `--agents 2` serves it) and their
   sampled outputs, the C API
-  checks (`scripts/capi_checks.py`: errors, roll-backs, a prefill stopped by `mk_cancel` (the engine's own and a slot's)
-  that, fed on, leaves the state of a fresh prefill,
+  checks (`scripts/capi_checks.py`: errors, roll-backs, a prefill stopped by `mk_cancel` (the engine's own, text and an
+  image, and a slot's) that keeps its chunks and, fed on, leaves the state of a fresh prefill,
   out-of-memory kept inside the free VRAM, the state after a resume, a branch, a park and a side request, bitwise
   against a fresh prefill on q8_0, D, F and with `MK_KV_WIN=1024`, a step right after a restore from a park or a side
   request refused until a prefill, and an `MK_EXACT` slot's prompt fed in short chunks keeping its checkpoint), and

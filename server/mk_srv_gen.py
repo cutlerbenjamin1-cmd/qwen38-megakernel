@@ -170,7 +170,7 @@ class GenerateMixin:
         first_turn = not any(isinstance(m, dict) and m.get("role") == "assistant" for m in body.get("messages") or [])
         try:
             tok, reused, step = self.start_reply(toks, max_new, images, gone, first_turn, asked, bool(tools))
-        except PrefillCancelled as e:  # (the engine kept nothing of it)
+        except PrefillCancelled as e:  # (e says what the engine kept of it)
             log(f"#{rid} the client disconnected during the prefill of {len(toks):,} tok: stopped after "
                 f"{secs(time.time() - t0)} ({e})")
             raise ClientGone()

@@ -314,7 +314,7 @@ template <class F> int guarded(void * hp, F f) {
             reset_failed("unknown exception");
         }
         return -1;
-    } catch (const MKCancelled & e) { // (mk_cancel; the engine put its state back itself)
+    } catch (const MKCancelled & e) { // (mk_cancel; the engine's sequence and state agree: no reset)
         g_err = e.what();
         return -2;
     } catch (...) {
@@ -459,7 +459,7 @@ int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, floa
 }
 
 // feeds up to budget prompt tokens: returns how many remain (0: ready to step; -1: error; -2: mk_cancel stopped it, the
-// rest from the sequence's checkpoint on is queued again)
+// rest from the sequence's end on is queued again)
 int mk_slot_prefill(void * hp, int slot, int budget) {
     try {
         return gpu_engine(hp)->slot_prefill(slot, budget);
@@ -675,9 +675,9 @@ int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks
 int mk_n_embd() { return MKEngine::n_embd(); }
 
 // on 1: a prefill running on another thread (or the next one) stops at its next chunk boundary and returns -2, with the
-// sequence back at the newest checkpoint the call neither saved nor evicted (MKEngine::cancel; a host flag, no GPU work,
-// never waits); 0 clears it (every prefill clears it when it returns). The server calls it when the client disconnects
-// during a long prompt.
+// sequence at that boundary under MK_EXACT, else back at the newest checkpoint the call neither saved nor evicted
+// (MKEngine::cancel; a host flag, no GPU work, never waits); 0 clears it (every prefill clears it when it returns). The
+// server calls it when the client disconnects during a long prompt.
 int mk_cancel(void * hp, int on) {
     return caught(-1, [&] {
         static_cast<Handle *>(hp)->eng->cancel(on != 0);

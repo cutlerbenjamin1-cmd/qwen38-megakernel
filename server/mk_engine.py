@@ -339,7 +339,8 @@ class Engine:
     def cancel_when(self, gone, every=0.05):
         """runs the block (a prefill call) next to a watcher thread that polls gone() every `every` seconds: once it
         returns True, the engine stops the prefill at its next chunk boundary (mk_cancel: a host flag) and the call
-        raises PrefillCancelled, with the engine back at the newest checkpoint the prefill neither saved nor evicted"""
+        raises PrefillCancelled, with the sequence at that boundary (an MK_EXACT engine) or back at the newest checkpoint
+        the prefill neither saved nor evicted"""
         if not self._cancel or gone is None:
             yield
             return
@@ -558,8 +559,8 @@ class Engine:
     def slot_prefill(self, slot, budget):
         """feeds up to `budget` of the slot's prompt tokens; returns how many are left (0: the slot decodes from the next
         cycle on, which emits its first token). Budget 0: the rest is abandoned (the slot keeps what was fed).
-        PrefillCancelled: mk_cancel (cancel_when) stopped it at a chunk boundary, the slot is back at the newest
-        checkpoint the call neither saved nor evicted (slot_sequence)"""
+        PrefillCancelled: mk_cancel (cancel_when) stopped it at a chunk boundary, where the slot stays with MK_EXACT
+        (else: back at the newest checkpoint the call neither saved nor evicted; slot_sequence)"""
         r = self.L.mk_slot_prefill(self.h, slot, budget)
         if r == -2:
             raise PrefillCancelled(self.L.mk_last_error().decode(errors="replace"))
