@@ -642,12 +642,12 @@ void MKEngine::Impl::wv_dev_done() {
     for (auto & kv : wv_probes) kv.second.dtab = nullptr;
 }
 
-QBuf MKEngine::Impl::qbuf(int U) {
+QBuf MKEngine::Impl::qbuf(int U, int meta_fill) {
     QBuf q;
     q.U = U;
     q.xa = dalloc<int8_t>((size_t) RMAX * U * 16);
     q.xb = dalloc<int8_t>((size_t) RMAX * U * 16);
-    q.meta = dalloc<uint2>((size_t) RMAX * U);
+    q.meta = dalloc<uint2>((size_t) RMAX * U, meta_fill);
     q.ssq = dalloc<float>((size_t) RMAX * U);
     return q;
 }
@@ -1222,7 +1222,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     hb.x = dalloc<float>(RMAX * D);
     hb.xm = dalloc<float>(RMAX * D);
     hb.qn = qbuf(U_D);
-    hb.qo = qbuf(U_VD);
+    hb.qo = qbuf(U_VD, DA_INIT0); // (a batched pass reads the rows that no slot owns too: scale 0 until a pass writes them)
     hb.qa = qbuf(U_FF);
     hb.qe = qbuf(U_EH);
     hb.z = dalloc<float>(RMAX * VD);

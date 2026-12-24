@@ -2,8 +2,9 @@
 Impl members they use. A host failure after a launch (no memory for the sequence or a draft list) is an MKCudaError, so the
 C API resets the sequence and a batched step fails every slot it ran on, the ones whose turn did not come too (engine_impl.h's
 after_launch and lanes_call, the ends of step_live and lanes_step). MKEngine::slot_begin refuses a prompt that does not fit, or
-bad sampling values, before anything of the slot changes. A slot call that fails on a device which refuses new calls too
-ends the process with code 4 (sticky_check)."""
+bad sampling values, before anything of the slot changes. A launch without a finite logit clears the activations' scales,
+which a later batched pass reads for the rows that no slot owns (launch_failed). A slot call that fails on a device which
+refuses new calls too ends the process with code 4 (sticky_check)."""
 import ctypes
 import os
 import re
@@ -30,7 +31,8 @@ TU = EXPORT + r'''
 #include <string>
 #include <utility>
 #include <vector>
-constexpr int MAXD = 8;
+constexpr int MAXD = 8, RMAX = 16;
+struct uint2 { unsigned x, y; };
 struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct MKStats { long long cycles = 0, drafted = 0, accepted = 0; };
 struct Ctl { int n = 0, dn_c = 0, n_out = 0, out[MAXD] = {}, n_acc = 0, nd_prod = 0; };
@@ -49,6 +51,8 @@ static cudaError_t cudaGetLastError() {
     return e;
 }
 static const char * cudaGetErrorString(cudaError_t) { return "unknown"; }
+static cudaError_t cudaMemset(void * p, int v, size_t n) { return memset(p, v, n), cudaSuccess; }
+#define CK(x) do { if ((x) != 0) throw MKCudaError("a failed call"); } while (0)
 struct Exit { int code; };
 [[noreturn]] static void mkt_exit(int code) { throw Exit{code}; }
 static void check_ids(const std::vector<int> &, size_t) {}
@@ -70,8 +74,10 @@ struct MKEngine {
         std::vector<int> seq;
         Ctl hctl{};
         int ctx = 100, slot_depth = 0, cp_k = 0, nd_avail = 0, last_acc = 0, dv_n = 0;
-        bool exact = true, all_acc = false, stale_replay = false;
+        bool exact = true, all_acc = false, stale_replay = false, err_mtp_warned = false;
         float temp = 0.f;
+        int err_host[2] = {0, 0};
+        struct { struct { uint2 * meta; int U; } qo; } hb{};
         struct { int cmin = 0, cmiss = 0, cmax = 0; } pol;
         struct { void backoff(int, int, int, int, int) {} } cix;
         int fail_at = 0, adds = 0; // (dv_add's call that has no memory)
@@ -86,6 +92,7 @@ struct MKEngine {
         }
         void lane_out_nothrow() noexcept {}
         void lane_dead(int k, const std::string & why);
+        void launch_failed();
         void sticky_check();
 @CALL@
 @AFTER@
@@ -114,12 +121,14 @@ struct MKEngine {
     bool rewind_to(int pos) { return truncate(pos), true; }
 };
 @DEAD@
+@FAILED@
 @STICKY@
 @GUARD@
 @BEGIN@
 static MKEngine::Impl I;
 static MKEngine E{&I};
 static std::string msg;
+static std::vector<uint2> META;
 // f's end: 0 returned, 1 std::runtime_error, 2 MKCudaError, 3 std::bad_alloc, 100 + the exit code
 template <class F> static int run(F f) {
     try {
@@ -183,6 +192,17 @@ EXPORT int mkt_lane(int k, int what) {
     const int v[] = {l.dead, l.first, (int) l.pend.size(), (int) l.seq.size(), l.hctl.n, (int) (I.temp * 100)};
     return v[what];
 }
+// a launch's flags (err_host) with qo's scales all ones: launch_failed's end; *left: the scales that are not zero
+EXPORT int mkt_failed(int bad, int mtp, int * left) {
+    META.assign((size_t) RMAX * 12, uint2{~0u, ~0u});
+    I.hb.qo = {META.data(), 12};
+    I.err_mtp_warned = true;
+    I.err_host[0] = bad, I.err_host[1] = mtp;
+    const int r = run([&] { I.launch_failed(); });
+    *left = 0;
+    for (const uint2 & m : META) *left += m.x || m.y;
+    return I.err_host[0] || I.err_host[1] ? -1 : r;
+}
 '''
 
 
@@ -227,6 +247,7 @@ def _tu():
         "@SOLO@": _after("engine.cu", "int MKEngine::Impl::step_live("),
         "@BATCH@": _after("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step("),
         "@DEAD@": _cut("lanes.cu", "void MKEngine::Impl::lane_dead("),
+        "@FAILED@": _cut("engine.cu", "void MKEngine::Impl::launch_failed() {"),
         # (noexcept in the engine: the stand-in for the process's end is an exception)
         "@STICKY@": "#define _exit mkt_exit\n" + _cut("lanes.cu", "void MKEngine::Impl::sticky_check() ").replace(" noexcept {", " {", 1),
         "@GUARD@": _macro("lanes.cu", "#define MK_LANE_OUT()"),
@@ -291,6 +312,21 @@ class StepErrors(unittest.TestCase):
         self.L.mkt_open(2)
         self.assertEqual(self.L.mkt_begin(1, 92, 0.5, 4), 0)  # (the longest prompt that fits)
         self.assertEqual(self.lane(1), {"dead": 0, "first": -1, "pend": 92 - 9, "seq": 11, "n": 10, "temp": 50})
+
+    # ---- launch_failed ----
+    def test_a_launch_without_a_finite_logit_clears_the_scales(self):
+        left = ctypes.c_int()
+        self.assertEqual(self.L.mkt_failed(1, 0, ctypes.byref(left)), CUDA)
+        self.assertEqual(left.value, 0)
+        self.assertEqual(self.L.mkt_failed(1, 1, ctypes.byref(left)), CUDA)
+        self.assertEqual(left.value, 0)
+        self.assertEqual(self.L.mkt_failed(0, 1, ctypes.byref(left)), 0)  # (the MTP's flag alone: a warning)
+        self.assertEqual(left.value, 16 * 12)
+
+    def test_the_scales_start_at_zero(self):
+        # (MK_POISON fills every buffer with NaNs but those whose zeros are their initial value)
+        self.assertRegex(_src("loader.cu"), r"(?m)^ *hb\.qo = qbuf\(U_VD, DA_INIT0\);")
+        self.assertRegex(_src("loader.cu"), r"(?m)^ *q\.meta = dalloc<uint2>\(\(size_t\) RMAX \* U, meta_fill\);")
 
     # ---- sticky_check ----
     def test_a_device_that_refuses_every_call_ends_the_process(self):

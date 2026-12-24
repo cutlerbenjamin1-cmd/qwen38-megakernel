@@ -41,9 +41,13 @@ void MKEngine::Impl::launch_failed() {
         err_mtp_warned = true;
         fprintf(stderr, "[mk] warning: MTP catch-up out of range near position %d (drafts only, output unaffected)\n", hctl.n);
     }
-    if (bad)
+    if (bad) {
+        // a batched pass also computes the rows that no slot owns, from the activations (qo) an earlier pass left there: their
+        // scales go back to zero, or a NaN of this launch would fail the next ones with it
+        CK(cudaMemset(hb.qo.meta, 0, (size_t) RMAX * hb.qo.U * sizeof(uint2)));
         throw MKCudaError("no finite logit in the output head (NaN / inf model state); the sequence is reset (a parallel "
                           "slot's when it begins its next prompt)");
+    }
 }
 
 void MKEngine::Impl::rope_sync() {
