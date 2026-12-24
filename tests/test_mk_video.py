@@ -149,6 +149,22 @@ class VideoDecoderTests(unittest.TestCase):
             out = list(dec.frames(b"video", 4.0, max_frames))
         return out, popen.call_args[0][0]
 
+    def test_a_decode_that_fails_after_some_frames_is_on_the_console(self) -> None:
+        for proc, want in ((_FakeProc(_ppm(2, 2) * 3, b"x\ninput: Invalid data found\n", 69), 1), (_FakeProc(_ppm(2, 2) * 3, b"noise\n", 0), 0)):
+            with mock.patch.object(self.mk, "log") as log:
+                out, _ = self._frames(proc)
+            self.assertEqual((len(out), log.call_count), (3, want))
+        with mock.patch.object(self.mk, "log") as log:
+            self._frames(_FakeProc(_ppm(2, 2), b"input: Invalid data found\n", 69))
+        self.assertEqual(log.call_args[0][0], "warning: ffmpeg failed on a request's video after 1 frame (exit 69: input: Invalid "
+                                              "data found): the prompt has those frames only")
+        # one the server ended itself (it lingers after its output's end) says nothing about the video
+        proc = _FakeProc(_ppm(2, 2))
+        proc.returncode, proc.wait = None, mock.Mock(side_effect=[self.mk.subprocess.TimeoutExpired("ffmpeg", 5), None])
+        proc.kill = lambda: setattr(proc, "returncode", -9)
+        with mock.patch.object(self.mk, "log") as log:
+            self.assertEqual((len(self._frames(proc)[0]), log.call_count, proc.returncode), (1, 0, -9))
+
     def test_frames_through_ffmpegs_fps_filter_as_a_ppm_stream(self) -> None:
         out, cmd = self._frames(_FakeProc(_ppm(4, 2, 1) + _ppm(4, 2, 2)))
         self.assertEqual([(w, h, d[0]) for w, h, d in out], [(4, 2, 1), (4, 2, 2)])

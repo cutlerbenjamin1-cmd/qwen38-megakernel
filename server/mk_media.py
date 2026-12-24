@@ -14,6 +14,7 @@ import zlib
 import mk_limits
 from mk_errors import BadRequest, ClientGone
 from mk_limits import VIDEO_DECODE_S
+from mk_log import log, one_line, plural
 
 
 class Vision:
@@ -413,7 +414,8 @@ class VideoDecoder:
 
     def frames(self, data, fps, max_frames, timeout=None):
         """yields (width, height, rgb bytes) per frame; BadRequest for a video ffmpeg cannot decode, one of more than
-        max_frames frames (when the next frame arrives) or a decode over `timeout` seconds"""
+        max_frames frames (when the next frame arrives) or a decode over `timeout` seconds. One that ffmpeg gives up on
+        after some frames is that much shorter, with a console line"""
         timeout = VIDEO_DECODE_S if timeout is None else timeout
         with tempfile.TemporaryDirectory(prefix="mkvideo") as d:
             # (FORMATS only: a "video" that is a manifest, a playlist or a concat list cannot make ffmpeg open other
@@ -445,7 +447,7 @@ class VideoDecoder:
                 p.kill()
             timer = threading.Timer(timeout, kill)
             timer.start()
-            n = 0
+            n, ended, cut = 0, False, False
             try:
                 while True:
                     try:
@@ -457,6 +459,7 @@ class VideoDecoder:
                             break
                         raise BadRequest(f"video: bad frame stream from ffmpeg ({e})")
                     if fr is None:
+                        ended = True
                         break
                     n += 1
                     if n > max_frames:
@@ -465,7 +468,13 @@ class VideoDecoder:
                     yield fr
             finally:
                 timer.cancel()
+                if ended:  # (its output is all here: it exits by itself, with a code that says how the decode went)
+                    try:
+                        p.wait(5)
+                    except subprocess.TimeoutExpired:
+                        pass
                 if p.poll() is None:
+                    cut = True
                     p.kill()
                 p.stdout.close()
                 p.wait()
@@ -491,3 +500,7 @@ class VideoDecoder:
             if n == 0:  # (ffmpeg's last line; the temporary file as "input": ffmpeg <= 6.0 names it in full)
                 msg = err.decode(errors="replace").replace(path, "input").replace(d, ".").strip().splitlines()
                 raise BadRequest("video: no frames decoded" + (f" ({msg[-1][:300]})" if msg else ""))
+            if p.returncode != 0 and not cut:
+                msg = err.decode(errors="replace").replace(path, "input").strip().splitlines()
+                log(f"warning: ffmpeg failed on a request's video after {plural(n, 'frame')} (exit {p.returncode}"
+                    f"{': ' + one_line(msg[-1], 300) if msg else ''}): the prompt has those frames only")
