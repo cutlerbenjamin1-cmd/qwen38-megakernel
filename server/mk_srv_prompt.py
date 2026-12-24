@@ -315,7 +315,8 @@ class PromptMixin:
         """Engine.tokenize(text), or (text, special=False); with most (Engine.tokenize's) for a text long enough for the
         tokenizer's second pass only (a shorter one's ids fit the first pass's buffer: TOKENIZE_IDS, at most 4 UTF-8
         bytes a character, 16 ids spare: most refuses none of those, the caller counts them). The ids of a text of at
-        most TOKENIZE_IDS ids are kept in the server's TokenMemo. hold (prompt_tokens'): called for the ids, by Engine.tokenize before a second pass"""
+        most TOKENIZE_IDS ids are kept in the server's TokenMemo. hold (prompt_tokens'): called for the ids, by
+        Engine.tokenize before a second pass"""
         memo = self.__dict__.get("token_memo") or self.__dict__.setdefault("token_memo", TokenMemo())
         ids = memo.get((text, special))
         if ids is None:

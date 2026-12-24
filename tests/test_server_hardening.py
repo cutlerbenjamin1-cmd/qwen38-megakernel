@@ -2386,8 +2386,8 @@ class ContentSpecialsTests(base._HttpCase):
             renders, inner = [], out[0].template.template
             out[0].template.template = types.SimpleNamespace(render=lambda **kw: (renders.append(1), inner.render(**kw))[1])
             return out, renders
-        turn = lambda text: [{"role": "user", "content": text}, {"role": "assistant", "content": text, "reasoning_content": text},  # noqa: E731
-                             {"role": "user", "content": "go on"}]
+        turn = lambda text: [{"role": "user", "content": text},  # noqa: E731
+                             {"role": "assistant", "content": text, "reasoning_content": text}, {"role": "user", "content": "go on"}]
         for template in (unsloth, original):
             (one, two), renders = pair(template)
             self.assertFalse(one.template.opens)

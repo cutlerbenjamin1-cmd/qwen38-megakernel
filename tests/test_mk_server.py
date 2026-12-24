@@ -85,7 +85,8 @@ class MegakernelServerParsingTests(unittest.TestCase):
                                                {"role": "user", "content": "hi"}]))
         # (the rule as a pattern, on random endings)
         rule = re.compile(r"((?<!\S)/no_think|(?<!\S)/think|<think>\s*</think>)\s*$")
-        rng, bits = random.Random(3), ["/no_think", "/think", "<think>", "</think>", " ", "\n", "\u00a0", "\u2028", "\x1c", "\x85", "x", "/", "<"]
+        rng = random.Random(3)
+        bits = ["/no_think", "/think", "<think>", "</think>", " ", "\n", "\u00a0", "\u2028", "\x1c", "\x85", "x", "/", "<"]
         for _ in range(30_000):
             text = "".join(rng.choice(bits) for _ in range(rng.randint(0, 6)))
             m = rule.search(text)

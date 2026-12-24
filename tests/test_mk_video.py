@@ -150,7 +150,8 @@ class VideoDecoderTests(unittest.TestCase):
         return out, popen.call_args[0][0]
 
     def test_a_decode_that_fails_after_some_frames_is_on_the_console(self) -> None:
-        for proc, want in ((_FakeProc(_ppm(2, 2) * 3, b"x\ninput: Invalid data found\n", 69), 1), (_FakeProc(_ppm(2, 2) * 3, b"noise\n", 0), 0)):
+        for proc, want in ((_FakeProc(_ppm(2, 2) * 3, b"x\ninput: Invalid data found\n", 69), 1),
+                           (_FakeProc(_ppm(2, 2) * 3, b"noise\n", 0), 0)):
             with mock.patch.object(self.mk, "log") as log:
                 out, _ = self._frames(proc)
             self.assertEqual((len(out), log.call_count), (3, want))

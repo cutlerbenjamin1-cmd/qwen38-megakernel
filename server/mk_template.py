@@ -90,7 +90,7 @@ def joins_system(template):
     this way, copying the whole text so far for each one: 10,000 system messages take it seconds)"""
     lead = [{"role": "system", "content": t} for t in ("  One\n", "", "\tTwo\n\n2  ", " \n", "Three")]
     turns = [{"role": "user", "content": "U"}, {"role": "assistant", "content": "A"}, {"role": "user", "content": "V"}]
-    tools = [{"type": "function", "function": {"name": "f", "description": "", "parameters": {"type": "object", "properties": {}}}}]
+    tools = [{"type": "function", "function": {"name": "f", "description": "", "parameters": {"type": "object"}}}]
     try:
         for msgs in (lead + turns, lead[:4] + turns[:1], lead[1::2] + turns[:1]):
             for kw in ({}, {"tools": tools}, {"enable_thinking": False}):
