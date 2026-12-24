@@ -125,6 +125,9 @@ class ToolCallParserTests(unittest.TestCase):
         for doc in (code, "</parameter>", "\n</parameter>\n\ntext", "a\n</parameter>\n</parameter>\nb", "x</parameter>",
                     "<p>\n<parameter key=\"a\">1</parameter>\n<parameter key=\"b\">2</parameter>\n</p>",
                     "a </function> b </function>\n</tool_call> c", "</parameter>\n<function=write>", "</parameter>\n</tool_call> c",
+                    # (one closing tag of the two)
+                    "a\n</parameter>\n</function>\nb", "</parameter></function>", "a</parameter> </function>\n</function>\n</tool",
+                    "a\n</parameter>\n</function>\n<tool_call> b", "a\n</parameter>\n</function>\n<parameter=path>\nb",
                     "</parameter>\n<tool_call> c", "</parameter>\n<tool_call>\n<function=other>\n",
                     # (what follows looks like a parameter, which the function does not have)
                     "one\n</parameter>\n<parameter=colour>\nred", "one</parameter><parameter=pat>", "one</parameter><parameter=>",
@@ -154,10 +157,15 @@ class ToolCallParserTests(unittest.TestCase):
             self.assertEqual([set(c) for c in self._every_split(text, tools)], [{"a", "b"}], tools)
         for tools in (fn(properties=a), fn(properties=a, additionalProperties=False)):
             self.assertEqual(self._every_split(text, tools), [{"a": "1\n</parameter>\n<parameter=b>\n2"}], tools)
-        # a call left open after a value: a new call's head ends it, with or without a </tool_call> before it
-        for gap in ("", "</tool_call>\n"):
+        # a call left open after a value: a new call's head ends it, with or without one closing tag before it
+        for gap in ("", "</tool_call>\n", "</function>\n"):
             text = "<tool_call>\n<function=write>\n<parameter=path>\na\n</parameter>\n" + gap + _call("write", path="b")
             self.assertEqual(self._every_split(text), [None, {"path": "b"}])
+        # a call without its </tool_call> is no call: its text, whatever follows
+        text = _call("write", path="p")[:-len("</tool_call>")]
+        for tail in ("", "done", "</function>"):
+            self.assertEqual(self._every_split(text + tail), [None], tail)
+            self.assertEqual(self.mk.unparsed_tool_call(text + tail), text + tail)
         # cut after a value's tag: the value ends there, the call is left open
         for tail in ("", "\n", "\n</func", "\n<parameter=con", "\n</function>", "\n</function>\n</tool"):
             p, evs = self._events("<tool_call>\n<function=write>\n<parameter=path>\na\n</parameter>" + tail, WRITE, 3)

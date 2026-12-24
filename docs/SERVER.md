@@ -679,13 +679,14 @@ Tool calls are parsed as the model writes them:
 - The calls start at the first `<tool_call>` whose `<function=NAME>` names an offered function (whitespace allowed
   between). Any other `<tool_call>` before that, one quoted in prose or a call to a function that was not offered, is
   `content` like the text around it.
-- A parameter's value ends at a `</parameter>` that more of its call follows: `</function>`, or `<parameter=NAME>` with a
-  NAME of the function's schema (any NAME when the schema lists no parameters or may take others:
-  `additionalProperties`, `patternProperties`, `$ref`, `allOf`, `anyOf`, `oneOf`), whitespace allowed between. Any other
-  `</parameter>` is the value's text, so a file that contains tool-call markup arrives whole. The format has no escape:
-  a value that holds `</parameter>` right before one of those still ends there. A new call's head (`<tool_call>` and the
-  `<function=NAME>` of an offered function) after a `</parameter>` ends the value too, and leaves its call open. A
-  parameter given twice keeps its last value.
+- A parameter's value ends at a `</parameter>` that more of its call follows: both closing tags (`</function>`,
+  `</tool_call>`), or `<parameter=NAME>` with a NAME of the function's schema (any NAME when the schema lists no
+  parameters or may take others: `additionalProperties`, `patternProperties`, `$ref`, `allOf`, `anyOf`, `oneOf`),
+  whitespace allowed between. Any other `</parameter>` is the value's text, so a file that contains tool-call markup
+  arrives whole. The format has no escape: a value that holds `</parameter>` right before one of those still ends there.
+  A new call's head (`<tool_call>` and the `<function=NAME>` of an offered function) after a `</parameter>`, or after
+  one of the closing tags behind it, ends the value too, and leaves its call open. A parameter given twice keeps its
+  last value.
 - A call counts only with both closing tags (`</function>`, `</tool_call>`): one cut by `max_tokens` or a stop string,
   or left open at the end of the reply, is returned as text at the end of `content`. Complete calls before it are still
   returned; `finish_reason` is "length" after `max_tokens`, and also when the reply has complete calls and a call that

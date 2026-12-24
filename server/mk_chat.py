@@ -191,8 +191,8 @@ def normalize_messages(messages, media=None, notes=None, marker=MEDIA_MARKER):
 TOOL_OPEN = "<tool_call>"
 VALUE_END = "</parameter>"
 # what may follow, after blanks, a </parameter> that ends its value (""), and the tags there that do not decide it yet
-AFTER_VALUE = {"": ("</function>", "<parameter=", "</tool_call>", TOOL_OPEN), "</tool_call>": (TOOL_OPEN,),
-               TOOL_OPEN: ("<function=",)}
+AFTER_VALUE = {"": ("</function>", "<parameter=", "</tool_call>", TOOL_OPEN), "</function>": ("</tool_call>", TOOL_OPEN),
+               "</tool_call>": (TOOL_OPEN,), TOOL_OPEN: ("<function=",)}
 # the tags around a call, read a piece at a time (ToolCallParser): <tool_call>\s*<function=NAME>, <parameter=NAME>,
 # </function>\s*</tool_call>, NAME one or more characters up to the first > (a newline first: not a tag)
 NAME_END_RE = re.compile(r"[>\n]")
@@ -531,9 +531,10 @@ class ToolCallParser:
         return True, v
 
     def _ends(self):
-        """whether the </parameter> at hand (self.after) ends its value. True: </function>, a <parameter=NAME> of the
-        function's schema, or a new call's head follows it (that one leaves this call open: _between drops it). False:
-        anything else does, the tag is the value's text. None: the text so far may still become one of those"""
+        """whether the </parameter> at hand (self.after) ends its value. True: </function></tool_call>, a <parameter=NAME>
+        of the function's schema, or a new call's head follows it (that one, also after one closing tag of this call,
+        leaves this call open: _between drops it). False: anything else does, the tag is the value's text. None: the text
+        so far may still become one of those"""
         t, (tag, start, j) = self.text, self.after
         while tag in AFTER_VALUE:
             j = SPACE_RE.match(t, j).end()
@@ -541,10 +542,10 @@ class ToolCallParser:
             if new is None:
                 self.after = tag, start, j
                 return None if len(t) - j < 12 and any(x.startswith(t[j:]) for x in AFTER_VALUE[tag]) else False
+            if tag == "</function>" and new == "</tool_call>":
+                return True
             tag, start = new, j + len(new)
             j = start
-        if tag == "</function>":
-            return True
         e = NAME_END_RE.search(t, j)
         if e is None:
             self.after = tag, start, len(t)
