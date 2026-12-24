@@ -717,6 +717,24 @@ class ImagePinTests(_HttpCase):
         self.assertEqual((status, lib.misuse, lib.freed, list(v.cache)), (200, [], [b"b"], list(v.cache)))
         self.assertEqual(len(v.cache), 1)
 
+    def test_a_repeated_image_counts_as_one_encode(self) -> None:
+        # (its time counted once for each place it has in the prompt came to more than the whole prefill took, and the
+        # prompt line read "prefilled in 0.00 s")
+        v, lib, http_ = self.serve_vision()
+        lib.mkv_image_encode = lambda ctx, h: time.sleep(0.05) or 0
+        lib.mkv_image_encode_ms = lambda h: 50.0
+        prefill = self.srv.eng.prefill
+        self.srv.eng.prefill = lambda *a, **kw: (time.sleep(0.05), prefill(*a, **kw))[1]
+        err, notes = io.StringIO(), []
+        con = self.mk.Console()
+        con.event = lambda kind, rid, **kw: notes.append(kw["note"]) if kind == "encode" else None
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", con):
+            self.assertEqual(http_.post(self._images([b"a", b"b"] + [b"a"] * 6))[0], 200)
+        line = next(ln for ln in err.getvalue().splitlines() if " prompt: " in ln)
+        self.assertIn("| images: 8 (2x2 tok grids), 2 encoded on the CPU in 0.10 s", line)
+        self.assertGreaterEqual(float(re.search(r"prefilled in ([\d.]+) s", line)[1]), 0.05, line)
+        self.assertEqual([n.split(" on ")[0] for n in notes], ["encoding image 1 / 2", "encoding image 2 / 2"])
+
     def test_a_failed_request_releases_its_images(self) -> None:
         v, lib, http_ = self.serve_vision(cache=2)
         status, data = http_.post(self._images([b"a", b"b", b"c", b"bad"]))

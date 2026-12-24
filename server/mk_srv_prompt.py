@@ -499,7 +499,7 @@ class PromptMixin:
                 # the CPU encodes leave the GPU idle (up to seconds): keep its clocks up until the prefill's first launch
                 eng.keep_warm()
             imgs, armed = [], time.monotonic()
-            todo, k = sum(1 for _, im in fed if im.encode_s is None), 0
+            todo, k = len({id(im) for _, im in fed if im.encode_s is None}), 0
             with self.encode_progress(todo, start, len(toks)):
                 for p, im in fed:  # (a video's frame pairs encode for seconds to minutes: a client that left stops them)
                     if imgs and im.encode_s is None:

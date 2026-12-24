@@ -166,7 +166,7 @@ class GenerateMixin:
             raise ClientGone()
         self.status(f"#{rid} prefill")
         t0 = time.time()
-        enc0 = [im.encode_s for _, im in images]
+        todo = {id(im): im for _, im in images if im.encode_s is None}  # (an image the request has twice encodes once)
         first_turn = not any(isinstance(m, dict) and m.get("role") == "assistant" for m in body.get("messages") or [])
         try:
             tok, reused, step = self.start_reply(toks, max_new, images, gone, first_turn, asked, bool(tools))
@@ -184,7 +184,7 @@ class GenerateMixin:
             self.count(decode_cycles=d[0], draft_tokens=d[1], draft_tokens_accepted=d[2])
             return d
         self.last_prompt = (len(toks), reused)  # (an Anthropic stream's message_start reports it)
-        enc = [im.encode_s for (_, im), e in zip(images, enc0) if e is None and im.encode_s is not None]
+        enc = [im.encode_s for im in todo.values() if im.encode_s is not None]
         n_new, enc_s = len(toks) - reused, sum(enc)
         pf_s = max(t1 - t0 - enc_s - self.cache_s, 1e-9)  # (image encodes, parks and restores: on the line, not prefill)
         line = (f"#{rid} prompt: {reused:,} cached + {n_new:,} prefilled in {secs(pf_s)}"
