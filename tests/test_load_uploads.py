@@ -289,9 +289,9 @@ class LoadUploads(unittest.TestCase):
             self.L.mkt_gate_waits()
             for k in range(300):
                 self.L.mkt_mat(k, rows, k % 7 == 3)
-            self.assertEqual(self.L.mkt_most(), most, rows)
-            self.L.mkt_gate(-1)
-            self.assertEqual(self.L.mkt_close(), 0, rows)
+            got = self.L.mkt_most()
+            self.L.mkt_gate(-1)  # (before anything can fail here: the upload thread waits for the device)
+            self.assertEqual((got, self.L.mkt_close()), (most, 0), rows)
 
     def test_a_re_layout_on_the_host_takes_a_set(self):
         self.L.mkt_open(0)
