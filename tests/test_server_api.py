@@ -28,6 +28,11 @@ def _call(name, **params):
     return f"<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
 
 
+def _row(*calls):
+    """Qwen's markup of several calls (each _call's) in one <tool_call>"""
+    return "<tool_call>\n" + "\n".join(c[len("<tool_call>\n"):-len("\n</tool_call>")] for c in calls) + "\n</tool_call>"
+
+
 def _pieces(text, n=3):
     return [text[i:i + n] for i in range(0, len(text), n)]
 
@@ -122,7 +127,7 @@ class ToolCallParserTests(unittest.TestCase):
     def test_a_value_may_hold_its_own_closing_tag(self) -> None:
         # (a file that holds the tag arrives whole: the tag ends the value only where the call goes on after it)
         code = "k = t.find(\"</parameter>\", at)\nif k < 0:\n    return None\n"
-        for doc in (code, "</parameter>", "\n</parameter>\n\ntext", "a\n</parameter>\n</parameter>\nb", "x</parameter>",
+        for doc in (code, "\n</parameter>\n\ntext", "a\n</parameter>\n</parameter>\nb",
                     "<p>\n<parameter key=\"a\">1</parameter>\n<parameter key=\"b\">2</parameter>\n</p>",
                     "a </function> b </function>\n</tool_call> c", "</parameter>\n<function=write>", "</parameter>\n</tool_call> c",
                     # (one closing tag of the two)
@@ -137,6 +142,40 @@ class ToolCallParserTests(unittest.TestCase):
         # (a value of another type: its JSON holds the tag in a string)
         self.assertEqual(self._every_split(_call("write", opts={"a": "x</parameter>\ny", "b": [1]}, path="p")),
                          [{"opts": {"a": "x</parameter>\ny", "b": [1]}, "path": "p"}])
+
+    def test_of_several_closing_tags_in_a_row_the_first_ends_the_value(self) -> None:
+        for more in ("\n</parameter>", "</parameter>", "\n</parameter> \n</parameter></parameter>\n\n</parameter>"):
+            for text, want in ((_call("write", content="ls" + more), {"content": "ls"}),
+                               (_call("write", content="ls" + more, mode=3), {"content": "ls", "mode": 3}),
+                               (_call("write", mode="3" + more, path="p"), {"mode": 3, "path": "p"}),
+                               (_call("write", opts='{"a": 1}' + more), {"opts": {"a": 1}}), (_call("write", content=more), {"content": ""}),
+                               (_call("write", content="a</parameter>b" + more), {"content": "a</parameter>b"})):
+                self.assertEqual(self._every_split(text), [want], text)
+                p = self.mk.ToolCallParser(WRITE)
+                p.feed(text, final=True)
+                self.assertEqual([len(k) for k in p.extra.values()], [1], text)
+            # (other text behind the last one: all of them are the value's)
+            doc = "ls" + more + "\nx"
+            self.assertEqual(self._every_split(_call("write", content=doc)), [{"content": doc}])
+
+    def test_several_functions_in_one_tool_call_are_several_calls(self) -> None:
+        a, b, free = _call("write", path="p", content="x\ny"), _call("write", content="z", mode=3), _call("write")
+        A, B = {"path": "p", "content": "x\ny"}, {"content": "z", "mode": 3}
+        for text, want in ((_row(a, b), [A, B]), (_row(a, a, b), [A, A, B]), (_row(free, b), [{}, B]), (_row(a, free), [A, {}]),
+                           (_row(free, free), [{}, {}]), (_row(a, b).replace("\n", ""), [{**A, "content": "xy"}, B]),
+                           (_row(a, b).replace("</function>\n<f", "</function> \n\n <f"), [A, B]), (_row(a, b) + "\n" + a, [A, B, A]),
+                           (_row(_call("write", content="ls\n</parameter>"), b), [{"content": "ls"}, B]),
+                           # (the second left open by a new <tool_call>, or at the end)
+                           (_row(a, b)[:-len("</function>\n</tool_call>")] + a, [A, None, A]),
+                           (_row(a, b)[:-len("</tool_call>")], [A, None]), (_row(a, b)[:-1], [A, None])):
+            self.assertEqual(self._every_split(text), want, text)
+        # a function that is not offered, or a head that is none, begins no call: the text stays in the value before it
+        for head in ("<function=other>", "<function=>", "<function=wri\nte>"):
+            doc = "a\n</parameter>\n</function>\n" + head + "\n<parameter=path>\nb"
+            self.assertEqual(self._every_split(_call("write", content=doc)), [{"content": doc}], head)
+        # (nor does one right behind the </parameter>, without this call's </function>)
+        doc = "a\n</parameter>\n<function=write>\n<parameter=path>\nb"
+        self.assertEqual(self._every_split(_call("write", content=doc)), [{"content": doc}])
 
     def test_what_ends_a_value(self) -> None:
         # a parameter given twice: both are parameters, the last one wins
@@ -269,6 +308,52 @@ class ToolCallParserTests(unittest.TestCase):
         self.assertEqual("".join(t for piece in _pieces("I look.\n" + other[:-1]) for _, t in p.feed(piece)), "I look.")
         self.assertEqual([t["function"] for _, t in p.feed(">")][0], {"name": "other", "arguments": ""})
 
+    def test_several_functions_in_one_tool_call_through_the_reply(self) -> None:
+        a, b, other = _call("write", path="p"), _call("write", content="z"), _call("other", n=1)
+        A, B, O = ("write", {"path": "p"}), ("write", {"content": "z"}), ("other", {"n": 1})
+        for text, want in ((_row(a, b), ("", [A, B], [], 0)), ("I look.\n\n" + _row(a, b) + "\ndone", ("I look.", [A, B], ["done"], 0)),
+                           (_row(other, a), ("", [O, A], [], 0)), (_row(a, b) + "\n" + other, ("", [A, B, O], [], 0)),
+                           ("A `<tool_call>` tag. " + _row(a, b), ("A `<tool_call>` tag.", [A, B], [], 0))):
+            self.assertEqual(self._every_way(text), want, text)
+
+    def test_two_calls_in_one_tool_call_cut_anywhere(self) -> None:
+        """a reply cut inside the second call has the first one, and the second's markup as text (not streamed) or as a call
+        it started; the two forms and any pieces agree at every length"""
+        a, b = _call("write", path="p", content="x\ny"), _call("write", content="z")
+        text = "I look.\n\n" + _row(a, b)
+        second = text.rindex("<function=write>")
+        head = second + len("<function=write>")  # (with it the first call is complete)
+        for n in range(len("I look.\n\n<tool_call>"), len(text) + 1):
+            cut, calls = text[:n], 0 if n < head else 1 if n < len(text) else 2
+            for stream in (False, True):
+                for pieces in ([cut], _pieces(cut, 1), _pieces(cut, 5), [cut[:second], cut[second:]]):
+                    p = self.mk.OutputParser(False, WRITE, calls=stream)
+                    evs = [ev for piece in pieces for ev in p.feed(piece)] + p.feed("", final=True)
+                    content = "".join(t for k, t in evs if k == "content") + p.unparsed(streamed=stream)
+                    at = (n, stream, len(pieces))
+                    self.assertEqual([json.loads(c["function"]["arguments"]) for c in p.calls],
+                                     [{"path": "p", "content": "x\ny"}, {"content": "z"}][:calls], at)
+                    started = n >= text.index("<function=write>") + len("<function=write>")
+                    left = (cut if not calls else "I look.\n\n" + cut[second:]) if calls < 2 else "I look."
+                    self.assertEqual(content, "I look." if stream and started else left, at)
+                    self.assertEqual((p.stray(), p.broken), ([], int(started and calls < 2)), at)
+                    sent, _ = _accumulate([t for k, t in evs if k == "tool_call"])
+                    self.assertEqual([c["function"] for c in sent][:calls], [c["function"] for c in p.calls][:len(sent)], at)
+                    self.assertEqual(len(sent), calls + p.broken if stream else 0, at)
+
+    def test_several_calls_in_one_tool_call_render_as_one_each(self) -> None:
+        """the next turn's prompt has each in a <tool_call> of its own, and reads back as the same calls"""
+        text = _row(_call("write", path="p", content="x\ny"), _call("write", content="ls\n</parameter>", mode=3))
+        calls = self.mk.parse_tool_calls(text, WRITE)
+        for name in ("unsloth", "original"):
+            tmpl = self.mk.make_template((ROOT / "tests" / "templates" / f"qwen38_{name}.jinja").read_text(encoding="utf-8"))
+            msgs = self.mk.normalize_messages([{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": calls},
+                                               {"role": "tool", "content": "1"}, {"role": "tool", "content": "2"}])
+            turn = tmpl.render(messages=msgs, tools=None, add_generation_prompt=True).split("<|im_start|>assistant\n")[1]
+            again = self.mk.parse_tool_calls(turn, WRITE)
+            self.assertEqual((turn.count("<tool_call>"), turn.count("</tool_call>")), (2, 2), turn)
+            self.assertEqual([c["function"] for c in again], [c["function"] for c in calls], name)
+
     def test_a_tag_still_completing_is_read_once(self) -> None:
         # (degenerate output: a name or a blank run that does not end. Each piece reads only its new text, so such a
         # reply costs about what a string value of its length does, not time growing with the square of its length:
@@ -292,6 +377,10 @@ class ToolCallParserTests(unittest.TestCase):
                      "<tool_call>\n<function=write>\n<parameter=content>\n</parameter>" + "\n" * n,
                      "<tool_call>\n<function=write>\n<parameter=content>\n</parameter><parameter=" + "y" * n,
                      "<tool_call>\n<function=write>\n<parameter=content>\n" + "</parameter>" * (n // 12),
+                     "<tool_call>\n<function=write>\n<parameter=content>\n" + "</parameter>" * (n // 12) + "x",
+                     "<tool_call>\n<function=write>\n<parameter=content>\n</parameter></function><function=" + "y" * n,
+                     "<tool_call>\n<function=write>\n</function>" + " " * (n // 2) + "<function=" + "y" * (n // 2),
+                     "<tool_call>" + "<function=write></function>" * (n // 27),
                      "<tool_call><function=other><parameter=content>" + "v" * n, "<tool_call><function=o>" * (n // 23),
                      "x" + "<tool_call>" * (n // 11), "x" + "\n" * (8 * n)):  # (blanks after the content wait for more text)
             self.assertLess(took(text), (4 * value + 0.05) * max(1, len(text) // n), text[:40])
@@ -374,8 +463,10 @@ class ToolCallParserTests(unittest.TestCase):
 class ToolCallStreamTests(_HttpCase):
     """the stream's tool calls as they are generated, == the non-streamed reply's"""
 
-    def _openai(self, pieces, body):
-        _, http_ = self.serve(_ScriptEngine(pieces))
+    def _openai(self, pieces, body, served=None):
+        """served: a (server, its HTTP side) of an earlier call to use again"""
+        srv, http_ = served or self.serve(None)
+        srv.eng = _ScriptEngine(pieces)
         base = {"messages": [{"role": "user", "content": "go"}], "tools": WRITE, "max_tokens": 500, **body}
         status, data = http_.post({**base, "stream": False})
         self.assertEqual(status, 200, data)
@@ -473,28 +564,62 @@ class ToolCallStreamTests(_HttpCase):
             srv.eng = _ScriptEngine([text[:i], text[i:]])
             self.assertEqual(self._three_apis(http_), [want] * 6, i)
 
-    def test_tool_call_tags_inside_an_argument_are_logged(self) -> None:
-        """two <function=NAME> blocks in one call, a doubled </parameter>: the tags are the value's text, and the console
-        names the argument, without its text"""
-        two = _call("write", content="SECRET").replace("\n</tool_call>", "\n<function=write>\n<parameter=content>\nb\n</parameter>\n"
-                                                                       "</function>\n</tool_call>")
-        for text, content in ((two, "SECRET\n</parameter>\n</function>\n<function=write>\n<parameter=content>\nb"),
-                              (two.replace("</function>\n<f", "<f"),
-                               "SECRET\n</parameter>\n<function=write>\n<parameter=content>\nb"),
-                              (_call("write", content="SECRET\n</parameter>"), "SECRET\n</parameter>"),
-                              (_call("write", content="SECRET</parameter><parameter=>"), "SECRET</parameter><parameter=>"),
-                              # (quoted with other text behind it, or in a value read as JSON: nothing to say)
-                              (_call("write", content="SECRET </parameter> b"), None), (_call("write", content="SECRET"), None),
-                              (_call("write", opts={"a": "SECRET</parameter><function=b>"}), None)):
-            lines, (_, http_) = [], self.serve(_ScriptEngine(_pieces(text)))
+    def test_several_functions_in_one_tool_call_on_each_api(self) -> None:
+        """streamed or not, however the reply's text is cut into two pieces; parallel_tool_calls false: the first"""
+        srv, http_ = self.serve(_ScriptEngine([]))
+        text = _row(_call("write", path="p"), _call("write", mode=3))
+        want = [("write", '{"path": "p"}'), ("write", '{"mode": 3}')]
+        for i in range(1, len(text)):
+            srv.eng = _ScriptEngine([text[:i], text[i:]])
+            self.assertEqual(self._three_apis(http_), [want] * 6, i)
+        lines = []
+        with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+            for n in (1, 7, len(text)):
+                whole, _, tcs, content, finish = self._openai(_pieces(text, n), {"parallel_tool_calls": False})
+                sent = [(c["function"]["name"], c["function"]["arguments"]) for c in _accumulate(tcs)[0]]
+                self.assertEqual((sent, content, finish, whole["finish_reason"]), (want[:1], "", "tool_calls", "tool_calls"))
+                self.assertEqual([c["function"]["arguments"] for c in whole["message"]["tool_calls"]], ['{"path": "p"}'])
+        self.assertEqual(sum("dropped 1 complete tool call after the first" in ln for ln in lines), 6, lines)
+
+    def test_a_reply_cut_between_two_calls_of_one_tool_call(self) -> None:
+        """by max_tokens at every length: streamed == not streamed, "length" unless both are complete"""
+        text = _row(_call("write", path="p"), _call("write", mode=3))
+        head = text.rindex("<function=write>") + len("<function=write>")
+        served = self.serve(None)
+        for n in range(1, len(text) + 1):
+            whole, _, tcs, content, finish = self._openai(list(text), {"max_tokens": n}, served)
+            done = whole["message"].get("tool_calls") or []
+            self.assertEqual(len(done), (n >= head) + (n == len(text)), n)
+            self.assertEqual((finish, whole["finish_reason"]), ("tool_calls" if n == len(text) else "length",) * 2, n)
+            sent = [c["function"] for c in _accumulate(tcs)[0]]
+            self.assertEqual(sent[:len(done)], [c["function"] for c in done], n)
+            rest = "" if n == len(text) else text[text.rindex("<function=write>"):n] if done else text[:n]
+            self.assertEqual((whole["message"]["content"] or "", content), (rest, "" if sent else rest), n)
+
+    def test_tool_call_tags_around_an_argument_are_logged(self) -> None:
+        """tags that are left in an argument, and a doubled </parameter> that was dropped behind one: the console names the
+        argument, without its text"""
+        inside, doubled = "tool-call tags inside 1 returned argument (write.content)", \
+            "dropped a doubled </parameter> after 1 returned argument (write.content)"
+        for doc, content, line in (("SECRET\n</parameter>\n</function>\n<function=other>\n<parameter=content>\nb", None, inside),
+                                   ("SECRET\n</parameter>\n<function=write>\n<parameter=content>\nb", None, inside),
+                                   ("SECRET</parameter><parameter=>", None, inside), ("SECRET\n</parameter>", "SECRET", doubled),
+                                   ("SECRET</parameter> </parameter></parameter>", "SECRET", doubled),
+                                   # (quoted with other text behind it: nothing to say)
+                                   ("SECRET </parameter> b", None, None), ("SECRET", None, None)):
+            lines, (_, http_) = [], self.serve(_ScriptEngine(_pieces(_call("write", content=doc))))
             with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
                 got = self._three_apis(http_)
-            self.assertEqual(got, [got[0]] * 6, text)
-            odd = [ln for ln in lines if "tool-call tags inside 1 returned argument (write.content)" in ln]
-            self.assertEqual((len(odd), len(lines)), (6, 6) if content else (0, 0), (text, lines))
+            self.assertEqual(got, [got[0]] * 6, doc)
+            self.assertEqual(json.loads(got[0][0][1]), {"content": doc if content is None else content})
+            self.assertEqual((sum(line in ln for ln in lines) if line else 0, len(lines)), (6, 6) if line else (0, 0), (doc, lines))
             self.assertNotIn("SECRET", "".join(lines))
-            if content:
-                self.assertEqual(json.loads(got[0][0][1]), {"content": content})
+        # (in a value read as JSON they are inside its strings; two calls in one <tool_call> are parsed)
+        for text in (_call("write", opts={"a": "SECRET</parameter><function=b>"}), _row(_call("write", path="p"), _call("write", mode=3))):
+            lines, (_, http_) = [], self.serve(_ScriptEngine(_pieces(text)))
+            with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+                self._three_apis(http_)
+            self.assertEqual(lines, [], text)
 
     def test_a_call_to_a_function_not_offered_reaches_the_client(self) -> None:
         """on each API, streamed or not: a tool call by its name, finish as for any other; cut or left open, its text"""
@@ -1274,6 +1399,9 @@ class CallInsideThinkingTests(_HttpCase):
             (ONE + "\nNo.\n" + TWO, ["/two"], 0), (TWO + "\nNo.\n" + ONE + "\n" + TWO, ["/one", "/two"], 0),
             # (the row of returned calls starts behind one to a function that was not offered, or one with two readings)
             (_call("unknown") + "\n" + ONE + "\n" + TWO, ["/one", "/two"], 1), (ONE + "\n" + QUOTES + "\n" + TWO, ["/two"], 2),
+            # (several in one <tool_call>, one of them with a doubled </parameter>)
+            (_row(ONE, TWO), ["/one", "/two"], 0), (_row(_call("unknown"), ONE) + _row(TWO, ONE), ["/one", "/two", "/one"], 1),
+            (ONE + _row(_call("write", path="/two\n</parameter>"), ONE), ["/one", "/two", "/one"], 0),
             # (the last one decides whether there is any)
             (ONE + "\n" + _call("unknown"), [], 0), (ONE + "\n" + QUOTES, [], 0), (ONE + "\n" + TWO + ".", [], 0),
             (ONE + "\n" + TWO[:-1], [], 0), (ONE + "\n" + TWO + "\n<tool_call>", [], 0))

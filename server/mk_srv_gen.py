@@ -288,10 +288,13 @@ class GenerateMixin:
                 + ("returned as tool calls" if len(calls) > 1 else "returned as a tool call" if n == 1 else
                    "the first returned as a tool call")
                 + (f"; not returned, so not run: {plural(k, 'complete call')} right before" if k else ""))
-        odd = [f"{one_line(c['function']['name'], 80)}.{one_line(k, 80)}" for c in calls for k in own_tags(c)]
-        if odd:  # (the arguments go out as parsed; their text stays off the console)
-            log(f"#{rid} tool-call tags inside {plural(len(odd), 'returned argument')} ({', '.join(odd[:4])}"
-                f"{', ...' if len(odd) > 4 else ''}): a call the model wrote wrong, or a text that quotes one")
+        # (the arguments go out as parsed; the console names them, without their text)
+        for keys, what, why in ((own_tags, "tool-call tags inside", "a text that quotes one"),
+                                (parser.extra, "dropped a doubled </parameter> after", "a value that ends in the tag")):
+            odd = [f"{one_line(c['function']['name'], 80)}.{one_line(k, 80)}" for c in calls for k in keys(c)]
+            if odd:
+                log(f"#{rid} {what} {plural(len(odd), 'returned argument')} ({', '.join(odd[:4])}"
+                    f"{', ...' if len(odd) > 4 else ''}): a call the model wrote wrong, or {why}")
         rest = parser.unparsed()
         if hidden:  # (shown here, kept out of the reply)
             names = sorted({self.eng.piece(t).decode(errors="replace") for t in hidden})

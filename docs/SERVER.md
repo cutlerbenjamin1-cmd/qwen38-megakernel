@@ -704,27 +704,29 @@ it is the stream's last event ([errors](#errors-cancels-and-disconnects)). A req
 Tool calls are parsed as the model writes them:
 
 - The calls start at the first `<tool_call>` whose `<function=NAME>` names an offered function (whitespace allowed
-  between), or any other function when the call is complete, with both closing tags: the client gets the call and can
+  between), or any other function when the call is complete (below): the client gets the call and can
   answer that there is no such tool. Any other `<tool_call>` before that, one quoted in prose or a call to another
   function left open, is `content` like the text around it. A stream holds a call to another function back until its
   closing tags, a new `<tool_call>` or the reply's end decides which it is.
-- A parameter's value ends at a `</parameter>` that more of its call follows: both closing tags (`</function>`,
-  `</tool_call>`), or any `<parameter=NAME>`, whitespace allowed between. NAME need not be in the function's schema: a
-  parameter the model makes up is an argument of its own, which the client can refuse, and the one before it stays as
-  written. Any other `</parameter>` is the value's text, so a file that holds the tag arrives whole. The format has no
-  escape: a value that holds `</parameter>` right before one of those still ends there.
-  A new call's head (`<tool_call>` and the `<function=NAME>` of an offered function) after a `</parameter>`, or after
+- A `<tool_call>` may hold several `<function=NAME>`...`</function>`: each is a call of its own. A call is complete at
+  `</function>` and `</tool_call>`, or at `</function>` and the `<function=NAME>` of an offered function, the next call's
+  (whitespace allowed between).
+- A parameter's value ends at a `</parameter>` that more of its call follows: the end of the call, or any
+  `<parameter=NAME>`, whitespace allowed between. NAME need not be in the function's schema: a parameter the model makes
+  up is an argument of its own, which the client can refuse, and the one before it stays as written. Any other
+  `</parameter>` is the value's text, so a file that holds the tag arrives whole. The format has no escape: a value that
+  holds `</parameter>` right before one of those still ends there. Of several `</parameter>` in a row there, the first
+  ends the value and the others are dropped: the console names the argument, as a value that really ends in the tag loses
+  it. A new call's head (`<tool_call>` and the `<function=NAME>` of an offered function) after a `</parameter>`, or after
   one of the closing tags behind it, ends the value too, and leaves its call open. A parameter given twice keeps its
-  last value. A second `<function=NAME>` inside one call, or a doubled `</parameter>`, is text of the value before it.
-  The console names each returned argument that holds such tags (not its text): a call the model wrote wrong, or a text
-  that quotes one.
-- A call counts only with both closing tags (`</function>`, `</tool_call>`): one cut by `max_tokens` or a stop string,
-  or left open at the end of the reply, is returned as text at the end of `content`. Complete calls before it are still
-  returned; `finish_reason` is "length" after `max_tokens`, and also when the reply has complete calls and a call that
-  was started (its function name written) and never completed, however the reply ended (the end of generation or a stop
-  string inside it, or a new `<tool_call>` before its closing tags), so a client that runs the complete calls sees that
-  the reply is cut (Anthropic `max_tokens`, Responses `incomplete`); else "tool_calls" after complete calls and "stop"
-  without them.
+  last value. The console also names each returned argument that still holds a closing tag right before a `<parameter=`
+  or `<function=`, without its text: a call the model wrote wrong, or a text that quotes one.
+- A call counts only when it is complete: one cut by `max_tokens` or a stop string, or left open at the end of the
+  reply, is returned as text at the end of `content`. Complete calls before it are still returned; `finish_reason` is
+  "length" after `max_tokens`, and also when the reply has complete calls and a call that was started (its function name
+  written) and never completed, however the reply ended (the end of generation or a stop string inside it, or a new
+  `<tool_call>` before its closing tags), so a client that runs the complete calls sees that the reply is cut (Anthropic
+  `max_tokens`, Responses `incomplete`); else "tool_calls" after complete calls and "stop" without them.
 - A parameter's value is typed by the JSON types its schema allows, as llama.cpp's qwen3-coder parser types it
   (`type`, a type list, `anyOf` / `oneOf`, `allOf`, `enum`, `const`, a `$ref` into the tool's `parameters`; a parameter
   without a schema, or one llama.cpp cannot read: any type): only a string, the text (an `Optional[str]` value `1234`
@@ -735,7 +737,7 @@ Tool calls are parsed as the model writes them:
   `id`, `type` and `function.name` (`arguments` "") once the function name is complete, then entries with `index` and
   pieces of `function.arguments`. A string value goes out as it is generated (JSON-escaped), other values whole at
   their end, decoded as in the non-streamed reply (a value that may be a string or another type: at its end, unless
-  its first character already rules the others out); the closing brace comes with the call's closing tags. The pieces
+  its first character already rules the others out); the closing brace comes when the call is complete. The pieces
   of a complete call add up to the non-streamed reply's `arguments` byte for byte (a parameter the model gives twice:
   both values are sent, and a JSON parser keeps the last, as the reply does).
 - A call the stream started that is then cut (`max_tokens`, a stop string) or left open keeps arguments that are not
