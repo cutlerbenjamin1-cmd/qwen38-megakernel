@@ -92,6 +92,23 @@ class DisconnectTests(base._HttpCase):
         m = self.metrics(http_)
         self.assertEqual((m["megakernel:requests_cancelled_total"], m["megakernel:requests_failed_total"]), ("1", "0"))
 
+    def test_a_wait_for_the_engine_that_fails_ends_its_console_row(self) -> None:
+        srv, http_ = self.serve(base._ScriptEngine(["ok"]))
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
+        con, seen = self.mk.Console(), []
+        con.view = mock.Mock(event=lambda kind, rid, **kw: seen.append((kind, rid, kw.get("how"))) if kind in ("arrive", "end") else None)
+        with mock.patch.object(self.mk, "CON", con):
+            with mock.patch.object(srv.lock, "acquire", side_effect=MemoryError()):
+                with self.assertRaises((http.client.HTTPException, ConnectionError)):
+                    http_.post(body)
+            self.assertEqual(http_.post(body)[0], 200)
+            end = time.monotonic() + 5
+            while len(seen) < 4 and time.monotonic() < end:
+                time.sleep(0.01)
+        r = seen[0][1]
+        self.assertEqual(seen, [("arrive", r, None), ("end", r, "error"), ("arrive", r + 1, None), ("end", r + 1, "done")])
+        self.assertEqual([srv.counters()[k] for k in ("requests", "requests_failed", "deferred")], [2, 1, 0])
+
     def test_a_request_that_fails_after_its_stream_started_counts_as_failed(self) -> None:
         """a failure in the decode loop, streamed or not, on each API: one failed (or bad) request in /metrics and an "end"
         that says so to the console's view"""

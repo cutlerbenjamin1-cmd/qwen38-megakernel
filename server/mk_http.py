@@ -1,4 +1,5 @@
 """The HTTP layer: routes, the request handlers, the listening socket."""
+import contextlib
 import errno
 import json
 import os
@@ -429,8 +430,7 @@ def make_handler(srv):
                 rlog(f"#{rid} {route}: waiting for #{srv.rid} (the engine runs one request at a time)")
             CON.event("arrive", rid, route=route, waiting=waits)
             srv.count(requests=1, deferred=1)  # (deferred: waiting for the engine)
-            with srv.lock.turn(self.client_gone) as got:
-                srv.count(deferred=-1)
+            with self._turn(rid) as got:
                 if not got:  # (its client left while it waited: nothing of it ran, its body goes now)
                     srv.count(requests_cancelled=1)
                     log(f"#{rid} the client disconnected while it waited for the engine")
@@ -474,6 +474,21 @@ def make_handler(srv):
                 finally:
                     CON.event("end", rid, how=self.outcome)
                     srv.request_done()
+
+        @contextlib.contextmanager
+        def _turn(self, rid):
+            """the engine's lock for the request (FifoLock.turn), counted as deferred until it has it. A wait that fails (out
+            of memory) ends the request's console row too"""
+            waiting = True
+            try:
+                with srv.lock.turn(self.client_gone) as got:
+                    waiting = False
+                    srv.count(deferred=-1)
+                    yield got
+            finally:
+                if waiting:
+                    srv.count(deferred=-1, requests_failed=1)
+                    CON.event("end", rid, how="error")
 
         def _error(self, code, message, anthropic=False, rid=None, kind=None, extra=None):
             """answers with an error (OpenAI / llama-server's shape with its code, Anthropic's, or with anthropic
