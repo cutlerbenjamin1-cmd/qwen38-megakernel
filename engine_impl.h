@@ -122,7 +122,7 @@ struct MKEngine::Impl {
         int n() const { return nx * ny; }
     };
     std::vector<Span> spans;      // the images in seq (ascending, disjoint)
-    std::vector<Span> rope_spans; // the spans hb.rope's rows reflect
+    std::vector<Span> rope_spans; // the spans hb.rope's rows reflect (an empty one: its rows from pos on are undefined)
     std::vector<float2> rope_base;
     // the plain RoPE table of `rows` positions: row p, pair i = (cos, sin) of the double angle p * ROPE_BASE^(-2i / 64).
     // The 32 frequencies once (pow at run time, as per element), the rows on the loader's threads: the same values.

@@ -56,6 +56,10 @@ void MKEngine::Impl::rope_sync() {
     if (k < rope_spans.size()) from = std::min(from, rope_spans[k].pos);
     for (size_t j = 0; j < k; j++) shift += spans[j].n() - std::max(spans[j].nx, spans[j].ny);
     float2 * dst = const_cast<float2 *>(hb.rope);
+    // while the copies run, rope_spans ends in an empty span at `from` (equal to no image): one that fails leaves it there,
+    // and the next rope_sync rewrites the rows from there on
+    rope_spans.resize(k);
+    rope_spans.push_back({from, 0, 0});
     std::vector<float2> rows;
     size_t j = k;
     for (int p = from; p < nr;) {
