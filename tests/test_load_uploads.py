@@ -74,6 +74,19 @@ struct LoadClock {
 @WATCHDOG@
 @HBUF@
 @UPLOADER@
+// the loader's waits (hset, lead): with GATED the device finishes no job but those that a wait asks for
+static bool GATED = false;
+static uint64_t GIVEN = 0; // (the jobs it may finish)
+struct GatedUploader : Uploader {
+    void wait(uint64_t seq) {
+        if (GATED) {
+            std::lock_guard<std::mutex> l(GM);
+            if (seq > GIVEN) GATE += (long) (seq - GIVEN), GIVEN = seq;
+            GC.notify_all();
+        }
+        Uploader::wait(seq);
+    }
+};
 struct Mat { int type = 0, K = 0, N = 0, rb = 0, fm = 0; const uint8_t * w = nullptr; const __half * d = nullptr; };
 struct WvProbe { std::vector<uint32_t> tab; const uint32_t * dtab = nullptr; int G = 0, seg = 0; };
 constexpr int T_Q6K = 1;
@@ -96,7 +109,7 @@ struct Impl {
 @HSET@
     HSet hs[2];
     int hs_i = 0;
-    Uploader upl;
+    GatedUploader upl;
     int sets = 0; // (hset's calls)
     HSet & hset_();
     HSet & hset() { return sets++, hset_(); }
@@ -136,18 +149,19 @@ static Impl * I = nullptr;
 static std::vector<uint8_t> FILE_BYTES;
 static std::vector<Mat> MATS;
 static std::vector<size_t> AT;
-static size_t MOST = 0; // (the most bytes of direct uploads queued and not done)
+static std::vector<std::pair<uint64_t, size_t>> DIRECT; // (every upload straight from the file: its number, its bytes)
+static size_t MOST = 0; // (the most bytes of them queued and not done)
 static size_t queued_bytes() {
     std::lock_guard<std::mutex> l(I->upl.mu);
     size_t n = 0;
-    for (const auto & q : I->lead_q) n += q.first > I->upl.done ? q.second : 0;
+    for (const auto & q : DIRECT) n += q.first > I->upl.done ? q.second : 0;
     return n;
 }
 EXPORT void mkt_open(int dev) {
     I = new Impl;
     DEV = dev != 0;
-    GATE = -1, MOST = 0;
-    MATS.clear(), AT.clear();
+    GATE = -1, GATED = false, GIVEN = 0, MOST = 0;
+    MATS.clear(), AT.clear(), DIRECT.clear();
     MATS.reserve(10000);
     FILE_BYTES.resize(1 << 20);
     for (size_t i = 0; i < FILE_BYTES.size(); i++) FILE_BYTES[i] = (uint8_t) (i * 2654435761u >> 13);
@@ -157,6 +171,10 @@ EXPORT void mkt_gate(int jobs) { // (the device finishes that many more jobs; -1
     std::lock_guard<std::mutex> l(GM);
     GATE = jobs;
     GC.notify_all();
+}
+EXPORT void mkt_gate_waits() { // (right after mkt_open)
+    std::lock_guard<std::mutex> l(GM);
+    GATE = 0, GATED = true;
 }
 EXPORT void mkt_mat(int k, int rows, int built) {
     constexpr int RB = 64;
@@ -170,6 +188,7 @@ EXPORT void mkt_mat(int k, int rows, int built) {
         I->wv_place(m, q, n, nullptr, 0, &S);
     } else {
         I->wv_place(m, FILE_BYTES.data() + at, n, nullptr, 0, nullptr);
+        if (DEV) DIRECT.push_back({I->relay_seq, n}); // (else a re-layout on the host, from a set)
         MOST = std::max(MOST, queued_bytes());
     }
     MATS.push_back(m), AT.push_back(at);
@@ -263,11 +282,15 @@ class LoadUploads(unittest.TestCase):
 
     def test_the_lead_is_bounded(self):
         self.assertEqual(self.L.mkt_lead(), LEAD)
-        for rows in (100, 1024, 3000):  # (a matrix larger than the lead too: it waits for itself)
+        # (the device finishes only what the loader waits for, so what is queued is what the lead allows: 10 matrices of
+        # 6,400 bytes, one of its own size, none of a matrix larger than it, which waits for itself)
+        for rows, most in ((100, 64000), (1024, LEAD), (3000, 0)):
             self.L.mkt_open(1)
+            self.L.mkt_gate_waits()
             for k in range(300):
                 self.L.mkt_mat(k, rows, k % 7 == 3)
-            self.assertLessEqual(self.L.mkt_most(), LEAD)
+            self.assertEqual(self.L.mkt_most(), most, rows)
+            self.L.mkt_gate(-1)
             self.assertEqual(self.L.mkt_close(), 0, rows)
 
     def test_a_re_layout_on_the_host_takes_a_set(self):
