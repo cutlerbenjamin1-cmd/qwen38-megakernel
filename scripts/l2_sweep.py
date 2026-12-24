@@ -220,9 +220,10 @@ def gpu_info():
 
 
 def recorded_env():
-    """the MK_* environment results.json records, sorted, without any variable whose name marks a secret: KEY, TOKEN,
-    SECRET, PASS or PASSWORD as one of its _-separated words (MK_API_KEY, MK_CLIENT_KEY; exactness.py's rule)"""
-    secret = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"}
+    """the MK_* environment results.json records, sorted, without any variable whose name marks a secret: one of
+    these words between its _ (MK_API_KEY, MK_CLIENT_KEY; exactness.py's rule)"""
+    secret = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD", "APIKEY", "PASSWD", "PWD", "AUTH",
+              "CREDENTIAL", "CREDENTIALS"}
     return {k: v for k, v in sorted(os.environ.items()) if k.startswith("MK_") and not secret & set(k.upper().split("_"))}
 
 

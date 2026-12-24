@@ -294,7 +294,7 @@ class GateScript(unittest.TestCase):
         open(lib, "w").close()
         os.utime(os.path.join(vision, "mkv_test.cpp"), (2e9, 2e9))  # (a test's source: not the library's)
         r = self.run_gate(os.path.join(self.tmp, "fresh"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # (it ran, with nothing to check)
         os.utime(os.path.join(vision, "mk_vision.cpp"), (2e9, 2e9))
         r = self.run_gate(os.path.join(self.tmp, "stale"))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
@@ -306,10 +306,10 @@ class GateScript(unittest.TestCase):
         open(os.path.join(earlier, "gate.log"), "w").close()
         for out in (earlier, os.path.join(self.tmp, "new")):
             r = self.run_gate(out)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("skip kld: no --kld-ref", r.stdout)
             with open(os.path.join(out, "gate.log")) as f:
-                self.assertIn("GATE PASS", f.read())
+                self.assertIn("GATE FAIL: nothing was checked", f.read())
 
     def test_manifest_records_the_kind_of_build(self):
         # cuobjdump --list-elf --list-ptx of the library: machine code only (make RELEASE=1), with PTX (the default
@@ -322,9 +322,12 @@ class GateScript(unittest.TestCase):
                                  "unknown (cuobjdump could not read libqwen38mk.so)")):
             out = os.path.join(self.tmp, "out_" + n)
             r = self.run_gate(out, cuobjdump=script)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # (nothing to check)
             with open(os.path.join(out, "MANIFEST.run")) as f:
-                self.assertIn(f"build kind: {kind}\n", f.read())
+                manifest = f.read()
+            self.assertIn(f"build kind: {kind}\n", manifest)
+            empty = hashlib.sha256(b"").hexdigest()  # (the stub library)
+            self.assertRegex(manifest, rf"(?m)^binaries: [0-9a-f]{{64}} qwen38_mk {empty} libqwen38mk\.so$")
 
     # qwen38_mk --kld for the kld leg: logit_stats' two report lines (STUB_TOP / STUB_KL), past a 640-position window (D640,
     # F640) the window's line and a report of its own
@@ -477,6 +480,24 @@ class PackageScript(unittest.TestCase):
         self.assertIn("holds PTX (a default build): package a make RELEASE=1 build", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.out, self.NAME + ".tar.gz")))
 
+    def test_a_cli_built_for_another_gpu_is_refused(self):
+        stub(os.path.join(self.bin, "cuobjdump"), "#!/bin/sh\n" + self.STUBS["cuobjdump"].replace(
+            '--list-elf) echo "ELF file    1: x.1.sm_86.cubin" ;;',
+            '--list-elf) case "$2" in *qwen38_mk) echo "ELF file    1: x.1.sm_89.cubin" ;; *) echo "ELF file    1: x.1.sm_86.cubin" ;; esac ;;'))
+        r = self.run_package()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("qwen38_mk is built for 'sm_89', libqwen38mk.so for 'sm_86'", r.stderr)
+
+    def test_the_packages_own_libraries_come_before_ld_library_path(self):
+        log = os.path.join(self._tmp.name, "patchelf.log")
+        stub(os.path.join(self.bin, "patchelf"), f'#!/bin/sh\necho "$*" >> "{log}"\n')
+        self.package("")
+        with open(log) as f:
+            lines = f.read().splitlines()
+        self.assertEqual(len(lines), 12, lines)  # (3 binaries of its own, 4 tools, 5 libraries of llama.cpp)
+        for ln in lines:  # (an RPATH; a RUNPATH is searched after LD_LIBRARY_PATH)
+            self.assertRegex(ln, r"^--force-rpath --set-rpath \$ORIGIN(/\.\.)? ")
+
     def test_a_native_llama_cpp_is_refused(self):
         cache = os.path.join(self.llama, "build", "CMakeCache.txt")
         for v, refused in (("ON", True), ("on", True), ("1", True), ("OFF", False), ("false", False), ("", False)):
@@ -527,6 +548,28 @@ def cubin(secs):
     return ehdr + b"".join(blobs) + b"".join(hdrs)
 
 
+class DocsFollowTheScripts(unittest.TestCase):
+    """facts of the scripts that text elsewhere repeats"""
+
+    def read(self, name):
+        with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_quickstarts_name_the_launchers_preset_f_threshold(self):
+        sh = re.search(r'\[ "\$CTX" -gt (\d+)000 \] && \[ -z "\$\{MK_KV:-\}" \]', self.read("scripts/serve.sh"))[1]
+        bat = re.search(r"if %CTX% GTR (\d+)000 if not defined MK_KV \(", self.read("scripts/serve.bat"))[1]
+        self.assertEqual(sh, bat)
+        for name in ("scripts/package_release.sh", "scripts/package_release.ps1"):
+            self.assertEqual(re.findall(r"above (\d+)k", self.read(name)), [sh], name)
+
+    def test_the_docs_count_the_policies_of_the_policy_check(self):
+        n = len(re.findall(r'\("[^"]+", "[^"]*"\)', re.search(r"^POLICIES = \((.*?)\)\n#", self.read("scripts/exactness.py"), re.S | re.M)[1]))
+        word = {11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen", 15: "fifteen"}
+        self.assertIn(f"under {word[n]} draft policies", self.read("docs/BUILDING.md"))
+        self.assertIn(f"and {word[n - 1]} `MK_POLICY` settings", self.read("docs/BUILDING.md"))
+        self.assertIn(f"the script's has {word[n]}:", self.read("docs/BENCHMARKS.md"))
+
+
 class CubinCompare(unittest.TestCase):
     """scripts/cubin_cmp.py on cubins made here: the device code of two builds, function by function"""
     ANON = "_ZN45_GLOBAL__N__{}_12_qwen38_mk_cu_f2ddb0198mk_cycleENS_6LaunchE"
@@ -568,6 +611,11 @@ class CubinCompare(unittest.TestCase):
         rc, out = self.run_cmp([{".text.f": code}], [{".text.f": code + code}])
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFFERS   f: 64 / 128 bytes", out)
+
+    def test_cubins_without_a_function_are_no_match(self):
+        rc, out = self.run_cmp([{".nv.info": b"x"}], [{".nv.info": b"x"}])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NOTHING COMPARED: neither file holds a function", out)
 
     def test_a_file_that_is_no_cubin_is_refused(self):
         rc, out = self.run_cmp([b"not an ELF file"], [{".text.f": b""}])

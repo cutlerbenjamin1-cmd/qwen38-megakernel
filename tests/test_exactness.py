@@ -84,7 +84,8 @@ else:
 # changes the replies of a server started with MK_PF_SOLO=n, STUB_BREAK=nolog logs no park or side request; /v1/messages
 # and /v1/responses answer with thinking (STUB_BREAK=nothink: without); a request with an image to a server started
 # without --mmproj is refused; with --agents and -v the slot prefill chunk line (STUB_BREAK=slotchunk: 0 whatever
-# MK_PF_SOLO asks; noslotline: none). With --agents 2 a chat request takes 0.4 s and GET /slots shows the requests in
+# MK_PF_SOLO asks; noslotline: none), with -v the engine's prefill chunk line (STUB_BREAK=nochunkline: none).
+# STUB_BREAK=srvd0 changes the replies of a server started with -d 0. With --agents 2 a chat request takes 0.4 s and GET /slots shows the requests in
 # flight as decoding (STUB_BREAK=serial: one at a time; beside: a reply that had another beside it changes)
 STUB_SERVER = STUB_ENV + r'''
 import contextlib, hashlib, json, os, sys, threading, time
@@ -95,6 +96,9 @@ AG2 = "--agents" in sys.argv and sys.argv[sys.argv.index("--agents") + 1] == "2"
 inflight, lock, serial = [0], threading.Lock(), threading.Lock()
 if os.environ.get("MK_KV_WIN") and os.environ.get("STUB_BREAK") != "nowindow":
     print("[mk] KV recent window", flush=True)
+if "-v" in sys.argv and os.environ.get("STUB_BREAK") != "nochunkline":
+    print("[mk] prefill chunk: %s tokens" % (os.environ.get("MK_PF_CAP") or "1280"), flush=True)
+drafts = [b for a, b in zip(sys.argv, sys.argv[1:]) if a == "-d"][-1]
 if "--agents" in sys.argv and "-v" in sys.argv and os.environ.get("STUB_BREAK") != "noslotline":
     solo = 0 if os.environ.get("STUB_BREAK") == "slotchunk" else int(os.environ.get("MK_PF_SOLO") or 0)
     print("[mk] slot prefill chunk: %d tokens (MK_PF_SOLO %d)" % (solo, solo), flush=True)
@@ -135,6 +139,7 @@ class H(BaseHTTPRequestHandler):
         if os.environ.get("STUB_BREAK") == "warm" and served[0] > 1: text += "!"
         if os.environ.get("STUB_BREAK") == "solo" + os.environ.get("MK_PF_SOLO", "-"): text += "?"
         if os.environ.get("STUB_BREAK") == "beside" and beside: text += "~"
+        if os.environ.get("STUB_BREAK") == "srvd0" and drafts == "0": text += "0"
         cached = 0 if served[0] == 1 or os.environ.get("STUB_BREAK") == "nocache" else 2000
         think = [] if os.environ.get("STUB_BREAK") == "nothink" else ["t" + text]
         if b"image_url" in body and "--mmproj" not in sys.argv:
@@ -202,11 +207,11 @@ class ExactnessScriptTests(unittest.TestCase):
         passes = [ln for ln in out.splitlines() if ln.startswith("PASS ")]
         self.assertEqual(len(passes), len(set(passes)), out)  # (no check twice)
         # depth 2 + D, F; mtp 2 + D, F; long q8 2 + D, F; policy 1 + F; chunks 2 per cache; server 3 per cache; per cache: park
-        # 3 + side 2, resume 3, deep 4; full 1; agents 1 + F; agents2 2 + F; thinking 2 (image: skipped, no --mmproj)
+        # 3 + side 2, resume 3, deep 5; full 1; agents 1 + F; agents2 2 + F; thinking 2 (image: skipped, no --mmproj)
         self.assertEqual(collections.Counter(re.match(r"PASS (\w+)", ln)[1] for ln in passes),
                          {"depth": 4, "mtp": 4, "long": 4, "policy": 2, "chunks": 6, "server": 9, "park": 15, "resume": 9,
-                          "deep": 12, "full": 1, "agents": 2, "agents2": 4, "thinking": 2}, out)
-        self.assertIn("74 passed, 0 failed", out)
+                          "deep": 15, "full": 1, "agents": 2, "agents2": 4, "thinking": 2}, out)
+        self.assertIn("77 passed, 0 failed", out)
         self.assertIn("SKIP image: no vision projector", out)
 
     def test_a_depth_that_changes_the_ids_fails(self) -> None:
@@ -360,10 +365,26 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(out.count("FAIL deep F, "), 4, out)
         self.assertIn("edit inside the prompt", out)
 
+    def test_a_deep_first_turn_that_depends_on_the_drafts_fails(self) -> None:
+        rc, out = self.run_script("deepd0", "--legs", "deep", "--presets", "D", STUB_BREAK="srvd0")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL deep D: the first turn's greedy reply without drafts equals the drafted one", out)
+        self.assertEqual(out.count("PASS deep D, "), 4, out)
+
+    def test_the_deep_and_full_checks_name_the_chunk_the_engine_picked(self) -> None:
+        rc, out = self.run_script("picked", "--legs", "deep,full", "--presets", "q8,F")
+        self.assertEqual(rc, 0, out)
+        for leg, chunk in (("deep q8", 1024), ("deep F", 1280), ("full F", 1280)):
+            self.assertRegex(out, rf"\({leg}: ~\d+ tokens, prefill chunk {chunk}\)")
+        rc, out = self.run_script("nochunk", "--legs", "deep", "--presets", "F", STUB_BREAK="nochunkline")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("names 0 prefill chunks, not one", out)
+
     def test_full_only_runs_with_preset_f(self) -> None:
         rc, out = self.run_script("fullq", "--legs", "full", "--presets", "q8")
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("full F", out)
+        self.assertEqual(rc, 1, out)  # (nothing was checked)
+        self.assertIn("SKIP full: it checks preset F", out)
+        self.assertIn("exactness: FAIL, nothing was checked", out)
         rc, out = self.run_script("fullf", "--legs", "full", "--presets", "F", STUB_BREAK="warm")
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL full F, follow-up", out)
@@ -472,11 +493,11 @@ class ExactnessScriptTests(unittest.TestCase):
 
     def test_the_image_check_without_a_vision_projector_or_library_is_skipped(self) -> None:
         rc, out = self.run_script("noimg", "--legs", "image")
-        self.assertEqual(rc, 0, out)
+        self.assertEqual(rc, 1, out)  # (nothing was checked)
         self.assertIn("SKIP image: no vision projector", out)
         self.assertIn("0 passed, 0 failed", out)
         rc, out = self.run_script("nolib", "--legs", "image", "--mmproj", self.model, "--vision-lib", os.path.join(self.tmp.name, "none.so"))
-        self.assertEqual(rc, 0, out)
+        self.assertEqual(rc, 1, out)
         self.assertIn("SKIP image: no vision library", out)
 
     def test_an_image_conversation_that_answers_differently_fails(self) -> None:

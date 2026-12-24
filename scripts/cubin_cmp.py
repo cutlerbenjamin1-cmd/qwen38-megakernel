@@ -129,6 +129,8 @@ def compare(a, b):
         bad += 1
         lines.append(f"ONLY IN B {k} ({len(b[k])} bytes)")
     total = len(set(a) | paired_a) + len(set(b) - paired_b)
+    if not total:
+        return ["NOTHING COMPARED: neither file holds a function"], 1
     lines.append(f"{'IDENTICAL' if not bad else 'DIFFERENT'}: {same} of {total} functions byte-identical "
                  f"({sum(map(len, a.values()))} / {sum(map(len, b.values()))} bytes of machine code)")
     return lines, 1 if bad else 0

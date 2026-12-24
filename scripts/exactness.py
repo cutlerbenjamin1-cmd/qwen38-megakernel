@@ -20,7 +20,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN = os.name == "nt"
 LEGS = ("depth", "mtp", "long", "policy", "chunks", "server", "park", "resume", "deep", "full", "agents", "agents2", "thinking",
         "image")
-# the KV caches the launchers offer (scripts/serve.bat uses F above 240k); a prompt inside the 8-bit window never reads a low-bit row.
+# the KV caches the launchers offer (scripts/serve.sh and serve.bat use F above 176k); a prompt inside the 8-bit window never reads a low-bit row.
 # E (V at 4 bits, both sides rotated: docs/CONFIGURATION.md's presets) is no launcher's: --presets E runs it. Every run starts
 # from q8's settings (empty: the q8_0 cache, no window), so a caller's MK_KV / MK_KV_WIN never reach a q8 check
 PRESETS = {"q8": {"MK_KV": "", "MK_KV_WIN": ""}, "D": {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"},
@@ -96,8 +96,9 @@ Checks the exactness claims of README.md ("Exact output") on this build:
   park    conversations parked in host memory and brought back, and one kept beside a side request, answer like a fresh
           server (the log must show the park and the side request; each cache)
   resume  new sessions resumed at the pinned system-prompt checkpoint, live and after a park, answer like a fresh server
-  deep    the server check at ~--deep-tokens of context, as the launchers run it: 120k, MK_PF_CAP 1024, plus an edit inside
-          the prompt (each cache). Long context, not the deep pass: a -DMK_MAXD=16 build reaches it at --depths above 7
+  deep    the server check at ~--deep-tokens of context, as the launchers run it (120k, their prefill chunk), plus an edit
+          inside the prompt and the first turn without drafts (each cache). Long context, not the deep pass: a
+          -DMK_MAXD=16 build reaches it at --depths above 7
   full    a follow-up at ~--full-tokens on preset F at 262,144, serve.bat's default up there
   agents  with --agents 1 (MK_EXACT), the chunks prompt fed in slot prefill chunks of 100 tokens (MK_PF_SOLO, which the
           server's -v line must show it runs) gets the greedy reply it gets fed whole (q8_0, and preset F past its window)
@@ -199,10 +200,10 @@ def home_as_tilde(value, home=None):
 
 def recorded_env():
     """the MK_* environment a result records (the caller's; env_reset beside it names the ones no run takes), sorted,
-    paths under the home folder as ~, without any variable whose name marks a secret: KEY, TOKEN, SECRET, PASS or
-    PASSWORD as one of its _-separated words (MK_API_KEY, MK_CLIENT_KEY; the rule of gate.sh's MANIFEST and the state-file
-    key)"""
-    secret = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"}
+    paths under the home folder as ~, without any variable whose name marks a secret: one of these words between its _
+    (MK_API_KEY, MK_CLIENT_KEY; the rule of gate.sh's MANIFEST and the state-file key)"""
+    secret = {"KEY", "TOKEN", "SECRET", "PASS", "PASSWORD", "APIKEY", "PASSWD", "PWD", "AUTH",
+              "CREDENTIAL", "CREDENTIALS"}
     return {k: home_as_tilde(v) for k, v in sorted(os.environ.items())
             if k.startswith("MK_") and not secret & set(k.upper().split("_"))}
 
@@ -477,6 +478,15 @@ def chunk_took_effect(name, log, pattern, label, setting, want):
     if got != [want]:
         raise LegFailed(f"{name}: the log names a {label} of {' / '.join(map(str, got))} tokens, not the {want} of "
                         f"{setting}={want}", "\n".join(lines))
+
+
+def picked_chunk(name, log):
+    """the prefill chunk the engine's log line names (a launcher leaves the choice to the engine for a cache with a window)"""
+    with open(log, encoding="utf-8", errors="replace") as f:
+        got = sorted({int(m.group(1)) for m in re.finditer(PF_CHUNK, f.read(), re.M)})
+    if len(got) != 1:
+        raise LegFailed(f"{name}: its log names {len(got)} prefill chunks, not one ('[mk] prefill chunk')", tail(log))
+    return got[0]
 
 
 class Check:
@@ -775,8 +785,9 @@ class Check:
             self.against_fresh("resume", preset, cases, warm, cached, min_cached=1024)
 
     def deep(self):
-        env_all = {"MK_PF_CAP": "1024"}  # (what scripts/serve.sh sets above 96k)
         for preset in self.a.presets:
+            # (scripts/serve.sh above 96k: chunks of 1024 for q8_0; a cache with a window runs the chunk the engine picks)
+            env_all = {"MK_PF_CAP": "1024"} if preset == "q8" else {}
             env = {**PRESETS[preset], **env_all}
             with Server(self, f"deep_{preset}_warm", env=env, ctx=120000) as s:
                 big, tokens = s.fit(self.a.deep_tokens)
@@ -788,24 +799,33 @@ class Check:
                 cases["edit inside the prompt"] = ([SYS, user(big.replace(f"def {names[-4]}(", f"def {names[-4]}b("))], GREEDY)
                 for k, (m, o) in cases.items():
                     warm[k], cached[k] = s.chat(m, o)
-            print(f"     (deep {preset}: ~{tokens} tokens)", flush=True)
+                s.logf.flush()
+                chunk = picked_chunk(s.name, s.log)
+            print(f"     (deep {preset}: ~{tokens} tokens, prefill chunk {chunk})", flush=True)
             self.rec[self.tag(preset, "deep/first turn")] = r1
+            with Server(self, f"deep_{preset}_d0", ["-d", "0"], env=env, ctx=120000) as s:
+                r0, _ = s.chat(first, GREEDY)
+            label = "" if preset == "q8" else f" {preset}"
+            self.verdict(r0 == r1, f"deep{label}: the first turn's greedy reply without drafts equals the drafted one",
+                         f"without: {r0!r}\ndrafted: {r1!r}")
             self.against_fresh("deep", preset, cases, warm, cached, env_all, 120000, tokens // 2)
 
     def full(self):
         if "F" not in self.a.presets:
+            print("SKIP full: it checks preset F (--presets)", flush=True)
             return
-        env = {**PRESETS["F"], "MK_PF_CAP": "1024"}
-        with Server(self, "full_F_warm", env=env, ctx=262144) as s:
+        with Server(self, "full_F_warm", env=PRESETS["F"], ctx=262144) as s:
             big, tokens = s.fit(self.a.full_tokens)
             first = [SYS, user(big)]
             r1, _ = s.chat(first, GREEDY)
             cases = {"follow-up": (first + [assistant(r1), user(U2)], GREEDY)}
             warm, cached = {}, {}
             warm["follow-up"], cached["follow-up"] = s.chat(*cases["follow-up"])
-        print(f"     (full F: ~{tokens} tokens)", flush=True)
+            s.logf.flush()
+            chunk = picked_chunk(s.name, s.log)
+        print(f"     (full F: ~{tokens} tokens, prefill chunk {chunk})", flush=True)
         self.rec["F/full/first turn"] = r1
-        self.against_fresh("full", "F", cases, warm, cached, {"MK_PF_CAP": "1024"}, 262144, tokens // 2)
+        self.against_fresh("full", "F", cases, warm, cached, None, 262144, tokens // 2)
 
     def agents(self):
         msgs = [user(long_prompt())]
@@ -843,6 +863,7 @@ class Check:
 
     def thinking(self):
         if "q8" not in self.a.presets:
+            print("SKIP thinking: it checks q8_0 (--presets)", flush=True)
             return
         first = [SYS, user(U1)]
         routes = {"messages": Server.messages, "responses": Server.responses}
@@ -865,6 +886,7 @@ class Check:
     def image(self):
         a = self.a
         if "q8" not in a.presets:
+            print("SKIP image: it checks q8_0 (--presets)", flush=True)
             return
         if not a.mmproj or not os.path.isfile(a.mmproj):
             print(f"SKIP image: no vision projector (--mmproj {a.mmproj!r})", flush=True)
@@ -1028,6 +1050,9 @@ def main():
         chk.compare(meta, a.compare)
     print(f"exactness: {chk.passed} passed, {chk.failed} failed in {time.monotonic() - t0:.0f} s "
           f"({meta['build']}; {chk.path('exactness', 'json')})")
+    if not chk.passed + chk.failed:
+        print("exactness: FAIL, nothing was checked")
+        return 1
     return 1 if chk.failed else 0
 
 
