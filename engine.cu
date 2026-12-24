@@ -1099,11 +1099,11 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
 
 int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact,
                       const std::vector<MKImage> & images_in) try {
+    p_->own_live();
     struct ClearCancel { // (MKEngine::cancel is for this call, also when it refuses the prompt)
         Impl * p;
         ~ClearCancel() { p->pf_cancel.store(0); }
     } clear_cancel{p_};
-    p_->own_live();
     p_->pf_dirty = false;
     struct PinClear { // (ck_pin's requests are for this call only, whatever happens to it)
         Impl * p;
