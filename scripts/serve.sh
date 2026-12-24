@@ -37,7 +37,7 @@
 #                       after an edit of a long prompt (the pool holds MK_CK_SLOTS of them, default 8)
 #   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024: ~0.26 GB less VRAM, prefill ~0.2-0.45%
 #                       slower; there with an MK_KV_WIN window and exact reuse the engine picks it: 1280 when it fits
-#                       beside the cache, ~2.4% faster prefill at 258k, else 1024 or 512)
+#                       beside the cache, ~2.4% faster prefill at 258k, else 1024, 640 or 512)
 #   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: MK_KV='K*=6,V*=5' MK_KV_WIN=2048 (6-bit K, 5-bit V, the recent window
 #                       at 8 bits: ~1.1 GB less VRAM at 120k; near-lossless, see README; the other presets:
 #                       docs/CONFIGURATION.md). Above 176k context, unless set: preset F (MK_KV='K*=5r,V*=5' MK_KV_WIN=2048),
@@ -86,7 +86,7 @@ if [ "$CTX" -gt 176000 ] && [ -z "${MK_KV:-}" ]; then
     KVS=" (preset F)"
 fi
 # the prefill chunk above 96k: 1024, unless the engine picks it (an MK_KV_WIN window with exact reuse: 1280 when it fits
-# beside the cache, else 1024 or 512)
+# beside the cache, else 1024, 640 or 512)
 PFA=
 # (a window: a number above 0, as the engine reads MK_KV_WIN)
 [ -n "${MK_KV:-}" ] && [[ ${MK_KV_WIN:-} =~ ^[[:space:]]*[+]?0*[1-9][0-9]*$ ]] && [ "${MK_EXACT_REUSE:-1}" != 0 ] && PFA=1

@@ -24,7 +24,7 @@ REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB
 REM   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off; see scripts/serve.sh)
 REM   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024, 512 above 240k with your own MK_KV;
 REM                       with an MK_KV_WIN window and exact reuse the engine's pick instead: 1280 when it fits beside
-REM                       the cache, else 1024 or 512)
+REM                       the cache, else 1024, 640 or 512)
 REM   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: set MK_KV=K*=6,V*=5 and MK_KV_WIN=2048 (docs/CONFIGURATION.md: the
 REM                       others); above 176k context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
 REM   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
@@ -122,7 +122,7 @@ if %CTX% GTR 176000 if not defined MK_KV (
     set "KVS= (preset F)"
 )
 REM the prefill chunk above 96k: 1024, unless the engine picks it (an MK_KV_WIN window with exact reuse: 1280 when it
-REM fits beside the cache, else 1024 or 512)
+REM fits beside the cache, else 1024, 640 or 512)
 set "PFA="
 REM (a window: a number above 0, as the engine reads MK_KV_WIN)
 set "KVW="
