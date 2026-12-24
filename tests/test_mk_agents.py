@@ -206,7 +206,7 @@ class _CkSlotEngine(_SlotEngine):
 
     def __init__(self, exact=True, **kw):
         super().__init__(**kw)
-        self.exact, self.cks, self.done = exact, {}, {}
+        self.exact, self.cks, self.done, self.start = exact, {}, {}, {}
 
     def slot_begin(self, slot, toks, temp, top_p, top_k, min_p, seed):
         seq, cks = self.seqs.get(slot, []), self.cks.get(slot, [])
@@ -221,6 +221,7 @@ class _CkSlotEngine(_SlotEngine):
         self.seqs[slot], self.pend[slot], self.first[slot] = list(toks[:c]), list(toks[c:]), None
         self.sp[slot] = (temp, seed)
         self.done.pop(slot, None)
+        self.start[slot] = c
         self.calls.append(("begin", slot, c))
         return c
 
@@ -229,7 +230,9 @@ class _CkSlotEngine(_SlotEngine):
         if budget > 0 and not left:
             self.done[slot] = self.plen[slot]
             p = self.plen[slot] - 1
-            self.cks[slot] = (self.cks[slot] + [p // 32 * 32 if self.exact else p])[-2:]
+            p = p // 32 * 32 if self.exact else p
+            if p > self.start[slot]:  # (none where the prompt goes on from)
+                self.cks[slot] = (self.cks[slot] + [p])[-2:]
         return left
 
 
@@ -743,6 +746,31 @@ class AgentsTests(unittest.TestCase):
         self.assertNotEqual(own, other)
         x2 = x[:3] + [(USER, [7])] + x[4:] + [(ASSISTANT, b(100, 60)), (USER, b(110, 60))]
         self.assertEqual(turn(_prompt(*x2)), (other, 0))
+
+    def test_the_slot_choice_knows_which_prompts_save_a_checkpoint(self) -> None:
+        """a prompt abandoned at a grid point, then sent with up to 32 more tokens: the engine saves no checkpoint at the
+        position it goes on from, and the slot choice counts on none"""
+        with unittest.mock.patch.dict("os.environ", {"MK_PF_SOLO": "320"}):
+            eng = _CkSlotEngine(delay=0.0, prefill_delay=0.02)
+            srv = _slot_server(self.mk, eng, n=1)
+        sched, sp, prompt = srv.sched, (0.0, 1.0, 32, 0.0, 1), list(range(1000, 3000))
+        job = sched.submit(prompt, sp, 4)
+        t0 = time.time()
+        while job.left == len(prompt):
+            self.assertLess(time.time() - t0, 10)
+            time.sleep(0.001)
+        job.close()
+        self.idle(srv)
+        kept = sched.held[0]
+        self.assertTrue(0 < kept < len(prompt) and kept % 320 == 0, kept)
+        for n, cks in ((kept + 20, []), (kept + 100, [(kept + 99) // 32 * 32])):
+            job = sched.submit(prompt[:n], sp, 4)
+            job.prompt(lambda: False)
+            while job.step():
+                pass
+            job.close()
+            self.idle(srv)
+            self.assertEqual((sched.cks[0], eng.cks[0]), (cks, cks), n)
 
     def test_the_first_token_goes_out_when_the_prompt_is_in(self) -> None:
         """a prompt fed beside a decoding slot: its first token goes out right after its last chunk, before the slots' next
