@@ -139,13 +139,15 @@ int mk_side_begin(void * hp);
 int mk_side_end(void * hp);
 /* mk_side_end with the side request's own conversation parked first: *id its entry (0: not parked) */
 int mk_side_end_park(void * hp, int max_checkpoints, int * id);
-/* right after mk_side_begin: continue parked conversation id: 0, 1 (no room: nothing changed), -1 (no such entry) */
+/* right after mk_side_begin: continue parked conversation id: 0, 1 (no room: nothing changed), -1 (no such entry, or an
+ * error: the side request is still empty and the kept sequence aside; a CUDA error drops both, mk_side_active is 0) */
 int mk_side_unpark(void * hp, int id);
 int mk_side_drop(void * hp);
 int mk_side_active(void * hp);
 /* parks a snapshot of the sequence: its id (> 0), 0 (empty sequence), -3 (no room in the store), -1 error */
 int mk_park(void * hp, int max_checkpoints);
-/* the engine becomes parked conversation id (the entry is freed): 0, or -1; continue with a prefill */
+/* the engine becomes parked conversation id (the entry is freed): 0, or -1 (no such entry; an error part way leaves the
+ * sequence empty and the entry parked); continue with a prefill */
 int mk_unpark(void * hp, int id);
 int mk_park_drop(void * hp, int id);
 /* the bytes mk_park would take now (-1: error) */

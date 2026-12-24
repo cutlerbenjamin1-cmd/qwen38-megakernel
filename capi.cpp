@@ -869,7 +869,8 @@ int mk_side_end_park(void * hp, int max_checkpoints, int * id) {
     return r;
 }
 // right after mk_side_begin: the side request continues parked conversation id (the engine becomes it, the entry is
-// freed; the kept sequence stays aside): 0, 1 (no room in the store: nothing changed), -1 (no such entry / error)
+// freed; the kept sequence stays aside): 0, 1 (no room in the store: nothing changed), -1 (no such entry / error: the side
+// request is still empty; a CUDA error drops both)
 int mk_side_unpark(void * hp, int id) {
     return guarded(hp, [&](MKEngine * e) {
         const int r = e->side_unpark(id);

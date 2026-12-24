@@ -739,8 +739,17 @@ int MKEngine::side_unpark(int id) {
     I.sw_need(top, true); // (the entry's rows, every ring slot)
     for (const auto & c : e.cks)
         if (!I.sw_ck_take(c.slot)) I.sw_ck[c.slot].pos = -1; // (no room after all: the kept sequence loses that checkpoint)
-    I.hs_bytes = I.entry_get(e);
-    I.book_set(e.book);
+    try {
+        I.hs_bytes = I.entry_get(e);
+        I.book_set(e.book);
+    } catch (const MKCudaError &) {
+        throw;
+    } catch (...) {
+        // no host memory part way, the entry's state on the device: the side request is empty again, as side_begin left it
+        // (the kept sequence stays aside, the entry parked)
+        reset();
+        throw;
+    }
     for (const auto & c : e.cks) {
         Impl::CkSlot & s = I.ck[c.slot];
         s.pos = c.pos;
@@ -788,8 +797,10 @@ bool MKEngine::unpark(int id) {
     I.hs_quiesce();
     I.shadow_drop(); // (and the shadow of it: the device takes this entry's rows)
     Impl::Parked & e = it->second;
-    I.hs_bytes = I.entry_get(e);
-    I.book_set(e.book);
+    Impl::after_launch([&] { // (the device has the entry's state before the host has its sequence)
+        I.hs_bytes = I.entry_get(e);
+        I.book_set(e.book);
+    }, "unpark");
     for (const auto & c : e.cks) {
         Impl::CkSlot & s = I.ck[c.slot];
         s.pos = c.pos;
