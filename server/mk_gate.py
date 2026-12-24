@@ -1,5 +1,6 @@
 """The request gate: Host (DNS rebinding) and Origin checks, CORS, the API key."""
 import hmac
+import http.client
 import io
 import ipaddress
 import json
@@ -182,7 +183,8 @@ def any_host_warning(gate):
 class BodyBudget:
     """the bytes of request bodies in memory, over all connections (MK_MAX_INFLIGHT_MB): a body counts as it arrives, not
     by the size it declares, until its request ends, and so does the reasoning a Responses request's encrypted_content
-    inflates to. It bounds the JSON parsed from them too (24 times the bytes at worst, measured: [[],[],...])"""
+    inflates to and what the routes without generation make of theirs. It bounds the JSON parsed from them too (44 times
+    the bytes at worst, measured: one-element arrays nested to JSON_DEPTH)"""
 
     def __init__(self, cap):
         self.cap, self.used, self.lock = cap, 0, threading.Lock()
@@ -301,6 +303,15 @@ def malformed(lines):
     return any(not FIELD_LINE.fullmatch(ln) for ln in lines[:-1])
 
 
+class Fields(http.client.HTTPMessage):
+    """a request's header fields. The stdlib parses them as an e-mail's, and at a multipart Content-Type goes on to its
+    MIME parameters, before the gate has seen the request: some raise, and 64 KiB of them take a second. A header section
+    has no body parts: to the parser every one is plain text (nothing here reads the type; the field itself stays)"""
+
+    def get_content_type(self):
+        return "text/plain"
+
+
 class GatedHandler(BaseHTTPRequestHandler):
     """the handlers' base: the server's Gate decides on each request before it is handled (and before a 100 Continue);
     a refused one gets a 403 and the connection closes (its body is not read). An admitted browser origin gets
@@ -310,6 +321,7 @@ class GatedHandler(BaseHTTPRequestHandler):
     (behind a proxy: a smuggled one)."""
     protocol_version = "HTTP/1.1"
     server_version = "mk-server"  # (the Server header, without the stdlib's Python version: version_string)
+    MessageClass = Fields
     cors = None  # the request's admitted Origin: CORS headers on the response
     admitted = None  # the gate's verdict on the request (None: not asked yet)
     BODY_METHODS = ("POST",)  # the methods whose handlers read the request body
@@ -345,6 +357,11 @@ class GatedHandler(BaseHTTPRequestHandler):
         super().setup()
         try:  # (a stream's small events go out as they are written, not held for the client's delayed ACK: Nagle)
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for name, v in (("TCP_KEEPIDLE", mk_limits.KEEPALIVE_IDLE_S), ("TCP_KEEPINTVL", mk_limits.KEEPALIVE_EVERY_S),
+                            ("TCP_KEEPCNT", mk_limits.KEEPALIVE_PROBES)):
+                if hasattr(socket, name):
+                    self.connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), v)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         except OSError:  # (not a TCP socket)
             pass
         self.rfile.close()

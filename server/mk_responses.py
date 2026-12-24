@@ -250,7 +250,7 @@ def responses_to_chat(body, notes=None, mid_system=True, hold=None):
                 notes.append(("responses-mid-system", "Responses system / developer messages inside the conversation are "
                               "rendered as user messages in their place: the chat template takes a system message only "
                               "at the start"))
-    out = {"messages": msgs, "stream": bool(body.get("stream"))}
+    out = {"messages": msgs, "stream": False if body.get("stream") is None else body["stream"]}  # (check_params: a boolean)
     if body.get("max_output_tokens") is not None:
         out["max_tokens"] = body["max_output_tokens"]
     # (temperature, top_p: the API's; the others: the chat path's extensions, as llama-server passes the body through)

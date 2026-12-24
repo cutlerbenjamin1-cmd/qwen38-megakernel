@@ -166,7 +166,7 @@ class GenerateMixin:
             raise ClientGone()
         self.status(f"#{rid} prefill")
         t0 = time.time()
-        enc0 = [im.encode_s for _, im in images]
+        todo = {id(im): im for _, im in images if im.encode_s is None}  # (an image the request has twice encodes once)
         first_turn = not any(isinstance(m, dict) and m.get("role") == "assistant" for m in body.get("messages") or [])
         try:
             tok, reused, step = self.start_reply(toks, max_new, images, gone, first_turn, asked, bool(tools))
@@ -184,7 +184,7 @@ class GenerateMixin:
             self.count(decode_cycles=d[0], draft_tokens=d[1], draft_tokens_accepted=d[2])
             return d
         self.last_prompt = (len(toks), reused)  # (an Anthropic stream's message_start reports it)
-        enc = [im.encode_s for (_, im), e in zip(images, enc0) if e is None and im.encode_s is not None]
+        enc = [im.encode_s for im in todo.values() if im.encode_s is not None]
         n_new, enc_s = len(toks) - reused, sum(enc)
         pf_s = max(t1 - t0 - enc_s - self.cache_s, 1e-9)  # (image encodes, parks and restores: on the line, not prefill)
         line = (f"#{rid} prompt: {reused:,} cached + {n_new:,} prefilled in {secs(pf_s)}"
@@ -246,7 +246,7 @@ class GenerateMixin:
                 if emit(kind, delta) is False:
                     aborted = True
                     break
-            phase["thinking" if mode0 == "reasoning" else "tool call" if parser.mode == "tools" else "answer"] += 1
+            phase["thinking" if mode0 == "reasoning" else "tool call" if parser.mode in ("head", "tools") else "answer"] += 1
             if stopper.word is not None:
                 # a stop string: the reply ends at it, and the tokens after this one (the rest of the cycle's accepted
                 # drafts) are dropped. The engine's sequence keeps them, as after max_tokens: the next request finds
@@ -261,7 +261,8 @@ class GenerateMixin:
             log(f"#{rid} the client disconnected after {n_gen:,} generated tok ({secs(time.time() - t1)}): stopped")
             raise ClientGone()
         # (bytes the decoder still holds start a character the reply was cut inside: dropped, not sent as U+FFFD)
-        for kind, delta in parser.feed(stopper.feed("", final=True), final=True):
+        ended = finish == "stop" and stopper.word is None  # (by the model)
+        for kind, delta in parser.feed(stopper.feed("", final=True), final=True, ended=ended):
             emit(kind, delta)
         self.stop_word = stopper.word
         # a reply cut by the context: at the context's limit when it is below max_tokens, or at an engine cycle with no
@@ -274,6 +275,9 @@ class GenerateMixin:
             if len(parser.calls) > 1:  # (never silent, as the dropped text below)
                 log(f"#{rid} dropped {plural(len(parser.calls) - 1, 'complete tool call')} after the first "
                     "(parallel_tool_calls false)")
+        if parser.late:
+            log(f"#{rid} the model ended its reply inside its thinking, right after a complete call to {parser.late}: returned "
+                "as a tool call")
         rest = parser.unparsed()
         if hidden:  # (shown here, kept out of the reply)
             names = sorted({self.eng.piece(t).decode(errors="replace") for t in hidden})

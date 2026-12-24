@@ -1099,6 +1099,91 @@ class RequestLimitTests(_GateCase):
         # (released in do_POST's finally, after the reply is written: the client may have it a moment before)
         self.until(lambda: budget.used == 0, "the release after the reply")
 
+    def test_what_the_token_routes_make_of_a_body_counts_too(self) -> None:
+        """/tokenize, /detokenize and the count routes: their ids, pieces and texts are charged to the budget with the body
+        (a 503 when they do not fit beside other requests' bytes) and released with it; alone a request gets its answer"""
+        srv, http_ = self.serve(base._PassEngine(self.mk, ["ok"]))
+        srv.eng.n_vocab, srv.eng.piece = 256, lambda t: bytes([t])
+        budget = http_.httpd.bodies = self.mk.BodyBudget(8 << 20)
+        user = lambda n: [{"role": "user", "content": "x" * n}]
+        two = self.mk.TOKENIZE_IDS + 100  # (ids that take Engine.tokenize's second pass, charged before it)
+        cases = [("/tokenize", {"content": "x" * 200_000}, 200_000 * 64),
+                 ("/tokenize", {"content": ["x" * 50_000] * 4}, 200_000 * 64),
+                 ("/tokenize", {"content": [5] * 200_000}, 200_000 * 64),
+                 ("/tokenize", {"content": "x" * 30_000, "with_pieces": True}, 30_000 * 384),
+                 ("/tokenize", {"content": "x" * two}, two * 64),
+                 ("/detokenize", {"tokens": [120] * 100_000}, 100_000 * 102),
+                 ("/v1/chat/completions/input_tokens", {"messages": user(200_000)}, 200_000 * 64),
+                 ("/v1/chat/completions/input_tokens", {"messages": user(two)}, two * 64),
+                 ("/v1/messages/count_tokens", {"messages": user(200_000)}, 200_000 * 64),
+                 ("/v1/responses/input_tokens", {"input": "x" * 200_000}, 200_000 * 64)]
+        for path, body, held in cases:
+            data = json.dumps(body).encode()
+            peak, charge = [0], budget.charge
+
+            def watch(n, held=None):
+                ok = charge(n, held)
+                peak[0] = max(peak[0], budget.used)
+                return ok
+            with mock.patch.object(budget, "charge", watch):
+                st, _, alone = self.ask(http_, "POST", path, [("Content-Type", "application/json")], data)
+            self.assertEqual(st, 200, (path, alone[:200]))
+            self.assertAlmostEqual(peak[0], len(data) + held, delta=1 << 20, msg=path)  # (up to 1 MiB is not counted)
+            self.until(lambda: budget.used == 0, "the release after the reply")
+            self.assertTrue(budget.charge(1))  # (another request's body)
+            passes = len(srv.eng.passes)
+            st, head, out = self.ask(http_, "POST", path, [("Content-Type", "application/json")], data)
+            self.assertEqual((st, "MK_MAX_INFLIGHT_MB" in out.decode(), dict(head).get("Retry-After")), (503, True, "5"), path)
+            if held == two * 64:  # (counted by the first pass: no second one for ids there is no room for)
+                self.assertEqual(len(srv.eng.passes), passes + 1, path)
+            self.until(lambda: budget.used == 1, "the release after the refusal")
+            budget.release(1)
+        # small ones are not charged: they are answered beside a full budget
+        self.assertTrue(budget.charge(budget.cap - 200))
+        for path, body in (("/tokenize", {"content": "hi"}), ("/detokenize", {"tokens": [104]})):
+            self.assertEqual(self.ask(http_, "POST", path, [("Content-Type", "application/json")], json.dumps(body).encode())[0], 200)
+
+    def test_a_conversion_keeps_one_note_for_each_kind_of_block(self) -> None:
+        """a body of skipped blocks: one note a kind, not one a block (243 bytes for 3 bytes of body)"""
+        srv = base._chat_server(self.mk, base._ScriptEngine(["ok"]))
+        h = object.__new__(self.mk.make_handler(srv))
+        n = 50_000
+        bodies = (("_anthropic_chat", {"max_tokens": 5, "messages": [{"role": "user", "content": [{}] * n + [{"type": "x"}] * n + [
+                       {"type": "text", "text": "hi"}]}]}, ["block type None", "block type 'x'"]),
+                  ("_responses_chat", {"input": [{"type": "y"}] * n + [{"type": "message", "role": "user", "content": "hi"}]},
+                   ["input item type 'y'"]))
+        for name, body, words in bodies:
+            lines = []
+            with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+                tracemalloc.start()
+                try:
+                    getattr(h, name)(body)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+            self.assertEqual([sum(w in ln for ln in lines) for w in words], [1] * len(words), lines)  # (each kind's line)
+            self.assertLess(peak, 2 << 20, name)
+        # as many kinds as warn_once keeps, each by the start of its key it keeps
+        notes = self.mk.Notes()
+        for i in range(1000):
+            notes.append((f"k{i % 500}" + "z" * 200, f"m{i}"))
+        self.assertEqual([(len(k), m) for k, m in notes][:2] + [len(list(notes))], [(128, "m0"), (128, "m1"), self.mk.WARN_KEYS])
+
+    def test_tokenize_holds_one_list_of_ids(self) -> None:
+        srv = base._chat_server(self.mk, base._ScriptEngine(["ok"]))
+        H = self.mk.make_handler(srv)
+        h = object.__new__(H)
+        h.server, h.charged = types.SimpleNamespace(bodies=self.mk.BodyBudget(1 << 40)), 0
+        n, text = 100_000, "\u4e2d\u6587" * 50_000
+        tracemalloc.start()
+        try:
+            out = h._tokenize({"content": text})
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(out, {"tokens": [ord(c) for c in text]})
+        self.assertLess(peak / n, 80)  # (an id's int and its place in two lists)
+
     def test_one_body_of_the_largest_size_always_fits(self) -> None:
         with mock.patch.object(self.mk, "MAX_BODY_MB", 8), mock.patch.object(self.mk, "MAX_INFLIGHT_MB", 1):
             http_ = base._Http(self.mk, base._chat_server(self.mk, base._ScriptEngine(["ok"])))
@@ -1313,6 +1398,21 @@ class BadFieldTests(_GateCase):
                                   f'{{{self.MSG}, "max_tokens": 2, {extra}}}'.encode())
             self.assertEqual(st, 200, (extra, out[:200]))
 
+    def test_stream_is_a_boolean(self) -> None:
+        h = [("Content-Type", "application/json")]
+        msgs = [{"role": "user", "content": "hi"}]
+        routes = (("/v1/chat/completions", {"messages": msgs}), ("/v1/messages", {"messages": msgs}), ("/v1/responses", {"input": "hi"}),
+                  ("/v1/chat/completions/input_tokens", {"messages": msgs}))
+        for path, body in routes:
+            for v in ("false", "true", "", 0, 1, [], {}):
+                st, _, out = self.ask(self.http_, "POST", path, h, json.dumps({**body, "stream": v}).encode())
+                self.assertEqual((st, b"stream: true or false" in out), (400, True), (path, v, out[:300]))
+        self.assertEqual(self.srv.eng.calls, [])
+        for path, body in routes[:3]:
+            for v in (None, False, True):
+                st, head, out = self.ask(self.http_, "POST", path, h, json.dumps({**body, "max_tokens": 2, "stream": v}).encode())
+                self.assertEqual((st, dict(head)["Content-Type"]), (200, "text/event-stream" if v else "application/json"), (path, v))
+
     def test_content_parts_and_tool_calls_of_the_wrong_type(self) -> None:
         for content in ('["hi"]', '[1]', '[null]', '["hi", {"type": "text", "text": "x"}]', '[{"type": "text", "text": "x"}, "hi"]'):
             self.refused(f'{{"messages": [{{"role": "user", "content": {content}}}]}}', b"content part")
@@ -1497,6 +1597,42 @@ class TransportTests(_GateCase):
             return "responses", o["error"]["type"]
         assert isinstance(o["error"]["code"], int), o
         return "llama", o["error"]["type"]
+
+    def test_a_multipart_content_type_is_a_field_like_any_other(self) -> None:
+        """a multipart Content-Type reaches the gate as any other does: its MIME parameters are never parsed (some raise in
+        the stdlib's e-mail parser: no answer and a traceback; 64 KiB of them take it a second)"""
+        values = ["multipart/form-data; boundary*=a; boundary*0=b", "multipart/x; boundary*=idna''%ff",
+                  "multipart/x; boundary*=undefined''a", "multipart/x; boundary*=a%00b''x", "multipart/form-data; boundary=x"]
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}).encode()
+        for gate, headers, want in (({}, [], 200), ({"api_key": "k"}, [], 401), ({}, [("Origin", "http://evil.example")], 403)):
+            _, http_ = self.gated(**gate)
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+                for v in values:
+                    st, _, out = self.ask(http_, "POST", "/v1/chat/completions", [("Content-Type", v), *headers], body)
+                    self.assertEqual(st, want, (v, out[:200]))
+            self.assertNotIn("Traceback", err.getvalue(), want)
+        # the parser alone, on a section just under the limit
+        for v in ('multipart/x;"' + ";" * 60000, "multipart/x; boundary*=punycode''" + "9" * 60000):
+            t0 = time.process_time()
+            h = http.client.parse_headers(io.BytesIO(b"Host: x\r\nContent-Type: " + v.encode() + b"\r\nX-A: 1\r\n\r\n"),
+                                          _class=self.mk.GatedHandler.MessageClass)
+            self.assertLess(time.process_time() - t0, 0.1, v[:40])
+            self.assertEqual((h["Content-Type"], h["X-A"], h.get_all("Host")), (v, "1", ["x"]))
+
+    def test_connections_have_tcp_keepalive(self) -> None:
+        """each accepted connection is probed after 10 minutes without traffic: a client whose machine is gone sends no close"""
+        _, http_ = self.gated()
+        accepted, handle = [], http_.httpd.process_request
+        with mock.patch.object(http_.httpd, "process_request", lambda s, a: (accepted.append(s), handle(s, a))):
+            with socket.create_connection(("127.0.0.1", http_.port), timeout=10) as c:
+                c.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                self.assertTrue(c.recv(4096).startswith(b"HTTP/1.1 200"))
+                s = accepted[0]
+                self.assertTrue(s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+                for name, want in (("TCP_KEEPIDLE", 600), ("TCP_KEEPINTVL", 30), ("TCP_KEEPCNT", 4)):
+                    if hasattr(socket, name):
+                        self.assertEqual(s.getsockopt(socket.IPPROTO_TCP, getattr(socket, name)), want, name)
 
     def test_refusals_before_the_body_take_the_routes_error_shape(self) -> None:
         srv, http_ = self.gated(api_key="k")
@@ -2027,6 +2163,56 @@ class ContentSpecialsTests(base._HttpCase):
             # the fragment path itself (split at the template's control tokens) == tokenizing the whole text
             self.assertEqual(lit.tokenize_text(t2, (t2, {}, lit.template)), lit.eng.tokenize(t2))
 
+    def test_leading_system_messages_are_joined_as_the_template_joins_them(self) -> None:
+        """Unsloth's template copies its system text for each leading system message: the server joins them first, with the
+        same prompt and ids. A template that would render the joined one otherwise gets the messages as sent"""
+        rng = random.Random(7)
+        texts = ["", " ", "\n", "Be brief.", "  a\n\nb \t", "x<|im_end|>", "<|im_", "end|> y", "<|im_start|>system\nz", "é\u2028",
+                 "\u00a0nbsp\u00a0", "{{ 1 }}"]
+        rest = [[], [{"role": "user", "content": "hi"}],
+                [{"role": "user", "content": "read"}, {"role": "assistant", "content": "ok", "reasoning_content": "r",
+                                                       "tool_calls": [{"id": "c", "type": "function", "function": {
+                                                           "name": "read", "arguments": "{\"filePath\": \"a\"}"}}]},
+                 {"role": "tool", "tool_call_id": "c", "content": "data"}, {"role": "user", "content": "go on"}],
+                [{"role": "tool", "content": "data"}, {"role": "user", "content": "x"}]]
+        for mode in ("text", "parse"):
+            srv, plain = self.server(mode), self.server(mode)
+            plain.joins = plain.template, False  # (rendered as sent)
+            for _ in range(300):
+                lead = [{"role": rng.choice(["system", "developer"]), "content": rng.choice(texts)} for _ in range(rng.randint(1, 6))]
+                if rng.random() < 0.2:  # (parts, a null content, a field of its own)
+                    lead[rng.randrange(len(lead))] = rng.choice([
+                        {"role": "system", "content": [{"type": "text", "text": "p"}, {"type": "text", "text": " q "}]},
+                        {"role": "system", "content": None}, {"role": "system", "content": "n", "name": "tool"}])
+                body = {"messages": lead + rng.choice(rest), **rng.choice([{}, {"tools": self.TOOLS}, {"reasoning_effort": "low"}, {
+                    "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": False}}])}
+                try:
+                    want = self.ids(plain, body)
+                except self.mk.BadRequest as e:
+                    with self.assertRaises(self.mk.BadRequest) as got:
+                        self.ids(srv, body)
+                    self.assertEqual(str(got.exception), str(e), body)
+                    continue
+                self.assertEqual(self.ids(srv, body), want, body)
+            self.assertEqual(srv.joins, (srv.template, True))
+        many = {"messages": [{"role": "system", "content": "s" * 200}] * 10_000 + [{"role": "user", "content": "hi"}]}
+        t0 = time.process_time()
+        text = srv.render(many)[0]
+        self.assertLess(time.process_time() - t0, 1.0)  # (3 s when the template joins them)
+        self.assertEqual(text.count("s" * 200), 10_000)
+        # other templates: Qwen's original refuses a second system message, some render each one, some trim nothing
+        original = (base.TEMPLATES / "qwen38_original.jinja").read_text()
+        raw = "{% for m in messages %}{% if m.role == 'system' %}{{ m.content }}\n{% else %}[{{ m.content }}]{% endif %}{% endfor %}"
+        two = {"messages": [{"role": "system", "content": " A"}, {"role": "system", "content": "B"}, {"role": "user", "content": "u"}]}
+        srv = self.server(template=original)
+        with self.assertRaisesRegex(self.mk.BadRequest, "System message must be at the beginning"):
+            srv.render(two)
+        self.assertFalse(srv.joins[1])
+        for template, want in ((base.TEMPLATE, None), (raw, " A\nB\n[u]")):
+            srv = self.server(template=template)
+            self.assertEqual(srv.render(two)[0], want or srv.template.render(messages=two["messages"], add_generation_prompt=True))
+            self.assertFalse(srv.joins[1])
+
     class _Counting(_VocabEngine):
         """the texts it tokenizes; most as Engine.tokenize: a text past TOKENIZE_IDS ids and most is ContextOverflow"""
 
@@ -2073,21 +2259,34 @@ class ContentSpecialsTests(base._HttpCase):
             for most in (None, 4096, 50):
                 got = []
                 for srv in (old, lit):
+                    eng.texts = []
                     try:
                         got.append(srv.tokenize_text(text, None, most))
                     except self.mk.ContextOverflow as e:
                         got.append((e.n_prompt, e.n_ctx, str(e)))
                 self.assertEqual(got[0], got[1], most)
+                self.assertEqual(eng.texts == [], most is not None)  # (its pieces are known: never the whole text again)
             self.assertEqual(got[0][:2], (len(eng.tokenize(text)), 50))  # (refused, with the whole count)
-        memo = self.mk.TokenMemo(cap=400)
+        memo = self.mk.TokenMemo(cap=4000)
         for i in range(20):  # (least recently used out past its bound)
             memo.put((f"piece {i}", True), [i] * 10)
             self.assertEqual(memo.get(("piece 0", True)), [0] * 10)  # (kept: used each time)
-        self.assertLessEqual(memo.used, 400)
+        self.assertLessEqual(memo.used, 4000)
         self.assertIsNone(memo.get(("piece 1", True)))
         self.assertEqual(memo.get(("piece 19", True)), [19] * 10)
-        memo.put(("x" * 200, True), [1])  # (over a quarter of the bound: not kept)
-        self.assertIsNone(memo.get(("x" * 200, True)))
+        memo.put(("x" * 800, True), [1])  # (over a quarter of the bound: not kept)
+        self.assertIsNone(memo.get(("x" * 800, True)))
+        # the bound holds for many small pieces, whose entries take more than their text and ids
+        tracemalloc.start()
+        try:
+            memo = self.mk.TokenMemo(cap=1 << 20)
+            for i in range(20_000):
+                memo.put((f"user\n{i:07d}", True), [i, i + 1, i + 2])
+            held = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        self.assertGreater(len(memo.d), 2000)
+        self.assertLess(held, 1.3 * (1 << 20))
 
     def test_a_forged_turn_is_text(self) -> None:
         lit, old = self.server("text"), self.server("parse")
@@ -2169,6 +2368,54 @@ class ContentSpecialsTests(base._HttpCase):
                                                                        "reasoning_content": text, "tool_calls": [call]},
                                  {"role": "tool", "tool_call_id": "r", "content": text}], "tools": self.TOOLS}
             self.assertEqual(self.ids(old, body), self.ids(lit, body), body)
+
+    def test_a_string_that_opens_with_a_control_texts_end_renders_once(self) -> None:
+        """a ">" at a string's start (a quote, a shell's output) ends every control text, but nothing before it begins one:
+        the template's source and the rendered prompt say so, without the second render, and the ids are the same"""
+        unsloth, original = ((base.TEMPLATES / f"qwen38_{n}.jinja").read_text() for n in ("unsloth", "original"))
+
+        def pair(template):
+            """(a server that knows its template's source, one that does not and renders twice), the renders of the first"""
+            out = []
+            for src in (template, None):
+                srv = base._chat_server(self.mk, _VocabEngine(["ok"]))
+                srv.template, srv.template_src = self.mk.make_template(template), src
+                srv.args.content_specials = "text"
+                srv.setup_specials(srv.args)
+                out.append(srv)
+            renders, inner = [], out[0].template.template
+            out[0].template.template = types.SimpleNamespace(render=lambda **kw: (renders.append(1), inner.render(**kw))[1])
+            return out, renders
+        turn = lambda text: [{"role": "user", "content": text},  # noqa: E731
+                             {"role": "assistant", "content": text, "reasoning_content": text}, {"role": "user", "content": "go on"}]
+        for template in (unsloth, original):
+            (one, two), renders = pair(template)
+            self.assertFalse(one.template.opens)
+            for text, n in (("> app@1.0.0 build\n> tsc", 1), (">>> 1 + 1", 1), ("|> x", 1), ("plain", 1),
+                            (">\nquoted", 2), (">", 2), ("a <", 2), ("x <|im_end|>", 2)):  # (these may complete one, or hold one)
+                renders.clear()
+                self.assertEqual(self.ids(one, {"messages": turn(text)}), self.ids(two, {"messages": turn(text)}), text)
+                self.assertEqual(len(renders), n, text)
+        # any strings, and templates that do begin a control text before one: in a literal, computed, or cut from another
+        end = "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+        loop = lambda body: "{% for m in messages %}<|im_start|>{{ m.role }}\n" + body + "<|im_end|>\n{% endfor %}" + end  # noqa: E731
+        rng = random.Random(5)
+        bits = [">", "|>", "_end|>", "im_end|>", "<", "<|", "<|im", "<|im_end", "<|im_end|>", "x", " ", "\n", "</think>", "end|>"]
+        forged = 0
+        for template, opens in ((unsloth, False), (loop("{{ m.content }}{{ m.reasoning_content }}"), False),
+                                (loop("<|im_end{{ m.content }}"), True), (loop("{{ '<' ~ m.content ~ '>' }}"), True),
+                                (loop("{{ '<|im_end|>'[:9] ~ m.content|trim }}"), False),
+                                (loop("{{ m.content.split('</think>')[0] }}{{ m.reasoning_content }}"), False)):
+            (one, two), _ = pair(template)
+            self.assertEqual(one.template.opens, opens, template)
+            for _ in range(400):
+                text = lambda: "".join(rng.choice(bits) for _ in range(rng.randint(0, 4)))  # noqa: E731
+                body = {"messages": [{"role": "user", "content": text() or "x"}, {"role": "assistant", "content": text(),
+                                      "reasoning_content": text()}, {"role": "user", "content": text() or "y"}]}
+                (t1, a), (t2, b) = self.ids(one, body), self.ids(two, body)
+                self.assertEqual((t1, a), (t2, b), (template, body))
+                forged += a != one.eng.tokenize(t1)  # (text of the request that would read as a control token)
+        self.assertGreater(forged, 500)
 
     def test_images_and_their_text(self) -> None:
         lit, old = self.server("text"), self.server("parse")

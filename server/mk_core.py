@@ -149,7 +149,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             log(f"special-token text in messages is tokenized as special tokens: {os.path.basename(args.lib)} has no "
                 f"mk_tokenize2 / mk_token_attr (rebuild it)")
             return
-        self.template = LiteralTemplate(self.template, controls)
+        self.template = LiteralTemplate(self.template, controls, getattr(self, "template_src", None))
 
     def warm_up(self):
         """Runs one prefill and one decode cycle before the server listens.

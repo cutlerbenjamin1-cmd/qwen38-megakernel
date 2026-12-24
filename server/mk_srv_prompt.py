@@ -14,17 +14,17 @@ import mk_limits
 from mk_chat import MEDIA_MARKER, TEMPLATE_KWARGS, check_params, normalize_messages, request_marker, soft_switch
 from mk_engine import TOKENIZE_IDS
 from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
-from mk_log import CON, secs
+from mk_log import CON, Notes, secs
 from mk_media import VideoBytes
 from mk_slots import common_prefix
-from mk_template import LiteralTemplate, Prompt
+from mk_template import LiteralTemplate, Prompt, joined_system, joins_system
 
 PIN_MIN = 1024  # a shared prefix shorter than this is not pinned (Server.ck_pins: it is prefilled again in under ~0.5 s)
 # a prompt whose shared prefix with the cached sequence is at least this long but reuses none of it: "CACHE MISS" on its
 # prompt line (shorter ones share a chat template's opening, not work: "nothing reused")
 MISS_MIN = 256
 UTF8_SLICE = 1 << 20  # characters text_bytes encodes at a time
-TOKEN_MEMO_BYTES = 32 << 20  # TokenMemo's bound: its texts and ids (a 232k-token conversation's pieces take ~2 MB)
+TOKEN_MEMO_BYTES = 32 << 20  # TokenMemo's bound (a 232k-token conversation's pieces take ~2 MB)
 
 
 def text_bytes(text):
@@ -36,32 +36,37 @@ def text_bytes(text):
 
 
 def thinking_flag_error(kw):
-    """what is wrong with chat_template_kwargs' enable_thinking (a request's, or --chat-template-kwargs'), else None.
-    true and false are taken, and null, which the server reads as the key left out (drop_null_thinking; llama-server
-    v1.0.0 refuses a string). Any other value would reach the template, where it fails both of Qwen3.8's tests
-    `enable_thinking is true` and `is false`: thinking on without the reasoning effort's instruction, a prompt no
-    boolean renders."""
-    v = kw.get("enable_thinking")
-    if v is None or isinstance(v, bool):
-        return None
-    kind = ("a string" if isinstance(v, str) else "a number" if isinstance(v, (int, float)) else
-            "an array" if isinstance(v, list) else "an object")
-    return f"enable_thinking must be true, false or null, not {kind}"
+    """what is wrong with chat_template_kwargs' enable_thinking or preserve_thinking (a request's, or
+    --chat-template-kwargs'), else None. true and false are taken, and null, which the server reads as the key left out
+    (drop_null_thinking; llama-server v1.0.0 refuses a string enable_thinking). Any other value would reach the template,
+    where it fails Qwen3.8's tests `is true` and `is false`: an enable_thinking then turns thinking on without the
+    reasoning effort's instruction, a prompt no boolean renders, and a preserve_thinking drops the earlier turns' thinking."""
+    for key in ("enable_thinking", "preserve_thinking"):
+        v = kw.get(key)
+        if v is not None and not isinstance(v, bool):
+            kind = ("a string" if isinstance(v, str) else "a number" if isinstance(v, (int, float)) else
+                    "an array" if isinstance(v, list) else "an object")
+            return f"{key} must be true, false or null, not {kind}"
+    return None
 
 
 def drop_null_thinking(kw):
-    """kw (a chat_template_kwargs dict, changed in place) without an enable_thinking of null: null is the key left out,
-    so the defaults under it decide (--chat-template-kwargs, reasoning_effort none, a soft switch, Anthropic's thinking)
-    and the template never reads null as thinking on without its effort line"""
-    if "enable_thinking" in kw and kw["enable_thinking"] is None:
-        del kw["enable_thinking"]
+    """kw (a chat_template_kwargs dict, changed in place) without the template's keys of null: null is the key left out,
+    so the defaults under it decide (--chat-template-kwargs, and for thinking reasoning_effort none, a soft switch,
+    Anthropic's thinking) and the template never sees a null, which it reads as thinking on without its effort line, as
+    earlier thinking dropped, or as an effort it does not know"""
+    for key in TEMPLATE_KWARGS:
+        if key in kw and kw[key] is None:
+            del kw[key]
     return kw
 
 
 class TokenMemo:
     """the token ids of the prompt texts tokenized before (PromptMixin.tokenize_piece), by (text, parse_special): a
     conversation's next turn renders its whole prompt again, and only its new pieces reach the tokenizer. The least
-    recently used go past TOKEN_MEMO_BYTES (their text and ids)"""
+    recently used go past TOKEN_MEMO_BYTES (their text, their ids and what an entry itself takes)"""
+
+    ENTRY = 300  # bytes an entry holds besides its text and ids: the dict's node, two tuples, the array, the size
 
     def __init__(self, cap=TOKEN_MEMO_BYTES):
         self.cap, self.used, self.d, self.lock = cap, 0, collections.OrderedDict(), threading.Lock()
@@ -75,7 +80,7 @@ class TokenMemo:
         return list(hit[0])
 
     def put(self, key, ids):
-        size = sys.getsizeof(key[0]) + 4 * len(ids)
+        size = sys.getsizeof(key[0]) + 4 * len(ids) + self.ENTRY
         if size > self.cap // 4:  # (one text does not push out most of the others)
             return
         with self.lock:
@@ -89,17 +94,19 @@ class TokenMemo:
 class PromptMixin:
     effort_high = "high"  # what a request's reasoning_effort high is rendered with (mk_template.effort_high, at load)
     token_bytes = 0  # the byte length of the vocabulary's longest token piece (Engine.longest_piece, at load; 0: unknown)
+    joins = None, False  # (a chat template, joins_system of it), asked at the first request with several system messages
 
-    def prompt_tokens(self, body):
+    def prompt_tokens(self, body, hold=None):
         """the token count of the request's prompt (rendered with the chat template, images as their tokens), without
         generating: /v1/messages/count_tokens, /v1/chat/completions/input_tokens, /v1/responses/input_tokens. A request
-        generate refuses before rendering is refused here too (check_params)"""
+        generate refuses before rendering is refused here too (check_params). hold(n): called for n more token ids held
+        (the server's memory budget)"""
         check_params(body)
         text, _, media = self.render(body)
         if not media:
-            return len(self.tokenize_prompt(text, media, count=True)[0])
+            return len(self.tokenize_prompt(text, media, count=True, hold=hold)[0])
         with self.lock:  # (the image cache belongs to the running request too)
-            toks, images = self.tokenize_prompt(text, media, count=True)
+            toks, images = self.tokenize_prompt(text, media, count=True, hold=hold)
             self.vision.release([im for _, im in images])
         return len(toks)
 
@@ -139,13 +146,18 @@ class PromptMixin:
                                               "turns its thinking off / on (chat_template_kwargs and reasoning_effort "
                                               "none win)")
                 kw["enable_thinking"] = soft
-        media, notes = [] if self.vision else None, []
+        media, notes = [] if self.vision else None, Notes()
         marker = request_marker() if self.vision else MEDIA_MARKER
         msgs = normalize_messages(body.get("messages") or [], media, notes, marker)
         if "<|channel|>" not in (getattr(self, "template_src", None) or ""):  # (llama-server's mapping: a template
             for m in msgs:  # without GPT-OSS's channels has no developer role, so OpenAI's newer name for system is one)
                 if m.get("role") == "developer":
                     m["role"] = "system"
+        if len(joined_system(msgs[:2])) < len(msgs[:2]):  # (several leading system messages: the template joins them slowly)
+            if self.joins[0] is not self.template:
+                self.joins = self.template, joins_system(self.template)
+            if self.joins[1]:
+                msgs = joined_system(msgs)
         ctx = dict(messages=msgs, add_generation_prompt=True)
         for key, msg in notes:
             self.warn_once(key, msg)
@@ -179,14 +191,15 @@ class PromptMixin:
             text = shown
         return text, thinking, media or []
 
-    def tokenize_prompt(self, text, media, gone=None, count=False):
+    def tokenize_prompt(self, text, media, gone=None, count=False, hold=None):
         """the prompt's token ids and its images [(pos, Vision.Image)]: each MEDIA_MARKER becomes <|vision_start|>, the
         image's rows (<|image_pad|> placeholders, nx * ny of them), <|vision_end|>; the text between is tokenized piece
         by piece, as mtmd_tokenize does. A video's marker becomes its parts (Vision.video: texts, and frames / frame
         pairs each like an image). gone (the client left) is asked before each image decodes and after each frame pair
         of a video, and stops the request with ClientGone. The images are pinned
         (Vision.image / video): the caller releases them. Special-token text from the request's content (a Prompt of
-        LiteralTemplate) is tokenized as text (tokenize_text). count (the count routes): the text is counted whole.
+        LiteralTemplate) is tokenized as text (tokenize_text). count (the count routes): the text is counted whole, hold
+        (prompt_tokens') called for its ids.
         Otherwise (a generation route) a text that cannot fit the context is refused (ContextOverflow) before it is
         tokenized when its UTF-8 bytes say so (fits_text), else after the tokenizer's first pass of a piece that counts
         more than ctx tokens (tokenize_text's most)."""
@@ -195,7 +208,7 @@ class PromptMixin:
             self.fits_text(text, len(media))
         lit = getattr(text, "lit", None)
         if not media:
-            return self.tokenize_text(lit[0] if lit else text, lit, most), []
+            return self.tokenize_text(lit[0] if lit else text, lit, most, hold), []
         toks, images = [], []
         src, marker = getattr(text, "media", None) or (text, MEDIA_MARKER)
         segs = (lit[0] if lit else src).split(marker)  # (the same media markers: LiteralTemplate checked it)
@@ -213,7 +226,7 @@ class PromptMixin:
             for i, seg in enumerate(segs):
                 if seg:
                     try:
-                        toks += self.tokenize_text(seg, lit, most)
+                        toks += self.tokenize_text(seg, lit, most, hold)
                     except ContextOverflow as e:  # (that piece's count: the ones before it and the images add to it)
                         raise ContextOverflow(len(toks) + e.n_prompt, e.n_ctx, at_least=True) from None
                 if i < len(media):
@@ -257,7 +270,7 @@ class PromptMixin:
         if n > self.args.ctx * per:
             raise ContextOverflow(-(-n // per), self.args.ctx, at_least=True)
 
-    def tokenize_text(self, text, lit=None, most=None):
+    def tokenize_text(self, text, lit=None, most=None, hold=None):
         """the token ids of rendered prompt text (a piece between media). With lit (Prompt.lit) the text comes from the
         prompt rendered with the request content's special-token texts as placeholders: it is split at the template's
         own control tokens (kept), and each piece between them is tokenized with its texts put back, as plain text where
@@ -265,19 +278,21 @@ class PromptMixin:
         tokens, so those texts never become control tokens). Pieces without any, and every prompt without such text
         in its content, are tokenized with control-token text parsed as special tokens (Engine.tokenize's default).
         most (a generation route: the context): a piece the tokenizer's first pass counts more tokens of is refused
-        there (ContextOverflow: the count so far and that piece's, at least that many with lit), not tokenized again."""
+        there (ContextOverflow: the count so far and that piece's, at least that many with lit), not tokenized again.
+        hold: prompt_tokens'."""
         if not lit:
             lt = getattr(self, "template", None)
             if not isinstance(lt, LiteralTemplate):
-                return self.tokenize_piece(text, True, most)
+                return self.tokenize_piece(text, True, most, hold)
             # (split at the template's control tokens as a lit prompt is, so its pieces are memoized: llama.cpp tokenizes
-            # the text between special tokens on its own, the whole text's ids are its pieces'. A text over
-            # TOKENIZE_IDS ids, which most may refuse, is tokenized whole)
+            # the text between special tokens on its own, the whole text's ids are its pieces')
             try:
-                toks = self.tokenize_text(text, (text, {}, lt), most)
-            except ContextOverflow:  # (a piece past TOKENIZE_IDS ids that most refuses)
+                toks = self.tokenize_text(text, (text, {}, lt), most, hold)
+            except ContextOverflow:  # (a piece past TOKENIZE_IDS ids that most refuses: the whole text's count)
                 return self.tokenize_piece(text, True, most)
-            return self.tokenize_piece(text, True, most) if most is not None and len(toks) > TOKENIZE_IDS else toks
+            if most is not None and len(toks) > max(most, TOKENIZE_IDS):  # (as the whole text's first pass refuses it)
+                raise ContextOverflow(len(toks), most)
+            return toks
         _, back, lt = lit
         # (the texts put back by a regex over the placeholders, as LiteralTemplate.render does: a piece that holds one is
         # a string of plane 16 characters, and str.translate of such a string takes a per-character path)
@@ -288,7 +303,7 @@ class PromptMixin:
             if piece:
                 orig = put.sub(lambda p: back[ord(p.group())], piece) if put else piece
                 try:
-                    toks += self.tokenize_piece(orig, orig == piece, most)
+                    toks += self.tokenize_piece(orig, orig == piece, most, hold)
                 except ContextOverflow as e:
                     raise ContextOverflow(len(toks) + e.n_prompt, e.n_ctx, at_least=True) from None
             if m:
@@ -296,21 +311,25 @@ class PromptMixin:
                 pos = m.end()
         return toks
 
-    def tokenize_piece(self, text, special, most):
+    def tokenize_piece(self, text, special, most, hold=None):
         """Engine.tokenize(text), or (text, special=False); with most (Engine.tokenize's) for a text long enough for the
         tokenizer's second pass only (a shorter one's ids fit the first pass's buffer: TOKENIZE_IDS, at most 4 UTF-8
-        bytes a character, 16 ids spare). The ids of a text of at most TOKENIZE_IDS ids, which most never refuses, are
-        kept in the server's TokenMemo"""
+        bytes a character, 16 ids spare: most refuses none of those, the caller counts them). The ids of a text of at
+        most TOKENIZE_IDS ids are kept in the server's TokenMemo. hold (prompt_tokens'): called for the ids, by
+        Engine.tokenize before a second pass"""
         memo = self.__dict__.get("token_memo") or self.__dict__.setdefault("token_memo", TokenMemo())
         ids = memo.get((text, special))
-        if ids is not None:
-            return ids
-        if most is not None and len(text) * 4 + 16 > TOKENIZE_IDS:
-            ids = self.eng.tokenize(text, special, most=most)
-        else:
-            ids = self.eng.tokenize(text) if special else self.eng.tokenize(text, special=False)
-        if len(ids) <= TOKENIZE_IDS:
+        if ids is None:
+            long = {k: v for k, v in (("most", most), ("hold", hold)) if v is not None}
+            if long and len(text) * 4 + 16 > TOKENIZE_IDS:
+                ids = self.eng.tokenize(text, special, **long)
+            else:
+                ids = self.eng.tokenize(text) if special else self.eng.tokenize(text, special=False)
+            if len(ids) > TOKENIZE_IDS:
+                return ids
             memo.put((text, special), ids)
+        if hold is not None:
+            hold(len(ids))
         return ids
 
     def ck_positions(self, toks, start):
@@ -481,7 +500,7 @@ class PromptMixin:
                 # the CPU encodes leave the GPU idle (up to seconds): keep its clocks up until the prefill's first launch
                 eng.keep_warm()
             imgs, armed = [], time.monotonic()
-            todo, k = sum(1 for _, im in fed if im.encode_s is None), 0
+            todo, k = len({id(im) for _, im in fed if im.encode_s is None}), 0
             with self.encode_progress(todo, start, len(toks)):
                 for p, im in fed:  # (a video's frame pairs encode for seconds to minutes: a client that left stops them)
                     if imgs and im.encode_s is None:

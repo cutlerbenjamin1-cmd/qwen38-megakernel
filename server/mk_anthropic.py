@@ -183,7 +183,7 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
                 m["role"] = "user"
                 notes.append(("anthropic-mid-system", "Anthropic system messages inside the conversation are rendered as "
                               "user messages in their place: the chat template takes a system message only at the start"))
-    out = {"messages": msgs, "stream": bool(body.get("stream"))}
+    out = {"messages": msgs, "stream": False if body.get("stream") is None else body["stream"]}  # (check_params: a boolean)
     out["max_tokens"] = body.get("max_tokens") if body.get("max_tokens") is not None else 4096  # (llama-server's)
     for k in ("temperature", "top_p", "top_k"):
         if body.get(k) is not None:

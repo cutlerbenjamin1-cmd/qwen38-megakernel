@@ -1,10 +1,12 @@
 """Tests of server/mk_server.py without a GPU: request parsing, prompt reuse and image handling against fake engines."""
 import base64
 import contextlib
+import errno
 import http.client
 import io
 import json
 import os
+import random
 import re
 import socket
 import sys
@@ -81,7 +83,17 @@ class MegakernelServerParsingTests(unittest.TestCase):
             self.assertIs(self.mk.soft_switch([{"role": "user", "content": text}]), want, text)
         self.assertIsNone(self.mk.soft_switch([{"role": "system", "content": "rules in docs/no_think"},
                                                {"role": "user", "content": "hi"}]))
-
+        # (the rule as a pattern, on random endings)
+        rule = re.compile(r"((?<!\S)/no_think|(?<!\S)/think|<think>\s*</think>)\s*$")
+        rng = random.Random(3)
+        bits = ["/no_think", "/think", "<think>", "</think>", " ", "\n", "\u00a0", "\u2028", "\x1c", "\x85", "x", "/", "<"]
+        for _ in range(30_000):
+            text = "".join(rng.choice(bits) for _ in range(rng.randint(0, 6)))
+            m = rule.search(text)
+            self.assertIs(self.mk.soft_switch([{"role": "user", "content": text}]), None if m is None else m[1] == "/think", repr(text))
+        t0 = time.process_time()
+        self.assertIsNone(self.mk.soft_switch([{"role": "user", "content": "some words of prose. " * 250_000}]))
+        self.assertLess(time.process_time() - t0, 0.05)  # (5M characters: the pattern steps through each)
 
 
 class _FakeEngine:
@@ -705,6 +717,24 @@ class ImagePinTests(_HttpCase):
         status, _ = http_.post(self._images([b"a", b"b", b"a"]))
         self.assertEqual((status, lib.misuse, lib.freed, list(v.cache)), (200, [], [b"b"], list(v.cache)))
         self.assertEqual(len(v.cache), 1)
+
+    def test_a_repeated_image_counts_as_one_encode(self) -> None:
+        # (its time counted once for each place it has in the prompt came to more than the whole prefill took, and the
+        # prompt line read "prefilled in 0.00 s")
+        v, lib, http_ = self.serve_vision()
+        lib.mkv_image_encode = lambda ctx, h: time.sleep(0.05) or 0
+        lib.mkv_image_encode_ms = lambda h: 50.0
+        prefill = self.srv.eng.prefill
+        self.srv.eng.prefill = lambda *a, **kw: (time.sleep(0.05), prefill(*a, **kw))[1]
+        err, notes = io.StringIO(), []
+        con = self.mk.Console()
+        con.event = lambda kind, rid, **kw: notes.append(kw["note"]) if kind == "encode" else None
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", con):
+            self.assertEqual(http_.post(self._images([b"a", b"b"] + [b"a"] * 6))[0], 200)
+        line = next(ln for ln in err.getvalue().splitlines() if " prompt: " in ln)
+        self.assertIn("| images: 8 (2x2 tok grids), 2 encoded on the CPU in 0.10 s", line)
+        self.assertGreaterEqual(float(re.search(r"prefilled in ([\d.]+) s", line)[1]), 0.05, line)
+        self.assertEqual([n.split(" on ")[0] for n in notes], ["encoding image 1 / 2", "encoding image 2 / 2"])
 
     def test_a_failed_request_releases_its_images(self) -> None:
         v, lib, http_ = self.serve_vision(cache=2)
@@ -1730,8 +1760,8 @@ class _PassEngine(_ScriptEngine):
             return nb
         self.L = types.SimpleNamespace(mk_tokenize=mk_tokenize)
 
-    def tokenize(self, text, special=True, add_special=False, most=None):
-        return self.mk.Engine.tokenize(self, text, special, add_special, **({} if most is None else {"most": most}))
+    def tokenize(self, text, special=True, add_special=False, **kw):  # (kw: most, hold)
+        return self.mk.Engine.tokenize(self, text, special, add_special, **kw)
 
 
 class PromptPastContextTests(_HttpCase):
@@ -2126,6 +2156,44 @@ class ChatTemplateOptionTests(_HttpCase):
                                                                 "tools": TOOLS, "max_tokens": 5})
         self.assertEqual(status, 400, o)
         self.assertIn("chat template: TypeError", o["error"]["message"])
+
+    def test_preserve_thinking_and_a_null_effort(self) -> None:
+        """preserve_thinking is true, false or null (another value: a 400, a startup error), and a null of it or of
+        reasoning_effort is the key left out: the earlier turns' thinking stays, the effort is the default under it"""
+        srv, http_ = self._server(self.UNSLOTH)
+        turns = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b", "reasoning_content": "earlier"},
+                 {"role": "user", "content": "c"}]
+        anth = [turns[0], {"role": "assistant", "content": [{"type": "thinking", "thinking": "earlier", "signature": ""},
+                                                            {"type": "text", "text": "b"}]}, turns[2]]
+        for v in ("false", "true", 0, 1, 0.5, [], {}):
+            kw = {"chat_template_kwargs": {"preserve_thinking": v}}
+            for path, body in (("/v1/chat/completions", {"messages": turns, **kw}), ("/apply-template", {"messages": turns, **kw}),
+                               ("/v1/chat/completions/input_tokens", {"messages": turns, **kw}),
+                               ("/v1/messages", {"max_tokens": 5, "messages": anth, **kw}), ("/v1/responses", {"input": "hi", **kw})):
+                status, o = self._post(http_, path, body)
+                self.assertEqual(status, 400, (path, v, o))
+                self.assertIn("chat_template_kwargs.preserve_thinking must be true, false or null, not a", o["error"]["message"])
+
+        def prompt(**body):
+            status, o = self._post(http_, "/apply-template", {"messages": turns, **body})
+            self.assertEqual(status, 200, o)
+            return o["prompt"]
+        absent = prompt()
+        self.assertIn("<think>\nearlier\n</think>", absent)
+        self.assertNotIn("earlier", prompt(chat_template_kwargs={"preserve_thinking": False}))
+        for kw in ({"preserve_thinking": None}, {"reasoning_effort": None}, {"preserve_thinking": None, "reasoning_effort": None,
+                                                                             "enable_thinking": None}, {"preserve_thinking": True}):
+            self.assertEqual(prompt(chat_template_kwargs=kw), absent, kw)
+        self.assertEqual(prompt(chat_template_kwargs={"reasoning_effort": None}, reasoning_effort="low"), prompt(reasoning_effort="low"))
+        srv.args.chat_template_kwargs = {"preserve_thinking": False, "reasoning_effort": "low"}  # (--chat-template-kwargs)
+        self.assertEqual(prompt(chat_template_kwargs={"preserve_thinking": None, "reasoning_effort": None}), prompt())
+        for v in ('"false"', "0"):
+            code, err, _ = self._main("--chat-template-kwargs", '{"preserve_thinking": %s}' % v)
+            self.assertEqual(code, 2, v)
+            self.assertIn("--chat-template-kwargs: preserve_thinking must be true, false or null, not a", err)
+        with mock.patch.object(self.mk, "log") as log:
+            self.assertEqual(self._main("--chat-template-kwargs", '{"preserve_thinking": null, "reasoning_effort": null}')[0], None)
+        self.assertIn(mock.call("chat template kwargs: {} (under each request's)"), log.call_args_list)
 
     def test_enable_thinking_is_true_false_or_null(self) -> None:
         """chat_template_kwargs' enable_thinking of another type ("false", 0, ...: Qwen3.8's template would think without
@@ -2527,11 +2595,53 @@ class ConsoleTests(unittest.TestCase):
                 except Exception:
                     httpd.handle_error(None, ("127.0.0.1", 5))
             return err.getvalue()
-        for e in (ConnectionResetError(10054, "reset"), ConnectionAbortedError(), BrokenPipeError()):
+        for e in (ConnectionResetError(10054, "reset"), ConnectionAbortedError(), BrokenPipeError(),
+                  OSError(errno.EHOSTUNREACH, "No route to host")):  # (what a keepalive's failure reads as on a LAN)
             self.assertEqual(report(e), "", e)
         out = report(ValueError("boom"))
         self.assertIn("error on the connection from ('127.0.0.1', 5)", out)
         self.assertIn("ValueError: boom", out)
+
+
+class FailingLogTests(_HttpCase):
+    """a log write that fails (a full disk, the reader of a pipe gone, a closed stream) loses its line only"""
+
+    class Broken(io.StringIO):
+        def __init__(self, exc, tty):
+            super().__init__()
+            self.exc, self.tty, self.tries = exc, tty, 0
+
+        def isatty(self):
+            return self.tty
+
+        def write(self, s):
+            self.tries += 1
+            raise self.exc
+
+    def test_requests_are_answered_and_connections_accepted(self) -> None:
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}
+        for exc in (BrokenPipeError(32, "Broken pipe"), OSError(28, "No space left on device"), OSError(22, "Invalid argument"),
+                    ValueError("I/O operation on closed file")):
+            for tty in (False, True):
+                err = self.Broken(exc, tty)
+                srv, http_ = self.serve(_ScriptEngine(["ok"]))
+                with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+                    for _ in range(2):
+                        status, data = http_.post(body)
+                        self.assertEqual((status, json.loads(data)["choices"][0]["message"]["content"]), (200, "ok"), exc)
+                    self.assertTrue(http_.raw(_request({**body, "stream": True}), until=b"0\r\n\r\n").endswith(b"0\r\n\r\n"))
+                    self.assertEqual(http_.post({"messages": 5})[0], 400)
+                    # past MK_MAX_CONNECTIONS, and a connection without a thread: the accept loop logs and goes on
+                    full = types.SimpleNamespace(acquire=lambda blocking: False, release=lambda: None)
+                    slots, http_.httpd.slots = http_.httpd.slots, full
+                    self.assertIn(b" 503 ", http_.raw(b"").split(b"\r\n")[0])  # (answered as it is accepted)
+                    http_.httpd.slots = slots
+                    with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                        with self.assertRaises((ConnectionError, http.client.HTTPException)):
+                            http_.post(body)
+                    self.assertEqual(http_.post(body)[0], 200, exc)
+                self.assertGreater(err.tries, 5)
+                self.assertEqual(srv.counters()["requests_failed"], 0)
 
 
 class ConsoleHttpTests(_HttpCase):

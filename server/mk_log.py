@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 
+from mk_limits import WARN_KEY_LEN, WARN_KEYS
 
 # control characters in a log line (a request's path or fields reach the console): shown escaped, but for tab and newline
 LOG_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -20,7 +21,9 @@ class Console:
     (a carriage return and spaces, no escape sequences: works in any console). A log line erases the status line and it
     is drawn again below it. Off a terminal (a log file, a pipe) only the log lines are written.
     With a view (mk_screen.Screen: the full-screen console) the lines and the requests' progress (event) go to it
-    instead, and there is no status line."""
+    instead, and there is no status line.
+    A write that fails (the disk under a log file full, the reader of a pipe gone, a closed stream) loses its line only:
+    every request logs, and an exception here would end it, or the accept loop."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -59,12 +62,15 @@ class Console:
             if s is None:
                 return
             live = self.tty()
-            if live:
-                self._erase(s)
-            s.write(text + "\n")
-            if live:
-                self._draw(s)
-            s.flush()
+            try:
+                if live:
+                    self._erase(s)
+                s.write(text + "\n")
+                if live:
+                    self._draw(s)
+                s.flush()
+            except (OSError, ValueError):
+                pass
 
     def status(self, text):
         """sets the status line ("": removes it); nothing off a terminal"""
@@ -73,11 +79,14 @@ class Console:
             if self.view is not None or s is None or text == self.text or not self.tty():
                 return
             self.text = text
-            if not text:
-                self._erase(s)
-            else:
-                self._draw(s)
-            s.flush()
+            try:
+                if not text:
+                    self._erase(s)
+                else:
+                    self._draw(s)
+                s.flush()
+            except (OSError, ValueError):
+                pass
 
     def event(self, kind, rid=0, **fields):
         """a request's progress as numbers, for a view (mk_screen.Board.event has the kinds); nothing without one"""
@@ -112,6 +121,22 @@ def rlog(*a):
 def vlog(*a):
     if VERBOSE:
         log(*a)
+
+
+class Notes:
+    """what a request's conversion skipped or converted, as (key, message) notes for Server.warn_once: the first message of
+    each key, and no more keys than warn_once keeps (a body can hold millions of skipped blocks)"""
+
+    def __init__(self):
+        self.first = {}
+
+    def append(self, note):
+        key = note[0][:WARN_KEY_LEN]
+        if key not in self.first and len(self.first) < WARN_KEYS:
+            self.first[key] = note[1]
+
+    def __iter__(self):
+        return iter(self.first.items())
 
 
 def secs(s):

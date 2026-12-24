@@ -1,4 +1,5 @@
 """The HTTP layer: routes, the request handlers, the listening socket."""
+import contextlib
 import errno
 import json
 import os
@@ -11,6 +12,7 @@ import time
 import traceback
 import uuid
 from http.server import ThreadingHTTPServer
+from socketserver import TCPServer
 from urllib.parse import parse_qs
 
 import mk_limits
@@ -19,12 +21,13 @@ from mk_anthropic import (
     takes_mid_system,
 )
 from mk_chat import check_params, json_loads, replace_surrogates
+from mk_engine import TOKENIZE_IDS
 from mk_errors import BadRequest, ClientGone, ContextOverflow, DISCONNECTS, Overloaded
 from mk_gate import (
     FIELD_LINE, NO_EMBED_HEADERS, BodyBudget, GatedHandler, RefusalLines, error_object, exposure_warning,
 )
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
-from mk_log import CON, log, one_line, plural, rlog
+from mk_log import CON, Notes, log, one_line, plural, rlog
 from mk_responses import (
     RESP_KEEPALIVE_S, response_object, responses_call, responses_message, responses_reasoning, responses_to_chat,
     responses_usage,
@@ -182,21 +185,42 @@ def make_handler(srv):
             return True
 
         def _hold(self, n):
-            """n more bytes held for the request (the reasoning its encrypted_content inflates to), charged to the server's
-            budget as its body is and released with it; past the budget an Overloaded (a 503), unless the request holds
-            all that is charged"""
+            """n more bytes held for the request (the reasoning its encrypted_content inflates to, the token ids and
+            pieces of a route without generation), charged to the server's budget as its body is and released with it;
+            past the budget an Overloaded (a 503), unless the request holds all that is charged"""
             if not self.server.bodies.charge(n, self.charged):
-                raise Overloaded(f"the server holds {self.server.bodies.cap >> 20} MB of request bodies and the reasoning "
-                                 "they inflate to at once (MK_MAX_INFLIGHT_MB): try again later")
+                raise Overloaded(f"the server holds {self.server.bodies.cap >> 20} MB of request bodies and what they "
+                                 "expand to at once (MK_MAX_INFLIGHT_MB): try again later")
             self.charged += n
+
+        # what the routes without generation hold until their answer is out, bytes (measured, rounded up): a token id (in
+        # the C array, the list, as an int, in the answer's JSON), one with its piece (a dict and a string more), a
+        # detokenized id (bytes.join's record of it) and a byte of its text (as str and JSON, a control character's \u0001)
+        ID_BYTES, PIECE_BYTES, JOIN_BYTES, TEXT_BYTES = 64, 384, 96, 6
+
+        def _hold_ids(self, each=ID_BYTES):
+            """hold(n): n more token ids are held, `each` bytes for one. Charged a READ_PIECE or more at a time (less
+            than one is not counted)"""
+            due = 0
+
+            def hold(n):
+                nonlocal due
+                due += n * each
+                if due >= self.READ_PIECE:
+                    n, due = due, 0
+                    self._hold(n)
+            return hold
 
         def _read_chunked(self):
             """a Transfer-Encoding: chunked body (RFC 9112 7.1), decoded into a buffer of at most MK_MAX_BODY_MB (413 as
-            soon as a chunk would pass it); a malformed size line (not hex, over 16 digits, no CRLF, a control character
-            in its extensions), data without its CRLF or a malformed trailer section (a line that is no header field)
-            is a 400, as a malformed header section is; trailers are read and dropped. Both close the connection (the
-            lingering close drains what the client still sends). None: answered, or the client left mid-body"""
+            soon as a chunk would pass it, or at more chunks than that many bytes in 64-byte ones: a chunk costs ~2 us
+            whatever it holds, minutes for a body sent a byte at a time); a malformed size line (not hex, over 16
+            digits, no CRLF, a control character in its extensions), data without its CRLF or a malformed trailer
+            section (a line that is no header field) is a 400, as a malformed header section is; trailers are read and
+            dropped. Both close the connection (the lingering close drains what the client still sends). None: answered,
+            or the client left mid-body"""
             cap, buf, refuse = mk_limits.MAX_BODY_MB << 20, bytearray(), self._refuse
+            left = cap >> 6
             while True:
                 line = self.rfile.readline(self.CHUNK_LINE + 1)
                 if not line:  # (the client closed the connection mid-body)
@@ -215,6 +239,9 @@ def make_handler(srv):
                     break
                 if len(buf) + n > cap:
                     return refuse(413, f"chunked request body over the limit of {mk_limits.MAX_BODY_MB} MB (MK_MAX_BODY_MB)")
+                left -= 1
+                if left < 0:
+                    return refuse(413, f"chunked request body in more than {cap >> 6:,} chunks (MK_MAX_BODY_MB / 64 bytes)")
                 if not self._read_into(buf, n):
                     return None
                 end = self.rfile.read(2)
@@ -405,8 +432,7 @@ def make_handler(srv):
                 rlog(f"#{rid} {route}: waiting for #{srv.rid} (the engine runs one request at a time)")
             CON.event("arrive", rid, route=route, waiting=waits)
             srv.count(requests=1, deferred=1)  # (deferred: waiting for the engine)
-            with srv.lock.turn(self.client_gone) as got:
-                srv.count(deferred=-1)
+            with self._turn(rid) as got:
                 if not got:  # (its client left while it waited: nothing of it ran, its body goes now)
                     srv.count(requests_cancelled=1)
                     log(f"#{rid} the client disconnected while it waited for the engine")
@@ -414,7 +440,7 @@ def make_handler(srv):
                     self.close_connection = True
                     return
                 srv.rid, srv.req = rid, (route, body.get("model"), time.time())
-                how = "done"  # (for a full-screen console: how the request ended)
+                self.outcome = "done"  # (for a full-screen console: how the request ended)
                 try:
                     if route == "messages":
                         self._anthropic(body, conv)
@@ -425,22 +451,19 @@ def make_handler(srv):
                     else:
                         self._complete(body)
                 except BadRequest as e:
-                    srv.count(requests_bad=1)
-                    how = "refused"
+                    self._ended("refused")
                     if self.head_sent:  # (a stream's status and part of its body are out: no second response in it)
                         self.refused(f"#{rid} 400 after the stream started: {one_line(e)}; closing the connection")
                         self.close_connection = True
                     else:
                         self._bad(e, anth, rid)
                 except (*DISCONNECTS, ClientGone) as e:
-                    srv.count(requests_cancelled=1)
-                    how = "gone"
+                    self._ended("gone")
                     self.close_connection = True
                     if not isinstance(e, ClientGone):  # (generate reports the disconnects it notices itself)
                         log(f"#{rid} the client disconnected ({type(e).__name__})")
                 except Exception as e:  # engine failure: report it, keep serving
-                    srv.count(requests_failed=1)
-                    how = "error"
+                    self._ended("error")
                     log(f"#{rid} error:", with_trace(e))
                     if self.head_sent:  # (as above: the client sees the stream end without its last chunk)
                         log(f"#{rid} the stream had started: closing the connection")
@@ -451,8 +474,23 @@ def make_handler(srv):
                         except Exception:
                             pass
                 finally:
-                    CON.event("end", rid, how=how)
+                    CON.event("end", rid, how=self.outcome)
                     srv.request_done()
+
+        @contextlib.contextmanager
+        def _turn(self, rid):
+            """the engine's lock for the request (FifoLock.turn), counted as deferred until it has it. A wait that fails (out
+            of memory) ends the request's console row too"""
+            waiting = True
+            try:
+                with srv.lock.turn(self.client_gone) as got:
+                    waiting = False
+                    srv.count(deferred=-1)
+                    yield got
+            finally:
+                if waiting:
+                    srv.count(deferred=-1, requests_failed=1)
+                    CON.event("end", rid, how="error")
 
         def _error(self, code, message, anthropic=False, rid=None, kind=None, extra=None):
             """answers with an error (OpenAI / llama-server's shape with its code, Anthropic's, or with anthropic
@@ -473,6 +511,21 @@ def make_handler(srv):
             else:
                 kind = kind or {400: "invalid_request_error", 404: "not_found_error", 501: "not_supported"}.get(code, "server_error")
                 self._json(code, {"error": {"code": code, "message": message, "type": kind, **(extra or {})}})
+
+        def _ended(self, how):
+            """the generation request did not end as done: counted by how it did (refused, gone, error), once: a failed
+            stream's error event may fail too, or meet a client that has left"""
+            if self.outcome == "done":
+                self.outcome = how
+                srv.count(**{{"refused": "requests_bad", "gone": "requests_cancelled", "error": "requests_failed"}[how]: 1})
+
+        def _stream_failed(self, e):
+            """a generation that failed after its stream started, which its route ends with an error event and then returns
+            as after any other: counted and logged here. True: a bad request"""
+            bad = isinstance(e, BadRequest)
+            self._ended("refused" if bad else "error")
+            log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+            return bad
 
         def _bad(self, e, anthropic=False, rid=None):
             """answers a BadRequest (400); a prompt longer than the context in llama-server's / Anthropic's shape"""
@@ -496,24 +549,33 @@ def make_handler(srv):
             if not isinstance(content, list) or not all(isinstance(c, (str, int)) and not isinstance(c, bool) for c in content):
                 raise BadRequest("content: a string, or an array of strings and token ids")
 
-            def tok(i, c):  # (ids of the tokenizer's own, or ids given in the content: those only in the vocabulary get a piece)
-                if not isinstance(c, str):
-                    return [c]
+            pieces = body.get("with_pieces")
+            hold = self._hold_ids(self.PIECE_BYTES if pieces else self.ID_BYTES)
+            hold(sum(not isinstance(c, str) for c in content))
+
+            def tok(i, c):
                 first = add and i == 0
-                return srv.eng.tokenize(c) if special and not first else srv.eng.tokenize(c, special, first)
-            try:
-                toks = [(t, isinstance(c, str)) for i, c in enumerate(content) for t in tok(i, c)]
-            except ValueError as e:  # (a library without mk_tokenize2)
-                raise BadRequest(str(e))
-            if not body.get("with_pieces"):
-                return {"tokens": [t for t, _ in toks]}
+                long = {"hold": hold} if len(c) * 4 + 16 > TOKENIZE_IDS else {}
+                ids = srv.eng.tokenize(c, **long) if special and not first else srv.eng.tokenize(c, special, first, **long)
+                if len(ids) <= TOKENIZE_IDS:  # (more: Engine.tokenize called hold)
+                    hold(len(ids))
+                return ids
             out = []
-            for t, own in toks:
-                p = srv.eng.piece(t) if own or 0 <= t < srv.n_vocab() else b""
+            for i, c in enumerate(content):
+                own = isinstance(c, str)  # (ids given in the content: those only in the vocabulary get a piece)
                 try:
-                    out.append({"id": t, "piece": p.decode()})
-                except UnicodeDecodeError:
-                    out.append({"id": t, "piece": list(p)})
+                    ids = tok(i, c) if own else [c]
+                except ValueError as e:  # (a library without mk_tokenize2)
+                    raise BadRequest(str(e))
+                if not pieces:
+                    out += ids
+                    continue
+                for t in ids:
+                    p = srv.eng.piece(t) if own or 0 <= t < srv.n_vocab() else b""
+                    try:
+                        out.append({"id": t, "piece": p.decode()})
+                    except UnicodeDecodeError:
+                        out.append({"id": t, "piece": list(p)})
             return {"tokens": out}
 
         def _detokenize(self, body):
@@ -523,6 +585,8 @@ def make_handler(srv):
                 raise BadRequest("/detokenize needs a newer libqwen38mk (mk_n_vocab)")
             if not isinstance(toks, list) or not all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < nv for t in toks):
                 raise BadRequest(f"tokens: an array of token ids in [0, {nv})")
+            self._hold_ids(self.JOIN_BYTES)(len(toks))
+            self._hold_ids(self.TEXT_BYTES)(sum(len(srv.eng.piece(t)) for t in toks))
             return {"content": b"".join(srv.eng.piece(t) for t in toks).decode(errors="replace")}
 
         def _apply_template(self, body):
@@ -530,15 +594,15 @@ def make_handler(srv):
             return {"prompt": srv.render(body)[0]}
 
         def _input_tokens(self, body):  # (prompt_tokens refuses what the generation would: check_params)
-            return {"input_tokens": srv.prompt_tokens(body), "object": "response.input_tokens"}
+            return {"input_tokens": srv.prompt_tokens(body, self._hold_ids()), "object": "response.input_tokens"}
 
         def _count_tokens(self, body):
-            return {"input_tokens": srv.prompt_tokens(self._anthropic_chat(body))}
+            return {"input_tokens": srv.prompt_tokens(self._anthropic_chat(body), self._hold_ids())}
 
         # ---- Anthropic Messages ----
         def _anthropic_chat(self, body):
             """anthropic_to_chat; what it skipped or converted is a one-time console warning per kind"""
-            notes = []
+            notes = Notes()
             if getattr(srv, "mid_system", None) is None:  # (the template's answer, once)
                 srv.mid_system = takes_mid_system(srv.template)
             chat = anthropic_to_chat(body, notes, srv.mid_system)
@@ -714,8 +778,7 @@ def make_handler(srv):
             except Exception as e:
                 if not st["started"] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise
-                bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                bad = self._stream_failed(e)
                 event("error", {"type": "error", "error": {"type": "invalid_request_error" if bad else "api_error",
                                                          "message": str(e) if bad else failure_text(self.server, e)}},
                       last=True)
@@ -733,7 +796,7 @@ def make_handler(srv):
         # ---- OpenAI Responses ----
         def _responses_chat(self, body):
             """responses_to_chat; what it dropped or converted is a one-time console warning per kind"""
-            notes = []
+            notes = Notes()
             if getattr(srv, "mid_system", None) is None:  # (the template's answer, once)
                 srv.mid_system = takes_mid_system(srv.template)
             chat, info = responses_to_chat(body, notes, srv.mid_system, self._hold)
@@ -742,7 +805,8 @@ def make_handler(srv):
             return chat, info
 
         def _responses_input_tokens(self, body):
-            return {"object": "response.input_tokens", "input_tokens": srv.prompt_tokens(self._responses_chat(body)[0])}
+            return {"object": "response.input_tokens",
+                    "input_tokens": srv.prompt_tokens(self._responses_chat(body)[0], self._hold_ids())}
 
         def _responses(self, body, chat, info):
             rid, created = "resp_" + uuid.uuid4().hex, int(time.time())
@@ -899,8 +963,7 @@ def make_handler(srv):
             except Exception as e:
                 if not st["started"] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise  # nothing sent yet: do_POST answers with a status (400 / 500)
-                bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                bad = self._stream_failed(e)
                 event({"type": "response.failed", "response": response("failed", error={
                     "code": "invalid_prompt" if bad else "server_error",
                     "message": str(e) if bad else failure_text(self.server, e)})}, last=True)
@@ -1012,8 +1075,7 @@ def make_handler(srv):
                 if not started[0] or isinstance(e, (*DISCONNECTS, ClientGone)):
                     raise  # nothing sent yet: do_POST answers with a status (400 / 500)
                 # the status (200) and part of the reply are out: the error is the stream's last event, OpenAI style
-                bad = isinstance(e, BadRequest)
-                log(f"#{srv.rid} 400: {one_line(e)}" if bad else f"#{srv.rid} error: {with_trace(e)}")
+                bad = self._stream_failed(e)
                 err = {"message": str(e) if bad else failure_text(self.server, e),
                        "type": "invalid_request_error" if bad else "server_error", "code": 400 if bad else 500}
                 send(b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\n")
@@ -1138,12 +1200,17 @@ class HTTPServer(ThreadingHTTPServer):
     def server_bind(self):
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # (not http.server's, which asks DNS for the address's domain name between bind and listen: nothing uses it, and
+        # a name server that does not answer would hold the start)
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address):
-        """a client that resets its connection (an idle keep-alive one at the end of its session) is not an error; other
-        exceptions are reported as the base class does, on the console"""
-        if isinstance(sys.exc_info()[1], (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        """a client that resets its connection (an idle keep-alive one at the end of its session), or whose machine is gone
+        (TCP keepalive), is not an error; other exceptions are reported as the base class does, on the console"""
+        e = sys.exc_info()[1]
+        if isinstance(e, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)) or isinstance(e, OSError) and (
+                e.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH)):
             return
         log(f"error on the connection from {client_address}:\n{traceback.format_exc().rstrip()}")
 
