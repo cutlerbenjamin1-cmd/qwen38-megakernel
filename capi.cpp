@@ -335,6 +335,18 @@ template <class F> int guarded(void * hp, F f) {
     }
 }
 
+// guarded for a call that prefills: mk_cancel's flag ends with the call, also when its arguments are refused before the
+// engine's prefill, which clears it too, runs
+template <class F> int guarded_prefill(void * hp, F f) {
+    return guarded(hp, [&](MKEngine * e) {
+        struct ClearCancel {
+            MKEngine * e;
+            ~ClearCancel() { e->cancel(false); }
+        } clear_cancel{e};
+        return f(e);
+    });
+}
+
 // a caller's array of n ints (n <= 0: none; a null array of n > 0 is refused)
 std::vector<int> vec(const int * p, int n) {
     if (n > 0 && !p) throw std::runtime_error("a null array of " + std::to_string(n) + " items");
@@ -515,6 +527,7 @@ int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int
     } catch (...) {
         set_err();
         r = -1;
+        if (rem < 0) static_cast<Handle *>(hp)->eng->cancel(false); // (no chunk: mk_cancel's flag was for this one)
     }
     if (remain) *remain = rem;
     return r;
@@ -655,18 +668,18 @@ int mk_set_policy(void * hp, const char * spec) {
 
 // appends tokens to the sequence; returns the first generated token (negative on error)
 int mk_prefill(void * hp, const int * toks, int n) {
-    return guarded(hp, [&](MKEngine * e) { return e->prefill(vec(toks, n)); });
+    return guarded_prefill(hp, [&](MKEngine * e) { return e->prefill(vec(toks, n)); });
 }
 
 // mk_prefill with the rewind checkpoint saved at absolute position ck_at (inside this prompt) instead of its end
 int mk_prefill_ck(void * hp, const int * toks, int n, int ck_at) {
-    return guarded(hp, [&](MKEngine * e) { return e->prefill(vec(toks, n), ck_at); });
+    return guarded_prefill(hp, [&](MKEngine * e) { return e->prefill(vec(toks, n), ck_at); });
 }
 
 // mk_prefill with checkpoints at the absolute positions cks[0..ncks) (ck_exact: the one kept exact, or -1;
 // MKEngine::prefill(tokens, cks, ck_exact))
 int mk_prefill_cks(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact) {
-    return guarded(hp, [&](MKEngine * e) {
+    return guarded_prefill(hp, [&](MKEngine * e) {
         return e->prefill(vec(toks, n), vec(cks, ncks), ck_exact);
     });
 }
@@ -675,7 +688,7 @@ int mk_prefill_cks(void * hp, const int * toks, int n, const int * cks, int ncks
 // rows embd[i] ([nx[i] * ny[i]][mk_n_embd()] fp32); MKEngine::prefill(tokens, cks, ck_exact, images)
 int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks, int ck_exact, const int * pos,
                    const int * nx, const int * ny, const float * const * embd, int nimg) {
-    return guarded(hp, [&](MKEngine * e) {
+    return guarded_prefill(hp, [&](MKEngine * e) {
         if (nimg > 0 && (!pos || !nx || !ny || !embd)) throw std::runtime_error("mk_prefill_img: a null image array");
         std::vector<MKImage> im;
         for (int i = 0; i < nimg; i++) im.push_back({pos[i], nx[i], ny[i], embd[i]});

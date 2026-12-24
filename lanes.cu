@@ -724,6 +724,10 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
 
 int MKEngine::slot_prefill(int slot, int budget) {
     Impl & I = *p_;
+    struct ClearCancel { // (MKEngine::cancel is for this call, also when it refuses the slot or has nothing to feed)
+        Impl * p;
+        ~ClearCancel() { p->pf_cancel.store(0); }
+    } clear_cancel{p_};
     MK_LANE_OUT();
     Impl::Lane & L = I.lane_ok(slot);
     int left = 0;

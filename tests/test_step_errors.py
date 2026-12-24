@@ -25,6 +25,7 @@ TU = EXPORT + r'''
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <new>
@@ -35,6 +36,7 @@ TU = EXPORT + r'''
 constexpr int MAXD = 8, RMAX = 16, MODE_DECODE = 0;
 struct uint2 { unsigned x, y; };
 struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct MKCancelled : std::runtime_error { using std::runtime_error::runtime_error; };
 struct MKStats { long long cycles = 0, drafted = 0, accepted = 0; };
 struct Ctl { int n = 0, dn_c = 0, n_out = 0, out[MAXD] = {}, n_acc = 0, nd_prod = 0; };
 typedef int cudaError_t;
@@ -99,6 +101,12 @@ struct MKEngine {
         void lane_in(int k) {
             if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot");
         }
+        Lane & lane_ok(int k) {
+            if (k < 0 || k >= (int) lanes.size() || lanes[k].dead) throw std::runtime_error("no such slot, or it failed");
+            return lanes[k];
+        }
+        struct { int v = 0; void store(int x) { v = x; } } pf_cancel; // (no atomic: mkt_open assigns the Impl)
+        bool pf_mid = false;
         void lane_out_nothrow() noexcept {}
         void lane_dead(int k, const std::string & why);
         void launch_failed();
@@ -133,6 +141,8 @@ struct MKEngine {
     Impl * p_;
     int slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p, unsigned long long seed,
                    int share_len, bool pin);
+    int slot_prefill(int slot, int budget);
+    int prefill(const std::vector<int> & toks, int = -1) { return p_->seq.insert(p_->seq.end(), toks.begin(), toks.end()), 5; }
     void set_sampling(float temp, float, int top_k, float, unsigned long long) {
         if (temp > 0.f && top_k <= 0) throw std::runtime_error("sampling needs 1 <= top_k");
         p_->temp = temp;
@@ -146,6 +156,7 @@ struct MKEngine {
 @STICKY@
 @GUARD@
 @BEGIN@
+@FILL@
 static MKEngine::Impl I;
 static MKEngine E{&I};
 static std::string msg;
@@ -218,6 +229,12 @@ EXPORT int mkt_last_err() { return last_err; }
 EXPORT int mkt_begin(int slot, int n, float temp, int top_k) {
     I.seq = slot < (int) I.lanes.size() ? I.lanes[slot].seq : std::vector<int>();
     return run([&] { E.slot_begin(slot, std::vector<int>(n, 5), temp, 1.f, top_k, 0.f, 0, 0, false); });
+}
+// slot_prefill with the cancel flag set before it: its end, or -1 when the flag is still set
+EXPORT int mkt_fill(int slot, int budget) {
+    I.pf_cancel.store(1);
+    const int r = run([&] { E.slot_prefill(slot, budget); });
+    return I.pf_cancel.v ? -1 : r;
 }
 // lane k: 0 dead, 1 its first token, 2 queued tokens, 3 sequence length, 4 hctl.n, 5 the sampling temperature (x 100)
 EXPORT int mkt_lane(int k, int what) {
@@ -295,6 +312,7 @@ def _tu():
         "@STICKY@": "#define _exit mkt_exit\n" + _cut("lanes.cu", "void MKEngine::Impl::sticky_check() ").replace(" noexcept {", " {", 1),
         "@GUARD@": _macro("lanes.cu", "#define MK_LANE_OUT()"),
         "@BEGIN@": _cut("lanes.cu", "int MKEngine::slot_begin("),
+        "@FILL@": _cut("lanes.cu", "int MKEngine::slot_prefill("),
     }
     t = TU
     for k, v in cuts.items():
@@ -360,6 +378,15 @@ class StepErrors(unittest.TestCase):
         self.L.mkt_open(2)
         self.assertEqual(self.L.mkt_begin(1, 92, 0.5, 4), 0)  # (the longest prompt that fits)
         self.assertEqual(self.lane(1), {"dead": 0, "first": -1, "pend": 92 - 9, "seq": 11, "n": 10, "temp": 50})
+
+    # ---- slot_prefill ----
+    def test_a_cancel_ends_with_a_slot_prefill_that_feeds_nothing(self):
+        self.L.mkt_open(2)
+        self.assertEqual(self.L.mkt_fill(7, 5), RUNTIME)  # (no such slot)
+        self.assertEqual(self.L.mkt_call(1, 0, 0), CUDA)  # (slot 0 fails)
+        self.assertEqual(self.L.mkt_fill(0, 5), RUNTIME)
+        self.assertEqual((self.lane(1)["pend"], self.L.mkt_fill(1, 0), self.lane(1)["pend"]), (3, 0, 0))  # (abandoned)
+        self.assertEqual(self.L.mkt_fill(1, 5), 0)  # (nothing queued)
 
     # ---- launch_failed ----
     def test_a_launch_without_a_finite_logit_clears_the_scales(self):
