@@ -1,7 +1,7 @@
 // Malformed-file test of gguf.h (CPU only, no CUDA): every file below must either parse or throw std::exception; a
 // crash, a sanitizer report or a hang is a failure. Every file that parses has each tensor's bytes read in full and its
 // shape-checked reads (File::get(name, dims)) tried, as the loader does; the loader's other checks (load_checks.h: the
-// vocabulary's size, f32 counts, the draft vocabulary file) get files that pass and fail them. Build and run (Linux):
+// vocabulary's size, f32 keys, f32 counts, the draft vocabulary file) get files that pass and fail them. Build and run (Linux):
 //   make tests/gguf_fuzz && tests/gguf_fuzz             (built with -fsanitize=address,undefined)
 //   tests/gguf_fuzz --dump model.gguf                   (the parsed kvs and tensors, to compare two builds of gguf.h)
 //   GGUF_FUZZ_ONLY="alignment 0" tests/gguf_fuzz      (one check)
@@ -444,6 +444,18 @@ int main(int argc, char ** argv) {
     expect_load("vocab: 2 tokens, built for 1", vocab_of(2), [](const gguf::File & g) { mkload::check_vocab(g, 1); }, 0);
     expect_load("vocab: no tokenizer.ggml.tokens", good, [](const gguf::File & g) { mkload::check_vocab(g, 2); }, 0);
     // f32 vectors (up_f32): the expected count, never 0, and type F32
+    const auto float_key = [](const char * key, float want, bool there) {
+        return [=](const gguf::File & g) {
+            if (mkload::float_is(g, key, want) != there) throw std::runtime_error("the wrong answer");
+        };
+    };
+    expect_load("float key: 2.5, built for 2.5", good, float_key("test.float", 2.5f, true), 1);
+    expect_load("float key: 2.5, built for 3", good, float_key("test.float", 3.f, true), 0, "is 2.5, this kernel is built for 3");
+    expect_load("float key: none", good, float_key("test.none", 2.5f, false), 1);
+    expect_load("float key: an integer", good, float_key("general.alignment", 32.f, true), 0, "is not a 32-bit float");
+    expect_load("float key: a string", good, float_key("general.architecture", 1.f, true), 0, "is not a 32-bit float");
+    expect_load("float key: an array of integers", good, float_key("test.array", 7.f, true), 0, "is not a 32-bit float");
+    expect_load("float key: an array of strings", good, float_key("test.strings", 7.f, true), 0, "is not a 32-bit float");
     expect_load("f32: a as 8 values", good, [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 8); }, 1);
     expect_load("f32: a as 7 values", good, [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 7); }, 0);
     expect_load("f32: a as 9 values", good, [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 9); }, 0);

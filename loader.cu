@@ -729,14 +729,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // compiled in (the RoPE tables, the RMS norms): a model of these shapes with other values would load and answer wrong
     for (const auto & [key, want] : {std::pair<const char *, float>{"qwen35.rope.freq_base", ROPE_BASE},
                                      std::pair<const char *, float>{"qwen35.attention.layer_norm_rms_epsilon", EPS}}) {
-        const auto it = file.floats.find(key);
-        if (it == file.floats.end()) {
+        if (!mkload::float_is(file, key, want))
             fprintf(stderr, "[mk] warning: the model has no %s: this kernel takes it as %g\n", key, want);
-        } else if (it->second != want) {
-            char msg[160];
-            snprintf(msg, sizeof msg, "the model's %s is %g, this kernel is built for %g", key, it->second, want);
-            throw std::runtime_error(msg);
-        }
     }
     // also compiled in: 64 rotated dims (the RoPE table), the IMROPE sections 11 / 11 / 10 (rope_sync: pair i takes t, h,
     // w for i % 3), an attention layer every 4th (L.attn); read as llama.cpp does (a scalar for the sections: all four)
