@@ -748,12 +748,13 @@ Tool calls are parsed as the model writes them:
   carries the calls (Qwen3.8's template tells the model not to write there). The console logs how many characters were
   dropped.
 - A call the model writes inside its thinking is a draft: it stays reasoning text and is not returned as a call. One
-  exception, on all three APIs: the model ends its reply without a `</think>`, right after a complete call to an offered
-  function (only whitespace after it). That call, the last one, is returned after the reasoning (in a stream too, where
-  its markup has already gone out as reasoning), with the `finish_reason` of any tool call, and the console logs it, with
-  the number of complete calls right before it, which are not returned. A reply that `max_tokens`, `t_max_predict_ms` or
-  a stop string ends there has no such call, nor has one where the call's text holds the head of another call to an
-  offered function (a quoted call cannot be told from a draft left open).
+  exception, on all three APIs: the model ends its reply without a `</think>`, right after complete calls to offered
+  functions (one or several in a row, with only whitespace between and after them). All of those are returned after the
+  reasoning (in a stream too, where their markup has already gone out as reasoning), with the `finish_reason` of any
+  tool call; the first of them only with `parallel_tool_calls: false`. A reply that `max_tokens`, `t_max_predict_ms` or a
+  stop string ends there has no such calls, and the row of returned calls starts behind one whose text holds the head of
+  another call to an offered function (a quoted call cannot be told from a draft left open). The console logs what was
+  returned, and how many complete calls right before were not.
 - `parallel_tool_calls: false`: no call is started after the first complete one. `tool_choice: "none"`: the tools stay
   in the prompt and calls come back as text, as in llama-server.
 

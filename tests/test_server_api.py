@@ -1218,8 +1218,8 @@ THINK = TEMPLATE.replace("assistant\n{% endif %}", "assistant\n{% if enable_thin
 
 
 class CallInsideThinkingTests(_HttpCase):
-    """a reply the model ends inside its thinking, right after a complete call to an offered function, returns that call;
-    a call the model drafts there and goes on from never runs"""
+    """a reply the model ends inside its thinking, right after complete calls to offered functions, returns those calls; a
+    call the model drafts there and goes on from never runs"""
 
     CALL = _call("write", path="/tmp/a", content="x\ny", mode=3)
     ARGS = {"path": "/tmp/a", "content": "x\ny", "mode": 3}
@@ -1259,25 +1259,58 @@ class CallInsideThinkingTests(_HttpCase):
         for text in ("Need the file.\n\n" + self.CALL, self.CALL + "\n \n",
                      # (an earlier draft, a quoted tag and a call left open are not it)
                      "First " + _call("write", path="/draft") + " no, that is wrong. A `<tool_call>` tag. " + self.CALL,
-                     "<tool_call>\n<function=write>\n" + self.CALL, _call("write", path="/one") + "\n" + self.CALL):
+                     "<tool_call>\n<function=write>\n" + self.CALL):
             self.lines.clear()
             for got in self._chat(self._serve(text)):
                 self.assertEqual(got, (text.strip(), "", [("write", self.ARGS)], "tool_calls"), text)
             self.assertEqual(sum("ended its reply inside its thinking, right after a complete call to write: returned as a "
                                  "tool call" in ln for ln in self.lines), 2, self.lines)
 
-    def test_the_calls_right_before_it_are_counted_on_the_console(self) -> None:
-        other = _call("write", path="/one")
-        for text, n in ((self.CALL, 0), (other + "\n" + self.CALL, 1), (other + other + " \n" + self.CALL + "\n", 2),
-                        (_call("unknown") + "\n" + self.CALL, 1),
-                        # (a draft the thinking went on from)
-                        (other + "\nNo.\n" + self.CALL, 0), (other + "\nNo.\n" + other + "\n" + self.CALL, 1)):
-            self.lines.clear()
-            for got in self._chat(self._serve("Go.\n" + text)):
-                self.assertEqual((got[2], got[3]), ([("write", self.ARGS)], "tool_calls"), text)
-            late = [ln for ln in self.lines if "right after a complete call to write: returned as a tool call" in ln]
-            want = f"tool call; not returned, so not run: {n} complete call{'s' * (n > 1)} right before it" if n else "tool call"
-            self.assertEqual([ln.endswith(want) for ln in late], [True, True], (text, self.lines))
+    # (text the reply ends with, the paths of the calls returned, how many complete calls right before them are not)
+    ONE, TWO = _call("write", path="/one"), _call("write", path="/two")
+    QUOTES = _call("write", path="/doc", content="like <tool_call>\n<function=write>\n<parameter=path>\n/tmp/b")
+    ENDS = ((ONE + "\n" + TWO, ["/one", "/two"], 0), (ONE + TWO + " \n" + ONE + "\n\n", ["/one", "/two", "/one"], 0),
+            # (a draft the thinking went on from)
+            (ONE + "\nNo.\n" + TWO, ["/two"], 0), (TWO + "\nNo.\n" + ONE + "\n" + TWO, ["/one", "/two"], 0),
+            # (the row of returned calls starts behind one to a function that was not offered, or one with two readings)
+            (_call("unknown") + "\n" + ONE + "\n" + TWO, ["/one", "/two"], 1), (ONE + "\n" + QUOTES + "\n" + TWO, ["/two"], 2),
+            # (the last one decides whether there is any)
+            (ONE + "\n" + _call("unknown"), [], 0), (ONE + "\n" + QUOTES, [], 0), (ONE + "\n" + TWO + ".", [], 0),
+            (ONE + "\n" + TWO[:-1], [], 0), (ONE + "\n" + TWO + "\n<tool_call>", [], 0))
+
+    def test_all_the_calls_a_reply_ends_with(self) -> None:
+        """however the text is cut in two, streamed or not"""
+        for text, paths, before in self.ENDS:
+            text = "Go.\n" + text
+            for one in (False, True):
+                for i in range(1, len(text)):
+                    for stream in (False, True):
+                        p = self.mk.OutputParser(True, WRITE, calls=stream, one=one)
+                        evs = p.feed(text[:i]) + p.feed(text[i:]) + p.feed("", final=True, ended=True)
+                        at = (text, one, i, stream)
+                        self.assertEqual([json.loads(c["function"]["arguments"])["path"] for c in p.calls], paths, at)
+                        self.assertEqual((p.late, p.late_before, p.broken), (len(paths), before, 0), at)
+                        self.assertEqual("".join(t for k, t in evs if k == "reasoning"), text, at)
+                        sent, _ = _accumulate([t for k, t in evs if k == "tool_call"])
+                        self.assertEqual([(c["id"], c["function"]) for c in sent], [
+                            (c["id"], c["function"]) for c in (p.calls[:1] if one else p.calls) if stream], at)
+
+    def test_the_console_says_what_was_returned(self) -> None:
+        says = "the model ended its reply inside its thinking, right after "
+        for (text, paths, before), want in zip(self.ENDS, (
+                "2 complete calls (write, write): returned as tool calls", "3 complete calls (write, write, write): returned as tool calls",
+                "a complete call to write: returned as a tool call", "2 complete calls (write, write): returned as tool calls",
+                "2 complete calls (write, write): returned as tool calls; not returned, so not run: 1 complete call right before",
+                "a complete call to write: returned as a tool call; not returned, so not run: 2 complete calls right before")):
+            for one in (False, True):
+                self.lines.clear()
+                for got in self._chat(self._serve("Go.\n" + text), **({"parallel_tool_calls": False} if one else {})):
+                    self.assertEqual(([c[1]["path"] for c in got[2]], got[3]), (paths[:1] if one else paths, "tool_calls"), text)
+                first = one and len(paths) > 1
+                late = [ln for ln in self.lines if says in ln]
+                line = want.replace("returned as tool calls", "the first returned as a tool call") if first else want
+                self.assertEqual([ln.split(says)[1] for ln in late], [line] * 2, self.lines)
+                self.assertEqual(sum(f"dropped {len(paths) - 1} complete tool call" in ln for ln in self.lines), 2 * first)
 
     def test_a_draft_never_runs(self) -> None:
         for text in (self.CALL + "\nNo, wrong path.", self.CALL + ".", self.CALL + "\n```", self.CALL + "\n</thi",
@@ -1335,6 +1368,37 @@ class CallInsideThinkingTests(_HttpCase):
             self.assertEqual((o["status"], [i["type"] for i in o["output"]]), ("completed", ["reasoning", "function_call"]))
             self.assertEqual((o["output"][0]["content"][0]["text"], json.loads(o["output"][1]["arguments"])),
                              ("Need it.\n" + self.CALL, self.ARGS))
+
+    def test_all_of_them_on_each_api(self) -> None:
+        text = "Need both.\n" + self.ONE + "\n" + self.TWO
+        params = WRITE[0]["function"]["parameters"]
+        chat = {"messages": [{"role": "user", "content": "go"}], "max_tokens": 900}
+        for n in (1, 3, 40, len(text)):
+            srv, http_ = self.serve(_ScriptEngine(_pieces(text, n)))
+            srv.template = self.mk.make_template(TEMPLATE.replace("assistant\n{% endif %}", "assistant\n<think>\n{% endif %}"))
+            for one, want in ((False, ["/one", "/two"]), (True, ["/one"])):
+                off = {"parallel_tool_calls": False} if one else {}
+                for got in self._chat(http_, **off):
+                    self.assertEqual(got, (text, "", [("write", {"path": p}) for p in want], "tool_calls"), n)
+                body = {**chat, "tools": [{"name": "write", "input_schema": params}],
+                        **({"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}} if one else {})}
+                o = json.loads(_post(http_.port, "/v1/messages", body)[1])
+                self.assertEqual([(b["type"], b.get("input")) for b in o["content"]],
+                                 [("thinking", None)] + [("tool_use", {"path": p}) for p in want], n)
+                ev = [json.loads(ln[6:]) for ln in _post(http_.port, "/v1/messages", {**body, "stream": True})[1].decode().split("\n")
+                      if ln.startswith("data: ")]
+                sent = {}
+                for e in ev:
+                    if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta":
+                        sent[e["index"]] = sent.get(e["index"], "") + e["delta"]["partial_json"]
+                self.assertEqual({i: json.loads(t) for i, t in sent.items()}, {i + 1: {"path": p} for i, p in enumerate(want)}, n)
+                self.assertEqual({o["stop_reason"], *(e["delta"]["stop_reason"] for e in ev if e["type"] == "message_delta")}, {"tool_use"})
+                body = {"input": "go", "tools": [{"type": "function", "name": "write", "parameters": params}], **off}
+                last = [json.loads(ln[6:]) for ln in _post(http_.port, "/v1/responses", {**body, "stream": True})[1].decode().split("\n")
+                        if ln.startswith("data: ")][-1]["response"]
+                for o in (json.loads(_post(http_.port, "/v1/responses", body)[1]), last):
+                    self.assertEqual([(i["type"], i.get("arguments")) for i in o["output"]],
+                                     [("reasoning", None)] + [("function_call", json.dumps({"path": p})) for p in want], n)
 
 
 class ReasoningFormatTests(_HttpCase):

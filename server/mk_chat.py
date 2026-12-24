@@ -655,23 +655,29 @@ def parse_tool_calls(text, tools):
     return p.calls
 
 
-def closing_call(text, tools):
-    """(the call that ends text, the thinking of a reply the model ended there: complete, to one of tools, only whitespace
-    after it; else None, how many complete calls come right before it: not returned either). A call the text goes on from
-    is a draft and never returned. Nor is one whose span holds another call's head: a value that quotes a call reads the
-    same as a draft left open before the call"""
+def closing_calls(text, tools):
+    """(the calls that end text, the thinking of a reply the model ended there, how many complete calls right before them
+    are not returned). The calls: the complete ones with only whitespace between and after them, each to one of tools. A
+    call the text goes on from is a draft and never returned. Nor is one whose span holds another call's head: a value
+    that quotes a call reads the same as a draft left open before the call"""
     if not tools or not text.rstrip().endswith("</tool_call>"):
-        return None, 0
+        return [], 0
     p = ToolCallParser(tools)
     p.feed(text, final=True)
-    if not p.calls or text[p.end:].strip() or p.calls[-1]["function"]["name"] not in p.schemas:
-        return None, 0
-    if any(m.group(1).strip() in p.schemas for m in CALL_HEAD_RE.finditer(text, p.spans[-1][0] + len(TOOL_OPEN))):
-        return None, 0
-    n = 0
-    while n + 1 < len(p.spans) and not text[p.spans[-n - 2][1]:p.spans[-n - 1][0]].strip():
-        n += 1
-    return p.calls[-1], n
+    if text[p.end:].strip():  # (no complete call: all of the text)
+        return [], 0
+
+    def counts(i):
+        heads = CALL_HEAD_RE.finditer(text, p.spans[i][0] + 1, p.spans[i][1])
+        return p.calls[i]["function"]["name"] in p.schemas and not any(m.group(1).strip() in p.schemas for m in heads)
+    n = len(p.calls)
+    row = n - 1  # where the calls with only whitespace between them begin
+    while row and not text[p.spans[row - 1][1]:p.spans[row][0]].strip():
+        row -= 1
+    at = n
+    while at > row and counts(at - 1):
+        at -= 1
+    return p.calls[at:], at - row if at < n else 0
 
 
 def own_tags(call):
@@ -930,8 +936,8 @@ class OutputParser:
     as ("tool_call", delta) with delta in the shape of an OpenAI stream's delta.tool_calls[] entry; one:
     parallel_tool_calls false. inline (reasoning_format): "only" (none): the thinking block stays in the content as
     generated, with the <think> the prompt opened it with; "both" (deepseek-legacy): there and as reasoning. A call inside
-    the thinking is reasoning text; only when the model ends the reply there, right after a complete call (closing_call),
-    is that one returned too, after the text."""
+    the thinking is reasoning text; only when the model ends the reply there, right after complete calls (closing_calls),
+    are those returned too, after the text."""
 
     def __init__(self, thinking, tools, calls=False, one=False, inline=None):
         self.mode = "reasoning" if thinking else "content_start"
@@ -946,9 +952,9 @@ class OutputParser:
         self.trial = None
         self.tool_sep = ""  # the whitespace between the content and the first tool call
         self.content_seen = False
-        self.thought = []  # (with tools) the pieces of the reasoning so far, for closing_call
-        self.late = None  # the name of the call a reply that ended inside its thinking is returned with
-        self.late_before = 0  # how many complete calls right before that one are not returned
+        self.thought = []  # (with tools) the pieces of the reasoning so far, for closing_calls
+        self.late = 0  # how many calls a reply that ended inside its thinking ends with
+        self.late_before = 0  # how many complete calls right before those are not returned
 
     @property
     def calls(self):
@@ -1074,16 +1080,18 @@ class OutputParser:
             self.opened = True
 
     def _close_thinking(self, out):
-        """the model ended the reply inside its thinking: the call that ends it, if one does (closing_call)"""
-        c, self.late_before = closing_call("".join(self.thought), self.tools)
-        if c is None:
+        """the model ended the reply inside its thinking: the calls that end it (closing_calls); one: as after any other
+        text, the stream has the first only"""
+        calls, self.late_before = closing_calls("".join(self.thought), self.tools)
+        if not calls:  # (always without tools: no tc)
             return
-        self.tc.calls.append(c)
-        self.late = c["function"]["name"]
+        self.late = len(calls)
+        self.tc.calls += calls
         if self.tc.events:
-            out.append(("tool_call", {"index": 0, "id": c["id"], "type": "function",
-                                      "function": {"name": self.late, "arguments": ""}}))
-            out.append(("tool_call", {"index": 0, "function": {"arguments": c["function"]["arguments"]}}))
+            for i, c in enumerate(calls[:1] if self.tc.one else calls):
+                out.append(("tool_call", {"index": i, "id": c["id"], "type": "function",
+                                          "function": {"name": c["function"]["name"], "arguments": ""}}))
+                out.append(("tool_call", {"index": i, "function": {"arguments": c["function"]["arguments"]}}))
 
     def unparsed(self, streamed=False):
         """the tool-call markup that is not a complete call (ToolCallParser.unparsed), as the rest of the content: the
