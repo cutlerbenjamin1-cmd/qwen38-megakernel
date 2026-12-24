@@ -470,8 +470,8 @@ class PromptMixin:
         """brings the engine to `toks` processed, reusing what it has; returns (first token, reused count).
         images: [(pos, Vision.Image)] of the prompt. gone (the client left: () -> bool) is watched during the prefill,
         which then stops at a chunk boundary with PrefillCancelled (Engine.cancel_when). first_turn: the prompt has no
-        earlier assistant reply; max_tokens: the request's (-1: none); tools: the request has tools (not tool_choice
-        "none"); all three for cache_switch's side request rule"""
+        earlier assistant reply; max_tokens: the request's (-1: none, 0: a cache pre-warm); tools: the request has tools
+        (not tool_choice "none"); all three for cache_switch's side request rule"""
         eng = self.eng
         self.cache_pre, self.cache_s = "", 0.0
         if self.parked is not None:  # (the host cache: --side-max / --park-mib)

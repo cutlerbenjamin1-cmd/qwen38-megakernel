@@ -588,7 +588,9 @@ them; the request is translated to a chat request, as llama-server does.
 - **Generation:** `max_tokens` [4096, as llama-server], `temperature` / `top_p` / `top_k`, `stop_sequences` (matched
   outside the thinking only, as Anthropic's API does; the chat route's `stop` matches in the reasoning too, as
   llama-server). `max_tokens` 0 processes the prompt for the cache and returns an empty reply (Anthropic's cache
-  pre-warming; a 400 with `stream`, `thinking` `enabled` or an output format).
+  pre-warming; a 400 with `stream`, `thinking` `enabled` or an output format). The next request with the same system
+  prompt and tools resumes at their end; a longer conversation that was cached is parked meanwhile (one that
+  `--park-mib` has no room for stays, and the pre-warm then leaves nothing to resume).
 - **Thinking:** `thinking` `enabled` or `adaptive` turns it on; `disabled`, `between_tools` or absent turns it off
   (absent: as Claude 4.8 and earlier; later Claude models think by default); `chat_template_kwargs` win. So
   `--chat-template-kwargs '{"enable_thinking": ...}'` and Qwen's soft switches do not reach `/v1/messages`

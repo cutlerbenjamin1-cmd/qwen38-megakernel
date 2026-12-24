@@ -58,17 +58,21 @@ class CacheMixin:
         (0 < max_tokens <= SIDE_REPLY_MAX); its own conversation is parked after it (side_finish), so a chat without
         tools continues as side requests, and any request without tools that would displace a conversation with tools
         runs beside it too. A new agent session's first turn (tools, a long reply) parks the live conversation like any
-        conversation, so its next turns find it cached."""
+        conversation, so its next turns find it cached; so does a cache pre-warm (max_tokens 0), whose next request
+        resumes at the end of the system prompt they share: a side request keeps no checkpoint there. Where the live
+        conversation cannot be parked, the pre-warm is a side request: it never costs that conversation."""
         eng, a = self.eng, self.args
         self.cache_pre, self.next_low, self.debris = "", "", None
         seq = eng.sequence()
         live = self.resume_point(seq, eng.committed(), eng.checkpoints(), self.img_spans, toks, spans)
         lost = len(seq) - live[2]  # cached positions the normal path would discard
         cont = self.live_gen >= 0 and live[0] >= self.live_gen  # (diverges in the live one's generation prompt / reply)
+        prewarm = max_tokens == 0
+        one_shot = not self.parkable() if prewarm and a.park_mib > 0 else not tools or 0 < max_tokens <= SIDE_REPLY_MAX
         # a side request's own conversation that this one-shot prompt continues (it matches up to that conversation's
         # generation prompt): a side request again, resumed there, while the live conversation stays aside
         side_ok = (a.side_max > 0 and len(toks) <= a.side_max and not cont and lost >= max(2 * len(toks), a.park_min)
-                   and (a.park_mib <= 0 or not tools or 0 < max_tokens <= SIDE_REPLY_MAX))
+                   and (a.park_mib <= 0 or one_shot))
         if side_ok and self.side_keep() and self.parked:
             best = None
             for e in self.parked.values():
@@ -121,7 +125,7 @@ class CacheMixin:
             # that quote a conversation (titles, tags) look the same until they answer: the replaced conversation's mark
             # holds only for a summary's answer (debris_finish); the one-shot's own conversation stays low either
             # way, and takes no room from a conversation of normal priority when it is parked (park_live)
-            debris = "" if tools or not self.live_tools else "replaced by a request without tools"
+            debris = "" if tools or prewarm or not self.live_tools else "replaced by a request without tools"
             mark = bool(debris) and not self.live_low  # (provisional: debris_finish may take it back)
             e = self.park_live(seq, "a new conversation", low=self.live_low or debris, provisional=mark)
             self.debris = e if mark else None
@@ -154,13 +158,21 @@ class CacheMixin:
         """budget (bytes), or what the engine's store holds at most once the host had no more page-locked memory for it"""
         return min(budget, self.eng.store_info().get("budget", budget))
 
+    def room_for(self, need, budget, keep=None, side_only=False):
+        """make_room could make the room"""
+        return self.eng.store_info()["used"] + need <= budget + sum(e.nbytes for p, e in self.parked.items()
+                                                                   if p != keep and (e.side or e.low or not side_only))
+
+    def parkable(self):
+        """park_live would park the live conversation, with one checkpoint if not more"""
+        return self.room_for(self.eng.park_need(min(self.args.park_cks, 1)), self.store_limit(self.args.park_mib << 20),
+                             side_only=bool(self.live_low))
+
     def make_room(self, need, budget, keep=None, side_only=False, partly=False):
         """evicts parked conversations, side requests' own ones and low-priority ones first, each tier least recently
         parked first (never `keep`, the one about to be restored; side_only: only those), until `need` more bytes fit in
         `budget`; False: they do not, and nothing was evicted (partly: all that could be, for a need that is an estimate)"""
-        used = self.eng.store_info()["used"]
-        if not partly and used + need > budget + sum(e.nbytes for p, e in self.parked.items()
-                                                     if p != keep and (e.side or e.low or not side_only)):
+        if not partly and not self.room_for(need, budget, keep, side_only):
             return False
         while self.eng.store_info()["used"] + need > budget:
             pid = next((p for p, e in self.parked.items() if p != keep and (e.side or e.low)), None)
