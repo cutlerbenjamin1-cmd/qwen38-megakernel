@@ -136,9 +136,11 @@ std::string aspect_error(const char * what, int w, int h) {
 std::string decode_limit_error(const unsigned char * data, size_t len) {
     if (data[0] == 0xFF) { // (a JPEG: no other format read here starts with it)
         const long long most = decode_limits::MAX_JPEG_SCANS;
-        if (decode_limits::jpeg_scans(data, len, most) > most)
+        bool twice = false;
+        if (decode_limits::jpeg_scans(data, len, most, &twice) > most)
             return "JPEG image of more than " + std::to_string(most) + " scans: over the decoder's limit of " + std::to_string(most) +
                    " (encoders write at most about 20; each scan decodes the whole image again)";
+        if (twice) return "JPEG image whose scans code the same coefficients twice (corrupt or hostile data)";
     } else if (len >= 4 && memcmp(data, "GIF8", 4) == 0) {
         long long px = 0;
         const long long steps = decode_limits::gif_lzw_steps(data, len, &px), most = decode_limits::gif_steps_limit(px);
@@ -366,6 +368,7 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
         g_err = len > (size_t) INT_MAX ? "cannot decode the image (over 2 GB)" : "cannot decode the image (PNG, JPEG, GIF or BMP)";
         return nullptr;
     }
+    if (h < 0 && h != INT_MIN && data[0] == 'B') h = -h; // (a BMP stored top-down: its header's height is negative)
     if (w <= 0 || h <= 0 || (long long) w * h > c->max_pixels) {
         g_err = "image of " + std::to_string(w) + " x " + std::to_string(h) + " pixels: over the limit of " +
                 std::to_string(c->max_pixels) + " pixels (MK_IMAGE_MAX_PIXELS)";
@@ -578,7 +581,7 @@ int mkv_image_encode(mkv_ctx * c, mkv_image * im) try {
                 c->vit->encode(p0.data(), im->tw, im->th, im->rows.data());
             }
         } catch (const std::exception & e) {
-            im->rows.clear();
+            std::vector<float>().swap(im->rows); // (the caller's cache counts no rows of a failed image)
             g_err = e.what();
             return -1;
         }

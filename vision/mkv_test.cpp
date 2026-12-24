@@ -44,7 +44,8 @@ float urand() { // (-1, 1)
 
 // the tiny tower: 2 heads of 72 (D 144), 2 blocks, FF 96, a 4 x 4 position grid, rows of 32; F32 tensors, random.
 // odd: "deepstack" adds a deepstack layer's tensor (without the key that names it), "audio" an audio encoder's key,
-// "huge" writes the header alone (no tensor data), with a v.patch_embd.weight of 512 MiB
+// "wide" declares a feed-forward width past the backend's limit, "huge" writes the header alone (no tensor data), with a
+// v.patch_embd.weight of 512 MiB
 bool write_tower(const std::string & path, const std::string & odd = "") {
     const int D = 144, FF = 96, nL = 2, out = 32, S = 4;
     const bool meta = odd == "huge";
@@ -58,7 +59,7 @@ bool write_tower(const std::string & path, const std::string & odd = "") {
     gguf_set_val_str(g, "clip.projector_type", "qwen3vl_merger");
     gguf_set_val_u32(g, "clip.vision.embedding_length", D);
     gguf_set_val_u32(g, "clip.vision.attention.head_count", 2);
-    gguf_set_val_u32(g, "clip.vision.feed_forward_length", FF);
+    gguf_set_val_u32(g, "clip.vision.feed_forward_length", odd == "wide" ? (1 << 14) + 1 : FF);
     gguf_set_val_u32(g, "clip.vision.block_count", nL);
     gguf_set_val_u32(g, "clip.vision.patch_size", 16);
     gguf_set_val_u32(g, "clip.vision.projection_dim", out);
@@ -139,8 +140,9 @@ void be16(std::vector<unsigned char> & b, int v) {
     b.push_back((unsigned char) v);
 }
 
-// a progressive JPEG of w x h pixels and comps components whose scans (DC first, every component) carry no data
-std::vector<unsigned char> jpeg_scans(int w, int h, int comps, int scans) {
+// a progressive JPEG of w x h pixels and comps components whose scans (every component's DC, then refinements of it;
+// anew: each codes it from scratch) carry no data
+std::vector<unsigned char> jpeg_scans(int w, int h, int comps, int scans, bool anew = false) {
     std::vector<unsigned char> b = {0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0};
     b.insert(b.end(), 64, 1);
     b.insert(b.end(), {0xFF, 0xC2});
@@ -161,7 +163,7 @@ std::vector<unsigned char> jpeg_scans(int w, int h, int comps, int scans) {
         be16(b, 6 + 2 * comps);
         b.push_back((unsigned char) comps);
         for (int c = 0; c < comps; c++) b.insert(b.end(), {(unsigned char) (c + 1), 0});
-        b.insert(b.end(), {0, 0, 0});
+        b.insert(b.end(), {0, 0, (unsigned char) (anew ? 0 : s ? 0x10 : 0x01)});
     }
     b.insert(b.end(), {0xFF, 0xD9});
     return b;
@@ -329,6 +331,13 @@ int main(int argc, char ** argv) {
         mkv_free(c2);
         remove(t2.c_str());
     }
+    { // (a feed-forward width no tower has: the encoder's scratch grows with it)
+        const std::string t2 = tower + ".wide";
+        mkv_ctx * c2 = write_tower(t2, "wide") ? mkv_new(t2.c_str(), "", p) : nullptr;
+        check(!c2 && strstr(mkv_last_error(), "bad vision hyperparameters"), std::string("a tower of FF 16385 is refused (") + mkv_last_error() + ")");
+        mkv_free(c2);
+        remove(t2.c_str());
+    }
     { // (a header declaring tensors the file does not hold: refused before they are allocated)
         const std::string t2 = tower + ".huge";
         mkv_ctx * c2 = write_tower(t2, "huge") ? mkv_new(t2.c_str(), "", p) : nullptr;
@@ -350,10 +359,12 @@ int main(int argc, char ** argv) {
     // the decoder's limits: files whose decode costs more than their size allows are refused, before or while they
     // decode (each in milliseconds); valid files beside them decode
     {
-        std::vector<unsigned char> b = jpeg_scans(8192, 8192, 3, 101);
-        check(refused(mkv_image_load(c, b.data(), b.size()), "more than 100 scans"), "JPEG 8192 x 8192 of 101 empty scans refused");
-        b = jpeg_scans(256, 256, 3, 100);
-        check(rows_of(c, mkv_image_load(c, b.data(), b.size())).size() == 64 * 32, "JPEG 256 x 256 of 100 scans decoded");
+        std::vector<unsigned char> b = jpeg_scans(8192, 8192, 3, 41);
+        check(refused(mkv_image_load(c, b.data(), b.size()), "more than 40 scans"), "JPEG 8192 x 8192 of 41 empty scans refused");
+        b = jpeg_scans(256, 256, 3, 40);
+        check(rows_of(c, mkv_image_load(c, b.data(), b.size())).size() == 64 * 32, "JPEG 256 x 256 of 40 scans decoded");
+        b = jpeg_scans(8192, 8192, 3, 2, true);
+        check(refused(mkv_image_load(c, b.data(), b.size()), "same coefficients twice"), "JPEG 8192 x 8192 coded twice refused");
         b = jpeg_index_255();
         mkv_image * im = mkv_image_load(c, b.data(), b.size());
         check(im || *mkv_last_error(), "JPEG of " + std::to_string(b.size()) + " bytes with a code of index 255: decoded or refused");
@@ -368,6 +379,16 @@ int main(int argc, char ** argv) {
               "PNG 1 x 1 inflating to 24 MiB refused (" + std::to_string(b.size()) + " bytes)");
         b = png(37, 23);
         check(rows_of(c, mkv_image_load(c, b.data(), b.size())).size() > 0, "PNG 37 x 23 decoded");
+    }
+    { // a BMP stored top-down (a negative height, rows from the top) decodes to the pixels of the same image bottom-up
+        const int w = 40, h = 24;
+        const std::vector<unsigned char> px = pixels(w, h, 5), up = bmp(w, h, px);
+        std::vector<unsigned char> down = up;
+        const size_t row = (size_t) w * 3;
+        for (int y = 0; y < h; y++) std::copy_n(up.begin() + 54 + (h - 1 - y) * row, row, down.begin() + 54 + y * row);
+        for (int i = 0; i < 4; i++) down[22 + i] = (unsigned char) ((uint32_t) -h >> (8 * i));
+        const std::vector<float> a = rows_of(c, mkv_image_load(c, up.data(), up.size()));
+        check(!a.empty() && a == rows_of(c, mkv_image_load(c, down.data(), down.size())), "BMP 40 x 24 stored top-down: the rows of the bottom-up one");
     }
     // at the limit: decoded and encoded
     for (auto wh : {std::pair<int, int>{1, 200}, {200, 1}, {3, 600}, {600, 3}}) {

@@ -661,7 +661,7 @@ Vit::Vit(const std::string & mmproj, const Params & prm) {
         if (ha >= 0 && gguf_get_val_bool(gg.g, ha)) throw std::runtime_error("vit: the mmproj has an audio encoder (a vision-only one is supported)");
     }
     // (before any division by them or allocation sized by them: a crafted mmproj gets an error, not a SIGFPE)
-    if (I.D <= 0 || I.nH <= 0 || I.FF <= 0 || I.nL <= 0 || I.nL > 1024 || I.n_embd <= 0 || I.D > (1 << 16) || I.FF > (1 << 18) ||
+    if (I.D <= 0 || I.nH <= 0 || I.FF <= 0 || I.nL <= 0 || I.nL > 1024 || I.n_embd <= 0 || I.D > (1 << 16) || I.FF > (1 << 14) ||
         I.n_embd > (1 << 16))
         throw std::runtime_error("vit: bad vision hyperparameters in the mmproj");
     if ((long long) I.nH * HD != I.D || I.merge != 2 || I.patch != 16) throw std::runtime_error("vit: unexpected vision tower shape");

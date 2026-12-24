@@ -22,6 +22,11 @@ DRIVER = EXPORT + r"""
 #include "decode_limits.h"
 
 EXPORT long long mkt_jpeg_scans(const unsigned char * p, size_t n, long long most) { return decode_limits::jpeg_scans(p, n, most); }
+EXPORT int mkt_jpeg_twice(const unsigned char * p, size_t n) {
+    bool twice = false;
+    decode_limits::jpeg_scans(p, n, 1000, &twice);
+    return twice;
+}
 EXPORT long long mkt_max_jpeg_scans() { return decode_limits::MAX_JPEG_SCANS; }
 EXPORT long long mkt_gif_steps(const unsigned char * p, size_t n, long long * px) { return decode_limits::gif_lzw_steps(p, n, px); }
 EXPORT long long mkt_gif_limit(long long px) { return decode_limits::gif_steps_limit(px); }
@@ -147,6 +152,7 @@ class DecodeLimitsTests(unittest.TestCase):
         cls.addClassCleanup(unload, L)
         sz, ll, vp, cp = ctypes.c_size_t, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_char_p
         for name, res, args in (("mkt_jpeg_scans", ll, [cp, sz, ll]), ("mkt_max_jpeg_scans", ll, []),
+                                ("mkt_jpeg_twice", ctypes.c_int, [cp, sz]),
                                 ("mkt_gif_steps", ll, [cp, sz, ctypes.POINTER(ll)]), ("mkt_gif_limit", ll, [ll]),
                                 ("mkt_budget_bytes", sz, [ll, sz]), ("mkt_budget_new", vp, [sz]),
                                 ("mkt_budget_delete", None, [vp]), ("mkt_budget_state", None, [vp, ctypes.POINTER(sz)]),
@@ -167,7 +173,7 @@ class DecodeLimitsTests(unittest.TestCase):
         return tuple(out)
 
     def test_a_jpeg_counts_its_scans_up_to_its_eoi(self) -> None:
-        self.assertEqual(self.L.mkt_max_jpeg_scans(), 100)
+        self.assertEqual(self.L.mkt_max_jpeg_scans(), 40)
         self.assertEqual([self.scans(jpeg(n)) for n in (0, 1, 10, 18, 101)], [0, 1, 10, 18, 101])
         self.assertEqual(self.scans(jpeg(100000), 100), 101)  # (counting stops past most)
         # entropy-coded data: stuffed FF 00, fill bytes, RSTn, other bytes, between the scans
@@ -179,6 +185,27 @@ class DecodeLimitsTests(unittest.TestCase):
         self.assertEqual(self.scans(jpeg(10, app=b"Exif\x00\x00" + thumb + b"\xff\xda\xff\xd9" * 40)), 10)
         self.assertEqual(self.scans(jpeg(10, after=jpeg(10) + b"\xff\xda\x00\x08" * 500)), 10)
         self.assertEqual(self.scans(jpeg(2) + jpeg(200)), 2)
+
+    def test_a_jpeg_codes_each_coefficient_anew_once(self) -> None:
+        def twice(sof, *scans):
+            """scans: (component ids, Ss, Se, Ah, Al)"""
+            b = b"\xff\xd8" + seg(sof, struct.pack(">BHHB", 8, 64, 64, 3) + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00")
+            for ids, ss, se, ah, al in scans:
+                b += seg(0xDA, bytes([len(ids)]) + b"".join(bytes([i, 0]) for i in ids) + bytes([ss, se, ah << 4 | al]))
+            return bool(self.L.mkt_jpeg_twice(b + b"\xff\xd9", len(b) + 2))
+
+        every = (1, 2, 3)
+        # libjpeg's script for a colour image (jcparam.c, jpeg_simple_progression)
+        libjpeg = [(every, 0, 0, 0, 1), ((1,), 1, 5, 0, 2), ((3,), 1, 63, 0, 1), ((2,), 1, 63, 0, 1), ((1,), 6, 63, 0, 2),
+                   ((1,), 1, 63, 2, 1), (every, 0, 0, 1, 0), ((3,), 1, 63, 1, 0), ((2,), 1, 63, 1, 0), ((1,), 1, 63, 1, 0)]
+        self.assertFalse(twice(0xC2, *libjpeg))
+        for again in (libjpeg[0], libjpeg[2], ((1,), 5, 6, 0, 0), ((2,), 63, 63, 0, 0)):
+            self.assertTrue(twice(0xC2, *libjpeg, again), again)
+        for sof in (0xC0, 0xC1):  # (not progressive: a component has one scan, whatever its last three bytes say)
+            self.assertFalse(twice(sof, (every, 0, 63, 0, 0)))
+            self.assertFalse(twice(sof, ((1,), 0, 63, 0, 0), ((2,), 0, 63, 0, 0), ((3,), 0, 63, 0, 0)))
+            self.assertTrue(twice(sof, (every, 0, 63, 0, 0), ((2,), 0, 63, 0, 0)))
+            self.assertTrue(twice(sof, ((1,), 0, 0, 0, 0), ((1,), 1, 63, 1, 0)))
 
     def test_a_jpeg_count_ends_where_stb_image_stops(self) -> None:
         good = jpeg(5)

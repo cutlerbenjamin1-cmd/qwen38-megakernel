@@ -2,7 +2,8 @@
 // header's size it reports. Checked before or while an image decodes, so that a file of a few KB cannot hold the vision
 // encoder (and the engine's lock, which the server's decodes run under) for minutes or allocate gigabytes:
 // - JPEG: each scan is a pass over every block of the image, also a scan without coded data (stb_image decodes the rest
-//   of a scan whose data ended as zeros); a ~10-byte scan costs ~25-80 ms at 100 megapixels. jpeg_scans counts them.
+//   of a scan whose data ended as zeros). At 100 megapixels a ~10-byte scan costs ~25-150 ms, or up to 3.7 s when it
+//   codes coefficients anew. jpeg_scans counts them and finds coefficients coded anew twice, which no valid file does.
 // - GIF: each LZW code costs the length of its string, also once the frame is full (stb_image walks every string
 //   back to its first pixel and only then drops pixels outside the frame), so ~2,000 string steps a byte are possible
 //   (a 1 MB 16 x 16 GIF: 5 s). gif_lzw_steps counts them for the first frame, the only one stb_image decodes here.
@@ -22,8 +23,8 @@ namespace decode_limits {
 
 // a JPEG of more scans is refused undecoded. Encoders write 1 (baseline, interleaved) to 4 (one per component) scans,
 // or about 10 progressive ones: libjpeg's script writes 10 for colour, 6 for greyscale, 18 for CMYK; mozjpeg and
-// jpegli choose among similar scripts. Each scan past them costs a pass over the image (~25-80 ms at 1e8 pixels)
-constexpr long long MAX_JPEG_SCANS = 100;
+// jpegli choose among similar scripts. Each scan past them costs a pass over the image
+constexpr long long MAX_JPEG_SCANS = 40;
 
 // a GIF whose first frame's LZW codes expand to more string steps than this is refused undecoded: a valid stream
 // expands to the frame's pixels, once each, and ends
@@ -33,7 +34,12 @@ inline long long gif_steps_limit(long long frame_pixels) { return 2 * frame_pixe
 // EOI, walking the marker segments by their lengths and the bytes between them as entropy-coded data (stuffed FF 00,
 // fill bytes and RSTn skipped). stb_image reads the same markers, or stops earlier (a segment it does not know, a bad
 // length, junk where it expects a marker), so it never decodes more scans than this counts. Counting stops past most.
-inline long long jpeg_scans(const unsigned char * p, size_t n, long long most) {
+// *twice (optional): whether a scan codes a coefficient of a component anew (Ah = 0; every scan of a file that is not
+// progressive: all 64) that an earlier scan coded. The format allows it once; later scans may only refine it (Ah > 0)
+inline long long jpeg_scans(const unsigned char * p, size_t n, long long most, bool * twice = nullptr) {
+    uint64_t coded[256] = {}; // by component id, a bit per coefficient
+    bool progressive = false;
+    if (twice) *twice = false;
     long long scans = 0;
     size_t i = 0;
     while (i < n) {
@@ -52,6 +58,20 @@ inline long long jpeg_scans(const unsigned char * p, size_t n, long long most) {
         const size_t len = (size_t) p[i] << 8 | p[i + 1];
         if (len < 2) break; // (stb_image refuses such a segment of every kind)
         if (m == 0xDA && ++scans > most) break;
+        if (m == 0xC2) progressive = true;
+        const size_t ns = m == 0xDA && len > 2 && n - i > 2 ? p[i + 2] : 0;
+        if (twice && ns && ns <= 4 && len >= 6 + 2 * ns && n - i >= 6 + 2 * ns) {
+            const unsigned char * q = p + i + 3 + 2 * ns; // (after the components' ids and tables: Ss, Se, Ah / Al)
+            const int ss = progressive ? q[0] & 63 : 0, se = progressive ? q[1] & 63 : 63;
+            if ((!progressive || q[2] >> 4 == 0) && ss <= se) {
+                const uint64_t bits = (~0ULL >> (63 - (se - ss))) << ss;
+                for (size_t k = 0; k < ns; k++) {
+                    uint64_t & c = coded[p[i + 3 + 2 * k]];
+                    if (c & bits) *twice = true;
+                    c |= bits;
+                }
+            }
+        }
         i += len < n - i ? len : n - i; // the segment (SOS: its header; its entropy-coded data follows)
     }
     return scans;

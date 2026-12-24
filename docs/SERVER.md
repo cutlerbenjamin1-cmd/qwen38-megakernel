@@ -821,12 +821,13 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   between them into one temporal pair; this server and Hugging Face keep them as two stills.) EXIF orientation is not
   applied (as in llama.cpp; Hugging Face's loader applies it): rotate phone photos before sending them.
   `--image-min-tokens` / `--image-max-tokens` set the limits (fewer tokens encode faster; without them an mmproj's own
-  `clip.vision.image_min_pixels` / `image_max_pixels`, as llama.cpp reads them, else 8 / 4,096).
+  `clip.vision.image_min_pixels` / `image_max_pixels`, as llama.cpp reads them, else 8 / 4,096). The cpu backend keeps
+  its working memory for the next image: about 1.07 GB of RAM after one of 4,096 tokens, less with a lower limit.
 - **Image formats:** PNG, JPEG, GIF (its first frame) and BMP. The other formats stb_image reads (TGA, PSD, HDR, PIC,
   PNM) are refused with a 400: their loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149).
 - **Decoding:** a file whose decode would cost more time or memory than its header's size allows is refused (400): a
-  JPEG of more than 100 scans, a GIF whose first frame's data expands past its pixels, a decode that needs more memory
-  than an image of its size ([Limits](#limits)). A client that disconnects gets none of its remaining images decoded
+  JPEG of more than 40 scans or whose scans code the same data twice, a GIF whose first frame's data expands past its
+  pixels, a decode that needs more memory than an image of its size ([Limits](#limits)). A client that disconnects gets none of its remaining images decoded
   (an image being decoded or encoded finishes first).
 - **Aspect ratio:** an image or video frame whose long side is more than 200 times its short side is refused (400)
   from its size, before it is decoded or resized, as Hugging Face's Qwen-VL processor refuses it (llama-server v1.0.0
