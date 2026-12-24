@@ -1295,11 +1295,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         hb.h_hist = dalloc<float>((size_t) H_RING * D);
         mem_mark("attn partials, h ring");
         {
-            std::vector<float2> rt = rope_table(hb.ctx); // (rows past ctx: the MTP draft rows, KV_PAD)
+            const std::vector<float2> rt = rope_table(hb.ctx); // (rows past ctx: the MTP draft rows, KV_PAD)
             float2 * d = dalloc<float2>(rt.size(), false);
             CK(cudaMemcpy(d, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
             hb.rope = d;
-            rope_base = std::move(rt); // (images: rope_sync gathers rewritten rows from it)
         }
         mem_mark("RoPE table");
         hb.hm = dalloc<float>(D);

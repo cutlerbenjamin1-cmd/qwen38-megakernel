@@ -127,7 +127,8 @@ struct MKEngine::Impl {
     // everything after it down by nx * ny - max(nx, ny). Attention stays causal in sequence order (llama.cpp's 2D mask
     // over (t, h, w) orders a span's rows by raster position, which is their sequence order). Only hb.rope changes: its
     // row n holds the (cos, sin) of position n's rope angles, so the decode and prefill kernels index it by sequence
-    // position (as for text). rope_base keeps the plain table (row p = position p): every rewritten row is a gather from it.
+    // position (as for text). rope_base is the plain table (row p = position p; the load's, made again by the first image's
+    // rope_sync): every rewritten row is a gather from it.
     struct Span {
         int pos, nx, ny;
         bool operator==(const Span & o) const { return pos == o.pos && nx == o.nx && ny == o.ny; }

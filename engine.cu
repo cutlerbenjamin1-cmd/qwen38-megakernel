@@ -52,6 +52,7 @@ void MKEngine::Impl::launch_failed() {
 
 void MKEngine::Impl::rope_sync() {
     if (spans == rope_spans) return;
+    if (rope_base.empty()) rope_base = rope_table(hb.ctx); // (the first image: 29-64 MiB that text alone never needs)
     size_t k = 0;
     while (k < spans.size() && k < rope_spans.size() && spans[k] == rope_spans[k]) k++;
     const int nr = hb.ctx; // the table's rows (KV_PAD past ctx)

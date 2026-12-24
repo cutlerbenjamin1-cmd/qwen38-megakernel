@@ -99,6 +99,12 @@ struct MKEngine {
         std::vector<Span> spans, rope_spans;
         std::vector<float2> rope_base;
         std::vector<const float *> emb_src;
+        static std::vector<float2> rope_table(int rows) { // (each row its own: tests/test_rope_table.py has the angles)
+            std::vector<float2> t((size_t) rows * 32);
+            for (int p = 0; p < rows; p++)
+                for (int i = 0; i < 32; i++) t[(size_t) p * 32 + i] = {(float) p, (float) (i + 1)};
+            return t;
+        }
         void rope_sync();
         void spans_cut(int len);
         void rope_own_check() const {}
@@ -309,10 +315,7 @@ EXPORT void mkt_open(int exact, int rings, int nck, int stg_n) {
     using P = MKEngine::Impl;
     DST.assign(P::CK_NS, 0.f), CONV.assign(P::CK_NC, 0.f), HH.assign(P::CK_NH, 0.f);
     KV.assign(CTX, 0), MTPKV.assign(CTX, 0);
-    I->rope_base.resize((size_t) CTX * 32);
-    for (int p = 0; p < CTX; p++)
-        for (int i = 0; i < 32; i++) I->rope_base[(size_t) p * 32 + i] = {(float) p, (float) (i + 1)};
-    ROPE = I->rope_base;
+    ROPE = P::rope_table(CTX);
     memset(&CTL, 0, sizeof CTL);
     I->hb.dstate = DST.data(), I->hb.conv = CONV.data(), I->hb.h_hist = HH.data();
     I->hb.rope = ROPE.data(), I->hb.ctl = &CTL, I->hb.cnt = CNT;

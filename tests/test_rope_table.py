@@ -79,16 +79,16 @@ EXPORT long long mkt_cmp(int rows) {
     return -1;
 }
 static MKEngine::Impl I;
-static std::vector<float2> dev;
+static std::vector<float2> dev, base; // (the device's table; the plain one)
 // an engine of `rows` positions without images; mkt_row: its device table's row p (from_base: the plain table's)
 EXPORT void mkt_open(int rows) {
     I = MKEngine::Impl{};
     I.hb.ctx = rows;
-    I.rope_base = MKEngine::Impl::rope_table(rows);
-    dev = I.rope_base;
+    dev = base = MKEngine::Impl::rope_table(rows);
     I.hb.rope = dev.data();
 }
-EXPORT const void * mkt_row(int p, int from_base) { return (from_base ? I.rope_base.data() : dev.data()) + (size_t) p * 32; }
+EXPORT int mkt_base() { return (int) (I.rope_base.size() / 32); } // (the rows of the engine's host table)
+EXPORT const void * mkt_row(int p, int from_base) { return (from_base ? base.data() : dev.data()) + (size_t) p * 32; }
 // the image spans v (pos, nx, ny each), then rope_sync; its copy number `fail` fails (0: none). Returns its copies, -1: it threw
 EXPORT int mkt_sync(const int * v, int n, int fail) {
     I.spans.clear();
@@ -217,6 +217,14 @@ class RopeTable(unittest.TestCase):
         for n, left in ((200, 2), (121, 2), (120, 1), (38, 1), (37, 0)):  # (an image cut by the length stays)
             self.assertEqual(self.L.mkt_cut(n), left)
             self.check(self.TWO[:left], f"cut to {n}")
+
+    def test_the_host_table_is_made_by_the_first_image(self):
+        self.open()
+        self.assertEqual((self.sync([]), self.L.mkt_cut(0), self.L.mkt_base()), (0, 0, 0))  # (text: none)
+        self.sync(self.TWO)
+        self.assertEqual(self.L.mkt_base(), self.ROWS)
+        self.sync([])
+        self.assertEqual(self.L.mkt_base(), self.ROWS)  # (kept: the next image needs it)
 
     def test_a_failed_copy_is_made_good(self):
         for old in ([], self.ONE, self.TWO):
