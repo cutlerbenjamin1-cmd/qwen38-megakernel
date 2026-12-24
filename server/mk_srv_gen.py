@@ -261,7 +261,8 @@ class GenerateMixin:
             log(f"#{rid} the client disconnected after {n_gen:,} generated tok ({secs(time.time() - t1)}): stopped")
             raise ClientGone()
         # (bytes the decoder still holds start a character the reply was cut inside: dropped, not sent as U+FFFD)
-        for kind, delta in parser.feed(stopper.feed("", final=True), final=True):
+        ended = finish == "stop" and stopper.word is None  # (by the model)
+        for kind, delta in parser.feed(stopper.feed("", final=True), final=True, ended=ended):
             emit(kind, delta)
         self.stop_word = stopper.word
         # a reply cut by the context: at the context's limit when it is below max_tokens, or at an engine cycle with no
@@ -274,6 +275,9 @@ class GenerateMixin:
             if len(parser.calls) > 1:  # (never silent, as the dropped text below)
                 log(f"#{rid} dropped {plural(len(parser.calls) - 1, 'complete tool call')} after the first "
                     "(parallel_tool_calls false)")
+        if parser.late:
+            log(f"#{rid} the model ended its reply inside its thinking, right after a complete call to {parser.late}: returned "
+                "as a tool call")
         rest = parser.unparsed()
         if hidden:  # (shown here, kept out of the reply)
             names = sorted({self.eng.piece(t).decode(errors="replace") for t in hidden})
