@@ -88,7 +88,8 @@ is off by default in every build: `--lookup` turns it on (the server and the CLI
   `ctail` trades that cycle against the MTP steps of every copying one.
 - **Backoff:** reverting a diff offers near-identical text on both sides. A lookup cycle that accepts fewer than
   `cmiss` (4) of its drafts doubles the required match up to `cmax` (16, 32, 36), and one that accepts all of them steps
-  it back down.
+  it back down. Every prompt starts at `cmin` again, so with exact reuse a seeded reply is that of the same request sent
+  fresh with lookup on too.
 - **The index:** one per sequence on the host, every `cmin`-gram's position in a hash chain; a lookup checks the whole
   match against the tokens. Its cost per cycle does not grow with the context; it takes ~3 MB at 262,144 positions. It
   follows truncation, rewinds, checkpoints, parked conversations and side requests (rebuilt from the sequence when it

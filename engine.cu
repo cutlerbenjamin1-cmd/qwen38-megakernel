@@ -1345,6 +1345,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     p_->nd_avail = p_->ndraft > 0 ? std::min(p_->ndraft, c.nd_prod) : 0;
     p_->all_acc = true;
     p_->last_acc = p_->nd_avail;
+    p_->cix.lvl = 0; // (lookup drafts: every reply starts at cmin, as on the same prompt sent fresh)
     p_->stale_replay = p_->stale_pcnt = false;
     CK(cudaGetLastError());
 #if MK_SPEC_LOG

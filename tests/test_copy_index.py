@@ -7,6 +7,7 @@ MK_COPY_INDEX_DIR: the directory whose copy_index.h is tested (default: this tre
 import ctypes
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -168,6 +169,28 @@ class CopyRefTests(unittest.TestCase):
         self.assertEqual([x.need(4, 36), x.need(4, 20), x.need(12, 12), x.need(12, 8)], [32, 20, 12, 12])
         x.backoff(15, 3, 4, 0, 36)  # (cmiss 0: never a miss)
         self.assertEqual(x.need(4, 36), 32)
+
+    def test_a_reused_prefix_proposes_what_a_fresh_prompt_does(self) -> None:
+        # a reply that missed twice raised the level; back at the prompt's checkpoint the next prompt's drafts are those of
+        # the same prompt sent fresh only from level 0, which MKEngine::prefill sets once its prompt is fed
+        prompt = [1, 2, 3, 4, 5, 6, 7, 8]
+        warm = built(prompt + [9, 1, 2, 3, 4, 5])
+        warm.backoff(7, 0, 4, 4, 36)
+        warm.backoff(7, 1, 4, 4, 36)
+        warm.cut(len(prompt))
+        turn = prompt + [20, 21, 1, 2, 3, 4]
+        warm.sync(turn, [], 4, 1024)
+        fresh = built(turn)
+        self.assertEqual(fresh.plan(fresh.need(4, 36), 3), (3, True, [5, 6, 7]))
+        self.assertEqual(warm.plan(warm.need(4, 36), 3), (0, False, []))  # (a match of 16 tokens asked for)
+        warm.lvl = 0
+        self.assertEqual(state(warm), state(fresh))
+        src = (ROOT / "engine.cu").read_text(encoding="utf-8")
+        i = src.index("\nint MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact,\n")
+        body = src[i:src.index("\n}\n", i)]
+        fed, lvl, end = (body.find(s) for s in ("p_->launch(MODE_PREFILL,", "\n    p_->cix.lvl = 0;", "\n    seq.push_back(c.out[0]);"))
+        self.assertTrue(0 < fed < lvl < end, "MKEngine::prefill does not reset the lookup backoff after its last launch")
+        self.assertEqual(len(re.findall(r"\blvl\s*=[^=]", src)), 1)
 
     def test_the_oracle_follows_the_sequence_it_is_a_prefix_of(self) -> None:
         seqs = R.oracle_load("1 2 3 4 5 6 7 8 9\n1 2 3 7 7 7\r\n\n4,4,4,4,4,4,4,4,4,4,4,4\n", 100)
