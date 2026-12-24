@@ -14,7 +14,7 @@ import mk_limits
 from mk_chat import MEDIA_MARKER, TEMPLATE_KWARGS, check_params, normalize_messages, request_marker, soft_switch
 from mk_engine import TOKENIZE_IDS
 from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
-from mk_log import CON, secs
+from mk_log import CON, Notes, secs
 from mk_media import VideoBytes
 from mk_slots import common_prefix
 from mk_template import LiteralTemplate, Prompt, joined_system, joins_system
@@ -141,7 +141,7 @@ class PromptMixin:
                                               "turns its thinking off / on (chat_template_kwargs and reasoning_effort "
                                               "none win)")
                 kw["enable_thinking"] = soft
-        media, notes = [] if self.vision else None, []
+        media, notes = [] if self.vision else None, Notes()
         marker = request_marker() if self.vision else MEDIA_MARKER
         msgs = normalize_messages(body.get("messages") or [], media, notes, marker)
         if "<|channel|>" not in (getattr(self, "template_src", None) or ""):  # (llama-server's mapping: a template

@@ -1143,6 +1143,32 @@ class RequestLimitTests(_GateCase):
         for path, body in (("/tokenize", {"content": "hi"}), ("/detokenize", {"tokens": [104]})):
             self.assertEqual(self.ask(http_, "POST", path, [("Content-Type", "application/json")], json.dumps(body).encode())[0], 200)
 
+    def test_a_conversion_keeps_one_note_for_each_kind_of_block(self) -> None:
+        """a body of skipped blocks: one note a kind, not one a block (243 bytes for 3 bytes of body)"""
+        srv = base._chat_server(self.mk, base._ScriptEngine(["ok"]))
+        h = object.__new__(self.mk.make_handler(srv))
+        n = 50_000
+        bodies = (("_anthropic_chat", {"max_tokens": 5, "messages": [{"role": "user", "content": [{}] * n + [{"type": "x"}] * n + [
+                       {"type": "text", "text": "hi"}]}]}, ["block type None", "block type 'x'"]),
+                  ("_responses_chat", {"input": [{"type": "y"}] * n + [{"type": "message", "role": "user", "content": "hi"}]},
+                   ["input item type 'y'"]))
+        for name, body, words in bodies:
+            lines = []
+            with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+                tracemalloc.start()
+                try:
+                    getattr(h, name)(body)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+            self.assertEqual([sum(w in ln for ln in lines) for w in words], [1] * len(words), lines)  # (each kind's line)
+            self.assertLess(peak, 2 << 20, name)
+        # as many kinds as warn_once keeps, each by the start of its key it keeps
+        notes = self.mk.Notes()
+        for i in range(1000):
+            notes.append((f"k{i % 500}" + "z" * 200, f"m{i}"))
+        self.assertEqual([(len(k), m) for k, m in notes][:2] + [len(list(notes))], [(128, "m0"), (128, "m1"), self.mk.WARN_KEYS])
+
     def test_tokenize_holds_one_list_of_ids(self) -> None:
         srv = base._chat_server(self.mk, base._ScriptEngine(["ok"]))
         H = self.mk.make_handler(srv)

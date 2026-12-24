@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 
+from mk_limits import WARN_KEY_LEN, WARN_KEYS
 
 # control characters in a log line (a request's path or fields reach the console): shown escaped, but for tab and newline
 LOG_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -112,6 +113,22 @@ def rlog(*a):
 def vlog(*a):
     if VERBOSE:
         log(*a)
+
+
+class Notes:
+    """what a request's conversion skipped or converted, as (key, message) notes for Server.warn_once: the first message of
+    each key, and no more keys than warn_once keeps (a body can hold millions of skipped blocks)"""
+
+    def __init__(self):
+        self.first = {}
+
+    def append(self, note):
+        key = note[0][:WARN_KEY_LEN]
+        if key not in self.first and len(self.first) < WARN_KEYS:
+            self.first[key] = note[1]
+
+    def __iter__(self):
+        return iter(self.first.items())
 
 
 def secs(s):

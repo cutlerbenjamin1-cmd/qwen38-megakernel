@@ -25,7 +25,7 @@ from mk_gate import (
     FIELD_LINE, NO_EMBED_HEADERS, BodyBudget, GatedHandler, RefusalLines, error_object, exposure_warning,
 )
 from mk_limits import LINGER_BYTES, LINGER_IDLE_S, LINGER_S
-from mk_log import CON, log, one_line, plural, rlog
+from mk_log import CON, Notes, log, one_line, plural, rlog
 from mk_responses import (
     RESP_KEEPALIVE_S, response_object, responses_call, responses_message, responses_reasoning, responses_to_chat,
     responses_usage,
@@ -573,7 +573,7 @@ def make_handler(srv):
         # ---- Anthropic Messages ----
         def _anthropic_chat(self, body):
             """anthropic_to_chat; what it skipped or converted is a one-time console warning per kind"""
-            notes = []
+            notes = Notes()
             if getattr(srv, "mid_system", None) is None:  # (the template's answer, once)
                 srv.mid_system = takes_mid_system(srv.template)
             chat = anthropic_to_chat(body, notes, srv.mid_system)
@@ -768,7 +768,7 @@ def make_handler(srv):
         # ---- OpenAI Responses ----
         def _responses_chat(self, body):
             """responses_to_chat; what it dropped or converted is a one-time console warning per kind"""
-            notes = []
+            notes = Notes()
             if getattr(srv, "mid_system", None) is None:  # (the template's answer, once)
                 srv.mid_system = takes_mid_system(srv.template)
             chat, info = responses_to_chat(body, notes, srv.mid_system, self._hold)
