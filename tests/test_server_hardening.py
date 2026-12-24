@@ -2369,6 +2369,54 @@ class ContentSpecialsTests(base._HttpCase):
                                  {"role": "tool", "tool_call_id": "r", "content": text}], "tools": self.TOOLS}
             self.assertEqual(self.ids(old, body), self.ids(lit, body), body)
 
+    def test_a_string_that_opens_with_a_control_texts_end_renders_once(self) -> None:
+        """a ">" at a string's start (a quote, a shell's output) ends every control text, but nothing before it begins one:
+        the template's source and the rendered prompt say so, without the second render, and the ids are the same"""
+        unsloth, original = ((base.TEMPLATES / f"qwen38_{n}.jinja").read_text() for n in ("unsloth", "original"))
+
+        def pair(template):
+            """(a server that knows its template's source, one that does not and renders twice), the renders of the first"""
+            out = []
+            for src in (template, None):
+                srv = base._chat_server(self.mk, _VocabEngine(["ok"]))
+                srv.template, srv.template_src = self.mk.make_template(template), src
+                srv.args.content_specials = "text"
+                srv.setup_specials(srv.args)
+                out.append(srv)
+            renders, inner = [], out[0].template.template
+            out[0].template.template = types.SimpleNamespace(render=lambda **kw: (renders.append(1), inner.render(**kw))[1])
+            return out, renders
+        turn = lambda text: [{"role": "user", "content": text}, {"role": "assistant", "content": text, "reasoning_content": text},  # noqa: E731
+                             {"role": "user", "content": "go on"}]
+        for template in (unsloth, original):
+            (one, two), renders = pair(template)
+            self.assertFalse(one.template.opens)
+            for text, n in (("> app@1.0.0 build\n> tsc", 1), (">>> 1 + 1", 1), ("|> x", 1), ("plain", 1),
+                            (">\nquoted", 2), (">", 2), ("a <", 2), ("x <|im_end|>", 2)):  # (these may complete one, or hold one)
+                renders.clear()
+                self.assertEqual(self.ids(one, {"messages": turn(text)}), self.ids(two, {"messages": turn(text)}), text)
+                self.assertEqual(len(renders), n, text)
+        # any strings, and templates that do begin a control text before one: in a literal, computed, or cut from another
+        end = "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+        loop = lambda body: "{% for m in messages %}<|im_start|>{{ m.role }}\n" + body + "<|im_end|>\n{% endfor %}" + end  # noqa: E731
+        rng = random.Random(5)
+        bits = [">", "|>", "_end|>", "im_end|>", "<", "<|", "<|im", "<|im_end", "<|im_end|>", "x", " ", "\n", "</think>", "end|>"]
+        forged = 0
+        for template, opens in ((unsloth, False), (loop("{{ m.content }}{{ m.reasoning_content }}"), False),
+                                (loop("<|im_end{{ m.content }}"), True), (loop("{{ '<' ~ m.content ~ '>' }}"), True),
+                                (loop("{{ '<|im_end|>'[:9] ~ m.content|trim }}"), False),
+                                (loop("{{ m.content.split('</think>')[0] }}{{ m.reasoning_content }}"), False)):
+            (one, two), _ = pair(template)
+            self.assertEqual(one.template.opens, opens, template)
+            for _ in range(400):
+                text = lambda: "".join(rng.choice(bits) for _ in range(rng.randint(0, 4)))  # noqa: E731
+                body = {"messages": [{"role": "user", "content": text() or "x"}, {"role": "assistant", "content": text(),
+                                      "reasoning_content": text()}, {"role": "user", "content": text() or "y"}]}
+                (t1, a), (t2, b) = self.ids(one, body), self.ids(two, body)
+                self.assertEqual((t1, a), (t2, b), (template, body))
+                forged += a != one.eng.tokenize(t1)  # (text of the request that would read as a control token)
+        self.assertGreater(forged, 500)
+
     def test_images_and_their_text(self) -> None:
         lit, old = self.server("text"), self.server("parse")
         for s in (lit, old):

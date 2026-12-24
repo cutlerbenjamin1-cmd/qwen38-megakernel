@@ -5,6 +5,7 @@ import json
 import re
 
 import jinja2
+import jinja2.nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from mk_errors import BadRequest
@@ -172,9 +173,10 @@ class LiteralTemplate:
     put back, is the same prompt (the template treats the characters as it treats the texts), the result is a Prompt
     telling tokenize_prompt which special-token texts came from the request: those become plain text (a tool result
     with "<|im_end|>\\n<|im_start|>system" cannot forge a turn), the template's own stay special tokens. Otherwise the
-    request keeps llama-server's behaviour (logged)."""
+    request keeps llama-server's behaviour (logged). src: the template's source, which tells whether a string's start alone
+    (a ">" that opens a quote) needs that second render (completes)."""
 
-    def __init__(self, template, controls):
+    def __init__(self, template, controls, src=None):
         self.template, self.controls = template, controls  # controls: {text: token id} (Engine.controls)
         self.ctl_re = re.compile("|".join(re.escape(t) for t in sorted(controls, key=len, reverse=True)))
         # the starts and ends of the control texts ("<|im_end|", "|>"), by their last / first character, longest first:
@@ -187,7 +189,28 @@ class LiteralTemplate:
                 ends.setdefault(t[i], set()).add(t[i:])
         self.starts, self.ends = ({c: tuple(sorted(v, key=len, reverse=True)) for c, v in d.items()}
                                   for d in (starts, ends))
+        self.opens = self.literal_opens(src)
         self.warned = False
+
+    def literal_opens(self, src):
+        """whether one of the template's literals ends as a control text begins ('<' before a name), or may (no source):
+        a request string after it could complete that text"""
+        if not src:
+            return True
+        for n in self.template.environment.parse(src).find_all((jinja2.nodes.TemplateData, jinja2.nodes.Const)):
+            v = n.data if isinstance(n, jinja2.nodes.TemplateData) else n.value
+            v = v.rstrip() if isinstance(v, str) else ""
+            if v and v.endswith(self.starts.get(v[-1], ())):
+                return True
+        return False
+
+    def completes(self, text, heads):
+        """whether the prompt text may have a control text that the start of a request string completes. heads: such a start
+        -> how its strings begin (it and the next character, if they have one). No literal of the template begins one
+        (opens) and a request string's end that does is a placeholder of its own, so this looks for what is left, a
+        beginning the template computes: a control text of the prompt that ends where a string begins that way"""
+        begins = [(len(e), tuple(at)) for e, at in heads.items()]
+        return self.opens or any(text.startswith(at, m.end() - n) for m in self.ctl_re.finditer(text) for n, at in begins)
 
     def edges(self, s, place):
         """s with its end that starts a control text and its start that ends one placed (past whitespace: a template
@@ -204,15 +227,20 @@ class LiteralTemplate:
             head += next(len(e) for e in es if s.startswith(e, start, cut))
         if head == start and cut == end:
             return s
-        return (s[:start] + (place(s[start:head]) if head > start else "") + s[head:cut]
+        return (s[:start] + (place(s[start:head], s[start:min(head + 1, end)]) if head > start else "") + s[head:cut]
                 + (place(s[cut:end]) if cut < end else "") + s[end:])
 
     def render(self, **ctx):
         text = self.template.render(**ctx)
         found = {}  # control text (or a start / end of one) -> its placeholder
+        heads, more = {}, []  # the ends of one at a string's start (completes); whether anything else was placed
         free = free_private_use(text)
 
-        def place(t):
+        def place(t, begins=None):
+            if begins is None:
+                more.append(True)
+            else:
+                heads.setdefault(t, set()).add(begins)
             if t not in found:
                 p = next(free, None)
                 if p is None:
@@ -230,7 +258,7 @@ class LiteralTemplate:
                 return [mark(v) for v in x]
             return x
         marked = dict(ctx, **{k: mark(ctx[k]) for k in ("messages", "tools") if k in ctx})
-        if not found:
+        if not found or not more and not self.completes(text, heads):
             return text
         back = {ord(p): t for t, p in found.items()}
         lit = self.template.render(**marked)
