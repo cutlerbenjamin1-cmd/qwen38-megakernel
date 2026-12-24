@@ -3,7 +3,8 @@ Impl members they use. A host failure after a launch (no memory for the sequence
 C API resets the sequence and a batched step fails every slot it ran on, the ones whose turn did not come too (engine_impl.h's
 after_launch and lanes_call, the ends of step_live and lanes_step). MKEngine::slot_begin refuses a prompt that does not fit, or
 bad sampling values, before anything of the slot changes. A launch without a finite logit clears the activations' scales,
-which a later batched pass reads for the rows that no slot owns (launch_failed). A slot call that fails on a device which
+which a later batched pass reads for the rows that no slot owns (launch_failed). An exception that leaves pf_run between a
+side stream's launch and its join puts stream 0 behind that stream (SideJoin). A slot call that fails on a device which
 refuses new calls too ends the process with code 4 (sticky_check)."""
 import ctypes
 import os
@@ -50,6 +51,14 @@ static cudaError_t cudaGetLastError() {
     last_err = 0;
     return e;
 }
+typedef int cudaStream_t, cudaEvent_t;
+static std::string calls; // (the event calls: "r<event>@<stream>", "w<event>@<stream>")
+static cudaError_t ev_call(char what, cudaEvent_t e, cudaStream_t s) {
+    calls += what + std::to_string(e) + "@" + std::to_string(s) + " ";
+    return last_err = dev_errs > 0 ? dev_errs--, 999 : cudaSuccess;
+}
+static cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) { return ev_call('r', e, s); }
+static cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned) { return ev_call('w', e, s); }
 static const char * cudaGetErrorString(cudaError_t) { return "unknown"; }
 static cudaError_t cudaMemset(void * p, int v, size_t n) { return memset(p, v, n), cudaSuccess; }
 #define CK(x) do { if ((x) != 0) throw MKCudaError("a failed call"); } while (0)
@@ -94,6 +103,9 @@ struct MKEngine {
         void lane_dead(int k, const std::string & why);
         void launch_failed();
         void sticky_check();
+        cudaStream_t pf_s2 = 0, pf_s3 = 0;
+        cudaEvent_t pf_e1 = 11, pf_e2 = 12;
+@SIDE@;
 @CALL@
 @AFTER@
         // the end of step_live (a launch of T rows that asked for nd drafts has run) and of lanes_step (lanes ks)
@@ -180,6 +192,17 @@ EXPORT int mkt_call(int cuda, int errs, int stream_busy) { // a slot call that t
         });
     });
 }
+// pf_run's guard over a call that returns (fail 0) or throws, on a device whose next errs calls fail
+EXPORT int mkt_side(int s2, int s3, int fail, int errs) {
+    I = MKEngine::Impl{};
+    I.pf_s2 = s2, I.pf_s3 = s3, dev_errs = errs, last_err = 0;
+    calls.clear();
+    return run([&] {
+        MKEngine::Impl::SideJoin side_join{I};
+        if (fail) throw std::bad_alloc();
+    });
+}
+EXPORT const char * mkt_calls() { return calls.c_str(); }
 EXPORT int mkt_queries() { return queries; }
 EXPORT int mkt_last_err() { return last_err; }
 EXPORT int mkt_begin(int slot, int n, float temp, int top_k) {
@@ -243,6 +266,7 @@ def _after(path, func):
 def _tu():
     cuts = {
         "@CALL@": _cut("engine_impl.h", "    template <class F> void lanes_call("),
+        "@SIDE@": _cut("engine_impl.h", "    struct SideJoin {"),
         "@AFTER@": _cut("engine_impl.h", "    template <class F> static void after_launch("),
         "@SOLO@": _after("engine.cu", "int MKEngine::Impl::step_live("),
         "@BATCH@": _after("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step("),
@@ -279,6 +303,7 @@ class StepErrors(unittest.TestCase):
         cls.L = ctypes.CDLL(str(lib))
         cls.addClassCleanup(unload, cls.L)
         cls.L.mkt_msg.restype = ctypes.c_char_p
+        cls.L.mkt_calls.restype = ctypes.c_char_p
         cls.L.mkt_begin.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int]
 
     def lane(self, k):
@@ -327,6 +352,21 @@ class StepErrors(unittest.TestCase):
         # (MK_POISON fills every buffer with NaNs but those whose zeros are their initial value)
         self.assertRegex(_src("loader.cu"), r"(?m)^ *hb\.qo = qbuf\(U_VD, DA_INIT0\);")
         self.assertRegex(_src("loader.cu"), r"(?m)^ *q\.meta = dalloc<uint2>\(\(size_t\) RMAX \* U, meta_fill\);")
+
+    # ---- pf_run's side streams ----
+    def test_an_exception_joins_the_prefills_side_streams(self):
+        for s2, s3, want in ((2, 3, "r11@2 w11@0 r12@3 w12@0 "), (2, 0, "r11@2 w11@0 "), (0, 0, "")):
+            self.assertEqual(self.L.mkt_side(s2, s3, 1, 0), BAD_ALLOC)
+            self.assertEqual(self.L.mkt_calls().decode(), want)
+            self.assertEqual(self.L.mkt_side(s2, s3, 0, 0), 0)  # (a prefill that ends has joined them)
+            self.assertEqual(self.L.mkt_calls().decode(), "")
+        self.assertEqual(self.L.mkt_side(2, 3, 1, 1000), BAD_ALLOC)  # (the first failure is the one that is reported)
+        self.assertEqual(self.L.mkt_last_err(), 0)
+
+    def test_the_guard_covers_every_side_launch(self):
+        run = _cut("prefill_host.cu", "void MKEngine::Impl::pf_run(")
+        self.assertEqual(run.count("\n    SideJoin side_join{*this};\n"), 1)
+        self.assertLess(run.index("SideJoin side_join"), run.index("pf_s2"))
 
     # ---- sticky_check ----
     def test_a_device_that_refuses_every_call_ends_the_process(self):

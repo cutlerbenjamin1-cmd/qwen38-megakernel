@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <exception>
 #include "env_num.h"
 #include "mk_shared.cuh"
 #include "mk_launch.h"
@@ -835,6 +836,20 @@ struct MKEngine::Impl {
     bool k8_ab = false;
     cudaStream_t pf_s2 = nullptr;
     cudaEvent_t pf_e0 = nullptr, pf_e1 = nullptr;
+    // pf_run's guard: an exception between a side stream's launch and its join leaves that stream's kernels running, and
+    // nothing later waits for them (reset, the next prefill, which writes the same scratch). It makes up the join: stream 0
+    // goes on behind them. (No host wait; an error of its own calls is dropped, the exception tells what failed)
+    struct SideJoin {
+        Impl & p;
+        const int n0 = std::uncaught_exceptions();
+        ~SideJoin() {
+            if (std::uncaught_exceptions() <= n0) return;
+            const std::pair<cudaStream_t, cudaEvent_t> side[] = {{p.pf_s2, p.pf_e1}, {p.pf_s3, p.pf_e2}};
+            for (const auto & q : side)
+                if (q.first && (cudaEventRecord(q.second, q.first) != cudaSuccess || cudaStreamWaitEvent(0, q.second, 0) != cudaSuccess))
+                    cudaGetLastError();
+        }
+    };
     // pk_norm_quant1 / pk_dn_prep_t over the chunk's T rows
     void pf_norm_quant(const float * src, const float * w, int T);
     void pf_dn_prep(int T, int n, int dl, const LayerW & W);

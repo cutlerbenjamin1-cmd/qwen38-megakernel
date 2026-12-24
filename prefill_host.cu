@@ -526,6 +526,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
     auto gap_mark = [&](int c, int k) {
         if (pf_gaps) CK(cudaEventRecord(pf_gev[4 * c + k], 0));
     };
+    SideJoin side_join{*this};
     std::vector<int> eix(erow ? (size_t) 2 * cap : 0); // (a chunk's image rows in emb_host's ring: emb_stage, a half per parity)
     for (int c0 = 0; c0 < N; c0 += cap) {
         // MKEngine::cancel: stop at this chunk boundary (a host flag, no device sync; the chunks already enqueued finish
