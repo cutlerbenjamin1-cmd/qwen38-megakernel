@@ -406,8 +406,12 @@ void MKEngine::Impl::emb_reserve() {
 }
 
 void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only) {
+    if (score == 2 && T > MAXT_PF) // (the wide passes have no full lm_head: they would leave no logits and no error)
+        throw std::runtime_error("a launch with logits takes at most " + std::to_string(MAXT_PF) + " rows, not " + std::to_string(T));
     // the rows this launch writes, from hctl.n: the verify rows with a padded pass's padding rows (T 6 / 7 run MAXT rows,
-    // T > MAXT run MAXD), and the MTP's rows past the verify rows (its draft rows; catch-up only: the bonus position's)
+    // T > MAXT run MAXD), and the MTP's rows past the verify rows (its draft rows; catch-up only: the bonus position's).
+    // Nothing the kernel stores may lie at or past `wrote`: a side request saves, and a park or unpark copies, only the
+    // rows noted here, so a kernel that writes further needs a larger one
     const int rows = T > MAXT ? MAXD : T > 5 ? MAXT : T, wrote = hctl.n + std::max(rows, T + (mtp_only ? 1 : ndraft));
     sw_need(wrote); // (side request: the kept sequence's rows there go to the host store first)
     kv_note(std::min(hctl.n, hctl.mtp_valid), wrote); // (park copies; the MTP catch-up rows start at mtp_valid)
