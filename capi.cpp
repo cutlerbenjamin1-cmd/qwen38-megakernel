@@ -17,10 +17,12 @@
 #include <cuda_runtime.h>
 #include "host_pin.h" // (the pinned host allocations: cudaHostAlloc / cudaFreeHost, counted)
 
+#include "compat_win32.h" // (mk_win_sleep_us)
 #include "env_num.h"
 #include "llama.h"
 #include "qwen38_mk.h"
 #include "qwen38_mk_c.h"
+#include "watchdog.h"
 
 // the build's commit and engine flags for mk_build_info: written by the build into its output directory (Makefile:
 // build/, build.ps1: build_win\), which it puts on the include path of this file
@@ -110,8 +112,9 @@ class Warmer {
     using Clock = std::chrono::steady_clock;
 
   public:
-    // (a window over 1e9 s, inf included, is 1e9 s: about 31 years, which steady_clock's nanoseconds hold)
-    Warmer(double seconds, const WarmLoad & load) : seconds_(std::min(seconds, 1e9)), load_(load) {}
+    // (a window over 1e9 s, inf included, is 1e9 s: about 31 years, which steady_clock's nanoseconds hold). limit: the
+    // engine's watchdog for long waits (mkwd::limit_long; 0: none)
+    Warmer(double seconds, const WarmLoad & load, double limit) : seconds_(std::min(seconds, 1e9)), load_(load), limit_(limit) {}
     ~Warmer() {
         {
             std::lock_guard<std::mutex> lk(m_);
@@ -142,7 +145,8 @@ class Warmer {
         cv_.notify_all();
     }
 
-    // stops the load; returns once no warm kernel runs (the wait in microseconds)
+    // stops the load; returns once no warm kernel runs (the wait in microseconds). Every GPU call of the C API comes through
+    // here first, so a device that does not finish the kernel ends the process here (wait_kernel), not in the engine's waits
     double pause() {
         std::unique_lock<std::mutex> lk(m_);
         armed_ = false;
@@ -150,17 +154,44 @@ class Warmer {
         *stop_h_ = 1;
         const cudaEvent_t ev = ev_;
         lk.unlock();
-        // spin on the event (the warm thread itself waits with a blocking sync): no OS wake-up latency here. A query
+        // spin on the event (the warm thread itself sleeps between its polls): no OS wake-up latency here. A query
         // that finds the kernel running is not an engine error: clear it, unless an error was already pending.
         const auto t0 = Clock::now();
         const cudaError_t before = cudaPeekAtLastError();
-        while (cudaEventQuery(ev) == cudaErrorNotReady) {
-        }
+        wait_kernel(ev, 0.25, 0.0);
         if (before == cudaSuccess) cudaGetLastError();
         return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
     }
 
   private:
+    // Polls until the warm kernel recorded in ev has ended. After limit_ seconds the device or its driver is stuck (a
+    // kernel takes on_ms at most): the watchdog's message and exit code 3, as Impl::wait_event. Past the first spin_s
+    // seconds it sleeps between polls: 0.2 ms, or half of what is left of the kernel's ms (at most 5 ms)
+    void wait_kernel(cudaEvent_t ev, double spin_s, double ms) {
+        mkwd::WaitClock wc(limit_);
+        for (;;) {
+            const bool over = limit_ > 0.0 && wc.over(); // (before the query, as Impl::wait_event)
+            if (cudaEventQuery(ev) != cudaErrorNotReady) return;
+            if (over) {
+                fprintf(stderr,
+                        "[mk] watchdog: the GPU did not finish a keep-warm kernel within %g s. The device or its driver is stuck: "
+                        "exiting with code 3.\n",
+                        limit_);
+                fflush(stdout);
+                fflush(stderr);
+                std::_Exit(3);
+            }
+            const double s = wc.poll();
+            if (limit_ <= 0.0 || s <= spin_s) continue;
+            const unsigned us = (unsigned) (1000.0 * std::max(0.2, std::min(5.0, (ms - 1000.0 * s) / 2.0)));
+#ifdef _WIN32
+            mk_win_sleep_us(us);
+#else
+            std::this_thread::sleep_for(std::chrono::microseconds(us));
+#endif
+        }
+    }
+
     // CUDA resources and the thread, on the first arm (under m_); on a failure the warmer stays off
     bool start() {
         const cudaError_t before = cudaPeekAtLastError();
@@ -202,9 +233,9 @@ class Warmer {
                 armed_ = false;
                 continue;
             }
-            const double left = std::chrono::duration<double, std::milli>(until_ - now).count();
+            const double left = std::chrono::duration<double, std::milli>(until_ - now).count(), ms = std::min(load_.on_ms, left);
             *stop_h_ = 0;
-            int e = MKEngine::warm_launch(st_, stop_d_, std::min(load_.on_ms, left), load_.blocks, load_.threads, load_.spin);
+            int e = MKEngine::warm_launch(st_, stop_d_, ms, load_.blocks, load_.threads, load_.spin);
             if (e == 0) e = (int) cudaEventRecord(ev_, st_);
             if (e != 0) {
                 fprintf(stderr, "[mk] keep-warm: off (%s)\n", cudaGetErrorString((cudaError_t) e));
@@ -214,7 +245,12 @@ class Warmer {
             }
             inflight_ = true; // (launched and recorded under m_: pause() either sees this or stops the next launch)
             lk.unlock();
-            cudaEventSynchronize(ev_);
+            if (limit_ > 0.0) {
+                wait_kernel(ev_, 0.0, ms);
+                if (cudaPeekAtLastError() == cudaErrorNotReady) cudaGetLastError(); // (a poll's: the next launch reports its own)
+            } else {
+                cudaEventSynchronize(ev_);
+            }
             lk.lock();
             inflight_ = false;
             if (load_.off_ms > 0.0)
@@ -224,6 +260,7 @@ class Warmer {
 
     const double seconds_;
     const WarmLoad load_;
+    const double limit_;
     std::mutex m_;
     std::condition_variable cv_;
     std::thread th_;
@@ -361,7 +398,7 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
             fprintf(stderr, "[mk] keep-warm: MK_KEEP_WARM_LOAD '%s' ignored (blocks,threads,on_ms,off_ms,spin)\n",
                     getenv("MK_KEEP_WARM_LOAD"));
         if (sec > 0.0) {
-            h->warm = new Warmer(sec, load);
+            h->warm = new Warmer(sec, load, mkwd::limit_long(mkwd::limit_env())); // (the engine's wd_long)
             if (mk_verbose())
                 fprintf(stderr, "[mk] keep-warm: %g s after each request (MK_KEEP_WARM_S; 0 = off), %d x %d threads, %g ms on / %g ms off%s\n",
                         h->warm->seconds(), load.blocks, load.threads, load.on_ms, load.off_ms, load.spin ? ", spinning" : "");

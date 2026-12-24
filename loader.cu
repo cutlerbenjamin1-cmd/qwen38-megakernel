@@ -896,10 +896,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (nsm < prop.multiProcessorCount)
         fprintf(stderr, "[mk] %d SMs: the persistent kernel runs %d blocks (MK_MAX_GRID)\n", prop.multiProcessorCount, nsm);
     CK(cudaEventCreateWithFlags(&wd_ev, cudaEventDisableTiming));
-    // (finite: with NaN a wait would never time out, or never sleep)
-    wd_limit = mkenv::env_num("MK_WATCHDOG", wd_limit, "seconds (0: plain waits)");
+    wd_limit = mkwd::limit_env();
+    // (finite, as MK_WATCHDOG: with NaN a wait would never sleep)
     wd_spin_s = mkenv::env_num("MK_WATCHDOG_SPIN", wd_spin_s, "seconds (0: the waits sleep from the start)");
-    upl.wd_s = wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; // (the weight upload: as the prefill chunks)
+    upl.wd_s = wd_long(); // (the weight upload: as the prefill chunks)
     if (const char * f = getenv("MK_FAULT")) {
         const std::string s = f;
         const size_t c = s.find(':');

@@ -8,6 +8,7 @@
 #include "mk_launch.h"
 #include "host_pin.h" // (every pinned host allocation: mk_host_alloc / mk_host_free)
 #include "copy_index.h"
+#include "watchdog.h" // (before loader.cuh, which uses it inside namespace mk)
 
 using namespace mk;
 
@@ -352,15 +353,16 @@ struct MKEngine::Impl {
     // checkpoint, park and side request copies get at least 120 s, wd_long(); 0 = the runtime's plain blocking waits).
     // The CUDA runtime's own waits never time out: after a GPU / driver fault the WSL2 guest is not told about (nvlddmkm
     // event 153 on the Windows side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
-    // The watchdog turns that into a message and exit code 3. The first wd_spin_s of a wait spin (a decode launch
+    // The watchdog turns that into a message and exit code 3. Its seconds are those the wait polled for (mkwd::WaitClock):
+    // time this process was stopped or the PC slept does not count. The first wd_spin_s of a wait spin (a decode launch
     // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls. Teardown, the test and debug
     // helpers, MK_KV_EMU builds, the state-file warm-up (MK_STATE_WARM_MS long) and the short synchronous copies of
     // control words and ids use the runtime's blocking waits.
     cudaEvent_t wd_ev = nullptr;
-    double wd_limit = 60.0, wd_spin_s = 0.25;
+    double wd_limit = mkwd::LIMIT, wd_spin_s = 0.25;
     int wd_T = 0, wd_mode = -1;
     // the limit of the waits for work that may take longer than a decode launch: MK_WATCHDOG, at least 120 s (0: none)
-    double wd_long() const { return wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; }
+    double wd_long() const { return mkwd::limit_long(wd_limit); }
     void wait_device(const char * what, double limit);
     // the same deadline for an event recorded elsewhere (the checkpoint copy stream)
     void wait_event(cudaEvent_t ev, const char * what, double limit);

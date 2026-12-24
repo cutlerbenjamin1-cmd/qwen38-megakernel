@@ -204,13 +204,13 @@ void MKEngine::Impl::wait_event(cudaEvent_t ev, const char * what, double limit)
         CK(cudaEventSynchronize(ev));
         return;
     }
-    const auto t0 = std::chrono::steady_clock::now();
+    mkwd::WaitClock wc(limit);
     for (;;) {
+        const bool over = wc.over(); // (before the query: one made earlier may be older than a stop of this process)
         const cudaError_t e = cudaEventQuery(ev);
         if (e == cudaSuccess) return;
         if (e != cudaErrorNotReady) mk_cuda_fail(e, (std::string("(the GPU work of ") + what + ")").c_str(), __FILE__, __LINE__);
-        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (el > limit) {
+        if (over) {
             const cudaError_t le = cudaPeekAtLastError();
             fprintf(stderr,
                     "[mk] watchdog: the GPU did not finish %s within %g s (mode %d, T %d, position %d, committed %d, "
@@ -220,6 +220,7 @@ void MKEngine::Impl::wait_event(cudaEvent_t ev, const char * what, double limit)
             fflush(stderr);
             _exit(3);
         }
+        const double el = wc.poll();
 #ifdef _WIN32
         // (sleep_for(100 us) is Sleep(1) there: until the next timer tick, 15.6 ms unless the timer resolution was raised)
         if (el > wd_spin_s) mk_win_sleep_us(el > 2.0 ? 2000 : 100);
