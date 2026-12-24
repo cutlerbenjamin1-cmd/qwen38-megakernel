@@ -281,10 +281,11 @@ release packages ship it. `capi.cpp` includes it, so a definition that differs f
 and `tests/test_engine_capi.py` checks the ctypes declarations of the server, `scripts/capi_checks.py` and
 `bench/slots_bench.py` against it.
 
-- **Version:** `mk_api_version()` returns the header's `QWEN38_MK_API_VERSION` (1). It changes when an export changes
-  its signature or meaning or is removed; a new export leaves it as it is, and a caller looks the new name up (the
-  server with `hasattr`). The server refuses a library of another version before the model loads; a library older than
-  `mk_api_version` is served with what its exports offer.
+- **Version:** `mk_api_version()` returns the header's `QWEN38_MK_API_VERSION` (1). It changes when a caller written for
+  the old version would break: an export with another signature, a removed one, or a changed meaning that caller relies
+  on. A new export leaves it as it is, and a caller looks the new name up (the server with `hasattr`). The server refuses
+  a library of another version before the model loads; a library older than `mk_api_version` is served with what its
+  exports offer.
 - **Counters:** `mk_stats2` gives the engine's decode counters as 64-bit integers (`mk_stats`' `long` is 32 bits on
   Windows), among them the lookup cycles with their drafts and the cycles that took the 16-row deep pass, and the
   page-locked host memory the process holds through the library: the token table, the checkpoint pool,

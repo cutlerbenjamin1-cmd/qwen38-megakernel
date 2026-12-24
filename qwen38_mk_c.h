@@ -2,10 +2,11 @@
  * behind an opaque handle, for C callers and ctypes (server/mk_engine.py). Every export is declared here with its exact
  * signature; capi.cpp includes this header, so a definition that differs from its declaration does not compile.
  *
- * Version: mk_api_version() returns QWEN38_MK_API_VERSION of the header the library was built with. It changes when an
- * export changes its signature or meaning or is removed; a new export leaves it as it is (a caller looks a newer name
- * up, e.g. with dlsym / GetProcAddress, as mk_engine.py does with hasattr). The server refuses a library of another
- * version; a library without mk_api_version (older than it) is served with what its exports offer.
+ * Version: mk_api_version() returns QWEN38_MK_API_VERSION of the header the library was built with. It changes when a
+ * caller written for the old version would break: an export with another signature, a removed one, or a changed meaning
+ * that caller relies on. A new export leaves it as it is (a caller looks a newer name up, e.g. with dlsym /
+ * GetProcAddress, as mk_engine.py does with hasattr). The server refuses a library of another version; a library without
+ * mk_api_version (older than it) is served with what its exports offer.
  *
  * Device: the engine is built on the CUDA device current in the thread that calls mk_new (device 0 unless the caller set
  * another). No later call selects a device: each runs on its calling thread's current device, so every call (mk_keep_warm
