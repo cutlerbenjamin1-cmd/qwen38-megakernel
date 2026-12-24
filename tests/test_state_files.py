@@ -1,9 +1,10 @@
 """State files and the MK_* environment records, without a GPU.
 - The secret rule of the four places that record the MK_* environment: state_files.cu's secret_name (the state-file key,
   cut out of the source into a small library: a C++ compiler on PATH), scripts/gate.sh's MANIFEST env loop (bash), and
-  recorded_env of scripts/exactness.py and scripts/l2_sweep.py. A variable with KEY, TOKEN, SECRET, PASS or PASSWORD as
-  one of the _-separated words of its name is never recorded, every other MK_* variable is, and no variable the engine
-  reads has such a name (the state-file key keeps every setting that can change a prefill).
+  recorded_env of scripts/exactness.py and scripts/l2_sweep.py. A variable with KEY, TOKEN, SECRET, PASS, PASSWORD, APIKEY,
+  PASSWD, PWD, AUTH, CREDENTIAL or CREDENTIALS as one of the _-separated words of its name is never recorded, every
+  other MK_* variable is, and no variable the engine reads has such a name (the state-file key keeps every setting that
+  can change a prefill).
 - state_files.cu's st_save / st_load, cut out of the source with memcpy for the CUDA copies (POSIX): a saved file restores
   every region byte for byte; a flipped byte or a zeroed piece of the payload fails its checksum before anything reaches
   the "device"; a short file or another key is a miss; files are the owner's (0600, a new directory 0700); a stale temp
@@ -28,7 +29,9 @@ ROOT = Path(__file__).resolve().parent.parent
 # name -> is it a secret's
 NAMES = {"MK_API_KEY": True, "MK_CLIENT_KEY": True, "MK_HF_TOKEN": True, "MK_DB_PASSWORD": True, "MK_PASS": True,
          "MK_Db_Secret": True, "MK_KEY": True, "MK_IMAGE_MAX_TOKENS": False, "MK_VIDEO_MAX_TOKENS": False,
-         "MK_KEEP_WARM_S": False, "MK_MONKEY": False, "MK_KEYS": False, "MK_KV": False, "MK_PF_CAP": False}
+         "MK_KEEP_WARM_S": False, "MK_MONKEY": False, "MK_KEYS": False, "MK_KV": False, "MK_PF_CAP": False,
+         "MK_APIKEY": True, "MK_DB_PASSWD": True, "MK_PWD": True, "MK_AUTH": True, "MK_CREDENTIAL": True,
+         "MK_CREDENTIALS": True, "MK_AUTHOR": False}
 
 
 def _script(name):
