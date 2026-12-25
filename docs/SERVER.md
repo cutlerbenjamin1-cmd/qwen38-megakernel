@@ -1082,8 +1082,8 @@ warm until the prefill's first launch. `MK_KEEP_WARM_LOAD` changes the load (for
 ### The console
 
 Every server line on stderr is `[mk-server] HH:MM:SS ...`; the engine's own lines start with `[mk]`. At startup the
-console shows the port, the engine's load summary and KV cache, the host cache's limits and a last `ready` line (model,
-context or slots, drafts, exact reuse, vision; with `--agents`, text only and what is off); `-v` (`MK_VERBOSE=1`) adds
+console shows the port, the engine's load summary and KV cache, the host cache's limits, the thinking cap and a last
+`ready` line (model, context or slots, drafts, exact reuse, vision, the free VRAM; with `--agents`, text only and what is off); `-v` (`MK_VERBOSE=1`) adds
 the load's details. A generation request is numbered (`#12`) and logs three lines, the same with `--agents`:
 
 - **request:** route, stream, the `model` field, prompt tokens, messages, tools, images / videos, thinking,
@@ -1106,6 +1106,20 @@ resetting an idle keep-alive connection is not logged. Written to a file or a pi
 Text from a request stays on its line: control characters show escaped (`\x1b`, and in a 4xx message, a path or a
 warning also `\x0a` for a line break and `\x09` for a tab), and a 4xx message or warning shows at most 2,000 of its
 characters, a path 200 (the client's error body has the whole message).
+
+#### Watching the card
+
+Two things make replies slow without any error: another program that keeps the GPU busy, and one that takes the VRAM
+beside the model. On Windows and WSL2 the driver then moves part of the engine's memory to system RAM, and decoding
+drops to a fraction of its speed for as long as that lasts. The console warns of both, once until it is over:
+
+- **Little free VRAM** (Windows, WSL2): under 256 MiB at the start or after a request. Close programs that use the card
+  (browsers, game launchers, games), or start with a smaller context.
+- **Slow replies:** two long replies in a row (100 engine cycles or more each) that took over 10% more time per engine
+  cycle than the card needs for their context and drafts. `MK_SLOW_PCT` sets the limit, 0 turns it off. The expected
+  times are measured ones of an RTX 3090 with the `UD-Q4_K_XL` file or a smaller one, `--kv q8` (with or without a preset)
+  and one conversation at a time: with another card or file, or with `--agents`, nothing is judged. `-v` logs each long
+  reply's time beside the expected one.
 
 #### The full-screen view
 

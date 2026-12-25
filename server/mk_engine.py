@@ -181,6 +181,12 @@ class Engine:
         if self.ck_pins:
             L.mk_ck_pin.restype, L.mk_ck_pin.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
             L.mk_ck_pinned.restype, L.mk_ck_pinned.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
+        # the GPU's free memory and name (libraries before them: unknown)
+        self._device = hasattr(L, "mk_device_mem") and hasattr(L, "mk_device_name")
+        if self._device:
+            llp = ctypes.POINTER(ctypes.c_longlong)
+            L.mk_device_mem.restype, L.mk_device_mem.argtypes = ctypes.c_int, [vp, llp, llp]
+            L.mk_device_name.restype, L.mk_device_name.argtypes = ctypes.c_int, [vp, cp, ctypes.c_int]
         # step ahead: a step launches the next cycle before it returns its tokens (libraries before it: the next call does)
         self.steps_ahead = hasattr(L, "mk_step_ahead") and hasattr(L, "mk_step_finish")
         if self.steps_ahead:
@@ -258,6 +264,21 @@ class Engine:
         """pinned_bytes in MiB (one decimal), or None"""
         b = self.pinned_bytes()
         return None if b is None else round(b / 2**20, 1)
+
+    def vram_free(self):
+        """the GPU's free memory in MiB, every program's use counted, or None (unknown)"""
+        if not self._device:
+            return None
+        v = ctypes.c_longlong()
+        return v.value >> 20 if self.L.mk_device_mem(self.h, ctypes.byref(v), None) == 0 else None
+
+    def gpu_name(self):
+        """the driver's name of the GPU, or None (unknown)"""
+        if not self._device:
+            return None
+        buf = ctypes.create_string_buffer(256)
+        n = self.L.mk_device_name(self.h, buf, 256)
+        return buf.raw[:min(n, 256)].decode(errors="replace") if n > 0 else None
 
     def _err(self, what):
         return RuntimeError(f"{what}: {self.L.mk_last_error().decode(errors='replace')}")

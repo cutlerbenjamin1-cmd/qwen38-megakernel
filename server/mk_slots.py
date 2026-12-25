@@ -241,8 +241,9 @@ class SlotScheduler:
     The engine's keep-warm load (MK_KEEP_WARM_S) is armed when the scheduler goes idle and stopped before its next GPU
     work (each slot call that runs GPU work stops it too: capi.cpp's gpu_engine)."""
 
-    def __init__(self, eng, n, ctx, asst=()):
+    def __init__(self, eng, n, ctx, asst=(), idle=lambda: None):
         self.eng, self.n, self.ctx = eng, n, ctx
+        self.idle = idle  # called when the last request is done, with the engine at rest
         self.asst = asst  # the tokens an assistant message starts with (Server.asst_marker)
         self.exact = bool(getattr(eng, "exact", False))
         self.mix = env_int("MK_PF_MIX", 256, 0)
@@ -462,6 +463,7 @@ class SlotScheduler:
                     break
                 if not self.warm:  # idle: the GPU's clocks stay up for MK_KEEP_WARM_S, as after a request one at a time
                     self.warm = True
+                    self.idle()
                     eng.keep_warm(True)
                 self.cv.wait()
             admit, now = [], self.clock()

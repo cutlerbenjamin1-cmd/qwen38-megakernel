@@ -1055,6 +1055,33 @@ long long mk_park_need(void * hp, int max_checkpoints) {
     return caught(-1LL, [&] { return (long long) static_cast<Handle *>(hp)->eng->park_need(max_checkpoints); });
 }
 
+// the GPU's memory as the driver reports it, every program's use counted: 0, or -1
+int mk_device_mem(void * hp, long long * free_bytes, long long * total_bytes) {
+    (void) hp;
+    return caught(-1, [&] {
+        size_t fr = 0, tot = 0;
+        const cudaError_t e = cudaMemGetInfo(&fr, &tot);
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        if (free_bytes) *free_bytes = (long long) fr;
+        if (total_bytes) *total_bytes = (long long) tot;
+        return 0;
+    });
+}
+// the GPU's name (cudaDeviceProp): its length, up to cap bytes copied (-1: error)
+int mk_device_name(void * hp, char * buf, int cap) {
+    (void) hp;
+    return caught(-1, [&] {
+        int dev = 0;
+        cudaDeviceProp prop;
+        cudaError_t e = cudaGetDevice(&dev);
+        if (e == cudaSuccess) e = cudaGetDeviceProperties(&prop, dev);
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        const int n = (int) strlen(prop.name);
+        if (buf && cap > 0) memcpy(buf, prop.name, std::min(n, cap));
+        return n;
+    });
+}
+
 // keep-warm (MK_KEEP_WARM_S): on 1 (re)starts the window now (the server: once ready and after every request), 0 stops
 // the load now. Returns the window in seconds (0: off, also when the load could not start or failed).
 double mk_keep_warm(void * hp, int on) {

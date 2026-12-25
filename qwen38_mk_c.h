@@ -205,6 +205,10 @@ int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * acc
 int mk_slot_sequence(void * hp, int slot, int * out, int cap);
 
 /* ---- keep-warm, statistics ---- */
+/* the memory of the calling thread's GPU as the driver reports it, every program's use counted: 0, or -1 */
+int mk_device_mem(void * hp, long long * free_bytes, long long * total_bytes);
+/* that GPU's name: its length, up to cap bytes copied (-1: error) */
+int mk_device_name(void * hp, char * buf, int cap);
 /* on 1: (re)starts the MK_KEEP_WARM_S window now; 0: stops the load. The window in seconds (0: off) */
 double mk_keep_warm(void * hp, int on);
 /* the engine's own sequence's decode cycles, drafted tokens and accepted drafts (long: 32 bits on Windows, mk_stats2) */

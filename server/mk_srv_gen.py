@@ -7,8 +7,9 @@ import mk_limits
 from mk_chat import OutputParser, StopMatcher, check_params, own_tags, stop_strings
 from mk_errors import BadRequest, ClientGone, ContextOverflow, PrefillCancelled
 from mk_limits import FLT_MAX, TOPK_MAX
-from mk_log import CON, log, one_line, plural, rlog, secs
+from mk_log import CON, log, one_line, plural, rlog, secs, vlog
 from mk_media import VideoBytes
+from mk_speed import VRAM_LOW, VRAM_OK, CycleClock, shares_vram
 from mk_think import THINK_CLOSE, ThinkCap, cap_for
 
 # prompt tokens below which the prompt line shows no rate: a few launches' latency (and with --agents the other slots'
@@ -135,7 +136,41 @@ class GenerateMixin:
                 self.eng.step_finish()
             except RuntimeError as e:  # (this reply is out; the next request would fail for it)
                 log(f"#{self.rid} the engine cycle past the reply's end failed: {e}: the next request prefills its prompt in full")
+        self.watch_speed()
+        self.watch_vram()
         self.eng.keep_warm()  # (MK_KEEP_WARM_S: the window restarts after every request)
+
+    def watch_speed(self):
+        """after a reply: the console's warning when it and the long one before it decoded slower than this card should"""
+        timed, self.timed = self.timed, None
+        ms = timed[0].ms() if timed is not None else None
+        if ms is None:
+            return
+        ctx, drafts = timed[1:]
+        want = self.speed.expected(ctx, drafts)
+        vlog(f"#{self.rid} {ms:.2f} ms per cycle at {ctx:,.0f} tok of context, {drafts:.2f} drafts: {want:.2f} expected")
+        if self.speed.judge(ms, ctx, drafts):
+            free = getattr(self.eng, "vram_free", lambda: None)()
+            left = f", {free:,} MiB of VRAM are free" if free is not None else ""
+            log(f"warning: #{self.rid} and the long reply before it decoded slowly: {ms:.1f} ms per engine cycle, {want:.1f} "
+                f"expected here ({100 * ms / want - 100:+.0f}%{left}). Another program uses the GPU, the card runs at a lower "
+                f"power limit or clock{', or its memory ran full and Windows moved part of the model to system RAM' if shares_vram() else ''}: "
+                f"close what else uses the card, and restart the server if it stays slow")
+
+    def watch_vram(self, free=None):
+        """the console's warning when little memory of the GPU is free (now, or free MiB), where another program can push the
+        engine's out: once, until there is room again"""
+        free = getattr(self.eng, "vram_free", lambda: None)() if free is None else free
+        self.vram_free = free
+        if free is None or not shares_vram():
+            return
+        if free < VRAM_LOW and not self.vram_told:
+            self.vram_told = True
+            log(f"warning: only {free:,} MiB of VRAM are free. When another program takes more, Windows moves part of the engine's "
+                f"memory to system RAM, and replies get many times slower without an error: close programs that use the card "
+                f"(browsers, launchers, games), or start the server with a smaller context")
+        elif free >= VRAM_OK:
+            self.vram_told = False
 
     def generate(self, body, emit, gone=lambda: False):
         """runs one chat completion; emit(kind, payload) is called with ('reasoning'|'content', text) deltas, and in a
@@ -265,6 +300,8 @@ class GenerateMixin:
         # value, up to its end). It writes from this thread, as emit does: between two events, never at once with one
         alive = getattr(self.on_progress, "alive", None)
         cut_told = False
+        # (a side request's cycles copy the kept sequence's rows; without keep-warm the card's clocks still come up)
+        clock = CycleClock(0 if self.warm_s else 100) if self.speed is not None and self.side is None else None
         while n_gen < max_new and not aborted:
             if think is not None and not cut_told and think.cut and n_gen + len(pending) > think.cut[0]:
                 cut_told = True
@@ -283,7 +320,10 @@ class GenerateMixin:
                 left = max_new - n_gen
                 if own_think is not None and own_think.open:
                     left = min(left, own_think.left())
+                t_step = time.perf_counter() if clock is not None else 0.0
                 pending = step(left)
+                if clock is not None:
+                    clock.add(t_step, time.perf_counter())
                 if not pending:  # (--agents: the client left during the cycle (None), or the slot's context is full)
                     aborted = pending is None
                     break
@@ -380,7 +420,9 @@ class GenerateMixin:
         dt = max(t2 - t1, 1e-9)
         # (one token is the prefill's: no decode rate)
         parts = [f"{n_gen:,} tok in {secs(dt)}" + (f" = {n_gen / dt:.1f} tok/s" if n_gen > 1 else "")]
-        _, drafted, accepted = spent()
+        cycles, drafted, accepted = spent()
+        if clock is not None and cycles:  # (judged in request_done, the reply out)
+            self.timed = clock, len(toks) + n_gen / 2, drafted / cycles
         if steps:  # (MTP: each engine cycle verifies the drafts and keeps the accepted ones plus one token)
             spec = f"{stepped / steps:.2f} tok/cycle"
             if drafted > 0:

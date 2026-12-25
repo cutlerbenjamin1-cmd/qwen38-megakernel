@@ -325,7 +325,8 @@ def main():
         log(f"video decoders: {args.video_codecs.replace(',', ', ')} (--video-codecs, instead of the default list)")
     if args.content_specials not in ("text", "parse"):  # (an MK_CONTENT_SPECIALS default is not checked by choices)
         ap.error(f"MK_CONTENT_SPECIALS: expected text or parse, not {args.content_specials!r}")
-    env_int("MK_STEP_AHEAD", 1, 0)  # (Server's: checked before the model loads)
+    for k in ("MK_STEP_AHEAD", "MK_SLOW_PCT"):  # (Server's: checked before the model loads)
+        env_int(k, 0, 0)
     try:
         args.think_cap = parse_cap(args.think_cap)
     except ValueError as e:
