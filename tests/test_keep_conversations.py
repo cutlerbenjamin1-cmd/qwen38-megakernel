@@ -373,6 +373,48 @@ class RestartTests(KeepCase):
         nxt = self.follow_up(edited, r)
         self.assertGreater(self.cached(self.chat(http3, nxt)), saves[1])
 
+    def test_no_checkpoint_of_the_history_before_an_edit_stays(self) -> None:
+        """saves at P1 < P2, an edit that resumes before P2 and writes past it, a save: a later prompt that shares the new history
+        to a point after P2 must not get the old state at P2"""
+        srv, http_ = self.server()
+        msgs, saves = self.user(self.LONG), []
+        for k in range(2):
+            msgs = self.follow_up(msgs, self.chat(http_, msgs), f"turn {k} " + "y" * 200)
+            self.save(srv)
+            saves.append(max(srv.eng.checkpoints()))
+        msgs[2]["content"] = "edited " + "z" * 900  # (the prompt after it resumes before P2)
+        self.assertLess(self.cached(self.chat(http_, msgs)), saves[1])
+        self.save(srv)
+        self.assertGreater(max(srv.eng.checkpoints()), saves[1])
+        self.assertEqual([c.pos for c in srv.live_kept.saved.cks], [saves[0], max(srv.eng.checkpoints())])
+        srv.keep.stop()
+        msgs[2]["content"] = "edited " + "z" * 800 + " and otherwise"
+        srv2, http2 = self.server()
+        self.assertEqual(self.cached(self.chat(http2, msgs)), saves[0])  # (KeepEngine checks the state it goes on from)
+
+    def test_rows_a_request_rewrites_while_their_file_is_written_do_not_count(self) -> None:
+        srv, http_ = self.server()
+        msgs = self.user(self.LONG)
+        msgs = self.follow_up(msgs, self.chat(http_, msgs), "one " * 60)
+        self.save(srv)
+        msgs = self.follow_up(msgs, self.chat(http_, msgs), "x")
+        hi, put, seen = srv.live_kept.hi, srv.keep.put_file, []
+
+        def put_file(path, data):
+            if not seen:
+                seen.append(path)
+                msgs[2]["content"] = "two " * 300  # (the same conversation, its history edited: rows from hi on are new ones)
+                seen.append(self.chat(http_, msgs))
+            return put(path, data)
+        srv.keep.put_file = put_file
+        self.save(srv)
+        self.assertEqual((len(seen), srv.live_kept.hi), (2, hi))
+        srv.keep.put_file = put
+        self.save(srv)
+        srv.keep.stop()
+        srv2, http2 = self.server()
+        self.assertGreater(self.cached(self.chat(http2, self.follow_up(msgs, seen[1]))), hi)
+
     def test_a_new_conversation_with_the_same_beginning_leaves_the_files_alone(self) -> None:
         system = {"role": "system", "content": "You are an agent. " * 20}
         srv, http_ = self.server()
@@ -802,6 +844,22 @@ class FolderTests(KeepCase):
         for cut in range(0, len(b), 7):
             with self.assertRaises(ValueError):
                 S.Saved.load(b[:cut])
+        for k in range(len(b)):  # (any one byte)
+            with self.assertRaises(ValueError):
+                S.Saved.load(b[:k] + bytes([b[k] ^ 4]) + b[k + 1:])
+
+    def test_only_the_files_of_the_manifest_that_was_matched_are_loaded(self) -> None:
+        """a save that completes between the match and the load, or during it, may delete what the older manifest names"""
+        self.saved_once()
+        srv, _ = self.server()
+        keep, conv = srv.keep, next(iter(srv.keep.convs.values()))
+        self.assertTrue(keep.claim(conv, conv.saved))
+        conv.writing = True
+        self.assertFalse(keep.claim(conv, conv.saved))
+        conv.writing = False
+        self.assertFalse(keep.claim(conv, self.mk.Saved.load(conv.saved.dump())))
+        keep.discard(conv)
+        self.assertFalse(keep.claim(conv, conv.saved))
 
     def test_agents_and_old_libraries_say_why_nothing_is_saved(self) -> None:
         srv, _ = self.server(types.SimpleNamespace(**{"store": False}))

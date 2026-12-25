@@ -193,17 +193,15 @@ class Conversation:
         self.path, self.saved, self.m, self.low = path, saved, threading.Lock(), NEVER
         self.next = 1 + max((int(f[1:7]) for f in saved.files()), default=0) if saved else 1
         self.left_at = None  # the position of a version that is not saved again (removed or refused for the folder's limit)
-        self.gen, self.writing = 0, False  # (restarts; a save's last files are being written)
+        self.writing = False  # (a save's last files are being written)
         self.restart()
 
     def restart(self, upto=NEVER):
-        """the conversation in memory is the saved one, to `upto`"""
+        """the conversation in memory is the saved one, to `upto` (a cut there: rows a save copied before are not added)"""
         s = self.saved
         with self.m:
-            self.gen += 1
             self.segs, self.cks = (list(s.segs), list(s.cks)) if s else ([], [])
         self.cut(upto)
-        self.low = NEVER
 
     @property
     def hi(self):
@@ -217,10 +215,10 @@ class Conversation:
             self.segs = [s._replace(upto=min(s.upto, start)) for s in self.segs if s.a < start]
             self.cks = [c for c in self.cks if c.pos <= start]
 
-    def add(self, seg, gen):
-        """False: a request wrote rows of it since they were copied (as of restart `gen`)"""
+    def add(self, seg):
+        """False: a request wrote rows of it since they were copied"""
         with self.m:
-            if self.low < seg.upto or self.gen != gen:
+            if self.low < seg.upto:
                 return False
             self.segs = self.segs + [seg]
             return True
@@ -614,10 +612,10 @@ class Keeper:
             with self.engine(epoch) as got:
                 if not got:
                     return False
-                conv.low, gen = NEVER, conv.gen
+                conv.low = NEVER
                 n = eng.keep_rows(job.pid, a, b, buf)
             name, n, d = self.write(conv, "r", memoryview(buf)[:n])
-            if not conv.add(Seg(name, a, b, b, n, d), gen):
+            if not conv.add(Seg(name, a, b, b, n, d)):
                 return False
         del buf
         buf = bytearray(self.ck_max)  # (its pages are touched here, not under the engine's lock)
