@@ -4,6 +4,10 @@
 #include "engine_impl.h"
 #include "load_checks.h"
 
+#ifdef _WIN32
+void mk_win_release_pages(const void * p, size_t n); // compat_win32.cpp (compat_win32.h is part of the kernel object)
+#endif
+
 namespace {
 
 // Q4_0 row (18 B blocks: fp16 d | 16 bytes, element j in the low nibble of byte j and element j + 16 in its high nibble,
@@ -834,7 +838,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     }
     // read-ahead of the tensor data from here on (loader.cuh Prefetch; MK_LOAD_IO threads, 0: off), 3 GiB ahead at most
     // (the model file without an MTP block it does not supply; a --mtp file: its MTP block only, a few threads)
-    if (const int nio = mkenv::env_int("MK_LOAD_IO", 8); nio > 0) {
+    if (const int nio = mkenv::env_int("MK_LOAD_IO", LOAD_IO); nio > 0) {
         if (has_mtp && !mtpf) pfx.reset(new Prefetch(file, nio, (size_t) 3 << 30));
         else pfx.reset(new Prefetch(file, nio, (size_t) 3 << 30, [](const std::string & n) { return !is_mtp_name(n); }));
         if (mtpf) pfx_mtp.reset(new Prefetch(*mtpf, std::max(1, nio / 4), (size_t) 3 << 30, is_mtp_name));
@@ -1307,8 +1311,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         mem_mark("RoPE table");
         hb.hm = dalloc<float>(D);
         hb.blk_best = dalloc<float2>((size_t) nsm * LM_RB * TOPK_MAX);
-        // lm_head<16, true>'s logit lines, line k * nwarps + warp for a warp's k-th row pair (~16 MB; builds with a 16-row head)
-        hb.lmscr = (MAXD > MAXT || RMAX > MAXT) ? dalloc<float>((size_t) (VOCAB / 2 + nsm * NW) * 32) : nullptr;
+        // lm_head<16, true>'s logit lines (lmscr_n), for the deep pass; slots_open allocates them for the batched passes
+        hb.lmscr = MAXD > MAXT ? dalloc<float>(lmscr_n()) : nullptr;
         hb.blk_lse = dalloc<float2>((size_t) NSEQ * nsm); // (a batched launch's draft heads: a row of nsm per lane slot)
         hb.dlog = dalloc<float2>((size_t) MAXD * (TOPK_MAX + 1));
         hb.dq = dalloc<float2>((size_t) MAXD * TOPK_MAX);
@@ -1685,6 +1689,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     pfx_mtp.reset();
     mtpf.reset();
     if (mkenv::env_int("MK_WDIGEST", 0) != 0) weights_digest();
+#ifdef _WIN32
+    // The load leaves the whole file in the process's working set, and nothing but a state file's identity reads it again
+    trim_th.t = std::thread([this] { mk_win_release_pages(file.base, file.size); });
+#endif
     vram_check("load end");
     if (mk_verbose()) {
         fprintf(stderr, "[mk] weights %.2f GB on device, %d SMs, ctx %d, n_draft %d\n", wbytes / 1e9, nsm, ctx, ndraft);

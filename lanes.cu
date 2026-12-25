@@ -185,6 +185,10 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
     // part way, outside the VRAM), go back to the device: an open reusing that remainder at once can fail with out of
     // memory, which the context then keeps reporting.
     pool_trim();
+    if (MAXD <= MAXT && hb.lmscr) { // (slots_open's; nothing reads it without slots)
+        hb.lmscr = nullptr;
+        mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr));
+    }
     cudaGetLastError();
 }
 
@@ -290,10 +294,13 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     }
 #endif
     wait_all("the work before the slots open", wd_long());
-    // the slots' device bytes at c positions each: the lanes, + the RoPE rows when the engine's table is too short
+    // lm_head<16, true>'s logit lines, when some number of busy slots can fill a pass of more than MAXT rows
+    bool scr = false;
+    for (int k = 2; k <= n; k++) scr |= par_wide && !hb.lmscr && k * lanes_tcap(k) > MAXT;
+    // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows when the engine's table is too short
     auto slots_need = [&](int c) {
         const size_t rope = c + KV_PAD > hb.ctx ? (size_t) (c + KV_PAD) * 32 * sizeof(float2) + 16 : 0;
-        return (size_t) n * lane_bytes(c) + rope;
+        return (size_t) n * lane_bytes(c) + rope + (scr ? lmscr_n() * sizeof(float) + 16 : 0);
     };
     if (lctx <= 0) {
         size_t free_b = 0, total_b = 0;
@@ -335,6 +342,10 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
                      n, lctx, need / 1e9, free_b / 1e9);
             throw std::runtime_error(msg);
         }
+    }
+    if (scr) { // (before the lanes copy hb)
+        hb.lmscr = dalloc<float>(lmscr_n());
+        CK(mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr)));
     }
     // RoPE rows for the lanes (plain positions; the engine's own table when it is long enough)
     float2 * rope = const_cast<float2 *>(hb.rope);

@@ -21,6 +21,16 @@ void * mk_win_mmap_ro(int fd, size_t len, long long off) {
 
 int mk_win_munmap(void * p) { return UnmapViewOfFile(p) ? 0 : -1; }
 
+// Takes the pages of [p, p + n) out of the process's working set; they stay in the system's file cache and the mapping
+// stays valid. VirtualUnlock on pages that are not locked fails with ERROR_NOT_LOCKED and does just that. In pieces: the
+// call holds the address space, and every other thread's allocation and page fault waits for it (5 ms per 16 MiB at most,
+// 1.6 s for a whole model file at once).
+void mk_win_release_pages(const void * p, size_t n) {
+    constexpr size_t PIECE = (size_t) 16 << 20;
+    char * b = const_cast<char *>(static_cast<const char *>(p));
+    for (size_t o = 0; o < n; o += PIECE) VirtualUnlock(b + o, n - o < PIECE ? n - o : PIECE);
+}
+
 bool mk_win_module_path(const void * addr, char * out, size_t cap) {
     HMODULE hm = nullptr;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
