@@ -964,6 +964,31 @@ struct MKEngine::Impl {
     // u64 checksum of the regions' bytes (verified before any reaches the device; written durably before the rename)
     void st_save(const std::string & path, const std::string & key, int hend);
     bool st_load(const std::string & path, const std::string & key, int hend);
+    // ---- a conversation's state in the caller's buffers (the C API's mk_keep_*; the server's saved conversations) ----
+    // What a prefill resumed at a checkpoint at P reads: the KV rows before P and the checkpoint. id 0: the engine's own
+    // sequence, else a parked entry. A buffer of rows a .. b - 1 is laid out as kv_pieces({{a, b, 0}}), a checkpoint's as
+    // its block, then its rings. The reads wait for stream 0 and that checkpoint's copies, not for the device: the
+    // keep-warm load goes on beside them. Static members that take the MKEngine: qwen38_mk.h, which would declare them as
+    // its members, is part of the kernels' build (state_files.cu's mkkeep hands them to capi.cpp).
+    static std::string keep_desc(MKEngine & e);
+    static int keep_rows(MKEngine & e, int id, int a, int b, char * buf, int cap);
+    static int keep_ck(MKEngine & e, int id, int pos, char * buf, int cap, int * mtp_valid);
+    static std::vector<int> keep_spans(MKEngine & e, int id);
+    // the way back, into an engine without a sequence: rows from 0 on in order (upto: the end of those taken from a buffer
+    // of rows a .. b - 1), then the tokens with the checkpoint after them, which leaves the engine as rewind_to(P) does
+    static void keep_put_rows(MKEngine & e, int a, int b, int upto, const char * buf, int n);
+    static void keep_put(MKEngine & e, const std::vector<int> & toks, const std::vector<int> & grids, int mtp_valid,
+                         const char * block, int n);
+    static const bool keep_set;
+    struct Parked;
+    Parked * keep_entry(int id); // (nullptr: the own sequence; throws for no such entry, and while a side request runs)
+    struct PinBuf {
+        char * p = nullptr;
+        size_t n = 0;
+        ~PinBuf() { mk_host_free(p); }
+    } keep_buf; // the copies' page-locked staging
+    char * keep_stage(size_t n); // (nullptr: no page-locked memory)
+    int keep_hi = 0;             // rows 0 .. keep_hi - 1 are in (keep_put_rows)
     // ---- conversation state in host memory (MKEngine::side_begin / park) ----
     // Host store: pinned host chunks of hs_chunk bytes (MK_STORE_CHUNK_MIB, default 32), allocated on first use and kept in
     // a free list (cudaHostAlloc runs at ~1 GB/s under WSL2, a first touch of pageable memory about as slow: a chunk is

@@ -158,6 +158,27 @@ int mk_park_drop(void * hp, int id);
 /* the bytes mk_park would take now (-1: error) */
 long long mk_park_need(void * hp, int max_checkpoints);
 
+/* ---- a conversation's state in the caller's buffers (the server's saved conversations) ----
+ * What a prefill resumed at a checkpoint at position P reads: the KV rows before P and that checkpoint. id 0 is the
+ * engine's own sequence, else a parked conversation. The calls that read leave the keep-warm load running. A side request
+ * refuses them all */
+/* what the bytes depend on besides the model, the library and the environment, as text (the GPU, the KV format, the
+ * sizes): its length, up to cap bytes copied (-1: error) */
+int mk_keep_desc(void * hp, char * buf, int cap);
+/* KV rows a .. b - 1 into buf: the bytes written ((b - a) x mk_kv_sizes' per_token), or -1 */
+int mk_keep_rows(void * hp, int id, int a, int b, char * buf, int cap);
+/* the checkpoint at pos (at most mk_kv_sizes' checkpoint bytes): the bytes written, or -1; *mtp_valid belongs to it */
+int mk_keep_ck(void * hp, int id, int pos, char * buf, int cap, int * mtp_valid);
+/* the images as (position, nx, ny), up to cap ints: the ints there are (-1: error) */
+int mk_keep_spans(void * hp, int id, int * out, int cap);
+/* the way back, after mk_reset: the rows from 0 on, in order. buf holds n bytes, rows a .. b - 1 as mk_keep_rows wrote
+ * them, and rows a .. upto - 1 are taken: 0, or -1 */
+int mk_keep_put_rows(void * hp, int a, int b, int upto, const char * buf, int n);
+/* then the n tokens before the checkpoint, the images that start in them (nspans x (position, nx, ny)) and the
+ * checkpoint's bytes: 0, and the engine is as after mk_rewind_to(n) in that conversation; or -1 (values out of range:
+ * nothing changed). The bytes themselves are not checked: a caller that read them from a file compares a digest first */
+int mk_keep_put(void * hp, const int * toks, int n, const int * spans, int nspans, int mtp_valid, const char * ck, int nck);
+
 /* ---- parallel slots (open-jet's slot API) ---- */
 /* n slots of ctx positions each (0: the most that fit): a slot's positions, or -1. A CUDA error fails the slots the
  * call ran on: mk_slot_prefill / mk_slots_step(_mixed) refuse them until mk_slot_begin2 starts them from scratch */
