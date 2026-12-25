@@ -1,9 +1,10 @@
 // The model load's checks of what a file declares that are not tensor shapes (gguf.h's File::get / shape_is): the
-// vocabulary's size, an f32 key, an f32 vector's count, a draft vocabulary file, F32 alpha / beta rows that are bf16. CPU
-// only, so tests/gguf_fuzz.cpp runs them on crafted files (tests/test_ab_bf16.py: the alpha / beta rows); loader.cu calls
-// them with the compiled sizes.
+// vocabulary's size, an f32 key, an f32 vector's count, a draft vocabulary file, F32 alpha / beta rows that are bf16; and
+// of MK_KV's and MK_KV_WIN's text. CPU only, so tests/gguf_fuzz.cpp runs them on crafted files (tests/test_ab_bf16.py: the
+// alpha / beta rows; tests/test_load_settings.py: MK_KV); loader.cu calls them with the compiled sizes.
 #pragma once
 
+#include "env_num.h"
 #include "gguf.h"
 
 namespace mkload {
@@ -65,6 +66,50 @@ inline std::vector<int> read_draft_vocab(FILE * f, int vocab, const std::string 
         throw std::runtime_error("draft vocab " + path + ": " + std::to_string(ids.size()) + " token id" + (ids.size() == 1 ? "" : "s") +
                                  ", at least 2 needed");
     return ids;
+}
+
+// MK_KV: comma-separated <K|V|*><slot>=<4..8>[r], slot 0 .. nslots - 1 (* or empty: all of them); r: stored rotated.
+// Side 0 is K, 1 is V; what no item names stays at 8 bits, and a later item wins
+struct KvSpec {
+    std::vector<int> bits[2], rot[2];
+};
+inline KvSpec parse_kv(const char * spec, int nslots) {
+    KvSpec r;
+    for (int w = 0; w < 2; w++) r.bits[w].assign(nslots, 8), r.rot[w].assign(nslots, 0);
+    const std::string str = mkenv::trimmed(spec); // (a Windows `set MK_KV=... ` keeps the blank)
+    size_t i = 0;
+    while (i < str.size()) {
+        size_t j = str.find(',', i);
+        if (j == std::string::npos) j = str.size();
+        const std::string tok = str.substr(i, j - i);
+        i = j + 1;
+        if (tok.empty()) continue;
+        const size_t e = tok.find('=');
+        if (e == std::string::npos || e == 0 || !strchr("KV*", tok[0]))
+            throw std::runtime_error("MK_KV: bad item " + tok + " (expected for example K*=6,V*=5)");
+        const std::string sl = tok.substr(1, e - 1), md = tok.substr(e + 1);
+        if (md.empty() || md.size() > 2 || md[0] < '4' || md[0] > '8' || (md.size() == 2 && md[1] != 'r'))
+            throw std::runtime_error("MK_KV: expected 4..8 or 4r..8r in " + tok);
+        const bool all = sl.empty() || sl == "*";
+        char * end = nullptr; // (digits only: strtol alone also takes blanks and a sign)
+        const long slot = all ? -1 : strtol(sl.c_str(), &end, 10);
+        if (!all && (*end || sl.find_first_not_of("0123456789") != std::string::npos || slot < 0 || slot >= nslots))
+            throw std::runtime_error("MK_KV: bad slot in " + tok + " (0.." + std::to_string(nslots - 1) + " or *)");
+        for (int w = 0; w < 2; w++)
+            if (tok[0] == '*' || tok[0] == "KV"[w])
+                for (int s = 0; s < nslots; s++)
+                    if (all || s == slot) r.bits[w][s] = md[0] - '0', r.rot[w][s] = md.size() == 2;
+    }
+    return r;
+}
+
+// MK_KV_WIN's positions as the engine opens a window for them: 0 for none (unset, 0 or negative, or no MK_KV), at most 2^30
+// (the ring and window-start arithmetic is int)
+inline int parse_kv_win(const char * win, bool want_kv) {
+    const long long v = win ? mkenv::parse_int("MK_KV_WIN", win).value_or(0) : 0;
+    if (!want_kv || v <= 0) return 0;
+    if (v > (1L << 30)) throw std::runtime_error(std::string("MK_KV_WIN=") + win + ": at most " + std::to_string(1L << 30) + " positions");
+    return (int) v;
 }
 
 // F32 ssm_alpha / ssm_beta whose every value is bf16-exact (its low 16 bits 0; Qwen3.8's are): their bf16 halves, the

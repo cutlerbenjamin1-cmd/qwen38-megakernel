@@ -368,7 +368,8 @@ on (even `0`). The measurement and test switches are in [their own section](#mea
 A numeric value is read strictly: an integer is an optional sign and decimal digits, a number (seconds, MiB) a decimal
 number that is finite, each with any blanks around it (a Windows `set X=60 ` keeps the trailing blank), and an empty
 value is the default. Anything else (`O60`, `2048x`, `1.5` for an integer, `inf`) stops the load, or the call that reads
-the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: expected an integer`.
+the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: expected an integer`. `MK_KV`,
+`MK_KV_WIN`, `MK_POLICY` and `MK_PF_CAP` are checked before the weights load, within a second or two of the start.
 
 ### KV cache
 
