@@ -122,6 +122,8 @@ int mk_ck_pin(void * hp, const int * pos, int n);
 int mk_ck_pinned(void * hp, int * out, int cap);
 /* test helper: 64-bit digests of the sequence state (up to cap words): their count */
 int mk_state_digest(void * hp, unsigned long long * out, int cap);
+/* test helper: the draft vocabulary's token ids as the device holds them (up to cap): their count */
+int mk_draft_vocab(void * hp, int * out, int cap);
 
 /* ---- conversation state in host memory: side requests, parked conversations ----
  * A conversation comes back (mk_unpark, mk_side_unpark, mk_side_end) as it was, so a prefill goes on from its end. An

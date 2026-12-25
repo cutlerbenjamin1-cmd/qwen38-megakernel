@@ -1373,7 +1373,7 @@ reading the code:
 | decode counters, `/props` `pinned_host_mib` | `mk_stats2` (a library before it: `mk_stats`, no pinned total) | `MKEngine::stats`, `host_pin.h` |
 | the C API's version | `mk_api_version` (another version: the server refuses the library at startup) | - |
 | special-token text as text | `mk_tokenize2`, `mk_token_attr` | - |
-| the reuse probe | `mk_state_digest` | - |
+| the reuse probe | `mk_state_digest`, `mk_draft_vocab` | `MKEngine::state_digest`, `MKEngine::draft_vocab` |
 
 A library built before one of these existed lacks the export: the server then turns that feature off with a startup
 line that says to rebuild (with `--mmproj`, a library without `mk_prefill_img` stops it from starting). A library of
