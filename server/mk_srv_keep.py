@@ -10,6 +10,7 @@ import array
 import collections
 import concurrent.futures
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -39,7 +40,8 @@ NEVER = 1 << 62
 # the engine picks the chunk by the memory free at the start. tests/test_keep_conversations.py: every other one is listed there
 KEY_ENV = tuple("MK_ATTN_S8 MK_ATT_I8 MK_EXACT_SEG MK_EXACT_SPLIT MK_KV_EMU_SPEC MK_KV_WIN_ALL MK_MTP_KVC MK_MTP_Q4 "
                 "MK_MTP_WIN MK_PFX MK_PF_BN MK_PF_Y1 MK_PREFILL MK_TEST_NAN_AT".split())
-KEY_NAMES = {"code": "build", "engine": "GPU or cache format", "model": "model", "mtp": "MTP file", "env": "engine setting"}
+KEY_NAMES = {"code": "build", "engine": "GPU, cache format or exact-reuse setting", "model": "model", "mtp": "MTP file",
+             "env": "engine setting"}
 
 Seg = collections.namedtuple("Seg", "file a b upto n digest")  # rows a .. b - 1 in n bytes, of which a .. upto - 1 count
 Ck = collections.namedtuple("Ck", "file pos mtp n digest")
@@ -117,6 +119,14 @@ def synced_by(folder):
     return None
 
 
+def sync(fd):
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno != errno.EINVAL:  # (a file system that cannot: the digests hold)
+            raise
+
+
 class Saved:
     """a manifest: the token ids before the newest checkpoint, the images that start in them (position, nx, ny, key), the
     files; key: what the bytes depend on (Keeper.key), vision: the same of the image rows (None: no images)"""
@@ -180,15 +190,18 @@ class Conversation:
     adds to them"""
 
     def __init__(self, path, saved=None):
-        self.path, self.saved, self.m = path, saved, threading.Lock()
+        self.path, self.saved, self.m, self.low = path, saved, threading.Lock(), NEVER
         self.next = 1 + max((int(f[1:7]) for f in saved.files()), default=0) if saved else 1
         self.left_at = None  # the position of a version that is not saved again (removed or refused for the folder's limit)
+        self.gen, self.writing = 0, False  # (restarts; a save's last files are being written)
         self.restart()
 
     def restart(self, upto=NEVER):
         """the conversation in memory is the saved one, to `upto`"""
+        s = self.saved
         with self.m:
-            self.segs, self.cks, self.low = list(self.saved.segs if self.saved else ()), list(self.saved.cks if self.saved else ()), NEVER
+            self.gen += 1
+            self.segs, self.cks = (list(s.segs), list(s.cks)) if s else ([], [])
         self.cut(upto)
         self.low = NEVER
 
@@ -204,10 +217,10 @@ class Conversation:
             self.segs = [s._replace(upto=min(s.upto, start)) for s in self.segs if s.a < start]
             self.cks = [c for c in self.cks if c.pos <= start]
 
-    def add(self, seg):
-        """False: a request wrote rows of it since they were copied"""
+    def add(self, seg, gen):
+        """False: a request wrote rows of it since they were copied (as of restart `gen`)"""
         with self.m:
-            if self.low < seg.upto:
+            if self.low < seg.upto or self.gen != gen:
                 return False
             self.segs = self.segs + [seg]
             return True
@@ -254,15 +267,21 @@ class Keeper:
         self.key = {"code": device_code(a.lib), "engine": digest(eng.keep_desc().encode()), "model": digest(file_stamp(a.model).encode()),
                     "mtp": digest(file_stamp(mtp).encode()) if os.path.isfile(mtp) else mtp or os.environ.get("MK_NO_MTP") or "",
                     "env": digest(json.dumps(env, sort_keys=True).encode()) if env else ""}
-        if srv.vision is not None:
-            lim = [getattr(a, k, None) for k in ("image_min_tokens", "image_max_tokens", "video_max_tokens", "video_fps")]
-            self.vision = digest(json.dumps([file_stamp(a.mmproj), device_code(a.vision_lib), srv.vision.backend, lim]).encode())
+        self.vision = self.vision_key()
         self.row, _, _, self.ck_max = eng.kv_sizes()
         os.makedirs(os.path.dirname(self.folder), exist_ok=True)
         with contextlib.suppress(FileExistsError):
             os.mkdir(self.folder, 0o700)  # (the owner's alone; on Windows from Python 3.12.4 on, else as its parent folder)
         self.take_lock()
         self.scan()
+
+    def vision_key(self):
+        """what the rows of an image depend on besides its file (None: no projector)"""
+        v, a = self.srv.vision, self.srv.args
+        if v is None:
+            return None
+        lim = [getattr(a, k, None) for k in ("image_min_tokens", "image_max_tokens", "video_max_tokens", "video_fps")]
+        return digest(json.dumps([file_stamp(a.mmproj), device_code(a.vision_lib), v.backend, lim]).encode())
 
     def take_lock(self):
         """one server per folder: two would delete each other's files"""
@@ -300,6 +319,8 @@ class Keeper:
                     continue
                 s = Saved.load(b)
                 other = next((KEY_NAMES[k] for k in self.key if s.key.get(k) != self.key[k]), None)
+                if s.spans and s.vision != self.vision:
+                    other = other or "projector or image setting"
                 if other:
                     self.others[path] = (t, sum(sizes.values()))
                     differs[other] += 1
@@ -364,19 +385,17 @@ class Keeper:
             self.cv.notify_all()
 
     def match(self, toks, spans, attached):
-        """the saved conversation, not in memory, that this prompt can resume the latest: (Conversation, its checkpoint, the
-        tokens the prompt shares with it), or None"""
+        """the saved conversation, not in memory, that this prompt can resume the latest: (Conversation, its manifest, the
+        checkpoint, the tokens the prompt shares with it), or None"""
         with self.m:
             convs = [c for c in self.convs.values() if id(c) not in attached]
         best = None
         for c in convs:
             s = c.saved
-            if s.spans and s.vision != self.vision:
-                continue
             r = self.srv.resume_point(s.ids, NEVER, [k.pos for k in s.cks], [(p, nx * ny, key) for p, nx, ny, key in s.spans],
                                       toks, spans)
-            if r[2] and (best is None or r[2] > best[1].pos):
-                best = (c, next(k for k in s.cks if k.pos == r[2]), r[0])
+            if r[2] and (best is None or r[2] > best[2].pos):
+                best = (c, s, next(k for k in s.cks if k.pos == r[2]), r[0])
         return best
 
     def read(self, conv, f, buffers):
@@ -400,18 +419,19 @@ class Keeper:
                 buffers.put(buf)
             raise
 
-    def claim(self, conv):
-        """conv's files stay until load() ends; False: they are gone already"""
+    def claim(self, conv, saved):
+        """the files of this manifest stay until load() ends; False: they went, or a save replaces it now"""
         with self.m:
-            if self.convs.get(conv.path) is not conv:
+            if self.convs.get(conv.path) is not conv or conv.saved is not saved or conv.writing:
                 return False
             self.loading = conv
             return True
 
-    def load(self, conv, ck):
-        """the engine becomes the claimed conversation as of its checkpoint ck (as Engine.rewind_to(ck.pos) leaves it); False:
-        it could not, and the engine is reset. The files are read and checked by READERS threads, in the engine's order"""
-        eng, s = self.srv.eng, conv.saved
+    def load(self, conv, s, ck):
+        """the engine becomes the claimed conversation (its manifest s) as of its checkpoint ck, as Engine.rewind_to(ck.pos)
+        leaves it; False: it could not, and the engine is reset. The files are read and checked by READERS threads, and go to
+        the engine in order"""
+        eng = self.srv.eng
         eng.reset()
         try:
             segs = collections.deque(x for x in s.segs if x.a < ck.pos)
@@ -508,9 +528,10 @@ class Keeper:
             try:
                 if not self.save(job, epoch, [j.conv for j in jobs[:i]]):
                     return
-            except OSError as e:
-                self.srv.warn_once("keep-write", f"a conversation of {job.pos:,} tok was not saved: {e.strerror or e} (in "
-                                                 f"{self.folder}; told once, serving goes on)")
+            except (OSError, MemoryError) as e:
+                why = getattr(e, "strerror", None) or str(e) or "out of memory"
+                self.srv.warn_once("keep-write", f"a conversation of {job.pos:,} tok was not saved: {why} (in {self.folder}; "
+                                                 f"told once, serving goes on)")
                 break
         self.done = epoch
 
@@ -558,7 +579,7 @@ class Keeper:
                     k = os.write(fd, view[at:at + (16 << 20)])
                     at += k
                     self.written += k
-                os.fsync(fd)
+                sync(fd)
             finally:
                 os.close(fd)
         except BaseException:
@@ -593,10 +614,10 @@ class Keeper:
             with self.engine(epoch) as got:
                 if not got:
                     return False
-                conv.low = NEVER
+                conv.low, gen = NEVER, conv.gen
                 n = eng.keep_rows(job.pid, a, b, buf)
             name, n, d = self.write(conv, "r", memoryview(buf)[:n])
-            if not conv.add(Seg(name, a, b, b, n, d)):
+            if not conv.add(Seg(name, a, b, b, n, d), gen):
                 return False
         del buf
         buf = bytearray(self.ck_max)  # (its pages are touched here, not under the engine's lock)
@@ -606,14 +627,18 @@ class Keeper:
             conv.low = NEVER
             n, mtp = eng.keep_ck(job.pid, pos, buf)
             segs, cks = list(conv.segs), [c for c in conv.cks if c.pos < pos]
+            conv.writing = True
         # (from here on the save completes beside a request: its bytes are all copied)
-        while len(cks) >= KEEP_CKS:  # (the one whose neighbours are closest to each other)
-            at = [0, *(c.pos for c in cks), pos]
-            del cks[min(range(len(cks)), key=lambda i: at[i + 2] - at[i])]
-        name, n, d = self.write(conv, "c", memoryview(buf)[:n])
-        cks.append(Ck(name, pos, mtp, n, d))
-        saved = Saved(job.ids, job.spans, segs, cks, self.key, self.vision if job.spans else None, job.tools, time.time())
-        self.commit(conv, saved)
+        try:
+            while len(cks) >= KEEP_CKS:  # (the one whose neighbours are closest to each other)
+                at = [0, *(c.pos for c in cks), pos]
+                del cks[min(range(len(cks)), key=lambda i: at[i + 2] - at[i])]
+            name, n, d = self.write(conv, "c", memoryview(buf)[:n])
+            cks.append(Ck(name, pos, mtp, n, d))
+            self.commit(conv, Saved(job.ids, job.spans, segs, cks, self.key, self.vision if job.spans else None, job.tools,
+                                    time.time()))
+        finally:
+            conv.writing = False
         self.saves += 1
         self.srv.count(keep_saves=1)
         log(f"saved the conversation of {pos:,} tok: {mib(self.written - before)} written in {secs(time.monotonic() - t0)} "
@@ -626,18 +651,18 @@ class Keeper:
             os.unlink(new)
         self.put_file(new, saved.dump())
         os.replace(new, os.path.join(conv.path, MANIFEST))
-        if os.name != "nt":  # (the new names on the disk too)
+        if os.name != "nt":  # (the new names on the disk too; where a folder cannot be synced, the next start finds the old ones)
             for d in (conv.path, self.folder):
-                fd = os.open(d, os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-        with conv.m:
+                with contextlib.suppress(OSError):
+                    fd = os.open(d, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+        with self.m, conv.m:
             conv.saved, conv.left_at = saved, None
             conv.cks = [c for c in saved.cks if c.pos <= conv.low]
             used = saved.files() | {s.file for s in conv.segs}
-        with self.m:
             self.convs[conv.path] = conv
         for f in os.listdir(conv.path):
             if FILE.fullmatch(f) and f not in used:
@@ -723,17 +748,17 @@ class KeepMixin:
         best = keep.match(toks, spans, {id(c) for c in (self.live_kept, *(e.kept for e in parked)) if c is not None})
         if best is None:
             return
-        conv, ck, match = best
+        conv, s, ck, match = best
         have = self.resume_point(seq, eng.committed(), eng.checkpoints(), self.img_spans, toks, spans)[2]
         have = max([have] + [self.resume_point(e.seq, e.committed, e.cks, e.img_spans, toks, spans)[2] for e in parked])
-        if ck.pos - have < max(a.park_min, ck.pos // 8) or not keep.claim(conv):
+        if ck.pos - have < max(a.park_min, ck.pos // 8) or not keep.claim(conv, s):
             return
         if self.parked is not None and a.park_mib > 0:
             self.park_live(seq, "a saved conversation came back", low=self.live_low)
         self.keep_release()
         CON.status(f"#{self.rid} loading the saved conversation of {ck.pos:,} tok")
-        t0, s = time.monotonic(), conv.saved
-        ok = keep.load(conv, ck)
+        t0 = time.monotonic()
+        ok = keep.load(conv, s, ck)
         el = time.monotonic() - t0
         self.img_spans = [(p, nx * ny, key) for p, nx, ny, key in s.spans if p < ck.pos] if ok else []
         self.live_gen, self.live_tools, self.live_low = -1, s.tools if ok else None, ""

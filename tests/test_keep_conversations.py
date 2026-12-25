@@ -210,7 +210,7 @@ class KeepCase(base._HttpCase):
         return self.err.getvalue()
 
     def server(self, eng=None, thread=False, side_max=0, park_mib=4, idle=60, limit=None, **args):
-        """a server on the folder; its saver only runs when the test calls srv.keep.round(), unless `thread`"""
+        """a server on the folder; its saver only runs when the test calls save(srv), unless `thread`"""
         eng = eng or KeepEngine()
         srv = base._chat_server(self.mk, eng, 8192)
         srv.im_start, srv.asst_marker = ord("<"), tuple(map(ord, MARK))
@@ -243,6 +243,14 @@ class KeepCase(base._HttpCase):
     def folders(self):
         return sorted(p for p in self.folder.iterdir() if p.is_dir())
 
+    @staticmethod
+    def save(srv):
+        """a round of the saver, once the last request's handler has given the engine's lock back (its client has the reply
+        a moment before)"""
+        while srv.lock._held:
+            time.sleep(0.001)
+        srv.keep.round()
+
     def files(self, d=None):
         return {p.name: (p.stat().st_size, p.read_bytes()) for p in (d or self.folders()[0]).iterdir()}
 
@@ -253,7 +261,7 @@ class KeepCase(base._HttpCase):
         msgs = self.user(self.LONG)
         for _ in range(turns):
             msgs = self.follow_up(msgs, self.chat(http_, msgs), "and more of it")
-        srv.keep.round()
+        self.save(srv)
         srv.keep.stop()
         return msgs, self.cached(self.chat(http_, msgs))
 
@@ -266,7 +274,7 @@ class RestartTests(KeepCase):
                 srv, http_ = self.server(KeepEngine(exact=exact))
                 a1 = self.user(self.LONG)
                 a2 = self.follow_up(a1, self.chat(http_, a1))
-                srv.keep.round()
+                self.save(srv)
                 srv.keep.stop()
                 live = self.chat(http_, a2)
                 eng = KeepEngine(exact=exact)
@@ -289,7 +297,7 @@ class RestartTests(KeepCase):
         for _ in range(5):
             msgs = self.follow_up(msgs, self.chat(http_, msgs), "x" * 90)
             before, pos0 = srv.keep.written, srv.live_kept.hi if srv.live_kept else 0
-            srv.keep.round()
+            self.save(srv)
             pos = max(srv.eng.checkpoints())
             files = self.files()
             manifest = files.pop("conversation.mkc")[0]
@@ -301,7 +309,7 @@ class RestartTests(KeepCase):
         self.assertLess(max(sizes[1:]), sizes[0] / 2)
         before = srv.keep.written
         srv.keep.epoch += 1
-        srv.keep.round()  # (nothing changed: nothing is written)
+        self.save(srv)  # (nothing changed: nothing is written)
         self.assertEqual(srv.keep.written, before)
         self.assertEqual(srv.keep.done, srv.keep.epoch)
         self.assertIn("since the start)", self.log())
@@ -311,14 +319,14 @@ class RestartTests(KeepCase):
         talks = [self.user(f"{k}: " + self.LONG) for k in "abc"]
         nexts = [self.follow_up(m, self.chat(http_, m)) for m in talks]
         self.assertEqual(len(srv.parked), 2)
-        srv.keep.round()
+        self.save(srv)
         srv.keep.stop()
         self.assertEqual(len(self.folders()), 3)
         srv2, http2 = self.server()
         for m in (nexts[1], nexts[0], nexts[2]):
             self.assertGreater(self.cached(self.chat(http2, m)), len(self.LONG), self.log())
         self.assertEqual(srv2.counters()["keep_loads"], 3)
-        srv2.keep.round()  # (each goes on in its own files)
+        self.save(srv2)  # (each goes on in its own files)
         self.assertEqual(len(self.folders()), 3)
         self.assertEqual(sorted(len(c.saved.ids) for c in srv2.keep.convs.values()), sorted(
             [max(srv2.eng.checkpoints()), *(max(e.cks) for e in srv2.parked.values())]))
@@ -328,10 +336,10 @@ class RestartTests(KeepCase):
         srv.args.park_mib = 0  # (nothing is parked: a new conversation replaces the live one)
         a1 = self.user("first: " + self.LONG)
         a2 = self.follow_up(a1, self.chat(http_, a1))
-        srv.keep.round()
+        self.save(srv)
         self.chat(http_, self.user("second: " + self.LONG))
         self.assertIsNone(srv.live_kept)  # (the second one has files of its own to come)
-        srv.keep.round()
+        self.save(srv)
         self.assertEqual(len(self.folders()), 2)
         self.assertGreater(self.cached(self.chat(http_, a2)), len(self.LONG))
         self.assertEqual(srv.counters()["keep_loads"], 1)
@@ -340,7 +348,7 @@ class RestartTests(KeepCase):
         srv, http_ = self.server()
         a1 = self.user(self.LONG)
         a2 = self.follow_up(a1, self.chat(http_, a1))
-        srv.keep.round()
+        self.save(srv)
         srv.eng.reset()
         self.assertGreater(self.cached(self.chat(http_, a2)), len(self.LONG))
 
@@ -350,7 +358,7 @@ class RestartTests(KeepCase):
         saves = []
         for k in range(3):
             msgs = self.follow_up(msgs, self.chat(http_, msgs), f"turn {k} " + "y" * 150)
-            srv.keep.round()
+            self.save(srv)
             saves.append(max(srv.eng.checkpoints()))
         srv.keep.stop()
         edited = json.loads(json.dumps(msgs))
@@ -358,7 +366,7 @@ class RestartTests(KeepCase):
         srv2, http2 = self.server()
         r = self.chat(http2, edited)
         self.assertEqual(self.cached(r), saves[1], self.log())
-        srv2.keep.round()
+        self.save(srv2)
         srv2.keep.stop()
         self.assertEqual(len(self.folders()), 1)  # (the conversation's own files, rewritten from there on)
         srv3, http3 = self.server()
@@ -370,7 +378,7 @@ class RestartTests(KeepCase):
         srv, http_ = self.server()
         a1 = [system] + self.user("a task " * 30)
         r = self.chat(http_, a1)
-        srv.keep.round()
+        self.save(srv)
         first = max(srv.eng.checkpoints())
         a2 = self.follow_up(a1, r)
         srv.keep.stop()
@@ -378,7 +386,7 @@ class RestartTests(KeepCase):
         srv2, http2 = self.server()
         srv2.keep.match = mock.Mock(wraps=srv2.keep.match)
         self.chat(http2, [system] + self.user("another task"))
-        srv2.keep.round()
+        self.save(srv2)
         self.assertEqual(len(self.folders()), 2)
         self.assertIn(before, [self.files(d) for d in self.folders()])
         self.assertEqual(self.cached(self.chat(http2, a2)), first)
@@ -387,37 +395,39 @@ class RestartTests(KeepCase):
         srv, http_ = self.server(side_max=3000)
         a1 = self.user(self.LONG)
         a2 = self.follow_up(a1, self.chat(http_, a1))
-        srv.keep.round()
+        self.save(srv)
         conv = srv.live_kept
         self.chat(http_, self.user("a title for this: " + "w" * 100), tools=None)  # (a side request, its own talk parked)
         self.assertTrue(any(e.side for e in srv.parked.values()), self.log())
         self.assertIs(srv.live_kept, conv)
-        srv.keep.round()
+        self.save(srv)
         self.assertEqual(len(self.folders()), 1)
         self.assertGreater(self.cached(self.chat(http_, a2)), len(self.LONG))
-        srv.keep.round()
+        self.save(srv)
         self.assertEqual(len(self.folders()), 1)
 
     def test_images_are_saved_with_their_identity(self) -> None:
         def image(key, n=(4, 5)):
             return types.SimpleNamespace(n=n[0] * n[1], nx=n[0], ny=n[1], key=key, encode_s=0.1, rows=lambda: 0, v=None)
-        srv, _ = self.server()
-        srv.keep.vision = "encoder 1"
+        def server(vision):
+            with mock.patch.object(self.mk.Keeper, "vision_key", lambda k: vision):
+                return self.server()[0]
+        srv = server("encoder 1")
         head, tail = list(map(ord, "<user " + "h" * 60)), list(map(ord, " what is it? " * 9 + MARK))
         toks = head + [5] * 20 + tail
         images = [(len(head), image("cat"))]
         srv.load_prompt(toks, images)
-        srv.keep.round()
+        self.save(srv)
         srv.keep.stop()
         s = next(iter(srv.keep.convs.values())).saved
         self.assertEqual(s.spans, [(len(head), 4, 5, "cat")])
         more = toks + list(map(ord, "a cat<user and now?" + MARK))
         for vision, key, want in (("encoder 1", "cat", max(srv.eng.checkpoints())), ("encoder 1", "dog", 0), ("encoder 2", "cat", 0)):
             with self.subTest(vision=vision, key=key):
-                srv2, _ = self.server()
-                srv2.keep.vision = vision
+                srv2 = server(vision)
                 self.assertEqual(srv2.load_prompt(more, [(len(head), image(key))])[1], want)
                 srv2.keep.stop()
+        self.assertIn("another projector or image setting", self.log())
         srv.img_spans = []  # (an image of unknown identity: the conversation is not saved)
         self.assertEqual(srv.keep_jobs(), [])
 
@@ -448,7 +458,7 @@ class SaverTests(KeepCase):
         self.chat(http_, self.user(self.LONG))
         put, held = srv.keep.put_file, []
         srv.keep.put_file = lambda path, data: (held.append(srv.lock._held), put(path, data))[1]
-        srv.keep.round()
+        self.save(srv)
         self.assertGreater(len(held), 5)
         self.assertGreaterEqual(self.synced.call_count, len(held))  # (each is on the disk before the manifest names it)
         self.assertFalse(any(held))
@@ -466,17 +476,46 @@ class SaverTests(KeepCase):
                 a2[:] = self.follow_up(a2, self.chat(http_, a2))  # (the write runs on beside it)
             return put(path, data)
         srv.keep.put_file = put_file
-        srv.keep.round()
+        self.save(srv)
         self.assertEqual((n[0], srv.keep.saves), (3, 0))
         self.assertNotEqual(srv.keep.done, srv.keep.epoch)
         rows = {k: v for k, v in self.files().items() if k[0] == "r"}
         self.assertEqual(len(rows), 3)
-        srv.keep.round()
+        self.save(srv)
         self.assertEqual(srv.keep.saves, 1)
         self.assertEqual({k: v for k, v in self.files().items() if k in rows}, rows)  # (none of them written again)
         srv.keep.stop()
         srv2, http2 = self.server()
         self.assertGreater(self.cached(self.chat(http2, a2)), len(self.LONG))
+
+    def test_a_conversation_replaced_and_asked_for_again_while_its_save_writes(self) -> None:
+        for kind in ("r", "c", "conversation.new"):
+            with self.subTest(kind):
+                shutil.rmtree(self.folder, ignore_errors=True)
+                srv, http_ = self.server(park_mib=0)
+                a = self.user("a: " + self.LONG)
+                a = self.follow_up(a, self.chat(http_, a), "more " * 60)
+                self.save(srv)
+                a = self.follow_up(a, self.chat(http_, a), "and more")
+                put, seen = srv.keep.put_file, []
+
+                def put_file(path, data):
+                    if os.path.basename(path).startswith(kind) and not seen:
+                        seen.append(path)
+                        self.chat(http_, self.user("b: " + self.LONG))  # (nothing is parked: a leaves the engine)
+                        a[-1]["content"] = "something else " * 9
+                        seen.append(self.chat(http_, a))  # (and is asked for again, from the files as they are now)
+                    return put(path, data)
+                srv.keep.put_file = put_file
+                self.save(srv)
+                self.assertEqual(len(seen), 2)
+                srv.keep.put_file = put
+                self.save(srv)
+                srv.keep.stop()
+                srv2, http2 = self.server()
+                r = self.chat(http2, self.follow_up(a, seen[1]))
+                self.assertGreater(self.cached(r), len(self.LONG), self.log())
+                srv2.keep.stop()
 
     def test_a_waiting_request_goes_before_the_saver(self) -> None:
         lock = self.mk.FifoLock()
@@ -515,19 +554,19 @@ class SaverTests(KeepCase):
         with mock.patch.object(os, "write", full):
             for _ in range(3):
                 msgs = self.follow_up(msgs, self.chat(http_, msgs))
-                srv.keep.round()
+                self.save(srv)
                 self.assertEqual(srv.keep.done, srv.keep.epoch)  # (tried again after the next request, not in a loop)
         self.assertEqual(self.log().count("No space left on device"), 1)
         self.assertEqual([p.name for d in self.folders() for p in d.iterdir()], [])  # (no cut file stays)
         self.chat(http_, msgs)
-        srv.keep.round()
+        self.save(srv)
         self.assertEqual(srv.keep.saves, 1)
 
     def test_a_nearly_full_disk_is_left_alone(self) -> None:
         srv, http_ = self.server()
         self.chat(http_, self.user(self.LONG))
         with mock.patch.object(shutil, "disk_usage", lambda p: types.SimpleNamespace(free=self.mk.DISK_SPARE)):
-            srv.keep.round()
+            self.save(srv)
         self.assertEqual(srv.keep.written, 0)
         self.assertIn("of the disk free", self.log())
 
@@ -546,7 +585,7 @@ class SaverTests(KeepCase):
         one = None
         for k in range(4):
             self.chat(http_, self.user(f"{k}: " + self.LONG))
-            srv.keep.round()
+            self.save(srv)
             one = one or srv.keep.total()
             srv.keep.max_bytes = int(2.5 * one)
             self.assertLessEqual(srv.keep.total(), srv.keep.max_bytes)
@@ -555,7 +594,7 @@ class SaverTests(KeepCase):
         self.assertEqual(len(self.folders()), 2)
         before = srv.keep.written
         srv.keep.epoch += 1
-        srv.keep.round()  # (those deleted are still parked: they do not come back to displace the others)
+        self.save(srv)  # (those deleted are still parked: they do not come back to displace the others)
         self.assertEqual(srv.keep.written, before)
 
     def test_an_older_conversation_does_not_displace_a_newer_one(self) -> None:
@@ -564,21 +603,21 @@ class SaverTests(KeepCase):
             self.chat(http_, self.user(f"{k}: " + self.LONG))
         need = max(srv.eng.checkpoints()) * KeepEngine.PT + KeepEngine.CK
         srv.keep.max_bytes = int(1.5 * need)
-        srv.keep.round()  # (all three at once, the live one first)
+        self.save(srv)  # (all three at once, the live one first)
         self.assertEqual(len(self.folders()), 1)
         self.assertIsNotNone(srv.live_kept.saved)
         self.assertNotIn("deleted the oldest", self.log())
         srv.keep.max_bytes = need // 2
         srv.keep.epoch += 1
         self.chat(http_, self.user("4: " + self.LONG))
-        srv.keep.round()
-        srv.keep.round()
+        self.save(srv)
+        self.save(srv)
         self.assertEqual(self.log().count("more than --keep-mib"), 1)
 
     def test_props_and_metrics_tell_what_was_written(self) -> None:
         srv, http_ = self.server()
         self.chat(http_, self.user(self.LONG))
-        srv.keep.round()
+        self.save(srv)
         info = srv.engine_info()["saved_conversations"]
         self.assertEqual((info["conversations"], info["saves"], info["loads"], info["idle_s"]), (1, 1, 0, 60))
         self.assertEqual(info["tokens"], [max(srv.eng.checkpoints())])
@@ -633,7 +672,8 @@ class FolderTests(KeepCase):
     def test_another_build_model_or_setting_is_ignored_with_one_line_and_kept(self) -> None:
         msgs, want = self.saved_once()
         d, before = self.folders()[0], self.files()
-        for what, name in (("model", "model"), ("lib", "build"), ("env", "engine setting"), ("desc", "GPU or cache format")):
+        for what, name in (("model", "model"), ("lib", "build"), ("env", "engine setting"),
+                           ("desc", "GPU, cache format or exact-reuse setting")):
             with self.subTest(what=what):
                 eng, env = KeepEngine(), {}
                 old = (self.lib.read_bytes(), self.model.stat())
@@ -673,7 +713,7 @@ class FolderTests(KeepCase):
             self.assertIn(self.cached(r), (0, self.want), name)
             again = self.chat(http_, self.follow_up(self.msgs, r))
             self.assertGreater(self.cached(again), len(self.LONG), name)
-            srv.keep.round()
+            self.save(srv)
             self.assertNotIn("Traceback", self.log())
         finally:
             srv.keep.stop()
@@ -881,10 +921,11 @@ class WalkTests(KeepCase):
                 def put_file(path, data, put=put, n=n, at=at, k=k):
                     n[0] += 1
                     if n[0] == at:
-                        self.chat(http_, talks[k])
+                        for j in ([k], [k, (k + 1) % 4, k])[rng.randrange(2)]:
+                            self.chat(http_, talks[j])
                     return put(path, data)
                 srv.keep.put_file = put_file
-                srv.keep.round()
+                self.save(srv)
                 srv.keep.put_file = put
                 self.assertLessEqual(srv.keep.total(), limit)
             else:
