@@ -808,7 +808,9 @@ Absent values default to Unsloth's thinking-mode preset for Qwen3.8: `temperatur
 `top_k` runs 1..32 (<= 0 means 32, the engine's maximum; above 32 is clamped with a one-time warning; `--top-k` above
 32 is refused at startup).
 `seed` (absent or negative: a random one per request), `presence_penalty` / `frequency_penalty` (-2..2, vLLM's
-semantics: over the tokens generated in this response). `repetition_penalty` is ignored, with a warning. Temperature 0
+semantics: over the tokens generated in this response). `repetition_penalty` and vLLM's fields for constrained output
+(`guided_json`, `guided_regex`, `guided_choice`, `guided_grammar`, `structured_outputs`) are ignored, with a warning in
+the console the first time; `response_format` and `json_schema`, OpenAI's and llama-server's, are refused. Temperature 0
 is greedy, and greedy replies are the same at any draft depth; sampled replies keep the distribution of sampling
 without drafts ([BENCHMARKS.md](BENCHMARKS.md) has the tests).
 

@@ -89,6 +89,19 @@ class ConsoleTests(base._HttpCase):
             self.assertEqual("tok/s" in reply, rate, reply)
 
 
+    def test_constrained_output_the_engine_cannot_give_is_named_once(self) -> None:
+        srv, http_ = self.serve(base._ScriptEngine(["a", "b"]))
+        body = {"messages": [{"role": "user", "content": "hi"}], "guided_json": {"type": "object"}, "guided_regex": None}
+
+        def run():
+            for _ in range(2):
+                self.assertEqual(http_.post(body)[0], 200)
+            self.assertEqual(http_.post({**body, "structured_outputs": {"json": {}}})[0], 200)
+        log = self.quiet(run)
+        self.assertEqual((log.count("guided_json (vLLM's constrained output)"), log.count("structured_outputs (vLLM's"),
+                          log.count("guided_regex")), (1, 1, 0), log)
+
+
 class _AbortEngine(base._ScriptEngine):
     """a decode cycle that meets Windows' WinError 10053 (the client aborted the connection while the reply was sent)"""
 
