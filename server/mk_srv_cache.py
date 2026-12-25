@@ -60,7 +60,8 @@ class CacheMixin:
         runs beside it too. A new agent session's first turn (tools, a long reply) parks the live conversation like any
         conversation, so its next turns find it cached; so does a cache pre-warm (max_tokens 0), whose next request
         resumes at the end of the system prompt they share: a side request keeps no checkpoint there. Where the live
-        conversation cannot be parked, the pre-warm is a side request: it never costs that conversation."""
+        conversation cannot be parked, the pre-warm is a side request: it never costs that conversation. Returns the
+        engine's sequence, None when a switch changed it (load_prompt then reads it)."""
         eng, a = self.eng, self.args
         self.cache_pre, self.next_low, self.debris = "", "", None
         seq = eng.sequence()
@@ -118,7 +119,7 @@ class CacheMixin:
                 # keep is never continued
                 vlog(f"#{self.rid} not parked: the request continues the cached conversation with its history edited "
                      f"(the prompt matches {live[0]:,} of the {len(seq):,} cached tok, past its first reply at {k:,})")
-                return
+                return seq
             # a request without tools that replaces a conversation whose last request had tools is how clients summarise
             # a conversation (compaction); the compacted conversation then replaces the summary's: both copies are
             # likely dead, parked with low priority (evicted before real parked conversations). Clients' other one-shots
@@ -130,6 +131,7 @@ class CacheMixin:
             e = self.park_live(seq, "a new conversation", low=self.live_low or debris, provisional=mark)
             self.debris = e if mark else None
             self.next_low = debris and "the conversation of a request without tools that replaced one with tools"
+        return seq
 
     def first_reply(self, toks):
         """the position of the prompt's first assistant message (its <|im_start|>assistant tokens; a prompt without
@@ -330,8 +332,8 @@ class CacheMixin:
                 self.side_room(self.eng.kv_sizes()[0] * more)
             self.side_rows = rows
 
-    def side_step(self):
-        """Engine.step of a side request"""
+    def side_step(self, left=0):
+        """Engine.step of a side request (never ahead: room for its rows is made between the cycles)"""
         self.side_ahead()
         out = self.eng.step()
         self.side_n += len(out)

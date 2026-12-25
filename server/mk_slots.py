@@ -196,9 +196,9 @@ class SlotJob:
         self.rest = first[1:]
         return first[0], self.reused
 
-    def step(self):
-        """the tokens of the job's next engine cycle; None: the client left meanwhile (the job is closed); []: the slot's
-        context is full"""
+    def step(self, left=0):
+        """the tokens of the job's next engine cycle (left: Server.own_step's; the scheduler runs ahead by itself); None: the
+        client left meanwhile (the job is closed); []: the slot's context is full"""
         if self.rest:
             out, self.rest = self.rest, []
             return out

@@ -689,6 +689,9 @@ struct MKEngine::Impl {
 
     // mtp_only (decode, ndraft 0): Launch::ndraft -1, the MTP catch-up rows without a draft (a lookup cycle's tail)
     void launch(int mode, int T, int last, int score = 0, bool mtp_only = false);
+    void launch_start(int mode, int T, int last, int score, bool mtp_only);
+    // the wait for that launch (recorded: on wd_ev, recorded behind it already) and what must follow it
+    void launch_end(bool recorded = false);
 
     // MK_PROFILE: one decode launch's barrier stamps (T: its rows; 0 = a batched launch)
     void prof_collect(int T);
@@ -1304,8 +1307,23 @@ struct MKEngine::Impl {
     // refused (std::runtime_error, nothing changed) when one of these slots can emit more tokens in the step that comes next
     // than the C API caller's buffer takes (lanes.cu's mkslots::per); pslot (-1: none) gets a chunk of budget tokens first
     void slots_fit(const std::vector<int> & slots, int pslot, int budget) const;
-    // one solo decode step of the live sequence (MKEngine::step's body): appends the emitted tokens to out
+    // one solo decode step of the live sequence: appends the emitted tokens to out and returns the launch's rows. Its two
+    // halves are the launch, which throws std::runtime_error only before anything of the sequence or the device changed,
+    // and the wait with the host's bookkeeping
     int step_live(std::vector<int> & out);
+    void step_start();
+    int step_end(std::vector<int> & out);
+    // What step_end reads of its launch. on: the own sequence's next cycle was launched ahead (mk_step_ahead) and its
+    // step_end is still to come: hctl, seq and the counters describe the cycle before it until then, and no other device
+    // work may be queued (capi.cpp's gpu_engine ends it first)
+    struct Run {
+        bool on = false;
+        int T = 0, nd = 0; // rows verified, drafts asked for
+#if MK_SPEC_LOG
+        int n0 = 0, drafts[MAXD] = {};
+#endif
+    } run;
+    void step_run_on(); // a step_start's cycle runs on by itself: the watchdog's event behind it, and the driver is told to go
     // f, the host's part of a decode step once its launch has run (or a store restore: side_restore, unpark's): the device
     // is ahead of the host until f is done, so what fails in it (host memory) leaves the sequences undefined as a failed
     // device call does and is reported as one (the C API then resets the sequence, a slot call fails its slots)

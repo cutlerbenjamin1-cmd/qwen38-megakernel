@@ -11,6 +11,7 @@ import mk_limits
 from mk_chat import TEMPLATE_KWARGS
 from mk_engine import Engine
 from mk_errors import BadRequest, ContextOverflow
+from mk_limits import env_int
 from mk_log import CON, log, mib, one_line, plural, secs, vlog
 from mk_media import VIDEO_PARTS, VideoDecoder, Vision, find_ffmpeg
 from mk_slots import FifoLock, SLOT_OWN_CTX, SlotScheduler
@@ -74,6 +75,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
     think_cap = None
     think_close = None
     think = None
+    ahead = False  # step ahead: a step launches the next cycle before its tokens go out (the engine's own sequence)
 
     def __init__(self, args):
         self.args = args
@@ -138,6 +140,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
         drafts = f"{args.draft} drafts" if self.eng.has_mtp else "no drafts (no MTP layer)"
         exact = ", exact reuse" if self.eng.exact else ""
         self.setup_think_cap(args)
+        self.ahead = env_int("MK_STEP_AHEAD", 1, 0) > 0 and self.sched is None and getattr(self.eng, "steps_ahead", False)
         self.t_start = time.time()
         log(f"ready in {time.time() - t0:.1f} s: {self.model_id}, {self.ctx_text()}, {drafts}{exact}{self.ready_media()}")
         CON.event("ready", model=self.model_id, ctx=args.ctx, slots=self.sched.n if self.sched is not None else 0,

@@ -413,6 +413,11 @@ void MKEngine::Impl::emb_reserve() {
 }
 
 void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only) {
+    launch_start(mode, T, last, score, mtp_only);
+    launch_end();
+}
+
+void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp_only) {
     if (score == 2 && T > MAXT_PF) // (the wide passes have no full lm_head: they would leave no logits and no error)
         throw std::runtime_error("a launch with logits takes at most " + std::to_string(MAXT_PF) + " rows, not " + std::to_string(T));
     // the rows this launch writes, from hctl.n: the verify rows with a padded pass's padding rows (T 6 / 7 run MAXT rows,
@@ -472,13 +477,18 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only)
     CK(cudaLaunchCooperativeKernel(mkl::k_mk_cycle, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
     wd_T = T;
     wd_mode = mode;
-    wait_device(mode == MODE_DECODE ? "a decode launch" : "a prefill launch", wd_limit);
+}
+
+void MKEngine::Impl::launch_end(bool recorded) {
+    const int mode = wd_mode, T = wd_T;
+    const char * const what = mode == MODE_DECODE ? "a decode launch" : "a prefill launch";
+    if (recorded) wait_event(wd_ev, what, wd_limit);
+    else wait_device(what, wd_limit);
     if (err_host[0] | err_host[1]) launch_failed();
     launches_seen++;
     if (memlog && launches_seen == 1) mem_mark("first mk_cycle launch");
     if (launches_seen == 1) vram_check("first mk_cycle launch");
     if (profiling && mode == MODE_DECODE) after_launch([&] { prof_collect(T); }); // (its tables take host memory)
-
 }
 
 static const char * const kPhName[PH_COUNT] = {
@@ -1643,10 +1653,33 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
     reset();
 }
 
+// What step does in the C API call that runs on this thread. STEP: one cycle, or the rest of the one that runs. START
+// (mk_step_ahead): the next cycle's launch alone; it runs while the caller hands out the last one's tokens. DRAIN: the end
+// of the cycle that runs; its tokens stay in the sequence, uncounted and in nobody's reply, as those behind a reply's limit
+// do. As an argument it would be in qwen38_mk.h, which the device object is built from
+namespace mkstep {
+enum { STEP, START, DRAIN };
+int & op() {
+    thread_local int v = STEP;
+    return v;
+}
+} // namespace mkstep
+
 int MKEngine::step(std::vector<int> & out) {
     p_->own_live();
-    const int T = p_->step_live(out);
+    const int op = mkstep::op();
+    if (op == mkstep::START) {
+        p_->step_start();
+        p_->step_run_on();
+        return 0;
+    }
+    if (!p_->run.on) {
+        if (op == mkstep::DRAIN) return 0;
+        p_->step_start();
+    }
+    const int T = p_->step_end(out);
     const Ctl & c = p_->hctl;
+    if (op == mkstep::DRAIN) return c.n_out;
     stats.cycles++;
     stats.drafted += T - 1;
     stats.accepted += c.n_acc;
@@ -1693,8 +1726,12 @@ int MKEngine::Impl::solo_T(const Ctl & c, int drafts, bool mtp, int made, float 
     return T;
 }
 
-// MKEngine::step's body on the live sequence; returns the launch's T
 int MKEngine::Impl::step_live(std::vector<int> & out) {
+    step_start();
+    return step_end(out);
+}
+
+void MKEngine::Impl::step_start() {
     Ctl & c = hctl;
     if (c.n + MAXD + 2 >= ctx) throw std::runtime_error("context full"); // (rows past ctx: KV_PAD)
     live_ok("step");
@@ -1725,12 +1762,29 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     if (cp_k > 0 && lk.cont) nd = std::min(nd, pol.ctail);
     if (cp_k > 0) cp_put(lkd, cp_k);
     ndraft = nd;
+    run.T = T;
+    run.nd = nd;
 #if MK_SPEC_LOG
-    const int n0 = c.n;
-    int drafts[MAXD];
-    for (int i = 1; i < T; i++) drafts[i] = c.tok[i];
+    run.n0 = c.n;
+    for (int i = 1; i < T; i++) run.drafts[i] = c.tok[i];
 #endif
-    launch(MODE_DECODE, T, 0, 0, cp_k > 0 && nd == 0 && top > 0);
+    launch_start(MODE_DECODE, T, 0, 0, cp_k > 0 && nd == 0 && top > 0);
+}
+
+void MKEngine::Impl::step_run_on() {
+    if (wd_limit > 0.0 && wd_ev) CK(cudaEventRecord(wd_ev, 0));
+    run.on = true;
+    // (one query: Windows may hold a launch back until a call asks after it. One that finds the kernel running is no error)
+    const cudaError_t before = cudaPeekAtLastError();
+    if (cudaStreamQuery(0) == cudaErrorNotReady && before == cudaSuccess) cudaGetLastError();
+}
+
+int MKEngine::Impl::step_end(std::vector<int> & out) {
+    Ctl & c = hctl;
+    const int T = run.T, nd = run.nd;
+    const bool recorded = run.on && wd_limit > 0.0 && wd_ev;
+    run.on = false;
+    launch_end(recorded);
     after_launch([&] {
         ctl_fetch(c);
         stale_replay = false; // (this launch wrote the replay rows and q' the next one reads)
@@ -1738,7 +1792,7 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
         // dsmp are the previous tail's: nd_avail 0 keeps the next T, the tier rule and the spec log off them)
         nd_avail = nd > 0 ? std::min(nd, c.nd_prod) : 0;
 #if MK_SPEC_LOG
-        slog_cycle(n0, T, drafts, c);
+        slog_cycle(run.n0, T, run.drafts, c);
 #endif
         for (int i = 0; i < c.n_out; i++) out.push_back(c.out[i]);
         seq.insert(seq.end(), c.out, c.out + c.n_out);

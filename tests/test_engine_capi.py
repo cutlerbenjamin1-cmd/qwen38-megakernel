@@ -579,6 +579,13 @@ static int & per() {
     return v;
 }
 }
+namespace mkstep {
+enum { STEP, START, DRAIN };
+static int & op() {
+    static int v = STEP;
+    return v;
+}
+}
 namespace mkfeed {
 static const std::vector<int> *& toks() {
     static const std::vector<int> * v = nullptr;
@@ -590,6 +597,7 @@ static int & len() {
 }
 }
 struct MKEngine {
+    int step(std::vector<int> &) { return 0; } // (step ahead: tests/test_step_ahead.py)
     int cut = 0; // (truncate's length)
     void truncate(int len) { cut = len; }
     int slot_prefill(int, int budget) { return mkfeed::toks() ? 100 * mkfeed::len() + (int) mkfeed::toks()->size() - budget : -7; }

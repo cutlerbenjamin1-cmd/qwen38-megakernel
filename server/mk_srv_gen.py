@@ -75,9 +75,15 @@ class GenerateMixin:
 
     def start_reply(self, toks, max_new, images, gone, first_turn, asked, tools):
         """processes the prompt (load_prompt): (the reply's first token, the prompt tokens reused, the engine cycle: a
-        function returning the next tokens). SlotServer: in a slot, by the slot scheduler's thread"""
+        function returning the next tokens, given how many the reply can still take: own_step). SlotServer: in a slot, by
+        the slot scheduler's thread"""
         tok, reused = self.load_prompt(toks, images, gone, first_turn, asked, tools)
-        return tok, reused, self.eng.step if self.side is None else self.side_step
+        return tok, reused, self.own_step if self.side is None else self.side_step
+
+    def own_step(self, left=0):
+        """the next engine cycle's tokens. left: how many tokens can still come before the reply ends or its thinking may be
+        cut; with step ahead the cycle after this one runs meanwhile, unless this one uses them up"""
+        return self.eng.step_ahead(left) if self.ahead else self.eng.step()
 
     def eng_stats(self):
         """the engine's (decode cycles, drafted, accepted) counters, or None. They move in its decode cycles only and
@@ -121,8 +127,14 @@ class GenerateMixin:
         CON.status(text)
 
     def request_done(self):
-        """after each generation request (the handler): the status line goes, the keep-warm window restarts"""
+        """after each generation request, however it ended (the handler): the status line goes, the cycle that ran ahead of
+        the reply's end finishes, the keep-warm window restarts"""
         CON.status("")
+        if self.ahead:
+            try:
+                self.eng.step_finish()
+            except RuntimeError as e:  # (this reply is out; the next request would fail for it)
+                log(f"#{self.rid} the engine cycle past the reply's end failed: {e}: the next request prefills its prompt in full")
         self.eng.keep_warm()  # (MK_KEEP_WARM_S: the window restarts after every request)
 
     def generate(self, body, emit, gone=lambda: False):
@@ -268,7 +280,10 @@ class GenerateMixin:
                 if gone():  # once per engine cycle: a closed connection stops the GPU work here
                     aborted = True
                     break
-                pending = step()
+                left = max_new - n_gen
+                if own_think is not None and own_think.open:
+                    left = min(left, own_think.left())
+                pending = step(left)
                 if not pending:  # (--agents: the client left during the cycle (None), or the slot's context is full)
                     aborted = pending is None
                     break

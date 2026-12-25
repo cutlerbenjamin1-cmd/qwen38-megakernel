@@ -377,7 +377,7 @@ class Wiring(unittest.TestCase):
     """the launches take their rows from the functions the check calls"""
 
     def test_the_steps_use_the_same_rows(self):
-        solo = _cut("engine.cu", "int MKEngine::Impl::step_live(")
+        solo = _cut("engine.cu", "void MKEngine::Impl::step_start(")
         self.assertIn("const int T = solo_T(c, lk.k > 0 ? lk.k : nd_avail, lk.k == 0, ndraft, smp_temp);", solo)
         self.assertLess(solo.index("solo_T("), solo.index("ndraft = nd;"))  # (the last launch's depth, not this one's)
         batch = _cut("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step(")

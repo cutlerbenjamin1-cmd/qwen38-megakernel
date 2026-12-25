@@ -1,7 +1,7 @@
 """The decode steps' error paths without a GPU, cut out of the sources into a small library (a C++ compiler on PATH) around the
 Impl members they use. A host failure after a launch (no memory for the sequence or a draft list) is an MKCudaError, so the
 C API resets the sequence and a batched step fails every slot it ran on, the ones whose turn did not come too (engine_impl.h's
-after_launch and lanes_call, the ends of step_live and lanes_step). MKEngine::slot_begin refuses a prompt that does not fit, or
+after_launch and lanes_call, the ends of step_end and lanes_step). MKEngine::slot_begin refuses a prompt that does not fit, or
 bad sampling values, before anything of the slot changes. A launch without a finite logit clears the activations' scales,
 which a later batched pass reads for the rows that no slot owns (launch_failed). An exception that leaves pf_run between a
 side stream's launch and its join puts stream 0 behind that stream (SideJoin). A slot call that fails on a device which
@@ -122,8 +122,8 @@ struct MKEngine {
 @SIDE@;
 @CALL@
 @AFTER@
-        // the end of step_live (a launch of T rows that asked for nd drafts has run) and of lanes_step (lanes ks)
-        void step_end(std::vector<int> & out, int T, int nd) {
+        // the ends of step_end (a launch of T rows that asked for nd drafts has run) and of lanes_step (lanes ks)
+        void solo_end(std::vector<int> & out, int T, int nd) {
             Ctl & c = hctl;
 @SOLO@);
         }
@@ -201,7 +201,7 @@ EXPORT int mkt_solo(int fail_at) {
     I.fail_at = fail_at, I.adds = 0;
     I.next = Ctl{}, I.next.n_out = 1;
     std::vector<int> out;
-    return run([&] { I.step_end(out, 4, 3); });
+    return run([&] { I.solo_end(out, 4, 3); });
 }
 EXPORT int mkt_batch(int n, int fail_at) {
     I.fail_at = fail_at, I.adds = 0;
@@ -320,7 +320,7 @@ def _tu():
         "@CALL@": _cut("engine_impl.h", "    template <class F> void lanes_call("),
         "@SIDE@": _cut("engine_impl.h", "    struct SideJoin {"),
         "@AFTER@": _cut("engine_impl.h", "    template <class F> static void after_launch("),
-        "@SOLO@": _after("engine.cu", "int MKEngine::Impl::step_live("),
+        "@SOLO@": _after("engine.cu", "int MKEngine::Impl::step_end("),
         "@BATCH@": _after("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step("),
         "@PROFS@": _line("engine.cu", r"^    if \(profiling\b.*\bprof_collect\(T\).*$"),
         "@PROFB@": _line("lanes.cu", r"^    if \(profiling\b.*\bprof_collect\(0\).*$"),

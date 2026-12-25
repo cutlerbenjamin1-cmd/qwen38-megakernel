@@ -181,6 +181,11 @@ class Engine:
         if self.ck_pins:
             L.mk_ck_pin.restype, L.mk_ck_pin.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
             L.mk_ck_pinned.restype, L.mk_ck_pinned.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
+        # step ahead: a step launches the next cycle before it returns its tokens (libraries before it: the next call does)
+        self.steps_ahead = hasattr(L, "mk_step_ahead") and hasattr(L, "mk_step_finish")
+        if self.steps_ahead:
+            L.mk_step_ahead.restype, L.mk_step_ahead.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int, ctypes.c_int]
+            L.mk_step_finish.restype, L.mk_step_finish.argtypes = ctypes.c_int, [vp]
         # tokens fed into a running reply (--think-cap; libraries before it: the thinking is never cut)
         self.feeds = hasattr(L, "mk_feed") and hasattr(L, "mk_slot_feed")
         if self.feeds:
@@ -431,6 +436,20 @@ class Engine:
         if n < 0:
             raise self._err("decode")
         return list(out[:n])
+
+    def step_ahead(self, left):
+        """step for a reply that may still take `left` tokens, this cycle's included: unless they are used up or one of the
+        cycle's ends the reply, the next cycle already runs when this returns (step_finish: the reply ended otherwise)"""
+        out = (ctypes.c_int * 16)()
+        n = self.L.mk_step_ahead(self.h, out, 16, left)
+        if n < 0:
+            raise self._err("decode")
+        return list(out[:n])
+
+    def step_finish(self):
+        """the cycle step_ahead left running, if any, ends: its tokens stay in the sequence, uncounted"""
+        if self.L.mk_step_finish(self.h) < 0:
+            raise self._err("decode")
 
     def feed(self, at, toks):
         """goes on in the running reply with toks from position `at` of the sequence on, in place of what the model emitted

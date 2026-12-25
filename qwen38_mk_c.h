@@ -102,6 +102,15 @@ void mk_prefill_progress(void * hp, int * done, int * total);
 /* one decode cycle: writes 1 .. n_draft + 1 tokens, returns the count (negative: error; a cap below n_draft + 1 is
  * refused before the step runs) */
 int mk_step(void * hp, int * out, int cap);
+/* mk_step for a reply that may still take `left` tokens, this cycle's included: when it returns fewer than that and none
+ * of them ends the reply, it has also launched the next cycle, which runs while the caller hands these tokens out. The next
+ * mk_step_ahead or mk_step returns that cycle's tokens, and any other call that needs the GPU or reads the sequence ends
+ * it first, its tokens then in the sequence only (not in the counters either). So left ends where the caller may drop
+ * tokens (mk_truncate, mk_feed), and a reply that ended is followed by mk_step_finish. An error of that launch is the next
+ * call's. left <= 0: mk_step */
+int mk_step_ahead(void * hp, int * out, int cap, int left);
+/* ends the cycle that mk_step_ahead left running, if one does: 0, or -1 (it failed: the sequence is reset) */
+int mk_step_finish(void * hp);
 void mk_reset(void * hp);
 /* drops emitted tokens beyond len positions */
 int mk_truncate(void * hp, int len);

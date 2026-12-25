@@ -27,7 +27,7 @@ MK_MAX_VIDEO_FRAMES MK_MEMLOG MK_MIN_P MK_MMPROJ MK_MODEL MK_MTP MK_MTP_KVC MK_M
 MK_PAR_RMAX MK_PFX MK_PF_BN MK_PF_CAP MK_PF_CHUNK MK_PF_GAPS MK_PF_GLU_MIX MK_PF_MIX MK_PF_PROFILE MK_PF_SOLO MK_PF_SYNC
 MK_PF_Y1 MK_PLAIN MK_POISON MK_POISON_LOG MK_POISON_SKIP MK_POLICY MK_PREFILL MK_PROFILE MK_PROFILE_SEQ MK_PROF_DUMP
 MK_PROF_DUMP_FILE MK_PROF_DUMP_N MK_PYTHON MK_RC MK_REASONING_FORMAT MK_REENC3 MK_REQUEST_TIMEOUT_S MK_RESERVE_EARLY
-MK_SIDE_MAX MK_SLOT_CK MK_SLOT_RESERVE_MIB MK_SLOT_SPILL MK_SPEC_LOG_FILE MK_STACK_LIMIT MK_STATE MK_STATE_WARM_MS
+MK_SIDE_MAX MK_SLOT_CK MK_SLOT_RESERVE_MIB MK_SLOT_SPILL MK_SPEC_LOG_FILE MK_STACK_LIMIT MK_STATE MK_STATE_WARM_MS MK_STEP_AHEAD
 MK_STORE_CHUNK_MIB MK_STORE_LIVE MK_TEMP MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT MK_THINK_CAP MK_TIMEOUT_S MK_TOP_K MK_TOP_P MK_VERBOSE
 MK_VIDEO_CACHE_MB MK_VIDEO_CODECS MK_VIDEO_FPS
 MK_VIDEO_MAX_TOKENS MK_VOCAB_SERIAL MK_VRAM_MARGIN MK_VRAM_OVERCOMMIT MK_WATCHDOG MK_WATCHDOG_SPIN MK_WDIGEST
@@ -119,7 +119,7 @@ class InfoMixin:
             "checkpoints": {"pool": bool(g(e, "pool", False)), "every": g(a, "ck_every"), "messages": bool(g(a, "ck_msgs")),
                             "pinned": bool(g(a, "ck_pin") and g(e, "ck_pins", False)),
                             "slots": self.env_number("MK_CK_SLOTS", 8)},
-            "think_cap": "off" if self.think_cap is None else self.think_cap,
+            "think_cap": "off" if self.think_cap is None else self.think_cap, "step_ahead": self.ahead,
             "keep_warm_s": self.warm_s, "prefill_cancel": bool(g(e, "_cancel", False)),
             "pinned_host_mib": g(e, "pinned_mib", lambda: None)(),  # (page-locked host memory now; None: an older library)
             "host_cache": None if self.parked is None else {

@@ -61,6 +61,11 @@ class ThinkCap:
         self.cut = None  # (the thinking tokens kept, the tokens fed), once the thinking was cut
         self.recent = []  # the last tokens of the cycles before: a character's bytes can span four
 
+    def left(self):
+        """how many tokens the next cycle can hold before the cut may lie in it, and one more: a cycle of fewer leaves nothing
+        to drop, so the one after it may be launched before these tokens are looked at (Engine.step_ahead's left)"""
+        return self.cap - self.n + 1
+
     def look(self, toks):
         """toks: the reply's next tokens. None: they stay as they are. (keep, ids): the thinking is cut inside them, after
         their first keep tokens, and ids are fed in place of the rest"""
