@@ -887,10 +887,16 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   #30736): the same token counts and pixels as its `llama-server --mmproj` and `--vision-backend mtmd`. (llama.cpp
   b10246 and older pad a bilinear resize, round half up, and merge two images of the same size with no text
   between them into one temporal pair; this server and Hugging Face keep them as two stills.) EXIF orientation is not
-  applied (as in llama.cpp; Hugging Face's loader applies it): rotate phone photos before sending them.
+  applied (as in llama.cpp; Hugging Face's loader applies it): rotate phone photos before sending them. One thing is not
+  llama-server's: transparent areas (next point).
   `--image-min-tokens` / `--image-max-tokens` set the limits (fewer tokens encode faster; without them an mmproj's own
   `clip.vision.image_min_pixels` / `image_max_pixels`, as llama.cpp reads them, else 8 / 4,096). The cpu backend keeps
   its working memory for the next image: about 1.07 GB of RAM after one of 4,096 tokens, less with a lower limit.
+- **Transparent areas** of a PNG or GIF become white, each pixel blended by its alpha, as Qwen's own
+  preprocessing, Hugging Face's and vLLM's have it; llama-server drops the alpha channel, which shows the colour under
+  it, mostly black: a dark diagram drawn on a clear background was black on black. When what is visible is itself nearly
+  white (a mean brightness over 215 of 255: a white icon), the background is black. Pictures without transparent pixels
+  keep their pixels. `MK_IMAGE_ALPHA=drop` gives llama-server's.
 - **Image formats:** PNG, JPEG, GIF (its first frame) and BMP. The other formats stb_image reads (TGA, PSD, HDR, PIC,
   PNM) are refused with a 400: their loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149).
 - **Decoding:** a file whose decode would cost more time or memory than its header's size allows is refused (400): a

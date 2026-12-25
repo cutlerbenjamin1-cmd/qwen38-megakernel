@@ -255,7 +255,7 @@ Everything else is read from the environment by the server or the engine, so it 
 launcher: `MK_KV`, `MK_KV_WIN`, `MK_KEEP_WARM_S`, `MK_DRAFT_Q4`, `MK_MTP`, `MK_NO_MTP`, `MK_SIDE_MAX`, `MK_PARK_MIB`,
 `MK_ALLOW_HOSTS`, `MK_CORS_ORIGINS`, `MK_API_KEY`, `MK_CHAT_TEMPLATE_KWARGS`, `MK_CONTENT_SPECIALS`,
 `MK_REASONING_FORMAT`, `MK_TIMEOUT_S`, `MK_REQUEST_TIMEOUT_S`, `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`,
-`MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_VIDEO_CODECS`,
+`MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_IMAGE_ALPHA`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_VIDEO_CODECS`,
 `MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`, `MK_LOOKUP`, `MK_PF_MIX`, `MK_PF_CHUNK`, `MK_PF_SOLO`,
 `MK_CK_EVERY`, `MK_VERBOSE`, `MK_PLAIN`, `MK_CONSOLE_LOG` (most of them also described at the top of
 `scripts/serve.sh`) and every engine variable below.
@@ -348,6 +348,7 @@ Read by the server only (there is no option for them):
 | `MK_PF_MIX` | `256` | `--agents`: rows of a waiting prompt fed right before each decode cycle of the decoding slots (`mk_slot_prefill`, then `mk_slots_step`: separate launches), so they keep decoding while a long prompt is read; `0`: `MK_PF_CHUNK` tokens between the cycles. With `MK_EXACT` (the `--agents` default) a chunk before the prompt's last ends on the 32-token scan grid (up to 31 tokens off this budget), a last chunk of 32 tokens or fewer joins the one before (so the prompt keeps its checkpoint), and the chunking changes no reply |
 | `MK_PF_CHUNK` | `512` | `--agents` with `MK_PF_MIX=0`: prompt tokens fed between two decode cycles (`0`: the whole prompt, the other slots wait); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX` |
 | `MK_PF_SOLO` | `0` | `--agents`: prompt tokens fed per call while no slot decodes (`0`: the whole prompt); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX`. With `-v` the server names it at start (`[mk] slot prefill chunk: 100 tokens (MK_PF_SOLO 100)`) |
+| `MK_IMAGE_ALPHA` | `white` | the transparent areas of a PNG or GIF: `white` (black behind a picture whose visible part is nearly white), or `drop`: the colour the file has under them, mostly black, as llama-server shows them. Read by the vision library. Pictures without transparent pixels are the same with both ([SERVER.md](SERVER.md#images)) |
 | `MK_IMAGE_MAX_PIXELS` | `100000000` | largest image or video frame in pixels, checked from the file header before decoding; also read by the vision library. The server reads it only with `--mmproj`. An image's decode is held to its header's size by fixed limits (no setting: a JPEG's scans, a GIF's LZW strings, the decode's memory at 32 bytes a pixel), which no valid file reaches ([SERVER.md](SERVER.md#limits)) |
 
 `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`, `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_MAX_VIDEO_FRAMES` and (with

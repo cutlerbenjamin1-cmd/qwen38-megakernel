@@ -42,7 +42,8 @@
 // vendored version in llama.cpp v1.0.0). stb's own limit of a side (2^24 pixels) applies; at the default pixel cap the
 // header checks (the cap, an aspect ratio of at most 200) refuse any side over ~141,000 pixels before it. Its
 // allocations go through decode_limits' (the memory budget of a decode). Its asserts are off: a crafted JPEG fails one
-// (a Huffman code of index 255, which the fast table reads as "not here"), and abort() would end the server
+// (a Huffman code of index 255, which the fast table reads as "not here"), and abort() would end the server.
+// Transparent areas are not llama-server's (it drops the alpha channel): on_background
 #define MKV_MAX_PIXELS_DEFAULT 100000000
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
@@ -152,12 +153,42 @@ std::string decode_limit_error(const unsigned char * data, size_t len) {
     return "";
 }
 
-// stb_image's decode (3 channels) of a file whose header passed the checks (w x h pixels), within the memory a valid
-// image of that size needs (decode_limits::budget_bytes); NULL when it fails, with g_err set if over that budget
-unsigned char * decode_rgb(const unsigned char * data, size_t len, int w, int h, int & nx, int & ny) {
+// MK_IMAGE_ALPHA: what shows through the transparent areas of a PNG or GIF: white (default, on_background), or drop: the
+// colour the file has under them, mostly black (llama-server's pixels)
+bool alpha_env() {
+    const char * s = getenv("MK_IMAGE_ALPHA");
+    if (!s || !*s || strcmp(s, "white") == 0) return true;
+    if (strcmp(s, "drop") == 0) return false;
+    throw std::runtime_error(std::string("MK_IMAGE_ALPHA: expected white or drop, not ") + s);
+}
+
+// n RGBA pixels -> RGB in place, over white, as Qwen's own preprocessing (qwen_vl_utils' to_rgb, Pillow's paste: the same
+// rounding), Hugging Face's and vLLM's have it: a dark drawing on a clear background stays a drawing. Over black when what
+// is visible is itself nearly white (a mean brightness over 215 of 255, by alpha), as a white icon would vanish
+void on_background(unsigned char * px, size_t n) {
+    uint64_t alpha = 0, light = 0;
+    for (size_t i = 0; i < n; i++) {
+        const unsigned char * p = px + 4 * i;
+        alpha += p[3];
+        light += (uint64_t) p[3] * (299u * p[0] + 587u * p[1] + 114u * p[2]);
+    }
+    const unsigned bg = light > alpha * 215000 ? 0 : 255;
+    for (size_t i = 0; i < n; i++) {
+        const unsigned a = px[4 * i + 3];
+        for (size_t c = 0; c < 3; c++) px[3 * i + c] = (unsigned char) ((px[4 * i + c] * a + bg * (255 - a) + 127) / 255);
+    }
+}
+
+// stb_image's decode of a file whose header passed the checks (w x h pixels, comp channels) to RGB, within the memory a
+// valid image of that size needs (decode_limits::budget_bytes); NULL when it fails, with g_err set if over that budget.
+// alpha: transparent areas go on a background (every GIF has comp 4; an opaque pixel keeps its value). Not a BMP's: what
+// writes its fourth byte often leaves it undefined
+unsigned char * decode_rgb(const unsigned char * data, size_t len, int w, int h, int comp, bool alpha, int & nx, int & ny) {
     decode_limits::Budget budget(decode_limits::budget_bytes((long long) w * h, len));
+    const bool blend = alpha && (comp == 2 || comp == 4) && data[0] != 'B';
     int nc = 0;
-    unsigned char * rgb = stbi_load_from_memory(data, (int) len, &nx, &ny, &nc, 3);
+    unsigned char * rgb = stbi_load_from_memory(data, (int) len, &nx, &ny, &nc, blend ? 4 : 3);
+    if (rgb && blend) on_background(rgb, (size_t) nx * ny);
     if (!rgb && budget.hit)
         g_err = "cannot decode the image: its data expands past the " + std::to_string(budget.most >> 20) + " MiB that an image of " +
                 std::to_string(w) + " x " + std::to_string(h) + " pixels needs at most (corrupt or hostile data)";
@@ -233,6 +264,7 @@ int check_mtmd_projector(const char * mmproj, long long & min_px, long long & ma
 struct mkv_ctx {
     int backend = 0; // MKV_BACKEND_CPU or MKV_BACKEND_MTMD
     long long max_pixels = 0; // MK_IMAGE_MAX_PIXELS
+    bool alpha = true;        // MK_IMAGE_ALPHA
     long long min_px = 8 * 1024, max_px = 4096 * 1024; // mtmd: the resize's limits in pixels (mtmd_size_error)
     int n_embd = 0;
     int n_threads = 0;
@@ -275,6 +307,7 @@ mkv_ctx * mkv_new(const char * mmproj, const char * text_model, struct mkv_param
     auto * c = new mkv_ctx;
     try {
         c->max_pixels = max_pixels_env();
+        c->alpha = alpha_env();
         g_verbose = params.verbose != 0;
         const int threads = params.n_threads > 0 ? params.n_threads : default_threads();
         std::string why_not_cpu;
@@ -382,7 +415,7 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
 #ifndef MKV_NO_VIT
     if (c->backend == MKV_BACKEND_CPU) {
         int nx = 0, ny = 0;
-        unsigned char * rgb = decode_rgb(data, len, w, h, nx, ny);
+        unsigned char * rgb = decode_rgb(data, len, w, h, comp, c->alpha, nx, ny);
         if (!rgb || nx <= 0 || ny <= 0 || (long long) nx * ny > c->max_pixels) {
             if (rgb) stbi_image_free(rgb);
             if (g_err.empty()) g_err = "cannot decode the image";
@@ -413,7 +446,7 @@ mkv_image * mkv_image_load(mkv_ctx * c, const unsigned char * data, size_t len) 
     if (!g_err.empty()) return nullptr;
     // (not mtmd_helper_bitmap_init_from_buf: its stb has every loader, and a failed decode goes to an ffmpeg on PATH)
     int nx = 0, ny = 0;
-    unsigned char * rgb = decode_rgb(data, len, w, h, nx, ny);
+    unsigned char * rgb = decode_rgb(data, len, w, h, comp, c->alpha, nx, ny);
     if (!rgb || nx <= 0 || ny <= 0 || (long long) nx * ny > c->max_pixels) {
         if (rgb) stbi_image_free(rgb);
         if (g_err.empty()) g_err = "cannot decode the image";

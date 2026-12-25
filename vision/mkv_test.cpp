@@ -3,7 +3,7 @@
 // size before any decode (MK_IMAGE_MAX_PIXELS, an aspect ratio over 200), sizes at the limits accepted, files past the
 // decoder's limits refused (decode_limits.h: a JPEG of too many scans, a GIF whose LZW data expands past its frame, a
 // PNG that inflates past its header's size) beside valid ones, an mmproj whose tensors lie past its end refused before
-// they are allocated, a lone video frame encoded as the still image of its pixels, frame pairs, rows independent of the
+// they are allocated, transparent areas on white (or black behind white ink, or dropped), a lone video frame encoded as the still image of its pixels, frame pairs, rows independent of the
 // thread count, the default thread count from the CPUs the process may run on (Linux). Prints one line per check and a
 // hash of each encode's rows.
 // Build (after `make vision`, with the same llama.cpp), from the repo root, as one line:
@@ -235,45 +235,57 @@ std::vector<unsigned char> gif(int w, int h, bool bomb, size_t bytes = 0) {
     return b;
 }
 
-// an RGB8 PNG of w x h pixels; zeros > 0: its zlib stream inflates to that many zero bytes (one fixed-Huffman block:
-// a literal 0, then copies of 258 bytes at distance 1), whatever the header's size; else the pixels in a stored block
-std::vector<unsigned char> png(int w, int h, size_t zeros = 0) {
-    std::vector<unsigned char> z = {0x78, 0x01};
-    if (zeros) {
-        Bits d;
-        d.put(1, 1);
-        d.put(1, 2);
-        d.huff(0x30, 8);
-        for (size_t k = 1; k < zeros; k += 258) d.huff(0xC5, 8), d.huff(0, 5);
-        d.huff(0, 7);
-        const std::vector<unsigned char> s = d.done();
-        z.insert(z.end(), s.begin(), s.end());
-    } else {
-        const std::vector<unsigned char> px = pixels(w, h, 3);
-        std::vector<unsigned char> raw;
-        for (int y = 0; y < h; y++) {
-            raw.push_back(0);
-            raw.insert(raw.end(), px.begin() + (long) y * w * 3, px.begin() + (long) (y + 1) * w * 3);
-        }
-        const size_t n = raw.size(); // (under 65,536 bytes: one stored block)
-        z.insert(z.end(), {1, (unsigned char) n, (unsigned char) (n >> 8), (unsigned char) ~n, (unsigned char) (~n >> 8)});
-        z.insert(z.end(), raw.begin(), raw.end());
-    }
-    std::vector<unsigned char> b = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+// a PNG file: its header (8 bits a sample, colour type `type`), the chunks pre, one IDAT (z, a zlib stream)
+using Chunks = std::vector<std::pair<const char *, std::vector<unsigned char>>>;
+std::vector<unsigned char> png_file(int w, int h, int type, const Chunks & pre, const std::vector<unsigned char> & z) {
+    std::vector<unsigned char> b = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, ihdr;
     auto chunk = [&](const char * t, const std::vector<unsigned char> & d) { // (stb_image does not check the CRCs)
         for (int s : {24, 16, 8, 0}) b.push_back((unsigned char) (d.size() >> s));
         b.insert(b.end(), t, t + 4);
         b.insert(b.end(), d.begin(), d.end());
         b.insert(b.end(), 4, 0);
     };
-    std::vector<unsigned char> ihdr;
     for (int v : {w, h})
         for (int s : {24, 16, 8, 0}) ihdr.push_back((unsigned char) (v >> s));
-    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
+    ihdr.insert(ihdr.end(), {8, (unsigned char) type, 0, 0, 0});
     chunk("IHDR", ihdr);
+    for (const auto & c : pre) chunk(c.first, c.second);
     chunk("IDAT", z);
     chunk("IEND", {});
     return b;
+}
+
+// a PNG of colour type `type` (8 bits a sample) from its samples, rows from the top; pre: the PLTE and tRNS chunks
+std::vector<unsigned char> png_of(int w, int h, int type, const std::vector<unsigned char> & px, const Chunks & pre = {}) {
+    const size_t row = px.size() / h;
+    std::vector<unsigned char> raw, z = {0x78, 0x01};
+    for (int y = 0; y < h; y++) {
+        raw.push_back(0);
+        raw.insert(raw.end(), px.begin() + (long) (y * row), px.begin() + (long) ((y + 1) * row));
+    }
+    for (size_t i = 0; i < raw.size(); i += 65535) { // (stored blocks)
+        const size_t n = std::min<size_t>(65535, raw.size() - i);
+        z.insert(z.end(), {(unsigned char) (i + n == raw.size()), (unsigned char) n, (unsigned char) (n >> 8), (unsigned char) ~n,
+                           (unsigned char) (~n >> 8)});
+        z.insert(z.end(), raw.begin() + (long) i, raw.begin() + (long) (i + n));
+    }
+    return png_file(w, h, type, pre, z);
+}
+
+// an RGB8 PNG of w x h pixels; zeros > 0: its zlib stream inflates to that many zero bytes (one fixed-Huffman block:
+// a literal 0, then copies of 258 bytes at distance 1), whatever the header's size
+std::vector<unsigned char> png(int w, int h, size_t zeros = 0) {
+    if (!zeros) return png_of(w, h, 2, pixels(w, h, 3));
+    std::vector<unsigned char> z = {0x78, 0x01};
+    Bits d;
+    d.put(1, 1);
+    d.put(1, 2);
+    d.huff(0x30, 8);
+    for (size_t k = 1; k < zeros; k += 258) d.huff(0xC5, 8), d.huff(0, 5);
+    d.huff(0, 7);
+    const std::vector<unsigned char> s = d.done();
+    z.insert(z.end(), s.begin(), s.end());
+    return png_file(w, h, 2, {}, z);
 }
 
 uint64_t fnv(const float * p, size_t n) {
@@ -292,6 +304,14 @@ std::vector<float> rows_of(mkv_ctx * c, mkv_image * im) {
     }
     mkv_image_free(im);
     return r;
+}
+
+void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
 }
 
 bool refused(mkv_image * im, const char * part) {
@@ -404,6 +424,90 @@ int main(int argc, char ** argv) {
         for (int i = 0; i < 4; i++) down[22 + i] = (unsigned char) ((uint32_t) -h >> (8 * i));
         const std::vector<float> a = rows_of(c, mkv_image_load(c, up.data(), up.size()));
         check(!a.empty() && a == rows_of(c, mkv_image_load(c, down.data(), down.size())), "BMP 40 x 24 stored top-down: the rows of the bottom-up one");
+    }
+    { // transparent areas: the rows of the same picture on white (each pixel blended by its alpha, rounded to nearest)
+        const int w = 96, h = 64;
+        const size_t n = (size_t) w * h;
+        const std::vector<unsigned char> px = pixels(w, h, 9);
+        const unsigned char alphas[] = {0, 1, 100, 128, 254, 255};
+        // (rgb with the alpha of every pixel, over the background bg)
+        auto over = [&](const std::vector<unsigned char> & rgb, const std::vector<unsigned char> & a, int bg) {
+            std::vector<unsigned char> o(3 * n);
+            for (size_t i = 0; i < 3 * n; i++) o[i] = (unsigned char) ((rgb[i] * a[i / 3] + bg * (255 - a[i / 3]) + 127) / 255);
+            return o;
+        };
+        auto load = [&](mkv_ctx * k, const std::vector<unsigned char> & f) { return rows_of(k, mkv_image_load(k, f.data(), f.size())); };
+        auto on = [&](const std::vector<unsigned char> & rgb) { return load(c, bmp(w, h, rgb)); };
+        std::vector<unsigned char> a(n), a01(n), rgba, dark = px, light = px, grey, greys, idx(n), pal, trns, keyed = px, ka(n);
+        for (size_t i = 0; i < n; i++) a[i] = alphas[(i / w / 11 + i % w / 7) % 6], a01[i] = i % 5 ? 255 : 0;
+        for (unsigned char & v : dark) v = (unsigned char) (v / 3);
+        for (unsigned char & v : light) v = (unsigned char) (225 + v / 9);
+        auto with = [&](const std::vector<unsigned char> & rgb) {
+            std::vector<unsigned char> o;
+            for (size_t i = 0; i < n; i++) o.insert(o.end(), {rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2], a[i]});
+            return o;
+        };
+        check(load(c, png_of(w, h, 6, with(dark))) == on(over(dark, a, 255)), "RGBA PNG, dark ink: its rows on white");
+        check(load(c, png_of(w, h, 6, with(light))) == on(over(light, a, 0)), "RGBA PNG, nearly white ink: its rows on black");
+        for (size_t i = 0; i < n; i++) grey.insert(grey.end(), {dark[3 * i], a[i]}), greys.insert(greys.end(), 3, dark[3 * i]);
+        check(load(c, png_of(w, h, 4, grey)) == on(over(greys, a, 255)), "grey PNG with alpha: its rows on white");
+        // (a palette of 4 with alphas 0, 90, 255 and none given; a colour that means transparent)
+        const std::vector<unsigned char> colours = {10, 20, 30, 200, 0, 0, 0, 90, 0, 5, 5, 120}, pa = {0, 90, 255};
+        std::vector<unsigned char> prgb(3 * n), palpha(n);
+        for (size_t i = 0; i < n; i++) {
+            idx[i] = (unsigned char) (px[3 * i] % 4);
+            for (int k = 0; k < 3; k++) prgb[3 * i + k] = colours[idx[i] * 3 + k];
+            palpha[i] = idx[i] < 3 ? pa[idx[i]] : 255;
+            if (i % 7 == 0) keyed[3 * i] = 0, keyed[3 * i + 1] = 1, keyed[3 * i + 2] = 2;
+            ka[i] = keyed[3 * i] == 0 && keyed[3 * i + 1] == 1 && keyed[3 * i + 2] == 2 ? 0 : 255;
+        }
+        check(load(c, png_of(w, h, 3, idx, {{"PLTE", colours}, {"tRNS", pa}})) == on(over(prgb, palpha, 255)), "palette PNG with tRNS: its rows on white");
+        check(load(c, png_of(w, h, 2, keyed, {{"tRNS", {0, 0, 0, 1, 0, 2}}})) == on(over(keyed, ka, 255)), "RGB PNG with a transparent colour: its rows on white");
+        // (nothing visible: white; opaque: the file's own values, whatever its brightness)
+        std::vector<unsigned char> none = with(dark), full = with(light);
+        for (size_t i = 0; i < n; i++) none[4 * i + 3] = 0, full[4 * i + 3] = 255;
+        check(load(c, png_of(w, h, 6, none)) == on(std::vector<unsigned char>(3 * n, 255)), "a PNG with nothing visible: white");
+        check(load(c, png_of(w, h, 6, full)) == on(light), "an opaque RGBA PNG: the rows of its RGB");
+        // (a GIF: colour 1 of its 4 marked transparent by a graphic control extension)
+        std::vector<unsigned char> g = gif(w, h, false);
+        const std::vector<float> plain = load(c, g);
+        std::vector<unsigned char> grgb(3 * n), galpha(n);
+        for (size_t i = 0; i < n; i++) {
+            const int k = (int) ((i % w + i / w) % 4);
+            for (int m = 0; m < 3; m++) grgb[3 * i + m] = g[13 + 3 * k + m];
+            galpha[i] = k == 1 ? 0 : 255;
+        }
+        check(!plain.empty() && plain == on(grgb), "an opaque GIF: the rows of its colours");
+        const unsigned char gce[] = {0x21, 0xF9, 4, 1, 0, 0, 1, 0};
+        g.insert(g.begin() + 25, gce, gce + sizeof gce);
+        check(load(c, g) == on(over(grgb, galpha, 255)), "a GIF with a transparent colour: its rows on white");
+        // MK_IMAGE_ALPHA=drop: the colours under the transparent areas
+        set_env("MK_IMAGE_ALPHA", "drop");
+        mkv_ctx * cd = mkv_new(tower.c_str(), "", p);
+        check(cd && load(cd, png_of(w, h, 6, with(dark))) == on(dark), "MK_IMAGE_ALPHA=drop: the rows without the alpha channel");
+        mkv_free(cd);
+        set_env("MK_IMAGE_ALPHA", "blue");
+        cd = mkv_new(tower.c_str(), "", p);
+        check(!cd && strstr(mkv_last_error(), "MK_IMAGE_ALPHA: expected white or drop"), "MK_IMAGE_ALPHA=blue refused");
+        mkv_free(cd);
+        set_env("MK_IMAGE_ALPHA", "");
+        // damaged files: 6,000 of the ones above cut short or with bytes changed (no CRC stops stb_image): each is decoded
+        // or refused with a message
+        const std::vector<unsigned char> seeds[] = {png_of(w, h, 6, with(dark)), png_of(w, h, 4, grey), g,
+                                                    png_of(w, h, 3, idx, {{"PLTE", colours}, {"tRNS", pa}})};
+        uint32_t r = 77;
+        auto rnd = [&](size_t k) { return (size_t) ((r = r * 1664525u + 1013904223u) >> 8) % k; };
+        int decoded = 0, silent = 0;
+        for (int i = 0; i < 6000; i++) {
+            std::vector<unsigned char> f = seeds[i % 4];
+            if (i % 3 == 0) f.resize(1 + rnd(f.size()));
+            for (size_t k = i % 3 == 0 ? 0 : 1 + rnd(4); k > 0; k--) f[i % 2 ? rnd(f.size()) : rnd(std::min<size_t>(f.size(), 120))] = (unsigned char) rnd(256);
+            mkv_image * im = mkv_image_load(c, f.data(), f.size());
+            decoded += im != nullptr;
+            silent += im == nullptr && !*mkv_last_error();
+            mkv_image_free(im);
+        }
+        check(decoded > 500 && decoded < 5500 && silent == 0, "6000 damaged PNG and GIF files with transparent areas: " + std::to_string(decoded) + " decoded, the others refused");
     }
     // at the limit: decoded and encoded
     for (auto wh : {std::pair<int, int>{1, 200}, {200, 1}, {3, 600}, {600, 3}}) {
