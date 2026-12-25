@@ -380,7 +380,7 @@ the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: e
 |---|---|---|---|---|
 | `MK_KV` | empty: q8_0 everywhere | per-layer K / V formats on top of the q8_0 cache ([presets, syntax](#kv-cache-presets)) | changes (lossy, KL-gated) | opt-in |
 | `MK_KV_WIN` | `0`: no window | with `MK_KV`: the most recent W positions of every low-bit side also kept as q8_0 in a ring (W up to 2^30, a bound of the ring arithmetic; without `MK_KV`, or when every side of it has 8 bits, the load says it is ignored) | changes (closer to q8_0) | opt-in |
-| `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 31: the window starts on a 32-position tile). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s | drafts only | slower |
+| `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 35: the window starts on a 32-position tile, for all of a pass's rows). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s | drafts only | slower |
 
 ### Exact reuse and checkpoints
 
@@ -401,7 +401,7 @@ the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: e
 | `MK_MTP_Q4` | `1` | the MTP layer's matrices stored wider than Q4_K are re-quantized to Q4_K at load (-107 MiB), IQ4_NL too. Always on: `0` (as stored) and `ab` (both copies) are refused ([why](ENGINE.md#the-gguf)) | drafts only | served |
 | `MK_MTP` | unset | the MTP layer from another GGUF of the same model (as `--mtp`; the CLI's and server's options win) | drafts only | option |
 | `MK_NO_MTP` | unset | `1`: no MTP layer, plain decoding at depth 0 (as `--no-mtp`) | drafts only | option |
-| `MK_MTP_KVC` | `1` | the MTP catch-up rows before the last 5 compute K / V only; `0`: the full pass. +0.9% at 38k, +0.7% at 101.6k | same (identical drafts) | served |
+| `MK_MTP_KVC` | `1` | the MTP catch-up rows before the last 5 compute K / V only; `0`: the full pass (with `--agents` the batched passes keep `1`'s form). +0.9% at 38k, +0.7% at 101.6k | same (identical drafts) | served |
 
 ### MK_POLICY keys
 
@@ -417,7 +417,7 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `drop` | none (the deepest draft: `droplast`) | drop a draft whose running product falls below this (every draft) |
 | `stopK`, `dropK` | - | the same for draft K alone (K = 1-7; 1-15 in a deep-pass build), e.g. `drop4=0.4` |
 | `droplast` | `0.4` | drop the deepest draft below this |
-| `g7` | `1` | the gates for depths above 5: stop after drafts 2-4 below 0.25, drop draft 5 below 0.3, stop after drafts 5-6 below 0.3, never drop the deepest draft. Any explicit `stop` / `drop` key turns it off, unless `g7=1` follows it. +2.0% at 38k and +4.1% at 101.6k greedy, together with `MK_MTP_KVC` |
+| `g7` | `1` | the gates for depths above 5: stop after drafts 2-4 below 0.25, drop draft 5 below 0.3, stop after drafts 5-6 below 0.3, never drop the deepest draft. Any explicit `stop`, `drop`, `stopK`, `dropK` or `droplast` key turns it off, unless `g7=1` follows it. +2.0% at 38k and +4.1% at 101.6k greedy, together with `MK_MTP_KVC` |
 | `dstop` | `0.5` | [deep-pass build](EXPERIMENTAL.md#the-deep-pass) at depths above 7, with `g7`: stop after drafts 8 and later below this (after draft 7 below `stop`'s 0.4) |
 | `tier` | `3` | deep-pass build: a cycle verifies its drafts past the 7th (the 16-row pass) only when the sum of the running products of their MTP probabilities, the MTP's own estimate of how many of them will be accepted, is at least this; else up to 7 drafts. `0`: no such condition. With sampled drafts verified by sampling (`h1=1`), the sum uses only what is known before the 8th draft is drawn: the running product through the 8th draft's probability, then that probability again for each further draft up to the depth (choosing by the later drafts' own probabilities which drafts get verified would bias the output) |
 | `dctx` | off | from position N on, at most 4 drafts |
@@ -645,7 +645,7 @@ Model and engine (one per process; in `--batch` mode these stay the command line
 | `--kv f16\|q8\|auto` | `auto` | KV cache format; `auto`: q8_0 when fp16 does not fit, or when `MK_KV` is set |
 | `--draft-vocab FILE` | none: the full lm_head | the draft head's vocabulary (`draft_vocab_32k.bin`) |
 | `--mtp FILE`, `--no-mtp` | the model file's MTP layer | as the server's options (env `MK_MTP`, `MK_NO_MTP=1`) |
-| `--batch FILE` | - | one job per line (the job options below plus `-o <prefix>`: stdout to `<prefix>.out`, stderr to `<prefix>.err`), one model load, the engine reset between jobs: each job's output equals a separate run's; `#` lines are comments |
+| `--batch FILE` | - | one job per line (the job options below plus `-o <prefix>`: stdout to `<prefix>.out`, stderr to `<prefix>.err`), one model load, the engine reset between jobs: each job's output equals a separate run's; `#` lines are comments. A `\` outside quotes escapes the next character: write Windows paths with `/` or in quotes |
 
 Generation job (the command line's job, and the defaults of every `--batch` line):
 
@@ -677,8 +677,8 @@ Scoring and measurement:
 | `--score-path prefill\|decode\|mixed` | `prefill` | which kernels score: the batched prefill, the decode megakernel, or the unscored prefix through the prefill and the scored positions through decode |
 | `--kld-images FILE` | - | with `--kld`: the reference's image rows (`tools/vision_ref --images-out`) |
 | `--kld-specs SPECS` | - | `-DMK_KV_EMU=1` builds: score the reference once per `;`-separated `MK_KV_EMU_SPEC` value, one model load |
-| `--score FILE` | - | teacher-forced top-1 agreement of the prompt plus the token ids in FILE |
-| `--bench-phases` | off | per-phase timing of the decode megakernel (with `MK_GSB`: the grid-barrier benchmark) |
+| `--score FILE` | - | (not with `--kld`, which ends the run after its reports) teacher-forced top-1 agreement of the prompt plus the token ids in FILE |
+| `--bench-phases` | off | (not with `--kld`) per-phase timing of the decode megakernel (with `MK_GSB`: the grid-barrier benchmark) |
 
 Exit codes: 1 for an error the engine reports (bad arguments, a prompt over the context), 3 for a watchdog timeout,
 4 for a sticky CUDA error.
@@ -768,7 +768,7 @@ refused at load.
 | `MK_TEST_SLOTS_FAIL_AT=k` | `-DMK_TEST_SLOTS_FAIL=1` builds: `slots_open` fails once slot k (from 0) is built |
 | `MK_KV_EMU_SPEC` | `-DMK_KV_EMU=1` builds: the layers and formats to emulate, as `MK_KV` items `<K\|V\|*><slot>=<bits 2-8><modes>` (modes `r` Hadamard rotation, `s` random signs + rotation, `a` q4_0-style scale, `l` Lloyd-Max codebook with an rms scale, `n` one scale per 256-value row, `t` / `T` variants of `s`; `8` without modes = plain q8_0) plus `sink=N` (positions below N stay q8_0) and `win=N` (an emulated recent window) |
 | `MK_SPEC_LOG_FILE=path` | `-DMK_SPEC_LOG=1` builds: append one JSON line per decode cycle (its drafted and emitted token ids, so the file holds every reply as ids; created with the default file mode) |
-| `MK_ATT_I8=1` | `-DMK_ATT_I8=1` builds: int8 Q K^T in the decode attention of the all-q8_0 slots ([Engine -D flags](#engine--d-flags)); other builds print that it is ignored |
+| `MK_ATT_I8=1` (`2` is the same) | `-DMK_ATT_I8=1` builds: int8 Q K^T in the decode attention of the all-q8_0 slots ([Engine -D flags](#engine--d-flags)); other builds print that it is ignored |
 | `MK_L2_DN`, `MK_L2_ATTN`, `MK_L2_ATTN_CTX`, `MK_L2_TOP`, `MK_L2_CK`, `MK_L2_MTP`, `MK_L2_MTP_R`, `MK_L2_MTP_KEEP` | `-DMK_L2_TUNE=1` builds: the L2 prefetch budgets ([EXPERIMENTAL.md](EXPERIMENTAL.md#l2-prefetch-budgets)); other builds print that they are ignored |
 | `MK_KV_WIN_ALL=1` | with `MK_KV_WIN`: rings for the q8_0 sides too; their rows are the same q8_0 rows, so the output must stay byte-identical (a test of the ring paths) |
 | `MK_GSB=N` | CLI `--bench-phases`: the grid-barrier benchmark on N blocks instead, every form: `0` upstream's (the engine's), `1`-`3` flag-broadcast and relaxed-polling variants (measured slower: 0.61-0.94 us against 0.51-0.55 us per barrier) |

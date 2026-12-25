@@ -17,7 +17,9 @@ the server, the launcher, the docs, the licenses (`THIRD_PARTY_NOTICES.md`), `BU
 toolchain) and `QUICKSTART.txt`. They need:
 
 - **GPU:** the engine is compiled for sm_86 (RTX 30-series; tested on an RTX 3090) and needs at least 80 SMs for more
-  than 4 drafts. Compute capability 8.9 GPUs (RTX 40-series) can run sm_86 code but are untested; RTX 50-series
+  than 4 drafts. Compute capability 8.9 GPUs (RTX 40-series) run sm_86 code: an RTX 4090's owner ran a sm_86 build
+  24 times with the same tokens each time, 176 tok/s on short prompts (2026-11-06, [issue
+  1](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/issues/1)). RTX 50-series
   (sm_120) and other architectures need a source build.
 - **Driver:** one that supports CUDA 13.2 (`nvidia-smi` shows "CUDA Version: 13.2" or higher). The CUDA runtime is
   linked into the engine; nothing else from CUDA is needed.
@@ -227,8 +229,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 
 | file | status |
 |---|---|
-| unsloth's `Qwen3.8-27B-UD-Q4_K_XL.gguf` (17.6 GB) | the default; the engine is tuned on it |
-| unsloth's `Qwen3.8-27B-Q4_K_M.gguf` | runs on the same engine ([numbers](BENCHMARKS.md#q4_k_m-and-upstreams-scripts)) |
+| unsloth's `Qwen3.8-27B-UD-Q4_K_XL.gguf` (17.7 GB) | the default, for the best replies; the engine is tuned on it |
+| unsloth's `Qwen3.8-27B-UD-Q4_K_M.gguf` (16.6 GB) | runs on the same engine; 1.1 GB less for a tighter card or more context, and further from the full model: 0.0094 nats of KL on reply tokens against 0.0063 for `UD-Q4_K_XL` (both against the Q8_0 file) |
+| unsloth's older `Qwen3.8-27B-Q4_K_M.gguf` | runs on the same engine ([numbers](BENCHMARKS.md#q4_k_m-and-upstreams-scripts)); no longer in unsloth's repository |
 | another quantizer's Qwen3.8-27B Q4_K_M | runs when every tensor's type is supported; untested |
 | fine-tunes of Qwen3.8-27B (abliterated or uncensored conversions, ...) | run when every tensor's type is supported |
 | a file without the MTP layer | runs without drafting, or with `--mtp` and a separate MTP file |

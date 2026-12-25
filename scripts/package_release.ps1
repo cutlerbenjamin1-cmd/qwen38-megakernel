@@ -85,7 +85,7 @@ foreach ($f in "qwen38mk.dll", "qwen38_mk.exe") {
         throw "$f holds PTX (a default build): package a build.ps1 -Release build"
     }
 }
-$gpuNote = if ($archs -eq "sm_86") { " (compute capability 8.6; 8.9 runs it, untested)" } else { "" }
+$gpuNote = if ($archs -eq "sm_86") { " (compute capability 8.6; 8.9 runs it, tried on an RTX 4090)" } else { "" }
 
 $name = "qwen38-megakernel-$Version-windows-x64-$($archs -replace '_', '')"
 $stage = Join-Path $Out $name

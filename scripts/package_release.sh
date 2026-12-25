@@ -60,7 +60,7 @@ for f in qwen38_mk libqwen38mk.so; do
     [ "$n" = 0 ] || { echo "$f holds PTX (a default build): package a make RELEASE=1 build" >&2; exit 1; }
 done
 GPU_NOTE=""
-[ "$ARCHS" = sm_86 ] && GPU_NOTE=" (compute capability 8.6; 8.9 runs it, untested)"
+[ "$ARCHS" = sm_86 ] && GPU_NOTE=" (compute capability 8.6; 8.9 runs it, tried on an RTX 4090)"
 
 NAME="qwen38-megakernel-$VERSION-linux-x64-${ARCHS//_/}"
 STAGE="$OUT/$NAME"

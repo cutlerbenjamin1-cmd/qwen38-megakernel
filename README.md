@@ -76,8 +76,9 @@ method are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Every row is one session
 ## Quick start
 
 **Prebuilt packages** for Windows and Linux are on the
-[releases page](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases), built for RTX 30-series GPUs (sm_86;
-RTX 40-series cards can run that code but are untested). Unpack one, make the Python environment and download the
+[releases page](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases), built for RTX 30-series GPUs (sm_86);
+RTX 40-series cards run the same code (an RTX 4090's owner measured 176 tok/s, with the same tokens in each of 24
+runs). Unpack one, make the Python environment and download the
 model as below (the `.venv` and `hf download` lines) and run `scripts/serve.sh` or `scripts\serve.bat`. What they need:
 [docs/BUILDING.md](docs/BUILDING.md#prebuilt-packages).
 
@@ -266,7 +267,7 @@ The full tour: [docs/ENGINE.md](docs/ENGINE.md).
 ## Requirements
 
 - **GPU:** NVIDIA Ampere or newer with 24 GB, and at least 80 SMs for more than 4 drafts (50 for up to 4). Tuned and
-  tested on an RTX 3090 (sm_86); other architectures build but are untested. `--agents` with 2 or more slots needs 80
+  tested on an RTX 3090 (sm_86); an RTX 4090 runs that build too, other architectures build but are untested. `--agents` with 2 or more slots needs 80
   SMs at any draft count. Making its batched passes work on 50-79 SMs (A10, L4, RTX A5000) is open, and a pull request
   is welcome.
 - **CUDA 13.2** (older 12.x versions are untested), Linux, WSL2 or Windows 10 / 11 x64.

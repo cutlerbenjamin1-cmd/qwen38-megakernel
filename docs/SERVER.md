@@ -203,7 +203,7 @@ conversation (a regenerated or edited last turn resumes close by) and spreads th
 prompt that changes deep in a long conversation (a client that drops old images, or rewrites its history to compact
 it) resumes within about E / (slots - 3) tokens of the change, E the conversation's length: ~36k in a 180k-token
 conversation with 8 slots, ~20k with `MK_CK_SLOTS=12`. A new session resumes after the system prompt through pinning
-(below). A checkpoint holds 174 MiB with the q8_0 cache and 288 MiB with preset D (the server prints the size at
+(below). A checkpoint holds 174 MiB with the q8_0 cache and 288 MiB with preset D (with `-v` the server prints the size at
 startup with `-v`).
 
 ### New sessions: pinned prefix checkpoints
@@ -287,8 +287,9 @@ Park and restore against reading the conversation again (WSL2, q8_0 cache, memor
 | 120k tokens (4.99 GB) | 177 ms | 178 ms | 98.4 s |
 
 Preset D's window rings add a little (38k: 63 ms to park, 74-92 ms to restore). The copies run at ~26 GB/s, but the
-first park of a large conversation is slower, because page-locked memory is allocated at ~1 GB/s (5.7 s for the first
-120k-token park); after that the memory is reused.
+first park of a large conversation is slower, because its page-locked memory is allocated then; after that it is reused.
+Under WSL2, where this table was measured, that runs at ~1 GB/s (5.7 s for the first 120k-token park); native Windows
+allocates 3.4 GiB in 0.26 to 0.44 s.
 
 The table is the full copy. Switches back and forth copy less: a restore copies only the KV rows the conversations
 between wrote over the parked one (a short sub-agent's rows, say), and parking a conversation that was restored copies
@@ -1386,7 +1387,7 @@ reading the code:
 | decode counters, `/props` `pinned_host_mib` | `mk_stats2` (a library before it: `mk_stats`, no pinned total) | `MKEngine::stats`, `host_pin.h` |
 | the C API's version | `mk_api_version` (another version: the server refuses the library at startup) | - |
 | special-token text as text | `mk_tokenize2`, `mk_token_attr` | - |
-| the reuse probe | `mk_state_digest` | - |
+| the reuse probe of the GPU checks (the server does not call it) | `mk_state_digest` | - |
 
 A library built before one of these existed lacks the export: the server then turns that feature off with a startup
 line that says to rebuild (with `--mmproj`, a library without `mk_prefill_img` stops it from starting). A library of
