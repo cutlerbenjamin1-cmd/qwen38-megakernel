@@ -1409,7 +1409,10 @@ reading the code:
 | side requests | `mk_side_begin`, `mk_side_end`, `mk_side_drop`, `mk_side_active`, `mk_side_end_park`, `mk_side_unpark` | `MKEngine::side_begin` / `side_end` / `side_end_park` / `side_unpark` |
 | stopping a prefill | `mk_cancel` (a host flag read between prefill chunks, no device sync) | `MKEngine::cancel` |
 | the console's prefill progress | `mk_prefill_progress` (host counters per chunk, no device sync) | `MKEngine::prefill_progress` |
+| step ahead | `mk_step_ahead`, `mk_step_finish` (a library before them: `mk_step`) | `MKEngine::step`, whose halves `capi.cpp` runs in two calls |
+| the thinking cap | `mk_feed`, `mk_slot_feed` | `MKEngine::truncate` and `prefill` through the decode kernel, without a checkpoint |
 | keep-warm | `mk_keep_warm` | `capi.cpp` |
+| free VRAM, the card's name | `mk_device_mem`, `mk_device_name` | - |
 | `--agents` | `mk_slots_open2`, `mk_slot_begin2`, `mk_slot_prefill`, `mk_slots_step`, `mk_slot_sequence`, `mk_slot_stats` (open-jet's slot API, which also has `mk_slots_step_mixed`) | `MKEngine::slots_open`, the lanes and their batched launch |
 | `/props` `build_info` | `mk_build_info` (from `mk_build_info.h`, which the Makefile and `build.ps1` write) | - |
 | decode counters, `/props` `pinned_host_mib` | `mk_stats2` (a library before it: `mk_stats`, no pinned total) | `MKEngine::stats`, `host_pin.h` |
