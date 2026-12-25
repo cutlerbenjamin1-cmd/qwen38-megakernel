@@ -582,6 +582,9 @@ class SaverTests(KeepCase):
         lock.release()
         with lock.aside() as got:
             self.assertTrue(got)
+        next(lock._tickets)  # (a request whose turn it is, before its thread has woken)
+        with lock.aside() as got:
+            self.assertFalse(got)
 
     def test_a_failed_write_warns_once_and_serving_goes_on(self) -> None:
         srv, http_ = self.server()
@@ -655,6 +658,32 @@ class SaverTests(KeepCase):
         self.save(srv)
         self.save(srv)
         self.assertEqual(self.log().count("more than --keep-mib"), 1)
+
+    def test_the_limit_spares_a_conversation_in_use_whose_files_are_the_oldest(self) -> None:
+        srv, http_ = self.server()
+        a, b, c = (self.user(f"{k}: " + self.LONG) for k in "abc")
+        for m in (a, b):
+            self.chat(http_, m)
+            self.save(srv)
+        srv.keep.max_bytes = int(1.25 * srv.keep.total())
+        self.chat(http_, c)
+        self.chat(http_, a)  # (asked again: nothing new to save, its files stay the oldest)
+        self.save(srv)
+        texts = ["".join(map(chr, k.saved.ids[:60])) for k in srv.keep.convs.values()]
+        self.assertEqual(sorted(re.search(r"([abc]): ", t)[1] for t in texts), ["a", "c"])
+
+    def test_a_conversation_brought_back_from_memory_goes_on_in_its_files(self) -> None:
+        srv, http_ = self.server()
+        a = self.user("a: " + self.LONG)
+        a = self.follow_up(a, self.chat(http_, a))
+        self.save(srv)
+        self.chat(http_, self.user("b: " + self.LONG))
+        self.chat(http_, a)
+        self.assertIn("unpark", [o[0] for o in srv.eng.ops])
+        before = srv.keep.written
+        self.save(srv)
+        self.assertEqual(len(self.folders()), 2)
+        self.assertLess(srv.keep.written - before, 1.5 * len(self.LONG) * KeepEngine.PT)  # (b, and what is new of a)
 
     def test_props_and_metrics_tell_what_was_written(self) -> None:
         srv, http_ = self.server()
