@@ -590,7 +590,7 @@ class OptionDocsTests(unittest.TestCase):
         with open(SCRIPT, encoding="utf-8") as f:
             opts = re.findall(r'add_argument\((?:"(-\w)", )?"(--[\w-]+)"', f.read())
         self.assertGreater(len(opts), 10)
-        self.assertEqual([long for short, long in opts if f"`{short or long} " not in row], [])
+        self.assertEqual([long for short, long in opts if not re.search(f"`{re.escape(short or long)}[ `]", row)], [])  # (or a flag)
 
 
 class EnvRecordTests(unittest.TestCase):
@@ -633,15 +633,16 @@ class CompareRuleTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.ex = exactness()
 
-    def compare(self, mine, theirs=None, meta=None, their_meta=None, text=None):
+    def compare(self, mine, theirs=None, meta=None, their_meta=None, text=None, counts=None, their_counts=None, new_drafts=False):
         """(passed, failed, output) of this run's results mine against a reference file of theirs, or of the text"""
         with tempfile.TemporaryDirectory() as d:
             ref = os.path.join(d, "ref")
             os.makedirs(ref)
             with open(os.path.join(ref, "exactness.json"), "w", encoding="utf-8") as f:
-                f.write(text if text is not None else json.dumps({"meta": their_meta or self.META, "results": theirs}))
-            chk = self.ex.Check(types.SimpleNamespace(out=os.path.join(d, "here")))
-            chk.rec = dict(mine)
+                f.write(text if text is not None else json.dumps({"meta": their_meta or self.META, "results": theirs,
+                                                                   **({} if their_counts is None else {"counts": their_counts})}))
+            chk = self.ex.Check(types.SimpleNamespace(out=os.path.join(d, "here"), new_drafts=new_drafts))
+            chk.rec, chk.counts = dict(mine), dict(counts or {})
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 chk.compare(meta or self.META, ref)
@@ -728,6 +729,41 @@ class CompareRuleTests(unittest.TestCase):
         self.assertEqual((ok, bad), (0, 1), out)
         self.assertIn("ran another model file (m.gguf, 10 bytes)", out)
 
+    def test_a_model_file_is_known_by_its_content_where_both_runs_recorded_it(self) -> None:
+        mine = {**self.META, "model_id": "aa"}
+        for their_meta, want in (({**mine, "model": "renamed.gguf"}, (1, 0)), ({**mine, "model_id": "bb"}, (0, 1)),
+                                 (self.META, (1, 0)), ({**self.META, "model": "renamed.gguf"}, (0, 1))):
+            ok, bad, out = self.compare(self.RESULTS, self.RESULTS, meta=mine, their_meta=their_meta)
+            self.assertEqual((ok, bad), want, out)
+
+    def test_another_draft_word_list_fails(self) -> None:
+        mine = {**self.META, "draft_vocab_sha256": "aa"}
+        ok, bad, out = self.compare(self.RESULTS, self.RESULTS, meta=mine, their_meta={**mine, "draft_vocab_sha256": "bb"})
+        self.assertEqual((ok, bad), (0, 1), out)
+        self.assertIn("ran another draft word list (sha256 bb there, aa here)", out)
+        ok, bad, out = self.compare(self.RESULTS, self.RESULTS, meta=mine)  # (an older run: its name says nothing, so it is said)
+        self.assertEqual((ok, bad), (1, 0), out)
+        self.assertIn("recorded only the name of its draft word list", out)
+
+    def test_draft_counts_that_differ_fail_unless_the_drafts_are_new(self) -> None:
+        # (the ids are the same however well the drafts fit, so a build that drafts worse shows only here)
+        theirs = {"cli/code/d0": [256, 256, 0, 0], "cli/code/d7": [256, 64, 192, 300]}
+        worse = {**theirs, "cli/code/d7": [256, 80, 176, 320]}
+        ok, bad, out = self.compare(self.RESULTS, self.RESULTS, counts=theirs, their_counts=theirs)
+        self.assertEqual((ok, bad), (2, 0), out)
+        self.assertIn("PASS compare: draft counts of 1 of 1 drafted runs identical (4.0000 tokens per cycle here, 4.0000 there)", out)
+        ok, bad, out = self.compare(self.RESULTS, self.RESULTS, counts=worse, their_counts=theirs)
+        self.assertEqual((ok, bad), (1, 1), out)
+        self.assertIn("FAIL compare: draft counts of 0 of 1 drafted runs identical (3.2000 tokens per cycle here, 4.0000 there)", out)
+        self.assertIn("cli/code/d7 [256, 64, 192, 300] there, [256, 80, 176, 320] here", out)
+        ok, bad, out = self.compare({**self.RESULTS, "cli/story/sampled": "IDS: 4"}, {**self.RESULTS, "cli/story/sampled": "IDS: 5"},
+                                    counts=worse, their_counts=theirs, new_drafts=True)
+        self.assertEqual((ok, bad), (1, 0), out)  # (a seeded sampled reply follows the drafts: left out)
+        self.assertIn("(compare: draft counts of 0 of 1 drafted runs identical", out)
+        self.assertIn("PASS compare: 3 of 3 results identical", out)
+        ok, bad, out = self.compare(self.RESULTS, self.RESULTS, counts=theirs)  # (an older run has no counts)
+        self.assertEqual((ok, bad), (1, 0), out)
+
     def test_settings_and_options_that_differ_are_named(self) -> None:
         their_meta = {**self.META, "env": {"MK_KV": "K*=6,V*=5"}, "options": {**self.META["options"], "long_tokens": 4096}}
         ok, bad, out = self.compare(self.RESULTS, self.RESULTS, their_meta=their_meta)
@@ -750,7 +786,7 @@ class CompareRuleTests(unittest.TestCase):
             self.assertIn("FAIL compare: no results to compare with in ", out)
             self.assertIn(why, out)
         with tempfile.TemporaryDirectory() as d:  # (no exactness.json at all)
-            chk = self.ex.Check(types.SimpleNamespace(out=os.path.join(d, "here")))
+            chk = self.ex.Check(types.SimpleNamespace(out=os.path.join(d, "here"), new_drafts=False))
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 chk.compare(self.META, d)

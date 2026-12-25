@@ -121,7 +121,7 @@ The fresh server of server, park, resume, deep, full, thinking and image is a re
 options, which answers their requests after the last check. It parks nothing, and an unrelated request before each of them
 makes the engine start over: a request that reused any prompt token there is a FAIL.
 Every result goes to <out>/exactness.json. --compare DIR then checks that another build's results (Windows against Linux,
-or the previous release) are identical. Needs the GPU to itself. --presets narrows the caches, --legs the checks; deep and
+or the previous release) are identical, and the draft counts of its CLI runs with them. Needs the GPU to itself. --presets narrows the caches, --legs the checks; deep and
 full take most of the time: the reference server reads the whole prompt again for each request."""
 
 
@@ -173,6 +173,16 @@ def sha256(path):
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
+    return h.hexdigest()
+
+
+def file_id(path, n=16 << 20):
+    """a model file by its content, whatever its name: sha256 of its first and last 16 MiB"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        h.update(f.read(n))
+        f.seek(max(n, os.path.getsize(path) - n))
+        h.update(f.read(n))
     return h.hexdigest()
 
 
@@ -502,6 +512,7 @@ class Check:
         self.a = a
         self.out = os.path.abspath(a.out)
         self.rec = {}
+        self.counts = {}  # a CLI result's [tokens, cycles, accepted drafts, drafts], by its key in rec
         self.queued = {}  # against_fresh's cases by the reference server they need
         self.passed = self.failed = 0
         os.makedirs(self.out, exist_ok=True)
@@ -559,6 +570,14 @@ class Check:
         except OSError:
             return None
 
+    def ran(self, key, name):
+        """records a run's ids as the result key, and its draft counts beside it; the ids"""
+        self.rec[key] = self.ids(name)
+        m = re.search(r"decode (\d+) tok in .*\| cycles (\d+), accepted (\d+)/(\d+) drafts", tail(self.path(name, "err"), 200))
+        if m:
+            self.counts[key] = [int(x) for x in m.groups()]
+        return self.rec[key]
+
     def err_match(self, name, pattern):
         m = re.search(pattern, tail(self.path(name, "err"), 200))
         return m.group(1) if m else None
@@ -595,9 +614,7 @@ class Check:
                 jobs.append(("sampled_story", ["-p", PROMPTS["story"], "-d", str(n)] + SAMPLED))
             self.batch(f"depth_d{n}", jobs)
         for p in PROMPTS:
-            got = {f"d{n}": self.ids(f"depth_{p}_d{n}") for n in d}
-            for k, v in got.items():
-                self.rec[f"cli/{p}/{k}"] = v
+            got = {f"d{n}": self.ran(f"cli/{p}/d{n}", f"depth_{p}_d{n}") for n in d}
             what = f"depth, {p} prompt: greedy ids identical at {', '.join(map(str, d))} drafts"
             undrafted = [f"d{n}" for n in d if n > 0 and not self.drafted(f"depth_{p}_d{n}")]
             if undrafted:  # (every depth then ran plain decoding: identical ids would prove nothing)
@@ -605,14 +622,14 @@ class Check:
                                           "set), so depth independence is untested")
             else:
                 self.same(what, got)
-        self.rec["cli/story/sampled"] = self.ids("sampled_story")  # (--compare only: across depths only the distribution is kept)
+        self.ran("cli/story/sampled", "sampled_story")  # (--compare only: across depths only the distribution is kept)
         for preset in self.a.presets:
             if preset == "q8":
                 continue
             got, args = {}, ["-c", "16384", "-f", self.long_file(), "-n", "256", "--ids", "--quiet"]
             for n in d:
                 self.cli(f"depth_{preset}_d{n}", args + ["-d", str(n)], PRESETS[preset])
-                got[f"d{n}"] = self.rec[f"cli/{preset}/d{n}"] = self.ids(f"depth_{preset}_d{n}")
+                got[f"d{n}"] = self.ran(f"cli/{preset}/d{n}", f"depth_{preset}_d{n}")
             undrafted = [f"d{n}" for n in d if n > 0 and not self.drafted(f"depth_{preset}_d{n}")]
             what = f"depth, preset {preset} past its window: greedy ids identical at {', '.join(map(str, d))} drafts"
             if undrafted:
@@ -625,8 +642,7 @@ class Check:
         self.batch("nomtp", [(f"nomtp_{p}", ["-p", t, "-d", "0"]) for p, t in PROMPTS.items()], ["--no-mtp"])
         off = self.err_has("nomtp", r"MTP layer off")  # (the engine's load line: --no-mtp took effect)
         for p in PROMPTS:
-            got = {"no MTP layer": self.ids(f"nomtp_{p}"), top: self.rec.get(f"cli/{p}/{top}")}
-            self.rec[f"cli/{p}/nomtp"] = got["no MTP layer"]
+            got = {"no MTP layer": self.ran(f"cli/{p}/nomtp", f"nomtp_{p}"), top: self.rec.get(f"cli/{p}/{top}")}
             what = f"mtp, {p} prompt: greedy ids without the MTP layer equal those at {top[1:]} drafts"
             if not off:
                 self.verdict(False, what, "the --no-mtp run did not report 'MTP layer off', so it ran with the layer: nothing is compared")
@@ -640,8 +656,7 @@ class Check:
                 continue
             name = f"nomtp_{preset}"
             self.cli(name, ["-c", "16384", "-f", self.long_file(), "-n", "256", "--ids", "--quiet", "-d", "0", "--no-mtp"], PRESETS[preset])
-            got = {"no MTP layer": self.ids(name), top: self.rec.get(f"cli/{preset}/{top}")}
-            self.rec[f"cli/{preset}/nomtp"] = got["no MTP layer"]
+            got = {"no MTP layer": self.ran(f"cli/{preset}/nomtp", name), top: self.rec.get(f"cli/{preset}/{top}")}
             what = f"mtp, preset {preset} past its window: greedy ids without the MTP layer equal those at {top[1:]} drafts"
             if not self.err_has(name, r"MTP layer off"):
                 self.verdict(False, what, "the --no-mtp run did not report 'MTP layer off', so it ran with the layer: nothing is compared")
@@ -661,7 +676,7 @@ class Check:
                 for n in (0, top):
                     name = f"long_{preset}_{p}_d{n}"
                     self.cli(name, ["-c", "16384", *src, "-n", str(self.a.long_tokens), "-d", str(n), "--ids", "--quiet"], PRESETS[preset])
-                    got[f"d{n}"] = self.rec[f"long/{preset}/{p}/d{n}"] = self.ids(name)
+                    got[f"d{n}"] = self.ran(f"long/{preset}/{p}/d{n}", name)
                 made = len(got["d0"].split()) - 1 if got["d0"] else 0
                 what = f"long, {preset}, {p}: greedy ids over {made} tokens identical at no drafts and {top}"
                 if made < self.a.long_min:
@@ -679,7 +694,7 @@ class Check:
         self.batch("policy", jobs, n=self.a.long_tokens, ctx=16384, env={"MK_POLICY": ""})
         got = {"no drafts": self.rec.get("long/q8/essay/d0")}
         for i, (label, _) in enumerate(pols):
-            got[label] = self.rec[f"policy/{label}"] = self.ids(f"policy_{i}")
+            got[label] = self.ran(f"policy/{label}", f"policy_{i}")
         what = "policy: greedy ids under every draft policy equal no drafts"
         if not self.drafted("policy_0"):
             self.verdict(False, what, "the default policy made no drafts, so nothing is compared")
@@ -693,7 +708,7 @@ class Check:
         self.batch("policy_F", jobs, n=self.a.long_tokens, ctx=16384, env={**PRESETS["F"], "MK_POLICY": ""})
         got = {"no drafts": self.rec.get("long/F/code/d0")}
         for i, (label, _) in enumerate(POLICIES):
-            got[label] = self.rec[f"F/policy/{label}"] = self.ids(f"policy_F_{i}")
+            got[label] = self.ran(f"F/policy/{label}", f"policy_F_{i}")
         what = "policy F past its window: greedy ids under every draft policy equal no drafts"
         if not self.drafted("policy_F_0"):
             self.verdict(False, what, "the default policy made no drafts, so nothing is compared")
@@ -711,7 +726,7 @@ class Check:
                 # (each cap a multiple of 128 and no longer than the presets' window rings: the engine runs it as asked)
                 chunk_took_effect(name, self.path(name, "err"), PF_CHUNK, "prefill chunk", "MK_PF_CAP", cap)
                 self.rec[self.tag(preset, f"chunks/{cap}/digest")] = self.err_match(name, r"state digest after the prefill: ([0-9a-f]+)")
-                self.rec[self.tag(preset, f"chunks/{cap}/ids")] = self.ids(name)
+                self.ran(self.tag(preset, f"chunks/{cap}/ids"), name)
             n = self.err_match(f"chunks_{preset}_{CHUNKS[0]}", r"prompt (\d+) tok") or "?"
             self.same(f"chunks{label}: MK_EXACT state digest after a {n}-token prompt identical at prefill chunks of {caps}",
                       {f"chunk {c}": self.rec[self.tag(preset, f"chunks/{c}/digest")] for c in CHUNKS})
@@ -950,49 +965,81 @@ class Check:
         opts = {"long_tokens": a.long_tokens, "deep_tokens": a.deep_tokens, "full_tokens": a.full_tokens,
                 "draft_vocab": os.path.basename(a.draft_vocab)}
         meta = {"options": opts, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "build": build_info(), "bin_sha256": sha256(a.bin),
-                "model": os.path.basename(a.model), "model_bytes": os.path.getsize(a.model), "depths": a.depths,
+                "model": os.path.basename(a.model), "model_bytes": os.path.getsize(a.model), "model_id": file_id(a.model),
+                "draft_vocab_sha256": sha256(a.draft_vocab) if a.draft_vocab else None, "depths": a.depths,
                 "legs": a.legs, "presets": a.presets, "platform": sys.platform,
                 "env": recorded_env(), "env_reset": sorted(ENV_RESET + tuple(PRESETS["q8"])),
                 "mmproj": [os.path.basename(a.mmproj), os.path.getsize(a.mmproj)] if "image" in a.legs and a.mmproj and os.path.isfile(a.mmproj) else None}
         with open(self.path("exactness", "json"), "w", encoding="utf-8", newline="\n") as f:
-            json.dump({"meta": meta, "results": self.rec}, f, indent=1)
+            json.dump({"meta": meta, "results": self.rec, "counts": self.counts}, f, indent=1)
         return meta
+
+    def compare_counts(self, theirs):
+        """the runs' draft counts: the ids cannot show a build that drafts worse (--new-drafts: named, not judged)"""
+        both = sorted(k for k in set(self.counts) & set(theirs) if self.counts[k][3] or theirs[k][3])
+        if not both:
+            return
+        moved = [k for k in both if self.counts[k] != theirs[k]]
+
+        def rate(c):  # (tokens per cycle over the drafted runs of both)
+            return sum(c[k][0] for k in both) / max(1, sum(c[k][1] for k in both))
+        what = (f"compare: draft counts of {len(both) - len(moved)} of {len(both)} drafted runs identical "
+                f"({rate(self.counts):.4f} tokens per cycle here, {rate(theirs):.4f} there)")
+        detail = "[tokens, cycles, accepted, drafted]: " + "; ".join(f"{k} {theirs[k]} there, {self.counts[k]} here" for k in moved[:12])
+        if self.a.new_drafts:
+            print("     (" + what + ")")
+        else:
+            self.verdict(not moved, what, detail + (f"; and {len(moved) - 12} more" if len(moved) > 12 else ""))
 
     def compare(self, meta, other):
         path = os.path.join(other, "exactness.json") if os.path.isdir(other) else other
         try:  # (a run that ended before it saved has no file; a hand-made or older one may lack a field)
             with open(path, encoding="utf-8") as f:
                 o = json.load(f)
-            om, theirs = o["meta"], o["results"]
+            om, theirs, their_counts = o["meta"], o["results"], o.get("counts") or {}
             model = (om["model"], om["model_bytes"])
-            if not isinstance(theirs, dict):
+            if not isinstance(theirs, dict) or not isinstance(their_counts, dict):
                 raise TypeError("its results are not an object")
         except (OSError, ValueError, LookupError, TypeError) as e:
             self.verdict(False, f"compare: no results to compare with in {path}", f"{type(e).__name__}: {e}")
             return
-        if model != (meta["model"], meta["model_bytes"]):
+        # (the same file can have two names; a run that recorded no content id is held to the name)
+        known = om.get("model_id") and meta.get("model_id")
+        if om["model_bytes"] != meta["model_bytes"] or (om["model_id"] != meta["model_id"] if known else model[0] != meta["model"]):
             self.verdict(False, f"compare: {path} ran another model file ({om['model']}, {om['model_bytes']} bytes)")
             return
+        if "draft_vocab_sha256" not in om:
+            if meta.get("draft_vocab_sha256"):
+                print("     (the other run recorded only the name of its draft word list: "
+                      f"{(om.get('options') or {}).get('draft_vocab')!r})")
+        elif om["draft_vocab_sha256"] != meta.get("draft_vocab_sha256"):
+            self.verdict(False, f"compare: {path} ran another draft word list (sha256 {om['draft_vocab_sha256']} there, "
+                                f"{meta.get('draft_vocab_sha256')} here)")
+            return
+        if self.a.new_drafts:  # (a seeded reply follows the drafts: only its distribution is kept)
+            theirs = {k: v for k, v in theirs.items() if "sampled" not in k}
         # the same presets and depths ran, and the other run's legs here too (a reference recorded before a leg was added
         # compares in full): every result of the other run must be here, and none missing (None) on either side; else only
         # the results of both are compared
         full = bool(om.get("legs")) and set(om["legs"]) <= set(meta["legs"]) and all(
             sorted(om.get(k) or []) == sorted(meta[k]) for k in ("presets", "depths"))
-        both = set(self.rec) & set(theirs)
+        mine = {k: v for k, v in self.rec.items() if not (self.a.new_drafts and "sampled" in k)}
+        both = set(mine) & set(theirs)
         none = sorted(k for k in both if self.rec[k] is None or theirs[k] is None)
         common = sorted(k for k in both if self.rec[k] is not None and theirs[k] is not None)
         differ = [k for k in common if self.rec[k] != theirs[k]]
-        missing = sorted(set(theirs) - set(self.rec)) if full else []
+        missing = sorted(set(theirs) - set(mine)) if full else []
         bad = differ + ([f"{k} (no result here or there)" for k in none] if full else []) + [f"{k} (not in this run)" for k in missing]
         self.verdict(bool(common) and not bad,
                      f"compare: {len(common) - len(differ)} of {len(common) + len(missing) + (len(none) if full else 0)} results "
                      f"identical to {path} ({om.get('build')}, {om.get('platform')}, {om.get('time')})", "differ: " + ", ".join(bad))
+        self.compare_counts(their_counts)
         if not full:
             print(f"     (the runs' legs / presets / depths differ: {om.get('legs')} {om.get('presets')} {om.get('depths')} there; "
                   "only the results of both are compared)")
         if "options" in om and om["options"] != meta["options"]:
             print(f"     (the runs' options differ: {om['options']} there, {meta['options']} here)")
-        only = sorted((set(self.rec) - set(theirs)) | (set() if full else set(theirs) - set(self.rec))) + ([] if full else none)
+        only = sorted((set(mine) - set(theirs)) | (set() if full else set(theirs) - set(mine))) + ([] if full else none)
         if only:
             print(f"     (not compared: {', '.join(only)})")
         if full and set(meta["legs"]) - set(om["legs"]):
@@ -1019,6 +1066,8 @@ def main():
     ap.add_argument("--full-tokens", type=int, default=258000, help="prompt size of the full check (default 258000)")
     ap.add_argument("--out", default="exactness-out", help="output directory (default exactness-out)")
     ap.add_argument("--compare", metavar="DIR", help="another run's output directory (or its exactness.json)")
+    ap.add_argument("--new-drafts", action="store_true", help="this build drafts differently from --compare's on purpose: the draft "
+                    "counts are named, not judged, and seeded sampled replies are left out")
     ap.add_argument("--port", type=int, default=18190, help="the server checks' port (default 18190)")
     ap.add_argument("--python", default=sys.executable, help="Python for the server, with jinja2 (default: this one)")
     ap.add_argument("--mmproj", default=None, help="the image check's vision projector ('': none; default as scripts/serve.sh: "
