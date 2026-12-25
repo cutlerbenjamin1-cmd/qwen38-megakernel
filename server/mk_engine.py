@@ -196,7 +196,10 @@ class Engine:
         self.slot_stats_ok = self.slots and hasattr(L, "mk_slot_stats")
         if self.slot_stats_ok:
             lp = ctypes.POINTER(ctypes.c_long)
-            L.mk_slot_stats.restype, L.mk_slot_stats.argtypes = ctypes.c_int, [vp, ctypes.c_int, lp, lp, lp]
+            # (PyDLL keeps the interpreter's lock over the call: it only copies three counters, and a call that gives the
+            # lock away waits behind every client thread to get it back, once per slot and cycle)
+            self._slot_stats = ctypes.PyDLL(lib).mk_slot_stats
+            self._slot_stats.restype, self._slot_stats.argtypes = ctypes.c_int, [vp, ctypes.c_int, lp, lp, lp]
         self.n_vocab = 0  # (libraries before mk_n_vocab: unknown)
         if hasattr(L, "mk_n_vocab"):
             L.mk_n_vocab.restype, L.mk_n_vocab.argtypes = ctypes.c_int, [vp]
@@ -207,7 +210,7 @@ class Engine:
             L.mk_tokenize2.restype = ctypes.c_int
             L.mk_tokenize2.argtypes = [vp, cp, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ctypes.c_int]
             L.mk_token_attr.restype, L.mk_token_attr.argtypes = ctypes.c_int, [vp, ctypes.c_int]
-        self._controls = self._longest = None  # (_walk_vocab, once)
+        self._controls = self._longest = self._eog = None  # (_walk_vocab, once)
         self.build = None
         if hasattr(L, "mk_build_info"):
             L.mk_build_info.restype, L.mk_build_info.argtypes = ctypes.c_char_p, []
@@ -295,25 +298,27 @@ class Engine:
         return self._controls
 
     def _walk_vocab(self):
-        """one pass over the vocabulary for longest_piece and controls: a mk_piece call per token id and, with
-        mk_token_attr, an attribute call (248,320 ids); a control token's text through piece()"""
-        L, buf, most, controls = self.L, ctypes.create_string_buffer(256), 0, {}
+        """one pass over the vocabulary for longest_piece, controls and is_eog: a mk_piece and a mk_is_eog call per token id
+        and, with mk_token_attr, an attribute call (248,320 ids); a control token's text through piece()"""
+        L, buf, most, controls, eog = self.L, ctypes.create_string_buffer(256), 0, {}, set()
         # (a loaded library's exports as function objects without argtypes, the handle as a c_void_p, the ids and sizes
         # as C ints: the same calls without ctypes converting each argument, ~0.3 us of the ~0.7 a call costs)
         lean = isinstance(L, ctypes.CDLL)
-        piece = L["mk_piece"] if lean else L.mk_piece
+        piece, ends = (L["mk_piece"], L["mk_is_eog"]) if lean else (L.mk_piece, L.mk_is_eog)
         attr = (L["mk_token_attr"] if lean else L.mk_token_attr) if self.tok_flags else None
         h = ctypes.c_void_p(self.h) if lean else self.h
         for t in range(self.n_vocab):
             n = piece(h, t, buf, 256)
             most = max(most, -n if -2 ** 31 < n < 0 else n)  # (-size: longer than the buffer; INT_MIN: an error)
+            if ends(h, t):
+                eog.add(t)
             if attr is not None:
                 a = attr(h, t)
                 if a > 0 and a & 0x9:  # (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)
                     text = self.piece(t).decode(errors="replace")
                     if text:
                         controls.setdefault(text, t)
-        self._longest, self._controls = most, controls
+        self._longest, self._controls, self._eog = most, controls, frozenset(eog)
 
     def piece(self, tok):
         p = self._pieces.get(tok)
@@ -337,7 +342,13 @@ class Engine:
         return self._longest
 
     def is_eog(self, tok):
-        return bool(self.L.mk_is_eog(self.h, tok))
+        """from the vocabulary's end tokens, read once (_walk_vocab): a library call for each token would give the
+        interpreter's lock away while the GPU waits for the next step; without mk_n_vocab it is that call"""
+        if not self.n_vocab:
+            return bool(self.L.mk_is_eog(self.h, tok))
+        if self._eog is None:
+            self._walk_vocab()
+        return tok in self._eog
 
     def keep_warm(self, on=True):
         """on: keep the GPU's clocks up for MK_KEEP_WARM_S seconds from now (the engine stops the load before its next
@@ -600,7 +611,7 @@ class Engine:
     def slot_stats(self, slot):
         """(decode cycles, drafted tokens, accepted drafts) of the slot since slots_open"""
         c, d, a = ctypes.c_long(), ctypes.c_long(), ctypes.c_long()
-        if self.L.mk_slot_stats(self.h, slot, ctypes.byref(c), ctypes.byref(d), ctypes.byref(a)) < 0:
+        if self._slot_stats(self.h, slot, ctypes.byref(c), ctypes.byref(d), ctypes.byref(a)) < 0:
             raise self._err("slot stats")
         return c.value, d.value, a.value
 
