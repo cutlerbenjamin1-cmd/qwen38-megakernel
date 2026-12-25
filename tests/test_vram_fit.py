@@ -182,6 +182,7 @@ EXPORT int mkt_chunk(int ctx, int ex, int rings, int nsm, int room, int kvrc) {
 @HINT@
 static std::string hint;
 EXPORT const char * mkt_hint(long long ctx, const char * kv, const char * win) { return (hint = ctx_hint(ctx, kv, win)).c_str(); }
+EXPORT const char * mkt_drafts(int sms, int few, int drafts) { return (hint = draft_hint(sms, few, drafts)).c_str(); }
 '''
 
 
@@ -191,7 +192,7 @@ def _cap_tu():
         raise LookupError(f"engine_impl.h: {len(defs)} declarations of pf_cap_def: update tests/test_vram_fit.py")
     return (CAP_TU.replace("@ENV@", _src("env_num.h").replace("#pragma once", ""))
             .replace("@DEF@", defs[0])
-            .replace("@HINT@", _cut("load_checks.h", "inline std::string ctx_hint("))
+            .replace("@HINT@", _cut("load_checks.h", "inline std::string ctx_hint(") + "\n" + _cut("load_checks.h", "inline std::string draft_hint("))
             .replace("@FIT@", _cut("engine_impl.h", "    template <class Fits> static int pf_cap_fit("))
             .replace("@REQ@", _cut("prefill_host.cu", "int MKEngine::Impl::pf_cap_req() const {"))
             .replace("@EFF@", _cut("prefill_host.cu", "int MKEngine::Impl::pf_cap_eff(bool ring_ck, int kvrc) const {")))
@@ -217,7 +218,7 @@ class PfCapChoice(unittest.TestCase):
             cls.L = ctypes.CDLL(str(lib))
             cls.L.mkt_setenv.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
             cls.L.mkt_hint.argtypes = [ctypes.c_longlong, ctypes.c_char_p, ctypes.c_char_p]
-            for f in (cls.L.mkt_asked, cls.L.mkt_hint):
+            for f in (cls.L.mkt_asked, cls.L.mkt_hint, cls.L.mkt_drafts):
                 f.restype = ctypes.c_char_p
         except BaseException:
             shutil.rmtree(cls.dir, ignore_errors=True)
@@ -289,6 +290,9 @@ class PfCapChoice(unittest.TestCase):
                          f"-c 160768 fits (with the launcher: {sh} 8080 160768, with MK_KV=K*=5r,V*=5 and MK_KV_WIN=2048 set)")
         self.assertEqual(hint(160768, b"V*=5", b""), f"-c 160768 fits (with the launcher: {sh} 8080 160768, with MK_KV=V*=5 set)")
         self.assertEqual(hint(0, b"", b""), "no context fits next to the weights")
+        self.assertEqual(self.L.mkt_drafts(72, 50, 4).decode(),
+                         ". With up to 4 drafts it runs on this GPU: -d 4, or MK_DRAFT=4 for the launchers")
+        self.assertEqual(self.L.mkt_drafts(46, 50, 4).decode(), "; with up to 4 drafts it needs 50")
         for name in ("serve.sh", "serve.bat"):  # (from where on they pick a preset themselves)
             self.assertRegex(_src(f"scripts/{name}"), r"(-gt|GTR) 176000\b")
 

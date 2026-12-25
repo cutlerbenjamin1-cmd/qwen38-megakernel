@@ -855,8 +855,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         if (prop.multiProcessorCount < need)
             throw std::runtime_error(std::string(prop.name) + " has " + std::to_string(prop.multiProcessorCount) +
                                      " SMs; the megakernel runs one block per SM and needs at least " + std::to_string(need) +
-                                     " (launches of " + std::to_string(rows) + " rows at n_draft " + std::to_string(ndraft) +
-                                     "; n_draft <= 4: " + std::to_string(mk_min_grid(MAXT_PF)) + ")");
+                                     " (launches of " + std::to_string(rows) + " rows at n_draft " + std::to_string(ndraft) + ")" +
+                                     mkload::draft_hint(prop.multiProcessorCount, mk_min_grid(MAXT_PF), MAXT_PF - 1));
     }
 #ifdef __CUDA_ARCH_LIST__
     { // (without machine code for the GPU the driver JIT-compiles the megakernel from PTX, or finds no kernel image)

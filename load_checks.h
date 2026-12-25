@@ -1,6 +1,6 @@
 // The model load's checks of what a file declares that are not tensor shapes (gguf.h's File::get / shape_is): the
 // vocabulary's size, an f32 key, an f32 vector's count, a draft vocabulary file, F32 alpha / beta rows that are bf16; and
-// the context a refusal advises (ctx_hint). CPU only, so tests/gguf_fuzz.cpp runs them on crafted files
+// what two refusals advise (ctx_hint, draft_hint). CPU only, so tests/gguf_fuzz.cpp runs them on crafted files
 // (tests/test_ab_bf16.py: the alpha / beta rows; tests/test_vram_fit.py: the advice); loader.cu calls them with the
 // compiled sizes.
 #pragma once
@@ -68,8 +68,9 @@ inline std::vector<int> read_draft_vocab(FILE * f, int vocab, const std::string 
     return ids;
 }
 
-// The KV cache does not fit: the context that does, for both ways in: -c of the server and the CLI, and the launchers,
-// which take it as their second argument. kv, win: MK_KV and MK_KV_WIN as this load had them; a launcher sets a
+// The advice in two refusals, for both ways in: -c / -d of the server and the CLI, and the launchers, which take the context
+// as their second argument and the drafts from MK_DRAFT.
+// The KV cache does not fit: the context that does. kv, win: MK_KV and MK_KV_WIN as this load had them; a launcher sets a
 // preset itself only above 176,000 positions, so at a smaller context it must be told the same cache
 inline std::string ctx_hint(long long ctx, const std::string & kv, const std::string & win) {
     if (ctx < 1024) return "no context fits next to the weights";
@@ -81,6 +82,13 @@ inline std::string ctx_hint(long long ctx, const std::string & kv, const std::st
     const std::string n = std::to_string(ctx);
     return "-c " + n + " fits (with the launcher: " + launcher + " 8080 " + n +
            (kv.empty() || ctx > 176000 ? "" : ", with MK_KV=" + kv + (win.empty() ? "" : " and MK_KV_WIN=" + win) + " set") + ")";
+}
+
+// The GPU has fewer SMs than the drafts' launches need: whether it runs with up to `drafts` drafts, which need `few`
+inline std::string draft_hint(int sms, int few, int drafts) {
+    const std::string d = std::to_string(drafts);
+    if (sms < few) return "; with up to " + d + " drafts it needs " + std::to_string(few);
+    return ". With up to " + d + " drafts it runs on this GPU: -d " + d + ", or MK_DRAFT=" + d + " for the launchers";
 }
 
 // F32 ssm_alpha / ssm_beta whose every value is bf16-exact (its low 16 bits 0; Qwen3.8's are): their bf16 halves, the
