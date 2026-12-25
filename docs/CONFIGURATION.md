@@ -426,6 +426,7 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `ctail` | `0` | MTP drafts kept at the tail of a lookup cycle whose source goes on (`0`: none, the MTP's catch-up rows still run); up to 7, 15 in a deep-pass build |
 | `cwide` | `1` | `0`: lookup cycles verify at most 8 tokens, also in a deep-pass build (A/B against the 16-row pass) |
 | `newest` | `1` | the draft vocabulary of a conversation with more than 4,095 words outside the 33,280 fixed ones: `1` the ones used last, `0` the first ones (from the next prompt on) |
+| `feed` | `8` | sampled replies: how many of the main model's best words in each verified row join the draft vocabulary for the rest of the reply (0-32; `0`: only the conversation's own words). A seeded reply differs between two values, its distribution does not |
 
 No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; the deepest draft is still dropped below
 `droplast`, 0.4), the A/B baseline for the defaults.

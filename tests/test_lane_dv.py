@@ -33,7 +33,8 @@ TU = EXPORT + r'''
 #include <string>
 #include <utility>
 #include <vector>
-constexpr int DV_EXTRA = 16, VOCAB = 1000, BASE = 10, CAP = BASE + DV_EXTRA;
+constexpr int DV_EXTRA = 16, VOCAB = 1000, BASE = 10, CAP = BASE + DV_EXTRA, TOPK_MAX = 3;
+struct float2 { float x, y; };
 enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToDevice = 3 };
 #define CK(x) do { if ((x) != 0) throw std::runtime_error("a failed copy"); } while (0)
 struct Mat { int N, type; };
@@ -81,9 +82,12 @@ struct MKEngine { struct Impl {
         int n() const { return nx * ny; }
     };
     static constexpr int DV_WORDS = DV_EXTRA - 1, DV_FREE = 4;
+    struct DvWord { int at, id; };
     struct Lane {
         std::vector<int> seq;
         std::vector<Span> spans;
+        std::vector<DvWord> dv_wait;
+        std::vector<int> dv_fed;
         std::vector<int> dv_ids;
         std::vector<uint8_t> dv_in;
         int * dv_dev = nullptr, * dv_nw = nullptr, * dv_pin = nullptr;
@@ -91,8 +95,10 @@ struct MKEngine { struct Impl {
     ModelW hw{};
     std::vector<int> seq;
     std::vector<Span> spans;
-    struct { int newest = 1; } pol;
+    struct { int newest = 1, feed = 2; } pol;
     bool dv_told = false;
+    std::vector<DvWord> dv_wait;
+    std::vector<int> dv_fed;
     std::vector<int> dv_ids;
     std::vector<uint8_t> dv_in;
     int dv_base = BASE;
@@ -102,13 +108,13 @@ struct MKEngine { struct Impl {
     Lane lanes[2];
     int live = -1;
     bool dv_add(const int * toks, size_t n);
-    void dv_reply(const int * toks, size_t n);
+    void dv_reply(const int * toks, size_t n, const float2 * cand, int T);
     void dv_reset();
     void dv_rebuild(int n, const std::vector<Span> & sp, bool full = false);
     void dv_point();
     void dv_truncate(size_t n);
     void dv_set(const std::vector<int> & ids);
-    void dv_lane_reply(Lane & l, const int * toks, size_t n);
+    void dv_lane_reply(Lane & l, const int * toks, size_t n, const float2 * cand, int T);
     void lane_dv_swap(Lane & l) { // (lane_swap's draft-vocabulary lines)
         std::swap(seq, l.seq);
         std::swap(spans, l.spans);
@@ -158,13 +164,23 @@ EXPORT void mkt_launch() { I.dv_point(), late.push_back({nullptr, nullptr, 0, I.
 EXPORT int mkt_bad() { return host_wait(), bad; }
 // (wait_device after a launch comes before every add but dv_rebuild's)
 EXPORT void mkt_add_only(const int * t, int n) { I.dv_add(t, (size_t) n); }
-// a decode step's tokens: of the live sequence, of slot k in a batched launch
-EXPORT void mkt_add(const int * t, int n) { host_wait(), I.seq.insert(I.seq.end(), t, t + n), I.dv_reply(t, (size_t) n); }
-EXPORT void mkt_lane_add(int k, const int * t, int n) {
-    host_wait();
-    I.lanes[k].seq.insert(I.lanes[k].seq.end(), t, t + n);
-    I.dv_lane_reply(I.lanes[k], t, (size_t) n);
+// a decode step's tokens: of the live sequence, of slot k in a batched launch; w: the words of its T rows, TOPK_MAX each
+static std::vector<float2> rows(const int * w, int T) {
+    std::vector<float2> c((size_t) T * TOPK_MAX);
+    for (size_t i = 0; i < c.size(); i++) memcpy(&c[i].y, w + i, 4);
+    return c;
 }
+EXPORT void mkt_step(const int * t, int n, const int * w, int T) {
+    const std::vector<float2> c = rows(w, T);
+    host_wait(), I.seq.insert(I.seq.end(), t, t + n);
+    I.dv_reply(t, (size_t) n, T ? c.data() : nullptr, T);
+}
+EXPORT void mkt_lane_step(int k, const int * t, int n, const int * w, int T) {
+    const std::vector<float2> c = rows(w, T);
+    host_wait(), I.lanes[k].seq.insert(I.lanes[k].seq.end(), t, t + n);
+    I.dv_lane_reply(I.lanes[k], t, (size_t) n, T ? c.data() : nullptr, T);
+}
+EXPORT void mkt_feed(int n) { I.pol.feed = n; }
 // a prefill that leaves the sequence t, with an image over positions ip .. ip + in - 1 (in 0: none)
 EXPORT void mkt_prefill(const int * t, int n, int ip, int in) {
     I.seq.assign(t, t + n), I.spans.clear();
@@ -236,13 +252,14 @@ def _cut(path, head):
 def _swap_lines():
     """lane_swap's draft-vocabulary swaps, as written there"""
     body = _cut("lanes.cu", "void MKEngine::Impl::lane_swap(Lane & l) {")
-    lines = re.findall(r"std::swap\((dv_(?:ids|in|dev|nw|pin)), l\.\1\);", body)
-    if sorted(lines) != sorted(["dv_ids", "dv_in", "dv_dev", "dv_nw", "dv_pin"]):
+    lines = re.findall(r"std::swap\((dv_\w+), l\.\1\);", body)
+    if sorted(lines) != sorted(["dv_ids", "dv_in", "dv_wait", "dv_fed", "dv_dev", "dv_nw", "dv_pin"]):
         raise LookupError(f"lanes.cu lane_swap: the draft-vocabulary swaps are {lines}")
     return "\n".join(f"        std::swap({m}, l.{m});" for m in lines)
 
 
-ENGINE = ("bool MKEngine::Impl::dv_add(const int * toks, size_t n) {", "void MKEngine::Impl::dv_reply(const int * toks, size_t n) {",
+ENGINE = ("bool MKEngine::Impl::dv_add(const int * toks, size_t n) {",
+          "void MKEngine::Impl::dv_reply(const int * toks, size_t n, const float2 * cand, int T) {",
           "void MKEngine::Impl::dv_point() {", "void MKEngine::Impl::dv_reset() {", "static bool dv_pick(std::vector<int> & text, ",
           "void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp, bool full) {",
           "void MKEngine::Impl::dv_truncate(size_t n) {")
@@ -263,7 +280,7 @@ class LaneDraftVocab(unittest.TestCase):
             tu = (TU.replace("@SWAP@", _swap_lines())
                   .replace("@FUNCS@", "\n".join([_cut("engine.cu", h) for h in ENGINE] +
                                                [_cut("host_store.cu", "void MKEngine::Impl::dv_set(const std::vector<int> & ids) {"),
-                                                _cut("lanes.cu", "void MKEngine::Impl::dv_lane_reply(Lane & l, const int * toks, size_t n) {")])))
+                                                _cut("lanes.cu", "void MKEngine::Impl::dv_lane_reply(Lane & l, const int * toks, size_t n, const float2 * cand, int T) {")])))
             src = Path(cls.dir, "lanedv.cpp")
             src.write_text(tu, encoding="utf-8")
             lib = Path(cls.dir, "lanedv.dll" if os.name == "nt" else "lanedv.so")
@@ -293,11 +310,11 @@ class LaneDraftVocab(unittest.TestCase):
         n = self.L.mkt_list(s, out)
         return list(out)[:n]
 
-    def add(self, *t):
-        self.L.mkt_add(*ints(*t))
+    def add(self, *t, rows=()):
+        self.L.mkt_step(*ints(*t), ints(*sum(rows, ()))[0], len(rows))
 
-    def lane_add(self, k, *t):
-        self.L.mkt_lane_add(k, *ints(*t))
+    def lane_add(self, k, *t, rows=()):
+        self.L.mkt_lane_step(k, *ints(*t), ints(*sum(rows, ()))[0], len(rows))
 
     def ops(self):
         o = self.L.mkt_ops().decode()
@@ -509,6 +526,57 @@ class LaneDraftVocab(unittest.TestCase):
                 self.L.mkt_live(-1)
             self.assertGreater(full, 100)
             self.assertEqual(self.L.mkt_bad(), 0)
+        self.run_both(f)
+
+    def test_a_rows_words_wait_until_its_drafts_are_past(self):
+        """the launch at n drafts from n + 2 on: a row that depends on the draft at position p is listed from n >= p - 1"""
+        def rows(p, T):  # (row i of a launch at p: its words 500 + p + i, 600 + p + i; a third that is not among the best 2)
+            return [(500 + p + i, 600 + p + i, 700) for i in range(T)]
+
+        def f(pinned):
+            for k in (-1, 1):
+                step = self.add if k < 0 else lambda *t, **kw: self.lane_add(k, *t, **kw)
+                self.L.mkt_setup(pinned)
+                self.L.mkt_live(k)
+                self.L.mkt_rebuild(*ints(100, 101))  # (its last token at position 1: the first launch begins there)
+                self.L.mkt_live(-1)
+                step(200, rows=rows(1, 5))  # (no draft accepted: the next launch begins at 2, so the rows up to position 3)
+                self.assertEqual(self.listed(k), self.BASE + [200, 501, 601, 502, 602, 503, 603])
+                step(103, rows=[(100, 101, 102)] * 5)  # (at 2, the next at 3: position 4)
+                self.assertEqual(self.listed(k)[17:], [504, 604])
+                step(103, 103)  # (a greedy launch, or none of its own rows: the waiting ones go on)
+                self.assertEqual(self.listed(k)[19:], [505, 605])
+                self.check()
+                self.L.mkt_live(k)
+                self.L.mkt_rebuild(*ints(100, 101, 200, 103))  # (the next prompt: the text's words alone)
+                self.L.mkt_live(-1)
+                self.assertEqual(self.listed(k), self.BASE + [200])
+                step(103, rows=rows(3, 5))
+                self.L.mkt_live(k)
+                self.L.mkt_rebuild(*ints(100, 101, 200))  # (a rewind drops the waiting words too)
+                self.L.mkt_live(-1)
+                step(103, 103, 103, 103)
+                self.assertEqual(self.listed(k), self.BASE + [200])
+        self.run_both(f)
+
+    def test_feed_off_and_ids_no_list_holds(self):
+        def f(pinned):
+            self.add(200, rows=[(-1, -1, -1), (300, -1, -1)])  # (an unfilled list)
+            self.assertEqual(self.listed(-1), self.BASE + [200, 300])
+            self.L.mkt_feed(0)
+            self.add(201, rows=[(301, 302, 303)] * 3)
+            self.assertEqual(self.listed(-1), self.BASE + [200, 300, 201])
+        self.run_both(f)
+
+    def test_a_reply_that_fills_the_list_keeps_its_newest_fed_words(self):
+        def f(pinned):
+            text = [200 + i for i in range(9)]
+            self.L.mkt_rebuild(*ints(*text))
+            self.add(100, rows=[(300, 301, 0), (302, 303, 0)])
+            self.assertEqual(self.listed(-1), self.BASE + text + [300, 301, 302, 303])
+            self.add(209, rows=[(304, 305, 0)])  # (16 words for 15 rows: 9 of the text's, the last DV_FREE / 2 fed)
+            self.assertEqual(self.listed(-1), self.BASE + text[1:] + [209, 304, 305])
+            self.assertEqual(self.check(), 0)
         self.run_both(f)
 
     def test_images_hold_no_words(self):

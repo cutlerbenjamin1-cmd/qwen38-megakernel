@@ -129,8 +129,8 @@ moves that state around (to host memory and back) without touching its bits.
 | side request, and the conversation kept beside it | each of them alone on a fresh server | `scripts/exactness.py`, q8_0, D and F; the state digest; by hand on each release (not in the scripts), 5 side-request scenarios and 40 titles beside two conversations |
 | a prefill stopped because the client left | a server that never saw that request | by hand on each release (not in the scripts): the requests after a stopped prefill |
 
-Sampled replies are identical too when the request sets a `seed`: the draft vocabulary the MTP head uses is rebuilt
-after a rewind exactly as a fresh prefill builds it. Without a `seed`, each request draws a random one.
+Sampled replies are identical too when the request sets a `seed`: every prompt builds the draft vocabulary the MTP head
+uses from its text alone, as a fresh prefill does. Without a `seed`, each request draws a random one.
 `scripts/exactness.py` runs on Linux and on the native Windows build (`scripts/gate.sh` on Linux / WSL2), and the two
 builds give the same replies (two runs compared with `--compare`: [BENCHMARKS.md](BENCHMARKS.md#windows-and-linux)).
 

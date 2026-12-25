@@ -264,7 +264,7 @@ void MKEngine::Impl::book_set(const Book & k) {
 
 void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
     if (dv_in.empty()) return;
-    dv_truncate(dv_base);
+    dv_reset();
     for (size_t i = dv_base; i < ids.size(); i++) {
         dv_ids.push_back(ids[i]);
         dv_in[ids[i]] = 1;

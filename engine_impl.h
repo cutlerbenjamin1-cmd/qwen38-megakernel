@@ -95,7 +95,9 @@ struct MKEngine::Impl {
         // cmax; one accepting all steps it back down); ctail: the MTP drafts kept at the tail of a lookup cycle whose
         // source goes on; cwide 0: lookup cycles verify at most 8 rows
         int copy = 0, cmin = 16, cmiss = 4, cmax = 36, ctail = 0, cwide = 1;
-        int newest = 1; // the draft vocabulary of a sequence with more than DV_WORDS words: those used last (0: the first)
+        // the draft vocabulary. newest: of a sequence with more than DV_WORDS words, those used last (0: the first); feed: in a
+        // sampled reply also the best `feed` words of each verified row (0: none)
+        int newest = 1, feed = 8;
     } pol;
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
@@ -350,9 +352,20 @@ struct MKEngine::Impl {
     // has it picked again (Policy::newest 0: the first DV_WORDS words, and none after them)
     static constexpr int DV_WORDS = DV_EXTRA - 1, DV_FREE = 512;
     bool dv_told = false; // (the console line about a sequence past DV_WORDS)
+    // Policy::feed: the main model's best words in the rows of a sampled decode launch join the list too (dv_reply): a word
+    // it rated highly is often one it writes soon. Row i of a launch at position m was computed from the drafts of the
+    // positions up to m + i, and a position drafted again draws the same random number (draft_sample): a list that shows what
+    // came of the first draw would bias the reply. So a row's words wait in dv_wait until the next launch begins at an
+    // n >= m + i - 1: its drafts start at n + 2. They leave with the reply (dv_fed: those listed, in their order): the next
+    // prefill's list is the text's alone
+    struct DvWord { int at, id; };
+    std::vector<DvWord> dv_wait;
+    std::vector<int> dv_fed;
+    float2 * cand_pin = nullptr; // the last launch's rows of cB.cand, pinned; cand_rows: how many it has (0: not fetched)
+    int cand_rows = 0;
     int * dv_pin = nullptr; // dv_add's pinned staging: the ids (dv_base + DV_EXTRA), then [dv_base + DV_EXTRA] the row count
     // Every sequence has a draft vocabulary of its own (a parallel slot's: the base list, then its own conversation's
-    // tokens; dv_ids, dv_in, dv_dev, dv_nw and dv_pin go with lane_swap): dv_dev its ids on the device (the engine's own
+    // tokens; every dv_ member but dv_base and dv_told goes with lane_swap): dv_dev its ids on the device (the engine's own
     // sequence's: the load's draft id buffer), dv_nw the device word a batched launch reads its row count from (a slot's:
     // LANE_DV_OFF past its Ctl; the own sequence's: none). hw.draft_ids / hw.head_d.N mirror cW's, the list a solo
     // launch drafts from: dv_point makes it the live sequence's.
@@ -361,13 +374,16 @@ struct MKEngine::Impl {
 
     // Adds the tokens not yet in the draft head's vocabulary (appends their ids); false: the list is full, some are missing.
     bool dv_add(const int * toks, size_t n);
-    // a decode step's tokens, once they are in seq
-    void dv_reply(const int * toks, size_t n);
+    // after a decode launch: its tokens, once they are in seq, and the words its T verify rows (cand; null: a greedy one's)
+    // and the ones before it have for the next launch's list
+    void dv_reply(const int * toks, size_t n, const float2 * cand, int T);
+    // behind a sampled decode launch, before the host waits for it: its rows' candidates
+    void cand_fetch(int rows);
     // before a solo launch: cW's draft list is the live sequence's (its ids, its row count); nothing to do while it is
     void dv_point();
     void dv_reset();
     // dv as a fresh prefill of seq[0, n) with image spans sp builds it (positions inside an image hold placeholder ids:
-    // skipped, as prefill skips them). full: with DV_FREE rows left whatever n holds
+    // skipped, as prefill skips them). full: inside a reply, the newest dv_fed stay too, and DV_FREE rows are left
     void dv_rebuild(int n, const std::vector<Span> & sp, bool full = false);
     // back to the first n ids (n >= dv_base, even)
     void dv_truncate(size_t n);
@@ -1165,6 +1181,8 @@ struct MKEngine::Impl {
         std::vector<int> pend;   // prompt tokens slot_begin queued, not prefilled yet
         std::vector<int> dv_ids; // its draft vocabulary (swapped with Impl's dv_* by lane_swap, as hb)
         std::vector<uint8_t> dv_in;
+        std::vector<DvWord> dv_wait;
+        std::vector<int> dv_fed;
         int * dv_dev = nullptr, * dv_nw = nullptr, * dv_pin = nullptr;
         int first = -1;          // the first token of the finished prefill: emitted by the next slots_step
         bool dead = false;       // a slot call on it failed (MKCudaError): state undefined until slot_begin resets it
@@ -1204,8 +1222,8 @@ struct MKEngine::Impl {
     // token, no checkpoint at the chunk's end), so in MK_EXACT mode the rows are those of the whole prompt's prefill
     bool pf_mid = false;
     void lane_swap(Lane & l);
-    // dv_reply of lane l while another sequence is live (a batched launch's tokens)
-    void dv_lane_reply(Lane & l, const int * toks, size_t n);
+    // dv_reply of lane l while another sequence is live (after a batched launch)
+    void dv_lane_reply(Lane & l, const int * toks, size_t n, const float2 * cand, int T);
     void set_cview(int v);
     // lane k live. view false: cView stays as it is, for a caller that launches mk_cycle alone (a lone step: Launch::view)
     // or nothing; every other kernel reads cView

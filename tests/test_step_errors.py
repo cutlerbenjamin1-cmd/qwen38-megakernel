@@ -33,7 +33,8 @@ TU = EXPORT + r'''
 #include <string>
 #include <utility>
 #include <vector>
-constexpr int MAXD = 8, RMAX = 16, MODE_DECODE = 0;
+constexpr int MAXD = 8, RMAX = 16, TOPK_MAX = 32, MODE_DECODE = 0;
+struct float2 { float x, y; };
 struct uint2 { unsigned x, y; };
 struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct MKCancelled : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -91,11 +92,13 @@ struct MKEngine {
         struct { struct { uint2 * meta; int U; } qo; } hb{};
         struct { int cmin = 0, cmiss = 0, cmax = 0; } pol;
         struct { void backoff(int, int, int, int, int) {} } cix;
+        float2 * cand_pin = nullptr;
+        int cand_rows = 0;
         int fail_at = 0, adds = 0; // (dv_reply's call that has no memory)
-        void dv_reply(const int *, size_t) {
+        void dv_reply(const int *, size_t, const float2 *, int) {
             if (++adds == fail_at) throw std::bad_alloc();
         }
-        void dv_lane_reply(Lane &, const int * t, size_t n) { dv_reply(t, n); }
+        void dv_lane_reply(Lane &, const int * t, size_t n, const float2 * c, int T) { dv_reply(t, n, c, T); }
         void ctl_fetch(Ctl & c) { c = next; }
         Ctl next{};
         void lane_in(int k) {
@@ -127,6 +130,9 @@ struct MKEngine {
             const int nl = (int) ks.size();
             std::vector<std::vector<int>> out(nl);
             const std::vector<int> li(nl, 0), nd(nl, 3), Ti(nl, 4);
+            struct Launch {
+                struct Lane { int T = 4, r0 = 0; float temp = 0.f; } ln[1];
+            } L;
 @BATCH@);
             return out;
         }

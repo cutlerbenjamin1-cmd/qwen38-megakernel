@@ -1150,6 +1150,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             fprintf(stderr, "[mk] warning: no pinned host memory for the draft ids (%s): their updates are synchronous copies\n",
                     cudaGetErrorString(e));
         }
+        if (mk_host_alloc(&cand_pin, (size_t) RMAX * TOPK_MAX * sizeof(float2), cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            cand_pin = nullptr; // (cand_fetch: sampled replies draft without the main model's words)
+        }
         dv_in.assign(VOCAB, 0);
         for (int t : ids) dv_in[t] = 1;
         if (mk_verbose()) fprintf(stderr, "[mk] MTP draft head restricted to %d tokens (%s)\n", m.N, draft_vocab.c_str());
