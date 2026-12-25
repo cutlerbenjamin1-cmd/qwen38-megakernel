@@ -1890,7 +1890,7 @@ class PromptPastContextTests(_HttpCase):
             return -2 ** 31 if n is None else -n if n > cap else n
         eng = object.__new__(self.mk.Engine)
         eng.h, eng.n_vocab, eng._pieces, eng.tok_flags, eng._controls, eng._longest = 1, len(lengths), {}, False, None, None
-        eng.L = types.SimpleNamespace(mk_piece=mk_piece)
+        eng.L = types.SimpleNamespace(mk_piece=mk_piece, mk_is_eog=lambda h, tok: 0)
         self.assertEqual((eng.longest_piece(), eng._pieces), (300, {}))  # (no piece kept)
 
         class Gguf(_GgufEngine):
@@ -1911,8 +1911,8 @@ class EngineMarshalTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mk = _load_mk_server()
 
-    def test_one_walk_of_the_vocabulary_gives_the_longest_piece_and_the_controls(self) -> None:
-        # (the load asks both: one mk_piece and one mk_token_attr call per id, in one pass, then neither again)
+    def test_one_walk_of_the_vocabulary_gives_the_longest_piece_the_controls_and_the_end_tokens(self) -> None:
+        # (one mk_piece, one mk_is_eog and one mk_token_attr call per id, in one pass, then none again)
         import ctypes
         pieces = {0: b"a", 1: b"<|c1|>", 2: b"x" * 300, 3: b"<unk>", 4: b"", 5: b"<|c1|>"}
         attrs = {1: 8, 3: 4 | 1, 4: 8, 5: 8, 6: -1}  # (control, unknown, control without text, a second <|c1|>, error)
@@ -1930,12 +1930,16 @@ class EngineMarshalTests(unittest.TestCase):
             calls.append(("attr", tok))
             return attrs.get(tok, 2)
 
+        def mk_is_eog(h, tok):
+            calls.append(("eog", tok))
+            return int(tok in (1, 6))
+
         class Lib(ctypes.CDLL):  # (a loaded library: the walk takes its exports by name, without argtypes)
             def __init__(self):
-                self.mk_piece, self.mk_token_attr, self.raw = mk_piece, mk_token_attr, []
+                self.mk_piece, self.mk_token_attr, self.mk_is_eog, self.raw = mk_piece, mk_token_attr, mk_is_eog, []
 
             def __getitem__(self, name):
-                f = {"mk_piece": mk_piece, "mk_token_attr": mk_token_attr}[name]
+                f = {"mk_piece": mk_piece, "mk_token_attr": mk_token_attr, "mk_is_eog": mk_is_eog}[name]
 
                 def call(h, *a):
                     self.raw.append((name, type(h).__name__, h.value, *a[:1], *a[2:]))
@@ -1943,22 +1947,27 @@ class EngineMarshalTests(unittest.TestCase):
                 return call
 
         want = (300, {"<|c1|>": 1, "<unk>": 3})
-        # (each id's piece and attribute, then piece() of a control token: its text)
-        walk = [c for t in range(8) for c in [("piece", t), ("attr", t)] + ([("piece", t)] if t in (1, 3, 4, 5) else [])]
-        for lib in (types.SimpleNamespace(mk_piece=mk_piece, mk_token_attr=mk_token_attr), Lib()):
+        # (each id's piece, end flag and attribute, then piece() of a control token: its text)
+        walk = [c for t in range(8) for c in [("piece", t), ("eog", t), ("attr", t)] + ([("piece", t)] if t in (1, 3, 4, 5) else [])]
+        for lib in (types.SimpleNamespace(mk_piece=mk_piece, mk_token_attr=mk_token_attr, mk_is_eog=mk_is_eog), Lib()):
             calls.clear()
             eng = object.__new__(self.mk.Engine)
             eng.L, eng.h, eng.n_vocab, eng.tok_flags, eng._pieces = lib, 77, 8, True, {}
-            eng._controls = eng._longest = None
+            eng._controls = eng._longest = eng._eog = None
             self.assertEqual((eng.longest_piece(), eng.controls()), want)
             self.assertEqual(calls, walk)
             self.assertEqual(eng._pieces, {1: b"<|c1|>", 3: b"<unk>", 4: b"", 5: b"<|c1|>"})
             self.assertEqual((eng.longest_piece(), eng.controls(), calls), (*want, walk))  # (read once)
-        self.assertEqual(lib.raw[:2], [("mk_piece", "c_void_p", 77, 0, 256), ("mk_token_attr", "c_void_p", 77, 0)])
-        self.assertEqual(len(lib.raw), 16)
+            self.assertEqual(([t for t in range(9) if eng.is_eog(t)], calls), ([1, 6], walk))  # (no call for a token)
+            eng.n_vocab = 0  # (a library that does not tell its vocabulary's size: asked for each token)
+            self.assertEqual((eng.is_eog(6), eng.is_eog(2), calls[len(walk):]), (True, False, [("eog", 6), ("eog", 2)]))
+            del calls[len(walk):]
+        self.assertEqual(lib.raw[:3], [("mk_piece", "c_void_p", 77, 0, 256), ("mk_is_eog", "c_void_p", 77, 0),
+                                       ("mk_token_attr", "c_void_p", 77, 0)])
+        self.assertEqual(len(lib.raw), 24)
         eng = object.__new__(self.mk.Engine)  # (a library without token attributes: no controls, the same longest)
         eng.L, eng.h, eng.n_vocab, eng.tok_flags, eng._pieces = Lib(), 77, 8, False, {}
-        eng._controls = eng._longest = None
+        eng._controls = eng._longest = eng._eog = None
         self.assertEqual((eng.controls(), eng.longest_piece(), eng._pieces), ({}, 300, {}))
 
     def test_c_ints_and_ints(self) -> None:
