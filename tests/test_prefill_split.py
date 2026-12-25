@@ -1,9 +1,12 @@
-"""How the batched prefill deals its work, without a GPU: prefill_host.cu's ex_plan and engine_impl.h's ex_part and
-ex_cap, cut out of the sources into a small library (a C++ compiler on PATH).
+"""How the batched prefill deals its work, without a GPU: prefill_host.cu's ex_plan, pf_nb and pf_parts and engine_impl.h's ex_part,
+ex_cap and pf_part_run, cut out of the sources into a small library (a C++ compiler on PATH).
 
 Attention (MK_EXACT): every split item's units cover each of its key segments once, and no two partial sums share memory or lie
-outside the buffers that are idle then (MK_PF_SLOTS): never on the k / v rows that a ring slot's later pieces still read."""
+outside the buffers that are idle then (MK_PF_SLOTS): never on the k / v rows that a ring slot's later pieces still read.
+GEMMs (MK_PF_PARTS): the launches of one GEMM cover its rows once, read no input row that one launch would not, and are
+pf_nb's one launch where they must be."""
 import ctypes
+import itertools
 import os
 import random
 import re
@@ -29,11 +32,13 @@ TU = EXPORT + r'''
 #include <vector>
 @CONST@
 typedef unsigned short __half;
+typedef int cudaStream_t;
+namespace pf { struct Out { float * y; int ldy; int mode; __half * yh; }; }
 template <class T> static T * dalloc(size_t) { return reinterpret_cast<T *>((uintptr_t) 1 << 40); } // (addresses only)
 struct MKEngine { struct Impl {
     struct { int cap; __half * xh, * xh2, * dq; float * y1; } hp{};
     size_t y1_floats = 0;
-    int a2_slots = 0, ex_segt = 128;
+    int a2_slots = 0, ex_segt = 128, nsm = 82;
     bool ex_split = true;
     void alloc(int cap) {
         hp.cap = cap;
@@ -45,6 +50,13 @@ struct MKEngine { struct Impl {
     @PLAN_T@
     std::map<std::tuple<int, int, size_t, size_t>, ExPlan> ex_memo;
     ExPlan ex_plan(int T, int n0, std::pair<size_t, size_t> cap);
+    int pf_bn_force = 0;
+    int pf_nb(int ntok, int nrt) const;
+    @PFPART@
+    int pf_part_lvl = 2;
+    bool pf_beside = false;
+    int pf_parts(int ntok, int nrt, bool whole, PfPart (&part)[2]) const;
+@RUN@
 }; };
 @FUNCS@
 static MKEngine::Impl I;
@@ -70,6 +82,21 @@ EXPORT void mkt_mem(int pieces, long long * out) {
                            (long long) (uintptr_t) I.hp.dq};
     std::copy(v, v + 9, out);
 }
+// the launches of a GEMM of ntok rows, as (first row, rows, NB, output row): how many
+EXPORT int mkt_gemm(int nsm, int ntok, int nrt, int lvl, int beside, int st, int bn, int glu, int * out) {
+    I.nsm = nsm, I.pf_part_lvl = lvl, I.pf_beside = beside != 0, I.pf_bn_force = bn;
+    static float y[4];
+    static __half yh[4];
+    const pf::Out O{glu ? nullptr : y, 5120, 1, glu ? yh : nullptr};
+    int n = 0;
+    I.pf_part_run(ntok, nrt, O, st, [&](const MKEngine::Impl::PfPart & p, int t0, const pf::Out & o) {
+        const long long d = glu ? o.yh - yh : o.y - y;
+        const int v[] = {t0, p.rows, p.nb, (o.y != nullptr) == !glu && o.mode == 1 && d % 5120 == 0 ? (int) (d / 5120) : -1};
+        std::copy(v, v + 4, out + 4 * n++);
+    });
+    return n;
+}
+EXPORT int mkt_nb(int nsm, int ntok, int nrt) { return I.nsm = nsm, I.pf_bn_force = 0, I.pf_nb(ntok, nrt); }
 '''
 
 
@@ -100,6 +127,7 @@ def _line(path, pattern):
 SH, IMPL, HOST = "mk_shared.cuh", "engine_impl.h", "prefill_host.cu"
 HD, A2_Q, A2_K, NKV, KVD, AB = 256, 16, 32, 4, 1024, 640
 PART = 6 * A2_Q * HD + 2 * 6 * A2_Q
+NRT = (8, 40, 48, 80, 96, 272, 1940)  # the row tiles of the model's matrices
 
 
 def _tu():
@@ -111,7 +139,9 @@ def _tu():
         "@PART@": _cut(IMPL, "    std::pair<float *, float *> ex_part(bool pieces) {"),
         "@CAP@": _cut(IMPL, "    std::pair<size_t, size_t> ex_cap(bool pieces) const {"),
         "@PLAN_T@": _line(IMPL, r"^    (struct ExPlan \{.*\};)$"),
-        "@FUNCS@": _cut(HOST, "auto MKEngine::Impl::ex_plan("),
+        "@PFPART@": _line(IMPL, r"^    (struct PfPart \{.*\};)$"),
+        "@RUN@": _cut(IMPL, "    template <class F> void pf_part_run("),
+        "@FUNCS@": "\n".join(_cut(HOST, h) for h in ("auto MKEngine::Impl::ex_plan(", "int MKEngine::Impl::pf_nb(", "int MKEngine::Impl::pf_parts(")),
     }
     t = TU
     for k, v in parts.items():
@@ -187,6 +217,45 @@ class PrefillSplit(unittest.TestCase):
         self.assertEqual((old[4] + old[5], new[4] + new[5]), (713, 1190))
         self.assertGreater((120 - new[0]) * new[1], 713)
         self.assertGreater(old[2], new[2])  # (the head unit, whose segments one SM reads alone)
+
+    def gemm(self, ntok, nrt, nsm=82, lvl=2, beside=0, st=0, bn=0, glu=0):
+        out = (ctypes.c_int * 64)()
+        n = self.L.mkt_gemm(nsm, ntok, nrt, lvl, beside, st, bn, glu, out)
+        return [tuple(out[4 * i:4 * i + 4]) for i in range(n)]
+
+    def test_a_gemms_launches_cover_its_rows_once(self):
+        two = 0
+        for nsm, nrt in itertools.product((41, 82, 128), NRT):
+            for ntok in [*range(1, 700, 7), 128, 256, 288, 384, 400, 512, 544, 1000, 1024, 1249, 1280, 2047, 2048]:
+                p = self.gemm(ntok, nrt, nsm, glu=ntok % 2)
+                self.assertIn(len(p), (1, 2))
+                row = 0
+                for t0, rows, nb, out in p:
+                    self.assertEqual((t0, out), (row, row))
+                    self.assertIn(nb, (32, 64, 128))
+                    self.assertGreater(rows, 0)
+                    self.assertLessEqual(t0 + -(-rows // nb) * nb, -(-ntok // 128) * 128)  # (the input rows it reads)
+                    row += rows
+                self.assertEqual(row, ntok)
+                if len(p) == 2:
+                    self.assertEqual((p[0][1] % 128, p[0][2]), (0, 128))
+                    two += 1
+        self.assertGreater(two, 100)
+
+    def test_when_a_gemm_stays_whole(self):
+        for ntok, nrt in itertools.product((96, 288, 400, 544, 1280), NRT):
+            nb = self.L.mkt_nb(82, ntok, nrt)
+            for kw in ({"lvl": 0}, {"lvl": 1, "beside": 1}, {"st": 1}, {"st": 1, "beside": 1}):
+                self.assertEqual(self.gemm(ntok, nrt, **kw), [(0, ntok, nb, 0)], kw)
+            self.assertEqual(self.gemm(ntok, nrt, bn=64), [(0, ntok, 64, 0)])
+            self.assertEqual(self.gemm(ntok, nrt, lvl=1), self.gemm(ntok, nrt, beside=1))
+
+    def test_the_last_tile_of_a_few_rows_is_a_launch_of_its_own(self):
+        for nrt in (40, 272):  # (ffn_down, attention / delta-net out; the fused gate / up)
+            for ntok in (288, 544):
+                self.assertEqual(self.gemm(ntok, nrt), [(0, ntok - 32, 128, 0), (ntok - 32, 32, 32, ntok - 32)])
+            for ntok in (256, 1024, 1280):  # (whole tiles)
+                self.assertEqual(self.gemm(ntok, nrt), [(0, ntok, 128, 0)])
 
 
 if __name__ == "__main__":

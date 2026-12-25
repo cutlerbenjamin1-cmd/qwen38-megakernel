@@ -196,7 +196,10 @@ void MKEngine::Impl::pf_init() {
 }
 
 // The settings that only place work, read for every prefill run, so that one load can time both arms
-void MKEngine::Impl::pf_switches() { pf_slots = mkenv::env_ll("MK_PF_SLOTS", 1, 0, 1) != 0; }
+void MKEngine::Impl::pf_switches() {
+    pf_slots = mkenv::env_ll("MK_PF_SLOTS", 1, 0, 1) != 0;
+    pf_part_lvl = (int) mkenv::env_ll("MK_PF_PARTS", 2, 0, 2);
+}
 
 auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap) -> ExPlan {
     const int nqt = (T + A2_Q - 1) / A2_Q, N = nqt * NKV, P = std::max(1, a2_slots), segt = ex_segt;
@@ -308,6 +311,26 @@ int MKEngine::Impl::pf_nb(int ntok, int nrt) const {
     const double t32 = 0.80 * (n32 <= nsm ? 1.0 : 1.77 * ((n32 + 2 * nsm - 1) / (2 * nsm)));
     const double t64 = 0.95 * ((n64 + nsm - 1) / nsm), t128 = 1.44 * ((n128 + nsm - 1) / nsm);
     return t32 <= t64 && t32 <= t128 ? 32 : t64 <= t128 ? 64 : 128;
+}
+
+int MKEngine::Impl::pf_parts(int ntok, int nrt, bool whole, PfPart (&part)[2]) const {
+    part[0] = {ntok, pf_nb(ntok, nrt)};
+    if (whole || pf_bn_force) return 1;
+    // the time of a launch in waves of nsm CTAs at NB 128, by what a wave takes at each NB on the model's large matrices
+    // (NB 32: two CTAs share an SM once there are more of them than SMs)
+    const auto waves = [&](int rows, int nb) {
+        const int n = nrt * ((rows + nb - 1) / nb), w = (n + nsm - 1) / nsm;
+        return nb == 128 ? 1.0 * w : nb == 64 ? 0.56 * w : n <= nsm ? 0.38 : 0.66 * ((n + 2 * nsm - 1) / (2 * nsm));
+    };
+    int n = 1;
+    double best = waves(ntok, part[0].nb) - 0.1; // (less than a tenth of a wave: not worth another plan)
+    for (const int nb : {128, 64, 32})
+        if (const double t = waves(ntok, nb); t < best) best = t, part[0] = {ntok, nb};
+    for (int a = 128; a < ntok; a += 128)
+        for (const int nb : {128, 64, 32})
+            if (const double t = waves(a, 128) + waves(ntok - a, nb) + 0.03; t < best) // (+ the second launch)
+                best = t, n = 2, part[0] = {a, 128}, part[1] = {ntok - a, nb};
+    return n;
 }
 
 void MKEngine::Impl::pf_shape_check(const Mat & m, int rows) {
@@ -512,6 +535,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             int first, const std::vector<Snap> * snaps, const int * erow) {
     pf_init();
     pf_switches();
+    pf_beside = false;
     const int kv_top0 = kv_top;
     sw_need(n0 + (int) toks.size()); // (side request)
     kv_note(n0, n0 + (int) toks.size()); // (park copies)
@@ -598,6 +622,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 // nothing (k / v on the side streams are dispatched behind q's blocks and finish last: their join costs
                 // ~45 us of idle GPU per layer). MK_PFX bit 8: k on pf_s2, v on pf_s3, q on stream 0.
                 const bool kq = fk && !(pfx_bits & 8);
+                pf_beside = fk;
                 if (fk) {
                     CK(cudaEventRecord(pf_e0, 0));
                     CK(cudaStreamWaitEvent(pf_s2, pf_e0, 0));
@@ -617,6 +642,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 } else {
                     pf_time("gemm_attn_kv", [&] { gemm(W.k, T, hp.y1, 2 * KVD, pf::OUT_STORE); gemm(W.v, T, hp.y1 + KVD, 2 * KVD, pf::OUT_STORE); });
                 }
+                pf_beside = false;
                 const int sl = L / 4;
                 if (rsnap) CK(cudaStreamWaitEvent(0, rs_ev[sl], 0)); // (the rings' whole copies are done)
                 if (exact && (hb.kvrp[0][sl] || hb.kvrp[1][sl])) {
@@ -646,6 +672,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 // gate's last wave, else ~45 us of idle GPU per layer (the cross-stream event wait)
                 const bool k8a = k8_ab && pf_s2 && !pf_prof;
                 const bool abj = !k8a && !(pfx_bits & 4);
+                pf_beside = fk;
                 auto ab = [&](cudaStream_t st) { mkl::pk_ab2(W.ab, W.abq, W.abd, W.abh != 0, W.attn_norm, T, st); };
                 if (k8a || fk) {
                     CK(cudaEventRecord(pf_e0, 0));
@@ -660,6 +687,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 });
                 if (abj) pf_time("dn_ab", [&] { ab(0); });
                 if (k8a || fk) CK(cudaStreamWaitEvent(0, pf_e1, 0));
+                pf_beside = false;
                 if (!k8a && !abj) pf_time("dn_ab", [&] { ab(0); });
                 ck_wait_restore(dl); // this layer's conv ring / state may still be arriving from the checkpoint
                 int sg[STG_MAX], ta = -1; // staging slots of this layer's checkpoint pieces (+ a side scan's input)

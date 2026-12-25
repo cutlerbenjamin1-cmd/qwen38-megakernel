@@ -814,12 +814,33 @@ struct MKEngine::Impl {
     // mostly 128. Chunks of more than 384 tokens always use 128.
     int pf_bn_force = 0; // MK_PF_BN
     int pf_nb(int ntok, int nrt) const;
+    // MK_PF_PARTS: a GEMM as up to two launches. A chunk whose last token tile holds a few rows pays for a whole tile, and
+    // often for one more wave of CTAs that leaves most SMs idle; its first 128 m rows at NB 128 and the rest at a small NB
+    // do not. The parts write disjoint rows of the output, and every NB gives the same bits. 0: pf_nb's one launch; 1: the
+    // GEMMs that run alone; 2: also those with another GEMM beside them on a side stream (pf_beside), which itself always
+    // stays whole, so that the last kernel to finish is stream 0's
+    struct PfPart { int rows, nb; };
+    int pf_part_lvl = 2;
+    bool pf_beside = false; // (pf_run: a side stream's GEMM runs next to the ones launched now)
+    int pf_parts(int ntok, int nrt, bool whole, PfPart (&part)[2]) const; // the parts used
+    template <class F> void pf_part_run(int ntok, int nrt, const pf::Out & O, cudaStream_t st, F launch) {
+        PfPart part[2];
+        const int n = pf_parts(ntok, nrt, st != 0 || pf_part_lvl < (pf_beside ? 2 : 1), part);
+        for (int i = 0, t0 = 0; i < n; t0 += part[i++].rows) {
+            pf::Out o = O;
+            if (o.y) o.y += (size_t) t0 * o.ldy;
+            if (o.yh) o.yh += (size_t) t0 * o.ldy;
+            launch(part[i], t0, o);
+        }
+    }
     template <int TYPE, bool GLU, int LAY = 0> void mmh_attr() { mkl::pf_mmh_attr<TYPE, GLU, LAY>(); }
-    // nrt row tiles (CTAs along N) x token tiles of pf_nb tokens; LAY 1: the matrix is in the wv layout
+    // nrt row tiles (CTAs along N) x token tiles (pf_parts); LAY 1: the matrix is in the wv layout
     template <int TYPE, bool GLU, int LAY = 0>
     void mmh_launch(int nrt, const pf::WMat & W, const __half * X, int ntok, const pf::Out & O, const uint8_t * W2 = nullptr,
                     cudaStream_t st = 0) {
-        mkl::pf_mmh<TYPE, GLU, LAY>(pf_nb(ntok, nrt), nrt, &W, X, ntok, &O, W2, st);
+        pf_part_run(ntok, nrt, O, st, [&](const PfPart & p, int t0, const pf::Out & o) {
+            mkl::pf_mmh<TYPE, GLU, LAY>(p.nb, nrt, &W, X + (size_t) t0 * W.K, p.rows, &o, W2, st);
+        });
     }
 
     // pf::mmh's shapes: K in pairs of BK-wide stages (the pipelined loop steps two stages; fp16 sums span two), N in whole
@@ -857,7 +878,9 @@ struct MKEngine::Impl {
     // path.
     template <int TG, int LG, int TU, int LU> void mmh_attr_mix() { mkl::pf_mmh_mix_attr<TG, LG, TU, LU>(); }
     template <int TG, int LG, int TU, int LU> void mmh_launch_mix(int nrt, const pf::WMat & Wg, const pf::WMat & Wu, int ntok, const pf::Out & O) {
-        mkl::pf_mmh_mix<TG, LG, TU, LU>(pf_nb(ntok, nrt), nrt, &Wg, &Wu, hp.xh, ntok, &O);
+        pf_part_run(ntok, nrt, O, 0, [&](const PfPart & p, int t0, const pf::Out & o) {
+            mkl::pf_mmh_mix<TG, LG, TU, LU>(p.nb, nrt, &Wg, &Wu, hp.xh + (size_t) t0 * Wg.K, p.rows, &o);
+        });
     }
     void glu_mix_attr();
     // ntok > 0: launch it if the pair has an instantiation; ntok = 0: only whether it has one
