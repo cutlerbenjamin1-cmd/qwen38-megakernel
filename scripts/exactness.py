@@ -18,8 +18,8 @@ import zlib
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN = os.name == "nt"
-LEGS = ("depth", "mtp", "long", "policy", "chunks", "server", "park", "resume", "deep", "full", "agents", "agents2", "thinking",
-        "image")
+LEGS = ("depth", "mtp", "long", "policy", "chunks", "window", "server", "park", "resume", "deep", "full", "agents", "agents2",
+        "agents3", "thinking", "image")
 # the KV caches the launchers offer (scripts/serve.sh and serve.bat use F above 176k); a prompt inside the 8-bit window
 # never reads a low-bit row.
 # E (V at 4 bits, both sides rotated: docs/CONFIGURATION.md's presets) is no launcher's: --presets E runs it. Every run starts
@@ -95,6 +95,9 @@ Checks the exactness claims of README.md ("Exact output") on this build:
           first is the engine's defaults whatever the caller set); at --depths above 7 also DEEP_POLICIES
   chunks  with exact reuse (MK_EXACT=1) the state digest and greedy ids after a ~5k-token prompt do not depend on the
           prefill chunk size (MK_PF_CAP, which the engine's MK_VERBOSE line must show it runs; each cache)
+  window  with 8 bits on every side and a window beside them (MK_KV='K*=8,V*=8' MK_KV_WIN=640 MK_KV_WIN_ALL=1: the
+          ring's rows are the cache's), the ids of the plain q8_0 cache: greedy at no drafts and the deepest, long enough that the window
+          moves while it decodes, then a follow-up, an edit and a sampled follow-up on a warm server (q8_0)
   server  with --exact-reuse, a follow-up turn, an edited turn and a sampled follow-up (fixed seed) on a warm server
           equal the same request sent to a fresh server (and the warm server did reuse its cache; each cache)
   park    conversations parked in host memory and brought back, and one kept beside a side request, answer like a fresh
@@ -109,6 +112,7 @@ Checks the exactness claims of README.md ("Exact output") on this build:
   agents2 with --agents 2, a 512-token essay and the chunks prompt sent one after the other, so that the second is
           prefilled between the first's steps and the two then decode in one batched pass (GET /slots must show both
           decoding at once), each get the greedy reply they get alone (q8_0, and preset F past its window)
+  agents3 the same with --agents 3 and three requests, all three decoding at once
   thinking with thinking on, a follow-up over /v1/messages (as Claude Code sends one: the reply's thinking and text
           blocks back) and over /v1/responses (as Codex does: its reasoning and message items back) on a warm server
           equals the same request on a fresh server (q8_0; the first turn must have thought)
@@ -117,7 +121,7 @@ Checks the exactness claims of README.md ("Exact output") on this build:
           server's (q8_0; without a vision projector or library: SKIP)
 mtp and policy also run on the presets past their window (mtp: each, the depth check's prompt; policy: F, the long
 check's).
-The fresh server of server, park, resume, deep, full, thinking and image is a reference server, one per cache, context and
+The fresh server of window, server, park, resume, deep, full, thinking and image is a reference server, one per cache, context and
 options, which answers their requests after the last check. It parks nothing, and an unrelated request before each of them
 makes the engine start over: a request that reused any prompt token there is a FAIL.
 Every result goes to <out>/exactness.json. --compare DIR then checks that another build's results (Windows against Linux,
@@ -733,6 +737,34 @@ class Check:
             self.same(f"chunks{label}: greedy ids identical at prefill chunks of {caps}",
                       {f"chunk {c}": self.rec[self.tag(preset, f"chunks/{c}/ids")] for c in CHUNKS})
 
+    def window(self):
+        if "q8" not in self.a.presets:
+            print("SKIP window: it checks q8_0 (--presets)", flush=True)
+            return
+        # (MK_KV names the 8 bits the cache has anyway: without it the engine opens no window)
+        top, ring = max(self.a.depths), {"MK_KV": "K*=8,V*=8", "MK_KV_WIN": "640", "MK_KV_WIN_ALL": "1"}
+        src, got = ["-c", "16384", "-f", self.long_file(ESSAY), "-n", "768", "--ids", "--quiet"], {}
+        for label, name, d, env in (("no window", "window_plain", top, None), ("window, no drafts", "window_d0", 0, ring),
+                                    (f"window, {top} drafts", f"window_d{top}", top, ring)):
+            self.cli(name, src + ["-d", str(d)], env)
+            got[label] = self.ran(f"window/{label}", name)
+        first = int(self.err_match("window_plain", r"prompt (\d+) tok") or 0)
+        last = first + (len(got["no window"].split()) - 1 if got["no window"] else 0)
+        what = f"window: greedy ids with a window of 8-bit rows beside the q8_0 cache equal those without one (positions {first} to {last})"
+        if first // 640 == last // 640:
+            self.verdict(False, what, "no multiple of 640 among them, so the window never moved")
+        elif not self.drafted(f"window_d{top}"):
+            self.verdict(False, what, f"{top} made no drafts, so the drafted rows of a window are untested")
+        else:
+            self.same(what, got)
+        first = [SYS_LONG, user(U1)]
+        with Server(self, "window_warm", env=ring) as s:
+            r1, _ = s.chat(first, GREEDY)
+            cases, warm, cached = self.turn_cases(first + [assistant(r1)]), {}, {}
+            for k, (m, o) in cases.items():
+                warm[k], cached[k] = s.chat(m, o)
+        self.against_fresh("window", "q8", cases, warm, cached, min_cached=1024)
+
     def against_fresh(self, leg, preset, cases, warm, cached, env=None, ctx=32768, min_cached=1, args=(), ask=None):
         """each case's warm reply against the same request on a fresh server (args: more server options; ask: the request,
         Server.chat by default): queued for references(), since the GPU holds one server at a time"""
@@ -892,18 +924,27 @@ class Check:
     def agents2(self):
         # the essay decodes 512 tokens: the chunks prompt, sent once it is in its slot, is prefilled between its steps
         # (MK_PF_MIX) and then decodes beside it
-        cases = {"essay": ([user(ESSAY)], {**GREEDY, "max_tokens": 512}), "chunks prompt": ([user(long_prompt())], GREEDY)}
+        self.beside(2, {"essay": ([user(ESSAY)], {**GREEDY, "max_tokens": 512}), "chunks prompt": ([user(long_prompt())], GREEDY)})
+
+    def agents3(self):
+        # (the first two decode long enough to be there still when the third's prompt is read)
+        self.beside(3, {"essay": ([user(ESSAY)], {**GREEDY, "max_tokens": 1024}),
+                        "code": ([user(PROMPTS["code"])], {**GREEDY, "max_tokens": 1024}), "chunks prompt": ([user(long_prompt())], GREEDY)})
+
+    def beside(self, n, cases):
+        """each case's reply on a server with n slots beside the n - 1 others, against its reply there alone"""
+        leg, others, all_n = f"agents{n}", {2: "another request", 3: "two other requests"}[n], {2: "both", 3: "all three"}[n]
         for preset in ["q8", "F"] if "F" in self.a.presets else ["q8"]:  # (F: the agents configuration's cache, past its window)
             label, pre = ("", "") if preset == "q8" else (f" {preset}", f"{preset}_")
-            with Server(self, f"agents2_{pre}both", ["--agents", "2"], PRESETS[preset]) as s:
+            with Server(self, f"{leg}_{pre}both", ["--agents", str(n)], PRESETS[preset]) as s:
                 beside, most = s.at_once(cases)
-            with Server(self, f"agents2_{pre}alone", ["--agents", "2"], PRESETS[preset]) as s:
+            with Server(self, f"{leg}_{pre}alone", ["--agents", str(n)], PRESETS[preset]) as s:
                 alone = {k: self.fresh_reply(s, Server.chat, m, o) for k, (m, o) in cases.items()}
             for k in cases:
-                self.rec[self.tag(preset, f"agents2/{k}")] = beside[k]
-                what = f"agents2{label}, {k}: the greedy reply beside another request (--agents 2) equals the reply alone"
-                if most < 2:  # (one at a time: the batched pass never ran, so equal replies would prove nothing)
-                    self.verdict(False, what, f"GET /slots never showed both requests decoding (at most {most} at once)")
+                self.rec[self.tag(preset, f"{leg}/{k}")] = beside[k]
+                what = f"{leg}{label}, {k}: the greedy reply beside {others} (--agents {n}) equals the reply alone"
+                if most < n:  # (the pass over n slots never ran, so equal replies would prove nothing)
+                    self.verdict(False, what, f"GET /slots never showed {all_n} requests decoding (at most {most} at once)")
                 else:
                     self.verdict(beside[k] == alone[k], what, f"beside: {beside[k]!r}\nalone:  {alone[k]!r}")
 

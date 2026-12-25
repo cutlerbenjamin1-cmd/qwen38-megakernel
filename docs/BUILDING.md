@@ -322,20 +322,22 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   GPU: greedy ids identical at 0, 4 and 7 drafts and without the MTP
   layer, over up to 2,048 tokens at no drafts and 7, and under thirteen draft policies (the defaults, with `MK_POLICY`
   empty whatever the caller set, and twelve `MK_POLICY` settings); the exact-reuse state digest and ids
-  independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a warm server's
+  independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a window of 8-bit
+  rows beside the 8-bit cache (`MK_KV_WIN_ALL=1`: the presets' ring paths, on rows that make no difference) giving the
+  plain cache's ids and replies, over enough tokens that the window moves; a warm server's
   follow-up, edited and sampled replies equal to a fresh server's, at 32k and at ~100k with the launchers' settings (there also the first
   reply without drafts);
   parked conversations, a side request and resumed sessions equal to a fresh server's; a follow-up at ~255k on preset
   F; with `--agents 1` a prompt fed in slot prefill chunks of 100 tokens (the server's line must name them) getting
   the greedy reply it gets fed whole; and with `--agents 2` two requests at once, one prefilled between the other's
   steps and both then decoding in one batched pass (`GET /slots` must show both decoding), each getting the greedy reply
-  it gets alone. With thinking on, a warm server's follow-up over `/v1/messages` and
+  it gets alone, and the same with `--agents 3` and three. With thinking on, a warm server's follow-up over `/v1/messages` and
   over `/v1/responses` equal to a fresh server's; with a vision projector (`--mmproj`, found as `scripts/serve.sh` finds
   it; without one the check is a SKIP), an image turn's follow-up, an edit right after the image and the turn with
   another image equal to a fresh server's. That fresh server is one reference server per cache and context, made to start
   over before each request: one that reused a prompt token fails. Each per-cache check runs on q8_0 and on presets D and
-  F (`--presets`; E by hand), past their 8-bit window, and so do the MTP-layer check, the draft policies and both
-  `--agents` checks (the last three on F). A check whose runs drafted nothing, reused nothing, stopped short of 1,000
+  F (`--presets`; E by hand), past their 8-bit window, and so do the MTP-layer check and, on F, the draft
+  policies and the `--agents` checks. A check whose runs drafted nothing, reused nothing, stopped short of 1,000
   tokens, never parked or never thought fails: it would prove nothing. It needs the GPU to itself (about 65 minutes on
   an RTX 3090; `--legs` narrows it), prints PASS / FAIL per check, exits 1 on a failure and writes every result to
   `exactness-out/exactness.json`. A shell's `MK_*` settings that change results (`MK_EXACT`, `MK_PF_CAP`, `MK_POLICY`,
