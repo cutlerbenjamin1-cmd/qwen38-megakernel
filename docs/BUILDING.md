@@ -354,7 +354,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   `--compare <the first's output directory>`: every token id, state digest, server reply and draft count must be
   identical (`--new-drafts` for a build meant to draft differently), and so should the `--kld` report. `python3 scripts/cubin_cmp.py libqwen38mk.so qwen38mk.dll` (CPU only; cuobjdump on PATH, or
   the directories of cubins `cuobjdump -xelf all` writes) compares the two builds' machine code function by function,
-  byte for byte; `ptxas.log` lists registers and spills of the entry functions only, so it cannot show a difference
+  byte for byte, and the constants it reads (tables, literals, switch targets); `ptxas.log` lists registers and spills of the entry functions only, so it cannot show a difference
   inside a callee. Release packages include `scripts/exactness.py`, so a downloaded package can be checked the same
   way, also against the previous release.
 

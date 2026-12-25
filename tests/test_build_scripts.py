@@ -633,6 +633,28 @@ class CubinCompare(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFFERS   f: 64 / 128 bytes", out)
 
+    def test_a_constant_that_differs_is_a_difference_in_equal_machine_code(self):
+        fn = self.ANON
+        code, table = bytes(range(64)), bytes(range(32))
+        base = {".text." + fn.format("1a2b3c4d"): code, ".nv.constant0." + fn.format("1a2b3c4d"): b"\0" * 16,
+                ".nv.constant2." + fn.format("1a2b3c4d"): b"\7" * 8, ".nv.constant3": table, ".nv.global.init": b"\5" * 4}
+        there = {k.replace("1a2b3c4d", "9f8e7d6c"): v for k, v in base.items()}
+        rc, out = self.run_cmp([base], [{**there, ".nv.constant0." + fn.format("9f8e7d6c"): b"\1" * 24}])  # (the arguments)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("IDENTICAL: 1 of 1 functions byte-identical", out)
+        self.assertIn("3 of 3 constant sections", out)
+        for sec, line in ((".nv.constant2." + fn.format("9f8e7d6c"), ": 8 bytes, 1 of 2 words, the first at +0x4"),
+                          (".nv.constant3", ": 32 bytes, 1 of 8 words, the first at +0x1c"),
+                          (".nv.global.init", ": 4 bytes, 1 of 1 words, the first at +0x0")):
+            rc, out = self.run_cmp([base], [{**there, sec: there[sec][:-1] + b"\xff"}])
+            self.assertEqual(rc, 1, out)
+            self.assertIn("DIFFERS   " + sec.replace("9f8e7d6c_", "#_") + line, out)
+            self.assertIn("DIFFERENT: 1 of 1 functions byte-identical", out)
+            self.assertIn("2 of 3 constant sections", out)
+            rc, out = self.run_cmp([base], [{k: v for k, v in there.items() if k != sec}])
+            self.assertEqual(rc, 1, out)
+            self.assertIn("ONLY IN A " + sec.replace("9f8e7d6c_", "#_"), out)
+
     def test_cubins_without_a_function_are_no_match(self):
         rc, out = self.run_cmp([{".nv.info": b"x"}], [{".nv.info": b"x"}])
         self.assertEqual(rc, 1, out)
