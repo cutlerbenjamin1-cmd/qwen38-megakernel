@@ -381,6 +381,7 @@ class VideoDecoder:
     would be decoded, 4.8 GB of rgb24 each) with MAX_PIXELS_SLACK more, as decoders check their row-aligned size
     (1100 x 1000 counts as 1152 x 1000), so that every frame within the limit decodes."""
     MAX_PIXELS_SLACK = 1 << 23  # (a 64-column and 64-row alignment of frames up to 65535 x 65535)
+    THREADS = "4"  # (the decoder's: by default one a core, and with H.264 / HEVC each holds a frame of its own)
     # the demuxers ffmpeg may use (-format_whitelist; "mov,mp4,m4a,..." matches by any of its names): media containers
     # that read nothing but the file (mov's external tracks, enable_drefs, are off by default). Not DASH / HLS /
     # concat: a manifest or playlist opens other files and URLs (ffmpeg 6's dash outside -protocol_whitelist too)
@@ -424,7 +425,7 @@ class VideoDecoder:
             with open(path, "wb") as f:
                 f.write(data)
             cmd = [self.exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
-                   "-format_whitelist", self.FORMATS, "-codec_whitelist", self.codecs,
+                   "-format_whitelist", self.FORMATS, "-codec_whitelist", self.codecs, "-threads", self.THREADS,
                    "-max_pixels", str(min(mk_limits.IMAGE_MAX_PIXELS + self.MAX_PIXELS_SLACK, 2 ** 31 - 1)), "-i", path,
                    "-an", "-sn", "-vf", f"fps={fps:.6f}", "-f", "image2pipe", "-c:v", "ppm", "-pix_fmt", "rgb24", "pipe:1"]
             try:

@@ -944,7 +944,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 - **Frames:** ffmpeg decodes the clip (written to a temporary file, `mkvideo*` in the system's temporary folder, read
   with the file protocol only, and removed after the decode; a server killed during one leaves it there) through its `fps`
   filter at `--video-fps` [2, Qwen3-VL's: Hugging Face's video processor samples 2 fps, as llama.cpp does for this
-  projector] into RGB24 (`-vf fps=2.000000 -pix_fmt rgb24`), read as a PPM stream so that no ffprobe is needed: frame k
+  projector] into RGB24 (`-vf fps=2.000000 -pix_fmt rgb24`), on 4 decoder threads, read as a PPM stream so that no
+  ffprobe is needed: frame k
   is the one at k / fps seconds. Each frame is resized like an image (the pixels libmtmd gives a frame of that size);
   `--video-max-tokens` caps a frame pair's tokens (default: the image limit). A decode that takes over 300 s, or a clip
   ffmpeg cannot read, is a 400. (Hugging Face and llama.cpp v1.0.0 pick and size the frames otherwise: 2 fps evenly
