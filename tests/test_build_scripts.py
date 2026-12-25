@@ -4,6 +4,7 @@ anything), scripts/serve.sh's number check (refused before any file is looked at
 tree (stub toolchain, empty binaries), scripts/cubin_cmp.py on cubins made here."""
 import datetime
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -273,6 +274,75 @@ class GateScript(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    EXACTNESS = r"""import json, os, sys
+a = sys.argv[1:]
+out = a[a.index("--out") + 1]
+os.makedirs(out)
+with open(os.path.join(out, "exactness.json"), "w") as f:
+    json.dump(a, f)
+print("PASS one check")
+"""
+
+    def gate_with_files(self, out, *args, model=b"model A", model2=b"model B", words=b"words", names=("model.gguf", "second.gguf")):
+        """a gate run of the exactness leg on a stub scripts/exactness.py that records its options; (exit status, output, the
+        options of each of its runs)"""
+        tree = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(tree, "scripts"), exist_ok=True)
+        os.makedirs(os.path.join(tree, "bench"), exist_ok=True)
+        bin_dir = os.path.join(self.tmp, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        shutil.copy(self.GATE, os.path.join(tree, "scripts", "gate.sh"))
+        for f, data in ((names[0], model), (names[1], model2), ("draft_vocab_32k.bin", words), ("scripts/exactness.py", self.EXACTNESS.encode()),
+                        ("scripts/capi_checks.py", b""), ("libqwen38mk.so", b"")):
+            with open(os.path.join(tree, f), "wb") as g:
+                g.write(data)
+        stub(os.path.join(tree, "qwen38_mk"), "#!/bin/sh\nexit 0\n")
+        stub(os.path.join(bin_dir, "nvidia-smi"), "#!/bin/sh\nexit 0\n")
+        r = subprocess.run([BASH, os.path.join(tree, "scripts", "gate.sh"), "-m", os.path.join(tree, names[0]), "--legs", "exactness", "--python",
+                            sys.executable, *(a.replace("SECOND", os.path.join(tree, names[1])) for a in args)],
+                           env=clean_env(PATH=bin_dir + os.pathsep + os.environ.get("PATH", "")), capture_output=True, text=True, timeout=120)
+        runs = {}
+        for run in ("run", "run_m2"):
+            f = os.path.join(out, "exactness", run, "exactness.json")
+            if os.path.exists(f):
+                with open(f) as g:
+                    a = json.load(g)
+                runs[run] = {k: v for k, v in zip(a, a[1:]) if k.startswith("-")}
+        return r.returncode, r.stdout + r.stderr, runs
+
+    def test_the_second_model_gets_the_short_set_and_its_own_reference(self):
+        ref, out = os.path.join(self.tmp, "ref"), os.path.join(self.tmp, "out")
+        rc, text, runs = self.gate_with_files(ref, "--record", ref, "--model2", "SECOND")
+        self.assertEqual(rc, 0, text)
+        self.assertNotIn("--legs", runs["run"])
+        self.assertEqual((runs["run_m2"]["--legs"], runs["run_m2"]["--presets"]), ("depth,chunks,server,agents2", "q8,F"))
+        self.assertTrue(runs["run_m2"]["-m"].endswith("second.gguf"))
+        for r in runs.values():
+            self.assertTrue(r["--draft-vocab"].endswith("repo/draft_vocab_32k.bin"))
+        # the same files under other names: the reference holds, and each model is compared with its own results
+        rc, text, runs = self.gate_with_files(out, "--ref", ref, "--out", out, "--model2", "SECOND", names=("renamed.gguf", "other name.gguf"))
+        self.assertEqual(rc, 0, text)
+        self.assertEqual([runs[k]["--compare"] for k in ("run", "run_m2")], [os.path.join(ref, "exactness", k) for k in ("run", "run_m2")])
+        rc, text, runs = self.gate_with_files(out, "--ref", ref, "--out", out)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("skip exactness m2: no --model2", text)
+
+    def test_a_reference_of_other_file_contents_is_refused(self):
+        ref, out = os.path.join(self.tmp, "ref"), os.path.join(self.tmp, "out")
+        self.assertEqual(self.gate_with_files(ref, "--record", ref, "--model2", "SECOND")[0], 0)
+        for change, what in (({"model": b"model Z"}, "model"), ({"model2": b"model Z"}, "model2"), ({"words": b"wordz"}, "draft_vocab")):
+            rc, text, _ = self.gate_with_files(out, "--ref", ref, "--out", out, "--model2", "SECOND", **change)
+            self.assertEqual(rc, 2, text)
+            self.assertIn(f"the reference was recorded with another {what} (", text)
+        # (a reference from before the word list was written down: said, not refused)
+        with open(os.path.join(ref, "MANIFEST")) as f:
+            lines = [ln for ln in f if not ln.startswith("draft_vocab:")]
+        with open(os.path.join(ref, "MANIFEST"), "w") as f:
+            f.writelines(lines)
+        rc, text, _ = self.gate_with_files(out, "--ref", ref, "--out", out, "--model2", "SECOND", words=b"wordz")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("NOTE: the reference does not say which draft word list it ran", text)
 
     def test_out_refuses_a_directory_that_is_no_gate_run(self):
         out = os.path.join(self.tmp, "data")

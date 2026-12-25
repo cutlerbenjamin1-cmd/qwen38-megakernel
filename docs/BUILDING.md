@@ -273,11 +273,12 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   request refused until a prefill, and an `MK_EXACT` slot's prompt fed in short chunks keeping its checkpoint), and
   with `--kld-ref <file>` the KL reports against llama.cpp within bounds (q8_0; D inside its window, which must be
   q8_0's report; D and F past a 640-position window);
-  `--model2 <gguf>` adds a second model. Each check prints ok / FAIL / skip (the C API leg skips when none of its cases
+  `--model2 <gguf>` adds a second model: the exactness script's `depth`, `chunks`, `server` and `agents2` checks on q8_0
+  and F, the bench prompts' ids at each draft depth and 4 slots. Each check prints ok / FAIL / skip (the C API leg skips when none of its cases
   can run); the exit status is 1 if one failed, 2 for bad arguments, a stale build or an `--out` that holds a recorded
-  reference. A reference is kept only if all its own checks passed, and holds for the GPU, driver, model files and
-  `MK_*` environment it was recorded with (the manifest names them, `MK_MODEL` and `MK_API_KEY` aside): another model
-  is refused, another environment is a FAIL, and a check the reference did not run is a skip with a NOTE. Linux or
+  reference. A reference is kept only if all its own checks passed, and holds for the GPU, driver, model files, draft
+  word list and `MK_*` environment it was recorded with (the manifest names them, `MK_MODEL` and `MK_API_KEY` aside):
+  another model or word list is refused (by content: a renamed file is the same file), another environment is a FAIL, and a check the reference did not run is a skip with a NOTE. Linux or
   WSL2, the GPU to itself, about 85 minutes on an RTX 3090, most of it the exactness checks. Not in it: the sampled
   distribution tests ([BENCHMARKS.md](BENCHMARKS.md#speculation): one-off runs), a client leaving the server during a
   prefill (the engine's side of it is the C API check above), and Windows against Linux (below).
