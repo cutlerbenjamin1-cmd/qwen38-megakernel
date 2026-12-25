@@ -58,9 +58,9 @@ size_t MKEngine::Impl::pf_scratch_bytes(int cap, bool ex) {
     for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);
     const bool y1full = mkenv::env_int("MK_PF_Y1", 0) == 1;
     const size_t c = cap;
-    return c * D * 4 * 2 + c * 4 + c * 2 * D * 2 + c * FF * 2 + c * (all_fused ? QG : FF) * 4 +
-           c * (ex && all_fused && !y1full ? VD : FF) * 4 + c * VD * 4 + c * QKV * 2 + c * 2 * NVH * 4 + (size_t) 8 * c * 2 * NVH * 4 +
-           (c + 1) * D * 4 + c * NH * HD * 2 + 3 * c * 4 + 16 * 16;
+    return c * D * 4 * 2 + c * 4 + c * (FF + 2 * D + QKV) * 2 + c * (all_fused ? QG : FF) * 4 +
+           c * (ex && all_fused && !y1full ? VD : FF) * 4 + c * VD * 4 + c * 2 * NVH * 4 + (size_t) 8 * c * 2 * NVH * 4 +
+           (c + 1) * D * 4 + c * NH * HD * 2 + 3 * c * 4 + 14 * 16;
 }
 
 void MKEngine::Impl::pf_kernel_attrs() {
@@ -103,8 +103,11 @@ void MKEngine::Impl::pf_init() {
     hp.x = dalloc<float>((size_t) cap * D);
     hp.xm = dalloc<float>((size_t) cap * D);
     hp.rs = dalloc<float>(cap);
-    hp.xh = dalloc<__half>((size_t) cap * 2 * D); // GEMM inputs: K = D, VD (attention / delta-net out) or 2 D (MTP eh)
-    hp.xh2 = dalloc<__half>((size_t) cap * FF);
+    // one block, which takes the attention's partial sums as a whole (ex_part): xh2, the ffn_down input; xh, the other GEMMs'
+    // inputs, K = D, VD (attention / delta-net out) or 2 D (MTP eh); dq, a delta-net layer's q / k / v
+    hp.xh2 = dalloc<__half>((size_t) cap * (FF + 2 * D + QKV));
+    hp.xh = hp.xh2 + (size_t) cap * FF;
+    hp.dq = hp.xh + (size_t) cap * 2 * D;
     bool all_fused = true;
     for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);
     // y0: [cap][FF] for the two-GEMM gate / up path (gate's output); every pair fused: QG, the most its other users need
@@ -118,7 +121,6 @@ void MKEngine::Impl::pf_init() {
     y1_floats = (size_t) cap * (exact && all_fused && !y1full ? VD : FF);
     hp.y1 = dalloc<float>(y1_floats);
     hp.y2 = dalloc<float>((size_t) cap * VD);
-    hp.dq = dalloc<__half>((size_t) cap * QKV);
     hp.gb = dalloc<float>((size_t) cap * 2 * NVH);
     hp.ab = dalloc<float>((size_t) 8 * cap * 2 * NVH);
     hp.h = dalloc<float>((size_t) (cap + 1) * D);
@@ -185,12 +187,16 @@ void MKEngine::Impl::pf_init() {
         CK(cudaStreamCreateWithFlags(&pf_s3, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&pf_e2, cudaEventDisableTiming));
     }
+    pf_switches(); // (a bad value stops the load)
     if (const auto e = mkenv::opt_int("MK_PF_SYNC")) pf_sync = *e != 0;
     if (const auto e = mkenv::opt_int("MK_PF_GAPS")) pf_gaps = *e != 0;
     for (cudaEvent_t & e : pf_cev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     mem_mark("prefill kernel attributes");
     pf_ready = true;
 }
+
+// The settings that only place work, read for every prefill run, so that one load can time both arms
+void MKEngine::Impl::pf_switches() { pf_slots = mkenv::env_ll("MK_PF_SLOTS", 1, 0, 1) != 0; }
 
 auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap) -> ExPlan {
     const int nqt = (T + A2_Q - 1) / A2_Q, N = nqt * NKV, P = std::max(1, a2_slots), segt = ex_segt;
@@ -199,7 +205,7 @@ auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap) -> Ex
     const auto f = ex_memo.find(key);
     if (f != ex_memo.end()) return f->second;
     if (ex_memo.size() > 4096) ex_memo.clear();
-    // costs in key tiles (~3.2 us of one CTA): c0 per CTA (Q fragments, pipeline fill); cf per fold of a segment into R
+    // costs in key tiles (~2.6 us of one CTA): c0 per CTA (Q fragments, pipeline fill); cf per fold of a segment into R
     // (R.o read + write, 192 KB at a resident CTA's share of DRAM bandwidth); cw per partial slot written; cc per slot
     // read by pk_attn9_combx (the whole GPU's bandwidth, after the attention kernel)
     const double c0 = 2.0, cf = 4.0, cw = 3.0, cc = 0.04;
@@ -505,6 +511,7 @@ void MKEngine::Impl::pf_report() {
 void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<int> * pred, const MKEngine::LogitSink * sink,
             int first, const std::vector<Snap> * snaps, const int * erow) {
     pf_init();
+    pf_switches();
     const int kv_top0 = kv_top;
     sw_need(n0 + (int) toks.size()); // (side request)
     kv_note(n0, n0 + (int) toks.size()); // (park copies)

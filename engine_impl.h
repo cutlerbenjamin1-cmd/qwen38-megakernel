@@ -773,16 +773,21 @@ struct MKEngine::Impl {
     // MK_EXACT: key tiles per absolute attention segment (pk_attn9 EXA). 4096 positions (long-context prefills, fresh or
     // after a restore, are faster than with 8192 or 16384)
     int ex_segt = 128;
-    // EXA partials, two buffers: y1 (k, v of the layer, dead after pk_attn_prep) as for a2_plan, then xh (the attention
-    // input, dead after the q / k / v GEMMs until pk_attn_out). A slot with a KV window ring runs its chunk in pieces
-    // (pf_run), and a piece's partials in y1 would overwrite the k / v of the next pieces' rows: there xh2 (the ffn_down
-    // input, idle until the FFN, half y1's size), then xh.
+    // EXA partials: two buffers that hold nothing while an attention layer's queries run. First xh2 (the ffn_down input),
+    // xh (dead after the q / k / v GEMMs until pk_attn_out) and dq (delta-net layers only), one block (pf_init); then y1,
+    // whose k / v are dead after pk_attn_prep. A slot with a KV window ring runs its chunk in pieces (pf_run), and the next
+    // pieces still read their k / v there: only what lies behind the chunk's rows. MK_PF_SLOTS=0: y1 (pieces: xh2), then xh
     std::pair<float *, float *> ex_part(bool pieces) {
-        return {pieces ? reinterpret_cast<float *>(hp.xh2) : hp.y1, reinterpret_cast<float *>(hp.xh)};
+        if (!pf_slots) return {pieces ? reinterpret_cast<float *>(hp.xh2) : hp.y1, reinterpret_cast<float *>(hp.xh)};
+        return {reinterpret_cast<float *>(hp.xh2), hp.y1 + (pieces ? (size_t) hp.cap * 2 * KVD : 0)};
     }
     std::pair<size_t, size_t> ex_cap(bool pieces) const { // (partial slots)
-        return {(pieces ? (size_t) hp.cap * FF / 2 : y1_floats) / A2_PART, (size_t) hp.cap * D / A2_PART};
+        const size_t cap = hp.cap;
+        if (!pf_slots) return {(pieces ? cap * FF / 2 : y1_floats) / A2_PART, cap * D / A2_PART};
+        return {cap * (FF / 2 + D + QKV / 2) / A2_PART, (y1_floats - (pieces ? cap * 2 * KVD : 0)) / A2_PART};
     }
+    bool pf_slots = true; // MK_PF_SLOTS
+    void pf_switches();
     // MK_EXACT work split (pk_attn9 EXA): numerically free (every split gives the same rows), so this only balances.
     // The last N - nfull items (blockIdx order) are split into a head unit (segments 0 .. h - 1, folded in registers ->
     // partial slot 0) and single-segment units (segment h + u - 1 -> slot u), launched interleaved (every head, then
