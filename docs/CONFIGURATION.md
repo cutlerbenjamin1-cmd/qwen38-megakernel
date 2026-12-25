@@ -228,7 +228,9 @@ engine library and the model file exist, print one line with the settings, and s
 ```
 
 with the environment passed on unchanged. The defaults are port 8080 and 120,000 tokens of context; the KV cache is
-always q8_0 (`--kv q8`), with or without a low-bit preset on top.
+always q8_0 (`--kv q8`), with or without a low-bit preset on top. After an error `serve.bat` keeps a window that a
+double-click opened until a key is pressed, 10 minutes at most; started any other way it ends at once with the exit
+code.
 
 These variables are read by the launchers themselves and turned into options:
 
@@ -321,7 +323,7 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--ffmpeg` | `MK_FFMPEG` | `ffmpeg` (Windows: `ffmpeg.exe`, not `.bat` / `.cmd`) in a PATH folder, absolute entries only (never the current folder), else the imageio-ffmpeg package's | the ffmpeg executable (or its folder) for video input; without one, video requests get a 400 | - |
 | `-v`, `--verbose` | `MK_VERBOSE` | off | the console's details too: the engine's load steps and libllama's vocabulary log, the host cache's parks, restores, evictions and side-request ends; without it the console has a startup summary, each request's three lines, warnings and errors ([SERVER.md](SERVER.md#the-console)) | - |
 | `--plain` | `MK_PLAIN` | off | on a terminal too, the console as log lines with a status line, not the [full-screen view](SERVER.md#the-full-screen-view); a file or a pipe always gets the log lines. Set it where a terminal is attached but nobody watches it (`docker run -t`, a compose service with `tty: true`: `docker logs` would hold screen frames) | - |
-| - | `MK_CONSOLE_LOG` | a new file in the temporary directory | the file the full-screen view keeps the console's log in while it is up (removed when it closes; a file already there is emptied and used). A symbolic link (on Windows any reparse point) at that path is not followed: the view is then off, the console shows the log lines and one of them says why. `scripts/serve.bat` sets it, to show the log after a run that ended without closing the screen | - |
+| - | `MK_CONSOLE_LOG` | a new file in the temporary directory | the file the full-screen view keeps the console's log in while it is up (removed when it closes; a file already there is emptied and used). A symbolic link (on Windows any reparse point) at that path is not followed: the view is then off, the console shows the log lines and one of them says why. `scripts/serve.bat` sets it, to show the log after a run that ended without closing the screen; it then deletes the file unless you named it | - |
 
 "Same with exact reuse": with `--exact-reuse` these options decide only how much is re-read, never the output;
 without it, a reused prompt appends to the rows the previous reply decoded, which is not bit-identical to a fresh

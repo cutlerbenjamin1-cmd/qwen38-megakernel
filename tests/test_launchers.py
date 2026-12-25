@@ -355,6 +355,42 @@ class ServeBatTests(Launcher, unittest.TestCase):
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn("must be whole numbers", r.stdout)
 
+    def clicked(self, line, **env):
+        """(exit code, output) of cmd.exe started with this command line, its input not a console"""
+        r = subprocess.run(f'"{os.environ.get("ComSpec", "cmd.exe")}" /c {line}', capture_output=True, text=True, timeout=60,
+                           env=self.environ(env), stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+
+    def test_an_error_after_a_double_click_waits_for_a_key(self) -> None:
+        # (Explorer's command line; the wait itself needs a console: without one it returns at once, or this test would
+        # stop here for 10 minutes)
+        bat = str(self.root / "scripts" / self.NAME)
+        self.model.unlink()
+        rc, out = self.clicked(f'""{bat}" "')
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing model", out)
+        self.assertIn("ended with an error (exit code 1)", out)
+        self.model.write_bytes(b"GGUF")
+        rc, out = self.clicked(f'""{bat}" "', STUB_EXIT="3")
+        self.assertEqual((rc, "ended with an error (exit code 3)" in out), (3, True), out)
+        rc, out = self.clicked(f'""{bat}" "')
+        self.assertEqual((rc, "STUB" in out, "ended with an error" in out), (0, True, False), out)
+
+    def test_an_error_of_a_program_s_start_does_not_wait(self) -> None:
+        bat = str(self.root / "scripts" / self.NAME)
+        self.model.unlink()
+        for line in (f'""{bat}""', f'"{bat}"', f'""{bat}" 8080"', f'""{bat}" 8080 120000"', f'call "{bat}"'):
+            rc, out = self.clicked(line)
+            self.assertEqual((rc, "missing model" in out, "ended with an error" in out), (1, True, False), line + out)
+        r = subprocess.run([bat], capture_output=True, text=True, timeout=60, env=self.environ({}), stdin=subprocess.DEVNULL)
+        self.assertEqual((r.returncode, "ended with an error" in r.stdout), (1, False), r.stdout)
+
+    def test_a_console_log_you_named_is_kept(self) -> None:
+        log = Path(self.tmp.name, "mine.log")
+        log.write_text("the engine's last lines\n", encoding="utf-8")
+        rc, out = self.clicked(f'""{self.root / "scripts" / self.NAME}" 8080"', MK_CONSOLE_LOG=str(log), STUB_EXIT="1")
+        self.assertEqual((rc, "the engine's last lines" in out, log.exists()), (1, True, True), out)
+
 
 if os.name != "nt":
     del ServeBatTests

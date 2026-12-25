@@ -54,12 +54,27 @@ REM                       current folder)
 REM   MK_VERBOSE=1        the console's details too: the engine's load steps, the host cache's parks and evictions (-v)
 REM   MK_PLAIN=1          the console as log lines, not the full-screen view a terminal gets (--plain)
 setlocal
+REM started by a double-click, an error would close the window with its message: it waits for a key, 10 minutes at most
+REM (timeout.exe returns at once where input is not a console, so a program that starts this file never hangs on it)
+call :clicked
+if errorlevel 1 goto :serve
+call :serve
+set "MK_RC=%ERRORLEVEL%"
+if "%MK_RC%"=="0" exit /b 0
+echo(
+echo the server did not start or ended with an error ^(exit code %MK_RC%^): its message is above
+"%SystemRoot%\System32\timeout.exe" /t 600
+exit /b %MK_RC%
+
+:serve
+setlocal
 set "HERE=%~dp0.."
 set "PORT=%~1"
 if "%PORT%"=="" set PORT=8080
 set "CTX=%~2"
 if "%CTX%"=="" set CTX=120000
 if not defined MK_MODEL set "MK_MODEL=%USERPROFILE%\models\Qwen3.8-27B-UD-Q4_K_XL.gguf"
+if not defined MK_PYTHON if exist "%HERE%\.venv\Scripts\python.exe" set "MK_PYTHON=%HERE%\.venv\Scripts\python.exe"
 if not defined MK_PYTHON set "MK_PYTHON=python"
 if not defined MK_HOST set "MK_HOST=127.0.0.1"
 if not defined MK_DRAFT set "MK_DRAFT=7"
@@ -74,7 +89,6 @@ for /f "delims=0123456789" %%A in ("!NUM!") do (
 )
 REM (these are compared as text below, where a quote inside one would end the comparison)
 for %%V in (MK_KV_WIN MK_EXACT_REUSE MK_DRAFT_Q4) do if defined %%V (
-if not defined MK_PYTHON if exist "%HERE%\.venv\Scripts\python.exe" set "MK_PYTHON=%HERE%\.venv\Scripts\python.exe"
     set "NUM=!%%V:"=!"
     if not "!NUM!"=="!%%V!" (
         echo %%V holds a quote character
@@ -173,8 +187,10 @@ echo megakernel: !MK_MODEL!, ctx !CTX!, KV !KVT!!KVS!, !MK_DRAFT! MTP drafts!DQ!
 endlocal
 REM the full-screen console keeps its log in this file and removes it when it closes. The engine ends the process itself
 REM on a stuck GPU or a CUDA error, with the terminal still in the screen: then the file is left, the terminal is given
-REM back here and the log (the engine's last lines in it) is shown
-if not defined MK_CONSOLE_LOG set "MK_CONSOLE_LOG=%TEMP%\mk-server-%RANDOM%%RANDOM%.log"
+REM back here and the log (the engine's last lines in it) is shown; a file you named yourself is kept
+set "OWNLOG="
+if not defined MK_CONSOLE_LOG set "OWNLOG=1"
+if defined OWNLOG set "MK_CONSOLE_LOG=%TEMP%\mk-server-%RANDOM%%RANDOM%.log"
 "%MK_PYTHON%" "%HERE%\server\mk_server.py" -m "%MK_MODEL%" --host "%MK_HOST%" --port %PORT% -c %CTX% --kv q8 -d %MK_DRAFT% %XR% %VA% %CT%%SA%
 set "MK_RC=%ERRORLEVEL%"
 if not exist "%MK_CONSOLE_LOG%" exit /b %MK_RC%
@@ -182,9 +198,21 @@ REM (the child cmd's last line is the escape character; its banner lines come be
 for /f %%E in ('echo prompt $E^| "%ComSpec%"') do set "ESC=%%E"
 <nul set /p "=%ESC%[0m%ESC%[?7h%ESC%[?25h%ESC%[?1049l"
 type "%MK_CONSOLE_LOG%"
-del "%MK_CONSOLE_LOG%"
+if defined OWNLOG del "%MK_CONSOLE_LOG%"
 echo [mk-server] the server ended without closing its console (exit code %MK_RC%): its log is above
 exit /b %MK_RC%
+
+REM 0 when Explorer started this file by a double-click, which runs cmd.exe /c ""<this file>" " (the blank: its empty
+REM argument list); a program or a shell that runs the file writes no such blank, or adds arguments
+:clicked
+setlocal
+set "SELF=%~f0"
+setlocal EnableDelayedExpansion
+set "RUN=!CMDCMDLINE!"
+set "RUN=!RUN:*/c =!"
+set "CLICK=""!SELF!" ""
+if /i "!RUN!"=="!CLICK!" exit /b 0
+exit /b 1
 
 REM MK_PYTHON: PYN in the first absolute PATH folder that holds it. cmd's own search (for's ~$PATH: modifier) takes an
 REM empty or relative PATH entry as the current folder; a PATH of over 6,000 characters (too long for the walk's line;
