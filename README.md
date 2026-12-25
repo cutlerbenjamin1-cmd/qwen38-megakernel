@@ -222,6 +222,7 @@ same request sent fresh would.
   of 8,847 (preset D at a 131,072-token context).
 - **Several conversations** take turns: the inactive ones are parked in host memory. A 120k-token conversation comes
   back in 0.18 s instead of the 98 s it takes to read it again (2026-10-19).
+- **A restart** keeps them too with `--keep-conversations` (off by default): they are saved to disk while the server is idle.
 - **Title, tag and summary requests** run beside the session (side requests) instead of throwing its cache away.
 
 How it works and how to size it: [docs/SERVER.md](docs/SERVER.md#the-conversation-cache).

@@ -95,6 +95,8 @@ class GenerateMixin:
         """after each generation request (the handler): the status line goes, the keep-warm window restarts"""
         CON.status("")
         self.eng.keep_warm()  # (MK_KEEP_WARM_S: the window restarts after every request)
+        if self.keep is not None:
+            self.keep.poke()
 
     def generate(self, body, emit, gone=lambda: False):
         """runs one chat completion; emit(kind, payload) is called with ('reasoning'|'content', text) deltas, and in a

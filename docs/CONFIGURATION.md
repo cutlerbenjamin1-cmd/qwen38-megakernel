@@ -73,6 +73,7 @@ on when the vision projector is found. These are the settings worth knowing:
 | Keep-warm | `MK_KEEP_WARM_S` | (engine) | 120 s | 0: no extra draw after a request (an RTX 3090 held ~165 W instead of 30-35 W), but a reply after a pause starts at low clocks |
 | A CPU core while generating | `MK_WATCHDOG_SPIN` | (engine) | 0.25 s: the engine's waits for the GPU spin, one core at 100% while it works | 0: the waits sleep and the core is free for other work (6-8% of one core on Linux, decode 0.2% slower; 1.1% slower on Windows). [Why it spins](#keep-warm-and-watchdog) |
 | Parked conversations | `MK_PARK_MIB` | `--park-mib` | 8192 MiB of host memory | less RAM to spare, or more conversations to keep |
+| Conversations after a restart | `MK_KEEP_CONVERSATIONS=1` | `--keep-conversations` | off | you stop the server in the middle of work (to free the card, for an update): each conversation goes on where it was. It writes gigabytes to disk, and the files hold your conversations' token ids ([SERVER.md](SERVER.md#after-a-restart-saved-conversations)) |
 | Side requests | `MK_SIDE_MAX` | `--side-max` | 8192 tokens | 0 turns them off (benchmarks of from-scratch prefill) |
 | Smallest parked conversation | (not passed) | `--park-min` | 1024 tokens | 4096 halved the real evictions in a replay of recorded client sessions |
 | Several agents at once | `MK_AGENTS` (with context `0`) | `--agents N` | off | serve up to 4 requests at once, each in a slot of its own context ([SERVER.md](SERVER.md#several-agents-at-once---agents)) |
@@ -252,6 +253,7 @@ These variables are read by the launchers themselves and turned into options:
 
 Everything else is read from the environment by the server or the engine, so it works the same with or without a
 launcher: `MK_KV`, `MK_KV_WIN`, `MK_KEEP_WARM_S`, `MK_DRAFT_Q4`, `MK_MTP`, `MK_NO_MTP`, `MK_SIDE_MAX`, `MK_PARK_MIB`,
+`MK_KEEP_CONVERSATIONS`, `MK_KEEP_IDLE_S`, `MK_KEEP_MIB`,
 `MK_ALLOW_HOSTS`, `MK_CORS_ORIGINS`, `MK_API_KEY`, `MK_CHAT_TEMPLATE_KWARGS`, `MK_CONTENT_SPECIALS`,
 `MK_REASONING_FORMAT`, `MK_TIMEOUT_S`, `MK_REQUEST_TIMEOUT_S`, `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`,
 `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_VIDEO_CODECS`,
@@ -297,6 +299,9 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--park-mib MIB` | `MK_PARK_MIB` | `8192` | host memory for parked conversations, allocated on first use (0: off; side requests alone then use 1024 MiB) | same with exact reuse |
 | `--park-min N` | - | `1024` | conversations of fewer tokens are not parked; a parked one comes back when its prompt reuses at least N more tokens than the cached one's; a side request must spare at least N cached tokens | same with exact reuse |
 | `--park-cks N` | - | `2` | checkpoints kept with a parked conversation (the newest ones, besides its pinned ones) | same with exact reuse |
+| `--keep-conversations [DIR]` | `MK_KEEP_CONVERSATIONS` (`1`: the default folder, or a folder) | off | saves the conversations in memory to disk while no request runs and goes on with them after a restart with the same model, build of the kernels and cache settings ([SERVER.md](SERVER.md#after-a-restart-saved-conversations)). Without DIR: `%LOCALAPPDATA%\qwen38-megakernel\conversations` on Windows, `~/.cache/qwen38-megakernel/conversations` (or under `XDG_CACHE_HOME`) elsewhere. Not with `--agents` | same with exact reuse |
+| `--keep-idle S` | `MK_KEEP_IDLE_S` | `60` | seconds without a request before the conversations that changed are saved (at least 1) | - |
+| `--keep-mib MIB` | `MK_KEEP_MIB` | `32768` | most the saved conversations take on disk; the oldest are deleted first (at least 1) | - |
 | `--content-specials` | `MK_CONTENT_SPECIALS` | `text` | special-token text (`<\|im_end\|>`, ...) inside messages, tool results, tool calls and tool definitions: `text` (tokenized as text, so content cannot forge turns) or `parse` (as special tokens, as llama-server does) | changes (tokenization) |
 | `--chat-template-file PATH` | `MK_CHAT_TEMPLATE_FILE` (launchers) | the GGUF's template | a Jinja chat template file instead of the GGUF's (llama-server's option) | changes (prompt) |
 | `--chat-template TEMPLATE` | - | the GGUF's template | the template itself (`chatml`: llama.cpp's ChatML); the last of the two options wins | changes (prompt) |
@@ -352,7 +357,7 @@ Read by the server only (there is no option for them):
 `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`, `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_MAX_VIDEO_FRAMES` and (with
 `--mmproj`) `MK_IMAGE_MAX_PIXELS` must be positive integers, the three `MK_PF_*` (with `--agents`) integers >= 0: anything
 else ends the server at startup with a message. `MK_SIDE_MAX`, `MK_PARK_MIB`, `MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`,
-`MK_CK_EVERY`, `MK_TIMEOUT_S` and `MK_REQUEST_TIMEOUT_S` accept `0` (off).
+`MK_CK_EVERY`, `MK_TIMEOUT_S` and `MK_REQUEST_TIMEOUT_S` accept `0` (off); `MK_KEEP_IDLE_S` and `MK_KEEP_MIB` start at 1.
 The server sets `MK_EXACT=1` for the engine when `--exact-reuse` is given, and
 with `--agents` sets `MK_EXACT=1`, `MK_PF_CAP=1024` and `MK_CK_SLOTS=1` unless they are set, and `MK_AGENTS` to the
 slot count (the engine's load lines then leave out its own warm-up sequence's KV cache); `-v` sets `MK_VERBOSE=1`. It

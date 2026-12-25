@@ -21,6 +21,7 @@ REM   MK_LOOKUP=1         lookup (copy) drafts, the server's --lookup (default o
 REM   MK_EXACT_REUSE=0    turn exact reuse off (see scripts/serve.sh)
 REM   MK_SIDE_MAX         side requests up to this many prompt tokens (default 8192; 0 = off; see scripts/serve.sh)
 REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB; 0 = off; see scripts/serve.sh)
+REM   MK_KEEP_CONVERSATIONS=1   conversations go on after a restart: saved to disk while idle (default off; see scripts/serve.sh)
 REM   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off; see scripts/serve.sh)
 REM   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024, 512 above 240k with your own MK_KV;
 REM                       with an MK_KV_WIN window and exact reuse the engine's pick instead: 1280 when it fits beside

@@ -24,7 +24,7 @@ class FifoLock:
         self._cv = threading.Condition()
         self._tickets = itertools.count()
         self._turn = 0
-        self._held = False
+        self._held = self._aside = False
         self._left = set()  # tickets whose waiters gave their turn up
 
     def acquire(self, gone=None):
@@ -57,7 +57,7 @@ class FifoLock:
 
     def release(self):
         with self._cv:
-            self._held = False
+            self._held = self._aside = False
             self._turn += 1
             self._advance()
 
@@ -72,8 +72,25 @@ class FifoLock:
             if got:
                 self.release()
 
+    @contextlib.contextmanager
+    def aside(self):
+        """with lock.aside() as got: the block holds the lock, or got is False (a request holds it or waits for it). For
+        work of a moment that is no request: locked() does not tell of it"""
+        with self._cv:
+            t = next(self._tickets)
+            got = self._turn == t and not self._held
+            if got:
+                self._held = self._aside = True
+            else:
+                self._leave(t)
+        try:
+            yield got
+        finally:
+            if got:
+                self.release()
+
     def locked(self):
-        return self._held
+        return self._held and not self._aside
 
     def __enter__(self):
         return self.acquire()
