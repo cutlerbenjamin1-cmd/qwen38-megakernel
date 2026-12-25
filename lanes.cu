@@ -13,7 +13,6 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(ndraft, l.ndraft);
     std::swap(last_acc, l.last_acc);
     std::swap(demoted, l.demoted);
-    std::swap(dv_n, l.dv_n);
     std::swap(dv_ids, l.dv_ids); // (each sequence's draft vocabulary: dv_point points cW at the live one's)
     std::swap(dv_in, l.dv_in);
     std::swap(dv_dev, l.dv_dev);
@@ -39,11 +38,13 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(rsides, l.rsides);
 }
 
-void MKEngine::Impl::dv_lane_add(Lane & l, const int * toks, size_t n) {
-    struct In { // (lane l's lists in the Impl's members for the call, as lane_swap puts them, and back, a throw too)
+void MKEngine::Impl::dv_lane_reply(Lane & l, const int * toks, size_t n) {
+    struct In { // (lane l's lists and text in the Impl's members for the call, as lane_swap puts them, and back, a throw too)
         Impl * p;
         Lane & l;
         void swap() {
+            std::swap(p->seq, l.seq);
+            std::swap(p->spans, l.spans);
             std::swap(p->dv_ids, l.dv_ids);
             std::swap(p->dv_in, l.dv_in);
             std::swap(p->dv_dev, l.dv_dev);
@@ -53,7 +54,7 @@ void MKEngine::Impl::dv_lane_add(Lane & l, const int * toks, size_t n) {
         ~In() { swap(); }
     } in{this, l};
     in.swap();
-    dv_add(toks, n);
+    dv_reply(toks, n);
 }
 
 void MKEngine::Impl::set_cview(int v) {
@@ -666,8 +667,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
             l.ndraft = nd[i];
             out[i].assign(c.out, c.out + c.n_out);
             l.seq.insert(l.seq.end(), c.out, c.out + c.n_out);
-            dv_lane_add(l, c.out, (size_t) c.n_out); // (its draft vocabulary takes its tokens, as step_live's dv_add)
-            l.dv_n = -1;
+            dv_lane_reply(l, c.out, (size_t) c.n_out);
             l.all_acc = c.n_acc == Ti[i] - 1;
             l.last_acc = c.n_acc;
             l.stats.cycles++;

@@ -95,6 +95,7 @@ struct MKEngine::Impl {
         // cmax; one accepting all steps it back down); ctail: the MTP drafts kept at the tail of a lookup cycle whose
         // source goes on; cwide 0: lookup cycles verify at most 8 rows
         int copy = 0, cmin = 16, cmiss = 4, cmax = 36, ctail = 0, cwide = 1;
+        int newest = 1; // the draft vocabulary of a sequence with more than DV_WORDS words: those used last (0: the first)
     } pol;
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
@@ -342,10 +343,13 @@ struct MKEngine::Impl {
     std::vector<int> dv_ids;
     std::vector<uint8_t> dv_in;
     int dv_base = 0;
-    // dv_ids is what a fresh prefill of seq[0, dv_n) builds (the base list, then ONE dv_add of its text tokens), or -1:
-    // not (step's additions). A rewind / truncate rebuilds it that way, and a prefill continuing at dv_n rebuilds it over
-    // the whole new sequence, so a reused prefix drafts (and samples) exactly as the same prompt sent fresh.
-    int dv_n = 0;
+    // A prefill, rewind or truncate builds the list from the sequence's text alone (dv_rebuild), so a reused prefix drafts
+    // (and samples) exactly as the same prompt sent fresh; a reply's tokens join it as they come (dv_reply). It has room for
+    // DV_WORDS words beside the base list: all of the sequence's, in the order of their first use, while they fit. Past
+    // that, those used last, DV_FREE short of full so that the reply's fit too; a reply that fills the list all the same
+    // has it picked again (Policy::newest 0: the first DV_WORDS words, and none after them)
+    static constexpr int DV_WORDS = DV_EXTRA - 1, DV_FREE = 512;
+    bool dv_told = false; // (the console line about a sequence past DV_WORDS)
     int * dv_pin = nullptr; // dv_add's pinned staging: the ids (dv_base + DV_EXTRA), then [dv_base + DV_EXTRA] the row count
     // Every sequence has a draft vocabulary of its own (a parallel slot's: the base list, then its own conversation's
     // tokens; dv_ids, dv_in, dv_dev, dv_nw and dv_pin go with lane_swap): dv_dev its ids on the device (the engine's own
@@ -355,19 +359,18 @@ struct MKEngine::Impl {
     int * dv_dev = nullptr;
     int * dv_nw = nullptr;
 
-    // Adds the tokens not yet in the draft head's vocabulary (appends their ids).
-    void dv_add(const int * toks, size_t n);
+    // Adds the tokens not yet in the draft head's vocabulary (appends their ids); false: the list is full, some are missing.
+    bool dv_add(const int * toks, size_t n);
+    // a decode step's tokens, once they are in seq
+    void dv_reply(const int * toks, size_t n);
     // before a solo launch: cW's draft list is the live sequence's (its ids, its row count); nothing to do while it is
     void dv_point();
     void dv_reset();
     // dv as a fresh prefill of seq[0, n) with image spans sp builds it (positions inside an image hold placeholder ids:
-    // skipped, as prefill skips them)
-    void dv_rebuild(int n, const std::vector<Span> & sp);
-    // back to the first n ids (n >= dv_base, even: the size after a dv_add; a cancelled prefill's additions)
+    // skipped, as prefill skips them). full: with DV_FREE rows left whatever n holds
+    void dv_rebuild(int n, const std::vector<Span> & sp, bool full = false);
+    // back to the first n ids (n >= dv_base, even)
     void dv_truncate(size_t n);
-    // dv_truncate(n) to a list whose id n - 1 was `last` (a cancelled prefill's dv_add may have given that slot, a pad, to
-    // its first new id: the pad goes back)
-    void dv_back(size_t n, int last);
     Ctl hctl{};
 
     // Watchdog. The run-time waits for the device's work go through wait_device(), wait_event() or wait_all(), which
@@ -1022,7 +1025,7 @@ struct MKEngine::Impl {
         std::vector<int> seq, dv;
         Ctl ctl{};
         std::vector<Span> spans;
-        int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0, dv_n = 0;
+        int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0;
         bool all_acc = true;
     };
     Book book_get() const;
@@ -1144,7 +1147,7 @@ struct MKEngine::Impl {
         std::vector<int> seq;
         CopyIndex cix; // (swapped with seq; a lane never proposes lookup drafts)
         Ctl hctl{};
-        int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0, dv_n = 0;
+        int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0;
         bool all_acc = true;
         bool stale_replay = false, stale_pcnt = false, live_void = false; // (never set for a lane: swapped so the own
                                                                           // sequence keeps its)
@@ -1201,8 +1204,8 @@ struct MKEngine::Impl {
     // token, no checkpoint at the chunk's end), so in MK_EXACT mode the rows are those of the whole prompt's prefill
     bool pf_mid = false;
     void lane_swap(Lane & l);
-    // dv_add on lane l's draft vocabulary while another sequence is live (a batched launch's tokens)
-    void dv_lane_add(Lane & l, const int * toks, size_t n);
+    // dv_reply of lane l while another sequence is live (a batched launch's tokens)
+    void dv_lane_reply(Lane & l, const int * toks, size_t n);
     void set_cview(int v);
     // lane k live. view false: cView stays as it is, for a caller that launches mk_cycle alone (a lone step: Launch::view)
     // or nothing; every other kernel reads cView

@@ -94,21 +94,24 @@ void MKEngine::Impl::spans_cut(int len) {
     rope_sync();
 }
 
-void MKEngine::Impl::dv_add(const int * toks, size_t n) {
-    if (dv_in.empty()) return; // full-vocabulary draft head
+bool MKEngine::Impl::dv_add(const int * toks, size_t n) {
+    if (dv_in.empty()) return true; // full-vocabulary draft head
     // the previous add's pad (a duplicate of the id before it; only past the base list, whose rows the Q4_K copy holds by
     // position) gives its slot to the first new id: the copies below start there
     const bool pad = (int) dv_ids.size() - 2 >= dv_base && dv_ids.back() == dv_ids[dv_ids.size() - 2];
     if (pad) dv_ids.pop_back();
     const int n0 = (int) dv_ids.size();
-    for (size_t i = 0; i < n && (int) dv_ids.size() < dv_base + DV_EXTRA - 1; i++)
+    bool all = true;
+    for (size_t i = 0; i < n && all; i++)
         if (!dv_in[toks[i]]) {
-            dv_ids.push_back(toks[i]);
-            dv_in[toks[i]] = 1; // (after what can throw: dv_truncate clears the marks of listed ids only)
+            if ((all = (int) dv_ids.size() < dv_base + DV_WORDS)) {
+                dv_ids.push_back(toks[i]);
+                dv_in[toks[i]] = 1; // (after what can throw: dv_truncate clears the marks of listed ids only)
+            }
         }
     if ((int) dv_ids.size() == n0) {
         if (pad) dv_ids.push_back(dv_ids.back()); // (nothing new: the pad stays, as on the device)
-        return;
+        return all;
     }
     if (dv_ids.size() & 1) dv_ids.push_back(dv_ids.back()); // the draft lm_head takes rows in pairs
     const int k = (int) dv_ids.size() - n0;
@@ -142,6 +145,11 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
         hw.draft_ids = dv_dev;
         hw.head_d.N = rows;
     }
+    return all;
+}
+
+void MKEngine::Impl::dv_reply(const int * toks, size_t n) {
+    if (!dv_add(toks, n) && pol.newest) dv_rebuild((int) seq.size(), spans, true);
 }
 
 void MKEngine::Impl::dv_point() {
@@ -154,14 +162,31 @@ void MKEngine::Impl::dv_point() {
     hw.head_d.N = rows;
 }
 
-void MKEngine::Impl::dv_reset() {
-    dv_truncate(dv_base);
-    dv_n = 0;
+void MKEngine::Impl::dv_reset() { dv_truncate(dv_base); }
+
+// text becomes the words in it that `in` does not mark, each once: in the order of their first use or, when they are more
+// than `most`, the `keep` used last, in the order of their last use (true)
+static bool dv_pick(std::vector<int> & text, std::vector<uint8_t> in, size_t most, size_t keep) {
+    std::vector<int> v;
+    const auto take = [&](int t) {
+        if (in[t]) return;
+        in[t] = 1;
+        v.push_back(t);
+    };
+    for (int t : text) take(t);
+    const bool over = v.size() > most;
+    if (over) {
+        for (int t : v) in[t] = 0;
+        v.clear();
+        for (size_t i = text.size(); i-- > 0 && v.size() < keep;) take(text[i]);
+        std::reverse(v.begin(), v.end());
+    }
+    text = std::move(v);
+    return over;
 }
 
-void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp) {
+void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp, bool full) {
     dv_reset();
-    dv_n = n;
     if (dv_in.empty()) return;
     std::vector<int> text;
     text.reserve((size_t) n);
@@ -170,7 +195,14 @@ void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp) {
         while (k < sp.size() && sp[k].pos + sp[k].n() <= q) k++;
         if (k == sp.size() || q < sp[k].pos) text.push_back(seq[q]);
     }
-    dv_add(text.data(), text.size());
+    constexpr int keep = DV_WORDS - DV_FREE;
+    bool over = pol.newest && dv_pick(text, dv_in, full ? keep : DV_WORDS, keep);
+    over |= !dv_add(text.data(), text.size());
+    if (over && !dv_told) {
+        dv_told = true;
+        fprintf(stderr, "[mk] draft vocabulary: its %d rows for a conversation's own words are full; it holds the words used %s\n",
+                DV_WORDS, pol.newest ? "last" : "first");
+    }
 }
 
 void MKEngine::Impl::dv_truncate(size_t n) {
@@ -189,15 +221,6 @@ void MKEngine::Impl::dv_truncate(size_t n) {
         hw.draft_ids = dv_dev;
         hw.head_d.N = rows;
     }
-}
-
-void MKEngine::Impl::dv_back(size_t n, int last) {
-    dv_truncate(n);
-    if (dv_in.empty() || n == 0 || dv_ids.size() != n || dv_ids[n - 1] == last) return;
-    // (a later dv_add gave the pad at n - 1, a duplicate of the id before it, to a new id: the pad goes back)
-    dv_in[dv_ids[n - 1]] = 0;
-    dv_ids[n - 1] = last;
-    CK(cudaMemcpy(dv_dev + n - 1, &last, sizeof(int), cudaMemcpyHostToDevice));
 }
 
 void MKEngine::Impl::wait_device(const char * what, double limit) {
@@ -959,6 +982,7 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
 // g7=0|1 (the depth > 5 gates, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
+// newest=0|1 (which words a full draft vocabulary keeps: Impl::Policy);
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
     Impl::Policy pol;
@@ -1016,6 +1040,7 @@ void MKEngine::set_policy(const std::string & spec) {
         else if (k == "ctail")
             pol.ctail = pol_int(k, v, 0, MAXD - 1, MAXD > MAXT ? "an integer from 0 to 15" : "an integer from 0 to 7");
         else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "newest") pol.newest = pol_int(k, v, 0, 1, "0 or 1"); // (from the next prefill)
         else throw std::runtime_error("policy: unknown key " + k);
     }
     for (int j = 0; j < MAXD - 1; j++) {
@@ -1219,9 +1244,6 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     // checkpoints it saved or evicted are dropped, the last earlier one is restored (KV rows before it were never
     // rewritten; without one: a reset), the draft vocabulary and the image spans go back to their state before the call.
     const std::vector<Span> spans0 = p_->spans;
-    const size_t dv0 = p_->dv_ids.size();
-    const int dvl0 = dv0 ? p_->dv_ids[dv0 - 1] : -1;
-    const int dvn0 = p_->dv_n;
     std::vector<int> ck0;
     for (const auto & k : p_->ck) ck0.push_back(k.pos);
     auto stop_if_cancelled = [&] {
@@ -1255,12 +1277,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         if (best >= 0) {
             p_->ck_restore(best);
             p_->spans_cut(back);
-            if (back < s0 || dvn0 == s0) { // (as a fresh prefill of seq[0, back) has it)
-                p_->dv_rebuild(back, p_->spans);
-            } else {
-                p_->dv_back(dv0, dvl0);
-                p_->dv_n = dvn0;
-            }
+            p_->dv_rebuild(back, p_->spans); // (as a fresh prefill of seq[0, back) has it)
         } else {
             reset();
         }
@@ -1270,21 +1287,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     if (p_->fault_at && ++p_->fault_seen == p_->fault_at) p_->fault_now = true;
     p_->pf_dirty = true;
     seq.insert(seq.end(), tokens.begin(), tokens.end());
-    const bool dv_fresh = p_->dv_n == s0; // (after a reset, rewind or truncate: as a fresh prefill of seq[0, end) builds it)
-    if (dv_fresh) {
-        p_->dv_rebuild(end, nsp);
-    } else if (images.empty()) {
-        p_->dv_add(tokens.data(), tokens.size());
-    } else { // (the draft vocabulary takes the prompt's text tokens, not the image rows' placeholder ids)
-        std::vector<int> text;
-        size_t k = 0;
-        for (int q = s0; q < end; q++) {
-            while (k < images.size() && images[k].pos + images[k].nx * images[k].ny <= q) k++;
-            if (k == images.size() || q < images[k].pos) text.push_back(seq[q]);
-        }
-        p_->dv_add(text.data(), text.size());
-    }
-    if (!dv_fresh) p_->dv_n = -1;
+    p_->dv_rebuild(end, nsp);
     p_->spans = nsp;
     p_->rope_sync();
     const int * er = erow.empty() ? nullptr : erow.data();
@@ -1717,8 +1720,7 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
 #endif
         for (int i = 0; i < c.n_out; i++) out.push_back(c.out[i]);
         seq.insert(seq.end(), c.out, c.out + c.n_out);
-        dv_add(c.out, c.n_out);
-        dv_n = -1;
+        dv_reply(c.out, c.n_out);
         all_acc = c.n_acc == T - 1;
         last_acc = c.n_acc;
         if (cp_k > 0) cix.backoff(cp_k, c.n_acc, pol.cmin, pol.cmiss, pol.cmax);

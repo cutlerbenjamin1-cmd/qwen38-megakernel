@@ -233,7 +233,6 @@ auto MKEngine::Impl::book_get() const -> Book {
     Book k;
     k.seq = seq;
     k.dv = dv_ids;
-    k.dv_n = dv_n;
     k.ctl = hctl;
     k.spans = spans;
     k.kv_top = kv_top;
@@ -249,7 +248,6 @@ void MKEngine::Impl::book_set(const Book & k) {
     seq = k.seq;
     cix.clear(); // (rebuilt from seq when a lookup next needs it)
     dv_set(k.dv);
-    dv_n = k.dv_n;
     hctl = k.ctl;
     CK(cudaMemcpy(hb.ctl, &hctl, sizeof(Ctl), cudaMemcpyHostToDevice));
     spans = k.spans;

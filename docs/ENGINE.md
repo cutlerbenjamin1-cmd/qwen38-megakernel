@@ -442,9 +442,10 @@ engine each frame or frame pair is an image (the same M-RoPE positions, so the e
   512 tokens the model emits most often outside them in spec-log captures of coding-agent, prose and Q&A replies,
   `tools/vocab_outputs.py`; on held-out requests of that traffic 87-98% of the tokens the model emits: 98% on
   coding-agent replies, 87% on prose and Q&A), plus the
-  tokens of the current sequence that are missing from it, added on the fly (identifiers of pasted code; up to 4,096 rows
-  of them, after which new ones are not added; with `--agents` each parallel slot keeps a list of its own, the base list
-  then its own conversation's tokens).
+  tokens of the current sequence that are missing from it, added on the fly (identifiers of pasted code; 4,095 rows for
+  them: a conversation with more keeps the ones it used last, 512 rows short of full so that the reply's words fit, and
+  the engine says so once; with `--agents` each parallel slot keeps a list of its own, the base list then its own
+  conversation's tokens). A prefill builds that part of the list from the conversation's text alone.
   Verification always uses the full vocabulary, so this affects only the acceptance rate, never the output.
 - **Sampling** keeps the 32 best logits of each verified row; a sampled draft is accepted with probability
   min(1, p / q') and a rejected position resampled from max(0, p - q') ([Correctness](#correctness)), which keeps the
