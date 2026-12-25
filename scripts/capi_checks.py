@@ -29,7 +29,7 @@ import time
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
-         "park_step",
+         "park_step", "keep_q8", "keep_F",
          "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
@@ -1438,6 +1438,150 @@ def case_park_ck_q8(L):
 
 def case_park_ck_F(L):
     return park_checkpoints(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def keep_buffers(L, env):
+    """A conversation copied to the caller's buffers and back (mk_keep_*): the live sequence and a parked copy give the same
+    bytes; put into an engine another conversation ran in, they leave the state that a rewind to the checkpoint leaves in the
+    original, bitwise, and the same 64 greedy ids after the rest of the prompt. Values out of range are refused, and the next
+    prompt is served."""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", **env})
+    llp, tx = ctypes.POINTER(ctypes.c_longlong), ctypes.c_char_p
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_park.argtypes = [vp, ctypes.c_int]
+    L.mk_kv_sizes.argtypes = [vp, llp, llp, llp, llp]
+    L.mk_keep_desc.argtypes = [vp, tx, ctypes.c_int]
+    L.mk_keep_rows.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, tx, ctypes.c_int]
+    L.mk_keep_ck.argtypes = [vp, ctypes.c_int, ctypes.c_int, tx, ctypes.c_int, ip]
+    L.mk_keep_spans.argtypes = [vp, ctypes.c_int, ip, ctypes.c_int]
+    L.mk_keep_put_rows.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, tx, ctypes.c_int]
+    L.mk_keep_put.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, tx, ctypes.c_int]
+    h = new(L, 16384)
+    if not check(bool(h), "the engine starts", L):
+        return False
+    sizes = [ctypes.c_longlong() for _ in range(4)]
+    L.mk_kv_sizes(h, *[ctypes.byref(x) for x in sizes])
+    pt, ckb = sizes[0].value, sizes[3].value
+    L.mk_store_budget(h, 4 * GiB)
+    L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)
+
+    def ints(v):
+        return (ctypes.c_int * max(len(v), 1))(*v)
+
+    def tok(text):
+        buf = (ctypes.c_int * (len(text) + 16))()
+        n = L.mk_tokenize(h, text, len(text), buf, len(text) + 16)
+        assert n > 0, err(L)
+        return list(buf[:n])
+
+    def feed(toks, cks=()):
+        first = L.mk_prefill_cks(h, ints(toks), len(toks), ints(cks), len(cks), -1)
+        assert first >= 0, err(L)
+        return first
+
+    def decode(first, n=64):
+        out, got = (ctypes.c_int * 16)(), [first]
+        while len(got) < n:
+            k = L.mk_step(h, out, 16)
+            assert k > 0, err(L)
+            got += list(out[:k])
+        return got[:n]
+
+    def digest():
+        n = L.mk_state_digest(h, None, 0)
+        assert n > 0, err(L)
+        a = (ctypes.c_ulonglong * n)()
+        L.mk_state_digest(h, a, n)
+        return list(a)
+
+    toks = tok(reuse_text(200))
+    N = len(toks)
+    first = feed(toks, (1024, 2048, N - 40))
+    want = decode(first)
+    a = (ctypes.c_int * 64)()
+    P = max(a[:max(0, L.mk_checkpoints(h, a, 64))], default=0)
+    cut = P // 3  # (the rows in two buffers, the second from inside the first one's)
+    parts = ((0, cut + 100, cut), (cut, P, P))
+    if not check(2048 < P < N and P % 32 == 0, f"{N} tokens, the newest checkpoint at {P}", L):
+        L.mk_free(h)
+        return False
+    n = L.mk_keep_desc(h, None, 0)
+    ok = check(n > 0 and L.mk_keep_spans(h, 0, None, 0) == 0, "mk_keep_desc has a text, and the text prompt no image", L)
+
+    def copy(pid):
+        got = []
+        for x, y, _ in parts:
+            buf = ctypes.create_string_buffer(pt * (y - x))
+            got.append(buf if L.mk_keep_rows(h, pid, x, y, buf, len(buf)) == len(buf) else None)
+        buf, mtp = ctypes.create_string_buffer(ckb), ctypes.c_int(-1)
+        size = L.mk_keep_ck(h, pid, P, buf, ckb, ctypes.byref(mtp))
+        return (*got, buf, mtp.value, size) if None not in got and size == ckb and 0 <= mtp.value <= P else None
+
+    live = copy(0)
+    pid = L.mk_park(h, 2)
+    parked = copy(pid) if pid > 0 else None
+    if not check(bool(live and parked), f"rows 0 .. {P} and the checkpoint copied, live and parked (id {pid})", L):
+        L.mk_free(h)
+        return False
+    ok &= check([x.raw for x in live[:3]] == [x.raw for x in parked[:3]] and live[3:] == parked[3:],
+                f"the same {(pt * (P + 100) + ckb) / MiB:.0f} MiB from both")
+    ok &= check(L.mk_rewind_to(h, P) == 0, f"the original back at {P}", L)
+    state = digest()
+    ok &= check(decode(feed(toks[P:])) == want, "the rest of the prompt from there: the 64 greedy ids of the whole one")
+
+    def put():
+        return all(L.mk_keep_put_rows(h, x, y, u, b, len(b)) == 0 for (x, y, u), b in zip(parts, live))
+
+    ok &= check(L.mk_keep_put_rows(h, 0, parts[0][1], cut, live[0], len(live[0])) < 0 and "mk_reset first" in err(L),
+                "rows over a sequence: refused", L)
+    L.mk_reset(h)
+    decode(feed(tok(b"Another conversation. " + reuse_text(230))), 16)
+    L.mk_reset(h)
+    ok &= check(put() and L.mk_keep_put(h, ints(toks[:P]), P, None, 0, live[3], live[2], ckb) == 0,
+                "another conversation ran, the first one is put back", L)
+    ok &= check(L.mk_sequence(h, a, 0) == P and L.mk_checkpoints(h, a, 64) == 1 and a[0] == P, "its tokens and its checkpoint are there")
+    ok &= check(digest() == state, "state bitwise equal to the original's at that checkpoint")
+    ok &= check(decode(feed(toks[P:])) == want, "the rest of the prompt: the same 64 greedy ids")
+    # what a damaged file could hold: each refused before anything changes
+    L.mk_reset(h)
+    ck, mtp = live[2], live[3]
+    ok &= check(L.mk_keep_put(h, ints(toks[:P]), P, None, 0, mtp, ck, ckb) < 0, "a checkpoint without its rows: refused")
+    ok &= check(put(), "the rows again", L)
+    bad = {"a token id outside the vocabulary": (ints([1 << 30] + toks[1:P]), P, None, 0, mtp, ckb),
+           "a negative token id": (ints([-1] + toks[1:P]), P, None, 0, mtp, ckb),
+           "more tokens than rows": (ints(toks[:P] + toks[:32]), P + 32, None, 0, mtp, ckb),
+           "a position off the scan grid": (ints(toks[:P - 1]), P - 1, None, 0, 0, ckb),
+           "MTP rows past the tokens": (ints(toks[:P]), P, None, 0, P + 1, ckb),
+           "a checkpoint cut short": (ints(toks[:P]), P, None, 0, mtp, ckb - 4),
+           "an image past the context": (ints(toks[:P]), P, ints([4, 1 << 15, 1 << 15]), 1, mtp, ckb),
+           "images that overlap": (ints(toks[:P]), P, ints([4, 3, 3, 6, 2, 2]), 2, mtp, ckb),
+           "no tokens": (None, 0, None, 0, 0, ckb)}
+    for what, (t, m, sp, k, mv, size) in bad.items():
+        ok &= check(L.mk_keep_put(h, t, m, sp, k, mv, ck, size) < 0, f"{what}: refused")
+    row = ctypes.create_string_buffer(pt * 64)
+    ok &= check(L.mk_keep_put_rows(h, P + 32, P + 64, P + 64, row, pt * 32) < 0 and L.mk_keep_put_rows(h, 0, 32, 33, row, pt * 32) < 0
+                and L.mk_keep_put_rows(h, 0, 32, 32, row, pt * 32 - 1) < 0, "rows out of order, past their buffer, of another size: refused")
+    ok &= check(L.mk_keep_rows(h, 0, 0, 1, row, len(row)) < 0 and L.mk_keep_rows(h, pid, 0, 64, row, pt * 64 - 1) < 0
+                and L.mk_keep_rows(h, pid + 9, 0, 1, row, len(row)) < 0 and L.mk_keep_ck(h, pid, 7, row, len(row), None) < 0,
+                "rows of an empty engine, a short buffer, no such conversation, no such checkpoint: refused")
+    ok &= check(decode(feed(toks, (1024, 2048, N - 40))) == want, "the whole prompt fresh: the same 64 greedy ids")
+    L.mk_free(h)
+    return ok
+
+
+def case_keep_q8(L):
+    return keep_buffers(L, {})
+
+
+def case_keep_F(L):
+    return keep_buffers(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
 def case_digest_W1024(L):

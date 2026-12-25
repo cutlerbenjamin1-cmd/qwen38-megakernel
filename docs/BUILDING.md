@@ -268,7 +268,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   image, and a slot's) that keeps its chunks and, fed on, leaves the state of a fresh prefill,
   out-of-memory kept inside the free VRAM, the state after a resume, a branch, a park and a side request, bitwise
   against a fresh prefill on q8_0, D, F and with `MK_KV_WIN=1024`, a step right after a restore from a park or a side
-  request refused until a prefill, and an `MK_EXACT` slot's prompt fed in short chunks keeping its checkpoint), and
+  request refused until a prefill, a conversation copied to the caller's buffers and put back, and an `MK_EXACT` slot's
+  prompt fed in short chunks keeping its checkpoint), and
   with `--kld-ref <file>` the KL reports against llama.cpp within bounds (q8_0; D inside its window, which must be
   q8_0's report; D and F past a 640-position window);
   `--model2 <gguf>` adds a second model. Each check prints ok / FAIL / skip (the C API leg skips when none of its cases
