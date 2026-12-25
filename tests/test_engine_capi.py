@@ -109,7 +109,8 @@ class _Lib:
 
 
 def _engine(mk, lib, mtp=None):
-    with mock.patch.object(ctypes, "CDLL", lambda path: lib):
+    # (PyDLL: the engine's second handle of the library, for the calls that keep the interpreter's lock)
+    with mock.patch.object(ctypes, "CDLL", lambda path: lib), mock.patch.object(ctypes, "PyDLL", lambda path: lib):
         return mk.Engine("libqwen38mk.so", "model.gguf", 4096, 4, None, -1, mtp)
 
 
