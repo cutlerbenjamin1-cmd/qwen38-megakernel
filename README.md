@@ -90,13 +90,14 @@ cmake --build ../llama.cpp/build --target llama mtmd -j4
 make -j2                          # the served configuration: about 14 minutes, up to ~20 GiB of RAM in ptxas
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_hub
 .venv/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
-MK_PYTHON=$PWD/.venv/bin/python scripts/serve.sh # http://127.0.0.1:8080: 120k context, 7 drafts, exact reuse, images on
+scripts/serve.sh                  # http://127.0.0.1:8080: 120k context, 7 drafts, exact reuse, images on
 ```
 
 The engine needs only llama.cpp's tokenizer and image library, so a CPU-only llama.cpp is enough (a CUDA one,
 `-DGGML_CUDA=ON` and all its targets, only speeds up `tools/llama_ref`'s reference runs). The virtual environment keeps
 the server's packages off the system Python, which Ubuntu 24.04 and Debian 12 refuse to `pip install` into (on those,
-`sudo apt install python3-venv` first).
+`sudo apt install python3-venv` first); both launchers use the `.venv` in this folder by themselves, and `MK_PYTHON`
+names another Python.
 
 **From source on Windows 10 / 11** (Visual Studio 2022 Build Tools, CUDA 13.2, CMake + Ninja, Python), in PowerShell
 from an "x64 Native Tools" prompt, then the server from cmd:
@@ -114,7 +115,6 @@ python -m venv .venv; .venv\Scripts\pip install -r requirements.txt huggingface_
 
 ```bat
 set MK_MODEL=D:\models\Qwen3.8-27B-UD-Q4_K_XL.gguf
-set MK_PYTHON=%CD%\.venv\Scripts\python.exe
 scripts\serve.bat
 ```
 

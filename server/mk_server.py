@@ -42,6 +42,14 @@ import sys
 import threading
 import traceback
 
+try:
+    import jinja2  # noqa: F401  (first: the modules below need it, and a Python without it is the usual first error)
+except ModuleNotFoundError as e:
+    if e.name != "jinja2":
+        raise
+    sys.exit(f"[mk-server] {sys.executable} has no jinja2 (the server renders the chat template with it): install "
+             f"requirements.txt into that Python, or point MK_PYTHON at the one of your virtual environment")
+
 import mk_limits
 import mk_log
 import mk_screen

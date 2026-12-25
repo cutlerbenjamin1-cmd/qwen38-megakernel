@@ -12,11 +12,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STUB = r'''import json, os, sys
-print("STUB " + json.dumps({"argv": sys.argv, "env": {k: v for k, v in os.environ.items() if k.startswith("MK_")}}))
+print("STUB " + json.dumps({"argv": sys.argv, "env": {k: v for k, v in os.environ.items() if k.startswith("MK_")},
+                          "prefix": sys.prefix}))
+sys.exit(int(os.environ.get("STUB_EXIT", "0")))
 '''
 
 # serve.bat's lines that set or test what the server gets (the validity checks, the interpreter's PATH search, the
@@ -126,6 +129,25 @@ class Launcher:
         """the value after flag name in argv, None without it"""
         return argv[argv.index(name) + 1] if name in argv else None
 
+    def check_venv(self):
+        """without MK_PYTHON the server runs on the .venv beside scripts/ (the quick start's), MK_PYTHON goes first, and
+        a .venv without an interpreter is passed over"""
+        env = self.environ({})
+        env.pop("MK_PYTHON")
+        env["PATH"] = os.pathsep.join([os.path.dirname(sys.executable), env["PATH"]])
+        (self.root / ".venv").mkdir()
+
+        def prefix(**more):
+            r = subprocess.run(self.command(()), capture_output=True, text=True, timeout=60, env={**env, **more},
+                               stdin=subprocess.DEVNULL)
+            line = next((ln for ln in r.stdout.splitlines() if ln.startswith("STUB ")), None)
+            self.assertIsNotNone(line, r.stdout + r.stderr)
+            return os.path.realpath(json.loads(line[5:])["prefix"])
+        self.assertNotEqual(prefix(), os.path.realpath(self.root / ".venv"))
+        venv.create(self.root / ".venv", with_pip=False, symlinks=os.name != "nt")
+        self.assertEqual(prefix(), os.path.realpath(self.root / ".venv"))
+        self.assertEqual(prefix(MK_PYTHON=sys.executable), os.path.realpath(sys.prefix))
+
     def check_windows(self):
         """the launcher leaves the chunk to the engine exactly when the engine opens a window (loader.cu: a number above 0)"""
         for win, cap in (("2048", None), ("02048", None), ("+640", None), (" 2048 ", None), ("0", "1024"), ("00", "1024"),
@@ -225,6 +247,9 @@ class ServeShTests(Launcher, unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("libqwen38mk.so: run make", r.stderr)
 
+    def test_the_venv_beside_the_scripts(self) -> None:
+        self.check_venv()
+
 
 class ServeBatTests(Launcher, unittest.TestCase):
     """(cmd.exe: defined on Windows only, below; elsewhere ServeBatSourceTests holds serve.bat to the lines these runs
@@ -307,6 +332,9 @@ class ServeBatTests(Launcher, unittest.TestCase):
         self.assertEqual(argv, ["-m", str(self.model), "--host", "0.0.0.0", "--port", "9000", "-c", "32768", "--kv", "q8",
                                 "-d", "4", "--exact-reuse", "--chat-template-file", r"C:\x\t.jinja", "--temp", "0.6",
                                 "--top-p", "0.9", "--top-k", "40", "--min-p", "0.05"])
+
+    def test_the_venv_beside_the_scripts(self) -> None:
+        self.check_venv()
 
     def test_images(self) -> None:
         self.assertNotIn("--mmproj", self.start()[0])

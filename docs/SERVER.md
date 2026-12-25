@@ -1383,7 +1383,8 @@ another C API version (`mk_api_version`) stops the server before the model loads
 
 - `scripts\serve.bat` takes the same settings as `scripts/serve.sh` (`set MK_KV=K*=6,V*=5` and `set MK_KV_WIN=2048` for
   preset D, `MK_HOST=0.0.0.0` with an `MK_API_KEY` for the LAN, `MK_MMPROJ=off` for no images); images are on when `mmproj-BF16.gguf` sits
-  next to the model or `MK_MMPROJ` names it. Set `MK_PYTHON` to a Python with the server's requirements.
+  next to the model or `MK_MMPROJ` names it. It runs on the `.venv` beside `scripts\`; `MK_PYTHON` names another Python
+  with the server's requirements.
 - The Windows build gives the same replies as the Linux build, bit for bit: text, thinking, images and follow-up turns.
   v2026.12.14 passed every exactness check natively with results identical to the Linux build's; earlier releases were
   checked in part ([BENCHMARKS.md](BENCHMARKS.md#windows-and-linux)).

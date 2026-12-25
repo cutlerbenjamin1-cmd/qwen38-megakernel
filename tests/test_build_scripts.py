@@ -566,6 +566,23 @@ class DocsFollowTheScripts(unittest.TestCase):
         for name in ("scripts/package_release.sh", "scripts/package_release.ps1"):
             self.assertEqual(re.findall(r"above (\d+)k", self.read(name)), [sh], name)
 
+    def test_the_quickstarts_leave_nothing_to_set(self):
+        # (the .venv the launchers look for, and the model and projector where they look for them: a reader who follows
+        # the lines needs no variable, in the next terminal either)
+        for launcher, venv, home, home_name in (
+                ("scripts/serve.sh", r'\$HERE/(\.venv/bin)/python"', r'MODEL="\$\{MK_MODEL:-\$HOME/(\w+)/([^}]+)\}"', "~"),
+                ("scripts/serve.bat", r'%HERE%\\(\.venv\\Scripts)\\python\.exe"',
+                 r'"MK_MODEL=%USERPROFILE%\\(\w+)\\([^"]+)"', "%USERPROFILE%")):
+            src = self.read(launcher)
+            bin_, (folder, model) = re.search(venv, src)[1], re.search(home, src).groups()
+            sep, package = ("/", ".sh") if home_name == "~" else ("\\", ".ps1")
+            text = self.read("scripts/package_release" + package).split("QUICKSTART.txt")[1]
+            self.assertIn(f"{bin_}{sep}hf download unsloth/Qwen3.8-27B-GGUF {model} mmproj-BF16.gguf "
+                          f"--local-dir {home_name}{sep}{folder}", text)
+            self.assertIn(f"{bin_}{sep}pip install -r requirements.txt", text)
+            self.assertIn("mmproj-BF16.gguf", src)
+            self.assertNotIn("MK_PYTHON", text)
+
     def test_the_docs_count_the_policies_of_the_policy_check(self):
         n = len(re.findall(r'\("[^"]+", "[^"]*"\)', re.search(r"^POLICIES = \((.*?)\)\n#", self.read("scripts/exactness.py"), re.S | re.M)[1]))
         word = {11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen", 15: "fifteen"}

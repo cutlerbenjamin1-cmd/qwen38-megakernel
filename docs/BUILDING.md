@@ -122,8 +122,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_h
   images, libmtmd's CPU encoder. `-DGGML_CUDA=ON` (and all its targets) only makes `tools/llama_ref`'s and
   `tools/vision_ref`'s reference runs use the GPU.
 - **Python:** the virtual environment holds the server's packages (Ubuntu 24.04 and Debian 12 refuse a `pip install`
-  into the system Python; there `python3 -m venv` needs `sudo apt install python3-venv`); the launchers take it as
-  `MK_PYTHON=$PWD/.venv/bin/python scripts/serve.sh`.
+  into the system Python; there `python3 -m venv` needs `sudo apt install python3-venv`). `scripts/serve.sh` and
+  `scripts\serve.bat` use a `.venv` in this folder by themselves; `MK_PYTHON` names a Python elsewhere.
 
 What `make` builds:
 - `qwen38_mk`: the command-line engine (benchmarks, accuracy checks, `--ids`).
@@ -200,7 +200,6 @@ Run (cmd):
 
 ```bat
 set MK_MODEL=D:\models\Qwen3.8-27B-UD-Q4_K_XL.gguf
-set MK_PYTHON=%CD%\.venv\Scripts\python.exe
 :: http://127.0.0.1:8080, 120k context, q8_0 KV, 7 drafts
 scripts\serve.bat
 ```

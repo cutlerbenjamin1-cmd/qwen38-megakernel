@@ -48,8 +48,9 @@ REM   MK_MAX_INFLIGHT_MB, MK_MAX_CONNECTIONS
 REM                       request bodies in memory at once (default 256 MB), open connections (256): past them a 503
 REM   MK_TIMEOUT_S        seconds a connection may make no progress before it closes (default 600, 0 = never)
 REM   MK_REQUEST_TIMEOUT_S seconds a request may take to arrive before its connection closes (default 300, 0 = no limit)
-REM   MK_PYTHON           Python with jinja2 (default python.exe from PATH; a name without a folder is looked up on
-REM                       PATH only, never in the current folder)
+REM   MK_PYTHON           Python with jinja2 (default: .venv\Scripts\python.exe in the folder above scripts\ if it exists,
+REM                       else python.exe from PATH; a name without a folder is looked up on PATH only, never in the
+REM                       current folder)
 REM   MK_VERBOSE=1        the console's details too: the engine's load steps, the host cache's parks and evictions (-v)
 REM   MK_PLAIN=1          the console as log lines, not the full-screen view a terminal gets (--plain)
 setlocal
@@ -73,6 +74,7 @@ for /f "delims=0123456789" %%A in ("!NUM!") do (
 )
 REM (these are compared as text below, where a quote inside one would end the comparison)
 for %%V in (MK_KV_WIN MK_EXACT_REUSE MK_DRAFT_Q4) do if defined %%V (
+if not defined MK_PYTHON if exist "%HERE%\.venv\Scripts\python.exe" set "MK_PYTHON=%HERE%\.venv\Scripts\python.exe"
     set "NUM=!%%V:"=!"
     if not "!NUM!"=="!%%V!" (
         echo %%V holds a quote character

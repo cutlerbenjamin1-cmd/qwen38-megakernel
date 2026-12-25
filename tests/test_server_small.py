@@ -1,6 +1,6 @@
 """Tests of server/mk_server.py's smaller behaviours without a GPU: an exclusive listening port (Windows), a console
 line per token-count request, no decode rate for a one-token reply, Codex's reasoning efforts max / ultra, and Qwen3's
-soft switches (/no_think, /think, an empty <think></think>), how a failed stream is counted. Fake engines and the test
+soft switches (/no_think, /think, an empty <think></think>), how a failed stream is counted, a Python without jinja2. Fake engines and the test
 server come from test_mk_server.py."""
 import contextlib
 import http.client
@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
 import unittest
@@ -17,6 +18,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_mk_server as base  # noqa: E402  (its helpers; its test cases are not collected from here)
 
 UNSLOTH = (base.TEMPLATES / "qwen38_unsloth.jinja").read_bytes().decode()
+
+
+class StartTests(unittest.TestCase):
+    def test_a_python_without_jinja2_is_named_with_what_to_do(self) -> None:
+        # (sys.modules[name] = None: what import gives for a module that is not installed)
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server", "mk_server.py")
+        code = f"import runpy, sys; sys.modules['jinja2'] = None; runpy.run_path({path!r}, run_name='__main__')"
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"{sys.executable} has no jinja2", r.stderr)
+        self.assertIn("requirements.txt", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
 
 class PortTests(base._HttpCase):
