@@ -105,6 +105,10 @@ int mk_step(void * hp, int * out, int cap);
 void mk_reset(void * hp);
 /* drops emitted tokens beyond len positions */
 int mk_truncate(void * hp, int len);
+/* goes on in the running reply with these tokens instead of the model's own: drops what was emitted past len positions
+ * (as mk_truncate), appends toks and returns the token that follows them (-1: error). Not a new prompt: the rows are the
+ * decode kernel's (the same bits whatever the drafts), the penalty counts stay the reply's, no checkpoint is saved */
+int mk_feed(void * hp, int len, const int * toks, int n);
 /* the sequence so far (up to cap tokens): its length */
 int mk_sequence(void * hp, int * out, int cap);
 /* positions folded into the recurrent state */
@@ -172,6 +176,9 @@ int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, floa
                   unsigned long long seed);
 /* feeds up to budget prompt tokens: how many remain (0: ready; -1: error; -2: mk_cancel stopped it) */
 int mk_slot_prefill(void * hp, int slot, int budget);
+/* mk_feed for a slot whose reply runs (past its first token): 0, or -1; the token that follows comes from the next
+ * mk_slots_step, which emits it alone */
+int mk_slot_feed(void * hp, int slot, int len, const int * toks, int n);
 /* one step of the n slots: out[i * per + j] the j-th token slot i emitted, counts[i] how many (0: its context is full).
  * per: when one of these slots could emit more tokens than that in this step, the call is refused (-1) before anything
  * runs. Nothing has changed then: call again with a larger buffer. 1 + the n_draft the engine was loaded with is always

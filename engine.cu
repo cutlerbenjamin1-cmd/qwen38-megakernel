@@ -871,6 +871,14 @@ void MKEngine::Impl::pcnt_clear() {
     pcnt_dirty = false;
 }
 
+void MKEngine::Impl::pcnt_recount() {
+    if (!pcnt_dirty) return;
+    std::vector<unsigned short> n(VOCAB, 0);
+    for (size_t i = (size_t) std::max(resp0, 0); i < seq.size(); i++)
+        if (n[seq[i]] < 0xffff) n[seq[i]]++;
+    CK(cudaMemcpy(hb.pcnt, n.data(), n.size() * sizeof(unsigned short), cudaMemcpyHostToDevice));
+}
+
 void MKEngine::Impl::reset() {
     ck_rs_slot = -1;   // (a restore not issued yet is moot)
     ck_wait_restore(); // (an issued one still writes the state)
@@ -1094,6 +1102,20 @@ int MKEngine::prefill_state(const std::vector<int> & tokens, const std::string &
     return r;
 }
 
+// The tokens a C API call feeds into a running reply (mk_feed, mk_slot_feed), null for every other call. capi.cpp and
+// lanes.cu declare them too: as an argument of prefill they would be in qwen38_mk.h, which the device object is built from.
+// len: the positions of the sequence a slot's feed goes on from (the own sequence's is truncated by the call)
+namespace mkfeed {
+const std::vector<int> *& toks() {
+    thread_local const std::vector<int> * v = nullptr;
+    return v;
+}
+int & len() {
+    thread_local int v = 0;
+    return v;
+}
+} // namespace mkfeed
+
 int MKEngine::prefill(const std::vector<int> & tokens, int ck_at) {
     p_->own_live();
     return prefill(tokens, ck_at >= 0 ? std::vector<int>{ck_at} : std::vector<int>{}, ck_at);
@@ -1134,7 +1156,10 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     const int n0 = c.dn_c;
     const int s0 = (int) seq.size(), end = s0 + (int) tokens.size(); // this prompt's positions: s0 .. end - 1
     const char * mode = getenv("MK_PREFILL");
-    const bool batched = !(mode && std::string(mode) == "mk");
+    // a feed goes on in the running reply: the megakernel's rows, whose bits do not depend on where they start (the
+    // committed position, which follows from the drafts the last cycle accepted), the reply's penalty counts, no checkpoint
+    const bool feeds = mkfeed::toks() != nullptr;
+    const bool batched = !feeds && !(mode && std::string(mode) == "mk");
     const bool rows_only = p_->pf_mid && batched; // (returns -1: no output token)
     // Images, checked before anything changes. The spans after this prompt: the earlier ones before n0, then these.
     // An earlier span cut by n0 (a rewind to a checkpoint inside it) must come again (same position and grid): its rows
@@ -1263,10 +1288,12 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         }
         throw MKCancelled(what + "is back at position " + std::to_string(back));
     };
-    p_->pcnt_clear(); // a new response: the penalties count its generated tokens only
+    if (!feeds) p_->pcnt_clear(); // a new response: the penalties count its generated tokens only
     if (p_->fault_at && ++p_->fault_seen == p_->fault_at) p_->fault_now = true;
     p_->pf_dirty = true;
     seq.insert(seq.end(), tokens.begin(), tokens.end());
+    if (feeds) p_->pcnt_recount(); // (the launches counted the tokens the truncate dropped, and not the ones fed)
+    else p_->resp0 = end;
     const bool dv_fresh = p_->dv_n == s0; // (after a reset, rewind or truncate: as a fresh prefill of seq[0, end) builds it)
     if (dv_fresh) {
         p_->dv_rebuild(end, nsp);
@@ -1288,7 +1315,8 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     const std::vector<int> feed(seq.begin() + n0, seq.end());
     c.mtp_valid = std::min(c.mtp_valid, n0);
     size_t i = 0;
-    bool end_save = !p_->exact; // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part or ends it
+    // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part or ends it
+    bool end_save = !p_->exact && !feeds;
     { // prefill_progress: this call's batched part (an empty range while it is set: total 0)
         const int to = rows_only ? n0 + (int) feed.size() : batched && feed.size() >= 2 ? n0 + (int) feed.size() - 1 : n0;
         p_->pf_to.store(n0);

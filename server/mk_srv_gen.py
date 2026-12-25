@@ -9,6 +9,7 @@ from mk_errors import BadRequest, ClientGone, ContextOverflow, PrefillCancelled
 from mk_limits import FLT_MAX, TOPK_MAX
 from mk_log import CON, log, one_line, plural, rlog, secs
 from mk_media import VideoBytes
+from mk_think import THINK_CLOSE, ThinkCap, cap_for
 
 # prompt tokens below which the prompt line shows no rate: a few launches' latency (and with --agents the other slots'
 # cycles in between), not a throughput, which would read as a slow prefill
@@ -86,6 +87,34 @@ class GenerateMixin:
     def stats_base(self):
         """eng_stats as the reply's decode starts (SlotServer: zeros, its job counts from its own first cycle)"""
         return self.eng_stats()
+
+    def think_for(self, thinking, limit, by_ctx, budget):
+        """the running reply's ThinkCap (--think-cap), or None: it does not think, its limit comes first, or the cap is
+        off. limit: its most tokens, by_ctx: the context's, not the request's own; budget: the request's thinking budget"""
+        cap, why = cap_for(self.think_cap, limit, not by_ctx, budget)
+        if budget is not None and self.think_cap is None:
+            self.warn_once("thinking-budget", "a request's thinking budget (Anthropic thinking.budget_tokens) is not enforced "
+                                              "with the thinking cap off: the reasoning ends when the model ends it, within "
+                                              "max_tokens")
+        if not thinking or cap is None or cap >= limit:
+            return None
+        if self.think_close is None:
+            ids = self.eng.tokenize(THINK_CLOSE)
+            self.think_close = ids[0] if len(ids) == 1 else -1
+        return ThinkCap(self.eng, cap, why, limit, self.think_close, self.control_ids)
+
+    def end_thinking(self, out, at):
+        """the reply's next tokens `out`, the first of them at position `at` of the engine's sequence: where the thinking
+        cap cuts inside them, those before the cut, the ones fed to end the thinking and the one the model goes on with
+        (SlotScheduler._end_thinking: a slot's)"""
+        cut = self.think.look(out)
+        if cut is None:
+            return out
+        keep, ids = cut
+        if self.side is not None:
+            self.side_ahead(len(ids))
+            self.side_n += keep - len(out) + len(ids) + 1
+        return out[:keep] + ids + [self.eng.feed(at + keep, ids)]
 
     def status(self, text):
         """the console's status line for the running request (SlotServer: none, its requests run at once)"""
@@ -168,8 +197,11 @@ class GenerateMixin:
         t0 = time.time()
         todo = {id(im): im for _, im in images if im.encode_s is None}  # (an image the request has twice encodes once)
         first_turn = not any(isinstance(m, dict) and m.get("role") == "assistant" for m in body.get("messages") or [])
+        anth = route == "messages"
+        think = self.think = self.think_for(thinking, max_new, by_ctx, body.get("thinking_budget") if anth else None)
+        own_think = think if self.sched is None else None  # (--agents: the slot scheduler cuts)
         try:
-            most = 0 if route == "messages" and body.get("prewarm") else asked  # (0: a cache pre-warm, for cache_switch)
+            most = 0 if anth and body.get("prewarm") else asked  # (0: a cache pre-warm, for cache_switch)
             tok, reused, step = self.start_reply(toks, max_new, images, gone, first_turn, most, bool(tools))
         except PrefillCancelled as e:  # (e says what the engine kept of it)
             log(f"#{rid} the client disconnected during the prefill of {len(toks):,} tok: stopped after "
@@ -206,6 +238,8 @@ class GenerateMixin:
         parser = OutputParser(thinking, tools, bool(body.get("stream")), body.get("parallel_tool_calls") is False, inline)
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         n_gen, finish, pending, aborted, dropped = 0, "length", [tok], False, 0
+        if own_think is not None:
+            pending = self.end_thinking(pending, len(toks))
         # t_max_predict_ms (llama-server's): past it, the reply ends at the next token with a newline (finish "length")
         t_max, timed_out = float(body.get("t_max_predict_ms") or 0) / 1e3, False
         self.tick = (n_new, (t1 - t0) * 1e3, t1, 0)  # (timings_now)
@@ -218,8 +252,17 @@ class GenerateMixin:
         # a stream's keep-alive, for the time the parser holds text back (a call to a function that was not offered, a typed
         # value, up to its end). It writes from this thread, as emit does: between two events, never at once with one
         alive = getattr(self.on_progress, "alive", None)
+        cut_told = False
         while n_gen < max_new and not aborted:
+            if think is not None and not cut_told and think.cut and n_gen + len(pending) > think.cut[0]:
+                cut_told = True
+                if own_think is None:  # (the slot's cycle came with the tokens fed and the one after them)
+                    stepped -= think.cut[1] + 1
+                self.count(thinking_cut=1)
+                log(f"#{rid} its thinking was cut after {think.cut[0]:,} tok ({think.why}): it goes on with its answer")
             if not pending:
+                if think is not None and parser.mode != "reasoning":
+                    think.open = False
                 if alive is not None:  # (a write that fails here: gone() is True)
                     alive(reused, len(toks))
                 if gone():  # once per engine cycle: a closed connection stops the GPU work here
@@ -231,6 +274,8 @@ class GenerateMixin:
                     break
                 steps += 1
                 stepped += len(pending)
+                if own_think is not None:
+                    pending = self.end_thinking(pending, len(toks) + n_gen)
                 if live and time.monotonic() - shown >= 0.25:
                     shown = time.monotonic()
                     self.status(self.decode_text(n_gen, phase, steps, stepped, time.time() - t1))
@@ -336,6 +381,8 @@ class GenerateMixin:
                      + (f" (t_max_predict_ms; {dropped} tok of the cycle dropped)" if timed_out else ""))
         if t_req:
             parts.append(f"request {secs(t2 - t_req)}")
+        if cut_told:
+            parts.append(f"thinking cut at {think.cut[0]:,}")
         rlog(f"#{rid} reply: " + " | ".join(parts))
         CON.event("reply", rid, n_gen=n_gen, phase=dict(phase), steps=steps, stepped=stepped, el=dt, drafted=drafted,
                   accepted=accepted, finish=finish)

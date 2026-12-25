@@ -43,6 +43,10 @@
 namespace mkslots {
 int & per(); // (lanes.cu: the tokens per slot that the buffer of this thread's slot call takes)
 }
+namespace mkfeed { // (engine.cu: the tokens this thread's call feeds into a running reply)
+const std::vector<int> *& toks();
+int & len();
+}
 
 namespace {
 thread_local std::string g_err; // mk_last_error's text
@@ -363,6 +367,16 @@ struct SlotsPer {
     ~SlotsPer() { mkslots::per() = INT_MAX; }
 };
 
+// tokens fed into a running reply, from position len on, for the engine's prefill
+struct Feed {
+    Feed(const std::vector<int> & v, int len) {
+        if (v.empty()) throw std::runtime_error("no tokens to feed");
+        mkfeed::toks() = &v;
+        mkfeed::len() = len;
+    }
+    ~Feed() { mkfeed::toks() = nullptr; }
+};
+
 // f()'s result; an exception (bad_alloc of a result, a mutex's system_error, ...) becomes `fail` with mk_last_error
 template <class R, class F> R caught(R fail, F f) {
     try {
@@ -500,6 +514,18 @@ int mk_slot_prefill(void * hp, int slot, int budget) {
     } catch (const MKCancelled & e) {
         set_err(e.what());
         return -2;
+    } catch (...) {
+        set_err();
+        return -1;
+    }
+}
+
+// mk_feed for the slot's running reply; its next token comes from the next mk_slots_step, as a prompt's first one: 0, or -1
+int mk_slot_feed(void * hp, int slot, int len, const int * toks, int n) {
+    try {
+        const std::vector<int> v = vec(toks, n);
+        const Feed feed(v, len);
+        return gpu_engine(hp)->slot_prefill(slot, n);
     } catch (...) {
         set_err();
         return -1;
@@ -706,6 +732,18 @@ int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks
         std::vector<MKImage> im;
         for (int i = 0; i < nimg; i++) im.push_back({pos[i], nx[i], ny[i], embd[i]});
         return e->prefill(vec(toks, n), vec(cks, ncks), ck_exact, im);
+    });
+}
+
+// goes on in the running reply with the caller's tokens in place of the model's: drops what was emitted past len positions
+// (as mk_truncate), appends toks and returns the token the model goes on with. Not a new prompt: the decode kernel's rows
+// (the same bits at every draft depth), the reply's penalty counts, no checkpoint
+int mk_feed(void * hp, int len, const int * toks, int n) {
+    return guarded_prefill(hp, [&](MKEngine * e) {
+        const std::vector<int> v = vec(toks, n);
+        const Feed feed(v, len);
+        e->truncate(len);
+        return e->prefill(v);
     });
 }
 

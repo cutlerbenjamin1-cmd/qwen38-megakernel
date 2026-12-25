@@ -128,8 +128,9 @@ class SlotJob:
 
     POLL_S = 0.05  # how often a request waiting for its tokens asks whether its client is still there
 
-    def __init__(self, sched, toks, sp, max_new, rid=0):
+    def __init__(self, sched, toks, sp, max_new, rid=0, think=None):
         self.sched, self.toks, self.sp, self.max_new, self.rid = sched, toks, sp, max_new, rid
+        self.think = think  # its thinking and the cap on it (mk_think.ThinkCap; None: never cut)
         self.q = queue.Queue()
         self.state, self.slot, self.reused, self.left, self.n = "queued", None, 0, len(toks), 0
         self.passed = 0  # prompt tokens fed to other slots while this prompt waited to be fed (SlotScheduler.cycle)
@@ -270,9 +271,10 @@ class SlotScheduler:
         self.stats = eng.slot_stats if getattr(eng, "slot_stats_ok", False) else None  # (a slot's draft counters)
         threading.Thread(target=self.run, name="mk-slots", daemon=True).start()
 
-    def submit(self, toks, sp, max_new, rid=0):
-        """a request: toks, sp = (temp, top_p, top_k, min_p, seed), at most max_new tokens; returns its SlotJob"""
-        job = SlotJob(self, toks, sp, max_new, rid)
+    def submit(self, toks, sp, max_new, rid=0, think=None):
+        """a request: toks, sp = (temp, top_p, top_k, min_p, seed), at most max_new tokens, think: its ThinkCap; returns its
+        SlotJob"""
+        job = SlotJob(self, toks, sp, max_new, rid, think)
         with self.cv:
             self.pending.append(job)
             self.cv.notify()
@@ -406,6 +408,12 @@ class SlotScheduler:
             if not toks:  # (its context is full: the reply ends at its length)
                 self._finish(s)
                 continue
+            if job.think is not None:
+                try:
+                    toks = self._end_thinking(s, job, toks)
+                except Exception as e:  # (the slot's own request fails, the others have their tokens)
+                    self._fail(s, self.active.pop(s), e)
+                    continue
             self.seq[s] += toks
             job.n += len(toks)
             if job.st0 is not None:
@@ -418,6 +426,17 @@ class SlotScheduler:
             if job.n >= job.max_new or any(self.eng.is_eog(t) for t in toks):
                 self._finish(s)
         return True
+
+    def _end_thinking(self, slot, job, toks):
+        """the slot's new tokens; where the thinking cap cuts inside them: those before the cut, the ones fed to end the
+        thinking and the one the model goes on with. Decided here, not by the request's thread: that one reads the tokens
+        while the slot's next cycles run"""
+        cut = job.think.look(toks)
+        if cut is None:
+            return toks
+        keep, ids = cut
+        self.eng.slot_feed(slot, len(self.seq[slot]) + keep, ids)
+        return toks[:keep] + ids + self.eng.slots_step([slot])[0]  # (hands out the feed's token, no launch)
 
     def run(self):
         while True:

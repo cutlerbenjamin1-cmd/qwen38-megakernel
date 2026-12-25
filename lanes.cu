@@ -31,6 +31,7 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(pen_pres, l.pen_pres); // (the own sequence's penalties and their counts never reach a lane)
     std::swap(pen_freq, l.pen_freq);
     std::swap(pcnt_dirty, l.pcnt_dirty);
+    std::swap(resp0, l.resp0);
     std::swap(spans, l.spans);
     std::swap(rope_spans, l.rope_spans);
     std::swap(ctl_eg_host, l.ctl_eg_host);
@@ -799,6 +800,11 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
     return reused;
 }
 
+namespace mkfeed { // (engine.cu)
+const std::vector<int> *& toks();
+int & len();
+} // namespace mkfeed
+
 int MKEngine::slot_prefill(int slot, int budget) {
     Impl & I = *p_;
     struct ClearCancel { // (MKEngine::cancel is for this call, also when it refuses the slot or has nothing to feed)
@@ -808,6 +814,16 @@ int MKEngine::slot_prefill(int slot, int budget) {
     MK_LANE_OUT();
     Impl::Lane & L = I.lane_ok(slot);
     int left = 0;
+    if (const std::vector<int> * toks = mkfeed::toks()) { // (mk_slot_feed: tokens for the slot's running reply)
+        if (L.first >= 0) throw std::runtime_error("slot " + std::to_string(slot) + ": its first token is still to come");
+        I.lane_fed(slot);
+        I.lanes_call({slot}, [&] {
+            I.lane_in(slot);
+            truncate(mkfeed::len());
+            L.first = prefill(*toks);
+        });
+        return 0;
+    }
     I.lanes_call({slot}, [&] {
         I.lane_in(slot);
         if (budget <= 0) { // (abandoned: the sequence keeps what was prefilled)

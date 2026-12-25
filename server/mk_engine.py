@@ -181,6 +181,12 @@ class Engine:
         if self.ck_pins:
             L.mk_ck_pin.restype, L.mk_ck_pin.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
             L.mk_ck_pinned.restype, L.mk_ck_pinned.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
+        # tokens fed into a running reply (--think-cap; libraries before it: the thinking is never cut)
+        self.feeds = hasattr(L, "mk_feed") and hasattr(L, "mk_slot_feed")
+        if self.feeds:
+            L.mk_feed.restype, L.mk_feed.argtypes = ctypes.c_int, [vp, ctypes.c_int, ip, ctypes.c_int]
+            L.mk_slot_feed.restype = ctypes.c_int
+            L.mk_slot_feed.argtypes = [vp, ctypes.c_int, ctypes.c_int, ip, ctypes.c_int]
         # parallel slots (--agents: SlotScheduler; open-jet's slot API, MKEngine::slots_open; libraries before them: none)
         self.slots = all(hasattr(L, n) for n in ("mk_slots_open2", "mk_slot_begin2", "mk_slot_prefill", "mk_slots_step",
                                                  "mk_slot_sequence"))
@@ -426,6 +432,14 @@ class Engine:
             raise self._err("decode")
         return list(out[:n])
 
+    def feed(self, at, toks):
+        """goes on in the running reply with toks from position `at` of the sequence on, in place of what the model emitted
+        there (inside its last cycle); returns the token the model goes on with"""
+        r = self.L.mk_feed(self.h, at, c_ints(toks), len(toks))
+        if r < 0:
+            raise self._err("feed")
+        return r
+
     def reset(self):
         self.L.mk_reset(self.h)
 
@@ -593,6 +607,11 @@ class Engine:
         if r < 0:
             raise self._err("slot prefill")
         return r
+
+    def slot_feed(self, slot, at, toks):
+        """feed for the slot's running reply; the model's next token comes from the slot's next slots_step, alone"""
+        if self.L.mk_slot_feed(self.h, slot, at, c_ints(toks), len(toks)) < 0:
+            raise self._err("slot feed")
 
     def slot_sequence(self, slot):
         """the slot's tokens as the engine holds them"""

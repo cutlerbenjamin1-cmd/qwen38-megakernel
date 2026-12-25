@@ -19,6 +19,7 @@ from mk_srv_gen import GenerateMixin
 from mk_srv_info import InfoMixin
 from mk_srv_prompt import MISS_MIN, PromptMixin
 from mk_template import CHATML_TEMPLATE, TEMPLATE_EXAMPLE, LiteralTemplate, effort_high, make_template
+from mk_think import CAP_AUTO_MOST, cap_text
 
 
 class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
@@ -68,6 +69,11 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
     job = None
     slot_sp = None
     queued_s = 0.0
+    # --think-cap: mk_think.parse_cap's value (None: off), the id of </think> (-1: no such token; None: not looked up yet),
+    # the running reply's mk_think.ThinkCap (None: its thinking is never cut)
+    think_cap = None
+    think_close = None
+    think = None
 
     def __init__(self, args):
         self.args = args
@@ -131,6 +137,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             log(f"pinned host memory: {pin:,.1f} MiB{more}")
         drafts = f"{args.draft} drafts" if self.eng.has_mtp else "no drafts (no MTP layer)"
         exact = ", exact reuse" if self.eng.exact else ""
+        self.setup_think_cap(args)
         self.t_start = time.time()
         log(f"ready in {time.time() - t0:.1f} s: {self.model_id}, {self.ctx_text()}, {drafts}{exact}{self.ready_media()}")
         CON.event("ready", model=self.model_id, ctx=args.ctx, slots=self.sched.n if self.sched is not None else 0,
@@ -183,6 +190,18 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             return ""
         return (f", images{' and video' if self.video_ok else ''} on the CPU ({os.path.basename(self.args.mmproj)}, "
                 f"{self.vision.backend}, {self.vision.n_threads} threads)")
+
+    def setup_think_cap(self, args):
+        """--think-cap, and the console's line on the cap in force"""
+        cap = getattr(args, "think_cap", None)
+        if cap is not None and not getattr(self.eng, "feeds", False):
+            log(f"thinking cap: off: {os.path.basename(args.lib)} has no mk_feed (rebuild it)")
+            return
+        self.think_cap = cap
+        what = {None: "off: a reply can spend its whole limit on its thinking (--think-cap auto or a number of tokens)",
+                "auto": f"auto: a reply's thinking is cut when an eighth of its max_tokens is left, without a max_tokens after "
+                        f"{CAP_AUTO_MOST:,} tokens at most (--think-cap N or off)"}
+        log(f"thinking cap: {what.get(cap) or f'{cap_text(cap)}, then the reply goes on with its answer'}")
 
     def setup_slots(self, args):
         """(SlotServer: opens the engine's parallel slots and starts their scheduler)"""
@@ -285,6 +304,7 @@ class SlotServer(Server):
     job = PerRequest()
     slot_sp = PerRequest()
     queued_s = PerRequest()
+    think = PerRequest()
 
     def __init__(self, args):
         self.local = threading.local()
@@ -392,7 +412,7 @@ class SlotServer(Server):
         return desc
 
     def start_reply(self, toks, max_new, images, gone, first_turn, asked, tools):
-        job = self.job = self.sched.submit(toks, self.slot_sp, max_new, self.rid)
+        job = self.job = self.sched.submit(toks, self.slot_sp, max_new, self.rid, self.think)
         progress = self.on_progress
         if CON.view is not None:  # (a full-screen console: the prefill's progress on its screen too)
             rid, client = self.rid, progress

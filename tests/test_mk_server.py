@@ -1593,17 +1593,18 @@ class AnthropicTests(_HttpCase):
             d = [d["delta"] for n, d in ev if n == "message_delta"][0]
             self.assertEqual((d["stop_reason"], d["stop_sequence"]), (want, None))
 
-    def test_thinking_budget_is_noted_as_not_enforced(self) -> None:
-        def keys(thinking):
+    def test_a_thinking_budget_goes_to_the_thinking_cap(self) -> None:  # (enforced: tests/test_think_cap.py)
+        def budget(thinking):
             notes = []
-            self.mk.anthropic_to_chat({"max_tokens": 50, "messages": [{"role": "user", "content": "hi"}], "thinking": thinking},
-                                      notes)
-            return [k for k, _ in notes]
-        self.assertEqual(keys({"type": "enabled", "budget_tokens": 1024}), ["anthropic-thinking-budget"])
-        self.assertEqual(keys({"type": "adaptive", "budget_tokens": 1024}), ["anthropic-thinking-budget"])
-        self.assertEqual(keys({"type": "enabled"}), [])
-        self.assertEqual(keys({"type": "disabled", "budget_tokens": 1024}), [])
-        self.assertEqual(keys(None), [])
+            chat = self.mk.anthropic_to_chat({"max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
+                                              "thinking": thinking}, notes)
+            self.assertEqual(notes, [])
+            return chat.get("thinking_budget")
+        self.assertEqual(budget({"type": "enabled", "budget_tokens": 1024}), 1024)
+        self.assertEqual(budget({"type": "adaptive", "budget_tokens": 1024}), 1024)
+        self.assertIsNone(budget({"type": "enabled"}))
+        self.assertIsNone(budget({"type": "disabled", "budget_tokens": 1024}))
+        self.assertIsNone(budget(None))
 
     def test_streaming_events(self) -> None:
         base = {"model": "claude-x", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}], "stream": True}

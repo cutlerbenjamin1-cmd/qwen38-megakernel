@@ -320,17 +320,20 @@ class CacheMixin:
         them, and the engine copies SIDE_ROWS at a time"""
         return -(-(n + 48) // SIDE_ROWS) * SIDE_ROWS
 
-    def side_step(self):
-        """Engine.step of a side request: before the reply reaches rows of the kept sequence that no room was made for, room
-        for SIDE_REPLY_ROOM more (without any the engine would drop the kept sequence)"""
-        eng = self.eng
-        if self.side_reach(self.side_n) > self.side_rows:
-            kept, rows = self.side[0], self.side_reach(self.side_n + SIDE_REPLY_ROOM)
+    def side_ahead(self, n=0):
+        """before a side request's reply grows by n tokens and a cycle's into rows of the kept sequence that no room was made
+        for: room for SIDE_REPLY_ROOM more (without any the engine would drop the kept sequence)"""
+        if self.side_reach(self.side_n + n) > self.side_rows:
+            kept, rows = self.side[0], self.side_reach(self.side_n + n + SIDE_REPLY_ROOM)
             more = min(kept, rows) - min(kept, self.side_rows)
             if more > 0:
-                self.side_room(eng.kv_sizes()[0] * more)
+                self.side_room(self.eng.kv_sizes()[0] * more)
             self.side_rows = rows
-        out = eng.step()
+
+    def side_step(self):
+        """Engine.step of a side request"""
+        self.side_ahead()
+        out = self.eng.step()
         self.side_n += len(out)
         return out
 

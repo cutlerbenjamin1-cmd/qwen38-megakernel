@@ -67,6 +67,7 @@ static cudaError_t cudaMemset(void * p, int v, size_t n) { return memset(p, v, n
 struct Exit { int code; };
 [[noreturn]] static void mkt_exit(int code) { throw Exit{code}; }
 static void check_ids(const std::vector<int> &, size_t) {}
+@FEED@
 struct MKEngine {
     struct Impl {
         struct Lane {
@@ -109,6 +110,9 @@ struct MKEngine {
         bool pf_mid = false;
         int live = -1; // (every slot's state is in its Lane here)
         size_t slot_chunk(int k, int budget) const;
+        void lane_fed(int k) const {
+            if (!lanes[k].pend.empty()) throw std::runtime_error("its prompt is not fully prefilled");
+        }
         void lane_out_nothrow() noexcept {}
         void lane_dead(int k, const std::string & why);
         void launch_failed();
@@ -238,6 +242,18 @@ EXPORT int mkt_fill(int slot, int budget) {
     const int r = run([&] { E.slot_prefill(slot, budget); });
     return I.pf_cancel.v ? -1 : r;
 }
+// mk_slot_feed's slot_prefill: two tokens from position len on, once the prompt is fed and its first token handed out
+EXPORT int mkt_feed(int slot, int len, int fed, int first) {
+    auto & l = I.lanes[slot];
+    if (fed) l.pend.clear();
+    l.first = first;
+    I.seq = l.seq;
+    const std::vector<int> v(2, 9);
+    mkfeed::toks() = &v, mkfeed::len() = len;
+    const int r = run([&] { E.slot_prefill(slot, 2); });
+    mkfeed::toks() = nullptr;
+    return r ? r : 1000 * (int) I.seq.size() + l.first;
+}
 // lane k: 0 dead, 1 its first token, 2 queued tokens, 3 sequence length, 4 hctl.n, 5 the sampling temperature (x 100)
 EXPORT int mkt_lane(int k, int what) {
     const auto & l = I.lanes[k];
@@ -308,6 +324,7 @@ def _tu():
         "@BATCH@": _after("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step("),
         "@PROFS@": _line("engine.cu", r"^    if \(profiling\b.*\bprof_collect\(T\).*$"),
         "@PROFB@": _line("lanes.cu", r"^    if \(profiling\b.*\bprof_collect\(0\).*$"),
+        "@FEED@": _cut("engine.cu", "namespace mkfeed {"),
         "@DEAD@": _cut("lanes.cu", "void MKEngine::Impl::lane_dead("),
         "@FAILED@": _cut("engine.cu", "void MKEngine::Impl::launch_failed() {"),
         # (noexcept in the engine: the stand-in for the process's end is an exception)
@@ -389,6 +406,15 @@ class StepErrors(unittest.TestCase):
         self.assertEqual(self.L.mkt_fill(0, 5), RUNTIME)
         self.assertEqual((self.lane(1)["pend"], self.L.mkt_fill(1, 0), self.lane(1)["pend"]), (3, 0, 0))  # (abandoned)
         self.assertEqual(self.L.mkt_fill(1, 5), 0)  # (nothing queued)
+
+    # ---- a feed into a slot's reply ----
+    def test_a_feed_waits_for_the_prompt_and_its_first_token(self):
+        self.L.mkt_open(1)
+        self.assertEqual(self.L.mkt_feed(0, 8, 0, -1), RUNTIME)  # (tokens of the prompt still queued)
+        self.assertIn(b"not fully prefilled", self.L.mkt_msg())
+        self.assertEqual(self.L.mkt_feed(0, 8, 1, 42), RUNTIME)
+        self.assertIn(b"first token is still to come", self.L.mkt_msg())
+        self.assertEqual(self.L.mkt_feed(0, 8, 1, -1), 1000 * 10 + 5)  # (8 kept, 2 fed; the next step hands out its token)
 
     # ---- launch_failed ----
     def test_a_launch_without_a_finite_logit_clears_the_scales(self):

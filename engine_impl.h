@@ -932,6 +932,7 @@ struct MKEngine::Impl {
     // by the next prefill once a penalised launch has counted into them
     float pen_pres = 0.f, pen_freq = 0.f;
     bool pcnt_dirty = false;
+    int resp0 = 0; // the position of the running response's first token
     // MK_KV_EMU_SPEC / set_kv_emu (MK_KV_EMU builds): comma-separated <K|V|*><slot>=<bits>[flags] and sink=N. slot
     // 0..15 (attention layer 4 slot + 3), 16 (MTP) or * / empty (all). Flags (kv_store_emu): r Hadamard rotation,
     // s random signs + rotation, a q4_0-style scale, l Lloyd-Max codebook with rms scale (bits 2..6), n one scale per
@@ -942,6 +943,7 @@ struct MKEngine::Impl {
     void kv_demote_to(int upto);
     void set_penalty(float pres, float freq);
     void pcnt_clear();
+    void pcnt_recount(); // the counts <- the response's tokens as seq has them (seq[resp0 ..]), once a launch counted into them
 
     // ---- post-prefill state files (MKEngine::prefill_state) ----
     // A file holds what a batched prefill of positions 0 .. hend - 1 leaves for the megakernel launch of the prompt's last
@@ -1153,6 +1155,7 @@ struct MKEngine::Impl {
         unsigned long long smp_seed = 0;
         float pen_pres = 0.f, pen_freq = 0.f; // (always 0: a lane has no penalty counts, hb.pcnt null)
         bool pcnt_dirty = false;
+        int resp0 = 0;
         std::vector<Span> spans, rope_spans;
         volatile Ctl * ctl_eg_host = nullptr;
         std::vector<CkSlot> ck;
