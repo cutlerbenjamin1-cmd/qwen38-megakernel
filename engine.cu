@@ -405,11 +405,11 @@ void MKEngine::Impl::emb_reserve() {
         emb_host = nullptr;
         throw std::runtime_error("no page-locked host memory for the image rows (" + std::to_string((floats * sizeof(float)) >> 20) + " MiB)");
     }
-    emb_cap = floats;
     float * dev = nullptr;
     CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev), emb_host, 0));
     hp.emb = dev;
     CK(mkl::set_cP(&hp, sizeof(PBufs)));
+    emb_cap = floats; // (last: after a call above failed, the next image prompt allocates again)
 }
 
 void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only) {
@@ -758,8 +758,10 @@ void MKEngine::Impl::bench() {
 
 void MKEngine::Impl::logits_alloc() {
     if (hb.logits) return;
-    hb.logits = dalloc<float>((size_t) MAXT * VOCAB);
-    CK(mkl::set_cBs(&hb.logits, sizeof(hb.logits), live_view * sizeof(Bufs) + offsetof(Bufs, logits)));
+    // (hb.logits only after the kernels' copy, as set_penalty's counts: a failed copy leaves both unset)
+    decltype(hb.logits) lg = dalloc<float>((size_t) MAXT * VOCAB);
+    CK(mkl::set_cBs(&lg, sizeof(lg), live_view * sizeof(Bufs) + offsetof(Bufs, logits)));
+    hb.logits = lg;
     mem_mark("scoring logits");
 }
 
