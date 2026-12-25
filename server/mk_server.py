@@ -384,6 +384,7 @@ def main():
     mk_limits.REASONING_MAX_BYTES = reasoning_max_bytes(n_train, longest, args.ctx)
     if args.mmproj:  # (the vision library checks images against it; the video decoder, frames)
         mk_limits.IMAGE_MAX_PIXELS = env_int("MK_IMAGE_MAX_PIXELS", mk_limits.IMAGE_MAX_PIXELS)
+        mk_limits.IMAGE_WEBP = env_int("MK_IMAGE_WEBP", mk_limits.IMAGE_WEBP, 0)
     if args.exact_reuse:
         os.environ["MK_EXACT"] = "1"  # read by the engine at construction
         os.environ.setdefault("MK_STORE_LIVE", "0")  # (a parked conversation resumes at a checkpoint: Server.load_prompt)

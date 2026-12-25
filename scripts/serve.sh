@@ -12,7 +12,7 @@
 #   MK_VIDEO_FPS        video input (input_video parts, with the mmproj; needs ffmpeg: on PATH, MK_FFMPEG, or
 #                       pip install imageio-ffmpeg): frames sampled per second (default 2, Qwen3-VL's)
 #   MK_VIDEO_MAX_TOKENS tokens per video frame pair (default: the image limit); fewer fit longer clips
-#   MK_FFMPEG           the ffmpeg executable (or its directory) for video input
+#   MK_FFMPEG           the ffmpeg executable (or its directory) for video input and WebP pictures
 #   MK_HOST             listen address (default 127.0.0.1; 0.0.0.0 for other machines on the LAN: set MK_API_KEY too)
 #   MK_ALLOW_HOSTS      host names clients use besides localhost, IP addresses and MK_HOST (comma-separated; * = any):
 #                       requests for other names get a 403 (DNS rebinding)

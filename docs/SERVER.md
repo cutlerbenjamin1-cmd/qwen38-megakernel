@@ -892,13 +892,17 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   `--image-min-tokens` / `--image-max-tokens` set the limits (fewer tokens encode faster; without them an mmproj's own
   `clip.vision.image_min_pixels` / `image_max_pixels`, as llama.cpp reads them, else 8 / 4,096). The cpu backend keeps
   its working memory for the next image: about 1.07 GB of RAM after one of 4,096 tokens, less with a lower limit.
-- **Transparent areas** of a PNG or GIF become white, each pixel blended by its alpha, as Qwen's own
+- **Transparent areas** of a PNG, GIF or WebP become white, each pixel blended by its alpha, as Qwen's own
   preprocessing, Hugging Face's and vLLM's have it; llama-server drops the alpha channel, which shows the colour under
   it, mostly black: a dark diagram drawn on a clear background was black on black. When what is visible is itself nearly
   white (a mean brightness over 215 of 255: a white icon), the background is black. Pictures without transparent pixels
   keep their pixels. `MK_IMAGE_ALPHA=drop` gives llama-server's.
-- **Image formats:** PNG, JPEG, GIF (its first frame) and BMP. The other formats stb_image reads (TGA, PSD, HDR, PIC,
-  PNM) are refused with a 400: their loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149).
+- **Image formats:** PNG, JPEG, GIF (its first frame) and BMP, and WebP where the server has an ffmpeg (the one for
+  [video](#video); `MK_IMAGE_WEBP=0` turns it off). The file's bytes decide, not the type the client names. ffmpeg turns
+  a WebP into a PNG, with its WebP demuxer and decoder only and no file or network access; a picture over the limits, cut
+  off or animated is refused from its header, before ffmpeg starts, and without an ffmpeg every WebP is, with a 400 that
+  says to send PNG or JPEG. The other formats stb_image reads (TGA, PSD, HDR, PIC, PNM) are refused with a 400: their
+  loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149). So are HEIC and AVIF.
 - **Decoding:** a file whose decode would cost more time or memory than its header's size allows is refused (400): a
   JPEG of more than 40 scans or whose scans code the same data twice, a GIF whose first frame's data expands past its
   pixels, a decode that needs more memory than an image of its size ([Limits](#limits)). So is a progressive JPEG that is

@@ -103,8 +103,8 @@ MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options o
   environment; a system Python under PEP 668, as Ubuntu's, refuses both).
 - **CPU for the fast image encoder:** x86-64 with AVX2 + FMA (x86-64-v3: Zen 2+, Haswell+). The encoder is compiled for
   it in its own object, so the library still loads on older CPUs, which then use libmtmd.
-- **ffmpeg** for video input only (optional): on `PATH`, named by `MK_FFMPEG` / `--ffmpeg`, or the one bundled with
-  `pip install imageio-ffmpeg`. Without it the server answers video requests with a 400. The server lets it use a short
+- **ffmpeg** for video input and WebP pictures (optional): on `PATH`, named by `MK_FFMPEG` / `--ffmpeg`, or the one bundled with
+  `pip install imageio-ffmpeg`. Without it the server answers both with a 400. The server lets it use a short
   list of its decoders only ([SERVER.md](SERVER.md#video-decoders)); AV1 needs a build with libdav1d or libaom-av1
   (Ubuntu's ffmpeg and imageio-ffmpeg's Windows one have one).
 
