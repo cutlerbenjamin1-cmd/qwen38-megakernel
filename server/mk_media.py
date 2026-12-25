@@ -13,7 +13,7 @@ import zlib
 
 import mk_limits
 from mk_errors import BadRequest, ClientGone
-from mk_limits import VIDEO_DECODE_S
+from mk_limits import VIDEO_DECODE_S, WEBP_DECODE_S
 from mk_log import log, one_line, plural
 
 
@@ -75,6 +75,7 @@ class Vision:
 
     BACKENDS = {"auto": 0, "mtmd": 1, "cpu": 2}
     frames_ok = False  # the library has video frames (mkv_frames_load)
+    webp_exe = None    # the ffmpeg that decodes WebP pictures (Server.setup_video; None: they are refused)
     videos = None      # key -> Video, least recently used first (__init__)
     video_cache_max = 0
     cache_bytes = video_cache_bytes = 0  # --image-cache-mb / --video-cache-mb in bytes (0: no limit but the counts)
@@ -121,6 +122,8 @@ class Vision:
         if im is None:
             if gone is not None and gone():
                 raise ClientGone()
+            if data[:4] == b"RIFF" and data[8:12] == b"WEBP":  # (whatever type the client calls it)
+                data = webp_png(data, self.webp_exe)
             h = self.L.mkv_image_load(self.ctx, data, len(data))
             if not h:
                 raise BadRequest(f"image: {self.L.mkv_last_error().decode(errors='replace')}")
@@ -228,6 +231,70 @@ def image_bytes(url):
         return base64.b64decode(payload, validate=False)
     except (binascii.Error, ValueError) as e:
         raise BadRequest(f"image_url: bad base64 ({e})")
+
+
+def webp_size(data):
+    """(width, height) of a WebP file (RIFF .... WEBP) from its headers. ValueError: animated, cut off, or not one a
+    decoder should see (no picture, or one whose size is not its canvas's)"""
+    def u(at, n):
+        return int.from_bytes(data[at:at + n], "little")
+    if u(4, 4) + 8 > len(data):
+        raise ValueError("the WebP file is cut off (an incomplete download or upload?)")
+    at, canvas = 12, None
+    for _ in range(64):  # (chunks before the picture: a few in a valid file, 16 million in a crafted one)
+        if at + 8 > len(data):
+            break
+        kind, n, p = data[at:at + 4], u(at + 4, 4), at + 8
+        if kind == b"VP8X" and n >= 10:
+            if data[p] & 2:
+                raise ValueError("an animated WebP is not supported: send one frame of it as PNG or JPEG, or all of it as a GIF "
+                                 "or MP4 video")
+            canvas = u(p + 4, 3) + 1, u(p + 7, 3) + 1
+        elif kind == b"VP8 " and n >= 10 and data[p + 3:p + 6] == b"\x9d\x01\x2a" or kind == b"VP8L" and n >= 5 and data[p] == 0x2f:
+            size = (u(p + 6, 2) & 0x3fff, u(p + 8, 2) & 0x3fff) if kind == b"VP8 " else (
+                (u(p + 1, 4) & 0x3fff) + 1, (u(p + 1, 4) >> 14 & 0x3fff) + 1)
+            if canvas not in (None, size) or not min(size):
+                raise ValueError("the WebP file's sizes do not agree (corrupt data)")
+            return size
+        elif kind in (b"VP8 ", b"VP8L"):
+            break
+        at = p + n + (n & 1)
+    raise ValueError("cannot decode the WebP file: no picture in it")
+
+
+def webp_png(data, exe, timeout=None):
+    """a WebP picture as the bytes of an RGBA PNG, which the vision library then checks, puts on white and resizes as any
+    other: stb_image has no WebP decoder, so ffmpeg (exe) decodes it, as it does the videos. Refused (BadRequest) from the
+    header, before ffmpeg starts: a picture over MK_IMAGE_MAX_PIXELS or the library's aspect ratio of 200, an animation"""
+    if exe is None:
+        raise BadRequest("image: WebP is not supported here (it needs ffmpeg on the server): send PNG or JPEG")
+    timeout = WEBP_DECODE_S if timeout is None else timeout
+    try:
+        w, h = webp_size(data)
+    except ValueError as e:
+        raise BadRequest(f"image: {e}")
+    if w * h > mk_limits.IMAGE_MAX_PIXELS:
+        raise BadRequest(f"image of {w} x {h} pixels: over the limit of {mk_limits.IMAGE_MAX_PIXELS} pixels (MK_IMAGE_MAX_PIXELS)")
+    if max(w, h) > 200 * min(w, h):
+        raise BadRequest(f"image of {w} x {h} pixels: aspect ratio over the limit of 200")
+    # (one demuxer, one decoder, pipes only: nothing in the file makes ffmpeg open another file. The scaler's flags: the
+    # colours at full resolution and the same on every CPU)
+    cmd = [exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe", "-format_whitelist", "webp_pipe",
+           "-codec_whitelist", "webp", "-threads", VideoDecoder.THREADS,
+           "-max_pixels", str(min(mk_limits.IMAGE_MAX_PIXELS + VideoDecoder.MAX_PIXELS_SLACK, 2 ** 31 - 1)),
+           "-f", "webp_pipe", "-i", "pipe:0", "-frames:v", "1",
+           "-vf", "scale=flags=bicubic+accurate_rnd+full_chroma_int+bitexact,format=rgba",
+           "-f", "image2pipe", "-c:v", "png", "-compression_level", "1", "pipe:1"]
+    try:
+        r = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as e:  # (its reason only: str(e) names the server's ffmpeg path)
+        raise BadRequest(f"image: cannot run ffmpeg for the WebP picture ({e.strerror or type(e).__name__})")
+    except subprocess.TimeoutExpired:
+        raise BadRequest(f"image: decoding the WebP picture took over {timeout} s")
+    if r.returncode != 0 or not r.stdout:
+        msg = r.stderr.decode(errors="replace").strip().splitlines()
+        raise BadRequest("image: cannot decode the WebP picture" + (f" ({msg[-1][:300]})" if msg else ""))
+    return r.stdout
 
 
 # ---------------------------------------------------------------------------------------------
@@ -381,6 +448,7 @@ class VideoDecoder:
     would be decoded, 4.8 GB of rgb24 each) with MAX_PIXELS_SLACK more, as decoders check their row-aligned size
     (1100 x 1000 counts as 1152 x 1000), so that every frame within the limit decodes."""
     MAX_PIXELS_SLACK = 1 << 23  # (a 64-column and 64-row alignment of frames up to 65535 x 65535)
+    THREADS = "4"  # (the decoder's: by default one a core, and with H.264 / HEVC each holds a frame of its own)
     # the demuxers ffmpeg may use (-format_whitelist; "mov,mp4,m4a,..." matches by any of its names): media containers
     # that read nothing but the file (mov's external tracks, enable_drefs, are off by default). Not DASH / HLS /
     # concat: a manifest or playlist opens other files and URLs (ffmpeg 6's dash outside -protocol_whitelist too)
@@ -424,7 +492,7 @@ class VideoDecoder:
             with open(path, "wb") as f:
                 f.write(data)
             cmd = [self.exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
-                   "-format_whitelist", self.FORMATS, "-codec_whitelist", self.codecs,
+                   "-format_whitelist", self.FORMATS, "-codec_whitelist", self.codecs, "-threads", self.THREADS,
                    "-max_pixels", str(min(mk_limits.IMAGE_MAX_PIXELS + self.MAX_PIXELS_SLACK, 2 ** 31 - 1)), "-i", path,
                    "-an", "-sn", "-vf", f"fps={fps:.6f}", "-f", "image2pipe", "-c:v", "ppm", "-pix_fmt", "rgb24", "pipe:1"]
             try:

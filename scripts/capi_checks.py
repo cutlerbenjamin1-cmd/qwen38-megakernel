@@ -792,17 +792,30 @@ def case_ctor_devoom(L):
 
 
 def case_policy(L):
-    # a constructor that throws after the engine is built (a bad MK_POLICY) deletes it
+    # a typing error in a setting is refused before the weights load; a constructor that throws after the engine is built (a
+    # MK_COPY_ORACLE file that is not there) deletes it
     v0 = vram()
-    os.environ["MK_POLICY"] = "garbage"  # (no key=value: set_policy throws after the Impl is built)
+    ok = True
+    for name, value, message in (("MK_POLICY", "garbage", "MK_POLICY: policy: expected key=value"), ("MK_KV", "K*=6,V*=x", "MK_KV: expected 4..8"),
+                                 ("MK_KV_WIN", "2o48", "MK_KV_WIN=2o48: expected an integer")):
+        os.environ[name] = value
+        t0 = time.monotonic()
+        h = new(L)
+        dt = time.monotonic() - t0
+        del os.environ[name]
+        ok &= check(not h and err(L).startswith(message), f"{name}={value}: refused ({'up' if h else err(L)})")
+        ok &= check(dt < 4.0, f"{name}={value}: refused after {dt:.1f} s (< 4: the vocabulary's thread, no weights)")
+        if h:
+            L.mk_free(h)
+    os.environ["MK_COPY_ORACLE"] = os.path.join(tempfile.gettempdir(), "mk-no-such-oracle")
     h = new(L)
     v1 = vram()
     note(f"VRAM MiB: before {v0}, after the failed start {v1}; engine: {'up' if h else err(L)}")
-    ok = check(not h, "MK_POLICY=garbage: the engine refuses to start")
+    ok &= check(not h, "a MK_COPY_ORACLE file that is not there: the engine refuses to start")
     ok &= check(v1 - v0 < 1024, f"the failed start left {v1 - v0} MiB behind (< 1024: the CUDA context)")
     if h:
         L.mk_free(h)
-    del os.environ["MK_POLICY"]
+    del os.environ["MK_COPY_ORACLE"]
     h = new(L)
     ok &= check(bool(h), "without it the engine starts", L)
     if h:

@@ -2251,10 +2251,13 @@ class StartupBranchTests(_HttpCase):
                     mock.patch.object(mk, "log", lambda *a: lines.append(" ".join(map(str, a)))), \
                     mock.patch.dict(os.environ, {"MK_FFMPEG": ""}):
                 srv.setup_video(args)
+            self.assertEqual(getattr(srv.vision, "webp_exe", None), exe if srv.video_ok and mk.mk_limits.IMAGE_WEBP else None)
             return srv.video_ok, srv.decoder, lines
         ok, dec, lines = run()
         self.assertEqual((ok, dec.exe, lines), (True, "/usr/bin/ffmpeg", []))
         self.assertEqual(run(video_codecs="h264,prores")[1].codecs, "h264,prores")  # (--video-codecs)
+        with mock.patch.object(mk.mk_limits, "IMAGE_WEBP", 0):  # (MK_IMAGE_WEBP=0: videos only)
+            run()
         self.assertEqual(run(frames_ok=False)[::2], (False, ["video input off: libqwen38vision.so has no video frames "
                                                              "(mkv_frames_load): rebuild it"]))
         self.assertEqual(run(exe=None)[::2], (False, ["video input off: no ffmpeg (--ffmpeg / MK_FFMPEG, ffmpeg on PATH, or "

@@ -12,11 +12,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STUB = r'''import json, os, sys
-print("STUB " + json.dumps({"argv": sys.argv, "env": {k: v for k, v in os.environ.items() if k.startswith("MK_")}}))
+print("STUB " + json.dumps({"argv": sys.argv, "env": {k: v for k, v in os.environ.items() if k.startswith("MK_")},
+                          "prefix": sys.prefix}))
+sys.exit(int(os.environ.get("STUB_EXIT", "0")))
 '''
 
 # serve.bat's lines that set or test what the server gets (the validity checks, the interpreter's PATH search, the
@@ -126,6 +129,25 @@ class Launcher:
         """the value after flag name in argv, None without it"""
         return argv[argv.index(name) + 1] if name in argv else None
 
+    def check_venv(self):
+        """without MK_PYTHON the server runs on the .venv beside scripts/ (the quick start's), MK_PYTHON goes first, and
+        a .venv without an interpreter is passed over"""
+        env = self.environ({})
+        env.pop("MK_PYTHON")
+        env["PATH"] = os.pathsep.join([os.path.dirname(sys.executable), env["PATH"]])
+        (self.root / ".venv").mkdir()
+
+        def prefix(**more):
+            r = subprocess.run(self.command(()), capture_output=True, text=True, timeout=60, env={**env, **more},
+                               stdin=subprocess.DEVNULL)
+            line = next((ln for ln in r.stdout.splitlines() if ln.startswith("STUB ")), None)
+            self.assertIsNotNone(line, r.stdout + r.stderr)
+            return os.path.realpath(json.loads(line[5:])["prefix"])
+        self.assertNotEqual(prefix(), os.path.realpath(self.root / ".venv"))
+        venv.create(self.root / ".venv", with_pip=False, symlinks=os.name != "nt")
+        self.assertEqual(prefix(), os.path.realpath(self.root / ".venv"))
+        self.assertEqual(prefix(MK_PYTHON=sys.executable), os.path.realpath(sys.prefix))
+
     def check_windows(self):
         """the launcher leaves the chunk to the engine exactly when the engine opens a window (loader.cu: a number above 0)"""
         for win, cap in (("2048", None), ("02048", None), ("+640", None), (" 2048 ", None), ("0", "1024"), ("00", "1024"),
@@ -225,6 +247,9 @@ class ServeShTests(Launcher, unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("libqwen38mk.so: run make", r.stderr)
 
+    def test_the_venv_beside_the_scripts(self) -> None:
+        self.check_venv()
+
 
 class ServeBatTests(Launcher, unittest.TestCase):
     """(cmd.exe: defined on Windows only, below; elsewhere ServeBatSourceTests holds serve.bat to the lines these runs
@@ -308,6 +333,9 @@ class ServeBatTests(Launcher, unittest.TestCase):
                                 "-d", "4", "--exact-reuse", "--chat-template-file", r"C:\x\t.jinja", "--temp", "0.6",
                                 "--top-p", "0.9", "--top-k", "40", "--min-p", "0.05"])
 
+    def test_the_venv_beside_the_scripts(self) -> None:
+        self.check_venv()
+
     def test_images(self) -> None:
         self.assertNotIn("--mmproj", self.start()[0])
         mm = self.vision(lib=False)
@@ -326,6 +354,42 @@ class ServeBatTests(Launcher, unittest.TestCase):
                                stdin=subprocess.DEVNULL)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn("must be whole numbers", r.stdout)
+
+    def clicked(self, line, **env):
+        """(exit code, output) of cmd.exe started with this command line, its input not a console"""
+        r = subprocess.run(f'"{os.environ.get("ComSpec", "cmd.exe")}" /c {line}', capture_output=True, text=True, timeout=60,
+                           env=self.environ(env), stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+
+    def test_an_error_after_a_double_click_waits_for_a_key(self) -> None:
+        # (Explorer's command line; the wait itself needs a console: without one it returns at once, or this test would
+        # stop here for 10 minutes)
+        bat = str(self.root / "scripts" / self.NAME)
+        self.model.unlink()
+        rc, out = self.clicked(f'""{bat}" "')
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing model", out)
+        self.assertIn("ended with an error (exit code 1)", out)
+        self.model.write_bytes(b"GGUF")
+        rc, out = self.clicked(f'""{bat}" "', STUB_EXIT="3")
+        self.assertEqual((rc, "ended with an error (exit code 3)" in out), (3, True), out)
+        rc, out = self.clicked(f'""{bat}" "')
+        self.assertEqual((rc, "STUB" in out, "ended with an error" in out), (0, True, False), out)
+
+    def test_an_error_of_a_program_s_start_does_not_wait(self) -> None:
+        bat = str(self.root / "scripts" / self.NAME)
+        self.model.unlink()
+        for line in (f'""{bat}""', f'"{bat}"', f'""{bat}" 8080"', f'""{bat}" 8080 120000"', f'call "{bat}"'):
+            rc, out = self.clicked(line)
+            self.assertEqual((rc, "missing model" in out, "ended with an error" in out), (1, True, False), line + out)
+        r = subprocess.run([bat], capture_output=True, text=True, timeout=60, env=self.environ({}), stdin=subprocess.DEVNULL)
+        self.assertEqual((r.returncode, "ended with an error" in r.stdout), (1, False), r.stdout)
+
+    def test_a_console_log_you_named_is_kept(self) -> None:
+        log = Path(self.tmp.name, "mine.log")
+        log.write_text("the engine's last lines\n", encoding="utf-8")
+        rc, out = self.clicked(f'""{self.root / "scripts" / self.NAME}" 8080"', MK_CONSOLE_LOG=str(log), STUB_EXIT="1")
+        self.assertEqual((rc, "the engine's last lines" in out, log.exists()), (1, True, True), out)
 
 
 if os.name != "nt":

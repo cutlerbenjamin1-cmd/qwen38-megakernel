@@ -96,6 +96,8 @@ struct MKEngine::Impl {
         // source goes on; cwide 0: lookup cycles verify at most 8 rows
         int copy = 0, cmin = 16, cmiss = 4, cmax = 36, ctail = 0, cwide = 1;
     } pol;
+    // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
+    static Policy policy_parse(const std::string & spec, int & dq4);
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
 #if MK_SPEC_LOG

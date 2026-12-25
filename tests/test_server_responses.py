@@ -208,6 +208,21 @@ class RequestMappingTests(unittest.TestCase):
                     {"input": "x", "reasoning": "high"}):
             with self.assertRaises(self.mk.BadRequest, msg=str(bad)):
                 self.mk.responses_to_chat(bad)
+        # (a tool's parameters, in a namespace too: the chat route's text)
+        for params in ("{}", [], 0, False):
+            for tool in ({"type": "function", "name": "f", "parameters": params},
+                         {"type": "namespace", "name": "n", "tools": [{"type": "function", "name": "f", "parameters": params}]}):
+                texts = []
+                for call in (lambda: self.mk.responses_to_chat({"input": "x", "tools": [tool]}),
+                             lambda: self.mk.check_params({"messages": [], "tools": [{"type": "function", "function": {
+                                 "name": "f", "parameters": params}}]})):
+                    with self.assertRaises(self.mk.BadRequest) as cm:
+                        call()
+                    texts.append(str(cm.exception))
+                self.assertEqual(texts[0], texts[1])
+                self.assertIn("f: parameters must be an object", texts[0])
+        for tool in ({"type": "function", "name": "f"}, {"type": "function", "name": "f", "parameters": None}):
+            self.assertEqual(self.mk.responses_tools([tool], [])[0][0]["function"]["parameters"], {})
         # (top_logprobs reaches check_params, as on the chat path)
         with self.assertRaises(self.mk.BadRequest):
             self.mk.check_params(self.mk.responses_to_chat({"input": "x", "top_logprobs": 3})[0])
