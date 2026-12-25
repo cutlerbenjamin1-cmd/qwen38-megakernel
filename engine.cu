@@ -115,7 +115,8 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
     // the ids to this list's device copy; its row count to cW's head_d.N while cW's draft list is this one (cur: the
     // solo draft head reads it), and to its count word (dv_nw: a parallel slot's, which its batched launches read)
     const bool cur = hw.draft_ids == dv_dev;
-    Mat & m = hw.head_d;
+    const int rows = (int) dv_ids.size();
+    if (cur) hw.draft_ids = nullptr; // (as dv_point: no list's until the copies are in)
     if (dv_pin) {
         // asynchronous on the launch stream (ordered before the next launch). The staged ids [n0, n0 + k) are not
         // rewritten before a later synchronisation: appends go past them (a pad's slot is restaged by the next dv_add,
@@ -125,22 +126,21 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
         // queued after it, writes the same, or rows past the list's count). The staged row
         // count (dv_pin[dv_base + DV_EXTRA]) is rewritten by every dv_add: a host wait separates any two (the launch's
         // wait_device after a step's or a prefill's dv_add, dv_truncate's copy in dv_rebuild)
-        if (cur) m.N = (int) dv_ids.size();
         memcpy(dv_pin + n0, dv_ids.data() + n0, k * 4);
-        dv_pin[dv_base + DV_EXTRA] = (int) dv_ids.size();
+        dv_pin[dv_base + DV_EXTRA] = rows;
         CK(cudaMemcpyAsync(dv_dev + n0, dv_pin + n0, k * 4, cudaMemcpyHostToDevice, 0));
         if (cur)
             CK(mkl::set_cW_async(dv_pin + dv_base + DV_EXTRA, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N),
                                  cudaMemcpyHostToDevice, 0));
         if (dv_nw) CK(cudaMemcpyAsync(dv_nw, dv_pin + dv_base + DV_EXTRA, sizeof(int), cudaMemcpyHostToDevice, 0));
-        return;
+    } else {
+        CK(cudaMemcpy(dv_dev + n0, dv_ids.data() + n0, k * 4, cudaMemcpyHostToDevice));
+        if (dv_nw) CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
+        if (cur) CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     }
-    CK(cudaMemcpy(dv_dev + n0, dv_ids.data() + n0, k * 4, cudaMemcpyHostToDevice));
-    const int rows = (int) dv_ids.size();
-    if (dv_nw) CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
     if (cur) {
-        m.N = rows;
-        CK(mkl::set_cW(&m.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        hw.draft_ids = dv_dev;
+        hw.head_d.N = rows;
     }
 }
 
@@ -183,8 +183,11 @@ void MKEngine::Impl::dv_truncate(size_t n) {
         CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
     }
     if (hw.draft_ids == dv_dev) { // (cW's list: as dv_add)
-        hw.head_d.N = (int) n;
-        CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        const int rows = (int) n;
+        hw.draft_ids = nullptr;
+        CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        hw.draft_ids = dv_dev;
+        hw.head_d.N = rows;
     }
 }
 

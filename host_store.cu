@@ -277,8 +277,10 @@ void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
     const int rows = (int) dv_ids.size();
     if (dv_nw) CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
     if (hw.draft_ids == dv_dev) { // (cW's list: as dv_add)
+        hw.draft_ids = nullptr;
+        CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        hw.draft_ids = dv_dev;
         hw.head_d.N = rows;
-        CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     }
 }
 

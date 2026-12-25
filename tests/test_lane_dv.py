@@ -54,7 +54,7 @@ static void host_wait() {
 }
 static int cudaMemcpy(void * d, const void * s, size_t n, int) { ops += tag(d); host_wait(); memcpy(d, s, n); return 0; }
 static int cudaMemcpyAsync(void * d, const void * s, size_t n, int, int) { ops += tag(d); late.push_back({d, s, n, {}}); return 0; }
-static int fail_at = 0; // (set_cW's call from now on that fails: 0 none)
+static int fail_at = 0; // (the write to cW from now on that fails: 0 none)
 namespace mkl {
 static int set_cW(const void * s, size_t n, size_t off) {
     if (fail_at > 0 && --fail_at == 0) return 1;
@@ -64,6 +64,7 @@ static int set_cW(const void * s, size_t n, size_t off) {
     return 0;
 }
 static int set_cW_async(const void * s, size_t n, size_t off, int, int) {
+    if (fail_at > 0 && --fail_at == 0) return 1;
     ops += 'c';
     late.push_back({reinterpret_cast<char *>(&cWdev) + off, s, n, {}});
     return 0;
@@ -147,14 +148,24 @@ EXPORT void mkt_lane_add(int k, const int * t, int n) { host_wait(), I.dv_lane_a
 EXPORT void mkt_rebuild(const int * t, int n) { I.dv_truncate(BASE), I.dv_add(t, (size_t) n); } // (dv_rebuild's calls)
 EXPORT void mkt_set(const int * t, int n) { I.dv_set(std::vector<int>(t, t + n)); }
 EXPORT void mkt_point() { I.dv_point(); }
-EXPORT int mkt_point_failing(int k) { // (its k-th copy fails; 1: it threw)
+template <class F> static int failing(int k, F f) { // (f's k-th write to cW fails; 1: it threw)
     fail_at = k;
     try {
-        I.dv_point();
+        f();
     } catch (const std::runtime_error &) {
         return 1;
     }
     return fail_at = 0;
+}
+EXPORT int mkt_point_failing(int k) { return failing(k, [] { I.dv_point(); }); }
+// what 0: dv_add, 1: dv_set of t (its second count: dv_truncate's comes first), 2: dv_truncate to n ids; the count's copy to cW fails
+EXPORT int mkt_count_failing(int what, const int * t, int n) {
+    host_wait();
+    return failing(what == 1 ? 2 : 1, [&] {
+        if (what == 0) I.dv_add(t, (size_t) n);
+        else if (what == 1) I.dv_set(std::vector<int>(t, t + n));
+        else I.dv_truncate((size_t) n);
+    });
 }
 EXPORT void mkt_trunc(int n) { I.dv_truncate((size_t) n); }
 EXPORT void mkt_back(int n, int last) { I.dv_back((size_t) n, last); }
@@ -310,6 +321,18 @@ class LaneDraftVocab(unittest.TestCase):
                     self.L.mkt_live(live)
                     self.L.mkt_point()
                     self.assertEqual((self.check(), self.L.mkt_cw_n()), (live + 1, n), f"copy {k}")
+        self.run_both(f)
+
+    def test_a_failed_copy_of_a_changed_list_s_count_is_made_again(self):
+        def f(pinned):
+            for what, t, n, want in ((0, (202, 203), 2, [200, 201, 202, 203]), (2, (), 10, []),
+                                     (1, (*self.BASE, 300, 301), 12, [300, 301])):
+                self.L.mkt_setup(pinned)
+                self.add(200, 201)
+                self.assertEqual(self.L.mkt_count_failing(what, ints(*t)[0], n), 1)
+                self.L.mkt_launch()
+                self.assertEqual(self.lst(-1), self.BASE + want)
+                self.assertEqual((self.check(), self.L.mkt_cw_n(), self.L.mkt_bad()), (0, 10 + len(want), 0), f"case {what}")
         self.run_both(f)
 
     def test_each_slot_its_own_list(self):
