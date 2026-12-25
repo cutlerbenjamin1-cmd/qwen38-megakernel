@@ -69,15 +69,22 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// an environment value without the blanks around it (a Windows `set X=1 ` keeps the blank), empty when unset (NULL)
+std::string env_word(const char * v) {
+    const std::string s = v ? v : "";
+    const size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+}
+
 // MK_IMAGE_MAX_PIXELS: the largest image (width x height) mkv_image_load decodes. Larger ones are refused from the
 // file's header, before any pixel is decoded: a PNG of a few hundred KB can declare 20000 x 20000 pixels, whose
 // decode allocates ~2.4 GB. 100 megapixels covers phone cameras; the encoder resizes to at most 4096 tokens (~4 MP).
 long long max_pixels_env() {
-    const char * s = getenv("MK_IMAGE_MAX_PIXELS");
-    if (!s || !*s) return MKV_MAX_PIXELS_DEFAULT;
+    const std::string s = env_word(getenv("MK_IMAGE_MAX_PIXELS"));
+    if (s.empty()) return MKV_MAX_PIXELS_DEFAULT;
     char * end = nullptr;
-    const long long v = strtoll(s, &end, 10);
-    if (*end || v <= 0) throw std::runtime_error(std::string("MK_IMAGE_MAX_PIXELS: expected a positive number, not ") + s);
+    const long long v = strtoll(s.c_str(), &end, 10);
+    if (*end || v <= 0) throw std::runtime_error("MK_IMAGE_MAX_PIXELS: expected a positive number, not " + s);
     return v;
 }
 
@@ -156,10 +163,10 @@ std::string decode_limit_error(const unsigned char * data, size_t len) {
 // MK_IMAGE_ALPHA: what shows through the transparent areas of a PNG or GIF: white (default, on_background), or drop: the
 // colour the file has under them, mostly black (llama-server's pixels)
 bool alpha_env() {
-    const char * s = getenv("MK_IMAGE_ALPHA");
-    if (!s || !*s || strcmp(s, "white") == 0) return true;
-    if (strcmp(s, "drop") == 0) return false;
-    throw std::runtime_error(std::string("MK_IMAGE_ALPHA: expected white or drop, not ") + s);
+    const std::string s = env_word(getenv("MK_IMAGE_ALPHA"));
+    if (s.empty() || s == "white") return true;
+    if (s == "drop") return false;
+    throw std::runtime_error("MK_IMAGE_ALPHA: expected white or drop, not " + s);
 }
 
 // n RGBA pixels -> RGB in place, over white, as Qwen's own preprocessing (qwen_vl_utils' to_rgb, Pillow's paste: the same

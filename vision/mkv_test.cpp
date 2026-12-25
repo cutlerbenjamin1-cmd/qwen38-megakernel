@@ -482,9 +482,11 @@ int main(int argc, char ** argv) {
         g.insert(g.begin() + 25, gce, gce + sizeof gce);
         check(load(c, g) == on(over(grgb, galpha, 255)), "a GIF with a transparent colour: its rows on white");
         // MK_IMAGE_ALPHA=drop: the colours under the transparent areas
-        set_env("MK_IMAGE_ALPHA", "drop");
+        set_env("MK_IMAGE_ALPHA", "drop ");           // (with the blank a Windows `set` keeps)
+        set_env("MK_IMAGE_MAX_PIXELS", " 100000000 "); // (the server strips it, so this library must take it)
         mkv_ctx * cd = mkv_new(tower.c_str(), "", p);
-        check(cd && load(cd, png_of(w, h, 6, with(dark))) == on(dark), "MK_IMAGE_ALPHA=drop: the rows without the alpha channel");
+        check(cd && load(cd, png_of(w, h, 6, with(dark))) == on(dark), "MK_IMAGE_ALPHA=drop: the rows without the alpha channel (settings with blanks around them)");
+        set_env("MK_IMAGE_MAX_PIXELS", "");
         mkv_free(cd);
         set_env("MK_IMAGE_ALPHA", "blue");
         cd = mkv_new(tower.c_str(), "", p);
