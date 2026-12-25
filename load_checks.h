@@ -1,7 +1,8 @@
 // The model load's checks of what a file declares that are not tensor shapes (gguf.h's File::get / shape_is): the
-// vocabulary's size, an f32 key, an f32 vector's count, a draft vocabulary file, F32 alpha / beta rows that are bf16. CPU
-// only, so tests/gguf_fuzz.cpp runs them on crafted files (tests/test_ab_bf16.py: the alpha / beta rows); loader.cu calls
-// them with the compiled sizes.
+// vocabulary's size, an f32 key, an f32 vector's count, a draft vocabulary file, F32 alpha / beta rows that are bf16; and
+// the context a refusal advises (ctx_hint). CPU only, so tests/gguf_fuzz.cpp runs them on crafted files
+// (tests/test_ab_bf16.py: the alpha / beta rows; tests/test_vram_fit.py: the advice); loader.cu calls them with the
+// compiled sizes.
 #pragma once
 
 #include "gguf.h"
@@ -65,6 +66,21 @@ inline std::vector<int> read_draft_vocab(FILE * f, int vocab, const std::string 
         throw std::runtime_error("draft vocab " + path + ": " + std::to_string(ids.size()) + " token id" + (ids.size() == 1 ? "" : "s") +
                                  ", at least 2 needed");
     return ids;
+}
+
+// The KV cache does not fit: the context that does, for both ways in: -c of the server and the CLI, and the launchers,
+// which take it as their second argument. kv, win: MK_KV and MK_KV_WIN as this load had them; a launcher sets a
+// preset itself only above 176,000 positions, so at a smaller context it must be told the same cache
+inline std::string ctx_hint(long long ctx, const std::string & kv, const std::string & win) {
+    if (ctx < 1024) return "no context fits next to the weights";
+#ifdef _WIN32
+    const std::string launcher = "scripts\\serve.bat";
+#else
+    const std::string launcher = "scripts/serve.sh";
+#endif
+    const std::string n = std::to_string(ctx);
+    return "-c " + n + " fits (with the launcher: " + launcher + " 8080 " + n +
+           (kv.empty() || ctx > 176000 ? "" : ", with MK_KV=" + kv + (win.empty() ? "" : " and MK_KV_WIN=" + win) + " set") + ")";
 }
 
 // F32 ssm_alpha / ssm_beta whose every value is bf16-exact (its low 16 bits 0; Qwen3.8's are): their bf16 halves, the

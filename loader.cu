@@ -1448,7 +1448,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 n4 += hb.kvb[w][s] != 8 || (w == 0 ? hb.kvr[s] : hb.kvrv[s]);
             }
         size_t fit_b = 0; // (the cache's device bytes, rings included, as its fit check counts them)
-        int fit_chunk = 0; // (the prefill chunk the fit check picked, MK_PF_CAP unset: pf_cap_fit; on the KV cache's line)
+        int fit_chunk = 0; // (the prefill chunk when the fit check picked it, MK_PF_CAP unset; on the KV cache's line)
         {
             // the fit check: the cache, its MK_KV_WIN rings and what is allocated after them (the prefill scratch, a device
             // checkpoint, the scoring launches' logits) plus MK_VRAM_MARGIN MiB for what loads later (kernels at the first
@@ -1492,23 +1492,26 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             const long long avail = (long long) fr + (long long) (res > used ? res - used : 0);
             // the chunk without MK_PF_CAP (pf_cap_fit: by what fits beside the cache), then the one pf_init allocates for
             // (exact checkpoints keep the rings when there are any: ck_pool's ring_bytes_ck > 0, which pf_init's cap reads)
-            pf_cap_def = pf_cap_fit(mkenv::opt_int("MK_PF_CAP").has_value(), ctx, kv_win > 0, ex, ring_b > 0,
-                                    [&](int c) { return avail - (long long) (fit_b + post_at(c)) >= margin; });
+            const bool cap_set = mkenv::opt_int("MK_PF_CAP").has_value();
+            pf_cap_def = pf_cap_fit(cap_set, ctx, ex, ring_b > 0, nsm,
+                                    [&](int c, long long more) { return avail - (long long) (fit_b + post_at(c)) >= margin + more; });
             const int chunk = pf_cap_eff(ex && ring_b > 0, (int) rc);
             const size_t scr = pf_scratch_bytes(chunk, ex);
             const size_t post = post_at(chunk);
             const long long left = avail - (long long) (fit_b + post);
-            if (pf_cap_def != 2048) fit_chunk = chunk;
+            if (!cap_set) fit_chunk = chunk;
             if (mk_verbose())
                 fprintf(stderr, "[mk] KV fit: %.1f MiB free (+ %.1f in the pool), the cache %.1f MiB (rings %.1f), after it "
                                 "%.1f (prefill scratch %.1f, chunk %d): %.1f MiB left, margin %.1f (MK_VRAM_MARGIN)\n",
                         fr / MiB, (avail - (long long) fr) / MiB, fit_b / MiB, ring_b / MiB, post / MiB, scr / MiB, chunk, left / MiB,
                         margin / MiB);
             if (left < margin) {
-                // the -c whose cache and RoPE table leave the margin (the table is allocated already, at this -c)
+                // the -c whose cache and RoPE table leave the margin (the table is allocated already, at this -c). Beside this
+                // chunk: MK_PF_CAP's, or the smallest, which pf_cap_fit falls back to at any -c
                 const long long room = avail + (long long) ((size_t) hb.ctx * 32 * sizeof(float2)) - (long long) (ring_b + post + 64) - margin;
                 const long long cf = std::max(0LL, (room > 0 ? room / (long long) row_b : 0) - KV_PAD) / 1024 * 1024;
-                const std::string fits = cf >= 1024 ? "-c " + std::to_string(cf) + " fits" : "no context fits next to the weights";
+                const char * win = getenv("MK_KV_WIN");
+                const std::string fits = mkload::ctx_hint(cf, want_kv ? kv_spec : "", win ? win : "");
                 char msg[1024];
                 snprintf(msg, sizeof msg,
                          "%.0f MiB of device memory are free for the KV cache of %d positions (%.0f MiB) and the prefill scratch "

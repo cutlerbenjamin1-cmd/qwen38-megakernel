@@ -743,19 +743,26 @@ struct MKEngine::Impl {
     int pf_cap_req() const;                   // tokens per prefill chunk as requested (MK_PF_CAP), before pf_init's ring clamp
     int pf_cap_eff(bool ring_ck, int kvrc) const; // after it: what pf_init allocates for (and the fit check counts)
     int pf_cap_def = 2048; // pf_cap_req without MK_PF_CAP: what the KV fit check sets (pf_cap_fit)
-    // pf_cap_def as the KV fit check picks it (fits(c): c tokens' scratch leaves the margin beside the cache): 2048, but
-    // with MK_PF_CAP unset (!set; set, pf_cap_req reads it instead), an MK_KV_WIN window (win), MK_EXACT (ex) and more
-    // than 96k positions (where the launchers give q8_0 1024) 1280 when there are rings and it fits, else 1024 when it
-    // fits, else (rings) 640 when it fits, else 512, so that a cache that fits only beside the smallest scratch still
-    // loads (the check refuses when 512 does not fit either). MK_EXACT runs a ring cache's prefill attention in pieces that
-    // end at multiples of ATT_BUCKET: 1280 = 2 ATT_BUCKET reads a prompt from a bucket's start in whole ones (~2.4% faster
-    // prefill at 258k than 1024), and so does 640, where 512 cuts every bucket in two.
-    // MK_EXACT's rows do not depend on the chunk: no output changes with it
-    template <class Fits> static int pf_cap_fit(bool set, int ctx, bool win, bool ex, bool rings, Fits fits) {
-        if (set || !win || !ex || ctx <= 96000) return 2048;
-        if (rings && fits(1280)) return 1280;
-        if (fits(1024)) return 1024;
-        return rings && fits(640) ? 640 : 512;
+    // pf_cap_def as the KV fit check picks it (set: MK_PF_CAP, which pf_cap_req reads instead). fits(c, more): c tokens'
+    // scratch leaves the margin and `more` bytes beside the cache. The first that fits of 2048, 1024, 768, else 512, so
+    // that a cache that fits only beside the smallest scratch still loads (the check refuses when 512 does not fit either).
+    // 2048 reads a prompt 0.2 to 0.45% faster than 1024 on 82 SMs, 3% on 128, and takes 0.26 GB more: with MK_EXACT, whose
+    // rows do not depend on the chunk, it has to leave another GiB for the programs beside the engine.
+    // A window-ring cache above 96k positions fills the card, and MK_EXACT runs its prefill attention in pieces that end at
+    // multiples of ATT_BUCKET: 1280 = 2 ATT_BUCKET reads a prompt from a bucket's start in whole ones (~2.4% faster
+    // prefill at 258k than 1024), and so does 640, where 512 cuts every bucket in two. On 100 SMs or more 1920 = 3
+    // ATT_BUCKET: at 1280 the weight products' last wave of blocks is half empty there (by a model 5% slower than at 1024)
+    template <class Fits> static int pf_cap_fit(bool set, int ctx, bool ex, bool rings, int nsm, Fits fits) {
+        if (set) return 2048;
+        if (ex && rings && ctx > 96000) {
+            for (const int c : {nsm >= 100 ? 1920 : 1280, 1024, 640})
+                if (fits(c, 0)) return c;
+        } else {
+            if (fits(2048, ex && !rings ? 1ll << 30 : 0)) return 2048;
+            for (const int c : {1024, 768})
+                if (fits(c, 0)) return c;
+        }
+        return 512;
     }
     void pf_kernel_attrs();                   // the prefill GEMMs' attributes (pf_init; before the KV cache too)
     size_t pf_scratch_bytes(int cap, bool ex); // the device bytes pf_init's scratch takes (the KV fit check)

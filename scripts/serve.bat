@@ -22,9 +22,9 @@ REM   MK_EXACT_REUSE=0    turn exact reuse off (see scripts/serve.sh)
 REM   MK_SIDE_MAX         side requests up to this many prompt tokens (default 8192; 0 = off; see scripts/serve.sh)
 REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB; 0 = off; see scripts/serve.sh)
 REM   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off; see scripts/serve.sh)
-REM   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024, 512 above 240k with your own MK_KV;
-REM                       with an MK_KV_WIN window and exact reuse the engine's pick instead: 1280 when it fits beside
-REM                       the cache, else 1024, 640 or 512)
+REM   MK_PF_CAP           prefill chunk tokens (default: the engine picks by the memory left beside the cache, see
+REM                       scripts/serve.sh; with MK_EXACT_REUSE=0 1024 above 96k context, 512 above 240k with your own
+REM                       MK_KV)
 REM   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: set MK_KV=K*=6,V*=5 and MK_KV_WIN=2048 (docs/CONFIGURATION.md: the
 REM                       others); above 176k context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
 REM   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
@@ -112,7 +112,7 @@ if not exist "%MK_MODEL%" (
 )
 REM above 176k, q8_0's KV cache does not fit a 24 GB card beside the desktop (~181k beside a 0.65 GB one; the engine
 REM refuses a cache that does not fit). Unless MK_KV is set: preset F, which fits the full 262,144. With your own MK_KV
-REM above 240k: the draft head on lm_head (90 MiB less, the same output) and, unless the engine picks it, a 512 chunk
+REM above 240k: the draft head on lm_head (90 MiB less, the same output)
 set "KVF="
 set "KVS="
 if %CTX% GTR 176000 if not defined MK_KV (
@@ -121,17 +121,11 @@ if %CTX% GTR 176000 if not defined MK_KV (
     set "KVF=1"
     set "KVS= (preset F)"
 )
-REM the prefill chunk above 96k: 1024, unless the engine picks it (an MK_KV_WIN window with exact reuse: 1280 when it
-REM fits beside the cache, else 1024, 640 or 512)
-set "PFA="
-REM (a window: a number above 0, as the engine reads MK_KV_WIN)
-set "KVW="
-if defined MK_KV_WIN for /f "tokens=* delims=0+ " %%A in ("%MK_KV_WIN%") do set "KVW=%%A"
-if defined KVW if "%KVW:~0,1%"=="-" set "KVW="
-if defined MK_KV if defined KVW if not "%MK_EXACT_REUSE%"=="0" set "PFA=1"
-if %CTX% GTR 240000 if not defined KVF if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=512"
 if %CTX% GTR 240000 if not defined KVF if not defined MK_DRAFT_Q4 set "MK_DRAFT_Q4=0"
-if %CTX% GTR 96000 if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=1024"
+REM without exact reuse a prompt's rows depend on the prefill chunk: 1024 above 96k, 512 above 240k with your own MK_KV.
+REM With it the engine picks the chunk by the memory left beside the cache
+if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 240000 if not defined KVF if not defined MK_PF_CAP set "MK_PF_CAP=512"
+if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 96000 if not defined MK_PF_CAP set "MK_PF_CAP=1024"
 set "XR=--exact-reuse"
 set "XS=on"
 if "%MK_EXACT_REUSE%"=="0" (
@@ -148,8 +142,7 @@ if /i not "%MK_MMPROJ%"=="off" if exist "%MK_MMPROJ%" if exist "%HERE%\qwen38vis
 if defined VA if defined MK_IMAGE_MAX_TOKENS set VA=%VA% --image-max-tokens "%MK_IMAGE_MAX_TOKENS%"
 if defined VA if defined MK_VIDEO_FPS set VA=%VA% --video-fps "%MK_VIDEO_FPS%"
 if defined VA if defined MK_VIDEO_MAX_TOKENS set VA=%VA% --video-max-tokens "%MK_VIDEO_MAX_TOKENS%"
-if not defined MK_PF_CAP (set "PFC=2048") else (set "PFC=%MK_PF_CAP%")
-if not defined MK_PF_CAP if defined PFA if %CTX% GTR 96000 set "PFC=1280 if it fits"
+if not defined MK_PF_CAP (set "PFC=by the free memory") else (set "PFC=%MK_PF_CAP%")
 set "CT="
 set "CTS="
 if defined MK_CHAT_TEMPLATE_FILE set CT=--chat-template-file "%MK_CHAT_TEMPLATE_FILE%"

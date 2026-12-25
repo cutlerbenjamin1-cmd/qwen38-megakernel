@@ -55,8 +55,8 @@ GREEDY, SAMPLED_REQ = {"temperature": 0}, {"temperature": 1.0, "top_p": 0.95, "t
 PROMPTS = {"code": "Write a C++ function that parses a GGUF header.",
            "story": "Tell me a short story about a lighthouse keeper."}
 SAMPLED = ["--temp", "1", "--top-p", "0.95", "--top-k", "20", "--seed", "7"]
-# MK_PF_CAP values, multiples of 128: 1024 is the launchers' above 96k, 1280 and 640 are what the engine picks for a window
-# cache; at 640 the checkpoint at a prompt's end is copied straight from the live state
+# MK_PF_CAP values, multiples of 128, that the engine picks from by the free memory (1280 and 640 for a window cache; 512
+# and, on a GPU of 100 SMs or more, 1920 are not run); at 640 the checkpoint at a prompt's end is copied straight from the live state
 CHUNKS = (2048, 1280, 1024, 768, 640)
 SOLO = (100, 0)  # MK_PF_SOLO values: slot prefill chunks of 100 tokens (not a multiple of 32), the whole prompt
 # the server checks' system message: with exact reuse a request resumes at a checkpoint (a 64-token grid and each message
@@ -499,7 +499,7 @@ def chunk_took_effect(name, log, pattern, label, setting, want):
 
 
 def picked_chunk(name, log):
-    """the prefill chunk the engine's log line names (a launcher leaves the choice to the engine for a cache with a window)"""
+    """the prefill chunk the engine's log line names (the launchers leave the choice to the engine)"""
     with open(log, encoding="utf-8", errors="replace") as f:
         got = sorted({int(m.group(1)) for m in re.finditer(PF_CHUNK, f.read(), re.M)})
     if len(got) != 1:
@@ -832,10 +832,7 @@ class Check:
 
     def deep(self):
         for preset in self.a.presets:
-            # (scripts/serve.sh above 96k: chunks of 1024 for q8_0; a cache with a window runs the chunk the engine picks)
-            env_all = {"MK_PF_CAP": "1024"} if preset == "q8" else {}
-            env = {**PRESETS[preset], **env_all}
-            with Server(self, f"deep_{preset}_warm", env=env, ctx=120000) as s:
+            with Server(self, f"deep_{preset}_warm", env=PRESETS[preset], ctx=120000) as s:
                 big, tokens = s.fit(self.a.deep_tokens)
                 first = [SYS, user(big)]
                 r1, _ = s.chat(first, GREEDY)
@@ -850,7 +847,7 @@ class Check:
                 chunk = picked_chunk(s.name, s.log)
             print(f"     (deep {preset}: ~{tokens} tokens, prefill chunk {chunk})", flush=True)
             self.rec[self.tag(preset, "deep/first turn")] = r1
-            with Server(self, f"deep_{preset}_d0", ["-d", "0"], env=env, ctx=120000) as s:
+            with Server(self, f"deep_{preset}_d0", ["-d", "0"], env=PRESETS[preset], ctx=120000) as s:
                 r0, _ = s.chat(first, GREEDY)
             label = "" if preset == "q8" else f" {preset}"
             what = f"deep{label}: the first turn's greedy reply without drafts equals the drafted one"
@@ -859,7 +856,7 @@ class Check:
             else:
                 self.verdict(False, what, "the warm server's first reply made no drafts (no MTP layer in the model, or "
                                           "--depths 0), so both sides ran plain decoding")
-            self.against_fresh("deep", preset, cases, warm, cached, env_all, 120000, tokens // 2)
+            self.against_fresh("deep", preset, cases, warm, cached, None, 120000, tokens // 2)
 
     def full(self):
         if "F" not in self.a.presets:

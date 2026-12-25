@@ -21,7 +21,7 @@ print("STUB " + json.dumps({"argv": sys.argv, "env": {k: v for k, v in os.enviro
 
 # serve.bat's lines that set or test what the server gets (the validity checks, the interpreter's PATH search, the
 # banner and the console log left out), as ServeBatTests last ran them on Windows: a change here needs that run again
-BAT_VARS = ("PORT", "CTX", "MK_MODEL", "MK_HOST", "MK_DRAFT", "MK_KV", "MK_KV_WIN", "MK_PF_CAP", "MK_DRAFT_Q4", "KVF", "KVW", "PFA",
+BAT_VARS = ("PORT", "CTX", "MK_MODEL", "MK_HOST", "MK_DRAFT", "MK_KV", "MK_KV_WIN", "MK_PF_CAP", "MK_DRAFT_Q4", "KVF",
             "XR", "MK_EXACT_REUSE", "MK_MMPROJ", "VA", "CT", "SA")
 BAT_BANNER = ("DQ", "KVT", "KVS", "PFC", "XS", "VS", "CTS")
 BAT_CONFIG = [
@@ -39,14 +39,9 @@ BAT_CONFIG = [
     'set "MK_KV=K*=5r,V*=5"',
     'if not defined MK_KV_WIN set "MK_KV_WIN=2048"',
     'set "KVF=1"',
-    'set "PFA="',
-    'set "KVW="',
-    'if defined MK_KV_WIN for /f "tokens=* delims=0+ " %%A in ("%MK_KV_WIN%") do set "KVW=%%A"',
-    'if defined KVW if "%KVW:~0,1%"=="-" set "KVW="',
-    'if defined MK_KV if defined KVW if not "%MK_EXACT_REUSE%"=="0" set "PFA=1"',
-    'if %CTX% GTR 240000 if not defined KVF if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=512"',
     'if %CTX% GTR 240000 if not defined KVF if not defined MK_DRAFT_Q4 set "MK_DRAFT_Q4=0"',
-    'if %CTX% GTR 96000 if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=1024"',
+    'if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 240000 if not defined KVF if not defined MK_PF_CAP set "MK_PF_CAP=512"',
+    'if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 96000 if not defined MK_PF_CAP set "MK_PF_CAP=1024"',
     'set "XR=--exact-reuse"',
     'if "%MK_EXACT_REUSE%"=="0" (',
     'set "XR="',
@@ -126,12 +121,17 @@ class Launcher:
         """the value after flag name in argv, None without it"""
         return argv[argv.index(name) + 1] if name in argv else None
 
-    def check_windows(self):
-        """the launcher leaves the chunk to the engine exactly when the engine opens a window (loader.cu: a number above 0)"""
-        for win, cap in (("2048", None), ("02048", None), ("+640", None), (" 2048 ", None), ("0", "1024"), ("00", "1024"),
-                         ("-1", "1024")):
-            env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN=win)[1]
-            self.assertEqual((env["MK_KV_WIN"], env.get("MK_PF_CAP")), (win, cap))
+    def check_chunk(self, wide):
+        """with exact reuse, where no reply depends on it, the chunk is the engine's (pf_cap_fit: by the memory left beside the
+        cache); without it 1024 above 96k. wide: the launcher's own above 240k with your own MK_KV"""
+        for ctx in ("32768", "96000", "96001", "120000", "176000", "176001", "262144"):
+            for kv in ({}, {"MK_KV": "K*=6,V*=5"}, {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"}):
+                for reuse in ({}, {"MK_EXACT_REUSE": ""}, {"MK_EXACT_REUSE": "1"}):
+                    self.assertNotIn("MK_PF_CAP", self.start("8080", ctx, **kv, **reuse)[1], (ctx, kv, reuse))
+                want = None if int(ctx) <= 96000 else wide if kv and int(ctx) > 240000 else "1024"
+                self.assertEqual(self.start("8080", ctx, MK_EXACT_REUSE="0", **kv)[1].get("MK_PF_CAP"), want, (ctx, kv))
+        for reuse in ("0", "1"):
+            self.assertEqual(self.start("8080", "120000", MK_PF_CAP="768", MK_EXACT_REUSE=reuse)[1]["MK_PF_CAP"], "768")
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "serve.sh: bash (Linux / WSL2 / macOS)")
@@ -149,40 +149,31 @@ class ServeShTests(Launcher, unittest.TestCase):
         argv, env = self.start()
         self.assertEqual(argv, ["-m", str(self.model), "--host", "127.0.0.1", "--port", "8080", "-c", "120000", "--kv", "q8",
                                 "-d", "7", "--exact-reuse"])
-        self.assertEqual(env, {"MK_MODEL": str(self.model), "MK_PYTHON": sys.executable, "MK_PF_CAP": "1024"})
+        self.assertEqual(env, {"MK_MODEL": str(self.model), "MK_PYTHON": sys.executable})
 
-    def test_the_prefill_chunk_by_context(self) -> None:
-        for ctx, cap in (("96000", None), ("96001", "1024"), ("176000", "1024")):
+    def test_the_prefill_chunk(self) -> None:
+        self.check_chunk("1024")
+
+    def test_q8_up_to_176k(self) -> None:
+        for ctx in ("4096", "96001", "176000"):
             argv, env = self.start("8080", ctx)
-            self.assertEqual((self.flags(argv, "-c"), env.get("MK_PF_CAP"), "MK_KV" in env), (ctx, cap, False))
-        self.assertEqual(self.start("8080", "120000", MK_PF_CAP="2048")[1]["MK_PF_CAP"], "2048")
-        self.assertEqual(self.start("8080", "32768", MK_PF_CAP="768")[1]["MK_PF_CAP"], "768")
+            self.assertEqual((self.flags(argv, "-c"), "MK_KV" in env), (ctx, False))
 
     def test_preset_f_above_176k(self) -> None:
-        # (the chunk unset: the engine picks it for a window cache with exact reuse)
         for ctx in ("176001", "262144"):
             argv, env = self.start("8080", ctx)
             self.assertEqual((self.flags(argv, "--kv"), env.get("MK_KV"), env.get("MK_KV_WIN"), env.get("MK_PF_CAP"),
                               "MK_DRAFT_Q4" in env), ("q8", "K*=5r,V*=5", "2048", None, False), ctx)
         env = self.start("8080", "262144", MK_KV_WIN="4096", MK_PF_CAP="2048")[1]
         self.assertEqual((env["MK_KV"], env["MK_KV_WIN"], env["MK_PF_CAP"]), ("K*=5r,V*=5", "4096", "2048"))
-        env = self.start("8080", "262144", MK_EXACT_REUSE="0")[1]  # (no MK_EXACT: the launcher's 1024)
-        self.assertEqual((env["MK_KV"], env.get("MK_PF_CAP")), ("K*=5r,V*=5", "1024"))
 
     def test_your_own_preset(self) -> None:
-        # (passed as set; with a window the engine picks the chunk above 96k, without one the launcher's 1024)
+        # (passed as set)
         argv, env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048")
         self.assertEqual((self.flags(argv, "--kv"), env["MK_KV"], env["MK_KV_WIN"], env.get("MK_PF_CAP"), "MK_DRAFT_Q4" in env),
                          ("q8", "K*=6,V*=5", "2048", None, False))
         env = self.start("8080", "120000", MK_KV="K*=6,V*=5")[1]
-        self.assertEqual((env["MK_KV"], "MK_KV_WIN" in env, env.get("MK_PF_CAP")), ("K*=6,V*=5", False, "1024"))
-        env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN="0")[1]
-        self.assertEqual(env.get("MK_PF_CAP"), "1024")
-        env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_PF_CAP="1024")[1]
-        self.assertEqual(env.get("MK_PF_CAP"), "1024")
-
-    def test_a_window_is_a_number_above_0(self) -> None:
-        self.check_windows()
+        self.assertEqual((env["MK_KV"], "MK_KV_WIN" in env), ("K*=6,V*=5", False))
 
     def test_exact_reuse(self) -> None:
         self.assertNotIn("--exact-reuse", self.start(MK_EXACT_REUSE="0")[0])
@@ -248,16 +239,17 @@ class ServeBatTests(Launcher, unittest.TestCase):
         argv, env = self.start()
         self.assertEqual(argv, ["-m", str(self.model), "--host", "127.0.0.1", "--port", "8080", "-c", "120000", "--kv", "q8",
                                 "-d", "7", "--exact-reuse"])
-        self.assertEqual(env, self.own(MK_PF_CAP="1024"))
+        self.assertEqual(env, self.own())
 
-    def test_the_prefill_chunk_by_context(self) -> None:
-        for ctx, cap in (("96000", None), ("96001", "1024"), ("176000", "1024")):
+    def test_the_prefill_chunk(self) -> None:
+        self.check_chunk("512")
+
+    def test_q8_up_to_176k(self) -> None:
+        for ctx in ("4096", "96001", "176000"):
             argv, env = self.start("8080", ctx)
-            self.assertEqual((self.flags(argv, "-c"), env.get("MK_PF_CAP"), "MK_KV" in env), (ctx, cap, False))
-        self.assertEqual(self.start("8080", "120000", MK_PF_CAP="2048")[1]["MK_PF_CAP"], "2048")
+            self.assertEqual((self.flags(argv, "-c"), env), (ctx, self.own()))
 
     def test_preset_f_above_176k(self) -> None:
-        # (the chunk unset: the engine picks it for a window cache with exact reuse)
         for ctx in ("176001", "240001", "262144"):
             argv, env = self.start("8080", ctx)
             self.assertEqual(self.flags(argv, "--kv"), "q8")
@@ -270,24 +262,19 @@ class ServeBatTests(Launcher, unittest.TestCase):
         self.assertEqual((self.flags(argv, "-c"), env.get("MK_KV")), ("176001", "K*=5r,V*=5"))
 
     def test_your_own_preset_above_240k(self) -> None:
-        # (the draft head on lm_head unless set; without a window a 512-token chunk, with one the engine picks it)
+        # (the draft head on lm_head unless set)
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5")[1]
-        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_PF_CAP="512", MK_DRAFT_Q4="0"))
+        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_DRAFT_Q4="0"))
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048")[1]
         self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_DRAFT_Q4="0"))
-        env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="0")[1]
-        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="0", MK_PF_CAP="512", MK_DRAFT_Q4="0"))
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_EXACT_REUSE="0")[1]
         self.assertEqual((env["MK_PF_CAP"], env["MK_DRAFT_Q4"]), ("512", "0"))
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_PF_CAP="1024", MK_DRAFT_Q4="1")[1]
         self.assertEqual((env["MK_KV_WIN"], env["MK_PF_CAP"], env["MK_DRAFT_Q4"]), ("2048", "1024", "1"))
-        env = self.start("8080", "120000", MK_KV="K*=6,V*=5")[1]  # (240k and below: as set, the usual chunk)
-        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_PF_CAP="1024"))
+        env = self.start("8080", "120000", MK_KV="K*=6,V*=5")[1]  # (240k and below: as set)
+        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5"))
         env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN="2048")[1]
         self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="2048"))
-
-    def test_a_window_is_a_number_above_0(self) -> None:
-        self.check_windows()
 
     def test_a_quote_in_a_compared_setting_is_refused(self) -> None:
         for name in ("MK_KV_WIN", "MK_EXACT_REUSE", "MK_DRAFT_Q4"):
