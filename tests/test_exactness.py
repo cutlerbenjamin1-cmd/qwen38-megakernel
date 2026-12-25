@@ -80,7 +80,9 @@ else:
 '''
 
 # the server's Python: answers /health and chat requests, reporting reused prompt tokens from a server's second request
-# on; STUB_BREAK=warm changes every reply after a server's first, STUB_BREAK=nocache reports no reuse, STUB_BREAK=solo<n>
+# on, except that a server that parks nothing (MK_PARK_MIB=0) or has slots of its own (--agents 2) reuses only the last
+# request's first message (STUB_BREAK=sticky: these reuse as the others do); STUB_BREAK=warm changes every reply after a
+# server's first but those that reuse nothing, STUB_BREAK=nocache reports no reuse, STUB_BREAK=solo<n>
 # changes the replies of a server started with MK_PF_SOLO=n, STUB_BREAK=nolog logs no park or side request; /v1/messages
 # and /v1/responses answer with thinking (STUB_BREAK=nothink: without); a request with an image to a server started
 # without --mmproj is refused; with --agents and -v the slot prefill chunk line (STUB_BREAK=slotchunk: 0 whatever
@@ -92,7 +94,7 @@ STUB_SERVER = STUB_ENV + r'''
 import contextlib, hashlib, json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port = int(sys.argv[sys.argv.index("--port") + 1])
-served = [0]
+served, last = [0], [None]
 AG2 = "--agents" in sys.argv and sys.argv[sys.argv.index("--agents") + 1] == "2"
 inflight, lock, serial = [0], threading.Lock(), threading.Lock()
 if os.environ.get("MK_KV_WIN") and os.environ.get("STUB_BREAK") != "nowindow":
@@ -133,17 +135,22 @@ class H(BaseHTTPRequestHandler):
                     beside = inflight[0] > 1
                     inflight[0] -= 1
         served[0] += 1
+        d = json.loads(body)
+        opening = d.get("system") or d.get("instructions") or (d.get("messages") or d.get("input"))[0]["content"]
+        forgets = (AG2 or os.environ.get("MK_PARK_MIB") == "0") and os.environ.get("STUB_BREAK") != "sticky"
+        fresh = served[0] == 1 or forgets and opening != last[0]
+        last[0] = opening
         if served[0] > 1 and os.environ.get("STUB_BREAK") != "nolog":
             print("#2 parked the cached conversation\n#2 side request done", flush=True)
         if drafts != "0" and not os.environ.get("STUB_NO_DRAFTS"):
             print("#1 reply: 7 tok in 0.1 s | 2.33 tok/cycle, 50% of 1,024 drafts accepted | finish stop", flush=True)
-        key = os.environ.get("STUB_SALT", "") + os.environ.get("MK_KV", "") + json.dumps(json.loads(body), sort_keys=True)
+        key = os.environ.get("STUB_SALT", "") + os.environ.get("MK_KV", "") + json.dumps(d, sort_keys=True)
         text = hashlib.sha256(key.encode()).hexdigest()[:24]
-        if os.environ.get("STUB_BREAK") == "warm" and served[0] > 1: text += "!"
+        if os.environ.get("STUB_BREAK") == "warm" and not fresh: text += "!"
         if os.environ.get("STUB_BREAK") == "solo" + os.environ.get("MK_PF_SOLO", "-"): text += "?"
         if os.environ.get("STUB_BREAK") == "beside" and beside: text += "~"
         if os.environ.get("STUB_BREAK") == "srvd0" and drafts == "0": text += "0"
-        cached = 0 if served[0] == 1 or os.environ.get("STUB_BREAK") == "nocache" else 2000
+        cached = 0 if fresh or os.environ.get("STUB_BREAK") == "nocache" else 2000
         think = [] if os.environ.get("STUB_BREAK") == "nothink" else ["t" + text]
         if b"image_url" in body and "--mmproj" not in sys.argv:
             self.send_response(400)
@@ -275,6 +282,25 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(out.count("FAIL server, "), 3, out)
         self.assertIn("the warm server reused nothing (usage.prompt_tokens_details.cached_tokens 0, needed 1), so warm == fresh proves nothing", out)
 
+    def test_one_reference_server_per_cache_answers_for_every_check(self) -> None:
+        log = os.path.join(self.tmp.name, "starts.log")
+        rc, out = self.run_script("starts", "--legs", "server,park,resume,thinking", "--presets", "q8,D", STUB_ENV_LOG=log)
+        self.assertEqual(rc, 0, out)
+        with open(log, encoding="utf-8") as f:
+            runs = [set(ln.split()) for ln in f]
+        # (per cache: the warm servers of server, park, its side request and resume, and the reference; thinking's on q8_0)
+        self.assertEqual(len(runs), 11, out)
+        self.assertEqual(sum("MK_PARK_MIB=0" in r for r in runs), 2, out)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, "starts", "reference_q8_server_park_resume_thinking.log")))
+
+    def test_a_reference_server_that_reused_a_prompt_fails(self) -> None:
+        rc, out = self.run_script("sticky", "--legs", "server", "--presets", "q8", STUB_BREAK="sticky")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL reference_q8_server: the reference server reused 2000 prompt tokens, so its reply is not a fresh server's", out)
+        rc, out = self.run_script("sticky2", "--legs", "agents2", "--presets", "q8", STUB_BREAK="sticky")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL agents2_alone: the reference server reused 2000 prompt tokens", out)
+
     def test_a_preset_depth_that_changes_the_ids_fails(self) -> None:
         rc, out = self.run_script("presetd", "--legs", "depth", STUB_BREAK="K*=5r,V*=5/d7")
         self.assertEqual(rc, 1, out)
@@ -324,7 +350,7 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(self.run_script("env_clean", *legs)[0], 0)
         log = os.path.join(self.tmp.name, "env_left.log")
         shell = {"MK_EXACT": "0", "MK_PF_CAP": "512", "MK_PF_SOLO": "64", "MK_AGENTS": "2", "MK_NO_MTP": "1",
-                 "MK_CHAT_TEMPLATE_KWARGS": '{"enable_thinking":false}', "MK_SIDE_MAX": "0", "MK_LOOKUP": "1",
+                 "MK_CHAT_TEMPLATE_KWARGS": '{"enable_thinking":false}', "MK_SIDE_MAX": "4096", "MK_LOOKUP": "1",
                  "MK_FAULT": "cuda:1", "MK_STORE_LIVE": "1", "MK_TIMEOUT_S": "900"}
         rc, out = self.run_script("env_left", *legs, STUB_ENV_LOG=log, **shell)
         self.assertEqual(rc, 0, out)

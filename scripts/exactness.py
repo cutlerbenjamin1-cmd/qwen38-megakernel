@@ -78,6 +78,7 @@ U3 = "Which lighthouse is the oldest still in use?"
 U4 = "How did a keeper trim a lamp?"
 U5 = "Write two lines of verse about fog."
 TITLE = "Give a three-word title for a talk on lighthouses."
+FORGET = [{"role": "user", "content": "Say hello."}]  # differs from every check's prompt in its first tokens: Check.fresh_reply
 THINK_FIRST = 2048  # the thinking check's first turn: max tokens, enough for the thinking to end and the reply to start
 IMG_ASK = "Describe this picture in one line."
 IMG_EDIT = "Name the colours in this picture, one per line."
@@ -116,9 +117,12 @@ Checks the exactness claims of README.md ("Exact output") on this build:
           server's (q8_0; without a vision projector or library: SKIP)
 mtp and policy also run on the presets past their window (mtp: each, the depth check's prompt; policy: F, the long
 check's).
+The fresh server of server, park, resume, deep, full, thinking and image is a reference server, one per cache, context and
+options, which answers their requests after the last check. It parks nothing, and an unrelated request before each of them
+makes the engine start over: a request that reused any prompt token there is a FAIL.
 Every result goes to <out>/exactness.json. --compare DIR then checks that another build's results (Windows against Linux,
 or the previous release) are identical. Needs the GPU to itself. --presets narrows the caches, --legs the checks; deep and
-full take most of the time, each fresh server reading the whole prompt again."""
+full take most of the time: the reference server reads the whole prompt again for each request."""
 
 
 class LegFailed(Exception):
@@ -263,6 +267,7 @@ class Server:
         self.chk, self.name, self.args, self.env, self.ctx = chk, name, list(args), env or {}, ctx
         self.url = f"http://127.0.0.1:{chk.a.port}"
         self.log = chk.path(name, "log")
+        self.asked = False  # (a request went through Check.fresh_reply)
 
     def __enter__(self):
         a = self.chk.a
@@ -497,6 +502,7 @@ class Check:
         self.a = a
         self.out = os.path.abspath(a.out)
         self.rec = {}
+        self.queued = {}  # against_fresh's cases by the reference server they need
         self.passed = self.failed = 0
         os.makedirs(self.out, exist_ok=True)
 
@@ -713,19 +719,41 @@ class Check:
                       {f"chunk {c}": self.rec[self.tag(preset, f"chunks/{c}/ids")] for c in CHUNKS})
 
     def against_fresh(self, leg, preset, cases, warm, cached, env=None, ctx=32768, min_cached=1, args=(), ask=None):
-        """each case's warm reply against the same request on a server of its own (args: more server options; ask: the
-        request, Server.chat by default)"""
-        label = "" if preset == "q8" else f" {preset}"
-        for k, (m, o) in cases.items():
-            with Server(self, f"{leg}_{preset}_fresh_" + k.replace(" ", "_"), args, env={**PRESETS[preset], **(env or {})}, ctx=ctx) as s:
-                fresh, _ = (ask or Server.chat)(s, m, o)
-            self.rec[self.tag(preset, f"{leg}/{k}")] = fresh
-            what = f"{leg}{label}, {k}: the warm server's reply (exact reuse) equals a fresh server's"
-            if not cached[k] or cached[k] < min_cached:  # (nothing reused: the same reply would prove nothing)
-                self.verdict(False, what, f"the warm server reused nothing (usage.prompt_tokens_details.cached_tokens "
-                                          f"{cached[k]!r}, needed {min_cached}), so warm == fresh proves nothing")
-            else:
-                self.verdict(fresh == warm[k], what, f"warm:  {warm[k]!r}\nfresh: {fresh!r}")
+        """each case's warm reply against the same request on a fresh server (args: more server options; ask: the request,
+        Server.chat by default): queued for references(), since the GPU holds one server at a time"""
+        key = (preset, ctx, tuple(args), tuple(sorted((env or {}).items())))
+        self.queued.setdefault(key, []).extend((leg, k, m, o, ask or Server.chat, warm[k], cached[k], min_cached)
+                                               for k, (m, o) in cases.items())
+
+    def fresh_reply(self, s, ask, messages, opts):
+        """the reply of a server that reuses nothing: FORGET replaces the conversation it holds (MK_PARK_MIB and MK_SIDE_MAX 0,
+        so none is kept beside it), no checkpoint precedes the first difference, and the engine resets"""
+        if s.asked:
+            s.chat(FORGET, {**GREEDY, "max_tokens": 1})
+        s.asked = True
+        reply, reused = ask(s, messages, opts)
+        if reused:
+            raise LegFailed(f"{s.name}: the reference server reused {reused} prompt tokens, so its reply is not a fresh server's", tail(s.log))
+        return reply
+
+    def references(self):
+        """against_fresh's cases: their requests to one reference server per cache, context, options and environment"""
+        for (preset, ctx, args, env), cases in self.queued.items():
+            label = "" if preset == "q8" else f" {preset}"
+            name = f"reference_{preset}_" + "_".join(dict.fromkeys(c[0] for c in cases))
+            try:
+                with Server(self, name, args, env={**PRESETS[preset], **dict(env), "MK_PARK_MIB": "0", "MK_SIDE_MAX": "0"}, ctx=ctx) as s:
+                    for leg, k, m, o, ask, warm, cached, min_cached in cases:
+                        fresh = self.rec[self.tag(preset, f"{leg}/{k}")] = self.fresh_reply(s, ask, m, o)
+                        what = f"{leg}{label}, {k}: the warm server's reply (exact reuse) equals a fresh server's"
+                        if not cached or cached < min_cached:  # (nothing reused: the same reply would prove nothing)
+                            self.verdict(False, what, f"the warm server reused nothing (usage.prompt_tokens_details.cached_tokens "
+                                                      f"{cached!r}, needed {min_cached}), so warm == fresh proves nothing")
+                        else:
+                            self.verdict(fresh == warm, what, f"warm:  {warm!r}\nfresh: {fresh!r}")
+            except LegFailed as e:
+                self.verdict(False, e.what, e.detail)
+        self.queued = {}
 
     def turn_cases(self, hist):
         return {"follow-up": (hist + [user(U2)], GREEDY), "edit": (hist + [user(U2_EDIT)], GREEDY),
@@ -857,10 +885,8 @@ class Check:
             label, pre = ("", "") if preset == "q8" else (f" {preset}", f"{preset}_")
             with Server(self, f"agents2_{pre}both", ["--agents", "2"], PRESETS[preset]) as s:
                 beside, most = s.at_once(cases)
-            alone = {}
-            for k, (m, o) in cases.items():
-                with Server(self, f"agents2_{pre}alone_" + k.replace(" ", "_"), ["--agents", "2"], PRESETS[preset]) as s:
-                    alone[k], _ = s.chat(m, o)
+            with Server(self, f"agents2_{pre}alone", ["--agents", "2"], PRESETS[preset]) as s:
+                alone = {k: self.fresh_reply(s, Server.chat, m, o) for k, (m, o) in cases.items()}
             for k in cases:
                 self.rec[self.tag(preset, f"agents2/{k}")] = beside[k]
                 what = f"agents2{label}, {k}: the greedy reply beside another request (--agents 2) equals the reply alone"
@@ -1053,6 +1079,9 @@ def main():
             getattr(chk, leg)()
         except LegFailed as e:
             chk.verdict(False, e.what, e.detail)
+    if chk.queued:
+        print(f"== references ({time.monotonic() - t0:.0f} s)", flush=True)
+        chk.references()
     meta = chk.save()
     if a.compare:
         chk.compare(meta, a.compare)

@@ -330,11 +330,12 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   it gets alone. With thinking on, a warm server's follow-up over `/v1/messages` and
   over `/v1/responses` equal to a fresh server's; with a vision projector (`--mmproj`, found as `scripts/serve.sh` finds
   it; without one the check is a SKIP), an image turn's follow-up, an edit right after the image and the turn with
-  another image equal to a fresh server's. Each per-cache check runs on q8_0 and on presets D and F (`--presets`; E by
-  hand), past their 8-bit window, and so do the MTP-layer check, the draft policies and both `--agents` checks (the last
-  three on F). A check whose runs drafted nothing, reused nothing, stopped short of 1,000 tokens, never parked or never
-  thought fails: it would prove nothing. It needs the GPU to itself (about 65 minutes on an RTX 3090;
-  `--legs` narrows it), prints PASS / FAIL per check, exits 1 on a failure and writes every result to
+  another image equal to a fresh server's. That fresh server is one reference server per cache and context, made to start
+  over before each request: one that reused a prompt token fails. Each per-cache check runs on q8_0 and on presets D and
+  F (`--presets`; E by hand), past their 8-bit window, and so do the MTP-layer check, the draft policies and both
+  `--agents` checks (the last three on F). A check whose runs drafted nothing, reused nothing, stopped short of 1,000
+  tokens, never parked or never thought fails: it would prove nothing. It needs the GPU to itself (about 65 minutes on
+  an RTX 3090; `--legs` narrows it), prints PASS / FAIL per check, exits 1 on a failure and writes every result to
   `exactness-out/exactness.json`. A shell's `MK_*` settings that change results (`MK_EXACT`, `MK_PF_CAP`, `MK_POLICY`,
   ...: [the script's row](CONFIGURATION.md#tools-and-benchmarks)) reach no run; it names the ones it left out.
 - **Accuracy against llama.cpp:** `tools/llama_ref` writes a reference file, and
