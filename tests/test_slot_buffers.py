@@ -150,7 +150,7 @@ EXPORT void mkt_slot(int k, int n, int ctx, int nda, int nd, int first, int pend
     l.seq.assign((size_t) n + (pend ? 0 : 1), 3);
     l.pend.assign((size_t) pend, 4);
 }
-EXPORT void mkt_rows(int ldeal, int lwide, float lwmin) { I.pol.ldeal = ldeal, I.pol.lwide = lwide, I.pol.lwmin = lwmin; }
+EXPORT void mkt_rows(int lwide) { I.pol.lwide = lwide; }
 EXPORT void mkt_live(int k) { k < 0 ? I.lane_out_nothrow() : I.lane_in(k); }
 // every slot's state, wherever it is now
 EXPORT const char * mkt_state() {
@@ -249,9 +249,8 @@ def solo_rows(maxd, tier, s):
     return 5 if t > 5 and cap(s["n"], MAXT) < MAXT else t
 
 
-def tokens(maxd, wide, tier, slots, listed, deal=0, deep=0, least=1.0):
-    """{slot: the most tokens it can emit} of a step of the listed slots (none with prompt tokens queued). deal, deep, least:
-    the policy's ldeal, lwide, lwmin"""
+def tokens(maxd, wide, tier, slots, listed, deep=0):
+    """{slot: the most tokens it can emit} of a step of the listed slots (none with prompt tokens queued). deep: the policy's lwide"""
     out = {k: 1 for k in listed if slots[k]["first"] >= 0}
     dec = [k for k in listed if slots[k]["first"] < 0]
     go = [k for k in dec if slots[k]["n"] + maxd + 2 < slots[k]["ctx"]]
@@ -270,9 +269,9 @@ def tokens(maxd, wide, tier, slots, listed, deal=0, deep=0, least=1.0):
         rows = {k: fit(k, share) for k in go}
         if nl == 2 and wide and deep:
             big = {k: fit(k, MAXT) for k in go}
-            if deep == 2 or sum(3 * chance(k, 3) ** 2 for k in go if big[k] > 4) >= least:
+            if sum(3 * chance(k, 3) ** 2 for k in go if big[k] > 4) >= 1:
                 rows = big
-        elif nl > 2 and wide and deal:  # (the drafts by falling chance, as many as the pass has rows left)
+        elif nl > 2 and wide:  # (the drafts by falling chance, as many as the pass has rows left)
             drafts = sorted((-chance(k, d), d, -i) for i, k in enumerate(go) for d in range(1, fit(k, 5)))
             rows = {k: 1 for k in go}
             for _, d, i in drafts[:rmax - len(go)]:
@@ -301,13 +300,12 @@ class SlotBuffers(unittest.TestCase):
             cls.addClassCleanup(unload, L)
             L.mkt_state.restype = L.mkt_msg.restype = ctypes.c_char_p
             L.mkt_open.argtypes = [ctypes.c_int] * 3 + [ctypes.c_float]
-            L.mkt_rows.argtypes = [ctypes.c_int] * 2 + [ctypes.c_float]
             L.mkt_slot.argtypes = [ctypes.c_int] * 7 + [ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
 
-    def setup(self, maxd, slots, live=-1, wide=1, exact=0, tier=3.0, deal=0, deep=0, least=1.0):
+    def setup(self, maxd, slots, live=-1, wide=1, exact=0, tier=3.0, deep=0):
         self.L, self.maxd = self.libs[maxd], maxd
         self.L.mkt_open(len(slots), wide, exact, tier)
-        self.L.mkt_rows(deal, deep, least)
+        self.L.mkt_rows(deep)
         for k, s in enumerate(slots):
             self.L.mkt_slot(k, s["n"], s["ctx"], s["nda"], s["nd"], s["first"], s["pend"], s["temp"], s["dsmp"],
                             (ctypes.c_float * maxd)(*s["dconf"][:maxd]))
@@ -358,22 +356,19 @@ class SlotBuffers(unittest.TestCase):
 
     def test_four_slots_with_the_rows_dealt(self):
         sure, half = self.slot(nda=4), self.slot(nda=4, dconf=[1.0, 0.5, 0.5] + [1.0] * 13)
-        self.check(8, [sure] * 4, [0, 1, 2, 3], [4, 4, 4, 4], deal=1)  # (12 of 16 equal ones)
-        self.check(8, [half, sure, half, sure], [0, 1, 2, 3], [3, 5, 3, 5], deal=1)
-        self.check(8, [half, sure, half, sure], [0, 1, 2, 3], [4, 4, 4, 4])
-        self.check(8, [half, sure, half, sure], [0, 1, 2, 3], [2] * 4, wide=0, deal=1)
+        self.check(8, [sure] * 4, [0, 1, 2, 3], [4, 4, 4, 4])  # (12 of 16 equal ones)
+        self.check(8, [half, sure, half, sure], [0, 1, 2, 3], [3, 5, 3, 5])
+        self.check(8, [half, sure, half, sure], [0, 1, 2, 3], [2] * 4, wide=0)
         few = self.slot(nda=1)
-        self.check(8, [sure, few, few, sure], [0, 1, 2, 3], [5, 2, 2, 5], deal=1)
-        self.check(8, [sure] * 4, [0, 1, 2], [5, 5, 5], deal=1)  # (three slots have rows for all of them)
-        self.check(8, [sure] * 4, [0, 1], [4, 4], deal=1)
+        self.check(8, [sure, few, few, sure], [0, 1, 2, 3], [5, 2, 2, 5])
+        self.check(8, [sure] * 4, [0, 1, 2], [5, 5, 5])  # (three slots have rows for all of them)
+        self.check(8, [sure] * 4, [0, 1], [4, 4])
 
     def test_two_slots_that_take_the_wide_pass(self):
         sure, half = self.slot(nda=7), self.slot(nda=7, dconf=[0.5] * 16)
         self.check(8, [sure, sure], [0, 1], [8, 8], deep=1)
         self.check(8, [half, half], [0, 1], [4, 4], deep=1)
-        self.check(8, [half, half], [0, 1], [8, 8], deep=2)
         self.check(8, [half, sure], [0, 1], [8, 8], deep=1)  # (one of them pays for it)
-        self.check(8, [half, sure], [0, 1], [4, 4], deep=1, least=3.5)
         self.check(8, [half, self.slot(nda=3)], [0, 1], [4, 4], deep=1)  # (the sure one has no more drafts)
         self.check(8, [sure, sure], [0, 1], [4, 4], deep=1, wide=0)
         self.check(8, [sure] * 4, [0, 1, 2], [5, 5, 5], deep=1)
@@ -382,18 +377,18 @@ class SlotBuffers(unittest.TestCase):
         """a draft's row may hang on its own confidence (it knows the drafts before it) and on the other slots', not on one behind it:
         that one knows the draft's token"""
         rng = random.Random(3)
-        for deal, deep, n in ((1, 0, 4), (0, 1, 2)):
+        for deep, n in ((0, 4), (1, 2)):
             for _ in range(1500):
                 slots = [self.slot(n=rng.randint(0, 119), nda=rng.randint(0, 7), dconf=[rng.random() for _ in range(16)]) for _ in range(n)]
                 k, d = rng.randrange(n), rng.randint(1, 7)
 
                 def rows():
-                    self.setup(8, slots, deal=deal, deep=deep, least=0.7)
+                    self.setup(8, slots, deep=deep)
                     return self.step(list(range(n)))[0][k]
                 a = rows()
                 slots[k]["dconf"][d:] = [rng.random() for _ in range(16 - d)]  # (draft d + 1 and later: another token at d)
                 b = rows()
-                self.assertEqual(min(a, d + 1), min(b, d + 1), (deal, deep, slots, k, d))
+                self.assertEqual(min(a, d + 1), min(b, d + 1), (deep, slots, k, d))
 
     def random_slot(self, rng, maxd):
         nd = rng.randint(0, maxd - 1)
@@ -408,8 +403,8 @@ class SlotBuffers(unittest.TestCase):
                 slots = [self.random_slot(rng, maxd) for _ in range(4)]
                 listed = rng.sample(range(4), rng.randint(1, 4))
                 kw = dict(live=rng.randint(-1, 3), wide=rng.randint(0, 1), tier=rng.choice((0.0, 0.5, 3.0)))
-                rule = dict(deal=rng.randint(0, 1), deep=rng.randint(0, 2), least=rng.choice((0.5, 1.0, 3.5)))
-                self.check(maxd, slots, listed, tokens(maxd, kw["wide"], kw["tier"], slots, listed, **rule), **kw, **rule)
+                deep = rng.randint(0, 1)
+                self.check(maxd, slots, listed, tokens(maxd, kw["wide"], kw["tier"], slots, listed, deep), deep=deep, **kw)
 
     def test_random_mixed_steps(self):
         # (a chunk of slot p's prompt first. Listed too, p emits its first token when the chunk ends the prompt; MK_EXACT's

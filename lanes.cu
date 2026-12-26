@@ -805,7 +805,7 @@ Bufs MKEngine::Impl::rows_view(const Bufs & b, int r0) {
 
 void MKEngine::Impl::lanes_gates(Launch & L, int nl, int top) const {
     const bool deep = nl == 2 && top >= MAXT / 2; // (lwide)
-    const bool on = deep || (nl > 2 && nl >= pol.lgate && !(pol.ldeal && nl * lanes_tcap(nl) > RMAX));
+    const bool on = deep || (nl > 3 && !par_wide);
     for (int k = 0; k < MAXD - 1; k++) {
         L.gate_drop[k] = on ? pol.gate_drop[k] : 0.f;
         L.gate_stop[k] = on ? pol.gate_stop[k] : 0.f;
@@ -825,7 +825,7 @@ int MKEngine::Impl::lanes_tcap(int nl) const {
     // one MAXT-row pass (3 drafts each), or deeper drafts in the wide one (lwide). More than the pass holds: lanes_T deals
     const int rmax = par_wide ? RMAX : MAXT;
     if (nl == 2) return par_wide && pol.lwide ? MAXT : MAXT / 2;
-    return rmax / nl >= MAXT ? MAXT : par_wide && pol.ldeal ? 5 : std::min(5, rmax / nl);
+    return rmax / nl >= MAXT ? MAXT : par_wide ? 5 : std::min(5, rmax / nl);
 }
 
 std::vector<int> MKEngine::Impl::lanes_T(const std::vector<int> & ks) const {
@@ -849,7 +849,7 @@ std::vector<int> MKEngine::Impl::lanes_T(const std::vector<int> & ks) const {
         rows += lane_slot(T[i]);
         if (T[i] > MAXT / 2) gain += 3.f * chance(i, 3) * chance(i, 3);
     }
-    if (nl == 2 && pol.lwide == 1 && gain < pol.lwmin)
+    if (nl == 2 && gain < Policy::LWIDE_MIN)
         for (int i = 0; i < nl; i++)
             if (T[i] > MAXT / 2) T[i] = at(i, MAXT / 2);
     if (nl > 2)
@@ -935,7 +935,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     lanes_gates(L, nl, top);
     L.gate_chain = pol.gate_chain;
     // (lanes_T's rule for the next launch, on the device once three drafts are made: those behind them would be made for nothing)
-    L.wide_min = nl == 2 && top >= MAXT / 2 && pol.lwide == 1 && L.gate_chain == 1 ? pol.lwmin : 0.f;
+    L.wide_min = nl == 2 && top >= MAXT / 2 && L.gate_chain == 1 ? Policy::LWIDE_MIN : 0.f;
     L.spec_smp = 0;
     for (int i = 0; i < L.nl; i++) L.spec_smp |= L.ln[i].spec_smp;
     L.blk = L.spec_smp && pol.blk && L.nl >= pol.lblk;

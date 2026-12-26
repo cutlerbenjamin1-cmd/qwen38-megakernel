@@ -1247,7 +1247,7 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // blk=0|1, bstop=F, reuse=0|1 (block verification of sampled drafts, its one gate, its rejected rows, Impl::Policy);
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
-// parallel slots: lgate=3|4|5, ldeal=0|1, lwide=0|1|2, lwmin=F, lblk=2|3|4|5, see Impl::Policy;
+// parallel slots: lwide=0|1, lblk=2|3|4|5, see Impl::Policy;
 // forms of the decode kernel with the same bits: tune=N (the sum of TUNE_* bits), mix8=N, mix5=N (all-q8 K / V layers past
 // position N run the low-bit layers' attention: 8-row launches, launches of up to 5 rows), mtp1=0|1 (the draft head's passes
 // run one row from the attention on);
@@ -1348,10 +1348,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "newest") pol.newest = pol_int(k, v, 0, 1, "0 or 1"); // (from the next prefill)
         else if (k == "feed") pol.feed = pol_int(k, v, 0, TOPK_MAX, "an integer from 0 to 32");
-        else if (k == "lgate") pol.lgate = pol_int(k, v, 3, 5, "3, 4 or 5");
-        else if (k == "ldeal") pol.ldeal = pol_int(k, v, 0, 1, "0 or 1");
-        else if (k == "lwide") pol.lwide = pol_int(k, v, 0, 2, "0, 1 or 2");
-        else if (k == "lwmin") pol.lwmin = gate(k, v);
+        else if (k == "lwide") pol.lwide = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "lblk") pol.lblk = pol_int(k, v, 2, 5, "an integer from 2 to 5");
         else if (k == "dsk") pol.dsk = pol_int(k, v, 0, 1, "0 or 1"); // (without a sketch, MK_DRAFT_SK=0 or no draft vocabulary: no effect)
         else if (k == "msk") pol.msk = pol_int(k, v, 0, 2, "0, 1 or 2"); // (no effect while the head has no table)

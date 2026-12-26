@@ -1321,7 +1321,7 @@ def case_slots_edges_F(L):
     return shared_edges(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 def case_slots_rows(L):
-    """the policies that hand out a batched launch's rows (lgate, ldeal, lwide): greedy ids of two, three and four slots are the
+    """the rules that hand out a batched launch's rows (policy lwide with two slots): greedy ids of two, three and four slots are the
     ones of each prompt alone, whatever they verify, and each policy does what it is for (the drafts verified per cycle)"""
     L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
     L.mk_slot_stats.argtypes = [vp, ctypes.c_int] + [ctypes.POINTER(ctypes.c_long)] * 3
@@ -1359,15 +1359,14 @@ def case_slots_rows(L):
         return tot
     alone = [run([s])[0][0] for s in range(4)]
     seen = {}
-    for n, policies in ((2, ("", "lwide=1", "lwide=2")), (3, ("lgate=3", "", "ldeal=1")), (4, ("ldeal=0", "lgate=5,ldeal=0", ""))):
+    for n, policies in ((2, ("", "lwide=1")), (3, ("",)), (4, ("",))):
         for p in policies:
             if not check(L.mk_set_policy(h, p.encode()) == 0, f"policy {p!r}", L):
                 return False
             ids_, seen[n, p] = run(list(range(n)))
             ok &= check(ids_ == alone[:n], f"{n} slots, policy {p!r}: the {N} greedy ids of each prompt alone ({seen[n, p]:.2f} drafts verified per cycle)")
-    ok &= check(seen[2, ""] <= 3.0 < 4.0 < seen[2, "lwide=2"] and seen[2, "lwide=1"] <= seen[2, "lwide=2"] + 0.5, "two slots: more than 3 drafts only with lwide")
-    ok &= check(seen[3, "lgate=3"] < seen[3, ""] and seen[4, "ldeal=0"] < seen[4, "lgate=5,ldeal=0"], "the gates drop drafts where they run")
-    for p in ("lgate=2", "lgate=6", "ldeal=2", "lwide=3", "lwmin=-1"):
+    ok &= check(seen[2, ""] <= 3.0 < 4.0 < seen[2, "lwide=1"], "two slots: more than 3 drafts only with lwide")
+    for p in ("lwide=2", "lwide=-1"):
         ok &= check(L.mk_set_policy(h, p.encode()) < 0, f"policy {p!r}: refused")
     L.mk_free(h)
     return ok

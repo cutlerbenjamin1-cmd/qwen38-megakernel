@@ -479,14 +479,12 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 
 Parallel slots (`--agents`): a launch that decodes two or three slots together runs without the `stop` / `drop` /
 `droplast` gates (its rows hold every draft, gated or not); four slots make 4 drafts each, without the gates too, and the
-drafts most likely to be accepted get the rows (+3% on thinking agents and on greedy code). These keys change it. Greedy replies stay the
-same, a seeded sampled reply of a slot beside others can differ between two values, its distribution does not:
+drafts most likely to be accepted get the rows. `lwide` changes the rows of two slots, `lblk` how sampled drafts are verified. Greedy replies stay the
+same, a seeded sampled reply of a slot beside others can differ between its values, its distribution does not:
 
 | Key | Default | What it does |
 |---|---|---|
-| `lgate` | `4` | the gates run from this many slots on, `3` to `5` (`5`: never); with `ldeal=1` not at four slots |
-| `ldeal` | `1` | four slots make 4 drafts each, and the pass's 12 draft rows go to the drafts most likely to be accepted (`0`: 3 each) |
-| `lwide`, `lwmin` | `0`, `1` | two slots: `1` makes up to `-d` drafts each, with the gates of a slot alone (`g7`), and verifies them in the 16-row pass when the first three confidences of both promise `lwmin` tokens more there than 4 rows each give; `2` always, `0` never |
+| `lwide` | `0` | for two agents that write code or think about it: `1` lets two slots make up to `-d` drafts each, with the gates of a slot alone (`g7`), and verifies them in the 16-row pass when the first three confidences of both promise a token more there than 4 rows each give. Agent text gets 9% to 10% more tokens per second, prose 3% fewer |
 | `lblk` | `5` | launches of this many slots or more, `2` to `5` (`5`: never), verify a slot's sampled drafts as one block (`blk`), without `bstop` and `reuse` |
 
 ### Prefill
