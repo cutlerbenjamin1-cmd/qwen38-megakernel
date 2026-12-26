@@ -201,6 +201,7 @@ struct MKEngine {
         bool fault_now = false;
         bool pen = false, pcnt_dirty = false;
         int resp0 = 0;
+        void lend_fed(int, int, bool) {} // (tests/test_slot_share.py)
         void pcnt_clear();
         void pcnt_recount();
         int nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0;

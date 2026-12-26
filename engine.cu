@@ -1622,6 +1622,7 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     seq.insert(seq.end(), tokens.begin(), tokens.end());
     if (feeds) p_->pcnt_recount(); // (the launches counted the tokens the truncate dropped, and not the ones fed)
     else p_->resp0 = end;
+    p_->lend_fed(n0, end, batched);
     p_->dv_rebuild(end, nsp);
     p_->spans = nsp;
     p_->rope_sync();

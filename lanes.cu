@@ -33,6 +33,7 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(pen_freq, l.pen_freq);
     std::swap(pcnt_dirty, l.pcnt_dirty);
     std::swap(resp0, l.resp0);
+    std::swap(lend_end, l.lend_end);
     std::swap(spans, l.spans);
     std::swap(rope_spans, l.rope_spans);
     std::swap(ctl_eg_host, l.ctl_eg_host);
@@ -254,12 +255,17 @@ auto MKEngine::Impl::seq_ref(int k) const -> SeqRef {
     if (k >= 0) {
         const Lane & p = lanes[k];
         if (!p.dead && !p.prompt.empty()) rows = (int) std::min(s.size(), p.prompt.size() - 1);
-    } else if (!exact_off_grid) {
+    } else {
         const std::vector<Span> & sp = l ? l->spans : spans;
-        rows = std::max(0, std::min((int) s.size(), (l ? l->resp0 : resp0) - 1));
+        rows = std::max(0, std::min((int) s.size(), (l ? l->lend_end : lend_end) - 1));
         if (!sp.empty()) rows = std::min(rows, sp[0].pos); // (a slot's prompt is text)
     }
     return {s, l ? l->ck : ck, l ? l->hb : hb, rows};
+}
+
+void MKEngine::Impl::lend_fed(int n0, int end, bool batched) {
+    const bool clean = batched && n0 % 32 == 0 && (n0 == 0 || n0 < lend_end);
+    lend_end = clean ? end : std::min(lend_end, n0 + 1);
 }
 
 int MKEngine::Impl::slot_resume(int k, const std::vector<int> & toks) const {
@@ -331,22 +337,38 @@ void MKEngine::Impl::kv_copy(const Bufs & q, int a, int b) {
 
 void MKEngine::Impl::share_take(const SharePick & p, const std::vector<int> & toks) {
     const CkSlot s = *p.s;
-    ck_rs_slot = -1; // (what reset ends: nothing earlier still writes or reads the slot's state and rings)
-    ck_wait_restore();
-    ck_guard_state();
-    stg_drain();
-    ring_snap_guard();
-    if (p.pos > p.own) kv_copy(seq_ref(p.src).hb, p.own, p.pos);
-    for (CkSlot & o : ck)
-        if (o.pos > p.own) o.pos = -1; // (of the slot's last sequence, past what the prompt shares with it)
-    seq.assign(toks.begin(), toks.begin() + p.pos);
-    cix.clear();
-    ck.push_back(s);
-    ck_restore((int) ck.size() - 1);
-    ck_issue_restore(); // (its copies read `s`; the next prefill waits for their events)
-    ck.pop_back();
-    kv_top = p.pos;
-    dv_rebuild(p.pos, spans);
+    std::vector<int> head(toks.begin(), toks.begin() + p.pos);
+    try {
+        ck_rs_slot = -1; // (what reset ends: nothing earlier still writes or reads the slot's state and rings)
+        ck_wait_restore();
+        ck_guard_state();
+        stg_drain();
+        ring_snap_guard();
+        if (p.pos > p.own) kv_copy(seq_ref(p.src).hb, p.own, p.pos);
+        for (CkSlot & o : ck)
+            if (o.pos > p.own) o.pos = -1; // (of the slot's last sequence, past what the prompt shares with it)
+        seq.swap(head);
+        cix.clear();
+        {
+            // `s` belongs to another slot or the pool: left in this slot's list by an error, its block would have two owners
+            struct Lent {
+                Impl & I;
+                const size_t n;
+                ~Lent() {
+                    I.ck.erase(I.ck.begin() + (std::ptrdiff_t) n, I.ck.end());
+                    I.ck_rs_slot = -1;
+                }
+            } lent{*this, ck.size()};
+            ck.push_back(s);
+            ck_restore((int) lent.n);
+            ck_issue_restore(); // (its copies read `s`; the next prefill waits for their events)
+        }
+        kv_top = p.pos;
+        dv_rebuild(p.pos, spans);
+    } catch (const std::exception & e) { // (any error, not only CUDA's as in lanes_call: the slot's rows and its tokens may disagree)
+        lane_dead(live, e.what());
+        throw;
+    }
     if (p.e >= 0) shares[p.e].used = ++share_clock;
     if (memlog) fprintf(stderr, "[mk-mem] slot %d starts at %d: rows from %d on copied from sequence %d\n", live, p.pos, p.own, p.src);
 }

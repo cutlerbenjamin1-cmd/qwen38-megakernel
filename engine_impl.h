@@ -1143,6 +1143,10 @@ struct MKEngine::Impl {
     float pen_pres = 0.f, pen_freq = 0.f;
     bool pcnt_dirty = false;
     int resp0 = 0; // the position of the running response's first token
+    // the engine's own sequence: rows before lend_end - 1 came from batched prefills that began at the text's start or behind such
+    // rows, so slots may copy them (seq_ref). Behind a reply, off the scan grid or by the megakernel, a prompt's rows do not count
+    int lend_end = 0;
+    void lend_fed(int n0, int end, bool batched); // a prefill of positions n0 .. end - 1, its last one by the megakernel
     // MK_KV_EMU_SPEC / set_kv_emu (MK_KV_EMU builds): comma-separated <K|V|*><slot>=<bits>[flags] and sink=N. slot
     // 0..15 (attention layer 4 slot + 3), 16 (MTP) or * / empty (all). Flags (kv_store_emu): r Hadamard rotation,
     // s random signs + rotation, a q4_0-style scale, l Lloyd-Max codebook with rms scale (bits 2..6), n one scale per
@@ -1377,7 +1381,7 @@ struct MKEngine::Impl {
         unsigned long long smp_seed = 0;
         float pen_pres = 0.f, pen_freq = 0.f; // (always 0: a lane has no penalty counts, hb.pcnt null)
         bool pcnt_dirty = false;
-        int resp0 = 0;
+        int resp0 = 0, lend_end = 0;
         std::vector<Span> spans, rope_spans;
         volatile Ctl * ctl_eg_host = nullptr;
         std::vector<CkSlot> ck;

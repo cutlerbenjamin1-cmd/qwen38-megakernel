@@ -1,6 +1,7 @@
 """The shared beginnings of parallel slots without a GPU: lanes.cu's choice of a checkpoint and of the rows' source (seq_ref,
 slot_resume, share_pick), where a prompt saves shared checkpoints (share_plan, share_place) and how the pool's places join a
-slot's checkpoints for a prefill (ShareLend), cut out of the source around the Impl members they use. The bits are checked on
+slot's checkpoints for a prefill (ShareLend), and what a start from a shared one that fails part way leaves (share_take), cut
+out of the source around the Impl members they use. The bits are checked on
 the GPU: scripts/capi_checks.py, cases slots_share_*."""
 import ctypes
 import os
@@ -21,7 +22,10 @@ ROOT = Path(__file__).resolve().parent.parent
 TU = EXPORT + r'''
 #include <algorithm>
 #include <climits>
+#include <cstdio>
+#include <new>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 struct Ctl { int n = 0, dn_c = 0, mtp_valid = 0; };
@@ -35,7 +39,7 @@ struct MKEngine { struct Impl {
         std::vector<Span> spans;
         Bufs hb{};
         Ctl hctl{};
-        int resp0 = 0;
+        int lend_end = 0;
         bool dead = false;
         int save[2] = {0, 0};
     };
@@ -53,9 +57,10 @@ struct MKEngine { struct Impl {
     std::vector<Span> spans;
     Bufs hb{};
     Ctl hctl{};
-    int resp0 = 0;
+    int lend_end = 0;
     size_t ring_bytes_ck = 0;
-    bool exact = true, exact_off_grid = false;
+    bool exact = true;
+    void lend_fed(int n0, int end, bool batched);
     int ck_find(int pos) const {
         for (int i = 0; i < (int) ck.size(); i++)
             if (ck[i].pos == pos && pos >= 0) return i;
@@ -67,6 +72,37 @@ struct MKEngine { struct Impl {
     void share_plan(int k, int from, int len, int most);
     int share_place(const std::vector<int> & lent) const;
 @LEND@
+    // share_take's calls: the fail_at-th from now on throws, as a CUDA error or for want of memory
+    int fail_at = 0, fail_how = 0, calls = 0;
+    void call() {
+        if (++calls != fail_at) return;
+        if (fail_how) throw std::bad_alloc();
+        throw std::runtime_error("CUDA error");
+    }
+    struct { bool there = true; void clear() { there = false; } } cix;
+    int ck_rs_slot = -1, kv_top = 0;
+    bool memlog = false;
+    void ck_wait_restore() { call(); }
+    void ck_guard_state() { call(); }
+    void stg_drain() { call(); }
+    void ring_snap_guard() { call(); }
+    void kv_copy(const Bufs &, int, int) { call(); }
+    void ck_restore(int si) {
+        ck_rs_slot = si;
+        call();
+        seq.resize(ck.at(si).pos);
+        for (auto & o : ck)
+            if (o.pos > ck[si].pos) o.pos = -1;
+    }
+    void ck_issue_restore() {
+        if (ck_rs_slot < 0 || ck_rs_slot >= (int) ck.size()) abort();
+        call();
+        ck_rs_slot = -1;
+        call();
+    }
+    void dv_rebuild(int, const std::vector<Span> &) { call(); }
+    void lane_dead(int k, const std::string &) { lanes[k].dead = true; }
+    void share_take(const SharePick & p, const std::vector<int> & toks);
 }; };
 @CODE@
 static MKEngine::Impl I;
@@ -90,12 +126,12 @@ static void swap_live() { // (lane_swap)
     if (I.live < 0) return;
     P::Lane & l = I.lanes[I.live];
     std::swap(I.seq, l.seq), std::swap(I.ck, l.ck), std::swap(I.spans, l.spans), std::swap(I.hb, l.hb), std::swap(I.hctl, l.hctl);
-    std::swap(I.resp0, l.resp0);
+    std::swap(I.lend_end, l.lend_end);
 }
 EXPORT void mkt_live(int k) { swap_live(); I.live = k; swap_live(); }
 // sequence k (-1: the engine's own; not the live one) holds seq[0, n), its prompt's length np, state at dn_c
 EXPORT void mkt_seq(int k, const int * s, int n, int np, int dn_c) {
-    if (k < 0) I.seq = V(s, n), I.resp0 = np, I.hctl.dn_c = dn_c;
+    if (k < 0) I.seq = V(s, n), I.lend_end = np, I.hctl.dn_c = dn_c;
     else I.lanes[k].seq = V(s, n), I.lanes[k].prompt = V(s, np), I.lanes[k].hctl.dn_c = dn_c;
 }
 EXPORT void mkt_ck(int k, int i, int pos, int ring_ok) {
@@ -103,9 +139,15 @@ EXPORT void mkt_ck(int k, int i, int pos, int ring_ok) {
     if ((int) c.size() <= i) c.resize(i + 1);
     c[i].pos = pos, c[i].ring_ok = ring_ok;
 }
-EXPORT void mkt_flags(int k, int dead, int off_grid, int kvn_own, int span) {
+// the own sequence's next prefill, positions n0 .. end - 1: the rows of it that slots may copy then
+EXPORT int mkt_fed(int n0, int end, int batched) {
+    I.seq.resize(end, 7);
+    I.lend_fed(n0, end, batched != 0);
+    return I.seq_ref(-1).rows;
+}
+EXPORT void mkt_flags(int k, int dead, int kvn_own, int span) {
     if (k >= 0) I.lanes[k].dead = dead;
-    I.exact_off_grid = off_grid, I.hb.kvn = kvn_own;
+    I.hb.kvn = kvn_own;
     I.spans.clear();
     if (span >= 0) I.spans.push_back({span});
 }
@@ -116,6 +158,22 @@ EXPORT int mkt_resume(int k, const int * t, int n) { return I.slot_resume(k, V(t
 EXPORT void mkt_pick(int k, const int * t, int n, int * out) {
     const auto r = I.share_pick(k, V(t, n));
     out[0] = r.pos, out[1] = r.e, out[2] = r.src, out[3] = r.own, out[4] = r.most;
+}
+// slot k starts from what share_pick finds, the fail_at-th call inside throws: the calls made, or -1 when it threw; out: the
+// restore still to be issued, the slot is dead
+EXPORT int mkt_take(int k, const int * t, int n, int fail_at, int how, int * out) {
+    mkt_live(k);
+    const auto r = I.share_pick(k, V(t, n));
+    I.calls = 0, I.fail_at = fail_at, I.fail_how = how;
+    int made = -1;
+    try {
+        I.share_take(r, V(t, n));
+        made = I.calls;
+    } catch (const std::exception &) {
+    }
+    out[0] = I.ck_rs_slot, out[1] = I.lanes[k].dead;
+    mkt_live(-1);
+    return made;
 }
 EXPORT void mkt_plan(int k, const int * t, int n, int from, int len, int most, int * out) {
     I.lanes[k].prompt = V(t, n);
@@ -180,9 +238,9 @@ def _tu():
     least = re.findall(r"^    static constexpr int SHARE_MIN = \d+;$", impl, re.M)
     if len(least) != 1:
         raise LookupError("engine_impl.h: SHARE_MIN's line not found: update tests/test_slot_share.py")
-    code = [_cut(lanes, h) for h in ("auto MKEngine::Impl::seq_ref(", "int MKEngine::Impl::slot_resume(", "auto MKEngine::Impl::share_pick(",
+    code = [_cut(lanes, h) for h in ("auto MKEngine::Impl::seq_ref(", "void MKEngine::Impl::lend_fed(", "int MKEngine::Impl::slot_resume(", "auto MKEngine::Impl::share_pick(",
                                      "void MKEngine::Impl::share_plan(", "int MKEngine::Impl::share_place(",
-                                     "MKEngine::Impl::ShareLend::~ShareLend()")]
+                                     "MKEngine::Impl::ShareLend::~ShareLend()", "void MKEngine::Impl::share_take(")]
     # (the constructor's first brace is behind its initialiser list)
     code.append(_cut(lanes, "MKEngine::Impl::ShareLend::ShareLend(Impl & i, const std::vector<int> & prompt, const int (&save)[2], int a, int b) : I(i) "))
     return (TU.replace("@SHARE@", _cut(impl, "    struct ShareCk ") + ";").replace("@SEQREF@", _cut(impl, "    struct SeqRef ") + ";")
@@ -284,7 +342,7 @@ class SlotShare(unittest.TestCase):
         self.holds(0, SYS + [5] * 80, [9] * 30)
         self.assertEqual(self.pick(1, prompt), (S, 1, 0, 0, S))
         self.assertEqual(self.pick(0, prompt), (S, 1, 0, S, S))  # (slot 0's own rows: no copy)
-        self.L.mkt_flags(0, 1, 0, 100000, -1)
+        self.L.mkt_flags(0, 1, 100000, -1)
         self.assertEqual(self.pick(1, prompt)[0], 0)  # (a failed slot's rows are undefined)
 
     def test_the_checkpoint_lies_inside_the_common_part(self):
@@ -329,14 +387,30 @@ class SlotShare(unittest.TestCase):
 
     def test_the_own_sequence_as_the_source(self):
         prompt = SYS + [7] * 50
-        for flags, want in (((0, 100000, -1), S), ((1, 100000, -1), 0), ((0, 1280, -1), 0), ((0, 100000, 1500), 0), ((0, 100000, S), S)):
-            self.open()  # (as it is; it went on from decoded rows once; its main buffers end earlier; it holds an image)
+        for flags, want in (((100000, -1), S), ((1280, -1), 0), ((100000, 1500), 0), ((100000, S), S)):
+            self.open()  # (as it is; its main buffers end earlier; it holds an image)
             self.holds(-1, SYS + [5] * 80, cks=[S])
-            off, kvn, span = flags
-            self.L.mkt_flags(-1, 0, off, kvn, span)
+            self.L.mkt_flags(-1, 0, *flags)
             for live in (-1, 1):
                 self.L.mkt_live(live)
                 self.assertEqual(self.pick(1, prompt)[0], want, (flags, live))
+
+    def test_the_own_sequence_never_lends_a_decoded_row(self):
+        """(positions a prefill feeds, batched or by the megakernel; the rows lent then)"""
+        for feeds in (((0, 100, 1, 99), (128, 300, 1, 99), (160, 400, 1, 99), (64, 200, 1, 199)),  # behind a reply, on the grid; a checkpoint of
+                      # that second prompt has decoded rows before it; one of the first prompt has none
+                      ((0, 100, 1, 99), (101, 102, 1, 99)),  # one token behind a reply
+                      ((0, 96, 1, 95), (96, 97, 1, 95), (96, 300, 1, 95)),  # right behind the prompt: its last row is the megakernel's
+                      ((0, 100, 1, 99), (64, 65, 1, 64), (64, 200, 1, 199)),
+                      ((0, 100, 1, 99), (50, 300, 1, 50), (32, 300, 1, 299)),  # off the grid
+                      ((0, 100, 0, 0), (0, 100, 1, 99), (64, 200, 0, 64))):  # MK_PREFILL=mk, a feed
+            self.open()
+            for n0, end, batched, want in feeds:
+                self.assertEqual(self.L.mkt_fed(n0, end, batched), want, (feeds, n0, end))
+        body = (ROOT / "engine.cu").read_text(encoding="utf-8")
+        body = body[body.index("const bool batched = !feeds && "):]
+        at = [body.index(x) for x in ("p_->pf_dirty = true;", "p_->lend_fed(n0, end, batched);", "p_->pf_run(")]
+        self.assertEqual(at, sorted(at))
 
     def test_a_conversation_that_comes_back_brings_its_prompts_end(self):
         # (seq_ref lends the own sequence's rows up to resp0 - 1: another conversation's would lend rows that decode wrote)
@@ -374,6 +448,33 @@ class SlotShare(unittest.TestCase):
         self.assertEqual(self.resume(0, p[:900] + [5]), 0)
         self.holds(0, p, fed=1024)
         self.assertEqual(self.resume(0, p), 1024)  # (an unfinished prompt goes on from its end)
+
+    # ---- a start from a shared checkpoint ----
+    def test_a_start_that_fails_part_way(self):
+        """from the pool's checkpoint and from another slot's own, with every call inside failing in turn: no block has two owners or
+        none, no restore is left for a place that is gone, and the slot is dead, so that nobody reads or copies its rows"""
+        prompt, blocks = SYS + [7] * 50, list(range(8))
+        for own in (False, True):
+            for how in (0, 1):
+                k = 1
+                while True:
+                    self.open()
+                    self.holds(0, SYS + [5] * 80, cks=[S if own else 3264])
+                    self.holds(1, SYS[:500] + [8] * 900, cks=[1376, 480])
+                    self.share(0, SYS[:2016] if own else SYS)
+                    self.assertEqual(self.pick(1, prompt), (S, -1 if own else 0, 0, 500, S))
+                    out = _i([0, 0])
+                    made = self.L.mkt_take(1, _i(prompt), len(prompt), k, how, out)
+                    self.assertEqual(sorted([m for s in range(3) for _, m in self.slot(s)] + [e[1] for e in self.pool()]), blocks, (own, how, k))
+                    self.assertEqual((len(self.slot(1)), out[0]), (2, -1), (own, how, k))
+                    self.assertEqual(out[1], made < 0, (own, how, k))
+                    if made >= 0:
+                        break
+                    self.assertEqual(self.pick(2, SYS[:500] + [8] * 900 + [1])[0], 0)  # (its old sequence)
+                    k += 1
+                self.assertEqual((made, k), (9, 10))
+                self.assertEqual(sorted(q for q, _ in self.slot(1)), [-1, 480])
+                self.assertEqual(self.pick(2, prompt)[0], S)
 
     # ---- where a prompt saves ----
     def test_the_positions_a_prompt_saves(self):

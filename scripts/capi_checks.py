@@ -1159,6 +1159,20 @@ def shared_edges(L, env):
     at = max(p for p in (len(talk) // 32 * 32, (len(fork) - 1) // 32 * 32) if p <= same)  # (where it leaves the own sequence, or its own)
     ok &= check(start(1, fork) < at - 1024, "slot 1 reads the reply as a prompt")
     ok &= check(start(2, on) == at, f"slot 2 starts behind it, at {at}")
+    # the own sequence goes on behind a reply without a rewind, on the grid: its later checkpoint has decoded rows before it
+    talk = o.tok(b"<|im_start|>system\nIt goes on.\n") + text[:1500] + turn[0]
+    L.mk_committed.argtypes = [vp]
+    o.reset()
+    o.feed(talk)
+    for _ in range(600):
+        assert main_steps(L, h, 1), err(L)
+        c = L.mk_committed(h)
+        if c % 32 == 0 and c > len(talk):
+            break
+    at, n = c + 576, len(o.seq()) + 700
+    o.feed(text[200:900], [at])
+    ok &= check(c % 32 == 0 and at in o.cks(), f"the own sequence goes on from {c}, behind its prompt's end at {len(talk)}, with a checkpoint at {at}")
+    ok &= check(start(1, o.seq()[:n] + turn[6]) < 32, "slot 1 reads that text from its first token")
     ok &= verify()
     L.mk_free(h)
     return ok
