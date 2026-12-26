@@ -129,7 +129,7 @@ python3 server/mk_server.py -m Qwen3.8-27B-UD-Q4_K_XL.gguf --port 8080 -c 120000
 ## KV cache presets
 
 The launchers' KV cache is q8: 8 bits per value, K and V Hadamard-rotated with one fp16 scale per row of 256 values, in the
-bytes of llama.cpp's q8_0 (a scale per 32 values, which `MK_KV_ROW=1` stores; these documents call both q8_0). `--kv auto`,
+bytes of llama.cpp's q8_0 (a scale per 32 values, which `MK_KV_ROW=1` stores in a `-DMK_KV_OLD=1` build; these documents call both q8_0). `--kv auto`,
 the CLI's default, picks fp16 when it fits and q8 otherwise. `MK_KV` stores chosen layers' K and V at fewer bits, and
 `MK_KV_WIN` keeps the most recent positions at 8 bits in a ring on top. The presets are opt-in and near-lossless: measured
 by KL divergence against llama.cpp's reference distributions, not bit-identical to the 8-bit cache. With D and F, a prompt
@@ -139,17 +139,17 @@ plain q8_0 cache (the deep pass is in active development; low-bit support is on 
 
 | Preset | Settings | K / V bits |
 |---|---|---|
-| C | `MK_KV='V*=5' MK_KV_WIN=2048` | 8 / 5 |
+| C | `MK_KV='V*=5' MK_KV_WIN=2048` | 8 / 5; only in a [`-DMK_KV_OLD=1`](#engine--d-flags) build |
 | **D** | `MK_KV='K*=6,V*=5' MK_KV_WIN=2048` | 6 / 5, row format |
 | D' | `MK_KV='K*=6,V*=5,*16=8' MK_KV_WIN=2048` | 6 / 5, row format; the MTP layer at 8 / 8 |
-| E | `MK_KV='K*=6r,V*=4r' MK_KV_WIN=2048` | 6 / 4, both stored Hadamard-rotated |
+| E | `MK_KV='K*=6r,V*=4r' MK_KV_WIN=2048` | 6 / 4, both stored Hadamard-rotated; only in a `-DMK_KV_OLD=1` build |
 | F | `MK_KV='K*=5r,V*=5' MK_KV_WIN=2048` | 5 / 5, row format; the launchers above 176k |
 
 The row format (`MK_KV_ROW`) is what the 8-bit cache and D's and F's layers use: both sides Hadamard-rotated,
 one scale per row of 256 values and a whole-number ratio per 8 of them, in the bytes the other widths use. Its
 rounding error is smaller than that of a scale per 32 values (squared, on K 0.75 of it at 5 bits and 0.65 at 6, on V
-0.52, on cached conversations of 97k and 123k tokens), and both attention products run on 8-bit integers. `MK_KV_ROW=0` stores a scale per 32 values, D's sides plain
-and of F's only K rotated.
+0.52, on cached conversations of 97k and 123k tokens), and both attention products run on 8-bit integers. `MK_KV_ROW=0` (a `-DMK_KV_OLD=1` build) stores a
+scale per 32 values, D's sides plain and of F's only K rotated.
 
 C, D and E side by side (what each frees at 120k, the launchers' default context, how much context fits in the VRAM
 q8_0 uses there, KL, decode and prefill cost): [BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side). F runs the
@@ -184,7 +184,7 @@ head. Numbers: [BENCHMARKS.md](BENCHMARKS.md#preset-f).
 
 - `K`, `V` or `*` (both); the slot is 0-15 for the 16 attention layers in model order (layer 4 x slot + 3) and 16 for
   the MTP layer; no slot or `*` means every slot. Later items override earlier ones for the same slot and side.
-- bits 4-8 (8 = q8_0, 4 = q4); `r` stores the side Hadamard-rotated (K: the queries get the same rotation; V: the
+- bits 4-8 (8 = q8, 4 = q4; the served build reads K / V at 8 / 8, 6 / 5 and 5 / 5, the others need `-DMK_KV_OLD=1`); `r` stores the side Hadamard-rotated (K: the queries get the same rotation; V: the
   attention output is rotated back).
 - It needs the q8_0 cache: `--kv q8`, or `--kv auto`, which picks q8_0 whenever `MK_KV` is set; `--kv f16` refuses it.
 - `MK_KV_WIN=W` (only with a non-empty `MK_KV`) keeps every low-bit side's most recent W or more positions as q8_0 in
@@ -404,7 +404,7 @@ second or two of the start.
 |---|---|---|---|---|
 | `MK_KV` | empty: q8_0 everywhere | per-layer K / V formats on top of the q8_0 cache ([presets, syntax](#kv-cache-presets)) | changes (lossy, KL-gated) | opt-in |
 | `MK_KV_WIN` | `0`: no window | with `MK_KV`: the most recent W positions of every low-bit side also kept as q8_0 in a ring (W up to 2^30, a bound of the ring arithmetic; without `MK_KV`, or when every side of it has 8 bits, the load says it is ignored) | changes (closer to q8_0) | opt-in |
-| `MK_KV_ROW` | `2` | which layers of the q8 cache are stored in the row format, both sides Hadamard-rotated with one scale per row ([presets](#kv-cache-presets)), read by integer kernels. `2`: those with 8-bit K and V (the q8 cache without `MK_KV`) and those with K at 5 or 6 bits and V at 5; `1`: the latter only, 8-bit layers are llama.cpp's q8_0 (a scale per 32 values), as they are in a deep-pass build and with `MK_ATT_I8`; `0`: none | changes | served |
+| `MK_KV_ROW` | `2` | which layers of the q8 cache are stored in the row format, both sides Hadamard-rotated with one scale per row ([presets](#kv-cache-presets)), read by integer kernels. `2`: those with 8-bit K and V (the q8 cache without `MK_KV`) and those with K at 5 or 6 bits and V at 5; `1`: the latter only, 8-bit layers are llama.cpp's q8_0 (a scale per 32 values), as they are in a deep-pass build and with `MK_ATT_I8`; `0`: none. `1` and `0` need a [`-DMK_KV_OLD=1`](#engine--d-flags) build, any other stops the load | changes | served |
 | `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 35: the window starts on a 32-position tile, for all of a pass's rows). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s | drafts only | slower |
 
 ### Exact reuse and checkpoints
@@ -465,7 +465,7 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `bstop` | by position: 0.1 at the start, 0.25 at 100k, 0.45 from 233k on | `blk=1`: a cycle always makes 4 drafts, and the rest only when the running product after draft 4 is at least this. It replaces `g7`'s gates there; explicit `stop` / `drop` keys replace both |
 | `reuse` | `0` | `blk=1`: `1` mixes the main model's answers behind a rejected draft into the next drafts where their context comes back to the same word |
 | `tune` | `7` | forms of the kernel's phases with the same bits, a sum: `1` and `2`: the FFN's (from 5 rows on) and the attention's partial sums are discarded from the L2 cache once they are summed, not written back to memory (together 0.6% off a cycle's main pass on an RTX 3090); `4`: the gate and up step's stores run their rows' shuffles interleaved (0.1% off the FFN) |
-| `mix8`, `mix5` | `28672`, off | for 8-bit layers without the row format (`MK_KV_ROW=1`), the same bits: past position N they run the low-bit layers' decode attention, in 8-row launches (`mix8`: 3% faster attention at 45k tokens, 5.8% at 109k, slower below about 27k) and in launches of up to 5 rows (`mix5`: slower up to 45k, not measured beyond). A `-DMK_ATT_I8=1` build that runs with `MK_ATT_I8` has both off and refuses them |
+| `mix8`, `mix5` | `28672`, off | for 8-bit layers without the row format (`MK_KV_ROW=1`, a `-DMK_KV_OLD=1` build), the same bits: past position N they run the low-bit layers' decode attention, in 8-row launches (`mix8`: 3% faster attention at 45k tokens, 5.8% at 109k, slower below about 27k) and in launches of up to 5 rows (`mix5`: slower up to 45k, not measured beyond). A `-DMK_ATT_I8=1` build that runs with `MK_ATT_I8` has both off and refuses them |
 
 No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; the deepest draft is still dropped below
 `droplast`, 0.4), the A/B baseline for the defaults.
@@ -642,6 +642,7 @@ of them stops the build with an error that names it.
 | `MK_SK_DELAY` | `0` | `0` | test build: with the environment's `MK_SK_DELAY=BITS` one warp waits 40 us right before the writes of a hand-over point of the output layer's sketch ([SKETCH.md](SKETCH.md)); the replies must not change | - | debug |
 | `MK_TEST_SLOTS_FAIL` | `0` | `0` | test build: `MK_TEST_SLOTS_FAIL_AT=k` makes `slots_open` fail (an `MKCudaError`) once slot k is built, so its roll-back runs over real slots (an out-of-memory failure cannot be forced where allocations spill past the VRAM); the next open must succeed | - | debug |
 | `MK_TEST_PARK_FLIP` | `0` | `0` | test build: a park that keeps KV rows of the conversation an unpark brought back flips one byte of such a row in its host copy, an unpark that leaves rows on the device one byte of such a row there; `scripts/capi_checks.py`'s park and digest cases must then FAIL, which shows the copies the store skips are skipped (a normal build passes them) | - | debug |
+| `MK_KV_OLD` | `0` | `0` | comparison build: also has the attention for K / V with a scale per 32 values, which `MK_KV_ROW=0` or `1` and every `MK_KV` width other than 8 / 8, 6 / 5 and 5 / 5 need (presets C and E). ptxas then takes about 35 GiB. Deep-pass, `MK_ATT_I8` and `MK_KV_EMU` builds have it too | same | debug |
 | `MK_KV_EMU` | `0` | `0` | accuracy build: `MK_KV_EMU_SPEC` rounds chosen KV layers to a lower-bit grid inside the q8_0 layout, so formats can be scored per layer before kernels exist (CLI `--kld-specs`) | changes | debug |
 | `MKV_NO_VIT` | unset | unset on x86-64 | vision library without the AVX2 / FMA encoder (libmtmd only); the Makefile sets it on other CPUs | changes (image rows) | option |
 

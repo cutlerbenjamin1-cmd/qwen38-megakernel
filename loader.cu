@@ -887,6 +887,15 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (want_kv && kv_mode >= 0 && kv_mode != 1) throw std::runtime_error("MK_KV needs the q8 KV cache (--kv q8 or auto, not f16)");
     const mkload::KvSpec kv_spec = mkload::parse_kv(want_kv ? kv_env : "", N_ATT_SLOTS);
     const int kv_win = mkload::parse_kv_win(getenv("MK_KV_WIN"), want_kv);
+#if !KV_OLD
+    if (mkenv::env_int("MK_KV_ROW", 2) < 2) throw std::runtime_error("MK_KV_ROW=0 and 1 need a build with -DMK_KV_OLD=1 (docs/BUILDING.md)");
+    for (int s = 0; s < N_ATT_SLOTS; s++) {
+        const int k = kv_spec.bits[0][s], v = kv_spec.bits[1][s];
+        if (want_kv && !((k == 8 && v == 8) || ((k == 5 || k == 6) && v == 5)))
+            throw std::runtime_error("MK_KV: K / V at " + std::to_string(k) + " / " + std::to_string(v) + " bits (slot " + std::to_string(s) +
+                                     ") needs a build with -DMK_KV_OLD=1; this one has 8 / 8, 6 / 5 (preset D) and 5 / 5 (preset F)");
+    }
+#endif
     mkenv::opt_int("MK_PF_CAP");
     pf_switches();
     std::vector<int> dv_file; // (the draft vocabulary's ids: 2 .. VOCAB)
