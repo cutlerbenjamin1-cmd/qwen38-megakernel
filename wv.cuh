@@ -926,15 +926,29 @@ __device__ __forceinline__ LaneT<T> wv_to_lane(const WvAcc<1> & a) {
     return wv_to_lane<T>(a, threadIdx.x & 15);
 }
 
-// non-split C fragment of tile `tile` -> dst[t * ld + 16 tile + row] = v * s_rs[t]; lane = threadIdx.x & 31 (the phases read
-// it after their tile call: tid_x)
+// The loud channel (LayerW::hmix, hffn): one residual channel, 45 to 69 times the row's rms, would leave its 31 neighbours of an int8 block
+// almost no steps. Its code is 0 (the writers' norm is), and the phases that read the rows add x[hc] * column to each finished sum, before
+// the row's scale: the same bits at every T. col nullptr: the layer is not split
+__device__ __forceinline__ float * hot_sm() { return misc(nullptr) + 32; } // [T] x[t][hc], between the rows' scales and dn_proj's conv rows
 template <int T>
-__device__ __forceinline__ void wv_store(float * dst, int ld, int tile, const WvAcc<1> & a, const float * s_rs, int lane) {
+__device__ __forceinline__ void hot_rows(const float * col) { // before the phase's fill, whose barrier publishes them
+    static_assert(T <= 32, "hot_sm");
+    if (col && threadIdx.x < T) hot_sm()[threadIdx.x] = __ldcg(cB.x + threadIdx.x * D + cW.hc);
+}
+__device__ __forceinline__ void hot_pf(const float * col, int tile) { // a tile's part of the column, on its way while the tile's sums run
+    if (col && (threadIdx.x & 31) == 0) pf_l2n(col + 16 * tile);
+}
+__device__ __forceinline__ float hot_add(float a, const float * col, int row, int t) { return col ? __fmaf_rn(hot_sm()[t], __ldg(col + row), a) : a; }
+
+// non-split C fragment of tile `tile` -> dst[t * ld + 16 tile + row] = v * s_rs[t]; lane = threadIdx.x & 31 (the phases read
+// it after their tile call: tid_x); col: hot_add's
+template <int T>
+__device__ __forceinline__ void wv_store(float * dst, int ld, int tile, const WvAcc<1> & a, const float * s_rs, int lane, const float * col = nullptr) {
     const int g = lane >> 2, tq = lane & 3;
 #pragma unroll
     for (int c = 0; c < 4; c++) {
         const int t = 2 * tq + (c & 1);
-        if (t < T) dst[t * ld + 16 * tile + g + 8 * (c >> 1)] = a.v[0][c] * s_rs[t];
+        if (t < T) dst[t * ld + 16 * tile + g + 8 * (c >> 1)] = hot_add(a.v[0][c], col, 16 * tile + g + 8 * (c >> 1), t) * s_rs[t];
     }
 }
 
@@ -995,6 +1009,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
         }
         // (published by wv_fill's barrier)
     }
+    if (!dry) hot_rows<T>(W.hmix);
     const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.qkv.type == T_Q6K || W.gate.type == T_Q6K, dry);
     if (dry) return; // (a dry pass ends here: its fill wrote only shared memory, which the real fill rewrites)
     const float * s_rs = misc(nullptr);
@@ -1094,20 +1109,22 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
         (void) conv;
         int lt;
         const bool isq = dn_tile(tile, nt_q, lt);
+        if (W.hmix) hot_pf(W.hmix + (isq ? 0 : QKV), lt);
         const WvAcc<1> a = wv_tile_any<T, false>(isq ? W.qkv : W.gate, lt, 0, D / 256, xs);
         const int ln = tid_x() & 31, g = ln >> 2, tq = ln & 3;
+        const float * const col = !W.hmix ? nullptr : isq ? W.hmix : W.hmix + QKV;
         if (isq) {
 #pragma unroll
             for (int c = 0; c < 4; c++) {
                 const int t = 2 * tq + (c & 1), r = 16 * lt + g + 8 * (c >> 1);
                 if constexpr (BAT) {
-                    if (t < T && s_cvp[t]) s_cvp[t][r] = a.v[0][c] * s_rs[t];
+                    if (t < T && s_cvp[t]) s_cvp[t][r] = hot_add(a.v[0][c], col, r, t) * s_rs[t];
                 } else {
-                    if (t < T) conv[((n + t) % CONV_RING) * QKV + r] = a.v[0][c] * s_rs[t];
+                    if (t < T) conv[((n + t) % CONV_RING) * QKV + r] = hot_add(a.v[0][c], col, r, t) * s_rs[t];
                 }
             }
         } else {
-            wv_store<T>(cB.z, VD, lt, a, s_rs, ln);
+            wv_store<T>(cB.z, VD, lt, a, s_rs, ln, col);
         }
     }
     // Warm L2 with what dn_core will read (as dn_proj)
@@ -1397,6 +1414,7 @@ __device__ __noinline__ void ffn_gu_wv(const LayerW & W, bool c1 = false, bool d
     const bool gw = W.fg.fm, uw = W.fu.fm;
     // (its first pair; a dry pass prefetches nothing)
     if (!dry && t0 + (NW - 1 - warp) < t1 && (gw || uw)) wv_pf_unit(gw ? W.fg : W.fu, t0 + (NW - 1 - warp), 0);
+    if (!dry) hot_rows<T>(W.hffn);
     // the loop's state in one word, j | t1 << 12 | gw << 24 | uw << 25 | c1 << 26 | dry << 27, made opaque here: W and
     // st are all that crosses the fill (its norm's division call) and the tile calls (unpacked, W.fg.fm and t1 go to
     // stack slots); dry rides in st, not as one more live value across the fill
@@ -1413,17 +1431,20 @@ __device__ __noinline__ void ffn_gu_wv(const LayerW & W, bool c1 = false, bool d
         float act[T];
         int lane;
         if (gw && uw) { // GLU on the C fragments, one transpose
+            hot_pf(W.hffn, j);
+            if (W.hffn) hot_pf(W.hffn + FF, j);
             const WvAcc<1> g = wv_tile_any<T, false>(W.fg, j, 0, D / 256, xs);
             const WvAcc<1> u = wv_tile_any<T, false>(W.fu, j, 0, D / 256, xs);
             lane = tid_x() & 31;
+            const float * const cg = W.hffn, * const cu = cg ? cg + FF : nullptr;
             WvAcc<1> a;
 #pragma unroll
             for (int c = 0; c < 4; c++) {
-                const int t = 2 * (lane & 3) + (c & 1);
+                const int t = 2 * (lane & 3) + (c & 1), r = 16 * j + (lane >> 2) + 8 * (c >> 1);
                 const float s = t < T ? s_rs[t] : 0.f;
                 // (padding column t >= T, never read by wv_to_lane<T>: silu(1), not silu(0 * g), whose zero dividend sends the
                 // warp's IEEE division to its slow path at every T < 8)
-                a.v[0][c] = silu(t < T ? g.v[0][c] * s : 1.f) * (u.v[0][c] * s);
+                a.v[0][c] = silu(t < T ? hot_add(g.v[0][c], cg, r, t) * s : 1.f) * ((t < T ? hot_add(u.v[0][c], cu, r, t) : u.v[0][c]) * s);
             }
             const LaneT<T> l = wv_to_lane<T>(a, lane & 15);
 #pragma unroll
@@ -1929,14 +1950,14 @@ __device__ __noinline__ WvAcc<WvCfg<T, false>::NG> attn_kv_rh_st(const Mat m, in
 
 // non-split C fragment of tile `tile`, all token groups -> dst[t * ld + 16 tile + row] = v * s_rs[t] (wv_store's values)
 template <int T>
-__device__ __forceinline__ void wv_store_n(float * dst, int ld, int tile, const WvAcc<WvCfg<T, false>::NG> & a, const float * s_rs) {
+__device__ __forceinline__ void wv_store_n(float * dst, int ld, int tile, const WvAcc<WvCfg<T, false>::NG> & a, const float * s_rs, const float * col = nullptr) {
     const int lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
 #pragma unroll
     for (int n = 0; n < WvCfg<T, false>::NG; n++)
 #pragma unroll
         for (int c = 0; c < 4; c++) {
             const int t = 8 * n + 2 * tq + (c & 1);
-            if (t < T) dst[t * ld + 16 * tile + g + 8 * (c >> 1)] = a.v[n][c] * s_rs[t];
+            if (t < T) dst[t * ld + 16 * tile + g + 8 * (c >> 1)] = hot_add(a.v[n][c], col, 16 * tile + g + 8 * (c >> 1), t) * s_rs[t];
         }
 }
 
@@ -2189,7 +2210,12 @@ __device__ __noinline__ void dn_proj_ck(const LayerW & W, int dl, RowTab rt) {
     int lt;
     const bool isq = dn_tile(tile, -1, lt);
     const Mat & m = isq ? W.qkv : W.gate;
-    if (have) wv_pf_unit(m, lt, 0); // (phase top)
+    const float * const col = !W.hmix ? nullptr : isq ? W.hmix : W.hmix + QKV;
+    if (have) {
+        wv_pf_unit(m, lt, 0); // (phase top)
+        hot_pf(col, lt);
+    }
+    hot_rows<T>(W.hmix);
     rs_rows<T>(cB.qn);
     WvSt<T, false> st;
     wv_st_zero<T, false>(st);
@@ -2209,10 +2235,10 @@ __device__ __noinline__ void dn_proj_ck(const LayerW & W, int dl, RowTab rt) {
 #pragma unroll
                 for (int c = 0; c < 4; c++) {
                     const int t = 8 * n + 2 * tq + (c & 1), r = 16 * lt + g + 8 * (c >> 1);
-                    if (t < T && s_cvp[t]) s_cvp[t][r] = a.v[n][c] * s_rs[t];
+                    if (t < T && s_cvp[t]) s_cvp[t][r] = hot_add(a.v[n][c], col, r, t) * s_rs[t];
                 }
         } else {
-            wv_store_n<T>(cB.z, VD, lt, a, s_rs);
+            wv_store_n<T>(cB.z, VD, lt, a, s_rs, col);
         }
     }
     // the alpha / beta items after the warp's last fill (and its tile's stores): none inside the sub-chunk loop, whose state
@@ -2315,20 +2341,26 @@ __device__ __noinline__ void ffn_gu_ck(const LayerW & W) {
     const int j = t0 + (NW - 1 - warp);
     const bool have = j < t1;
     if (have && (W.fg.fm || W.fu.fm)) wv_pf_unit(W.fg.fm ? W.fg : W.fu, j, 0); // (phase top: the first sub-chunk's first unit)
+    if (have) {
+        hot_pf(W.hffn, j);
+        if (W.hffn) hot_pf(W.hffn + FF, j);
+    }
+    hot_rows<T>(W.hffn);
     // (s_rs: rs_rows inside ffn_gu_ck_sums' first fill, its ssq loads in flight with the copies; read only after the sums)
     if (W.fg.fm && W.fu.fm) {
         const bool q6 = W.fg.type == T_Q6K || W.fu.type == T_Q6K;
         const WvGU<C::NG> gu = q6 ? ffn_gu_ck_sums<T, true>(W, j, have) : ffn_gu_ck_sums<T, false>(W, j, have);
         if (have) { // GLU on the C fragments (ffn_gu_wv's), one token group at a time: its transpose and stores
             const float * s_rs = misc(nullptr);
+            const float * const cg = W.hffn, * const cu = cg ? cg + FF : nullptr;
 #pragma unroll
             for (int n = 0; n < C::NG; n++) {
                 WvAcc<1> a;
 #pragma unroll
                 for (int c = 0; c < 4; c++) {
-                    const int t = 8 * n + 2 * tq + (c & 1);
+                    const int t = 8 * n + 2 * tq + (c & 1), r = 16 * j + (lane >> 2) + 8 * (c >> 1);
                     const float s = t < T ? s_rs[t] : 0.f;
-                    a.v[0][c] = silu(gu.g.v[n][c] * s) * (gu.u.v[n][c] * s);
+                    a.v[0][c] = silu(hot_add(gu.g.v[n][c], cg, r, t) * s) * (hot_add(gu.u.v[n][c], cu, r, t) * s);
                 }
                 const LaneT<8> l = wv_to_lane<8>(a); // (token group n: tokens 8 n .. 8 n + 7)
                 float act[8];

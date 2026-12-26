@@ -127,6 +127,7 @@ struct MKEngine::Impl {
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
         int msk = 1; // the main head on it (MK_HEAD_SK); 2: beside the full pass, every row compared
         int lnf = LNF_ALL & ~LNF_BLOCK; // forms of a batched launch's phases (ModelW::lnf)
+        int loud = 1; // decode keeps the loud channel out of its int8 rounding, where the load made its columns (LayerW::dattn; other bits)
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);
@@ -621,6 +622,12 @@ struct MKEngine::Impl {
     // (sketch.cu, sketch.cuh; 23 MiB) and scores the best 8 rows of each block with lm_head's own, a quarter of the Q4_K
     // copy's bytes per draft. Only the drafts can change. The batched launches' draft heads read the Q4_K copy: with the
     // sketch, slots_open makes it (or policy dq4=1). Policy key dsk=0|1 switches it.
+    // the loud channel (LayerW::hmix, hffn; MK_LOUD): the residual channel that the file's norms name, -1: none; per layer the split's
+    // {dattn, dpost, hmix, hffn}, which set_loud puts into cW
+    int loud_channel();
+    void loud_layer(int i);
+    bool set_loud(bool on); // (hw only) true: it changed
+    std::vector<std::array<const float *, 4>> loud_p;
     bool draft_sk = true;
     int sk_rows = 0; // rows of the table the draft head screens (0: none)
     // MK_HEAD_SK: the main head of decode launches reads the sketch of the whole output layer (165 MiB; the draft

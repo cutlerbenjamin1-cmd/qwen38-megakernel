@@ -369,6 +369,9 @@ struct LayerW {
     const float *qn, *kn;
     // ffn
     Mat fg, fu, fd;
+    // the loud channel (ModelW::hc) outside decode's int8 rounding: the norms decode's writers fold in, element hc 0 (else attn_norm, post_norm),
+    // and that column of the matrices that read the rows, x its norm weight: [QKV] qkv, [VD] gate; [2][FF] ffn_gate, ffn_up (nullptr: not split)
+    const float *dattn, *dpost, *hmix, *hffn;
 };
 
 struct ModelW {
@@ -399,6 +402,7 @@ struct ModelW {
                        // (mtp_attn; the same drafts)
     int dl_n, dl_from; // with it: draft steps after a launch's first read the dl_n tiles that weighed most in the first and the
                        // newest MA_NEW positions (0: every position)
+    int hc;            // the residual channel far above the others, which LayerW::hmix / hffn hold the columns of
     int lnf;           // LNF_* bits: forms of a batched launch's phases, switched at run time (policy lanes=)
 };
 // ModelW::lnf

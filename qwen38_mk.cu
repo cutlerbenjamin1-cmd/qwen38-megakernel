@@ -1221,7 +1221,7 @@ __device__ __noinline__ void embed_prologue(RowTab rt = RowTab{}) {
 #if MK_PAR_WIDE
     if constexpr (T > MAXT) { // (more items than blocks: each block takes items b, b + G, ...; !BAT: the deep pass)
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-        const float * w0 = cW.L[0].attn_norm;
+        const float * w0 = cW.L[0].dattn;
 #pragma unroll 1
         for (int it = blockIdx.x; it < T * NB; it += gridDim.x) {
             const int t = it / NB, s = it - t * NB;
@@ -1259,7 +1259,7 @@ __device__ __noinline__ void embed_prologue(RowTab rt = RowTab{}) {
     } else {
         tok = ((volatile Ctl *) cB.ctl)->tok[t];
     }
-    const float * w0 = cW.L[0].attn_norm;
+    const float * w0 = cW.L[0].dattn;
     const int j = EMB_UB * s + warp, e = 32 * j + lane;
     float v;
     if (MK_DEV || cW.embd_t == T_Q4K) {
@@ -5935,7 +5935,7 @@ __device__ __forceinline__ int ml_view() { return s_mlb[3]; } // (main_forward_d
 __device__ __forceinline__ const LayerW & ml_W() { return cW.L[ml_L()]; }
 __device__ __forceinline__ const float * ml_wnext() {
     const int L = ml_L();
-    return (L + 1 < NL) ? cW.L[L + 1].attn_norm : cW.onorm;
+    return (L + 1 < NL) ? cW.L[L + 1].dattn : cW.onorm;
 }
 // next layer / delta-net layer: every lane of the warp reads the old value before any lane stores the new one
 __device__ __forceinline__ void ml_next_L() {
@@ -6135,12 +6135,12 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
             attn_combine<T>(ml_n(), 0, ml_L() / 4);
             gsync_dry(PH_ATTN_COMB, 16, [&] {
                 const LayerW & W = ml_W();
-                if (W.o.fm) resid_out_wv<T>(W.o, W.post_norm, true);
+                if (W.o.fm) resid_out_wv<T>(W.o, W.dpost, true);
             });
             {
                 const LayerW & W = ml_W();
-                if (W.o.fm) resid_out_wv<T>(W.o, W.post_norm);
-                else if constexpr (!MK_DEV) resid_dp<T, 6>(W.o, cB.qo, cB.x, true, W.post_norm, sm);
+                if (W.o.fm) resid_out_wv<T>(W.o, W.dpost);
+                else if constexpr (!MK_DEV) resid_dp<T, 6>(W.o, cB.qo, cB.x, true, W.dpost, sm);
             }
             gsync_dry(PH_RESID_O, 16, [&] { dry_ffn_top<T>(); });
         } else {
@@ -6154,12 +6154,12 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
             dn_core<T>(ml_W(), ml_dl(), ml_n(), ml_dnc(), ml_ncommit(), sm);
             gsync_dry(PH_DN_CORE, 2 * 16, [&] { // (dn_core: the blocks without a head arrive ~13 us early)
                 const LayerW & W = ml_W();
-                if (W.sout.fm) resid_out_wv<T>(W.sout, W.post_norm, true);
+                if (W.sout.fm) resid_out_wv<T>(W.sout, W.dpost, true);
             });
             {
                 const LayerW & W = ml_W();
-                if (W.sout.fm) resid_out_wv<T>(W.sout, W.post_norm);
-                else if constexpr (!MK_DEV) resid_dp<T, 6>(W.sout, cB.qo, cB.x, true, W.post_norm, sm);
+                if (W.sout.fm) resid_out_wv<T>(W.sout, W.dpost);
+                else if constexpr (!MK_DEV) resid_dp<T, 6>(W.sout, cB.qo, cB.x, true, W.dpost, sm);
             }
             gsync_dry(PH_RESID_SOUT, 16, [&] { dry_ffn_top<T>(); });
             ml_next_dl();
@@ -7048,7 +7048,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
     int dl = 0;
     for (int L = 0; L < NL; L++) {
         const LayerW & W = cW.L[L];
-        const float * wnext = (L + 1 < NL) ? cW.L[L + 1].attn_norm : cW.onorm;
+        const float * wnext = (L + 1 < NL) ? cW.L[L + 1].dattn : cW.onorm;
         constexpr bool WIDE = RT > 5;
         if (W.attn) {
 #if MK_PAR_WIDE
@@ -7087,11 +7087,11 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
 #endif
             gsync(epoch, PH_ATTN_COMB);
 #if MK_PAR_WIDE
-            if constexpr (CK) resid_wv_ck<RT, false, VD>(W.o, cB.qo, W.post_norm, 0); // (out in the wv layout: host check)
+            if constexpr (CK) resid_wv_ck<RT, false, VD>(W.o, cB.qo, W.dpost, 0); // (out in the wv layout: host check)
             else
 #endif
-            if (W.o.fm) resid_out_wv<RT>(W.o, W.post_norm);
-            else resid_dp<RT, 6>(W.o, cB.qo, cB.x, true, W.post_norm, sm);
+            if (W.o.fm) resid_out_wv<RT>(W.o, W.dpost);
+            else resid_dp<RT, 6>(W.o, cB.qo, cB.x, true, W.dpost, sm);
 #if MK_PAR_WIDE
             if (wpf) ck_pf_ffn(W);
 #endif
@@ -7112,11 +7112,11 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             set_view(0);
             gsync(epoch, PH_DN_CORE);
 #if MK_PAR_WIDE
-            if constexpr (CK) resid_wv_ck<RT, false, VD>(W.sout, cB.qo, W.post_norm, 0);
+            if constexpr (CK) resid_wv_ck<RT, false, VD>(W.sout, cB.qo, W.dpost, 0);
             else
 #endif
-            if (W.sout.fm) resid_out_wv<RT>(W.sout, W.post_norm);
-            else resid_dp<RT, 6>(W.sout, cB.qo, cB.x, true, W.post_norm, sm);
+            if (W.sout.fm) resid_out_wv<RT>(W.sout, W.dpost);
+            else resid_dp<RT, 6>(W.sout, cB.qo, cB.x, true, W.dpost, sm);
 #if MK_PAR_WIDE
             if (wpf) ck_pf_ffn(W);
 #endif
@@ -7251,7 +7251,7 @@ __device__ __noinline__ void main_forward_d(const Launch & P, unsigned & epoch) 
             gsync(epoch, PH_ATTN_COMB);
             {
                 const LayerW & W = ml_W();
-                resid_wv_ck<T, false, VD>(W.o, cB.qo, W.post_norm, 0);
+                resid_wv_ck<T, false, VD>(W.o, cB.qo, W.dpost, 0);
             }
             gsync(epoch, PH_RESID_O);
         } else {
@@ -7261,7 +7261,7 @@ __device__ __noinline__ void main_forward_d(const Launch & P, unsigned & epoch) 
             gsync(epoch, PH_DN_CORE);
             {
                 const LayerW & W = ml_W();
-                resid_wv_ck<T, false, VD>(W.sout, cB.qo, W.post_norm, 0);
+                resid_wv_ck<T, false, VD>(W.sout, cB.qo, W.dpost, 0);
             }
             gsync(epoch, PH_RESID_SOUT);
             ml_next_dl();

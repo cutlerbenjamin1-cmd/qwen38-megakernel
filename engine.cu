@@ -1251,6 +1251,7 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // dsk=0|1, msk=0|1: the draft head, the main head without / with the 1-bit sketch of output.weight (other drafts, the same replies);
 // msk=2: the main head with it and without, every row compared (the counts to stderr when msk changes and at the end);
 // lanes=N (the sum of LNF_* bits): forms of the parallel slots' batched launches, the same replies (LNF_DRAFT, LNF_DLIST: from other drafts);
+// loud=0|1: decode rounds the loud channel with its neighbours, or keeps it exact (other bits; with MK_LOUD's columns only);
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
     int dq4 = -1; // (applied once every item is read)
@@ -1282,6 +1283,7 @@ void MKEngine::Impl::set_tune(const Policy & p) {
         hw.lnf = lf;
         CK(mkl::set_cW(&hw.lnf, sizeof(int), offsetof(ModelW, lnf)));
     }
+    if (set_loud(p.loud)) CK(mkl::set_cW(&hw.L, sizeof(hw.L), offsetof(ModelW, L)));
     // (MK_ATT_I8's int8 queries give other bits than the low-bit layers' attention: there the default is off)
     const int mix8 = hb.att_i8 && p.mix8 == Policy{}.mix8 ? INT_MAX : p.mix8;
     if (p.tune == hw.tune && mix8 == hw.mix8 && p.mix5 == hw.mix5 && mtp1 == hw.mtp1 && dl_n == hw.dl_n && dl_from == hw.dl_from) return;
@@ -1353,6 +1355,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "lwmin") pol.lwmin = gate(k, v);
         else if (k == "dsk") pol.dsk = pol_int(k, v, 0, 1, "0 or 1"); // (without a sketch, MK_DRAFT_SK=0 or no draft vocabulary: no effect)
         else if (k == "msk") pol.msk = pol_int(k, v, 0, 2, "0, 1 or 2"); // (no effect while the head has no table)
+        else if (k == "loud") pol.loud = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "lanes") pol.lnf = pol_int(k, v, 0, LNF_ALL, "an integer from 0 to 63");
         else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 7");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");

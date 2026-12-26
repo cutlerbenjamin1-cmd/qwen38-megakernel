@@ -455,6 +455,84 @@ const float * MKEngine::Impl::up_f32(const std::string & name, size_t expect) {
     return dput<float>(t.data, mkload::f32_count(t, name, expect));
 }
 
+static std::string blk(int i, const char * s) { return "blk." + std::to_string(i) + "." + s; } // (a layer's tensor name)
+
+// Training gives a residual channel with a massive activation the smallest weight in nearly every norm before a gate / up: the channel whose
+// weight is the lowest against its layer's median (geometric mean over the layers), if it is LOUD_MIN times below it (Qwen3.8-27B: channel
+// 3994, 7.7 times; the next one 2.4 times)
+constexpr double LOUD_MIN = 4.0;
+int MKEngine::Impl::loud_channel() {
+    std::vector<double> s(D, 0.0);
+    std::vector<float> v(D), u;
+    for (int i = 0; i < NL; i++) {
+        const std::string name = blk(i, "post_attention_norm.weight");
+        const auto & t = tget(name);
+        memcpy(v.data(), t.data, mkload::f32_count(t, name, D) * sizeof(float));
+        for (float & x : v) x = fabsf(x);
+        u = v;
+        std::nth_element(u.begin(), u.begin() + D / 2, u.end());
+        for (int c = 0; c < D; c++) s[c] += std::log(std::max((double) v[c], 1e-30) / std::max((double) u[D / 2], 1e-30));
+    }
+    const int c = (int) (std::min_element(s.begin(), s.end()) - s.begin());
+    return s[c] / NL <= -std::log(LOUD_MIN) ? c : -1; // (NaN: none)
+}
+
+// layer i's part of the split: its norms with element hw.hc 0 and that column, x its norm weight, of the matrices behind them. A pair with a matrix
+// outside the wv layout (dp4a: no column in its phases) keeps its norm
+void MKEngine::Impl::loud_layer(int i) {
+    LayerW & L = hw.L[i];
+    const int hc = hw.hc;
+    const auto norm = [&](const char * name) {
+        HSet & S = hset();
+        float * o = reinterpret_cast<float *>(S.o.get(D * sizeof(float)));
+        memcpy(o, tget(blk(i, name)).data, D * sizeof(float));
+        const float w = o[hc];
+        o[hc] = 0.f;
+        return std::make_pair(dput<float>(o, D, &S), w);
+    };
+    const auto columns = [&](const char * a, int na, const char * b, int nb, float w) {
+        HSet & S = hset();
+        float * o = reinterpret_cast<float *>(S.o.get((size_t) (na + nb) * sizeof(float)));
+        for (const auto & [name, n, at] : {std::make_tuple(a, na, 0), std::make_tuple(b, nb, na)}) {
+            const auto & t = tget(blk(i, name));
+            const auto to_float = ggml_get_type_traits((ggml_type) t.type)->to_float;
+            const size_t rb = ggml_row_size((ggml_type) t.type, D), bb = ggml_row_size((ggml_type) t.type, 256); // (256: whole blocks of every type)
+            const uint8_t * const src = t.data + hc / 256 * bb;
+            float * const d = o + at;
+            parallel_rows(n, [&, rb](int64_t r) {
+                float f[256];
+                to_float(src + (size_t) r * rb, f, 256);
+                d[r] = f[hc % 256] * w;
+            });
+        }
+        return dput<float>(o, (size_t) (na + nb), &S);
+    };
+    const bool rec = std::exchange(wrec_on, false); // (MK_WDIGEST: the file's weights only)
+    std::array<const float *, 4> p = {L.attn_norm, L.post_norm, nullptr, nullptr};
+    if (!L.attn && L.qkv.fm && L.gate.fm) {
+        const auto [n, w] = norm("attn_norm.weight");
+        p[0] = n;
+        p[2] = columns("attn_qkv.weight", QKV, "attn_gate.weight", VD, w);
+    }
+    if (L.fg.fm && L.fu.fm) {
+        const auto [n, w] = norm("post_attention_norm.weight");
+        p[1] = n;
+        p[3] = columns("ffn_gate.weight", FF, "ffn_up.weight", FF, w);
+    }
+    loud_p.push_back(p);
+    wrec_on = rec;
+}
+bool MKEngine::Impl::set_loud(bool on) {
+    bool ch = false;
+    for (size_t i = 0; i < loud_p.size(); i++) {
+        LayerW & L = hw.L[i];
+        const std::array<const float *, 4> p = on ? loud_p[i] : std::array<const float *, 4>{L.attn_norm, L.post_norm, nullptr, nullptr};
+        ch |= p != std::array<const float *, 4>{L.dattn, L.dpost, L.hmix, L.hffn};
+        L.dattn = p[0], L.dpost = p[1], L.hmix = p[2], L.hffn = p[3];
+    }
+    return ch;
+}
+
 Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
     // the shape first: want() converts the whole tensor by the dims the file declares (want() keeps them)
     const gguf::Tensor & ft = src_of(name).get(name);
@@ -1022,7 +1100,6 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         mem_mark("context");
     }
 
-    auto blk = [](int i, const char * s) { return "blk." + std::to_string(i) + "." + s; };
     // The kernels take the weight type as a template argument and dispatch on each matrix's
     // type at run time (gemv_pairs_any, resid_any, ffn_gu), for Q4_K, Q5_K, Q6_K, Q8_0 and IQ4_XS (plus what want()
     // re-encodes into those). Check every role so that an unsupported type is refused at load.
@@ -1070,6 +1147,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             return sk_host(t->data, (int) t->type, ids, all);
         });
     wrec_on = true; // (MK_WDIGEST: the weight allocations from here to token_embd, without the draft ids)
+    hw.hc = mkenv::env_ll("MK_LOUD", 1, 0, 1) ? loud_channel() : -1;
     for (int i = 0; i < (has_mtp ? NLA : NL); i++) { // (no MTP block: hw.L[NL] stays empty)
         LayerW & L = hw.L[i];
         const bool mtp = i == NL;
@@ -1165,6 +1243,14 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         needq(blk(i, "ffn_gate.weight"), L.fg.type);
         needq(blk(i, "ffn_up.weight"), L.fu.type);
         needq(blk(i, "ffn_down.weight"), L.fd.type);
+        L.dattn = L.attn_norm, L.dpost = L.post_norm;
+        if (hw.hc >= 0 && !mtp) loud_layer(i);
+    }
+    set_loud(pol.loud);
+    if (mk_verbose() && hw.hc >= 0) {
+        int n = 0;
+        for (const auto & p : loud_p) n += (p[2] != nullptr) + (p[3] != nullptr);
+        fprintf(stderr, "[mk] loud channel %d: outside decode's int8 rounding in front of %d of %d DeltaNet projections and gate / up pairs\n", hw.hc, n, NL + 48);
     }
     mem_mark("weights: 64 layers + MTP");
     wv_lay = false;
