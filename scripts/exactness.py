@@ -47,7 +47,8 @@ POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"),
             ("no depth > 5 gates, deepest dropped below 0.9", "g7=0,droplast=0.9"), ("per-draft gates", "stop2=0.6,drop4=0.5"),
             ("own top-1 gates", "chain=0"), ("lookup drafts", "copy=1,cmin=4"),
             ("lookup drafts at 8 rows, 2 MTP drafts after them", "copy=1,cmin=4,cwide=0,ctail=2"),
-            ("partial sums kept in L2", "tune=0"), ("draft head on its rows, not their sketch", "dsk=0,dq4=1"), ("lm_head drafts", "dsk=0,dq4=0"))
+            ("the kernel's other forms", "tune=0,mix8=0,mix5=0"), ("draft head on its rows, not their sketch", "dsk=0,dq4=1"),
+            ("lm_head drafts", "dsk=0,dq4=0"))
 # the deep pass's keys (a -DMK_MAXD=16 build at --depths above 7), placed before dq4
 DEEP_POLICIES = (("16-row pass every cycle", "stop=0,drop=0,droplast=0,tier=0"), ("16-row pass from a chain sum of 1", "tier=1"),
                  ("stop after draft 7 below 0.3", "dstop=0.3"))

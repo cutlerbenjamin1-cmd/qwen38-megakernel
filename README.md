@@ -1,6 +1,6 @@
 # qwen38-megakernel
 
-**Qwen3.8-27B on a single 24 GB GPU, decoding 1.7-2.2x faster than llama.cpp.**
+**Qwen3.8-27B on a single 24 GB GPU, decoding 1.6-2.3x as fast as llama.cpp.**
 
 A CUDA engine and server built for one model. On an RTX 3090 it decodes 172 tok/s on short prompts and 120 tok/s with
 100k tokens of context, and fits the model's full 262k context on the card: older K / V drop to 5-6 bits (K

@@ -1193,10 +1193,12 @@ void MKEngine::Impl::set_tune(const Policy & p) {
         hw.sk_main = sm;
         CK(mkl::set_cW(&hw.sk_main, sizeof(int), offsetof(ModelW, sk_main)));
     }
-    if (p.tune == hw.tune && p.mix8 == hw.mix8 && p.mix5 == hw.mix5) return;
-    if (hb.att_i8 && (p.mix8 != INT_MAX || p.mix5 != INT_MAX)) // (their fp16 queries give other bits than MK_ATT_I8's)
+    // (MK_ATT_I8's int8 queries give other bits than the low-bit layers' attention: there the default is off)
+    const int mix8 = hb.att_i8 && p.mix8 == Policy{}.mix8 ? INT_MAX : p.mix8;
+    if (hb.att_i8 && (mix8 != INT_MAX || p.mix5 != INT_MAX))
         throw std::runtime_error("policy mix8 / mix5: not with MK_ATT_I8");
-    hw.tune = p.tune, hw.mix8 = p.mix8, hw.mix5 = p.mix5;
+    if (p.tune == hw.tune && mix8 == hw.mix8 && p.mix5 == hw.mix5) return;
+    hw.tune = p.tune, hw.mix8 = mix8, hw.mix5 = p.mix5;
     static_assert(offsetof(ModelW, mix5) == offsetof(ModelW, tune) + 2 * sizeof(int), "one copy of the three");
     CK(mkl::set_cW(&hw.tune, 3 * sizeof(int), offsetof(ModelW, tune)));
 }

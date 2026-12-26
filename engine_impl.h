@@ -98,8 +98,9 @@ struct MKEngine::Impl {
         // the draft vocabulary. newest: of a sequence with more than DV_WORDS words, those used last (0: the first); feed: in a
         // sampled reply also the best `feed` words of each verified row (0: none)
         int newest = 1, feed = 8;
-        // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5)
-        int tune = TUNE_FDISC | TUNE_ADISC, mix8 = INT_MAX, mix5 = INT_MAX;
+        // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5). mix8: 8-row launches gain
+        // from about 22k positions on (attn_core -2.5% at 38k, -5.8% at 97k), launches of up to 5 rows at no context
+        int tune = TUNE_FDISC | TUNE_ADISC, mix8 = 24576, mix5 = INT_MAX;
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
         int msk = 1; // the main head on it (MK_HEAD_SK=1); 2: beside the full pass, every row compared
     } pol;
