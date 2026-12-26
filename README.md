@@ -88,7 +88,7 @@ model as below (the `.venv` and `hf download` lines) and run `scripts/serve.sh` 
 git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout v1.0.0
 cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF
 cmake --build ../llama.cpp/build --target llama mtmd -j4
-make -j2                          # the served configuration: about 15 minutes, up to ~24 GiB of RAM in ptxas
+make -j2                          # the served configuration: about 15 minutes, up to ~27 GiB of RAM in ptxas
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_hub
 .venv/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
 scripts/serve.sh                  # http://127.0.0.1:8080: 120k context, 7 drafts, exact reuse, images on
@@ -143,7 +143,7 @@ Speculative decoding is lossless on paper, but verifying several tokens in one p
 one, so in practice greedy output moves with drafting: on the 282 benchmark questions, llama.cpp b12024's greedy answer
 differs from its own without drafts on 113 at 4 drafts and on 113 at 7, and between 4 and 7 on 9 (8 of them reproducibly
 from the depth). A reused cache or another compiler can drift the same way. This engine is built so none of them change
-the output. All 282 of its answers are the same at 7 drafts as with none:
+the output. All 282 of its answers were the same at 7 drafts as with none (2026-11-06):
 
 - **Drafting never changes the answer.** Greedy token ids are identical at 0, 4 and 7 drafts, over about 2,000 tokens of
   output and under every draft policy. Sampled output keeps the distribution of sampling without drafts (chi-square
@@ -191,8 +191,7 @@ weight and where low-bit storage costs accuracy.
 | read a 101.6k-token prompt (2026-11-06) | 68.5 s | 71.1 s | 70.7 s |
 
 At the full context, preset F reads a 260,896-token prompt in about 4.4 minutes and decodes at that depth at 80 tok/s,
-and 4 of 4 needle-in-a-haystack questions came back right. A conversation shorter than the window never leaves 8 bits, so
-preset D's output there is q8_0's.
+and 4 of 4 needle-in-a-haystack questions came back right. A conversation shorter than the window never leaves 8 bits.
 
 ```sh
 scripts/serve.sh 8080 262144                                      # the full context (preset F above 176k)
@@ -260,7 +259,7 @@ also need the context window set by hand, some the image flag or the thinking le
   once per cycle however many tokens are verified.
 - **DeltaNet rollback by lazy replay.** The recurrent state commits only through the surely-accepted token; rejected
   drafts cost no state snapshots.
-- **Attention straight from the q8_0 cache:** a software-pipelined decode kernel, and Q K^T on int8 tensor cores in
+- **Attention straight from the 8-bit cache:** a software-pipelined decode kernel, and Q K^T on int8 tensor cores in
   prefill. The batched tensor-core prefill reads a 101.6k-token prompt in 68.3 s.
 
 The full tour: [docs/ENGINE.md](docs/ENGINE.md).
@@ -272,7 +271,7 @@ The full tour: [docs/ENGINE.md](docs/ENGINE.md).
   SMs at any draft count. Making its batched passes work on 50-79 SMs (A10, L4, RTX A5000) is open, and a pull request
   is welcome.
 - **CUDA 13.2** (older 12.x versions are untested), Linux, WSL2 or Windows 10 / 11 x64.
-- **RAM:** ~22 GiB free to compile the served configuration. At run time, page-locked host memory for parked
+- **RAM:** ~27 GiB free to compile the served configuration. At run time, page-locked host memory for parked
   conversations up to `MK_PARK_MIB` (8 GiB by default, allocated as needed).
 - **llama.cpp v1.0.0** (b12359) next to this repository, **Python 3.10+** with jinja2 3.1.6+, an x86-64 CPU with AVX2 + FMA for the
   fast image encoder, and ffmpeg for video (optional).

@@ -7,7 +7,7 @@ override ARCH := sm_$(patsubst sm_%,%,$(ARCH))
 # the engine's extra -D flags: none for the served build; debug / experiment builds, e.g. MKFLAGS=-DMK_SPEC_LOG=1; the
 # opt-in builds in development: MKFLAGS=-DMK_MAXD=16 (the deep pass), -DMK_ATT_I8=1 (int8 decode attention),
 # -DMK_L2_TUNE=1 (the L2 prefetch budgets from the environment).
-# ptxas peaks at ~24 GiB of RAM (~35 GiB with -DMK_KV_OLD=1 and in the builds that imply it).
+# ptxas peaks at ~27 GiB of RAM (~35 GiB with -DMK_KV_OLD=1 and in the builds that imply it).
 MKFLAGS ?=
 # DEV=1 (make dev): the developer build, for a kernel change's first tests. One device module, the one-sequence decode
 # kernel and the prefill kernels, with the weight types of UD-Q4_K_XL v3.1 only: no parallel slots, other model files
@@ -37,7 +37,7 @@ NVFLAGS = -O3 -std=c++17 $(NVARCH) -Xptxas=-dlcm=cg,-v -Xcompiler=-fPIC $(MKFLAG
 # hashes `nvcc -E`, which is only the device-side preprocessing, without the -D flags: a -D that changes only host-side
 # code (#ifndef __CUDA_ARCH__, e.g. in the CUDA headers) would get the other build's object back. No effect without ccache.
 export CCACHE_DEPEND ?= 1
-# Most of the build is ptxas on the megakernel (one thread, ~24 GiB heap). It runs ~20% faster when glibc's malloc asks
+# Most of the build is ptxas on the megakernel (one thread, ~27 GiB heap). It runs ~20% faster when glibc's malloc asks
 # for transparent huge pages, which this tunable does (glibc 2.35+; nothing changes where THP is off). Same machine code.
 export GLIBC_TUNABLES ?= glibc.malloc.hugetlb=1
 # g++ writes llama.cpp's header paths (asserts' __FILE__) as llama.cpp/..., not the tree's absolute path under the
