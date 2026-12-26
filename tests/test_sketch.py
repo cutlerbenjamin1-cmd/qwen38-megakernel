@@ -1,7 +1,7 @@
 """The 1-bit sketch of output.weight without a GPU: sketch.cu's rotations and value order and sketch.cuh's thresholds, cut out of
 the sources into a small library (a C++ compiler on PATH). The rotations are the same numbers on every system (the drafts of a reply, so a reference's
-draft counts, depend on them), orthogonal, and their estimates have the error the bound assumes; the table's input order is the
-activation buffers' (q32_store)."""
+draft counts, depend on them), orthogonal, and their estimates have the error the bound assumes; the draft head's directions hold the
+rows' energy; the table's input order is the activation buffers' (q32_store)."""
 import ctypes
 import math
 import os
@@ -25,7 +25,10 @@ TU = EXPORT + r'''
 #include <cstring>
 #include <vector>
 @RNG@;
+@ORTHO@
 @HAAR@
+@MATMUL@
+@SUB@
 @POS@
 EXPORT void mkt_haar(uint64_t seed, double * q) { haar256(seed, q); }
 EXPORT int mkt_pos(int j) { return unit_pos(j); }
@@ -79,6 +82,47 @@ EXPORT uint64_t mkt_print(const double * q) { // of the values as the tables sta
     }
     return h;
 }
+// rows [rows][n] with a falling spectrum in random directions: how far subspace256's directions are from orthonormal, the share of the
+// rows' energy they hold and the share the best 256 directions (the spectrum's largest) hold
+EXPORT void mkt_subspace(int rows, int n, double * out, uint64_t * print) {
+    Rng g{5};
+    std::vector<double> b((size_t) n * n), p;
+    for (double & x : b) x = g.normal();
+    ortho(b.data(), n, n);
+    std::vector<float> x((size_t) rows * n, 0.f);
+    double best = 0, all = 0, held = 0, off = 0;
+    for (int r = 0; r < rows; r++) {
+        std::vector<double> t(n, 0.0);
+        for (int k = 0; k < n; k++) {
+            const double c = g.normal() / (1.0 + 0.02 * k);
+            all += c * c, best += k < 256 ? c * c : 0.0;
+            for (int i = 0; i < n; i++) t[i] += c * b[k * n + i];
+        }
+        for (int i = 0; i < n; i++) x[(size_t) r * n + i] = (float) t[i];
+    }
+    subspace256(x.data(), rows, n, 11, p);
+    for (int r = 0; r < rows; r++)
+        for (int o = 0; o < 256; o++) {
+            double s = 0;
+            for (int i = 0; i < n; i++) s += x[(size_t) r * n + i] * p[(size_t) i * 256 + o];
+            held += s * s;
+        }
+    for (int o = 0; o < 256; o += 5)
+        for (int q = 0; q < 256; q++) {
+            double s = 0;
+            for (int i = 0; i < n; i++) s += p[(size_t) i * 256 + o] * p[(size_t) i * 256 + q];
+            off = std::max(off, std::fabs(s - (o == q)));
+        }
+    out[0] = off, out[1] = held / all, out[2] = best / all;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (double v : p) {
+        const float f = (float) v;
+        uint32_t u;
+        memcpy(&u, &f, 4);
+        h = (h ^ u) * 0x100000001b3ull;
+    }
+    *print = h;
+}
 // draws rotations, each with nw rows w (uneven ones: the bound is per row) and one h: the estimate's error over its own sigma
 EXPORT void mkt_errors(int draws, int nw, double * out) {
     std::vector<double> R(65536), w(256), h(256), y(256), z(256);
@@ -120,8 +164,6 @@ using std::min;
 #define __logf mkt_logf
 static float mkt_expf(float x) { return expf(x); }
 static float mkt_logf(float x) { return logf(x); }
-#undef INFINITY
-constexpr float INFINITY = HUGE_VALF;
 @THETA@
 @CLOSED@
 @PROBS@
@@ -198,6 +240,8 @@ class Sketch(unittest.TestCase):
             src = Path(cls.dir, "sketch.cpp")
             tu = TU
             for name, head, path in (("@RNG@", "struct Rng {", "sketch.cu"), ("@HAAR@", "void haar256(uint64_t seed, double * q) {", "sketch.cu"),
+                                     ("@ORTHO@", "void ortho(double * a, int n, int k) {", "sketch.cu"),
+                                     ("@MATMUL@", "void matmul(", "sketch.cu"), ("@SUB@", "void subspace256(", "sketch.cu"),
                                      ("@POS@", "int unit_pos(int j) {", "sketch.cu"),
                                      ("@THETA@", "__device__ __noinline__ float skm_theta(", "sketch.cuh"),
                                      ("@CLOSED@", "__device__ __noinline__ bool skm_closed(", "sketch.cuh"),
@@ -218,6 +262,7 @@ class Sketch(unittest.TestCase):
             cls.lib.mkt_round_norm.argtypes, cls.lib.mkt_round_norm.restype = [ctypes.c_void_p], ctypes.c_double
             cls.lib.mkt_ln.argtypes, cls.lib.mkt_ln.restype = [ctypes.c_double], ctypes.c_double
             cls.lib.mkt_normals.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p]
+            cls.lib.mkt_subspace.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
             cls.lib.mkt_errors.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
             cls.lib.mkt_rounds.argtypes = [ctypes.c_uint] + [ctypes.c_int] * 4 + [ctypes.c_float] * 3 + [ctypes.POINTER(ctypes.c_int)]
         except BaseException:
@@ -241,6 +286,13 @@ class Sketch(unittest.TestCase):
                 s = math.fsum(q[256 * i + k] * q[256 * j + k] for k in range(256))
                 self.assertLess(abs(s - (i == j)), 1e-12)
         self.assertEqual(f"{self.lib.mkt_print(q):016x}", "46aee747adb3bb3a")
+
+    def test_the_draft_heads_directions_hold_the_rows_and_are_the_same_on_every_system(self):
+        o, h = (ctypes.c_double * 3)(), ctypes.c_uint64()
+        self.lib.mkt_subspace(700, 512, o, ctypes.byref(h))
+        self.assertLess(o[0], 1e-12)
+        self.assertGreater(o[1], 0.97 * o[2])
+        self.assertEqual(f"{h.value:016x}", "714ed65727f753ff")
 
     def test_the_tables_rounding_stays_below_the_bounds_allowance(self):
         src = (ROOT / "mk_shared.cuh").read_text(encoding="utf-8")

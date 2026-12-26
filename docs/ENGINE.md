@@ -220,14 +220,14 @@ model and all 15 `blk.64` tensors are there. A model file without the layer (`bl
 or MTP KV slot (1/17 of the KV cache), and the prefill skips the MTP block's K / V. Greedy output equals the drafted
 engine's at depth 0 bit for bit (checked on UD-Q4_K_XL).
 
-The draft head reads a sketch of its rows (`MK_DRAFT_SK`, on by default; [SKETCH.md](SKETCH.md)): one bit per weight of the
-33,280 rows of the draft vocabulary and a few numbers per row, 23 MiB, built on the GPU at load. Each draft pass estimates
-every row from it and scores the best 8 of each block with lm_head's rows, about a quarter of the bytes of all rows in Q4_K.
+The draft head reads a sketch of its rows (`MK_DRAFT_SK`, on by default; [SKETCH.md](SKETCH.md)): the signs of 2,560 projections of
+each of the 33,280 rows of the draft vocabulary and a few numbers per row, 11 MiB, made at load. Each draft pass estimates
+every row from it and scores the best 8 of each block with lm_head's rows, an eighth of the bytes of all rows in Q4_K.
 Tokens added to the draft vocabulary on the fly are scored from lm_head as they stream. Greedy output and the sampled
 distribution are unchanged (the main head verifies); the policy key `dsk=0|1` switches it at run time. Without it
 (`MK_DRAFT_SK=0`), and in the parallel slots' batched draft passes, the draft head reads a Q4_K copy of its rows
-(`MK_DRAFT_Q4`, 91 MiB, 0.8 s to make; `0`: lm_head itself). `MK_HEAD_SK=1` lets the main head use such a table of the whole
-output layer.
+(`MK_DRAFT_Q4`, 91 MiB, 0.8 s to make; `0`: lm_head itself). `MK_HEAD_SK=1` lets the main head use a table of one bit per
+weight of the whole output layer.
 
 Gate and up projections of different types (25 of the 65 layers of UD-Q4_K_XL) are read each in its own type over the
 shared activations in decode. In prefill one mixed-type fused GEMM computes both (warps 0-3 gate rows, warps 4-7 up

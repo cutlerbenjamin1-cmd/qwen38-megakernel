@@ -1,14 +1,19 @@
-// The output heads on the 1-bit sketch of output.weight (mk_shared.cuh: the table's and the rotated rows' layouts; sketch.cu
-// builds the table). A pass over the sketch estimates every row's logit from 696 bytes instead of 4,200; the rows that can
-// matter are then scored with lm_head's own arithmetic. Included by qwen38_mk.cu after lm_head, inside its namespace.
+// The output heads on the 1-bit sketches of output.weight (mk_shared.cuh: the tables' and the turned rows' layouts; sketch.cu
+// builds the tables; docs/SKETCH.md). A pass over a sketch estimates every row's logit from 696 bytes (the draft head's: 344)
+// instead of 4,200; the rows that can matter are then scored with lm_head's own arithmetic. Included by qwen38_mk.cu after
+// lm_head, inside its namespace.
 //
 // The estimate of <w, h>: <c, h> + sum_j coef_j <u_j, h> + sum_b g_b <signs_b, h_b R_b>, h = the int8 activations as lm_head
-// reads them (before the row's norm scale). It is unbiased over the draw of the rotations R_b.
+// reads them (before the row's norm scale).
+//
+// Most of this code runs once per launch or draft step from a cold instruction cache: loops, not unrolled copies, outside the tile
+// loops.
 
-// -DMK_SK_DELAY=1 (tests): a warp waits 40 us right before it writes what another block reads: SKW_ROT the rotated rows, SKW_BEST a
-// block's best, SKW_TH the thresholds, SKW_PUT the values handed over, SKW_CAND the candidates, SKW_DBEST and SKW_DLSE the draft
-// head's best rows and sums. ModelW::sk_delay: the points (bits) that wait. A barrier that does not cover the write shows as another result.
-enum { SKW_ROT = 1, SKW_BEST = 2, SKW_TH = 4, SKW_PUT = 8, SKW_CAND = 16, SKW_DBEST = 32, SKW_DLSE = 64 };
+// -DMK_SK_DELAY=1 (tests): a warp waits 40 us right before it writes what another block (SKW_SUM: another warp) reads: SKW_ROT the turned
+// rows, SKW_BEST a block's best, SKW_TH the thresholds, SKW_PUT the values handed over, SKW_CAND the candidates, SKW_DBEST and SKW_DLSE the
+// draft head's best rows and sums, SKW_SUM the main head's scalars. ModelW::sk_delay: the points (bits) that wait. A hand-over that does
+// not cover the write shows as another result.
+enum { SKW_ROT = 1, SKW_BEST = 2, SKW_TH = 4, SKW_PUT = 8, SKW_CAND = 16, SKW_DBEST = 32, SKW_DLSE = 64, SKW_SUM = 128 };
 // benches (SKM_STATS): thread 0's time at step k of this block, [k][block] at g_sk_t
 #ifdef SKM_STATS
 __device__ unsigned long long * g_sk_t;
@@ -34,12 +39,7 @@ __device__ __forceinline__ void mma_b1(int (&d)[4], const uint4 & a, const uint2
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y), "r"(0));
 }
 
-// Rows t0 .. t0 + T - 1 of q turned for the sketch pass, into cB.skact rows 0 .. T - 1 (a grid barrier before the readers). One
-// item = 32 of a 256-block's 256 rotated values; two items per block at a time, 8 warps each, 4 values (and at most one of the
-// block's products with c and the directions) per warp. The step of the 8-bit values is SK_CLIP standard deviations of a
-// rotated value / 127; the sum of what lies beyond it is kept (SKA_CL). skip: the first `skip` blocks take no items.
-// pos >= 0 (the main head): the values are rounded at random, up with the probability of their fraction, by numbers of the
-// row's position pos + t (the bound needs errors of mean zero); -1: to the nearest.
+// The random rounding of a turned value (sk_rotate, the main head): a uniform number of the row's position and the value's index
 __device__ __forceinline__ float sk_unif(unsigned pos, unsigned i) {
     unsigned x = (pos * 5120u + i) * 0x9E3779B1u ^ 0x5B4C9A3Du;
     x = (x ^ (x >> 15)) * 0x2C1B3C6Du;
@@ -47,10 +47,32 @@ __device__ __forceinline__ float sk_unif(unsigned pos, unsigned i) {
     x ^= x >> 15;
     return (float) (x >> 8) * (1.f / 16777216.f);
 }
+
+// the warp's 32 8-bit values v (lane o: value 32 w + o of 256-block b) as bit planes of row t's planes at pl, and their sum to *x
+__device__ __forceinline__ void sk_planes(int v, int b, int w, uint8_t * pl, float * x) {
+    const int lane = threadIdx.x & 31;
+    unsigned pw = 0;
+#pragma unroll 1
+    for (int p = 0; p < 8; p++) {
+        const unsigned m = __ballot_sync(0xffffffffu, (v >> p) & 1);
+        if (lane == p) pw = m;
+    }
+    int s = v;
+#pragma unroll 1
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane < 8) reinterpret_cast<unsigned *>(pl + b * 256)[2 * (4 * lane + (w & 3)) + (w >> 2)] = pw;
+    if (lane == 8) *x = __int_as_float(s);
+}
+
+// Rows t0 .. t0 + T - 1 of q turned for the main head's sketch, into cB.skact rows 0 .. T - 1 (a grid barrier before the readers). One
+// item = 32 of a 256-block's 256 values; two items per block at a time, 8 warps each, 4 values (and at most one of the block's
+// products with c and the directions) per warp. The step of the 8-bit values is SK_CLIP standard deviations of a turned value / 127;
+// the sum of what lies beyond it is kept (SKA_CL). They are rounded at random, up with the probability of their fraction, by
+// numbers of the row's position pos + t (the bound needs errors of mean zero). skip: the first `skip` blocks take no items.
 template <int T>
 __device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, int pos) {
     static_assert(2 * T <= NW, "sk_rotate: a warp per item and row packs the planes");
-    constexpr int NI = SK_NB * 8;
+    constexpr int NI = SK_NB * 8, NO = 5;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, half = warp >> 3, j = warp & 7;
     const int ng = gridDim.x - skip, bi = blockIdx.x - skip;
     if (bi < 0) return;
@@ -59,56 +81,69 @@ __device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, int pos
     for (int i0 = bi; i0 < NI; i0 += 2 * ng) {
         const int it = i0 + half * ng;
         if (it < NI) {
-            const int b = it >> 3, w = it & 7, e = 8 * w + j;
+            const int b = it >> 3, w = it & 7, e = 8 * w + j, u = 8 * b + ((lane & 15) >> 1), part = lane >> 4;
             const __half * R = cW.sk_rot + (size_t) (b * SK_ROT + 32 * w + 4 * j) * 256 + 8 * lane;
-            constexpr int NO = 5;
+            uint4 v[NO];
+#pragma unroll
+            for (int o = 0; o < NO; o++)
+                v[o] = o < 4 ? *reinterpret_cast<const uint4 *>(R + o * 256)
+                     : e <= SK_J ? *reinterpret_cast<const uint4 *>(cW.sk_rot + (size_t) (b * SK_ROT + 256 + e) * 256 + 8 * lane)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            uint2 hv[T];
+            float hd[T];
+#pragma unroll
+            for (int t = 0; t < T; t++) { // (every row's load before the first is waited for)
+                const size_t gu = (size_t) (t0 + t) * q.U + u;
+                hv[t] = __ldcg(reinterpret_cast<const uint2 *>((part ? q.xb : q.xa) + gu * 16 + 8 * (lane & 1)));
+                const unsigned dx = __ldcg(&q.meta[gu].x);
+                hd[t] = __half2float(__ushort_as_half((unsigned short) (dx >> (16 * part))));
+            }
             float r[NO][8];
-            {
-                uint4 v[NO];
 #pragma unroll
-                for (int o = 0; o < NO; o++)
-                    v[o] = o < 4 ? *reinterpret_cast<const uint4 *>(R + o * 256)
-                         : e <= SK_J ? *reinterpret_cast<const uint4 *>(cW.sk_rot + (size_t) (b * SK_ROT + 256 + e) * 256 + 8 * lane)
-                                     : make_uint4(0u, 0u, 0u, 0u);
+            for (int o = 0; o < NO; o++) {
+                const unsigned a[4] = {v[o].x, v[o].y, v[o].z, v[o].w};
 #pragma unroll
-                for (int o = 0; o < NO; o++) {
-                    const unsigned a[4] = {v[o].x, v[o].y, v[o].z, v[o].w};
-#pragma unroll
-                    for (int k = 0; k < 4; k++) {
-                        const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&a[k]));
-                        r[o][2 * k] = f.x;
-                        r[o][2 * k + 1] = f.y;
-                    }
+                for (int k = 0; k < 4; k++) {
+                    const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&a[k]));
+                    r[o][2 * k] = f.x;
+                    r[o][2 * k + 1] = f.y;
                 }
             }
-            const int u = 8 * b + ((lane & 15) >> 1), part = lane >> 4;
-            // (cold code, run once per launch: one body for the T rows, not T copies to fetch)
 #pragma unroll 1
             for (int t = 0; t < T; t++) {
-                const size_t gu = (size_t) (t0 + t) * q.U + u;
-                const uint2 hv = __ldcg(reinterpret_cast<const uint2 *>((part ? q.xb : q.xa) + gu * 16 + 8 * (lane & 1)));
-                const float2 dx = __half22float2(*reinterpret_cast<const __half2 *>(&q.meta[gu].x));
-                const float d = part ? dx.y : dx.x;
+                uint2 hx = make_uint2(0u, 0u);
+                float d = 0.f;
+#pragma unroll
+                for (int k = 0; k < T; k++) // (a select: the arrays stay in registers)
+                    if (k == t) {
+                        hx = hv[k];
+                        d = hd[k];
+                    }
                 float h[8], ss = 0.f, y[NO];
 #pragma unroll
-                for (int k = 0; k < 8; k++) h[k] = d * (float) (int8_t) ((k < 4 ? hv.x : hv.y) >> (8 * (k & 3)));
+                for (int k = 0; k < 8; k++) {
+                    h[k] = d * (float) (int8_t) ((k < 4 ? hx.x : hx.y) >> (8 * (k & 3)));
+                    ss += h[k] * h[k];
+                }
 #pragma unroll
                 for (int o = 0; o < NO; o++) {
                     y[o] = 0.f;
 #pragma unroll
                     for (int k = 0; k < 8; k++) y[o] += h[k] * r[o][k];
-                    y[o] = wsum(y[o]);
                 }
+#pragma unroll 1
+                for (int x = 16; x > 0; x >>= 1) { // (the six sums over the warp, side by side)
+                    ss += __shfl_xor_sync(0xffffffffu, ss, x);
 #pragma unroll
-                for (int k = 0; k < 8; k++) ss += h[k] * h[k];
-                ss = wsum(ss);
+                    for (int o = 0; o < NO; o++) y[o] += __shfl_xor_sync(0xffffffffu, y[o], x);
+                }
                 // (every warp of the block's 8 items has the same ss: the same sums in the same order)
                 const float st = sqrtf(ss) * (SK_CLIP / 16.f / 127.f), inv = st > 0.f ? 1.f / st : 0.f;
                 if (lane < 4) {
-                    const float v = (lane == 0 ? y[0] : lane == 1 ? y[1] : lane == 2 ? y[2] : y[3]) * inv;
-                    const float c = fminf(fmaxf(v, -127.f), 127.f), u = pos < 0 ? 0.5f : sk_unif((unsigned) (pos + t), 256 * b + 32 * w + 4 * j + lane);
-                    si[(half * T + t) * 32 + 4 * j + lane] = min((int) floorf(c + u), 127);
-                    sc[(half * T + t) * 32 + 4 * j + lane] = fabsf(v - c) * st;
+                    const float z = (lane == 0 ? y[0] : lane == 1 ? y[1] : lane == 2 ? y[2] : y[3]) * inv;
+                    const float c = fminf(fmaxf(z, -127.f), 127.f), u1 = sk_unif((unsigned) (pos + t), 256 * b + 32 * w + 4 * j + lane);
+                    si[(half * T + t) * 32 + 4 * j + lane] = min((int) floorf(c + u1), 127);
+                    sc[(half * T + t) * 32 + 4 * j + lane] = fabsf(z - c) * st;
                 }
                 float * const af = reinterpret_cast<float *>(cB.skact + (size_t) t * SK_ACT + SK_PLB) + b * SKA_N;
                 if (lane == 4 && e == 0) af[SKA_D] = st;
@@ -119,128 +154,130 @@ __device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, int pos
         __syncthreads();
         const int k = warp / T, t = warp - k * T, it1 = i0 + k * ng;
         if (k < 2 && it1 < NI) {
-            const int b = it1 >> 3, w = it1 & 7, v = si[(k * T + t) * 32 + lane];
+            const int b = it1 >> 3, w = it1 & 7;
             const float cl = wsum(sc[(k * T + t) * 32 + lane]);
-            unsigned pw = 0;
-#pragma unroll
-            for (int p = 0; p < 8; p++) {
-                const unsigned m = __ballot_sync(0xffffffffu, (v >> p) & 1);
-                if (lane == p) pw = m;
-            }
-            int x = v;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
-            sk_wait(SKW_ROT, warp == 1 && blockIdx.x % 16 == 5);
             uint8_t * const ar = cB.skact + (size_t) t * SK_ACT;
             float * const af = reinterpret_cast<float *>(ar + SK_PLB) + b * SKA_N;
-            if (lane < 8) reinterpret_cast<unsigned *>(ar + b * 256)[2 * (4 * lane + (w & 3)) + (w >> 2)] = pw;
-            if (lane == 8) af[SKA_X + w] = __int_as_float(x);
+            sk_wait(SKW_ROT, warp == 1 && blockIdx.x % 16 == 5);
+            sk_planes(si[(k * T + t) * 32 + lane], b, w, ar, af + SKA_X + w);
             if (lane == 9) af[SKA_CL + w] = cl;
         }
         __syncthreads();
     }
 }
 
-// the first lines of the tiles this block's warps read first (rows: the table's, for this head), to L2 while the rows are turned
+// The same for the draft head's sketch, into cB.skact rows of SD_ACT bytes: one item (32 of a 512-block's 256 values) per block, two values per
+// warp, by int8 products; rounded to the nearest
+template <int T>
+__device__ __noinline__ void sd_rotate(const QBuf & q, int t0, int skip) {
+    constexpr int NI = SD_NB * 8, NO = 3;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, ng = gridDim.x - skip, bi = blockIdx.x - skip;
+    if (bi < 0) return;
+    float * const sy = reinterpret_cast<float *>(smem); // [T][33]: the values, the step
+    for (int it = bi; it < NI; it += ng) {
+        const int b = it >> 3, w = it & 7;
+        {
+            // lane l: 16 of the block's 512 inputs, one half (A or B) of a unit
+            const int u = 8 * (2 * b + (lane >> 4)) + (lane & 7), part = (lane >> 3) & 1;
+            const bool mean = warp == 0 && w == 0;
+            const int o0 = b * SD_ROT + 32 * w + 2 * warp;
+            const float * const sp = reinterpret_cast<const float *>(cW.sd_rot + SD_STEP);
+            int4 r[NO];
+            float so[NO];
+#pragma unroll
+            for (int o = 0; o < NO; o++) {
+                const int i = o < 2 ? o0 + o : b * SD_ROT + 256;
+                r[o] = o < 2 || mean ? *reinterpret_cast<const int4 *>(cW.sd_rot + (size_t) i * SD_K + 16 * lane) : make_int4(0, 0, 0, 0);
+                so[o] = sp[i];
+            }
+#pragma unroll 1
+            for (int t = 0; t < T; t++) {
+                const size_t gu = (size_t) (t0 + t) * q.U + u;
+                const int4 h = __ldcg(reinterpret_cast<const int4 *>(part ? q.xb : q.xa) + gu);
+                const float d = __half2float(__ushort_as_half((unsigned short) (__ldcg(&q.meta[gu].x) >> (16 * part))));
+                float y[NO], ss = d * d * (float) __dp4a(h.w, h.w, __dp4a(h.z, h.z, __dp4a(h.y, h.y, __dp4a(h.x, h.x, 0))));
+#pragma unroll
+                for (int o = 0; o < NO; o++) y[o] = d * (float) __dp4a(h.w, r[o].w, __dp4a(h.z, r[o].z, __dp4a(h.y, r[o].y, __dp4a(h.x, r[o].x, 0))));
+#pragma unroll 1
+                for (int x = 16; x > 0; x >>= 1) {
+                    ss += __shfl_xor_sync(0xffffffffu, ss, x);
+#pragma unroll
+                    for (int o = 0; o < NO; o++) y[o] += __shfl_xor_sync(0xffffffffu, y[o], x);
+                }
+                if (lane < 2) sy[t * 33 + 2 * warp + lane] = lane ? y[1] * so[1] : y[0] * so[0];
+                if (lane == 2 && warp == 0) sy[t * 33 + 32] = sqrtf(ss) * (SK_CLIP / 16.f / 127.f);
+                if (lane == 3 && mean) reinterpret_cast<float *>(cB.skact + (size_t) t * SD_ACT + SD_PLB)[b * SDA_N + SDA_C] = y[2] * so[2];
+            }
+        }
+        __syncthreads();
+        if (warp < T) {
+            uint8_t * const ar = cB.skact + (size_t) warp * SD_ACT;
+            float * const af = reinterpret_cast<float *>(ar + SD_PLB) + b * SDA_N;
+            const float st = sy[warp * 33 + 32], v = st > 0.f ? sy[warp * 33 + lane] / st : 0.f;
+            sk_wait(SKW_ROT, blockIdx.x % 16 == 5);
+            sk_planes((int) rintf(fminf(fmaxf(v, -127.f), 127.f)), b, w, ar, af + SDA_X + w);
+            if (lane == 9 && w == 0) af[SDA_D] = st;
+        }
+        __syncthreads();
+    }
+}
+
+// the first lines of the tiles this block's warps read first, to L2 while the rows are turned
 constexpr int SK_PFL = 16;
-__device__ __forceinline__ void sk_pf(int rows, int lines = SK_PFL) {
+__device__ __forceinline__ void sk_pf(const uint8_t * tab, int tile, int nt, int lines = SK_PFL) {
     for (int i = tid_x(); i < NW * lines; i += NT) {
         const int w = i / lines, s = w * (int) gridDim.x + (int) ctaid_x();
-        if (16 * s < rows) pf_l2s(cW.sk + (size_t) s * SK_TILE + 128 * (i - w * lines));
+        if (s < nt) pf_l2s(tab + (size_t) s * tile + 128 * (i - w * lines));
     }
 }
 
-// a block's copy of T rotated rows in shared memory at `at`: planes uint2 [T][SK_NB][32], then per row and 256-block the lanes'
-// (factor of the popcounts, offset) float2 [T][SK_NB][4], then the products with c and the directions, float [T][1 + SK_J].
-// aux: room for the rows' scalars, float [T][SK_NB][SKA_N] (the caller may read them until its next barrier). sk_fill_copy issues
-// the copies (the caller commits, waits, and has a barrier), sk_fill_sum makes the rest from them (a barrier before the readers)
-constexpr int SK_CFB = SK_NB * 4 * 8;
-constexpr int sk_sm_bytes(int T) { return T * (SK_PLB + SK_CFB + (1 + SK_J) * 4); }
-template <int T>
-__device__ __forceinline__ void sk_fill_copy(uint8_t * at, uint8_t * aux) {
-    for (int i = threadIdx.x; i < T * SK_ACT / 16; i += NT) {
-        const int t = i / (SK_ACT / 16), k = i - t * (SK_ACT / 16);
-        cp_async16(k < SK_PLB / 16 ? at + (t * (SK_PLB / 16) + k) * 16 : aux + (t * ((SK_ACT - SK_PLB) / 16) + k - SK_PLB / 16) * 16,
-                   cB.skact + (size_t) i * 16);
-    }
-}
-template <int T>
-__device__ __forceinline__ void sk_fill_sum(uint8_t * at, const uint8_t * aux) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    if (warp >= T) return;
-    const bool in = lane < SK_NB;
-    const float * const af = reinterpret_cast<const float *>(aux) + (warp * SK_NB + (in ? lane : 0)) * SKA_N;
-    const float st = af[SKA_D];
-    int x = 0;
-#pragma unroll 1
-    for (int k = 0; k < 8; k++) x += __float_as_int(af[SKA_X + k]);
-    // est_b = g st (2 sum_p +-2^p popcount_p - x): lane c of a row's four holds planes 2 c, 2 c + 1, weights 4^c (1, +-2)
-    float2 * const cf = reinterpret_cast<float2 *>(at + T * SK_PLB) + (warp * SK_NB + lane) * 4;
-    if (in)
-#pragma unroll 1
-        for (int c = 0; c < 4; c++) cf[c] = make_float2(st * (float) (2 << (2 * c)), -0.25f * st * (float) x);
-    float * const sp = reinterpret_cast<float *>(at + T * (SK_PLB + SK_CFB)) + warp * (1 + SK_J);
-#pragma unroll 1
-    for (int k = 0; k <= SK_J; k++) {
-        const float v = wsum(in ? af[SKA_P + k] : 0.f);
-        if (lane == 0) sp[k] = v;
-    }
-}
-
-// one tile (16 rows) against T rotated rows: lane l gets rows ra = l / 4 (a[0]) and ra + 8 (a[1]), the same on a row's 4 lanes
-template <int T>
-__device__ __forceinline__ void sk_tile(const uint8_t * p, const uint8_t * at, float (&a)[2][T]) {
+// One tile (16 rows) of a sketch of NB 256-value blocks against T turned rows. pl: their planes, uint2 [T][NB][32]; cf: per row, block and lane of a
+// tile row's four (factor of the popcounts, offset), float2 [T][NB][4]. a: this lane's part of the sums of tile rows lane / 4 and lane / 4 + 8 (the four
+// lanes of a row have a quarter each). The factors g behind the signs: half2 [8 row pairs][NB, up to whole 16 bytes]
+template <int NB, int T>
+__device__ __forceinline__ void sk_codes(const uint8_t * p, const uint2 * pl, const float2 * cf, float (&a)[2][T]) {
+    constexpr int GS = (NB * 4 + 15) / 16 * 16;
     const int lane = threadIdx.x & 31, ra = lane >> 2, c = lane & 3, s1 = c == 3 ? -2 : 2;
-    const uint2 * const pl = reinterpret_cast<const uint2 *>(at) + lane;
-    const float2 * const cf = reinterpret_cast<const float2 *>(at + T * SK_PLB) + c;
-    const float * const sp = reinterpret_cast<const float *>(at + T * (SK_PLB + SK_CFB));
     zero_acc<T, 2>(a);
-#pragma unroll 1
-    for (int i = 0; i < SK_NB / 4; i++) {
-        const int4 g = ldw4(p + SK_G + ra * (SK_NB * 4) + 16 * i);
+#pragma unroll(NB <= 12 ? 3 : 1)
+    for (int i = 0; i < (NB + 3) / 4; i++) {
+        const int4 g = ldw4(p + NB * 512 + ra * GS + 16 * i);
         int4 w[4];
 #pragma unroll
-        for (int k = 0; k < 4; k++) w[k] = ldw4(p + (4 * i + k) * 512 + 16 * lane);
+        for (int k = 0; k < 4; k++)
+            if (4 * i + k < NB) w[k] = ldw4(p + (4 * i + k) * 512 + 16 * lane);
         const int gw[4] = {g.x, g.y, g.z, g.w};
 #pragma unroll
         for (int k = 0; k < 4; k++) {
+            if (4 * i + k >= NB) break;
             const float2 gf = __half22float2(*reinterpret_cast<const __half2 *>(&gw[k]));
             const uint4 wu = make_uint4((unsigned) w[k].x, (unsigned) w[k].y, (unsigned) w[k].z, (unsigned) w[k].w);
 #pragma unroll
             for (int t = 0; t < T; t++) {
                 int d[4];
-                mma_b1(d, wu, pl[(t * SK_NB + 4 * i + k) * 32]);
-                const float2 f = cf[(t * SK_NB + 4 * i + k) * 4];
+                mma_b1(d, wu, pl[(t * NB + 4 * i + k) * 32 + lane]);
+                const float2 f = cf[(t * NB + 4 * i + k) * 4 + c];
                 a[0][t] += gf.x * ((float) (d[0] + s1 * d[1]) * f.x + f.y);
                 a[1][t] += gf.y * ((float) (d[2] + s1 * d[3]) * f.x + f.y);
             }
         }
     }
-    // the directions: a row's coefficients 2 c, 2 c + 1 on lane c
-    const uint8_t * const pc = p + SK_C + ra * SK_J + 2 * c, * const ps = p + SK_S + 2 * ra;
-    unsigned short c0, c1, h0, h1;
-    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(c0) : "l"(pc));
-    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(c1) : "l"(pc + 8 * SK_J));
-    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(h0) : "l"(ps));
-    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(h1) : "l"(ps + 16));
-    const float e0 = __half2float(__ushort_as_half(h0)), e1 = __half2float(__ushort_as_half(h1));
-#pragma unroll
-    for (int t = 0; t < T; t++) {
-        const float u0 = sp[t * (1 + SK_J) + 1 + 2 * c], u1 = sp[t * (1 + SK_J) + 2 + 2 * c];
-        a[0][t] += e0 * ((float) (int8_t) c0 * u0 + (float) (int8_t) (c0 >> 8) * u1);
-        a[1][t] += e1 * ((float) (int8_t) c1 * u0 + (float) (int8_t) (c1 >> 8) * u1);
-#pragma unroll
-        for (int k = 0; k < 2; k++) {
-            a[k][t] += __shfl_xor_sync(0xffffffffu, a[k][t], 1);
-            a[k][t] += __shfl_xor_sync(0xffffffffu, a[k][t], 2);
-            a[k][t] += sp[t * (1 + SK_J)];
-        }
-    }
+}
+// sk_codes' (factor, offset) of one row and block from its step st and int sum x: est_b = g st (2 sum_p +-2^p popcount_p - x), lane c of a
+// row's four holds planes 2 c, 2 c + 1, weights 4^c (1, +-2)
+__device__ __forceinline__ void sk_coef(float2 * cf, float st, int x) {
+#pragma unroll 1
+    for (int c = 0; c < 4; c++) cf[c] = make_float2(st * (float) (2 << (2 * c)), -0.25f * st * (float) x);
+}
+// a tile row's sum over its four lanes
+__device__ __forceinline__ float sk_sum4(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
 // (v, i) of the warp's largest v, the smallest i among equals
 __device__ __forceinline__ void wargmax(float & v, int & i) {
-#pragma unroll
+#pragma unroll 1
     for (int o = 16; o > 0; o >>= 1) {
         const float ov = __shfl_xor_sync(0xffffffffu, v, o);
         const int oi = __shfl_xor_sync(0xffffffffu, i, o);
@@ -280,25 +317,40 @@ __device__ __forceinline__ void skm_merge(float & v, int & k, float bv, int bk) 
     for (int d = 16; d >= 1; d >>= 1) skm_step(v, k, d, (lane & d) == 0);
 }
 
-// The draft head on the sketch (LSE: lm_head<1, .., LSE>'s results, for one sequence's list cW.draft_ids): row `row` of cB.qn, its
-// rotated copy in cB.skact row 0. The list's first cW.sk_draft rows are screened: each block estimates its tiles' rows and scores
-// the SK_KEEP best of them exactly (the rows of lm_head itself). The rows after them, the sequence's own words, are scored exactly as they stream. Returns true in the block that
-// finished last: s_tok[0] = the best token, misc[LM_BEST] its true logit, misc[LM_LSE] the log-sum-exp over the list (estimates
-// where there is no exact value), smp: the 32 best (value, id) of the exactly scored rows in cand and at SM_CAND.
+// ---- the draft head ----
+// a turned row in shared memory at SD_AT: planes uint2 [SD_NB][32], the blocks' scalars [SD_NB][SDA_N] as in cB.skact, then sk_codes'
+// (factor, offset) float2 [SD_NB][4] and the row's product with the mean row; behind them the block's estimates
+constexpr int SD_AT = 4096, SD_CF = SD_AT + SD_ACT, SD_MEAN = SD_CF + SD_NB * 4 * 8, SD_EST = (SD_MEAN + 4 + 127) / 128 * 128;
+static_assert(U_D * 16 <= SD_AT && SD_EST + SKD_CAP * 4 <= SM_XB, "the sketch draft head's shared memory, below the B activations");
 constexpr int SK_KEEP = 8;
-constexpr int SKD_AT = 4096, SKD_EST = (SKD_AT + sk_sm_bytes(1) + 127) / 128 * 128; // (shared memory; [SKD_CAP] estimates)
-static_assert(U_D * 16 <= SKD_AT && SKD_EST + SKD_CAP * 4 <= SM_XB, "the sketch draft head's shared memory, below the B activations");
+constexpr float SKD_NEAR = 12.f; // rows more logits below the best than this are left out of a proposal (their share: e^-12 each)
+
+// lm_head<1, .., LSE>'s results for one sequence's list cW.draft_ids, off row `row` of cB.qn and its turned copy in cB.skact row 0.
+// The list's first cW.sk_draft rows are screened: a block estimates its tiles' rows and scores the SK_KEEP best of them exactly, on
+// the rows of lm_head itself. The rows after them, the sequence's own words, are scored exactly as they stream. Returns true in the
+// block that ends last: s_tok[0] = the best token, misc[LM_BEST] its true logit, misc[LM_LSE] the log-sum-exp over the list
+// (estimates where there is no exact value), smp: the best 32 (value, id) within SKD_NEAR of the best in cand and at SM_CAND.
 __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, bool smp, bool pen, float pres, float freq, int nx0) {
     uint8_t * const sm = smem;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, G = gridDim.x;
     const SX sx = make_sx(sm, U_D);
     float * const m = misc(sm);
-    float * const est = reinterpret_cast<float *>(sm + SKD_EST);
-    sk_fill_copy<1>(sm + SKD_AT, reinterpret_cast<uint8_t *>(est));
+    float * const est = reinterpret_cast<float *>(sm + SD_EST);
+    for (int i = tid; i < SD_ACT / 16; i += NT) cp_async16(sm + SD_AT + 16 * i, cB.skact + 16 * i);
     volatile int * const xts = reinterpret_cast<volatile int *>(m + LM_XT);
     if (pen && tid < MAXD - 1) xts[tid] = ((volatile Ctl *) cB.ctl)->tok[1 + tid];
-    fill_xs<1>(cB.qn, row, true, sx, m); // (it waits for the copies above too)
-    sk_fill_sum<1>(sm + SKD_AT, reinterpret_cast<const uint8_t *>(est));
+    fill_xs<1>(cB.qn, row, true, sx, m); // (it waits for the copies above too, and has a barrier)
+    const float2 * const cf = reinterpret_cast<const float2 *>(sm + SD_CF);
+    if (warp == 0) {
+        const bool in = lane < SD_NB;
+        const float * const af = reinterpret_cast<const float *>(sm + SD_AT + SD_PLB) + (in ? lane : 0) * SDA_N;
+        int x = 0;
+#pragma unroll 1
+        for (int k = 0; k < 8; k++) x += __float_as_int(af[SDA_X + k]);
+        if (in) sk_coef(reinterpret_cast<float2 *>(sm + SD_CF) + 4 * lane, af[SDA_D], x);
+        const float c = wsum(in ? af[SDA_C] : 0.f);
+        if (lane == 0) *reinterpret_cast<float *>(sm + SD_MEAN) = c;
+    }
     __syncthreads();
     sk_mark(0);
     const Mat head = cW.head;
@@ -318,11 +370,12 @@ __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, 
         const int k = s / G;
         if (s < nt) {
             float a[2][1];
-            sk_tile<1>(cW.sk + (size_t) s * SK_TILE, sm + SKD_AT, a);
+            sk_codes<SD_NB, 1>(cW.sd + (size_t) s * SD_TILE, reinterpret_cast<const uint2 *>(sm + SD_AT), cf, a);
+            const float c = *reinterpret_cast<const float *>(sm + SD_MEAN), e0 = (sk_sum4(a[0][0]) + c) * m[0], e1 = (sk_sum4(a[1][0]) + c) * m[0];
             const int r = 16 * s + (lane >> 2);
             if ((lane & 3) == 0) {
-                est[16 * k + (lane >> 2)] = r < nb ? a[0][0] * m[0] : -INFINITY;
-                est[16 * k + (lane >> 2) + 8] = r + 8 < nb ? a[1][0] * m[0] : -INFINITY;
+                est[16 * k + (lane >> 2)] = r < nb ? e0 : -INFINITY;
+                est[16 * k + (lane >> 2) + 8] = r + 8 < nb ? e1 : -INFINITY;
             }
         } else {
             const int r = nb + 2 * (s - nt), p0 = __ldg(ids + r), p1 = __ldg(ids + r + 1);
@@ -437,9 +490,8 @@ __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, 
 #if MK_PROFILE
     sub_stamp(0);
 #endif
-    // the last block: the sum on warp NW - 1; the blocks' best rows, those within SKD_NEAR logits of the best (the others' share of a
-    // proposal is below e^-SKD_NEAR) put together in shared memory, sorted by 32s and merged pairwise
-    constexpr float SKD_NEAR = 12.f;
+    // the last block: the sum on warp NW - 1; the blocks' best rows, those near the best put together in shared memory, sorted by 32s
+    // and merged pairwise
     constexpr int NE = (MK_MAX_GRID * SK_KEEP + NT - 1) / NT;
     float2 * const ls = reinterpret_cast<float2 *>(sm); // (value, id)
     int * const ctr = reinterpret_cast<int *>(m) + 16;
@@ -534,7 +586,64 @@ __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, 
 }
 
 // ---- the main head ----
-// Over tl rows of cB.qn (their rotated copies in cB.skact), in place of lm_head's pass over every row:
+// a block's copy of T turned rows in shared memory at `at`: planes uint2 [T][SK_NB][32], then sk_codes' (factor, offset) float2
+// [T][SK_NB][4], then the products with c and the directions, float [T][1 + SK_J]. aux: room for the rows' scalars, float
+// [T][SK_NB][SKA_N] (the caller may read them until its next barrier). sk_fill_copy issues the copies (the caller commits, waits, and
+// has a barrier), sk_fill_sum makes the rest from them (a barrier before the readers)
+constexpr int SK_CFB = SK_NB * 4 * 8;
+constexpr int sk_sm_bytes(int T) { return T * (SK_PLB + SK_CFB + (1 + SK_J) * 4); }
+template <int T>
+__device__ __forceinline__ void sk_fill_copy(uint8_t * at, uint8_t * aux) {
+    for (int i = threadIdx.x; i < T * SK_ACT / 16; i += NT) {
+        const int t = i / (SK_ACT / 16), k = i - t * (SK_ACT / 16);
+        cp_async16(k < SK_PLB / 16 ? at + (t * (SK_PLB / 16) + k) * 16 : aux + (t * ((SK_ACT - SK_PLB) / 16) + k - SK_PLB / 16) * 16,
+                   cB.skact + (size_t) i * 16);
+    }
+}
+template <int T>
+__device__ __forceinline__ void sk_fill_sum(uint8_t * at, const uint8_t * aux) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (warp >= T) return;
+    const bool in = lane < SK_NB;
+    const float * const af = reinterpret_cast<const float *>(aux) + (warp * SK_NB + (in ? lane : 0)) * SKA_N;
+    const float st = af[SKA_D];
+    int x = 0;
+#pragma unroll 1
+    for (int k = 0; k < 8; k++) x += __float_as_int(af[SKA_X + k]);
+    if (in) sk_coef(reinterpret_cast<float2 *>(at + T * SK_PLB) + (warp * SK_NB + lane) * 4, st, x);
+    float * const sp = reinterpret_cast<float *>(at + T * (SK_PLB + SK_CFB)) + warp * (1 + SK_J);
+#pragma unroll 1
+    for (int k = 0; k <= SK_J; k++) {
+        const float v = wsum(in ? af[SKA_P + k] : 0.f);
+        if (lane == 0) sp[k] = v;
+    }
+}
+
+// one tile's estimates for the T rows: lane l gets rows ra = l / 4 (a[0]) and ra + 8 (a[1]), the same on a row's 4 lanes
+template <int T>
+__device__ __forceinline__ void sk_tile(const uint8_t * p, const uint8_t * at, float (&a)[2][T]) {
+    const int lane = threadIdx.x & 31, ra = lane >> 2, c = lane & 3;
+    const float * const sp = reinterpret_cast<const float *>(at + T * (SK_PLB + SK_CFB));
+    sk_codes<SK_NB, T>(p, reinterpret_cast<const uint2 *>(at), reinterpret_cast<const float2 *>(at + T * SK_PLB), a);
+    // the directions: a row's coefficients 2 c, 2 c + 1 on lane c
+    const uint8_t * const pc = p + SK_C + ra * SK_J + 2 * c, * const ps = p + SK_S + 2 * ra;
+    unsigned short c0, c1, h0, h1;
+    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(c0) : "l"(pc));
+    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(c1) : "l"(pc + 8 * SK_J));
+    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(h0) : "l"(ps));
+    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(h1) : "l"(ps + 16));
+    const float e0 = __half2float(__ushort_as_half(h0)), e1 = __half2float(__ushort_as_half(h1));
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        const float u0 = sp[t * (1 + SK_J) + 1 + 2 * c], u1 = sp[t * (1 + SK_J) + 2 + 2 * c];
+        a[0][t] += e0 * ((float) (int8_t) c0 * u0 + (float) (int8_t) (c0 >> 8) * u1);
+        a[1][t] += e1 * ((float) (int8_t) c1 * u0 + (float) (int8_t) (c1 >> 8) * u1);
+#pragma unroll
+        for (int k = 0; k < 2; k++) a[k][t] = sk_sum4(a[k][t]) + sp[t * (1 + SK_J)];
+    }
+}
+
+// Over tl rows of cB.qn (their turned copies in cB.skact), in place of lm_head's pass over every row:
 //   sk_head_open: every block bounds its rows' logits from above (docs/SKETCH.md: estimate + margin, wrong for a needed row with a
 //     chance below 1e-12) and scores its best rows per hidden row (SkM::BB) exactly. The block that finishes last derives from those,
 //     per hidden row, a threshold: the logits at or above it settle the result.
@@ -556,7 +665,7 @@ __device__ __forceinline__ SkHdr * skm_hdr() { return reinterpret_cast<SkHdr *>(
 __device__ __forceinline__ float2 * skm_lb(int t) { return reinterpret_cast<float2 *>(cB.skm + SKM_LB) + t * TOPK_MAX; }
 __device__ __forceinline__ float2 * skm_ap(int t) { return reinterpret_cast<float2 *>(cB.skm + SKM_AP) + t * SKM_CAP; }
 
-// Shared memory: at 0 the rotated rows, later the activations (T <= 5: behind them, loaded ahead); the bounds, a byte each, [tiles][16]
+// Shared memory: at 0 the turned rows, later the activations (T <= 5: behind them, loaded ahead); the bounds, a byte each, [tiles][16]
 // [T]; room for the rows' scalars while they are summed, then the scored rows' values and the last block's lists; in the last KB
 // the scalars. A bound u is kept as the smallest c with c / SKM_Q >= u, 0 .. 255 (255: that or more): c >= floor(th SKM_Q) holds for
 // every u >= th. 0 also marks a row that is done with or not to be seen, so a threshold below SKM_LOW takes the full pass.
@@ -728,6 +837,7 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
             float H = sqrtf(sqrtf(wsum(B * B)));
             H = fmaxf(H * fmaxf(1.f, 0.5f * sqrtf(ra)), s1 * (1.f / SK_S1)) * skm_zf(smp ? skm_K(P) : 1) * 1.00001f;
             cl = wsum(in ? cl : 0.f);
+            sk_wait(SKW_SUM, warp == T - 1 && blockIdx.x % 16 == 3);
             if (lane == 0) {
                 ms[SKMS_M + warp] = m;
                 ms[SKMS_H + warp] = H;
@@ -738,7 +848,7 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
     }
     mark_fill();
     sk_mark(0);
-    const int nt = (cW.sk_n + 15) / 16, nkt = (nt - (int) blockIdx.x + G - 1) / G;
+    const int nt = SK_NT, nkt = (nt - (int) blockIdx.x + G - 1) / G;
     float bv[T];
     int bi[T];
 #pragma unroll
@@ -779,7 +889,7 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
     static_assert(16 * SKM_TILES <= 0xffff, "a block's entries");
     __syncthreads();
     sk_mark(1);
-    if constexpr (!M::PRE) skm_fill_act<T>(); // (over the rotated rows, done with)
+    if constexpr (!M::PRE) skm_fill_act<T>(); // (over the turned rows, done with)
 #pragma unroll
     for (int t = 0; t < T; t++) {
         wargmax(bv[t], bi[t]);
@@ -808,7 +918,7 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
             en[k] = rw[2 * warp + k];
             for (int o = 0; o < 2 * warp + k; o++)
                 if (rw[o] == en[k]) en[k] = 0xffff;
-            id[k] = en[k] == 0xffff ? -1 : __ldg(cW.sk_ids + 16 * ((int) blockIdx.x + (en[k] >> 4) * G) + (en[k] & 15));
+            id[k] = en[k] == 0xffff ? -1 : 16 * ((int) blockIdx.x + (en[k] >> 4) * G) + (en[k] & 15);
         }
         const int sc[2] = {max(id[0], 0), max(id[1], 0)};
         float a[2][T];
@@ -914,7 +1024,7 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
     int * const mi = reinterpret_cast<int *>(ms);
     const uint8_t * const ub = sm + M::UB;
     float2 * const ls = reinterpret_cast<float2 *>(sm + M::LS);
-    const int nt = (cW.sk_n + 15) / 16, nkt = (nt - (int) blockIdx.x + G - 1) / G;
+    const int nt = SK_NT, nkt = (nt - (int) blockIdx.x + G - 1) / G;
     if (tid < T) {
         const float th = tid < tl ? __ldcg(&skm_hdr()->th[tid]) : INFINITY;
         ms[SKMS_TH + tid] = th;
@@ -929,7 +1039,7 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
         const unsigned i = atomicAdd(&skm_hdr()->cnt[t], 1u);
         if (i < (unsigned) SKM_CAP) skm_ap(t)[i] = make_float2(v, __int_as_float(key));
     };
-    const auto id_of = [&](int i) { return __ldg(cW.sk_ids + 16 * ((int) blockIdx.x + (i >> 4) * G) + (i & 15)); };
+    const auto id_of = [&](int i) { return 16 * ((int) blockIdx.x + (i >> 4) * G) + (i & 15); };
     // the values sk_head_open has: those it did not publish
     if (warp < tl && lane >= SKM_PB) {
         const float2 e = ls[warp * 32 + lane];

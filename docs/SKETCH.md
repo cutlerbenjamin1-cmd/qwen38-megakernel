@@ -1,17 +1,25 @@
 # The 1-bit sketch of the output layer
 
 The output layer has 248,320 rows of 5,120 weights, 1 GB. The main model needs about 20 of the products per token, the draft head 1 to 20.
-The sketch keeps one bit per weight and a few numbers per row, 696 bytes instead of 4,200. A pass over it estimates every product; the rows that
+A sketch keeps a few hundred bytes of signs and factors per row instead of 4,200. A pass over it estimates every product; the rows that
 can matter are then scored exactly, with the same kernel code as before, so a served value has the same bits.
 
-Code: `sketch.cu` (builds the table at load), `sketch.cuh` (the passes), `mk_shared.cuh` (layout and constants, `SK_*`).
+Code: `sketch.cu` (builds the tables at load), `sketch.cuh` (the passes), `mk_shared.cuh` (layouts and constants, `SK_*` and `SD_*`).
 Switches: `MK_DRAFT_SK`, `MK_HEAD_SK`, policy keys `dsk`, `msk` ([CONFIGURATION.md](CONFIGURATION.md)).
 
-- **Draft head** (`sk_draft_head`): the best 8 estimates of each block are scored exactly. A draft may be any token, so nothing needs a proof.
-- **Main head** (`sk_head_open`, `sk_head_round`): every row whose upper bound reaches a threshold is scored exactly. The chance that a served
-  row misses a word it needs is below 1e-12, by the proof below.
+- **Draft head** (`sk_draft_head`): a table of the draft vocabulary, 344 bytes a row (11 MiB). The best 8 estimates of each block are scored exactly.
+  A draft may be any token, so nothing needs a proof.
+- **Main head** (`sk_head_open`, `sk_head_round`): a table of every row, one bit per weight, 696 bytes a row (165 MiB). Every row whose upper bound
+  reaches a threshold is scored exactly. The chance that a served row misses a word it needs is below 1e-12, by the proof below.
 
-## The table
+## The draft head's table
+
+Per 512 weights of a row (less the mean row) the signs of 256 projections. The 256 directions lie in the part of the 512 dimensions in which the head's own
+rows have most of their energy (`subspace256`: the rows' second moments to the 4th power on random directions), turned at random. The estimate is
+<c, h> + sum_b g_b <s_b, h_b P_b>, with g_b = |y|^2 / (sum of |y|) for the projections y. Its error is about 1.9 logits, against 1.65 with
+all 640 bytes of signs, and loses no drafts: the best 8 of each block's 400 rows hold 98.8% of the target's probability or more.
+
+## The main head's table
 
 w: a row of the layer. c: the mean row. u_1 .. u_8: eight fixed directions (`sketch_dirs.h`). R_1 .. R_20: random rotations, one per 256 weights,
 drawn once from a fixed seed, uniformly (Haar: the QR factor of independent normals).
@@ -51,12 +59,13 @@ rho holds z = `SK_Z` = 7.9 of them, a chance of 2.8e-14. A row whose result hang
 
 **A served row.** The result of a row is a function of its K best values, K = top_k (at most 32; greedy: 1). A round scores every row whose bound reaches the threshold
 th. If none of the K best rows with a value at or above th has a bound below th, all of them are known, and `skm_closed` accepts only if what is known fixes the kept
-count whatever the rest is below th. The chance that one of the K rows breaks its bound is at most K exp(-z^2 / 2) = 1e-12. The other 248,288 rows cannot change the result, so
+count whatever the rest is below th (if they do not, another round runs with a lower threshold; the bounds hold for all rounds at once). The chance that one of the
+K rows breaks its bound is at most K exp(-z^2 / 2) = 1e-12. The other 248,288 rows cannot change the result, so
 they do not enter.
 
 **Why the row may not depend on the rotations, and does not.** The bound needs w and h fixed before R is drawn. w is the model. h depends on the tokens before it, and the
 served tokens do not depend on R: greedy text is a function of the prompt; sampled text has the model's own distribution for any drafts (speculative sampling
-is exact for every draft head), so it is independent of R although the drafts read the same table. Rows behind a rejected draft do depend on R, and are never
+is exact for every draft head), so it is independent of R even if the drafts were not (they read a table of other random numbers). Rows behind a rejected draft do depend on R, and are never
 served.
 
 A year of decoding without a pause is about 5e9 rows: the chance of one wrong row in it is below 0.5%.
@@ -65,11 +74,11 @@ A year of decoding without a pause is about 5e9 rows: the chance of one wrong ro
 
 Each step adds to the bound or is taken away exactly. rho is per row of the layer, H, C and m per activation row; the bound the kernel compares is
 
-    B = (E + H rho + C) m   (m: the row's norm scale; B is a true logit, stored as fp16 rounded up)
+    B = (E + H rho + C) m   (m: the row's norm scale; B is a true logit)
 
 | step | what it does to the bound | where |
 |---|---|---|
-| the rotated activations are 8-bit | rounded at random (`sk_unif`, by position), mean error 0, range one step: Hoeffding, variance at most step^2 / 4 per value. 64 g^2 step^2 per block joins A_b; the step follows \|h_b\| before the directions are taken out, so it counts four times (`SK_VDITH`) and H grows if a block needs more | `k_build`, `sk_head_open` |
+| the turned activations are 8-bit | rounded at random (`sk_unif`, by position), mean error 0, range one step: Hoeffding, variance at most step^2 / 4 per value. 64 g^2 step^2 per block joins A_b; the step follows \|h_b\| before the directions are taken out, so it counts four times (`SK_VDITH`) and H grows if a block needs more | `k_build`, `sk_head_open` |
 | values past 5 standard deviations are cut off | what is cut is summed (`SKA_CL`): C += (largest g) x sum | `sk_rotate`, `sk_head_open` |
 | signs of values near 0 | y is computed in fp32; below 1e-5 \|v_b\| it is computed again in fp64, so s is the sign of the exact value (a value of 0 to fp64: rho = infinity, the row is always scored) | `k_build` |
 | g is fp16 | relative error at most 2^-11, on the signal as well: rho += 6e-4 (sum_b \|v_b\|^(4/3))^(3/4), and z x 1.0005 | `k_build` |
@@ -79,7 +88,7 @@ Each step adds to the bound or is taken away exactly. rho is per row of the laye
 | \|h'_b\|^2 is a difference of larger numbers | + 1e-5 \|h_b\|^2 | `sk_head_open` |
 | fp32 sums of E | its terms sum to at most about 1,200 in absolute value (popcounts weighted up to 128), some 30 roundings of 2^-24 each: below 0.003 | C holds 0.02 logits |
 | fp32 sums of the exact kernel | what counts is the value the exact kernel computes, not <w, h>: its terms sum to about 1,000 (codes 0 to 63 less 32 sum), some 30 roundings: below 0.002 | in the same 0.02 |
-| rho, B to fp16 | rounded up | |
+| rho is fp16, B a byte | rounded up: B to the next fifth of a logit (`SKM_Q`), 255 for 51 and more. A row passes if its byte is at least floor(5 th). A threshold below half a logit (`SKM_LOW`) takes the full pass | `k_build`, `sk_head_open` |
 | the kept count from known values | `cand_probs` compares running sums in fp32; `skm_theta` and `skm_closed` keep 1e-4 of distance from top_p | `SKM_SL` |
 
 (sum_b x_b |h'_b| <= (sum_b x_b^(4/3))^(3/4) H by Hoelder's inequality: this is how the per-block errors become numbers of the row alone.)
@@ -87,7 +96,7 @@ Each step adds to the bound or is taken away exactly. rho is per row of the laye
 ## What a round does not cover, and what then runs
 
 - **Penalties** lower logits: the bound of the plain logit stays a bound. Negative ones raise them: the launch takes the full pass.
-- **No finite logit** (NaN activations), or more than 512 values at or above a threshold: the full pass, which reports the error as before.
+- **No finite logit** (NaN activations), more than 512 values at or above a threshold, or a 5th further round: the full pass, which reports an error as before.
 - **top_p 1 without min_p** needs the K best values: the threshold is the K-th best known value. More rows are scored, nothing else changes.
 - **Scoring, prompts, parallel slots**: the full pass.
 - **Ties**: equal logits keep the order of the full pass, through a key that says where that pass would meet the row.

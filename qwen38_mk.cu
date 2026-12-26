@@ -5826,7 +5826,7 @@ __device__ __noinline__ void main_lm_sk(const Launch & P, int Tr, bool smp, floa
         if (last && !smp && threadIdx.x < T) ck[threadIdx.x * TOPK_MAX] = make_float2(0.f, __int_as_float(s_tok[threadIdx.x]));
         gsync(epoch, PH_LMHEAD);
     }
-    sk_pf(cW.sk_n);
+    sk_pf(cW.sk, SK_TILE, SK_NT);
     sk_rotate<T>(cB.qn, 0, 1, ml_n());
     gsync(epoch, PH_LM_ROT);
     sk_head_open<T>(Tr, smp, P, pen, pres, freq);
@@ -6383,8 +6383,8 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
     if (ctaid_x() == 0)
         write_h_rows<R>(cB.xm, cB.qn, cW.shnorm, cB.hm, 0, false, sm);
     if (cW.sk_draft) { // the draft row turned for the sketch, on the blocks but 0
-        sk_pf(cW.sk_draft);
-        sk_rotate<1>(cB.qn, R - 1, 1, -1);
+        sk_pf(cW.sd, SD_TILE, (cW.sk_draft + 15) / 16);
+        sd_rotate<1>(cB.qn, R - 1, 1);
         gsync(epoch, PH_MTP_ROT);
     }
     int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);

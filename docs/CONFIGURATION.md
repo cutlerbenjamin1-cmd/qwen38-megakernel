@@ -415,9 +415,9 @@ second or two of the start.
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_POLICY` | empty: the defaults | the draft-depth policy as `key=value,...` ([keys](#mk_policy-keys)); the CLI's `--policy` sets it per job | drafts only | option |
-| `MK_DRAFT_SK` | `1` | the draft head reads a table of one bit per weight of its lm_head rows (23 MiB, built on the GPU at load) and scores only the best 8 rows of each block with the rows themselves ([SKETCH.md](SKETCH.md)); `0`: every row, or its Q4_K copy | drafts only | served |
+| `MK_DRAFT_SK` | `1` | the draft head reads a table of 344 bytes per row of its lm_head rows (11 MiB, made at load in 0.2 s) and scores only the best 8 rows of each block with the rows themselves ([SKETCH.md](SKETCH.md)); `0`: every row, or its Q4_K copy | drafts only | served |
 | `MK_DRAFT_Q4` | `1` | the draft head without the table (`MK_DRAFT_SK=0`, policy `dsk=0`, parallel slots' batched drafts) reads a Q4_K copy of its lm_head rows (91 MiB of VRAM, 0.8 s to make): made at load when set to `1` or when there is no table, else when parallel slots open; `0`: lm_head itself | drafts only | served |
-| `MK_HEAD_SK` | `0` | `1`: decode launches bound every word's logit with a table of one bit per weight of lm_head (165 MiB, which then holds the draft head's rows too) and score only the words that can still matter with lm_head's own rows. Same tokens but for a proven chance below 1e-12 per row ([SKETCH.md](SKETCH.md)). Needs 82 SMs | same (proven rest risk) | option |
+| `MK_HEAD_SK` | `0` | `1`: decode launches bound every word's logit with a table of one bit per weight of lm_head (165 MiB, made at load in 0.8 s) and score only the words that can still matter with lm_head's own rows. Same tokens but for a proven chance below 1e-12 per row ([SKETCH.md](SKETCH.md)). Needs 82 SMs | same (proven rest risk) | option |
 | `MK_MTP_Q4` | `1` | the MTP layer's matrices stored wider than Q4_K are re-quantized to Q4_K at load (-107 MiB), IQ4_NL too. Always on: `0` (as stored) and `ab` (both copies) are refused ([why](ENGINE.md#the-gguf)) | drafts only | served |
 | `MK_MTP` | unset | the MTP layer from another GGUF of the same model (as `--mtp`; the CLI's and server's options win) | drafts only | option |
 | `MK_NO_MTP` | unset | `1`: no MTP layer, plain decoding at depth 0 (as `--no-mtp`) | drafts only | option |
@@ -443,7 +443,7 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `dctx` | off | from position N on, at most 4 drafts |
 | `chain` | `1` | what the gates compare: `1` the running product of the top-1 probabilities, `0` each draft's own top-1 probability, `2` with sampled drafts the product of the drafted tokens' own probabilities (drop gates off) |
 | `h1` | `1` | when sampling, draft by sampling the MTP head (`0`: its top-1 token) |
-| `dsk` | `1` | the draft head: `1` its table of one bit per weight (`MK_DRAFT_SK`), `0` every row |
+| `dsk` | `1` | the draft head: `1` its table of 344 bytes per row (`MK_DRAFT_SK`), `0` every row |
 | `msk` | `1` | with `MK_HEAD_SK=1`, the main head: `1` the table, `0` every row, `2` both, every row's result compared (the counts go to stderr when `msk` changes and at the end) |
 | `dq4` | - | the draft head without the table (`dsk=0`): `1` the Q4_K copy of its rows, made at the first use, `0` lm_head (from the next launch) |
 | `copy` | `0` | `1` (the server's and the CLI's `--lookup`, `MK_LOOKUP=1`): lookup drafts. When the sequence's last `cmin` tokens occurred earlier in it, the tokens that followed the newest such occurrence are verified in place of the MTP's drafts, as many as the draft depth (`-d`, 4 from `dctx` on; none at 0): more than 7 only in the 16-row pass of a deep-pass build loaded with `-d` 8 or more (the engine's own sequence, not parallel slots; [EXPERIMENTAL.md](EXPERIMENTAL.md#lookup-drafts)) |
@@ -801,7 +801,7 @@ refused at load.
 | `MK_POISON_LOG` | with `MK_POISON`: log every allocation's number and size |
 | `MK_FAULT=cuda:N`, `sticky:N` | the N-th prefill fails half-way through its layers: with a rejected CUDA call (the engine resets, the server answers with an error and keeps serving) or a trapping kernel (sticky: the process exits with code 4) |
 | `MK_TEST_NAN_AT=N` | `-DMK_TEST_NAN=1` builds: NaN K scales in the first attention layer before decode launch N |
-| `MK_SK_DELAY=BITS` | `-DMK_SK_DELAY=1` builds: the hand-over points of the output layer's sketch that wait 40 us: 1 the turned rows, 2 a block's best rows, 4 the thresholds, 8 the values handed over, 16 the candidates, 32 and 64 the draft head's best rows and sums |
+| `MK_SK_DELAY=BITS` | `-DMK_SK_DELAY=1` builds: the hand-over points of the output layer's sketch that wait 40 us: 1 the turned rows, 2 a block's best rows, 4 the thresholds, 8 the values handed over, 16 the candidates, 32 and 64 the draft head's best rows and sums, 128 the main head's scalars inside a block |
 | `MK_TEST_SLOTS_FAIL_AT=k` | `-DMK_TEST_SLOTS_FAIL=1` builds: `slots_open` fails once slot k (from 0) is built |
 | `MK_KV_EMU_SPEC` | `-DMK_KV_EMU=1` builds: the layers and formats to emulate, as `MK_KV` items `<K\|V\|*><slot>=<bits 2-8><modes>` (modes `r` Hadamard rotation, `s` random signs + rotation, `a` q4_0-style scale, `l` Lloyd-Max codebook with an rms scale, `n` one scale per 256-value row, `t` / `T` variants of `s`; `8` without modes = plain q8_0) plus `sink=N` (positions below N stay q8_0) and `win=N` (an emulated recent window) |
 | `MK_SPEC_LOG_FILE=path` | `-DMK_SPEC_LOG=1` builds: append one JSON line per decode cycle (its drafted and emitted token ids, so the file holds every reply as ids; created with the default file mode) |

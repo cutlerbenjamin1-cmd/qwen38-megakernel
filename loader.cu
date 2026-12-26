@@ -244,52 +244,35 @@ void MKEngine::Impl::dq4_place(const std::vector<int> & ids, std::vector<uint8_t
     hw.dq4_n = dq4_rows = (int) ids.size();
 }
 
-// the sketch's buffers, before the KV cache is sized; the table itself once the head is on the device (sk_make)
+// the sketches' buffers, before the KV cache is sized; the tables themselves once the head is on the device (sk_make)
 void MKEngine::Impl::sk_alloc() {
-    if (draft_sk) sk_idv.assign(dv_ids.begin(), dv_ids.begin() + dv_base);
-    sk_rows = (int) sk_idv.size();
-    if (head_sk) { // the draft vocabulary, then every other word
-        std::vector<uint8_t> in(VOCAB, 0);
-        for (int & t : sk_idv) {
-            const int id = t;
-            if (in[id]) t = ~id;
-            in[id] = 1;
-        }
-        for (int t = 0; t < VOCAB; t++)
-            if (!in[t]) sk_idv.push_back(t);
+    if (draft_sk) {
+        sk_rows = dv_base;
+        hw.sd = dalloc<uint8_t>((size_t) ((sk_rows + 15) / 16) * SD_TILE, false);
+        hw.sd_rot = dalloc<uint8_t>(SD_TAB, false);
+    }
+    if (head_sk) {
+        hw.sk = dalloc<uint8_t>((size_t) SK_NT * SK_TILE, false);
+        hw.sk_rot = reinterpret_cast<const __half *>(dalloc<uint16_t>(SK_ROTN, false));
         hb.skm = dalloc<uint8_t>(SKM_BYTES);
     }
-    if (head_sk && sk_idv.size() > (size_t) 16 * SKM_TILES * nsm) { // (a list of many repeated words)
-        fprintf(stderr, "[mk] MK_HEAD_SK ignored: %zu rows with the draft vocabulary's repeated words, at most %d fit\n", sk_idv.size(), 16 * SKM_TILES * nsm);
-        head_sk = false;
-        sk_idv.assign(dv_ids.begin(), dv_ids.begin() + sk_rows);
-        if (!sk_rows) return;
-    }
-    hw.sk_n = (int) sk_idv.size();
-    sk_tab.assign(SK_ROTN, 0);
-    hw.sk = dalloc<uint8_t>((size_t) ((hw.sk_n + 15) / 16) * SK_TILE, false);
-    hw.sk_rot = reinterpret_cast<const __half *>(dalloc<uint16_t>(sk_tab.size(), false));
-    hw.sk_ids = dalloc<int>(sk_idv.size(), false);
     hb.skact = dalloc<uint8_t>((size_t) RMAX * SK_ACT);
 }
 
 void MKEngine::Impl::sk_make() {
-    if (!hw.sk) return;
+    if (!hw.sd && !hw.sk) return;
     auto _ = lc.scope("output sketch");
     const auto t0 = lclk::now();
-    const std::vector<double> rot = sk_rotations();
-    const std::vector<float> mean = sk_mean(&hw.head), dirs = sk_dirs();
-    sk_tables(rot, mean.data(), dirs.data(), sk_tab, sk_ur);
-    CK(cudaMemcpy(const_cast<__half *>(hw.sk_rot), sk_tab.data(), sk_tab.size() * 2, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(const_cast<int *>(hw.sk_ids), sk_idv.data(), sk_idv.size() * 4, cudaMemcpyHostToDevice));
-    hw.sk_gmax = sk_build(&hw.head, hw.sk_ids, hw.sk_n, hw.sk_rot, rot, sk_ur, const_cast<uint8_t *>(hw.sk));
-    CK(MK_BOTH(set_cW(&hw.sk_gmax, sizeof(float), offsetof(ModelW, sk_gmax))));
-    sk_tab = {};
-    sk_ur = {};
-    sk_idv = {};
+    const std::vector<float> mean = sk_mean(&hw.head);
+    if (hw.sd) sd_build(&hw.head, std::vector<int>(dv_ids.begin(), dv_ids.begin() + sk_rows), mean.data(), const_cast<uint8_t *>(hw.sd_rot), const_cast<uint8_t *>(hw.sd));
+    const double t1 = lsec(t0);
+    if (hw.sk) {
+        hw.sk_gmax = sk_build(&hw.head, mean.data(), const_cast<__half *>(hw.sk_rot), const_cast<uint8_t *>(hw.sk));
+        CK(MK_BOTH(set_cW(&hw.sk_gmax, sizeof(float), offsetof(ModelW, sk_gmax))));
+    }
     if (mk_verbose())
-        fprintf(stderr, "[mk] output layer: a 1-bit sketch of %d rows in %.2f s (%.1f MiB; read by the draft head%s)\n", hw.sk_n, lsec(t0),
-                (double) ((hw.sk_n + 15) / 16) * SK_TILE / 1048576.0, !head_sk ? "" : sk_rows ? " and the main head" : ": none, by the main head");
+        fprintf(stderr, "[mk] output layer: a 1-bit sketch of %d draft rows (%.1f MiB, %.2f s)%s\n", sk_rows, (double) ((sk_rows + 15) / 16) * SD_TILE / 1048576.0, t1,
+                hw.sk ? (", one of every row (" + std::to_string((int) ((size_t) SK_NT * SK_TILE >> 20)) + " MiB, " + std::to_string((int) (1000.0 * (lsec(t0) - t1))) + " ms)").c_str() : "");
 }
 
 void MKEngine::Impl::sk_report() {

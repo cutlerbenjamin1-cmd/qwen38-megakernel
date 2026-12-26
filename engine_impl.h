@@ -609,9 +609,6 @@ struct MKEngine::Impl {
     // vocabulary's rows come first in it) and scores exactly only the words that can still matter: the same tokens but for a
     // proven chance below 1e-12 per row (docs/SKETCH.md). Policy key msk=0|1 switches it.
     bool head_sk = false;
-    std::vector<int> sk_idv; // (the load's: the table's rows' token ids, ~id: a repeated one)
-    std::vector<uint16_t> sk_tab; // (the load's: the rotation tables, until the table is built)
-    std::vector<float> sk_ur;
     void sk_alloc();
     void sk_make();
 
