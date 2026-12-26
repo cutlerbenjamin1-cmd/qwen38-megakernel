@@ -185,7 +185,7 @@ bool repack_iq3s(const uint8_t * src, uint8_t * q, uint8_t * meta, int nb, const
 void MKEngine::Impl::set_draft_q4(int on) {
     if (!dq4_rows) throw std::runtime_error("policy dq4 needs the draft head's Q4_K copy (MK_DRAFT_Q4, on by default) and a draft vocabulary");
     hw.dq4_n = on ? dq4_rows : 0;
-    CK(MK_BOTH(set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n))));
+    CK(mkl::set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n)));
 }
 
 bool MKEngine::Impl::is_mtp_name(const std::string & n) {
@@ -494,7 +494,7 @@ Mat MKEngine::Impl::up_mat(const std::string & name, int K, int N, int to) {
         if (!q3) {
             grid = iq3s_grid_host();
             if (!iq3s_grid_up) {
-                CK(MK_BOTH(set_g_iq3s_grid(grid.data(), grid.size() * 4)));
+                CK(mkl::set_g_iq3s_grid(grid.data(), grid.size() * 4));
                 iq3s_grid_up = true;
             }
         }
@@ -735,11 +735,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         ~UplHalt() { u.halt(); }
     } upl_halt{upl};
     model_path = path;
-    solo = MK_SOLO_MOD && mkenv::env_int("MK_SOLO", 1) != 0;
     if (MK_DEV)
         fprintf(stderr, "[mk] developer build%s: one model file's weight types, no parallel slots\n",
                 MK_DEV_BITS ? " for bits only (its speed means nothing)" : "");
-    if (MK_SOLO_MOD && !solo) fprintf(stderr, "[mk] MK_SOLO=0: every decode launch runs the parallel slots' kernel\n");
     if (file.strs["general.architecture"] != "qwen35") throw std::runtime_error("expected qwen35 architecture");
     // block_count NLA: the 64 layers + the MTP layer; NL: a conversion without the MTP layer
     if ((file.ints["qwen35.block_count"] != NLA && file.ints["qwen35.block_count"] != NL) || file.ints["qwen35.embedding_length"] != D)
@@ -889,13 +887,12 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     }
 #endif
     // The driver reserves local memory for every thread slot by the stack limit (its default 1 KB per thread: 123 MiB) and
-    // grows it at the first launch whose frame needs more; set to mk_cycle's frame (the largest; prefill kernels' <= 40 B;
-    // slots_open raises it to qwen38_mk.cu's when qwen38_solo.cu's runs the launches of one sequence, cycle_load)
+    // grows it at the first launch whose frame needs more; set to mk_cycle's frame (the largest; prefill kernels' <= 40 B)
     // here, before the weights, and kept (the kernels' code loads before the KV cache too), it does not come last, where a
     // full device leaves it to system memory (Windows / WSL2 sysmem fallback)
     {
         cudaFuncAttributes fa{};
-        CK(cudaFuncGetAttributes(&fa, one_cycle()));
+        CK(cudaFuncGetAttributes(&fa, mkl::k_mk_cycle));
         stack_res = std::max((size_t) fa.localSizeBytes, (size_t) mkenv::env_ll("MK_STACK_LIMIT", 0));
         CK(cudaDeviceSetLimit(cudaLimitStackSize, stack_res));
         if (mk_verbose())
@@ -1266,7 +1263,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     mem_mark("token_embd");
     wv_dev_done();
     hw.tune = pol.tune, hw.mix8 = pol.mix8, hw.mix5 = pol.mix5; // (the defaults: set_policy changes them)
-    CK(MK_BOTH(set_cW(&hw, sizeof(ModelW))));
+    CK(mkl::set_cW(&hw, sizeof(ModelW)));
     mem_mark("cW symbol (module load)");
     if (n_conv && mk_verbose())
         fprintf(stderr, "[mk] %d tensors re-encoded in %.1f s (exact: Q4_0 -> Q8_0; ssm_alpha / beta -> F32)\n",
@@ -1326,7 +1323,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 if (const auto x = mkenv::parse_int(e.name, s, 0, e.hi)) *e.v = (int) *x;
             l2s += std::string(" ") + e.name + "=" + std::to_string(*e.v);
         }
-        CK(MK_BOTH(set_cL2(&l2, sizeof(l2))));
+        CK(mkl::set_cL2(&l2, sizeof(l2)));
         fprintf(stderr, "[mk] MK_L2_TUNE:%s\n", l2s.c_str());
 #else
         for (const L2Env & e : l2env)
@@ -1337,7 +1334,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         fprintf(stderr, "[mk] K5: split dn_proj -> dn_core barrier, delta-net heads in dn_proj arrival order\n");
         fprintf(stderr, "[mk] C1: ffn_gu -> ffn_down per-chunk waits instead of a grid barrier\n");
     }
-    CK(MK_BOTH(wv_deal_init(nsm))); // (every mk_cycle launch that runs a wv phase has nsm blocks)
+    CK(mkl::wv_deal_init(nsm)); // (every mk_cycle launch that runs a wv phase has nsm blocks)
     hb.ctx = ctx + KV_PAD; // rows per kv head (KV_PAD: the MTP draft rows written past the last admitted position)
     // the device buffers, before the KV cache so that its fit check sees them
     auto dev_bufs = [&] {
@@ -1391,7 +1388,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         size_t t = 0;
         CK(cudaMemGetInfo(&free_pre, &t));
         // lazy module loading: a kernel's code loads at its first use; mk_cycle's and the prefill kernels' now
-        cycle_load(one_cycle());
+        CK(cudaFuncSetAttribute(mkl::k_mk_cycle, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_TOTAL));
         pf_kernel_attrs();
         mkl::pk_attn_attr();
         if (mkenv::env_int("MK_EXACT", exact) != 0) mkl::pk_attn9_exa_attr();
@@ -1649,12 +1646,12 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     CK(mkl::set_cBs(&hb, sizeof(Bufs)));
 
     int nb = 0;
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, one_cycle(), NT, SM_TOTAL));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, mkl::k_mk_cycle, NT, SM_TOTAL));
     if (nb < 1) throw std::runtime_error("megakernel does not fit on an SM");
     if (memlog) {
         mem_mark("mk_cycle attributes");
         cudaFuncAttributes fa{};
-        CK(cudaFuncGetAttributes(&fa, one_cycle()));
+        CK(cudaFuncGetAttributes(&fa, mkl::k_mk_cycle));
         size_t stk = 0, heap = 0, fifo = 0;
         CK(cudaDeviceGetLimit(&stk, cudaLimitStackSize));
         CK(cudaDeviceGetLimit(&heap, cudaLimitMallocHeapSize));
