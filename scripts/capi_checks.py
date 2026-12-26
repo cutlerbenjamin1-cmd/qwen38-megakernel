@@ -19,6 +19,7 @@ On WSL2 every device allocation is charged to Windows commit (also inside the VR
 CAPI_COMMIT_MIN_GB (default 45) of Windows commit free. CAPI_DEVOOM=0 skips them."""
 import ctypes
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -30,7 +31,8 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
-         "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own")
+         "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
+         "draft_list")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -792,17 +794,30 @@ def case_ctor_devoom(L):
 
 
 def case_policy(L):
-    # a constructor that throws after the engine is built (a bad MK_POLICY) deletes it
+    # a typing error in a setting is refused before the weights load; a constructor that throws after the engine is built (a
+    # MK_COPY_ORACLE file that is not there) deletes it
     v0 = vram()
-    os.environ["MK_POLICY"] = "garbage"  # (no key=value: set_policy throws after the Impl is built)
+    ok = True
+    for name, value, message in (("MK_POLICY", "garbage", "MK_POLICY: policy: expected key=value"), ("MK_KV", "K*=6,V*=x", "MK_KV: expected 4..8"),
+                                 ("MK_KV_WIN", "2o48", "MK_KV_WIN=2o48: expected an integer")):
+        os.environ[name] = value
+        t0 = time.monotonic()
+        h = new(L)
+        dt = time.monotonic() - t0
+        del os.environ[name]
+        ok &= check(not h and err(L).startswith(message), f"{name}={value}: refused ({'up' if h else err(L)})")
+        ok &= check(dt < 4.0, f"{name}={value}: refused after {dt:.1f} s (< 4: the vocabulary's thread, no weights)")
+        if h:
+            L.mk_free(h)
+    os.environ["MK_COPY_ORACLE"] = os.path.join(tempfile.gettempdir(), "mk-no-such-oracle")
     h = new(L)
     v1 = vram()
     note(f"VRAM MiB: before {v0}, after the failed start {v1}; engine: {'up' if h else err(L)}")
-    ok = check(not h, "MK_POLICY=garbage: the engine refuses to start")
+    ok &= check(not h, "a MK_COPY_ORACLE file that is not there: the engine refuses to start")
     ok &= check(v1 - v0 < 1024, f"the failed start left {v1 - v0} MiB behind (< 1024: the CUDA context)")
     if h:
         L.mk_free(h)
-    del os.environ["MK_POLICY"]
+    del os.environ["MK_COPY_ORACLE"]
     h = new(L)
     ok &= check(bool(h), "without it the engine starts", L)
     if h:
@@ -1792,6 +1807,113 @@ def case_cancel_F640(L):
     return cancel_keeps(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}, 640)
 
 
+def case_draft_list(L):
+    """The draft vocabulary on the device (mk_draft_vocab, which also compares it with the host's) of a conversation with
+    more words outside the base list than it has rows for: the ones used last, the same list after a rewind, an unpark and
+    a reset, and the same greedy ids whatever it holds. A seeded sampled reply, whose rows add words of their own, repeats
+    with its list on a reused prefix, and the next prompt's list is its text's alone."""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8"})
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_draft_vocab.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_park.argtypes = [vp, ctypes.c_int]
+    L.mk_unpark.argtypes = [vp, ctypes.c_int]
+    rows, free = 4095, 512  # (engine_impl.h: DV_WORDS, DV_FREE)
+    with open(DV, "rb") as f:
+        raw = f.read()
+    base = list(struct.unpack(f"<{len(raw) // 4}i", raw))
+    base += base[-1:] if len(base) % 2 else []
+    known = set(base)
+    h = new(L, 16384)
+    if not check(bool(h), "the engine starts", L):
+        return False
+    L.mk_store_budget(h, 4 * GiB)
+    rng = random.Random(4)
+    words = rng.sample([i for i in range(200000) if i not in known], 5200)
+    text = [w for i, w in enumerate(words) for w in ((w, words[rng.randrange(i + 1)]) if i % 3 == 0 else (w,))]
+    prompt = ids(L, h)
+    toks = text + list(prompt[0])
+    P = len(text) // 32 * 32
+
+    def of_text(t):
+        first = [x for x in dict.fromkeys(t) if x not in known]
+        if len(first) <= rows:
+            return first
+        last = {x: i for i, x in enumerate(t) if x not in known}
+        return sorted(last, key=last.get)[-(rows - free):]
+
+    def dv():
+        """the words after the base list (its rows come in pairs: an odd one is there twice)"""
+        n = L.mk_draft_vocab(h, None, 0)
+        assert n >= len(base), err(L)
+        a = (ctypes.c_int * n)()
+        assert L.mk_draft_vocab(h, a, n) == n and list(a[:len(base)]) == base and n % 2 == 0, err(L)
+        v = list(a[len(base):])
+        return v[:-1] if len(v) > 1 and v[-1] == v[-2] else v
+
+    def feed(t, cks=()):
+        first = L.mk_prefill_cks(h, (ctypes.c_int * len(t))(*t), len(t), (ctypes.c_int * max(len(cks), 1))(*cks), len(cks), -1)
+        assert first >= 0, err(L)
+        return first
+
+    def decode(first, n=200):
+        out, got = (ctypes.c_int * 16)(), [first]
+        while len(got) < n:
+            k = L.mk_step(h, out, 16)
+            assert k > 0, err(L)
+            got += list(out[:k])
+        return got
+
+    greedy = lambda: L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)  # noqa: E731
+    greedy()
+    first = feed(toks, (2048, P))
+    want = of_text(toks)
+    ok = check(dv() == want and len(want) == rows - free, f"{len(set(toks) - known)} words outside the base list: the "
+                                                          f"{len(want)} used last are listed, on the device too", L)
+    ids0 = decode(first)
+    own = [x for x in dict.fromkeys(ids0[1:]) if x not in known and x not in set(want)]  # (the first is the prefill's)
+    ok &= check(dv() == want + own, f"a greedy reply adds its own {len(own)} new words", L)
+    ok &= check(L.mk_rewind_to(h, 2048) == 0 and dv() == of_text(toks[:2048]), "back to 2048: the list of that text", L)
+    ok &= check(feed(toks[2048:], (P,)) == first and dv() == want and decode(first) == ids0,
+                "the rest again: the fresh prompt's list and greedy ids", L)
+    pid = L.mk_park(h, 1)
+    L.mk_reset(h)
+    ok &= check(dv() == [], "a reset: the base list", L)
+    feed(toks[100:900])
+    ok &= check(pid > 0 and L.mk_unpark(h, pid) == 0 and L.mk_rewind_to(h, P) == 0 and feed(toks[P:]) == first and dv() == want,
+                "parked, unparked and resumed: the same list", L)
+    ok &= check(L.mk_set_policy(h, b"newest=0") == 0 and L.mk_rewind_to(h, P) == 0 and feed(toks[P:]) == first
+                and dv() == [x for x in dict.fromkeys(toks) if x not in known][:rows] and decode(first) == ids0,
+                "newest=0: the first 4,095 words, the same greedy ids", L)
+    L.mk_set_policy(h, b"")
+
+    def sampled(at):
+        L.mk_set_sampling(h, 1.0, 0.95, 20, 0.0, 77)
+        if at:
+            assert L.mk_rewind_to(h, at) == 0, err(L)
+        else:
+            L.mk_reset(h)
+        got = decode(feed(toks[at:], () if at else (P,)))
+        return got, dv()
+
+    got, listed = sampled(0)
+    fed = set(listed) - set(want) - set(got)
+    ok &= check(len(fed) > 0, f"a sampled reply: {len(fed)} words of its rows are listed", L)
+    ok &= check(sampled(P) == (got, listed) and sampled(0) == (got, listed), "resumed, and on a fresh sequence: the same ids and list", L)
+    greedy()
+    ok &= check(L.mk_rewind_to(h, P) == 0 and feed(toks[P:]) == first and dv() == want, "the next prompt: its text's words alone", L)
+    ok &= check(decode(first) == ids0, "and the greedy ids")
+    ok &= check(L.mk_set_policy(h, b"feed=0") == 0, "feed=0", L)
+    got0, listed0 = sampled(P)
+    ok &= check(not set(listed0) - set(want) - set(got0), "feed=0: no word but the text's and the reply's", L)
+    L.mk_free(h)
+    return ok
+
+
 def case_ck_exact(L):
     """mk_prefill_cks saves its ck_exact, also when cks does not list it (without MK_EXACT, which moves it onto the scan
     grid): the server's generation-prompt checkpoint with --ck-msgs 0, and a side request's with images. The prompt's end
@@ -1819,6 +1941,228 @@ def case_ck_exact(L):
         rest = (ctypes.c_int * (n - 1500))(*buf[1500:n])
         ok &= check(L.mk_prefill(h, rest, n - 1500) >= 0 and main_steps(L, h, 3), "the rest again from there, then 3 steps", L)
     L.mk_free(h)
+    return ok
+
+
+class Own:
+    """the engine's own sequence of an engine of its own at a draft depth, for the feed and step ahead cases"""
+
+    def __init__(self, L, depth, ctx=16384):
+        L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+        L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+        L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+        L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+        L.mk_reset.argtypes = [vp]
+        L.mk_truncate.argtypes = [vp, ctypes.c_int]
+        L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+        L.mk_committed.argtypes = [vp]
+        L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+        L.mk_stats2.argtypes = [vp, ctypes.POINTER(ctypes.c_longlong), ctypes.c_int]
+        L.mk_feed.argtypes = [vp, ctypes.c_int, ip, ctypes.c_int]
+        L.mk_slot_feed.argtypes = [vp, ctypes.c_int, ctypes.c_int, ip, ctypes.c_int]
+        L.mk_step_ahead.argtypes = [vp, ip, ctypes.c_int, ctypes.c_int]
+        L.mk_step_finish.argtypes = [vp]
+        L.mk_park_need.restype, L.mk_park_need.argtypes = ctypes.c_longlong, [vp, ctypes.c_int]
+        L.mk_keep_warm.restype, L.mk_keep_warm.argtypes = ctypes.c_double, [vp, ctypes.c_int]
+        self.L, self.h, self.out = L, L.mk_new2(MODEL.encode(), ctx, depth, DV.encode(), 1, 0), (ctypes.c_int * 16)()
+        assert self.h, err(L)
+
+    def tok(self, text):
+        buf = (ctypes.c_int * (len(text) + 16))()
+        n = self.L.mk_tokenize(self.h, text, len(text), buf, len(text) + 16)
+        assert n > 0, err(self.L)
+        return list(buf[:n])
+
+    def prefill(self, toks, cks=()):
+        r = self.L.mk_prefill_cks(self.h, (ctypes.c_int * len(toks))(*toks), len(toks), (ctypes.c_int * max(len(cks), 1))(*cks),
+                                  len(cks), -1)
+        assert r >= 0, err(self.L)
+        return r
+
+    def step(self, left=None):
+        n = self.L.mk_step(self.h, self.out, 16) if left is None else self.L.mk_step_ahead(self.h, self.out, 16, left)
+        assert n > 0, err(self.L)
+        return list(self.out[:n])
+
+    def feed(self, at, toks):
+        r = self.L.mk_feed(self.h, at, (ctypes.c_int * len(toks))(*toks), len(toks))
+        assert r >= 0, err(self.L)
+        return r
+
+    def seq(self):
+        n = self.L.mk_sequence(self.h, None, 0)
+        a = (ctypes.c_int * max(n, 1))()
+        self.L.mk_sequence(self.h, a, n)
+        return list(a[:n])
+
+    def cks(self):
+        a = (ctypes.c_int * 64)()
+        return list(a[:max(0, self.L.mk_checkpoints(self.h, a, 64))])
+
+    def stats(self):
+        a = (ctypes.c_longlong * 3)()
+        assert self.L.mk_stats2(self.h, a, 3) == 3
+        return list(a)
+
+    def digest(self):
+        n = self.L.mk_state_digest(self.h, None, 0)
+        assert n > 0, err(self.L)
+        a = (ctypes.c_ulonglong * n)()
+        self.L.mk_state_digest(self.h, a, n)
+        return list(a)
+
+
+def trunk(d, win=0):
+    """of a state digest, what the main model reads and every draft depth leaves alike: the attention layers' K / V rows, the
+    last `win` rows of their window rings, the DeltaNet states (not the MTP layer's rows, which depth 0 does not write, nor
+    the conv and h rings, whose older rows the drafts overwrite)"""
+    n, lo, slots, kvh = d[1], d[4], d[5], d[6]
+    rows, ring = 2 * kvh * n, n - lo
+    out, at = d[8:8 + (slots - 1) * rows], 8 + slots * rows
+    for k in range((slots - 1) * 2 * kvh):
+        out += d[at + k * ring + max(0, ring - win):at + (k + 1) * ring]
+    at += slots * 2 * kvh * ring
+    return out + d[at:at + 48]
+
+
+def feed_depths(L, env, win=0):
+    """mk_feed into a greedy reply cut at one token, at 0, 4 and 7 drafts: the state behind the fed tokens and the ids after
+    them are the same although each depth's last cycle committed and drafted something else; no checkpoint is saved; with
+    penalties too, whose counts leave out the tokens dropped; and a follow-up that resumes at a checkpoint is the fresh one"""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "4", **env})
+    keep, got, ok = 50, {}, True
+    for depth in (0, 4, 7):
+        E = Own(L, depth)
+        toks = E.tok(reuse_text(150))
+        N, line = len(toks), E.tok(b"\nOK, I should stop here and answer from what I've worked out.\n</think>\n\n")
+        L.mk_set_sampling(E.h, 0.0, 1.0, 0, 0.0, 0)
+        for pen in (0.0, 0.4):
+            L.mk_reset(E.h)
+            L.mk_set_penalty(E.h, pen, pen)
+            ids = [E.prefill(toks, (1024, 2048))]
+            cks = E.cks()
+            while len(ids) <= keep:  # (the cut lies in the last cycle: nothing before it can be dropped)
+                ids += E.step()
+            dropped = len(ids) - keep
+            ids = ids[:keep] + line + [E.feed(N + keep, line)]
+            state = trunk(E.digest(), win)
+            saved = E.cks() == cks
+            while len(ids) < keep + len(line) + 60:
+                ids += E.step()
+            seq = E.seq()
+            note(f"{depth} drafts, penalties {pen}: {dropped} tokens dropped, {len(line)} fed at {N + keep}")
+            ok &= check(saved and seq == toks + ids, f"{depth} drafts, penalties {pen}: the sequence, and no checkpoint of the feed")
+            got[depth, pen] = state, ids[:keep + len(line) + 60]
+        L.mk_reset(E.h)
+        L.mk_set_penalty(E.h, 0.0, 0.0)
+        E.prefill(seq + toks[:300], (1024, 2048))
+        fresh = E.digest()
+        L.mk_reset(E.h)
+        E.prefill(toks, (1024, 2048))
+        while len(E.seq()) < N + keep:
+            E.step()
+        E.feed(len(E.seq()) - 1, line)
+        E.step()
+        ck = max(E.cks())
+        ok &= check(L.mk_rewind_to(E.h, ck) == 0, f"back to the checkpoint at {ck}", L)
+        E.prefill((seq + toks[:300])[ck:], (1024, 2048))
+        ok &= check(E.digest() == fresh, f"{depth} drafts: a follow-up behind a fed reply: state bitwise equal to the fresh prefill")
+        L.mk_free(E.h)
+    for pen in (0.0, 0.4):
+        for depth in (4, 7):
+            ok &= check(got[depth, pen][0] == got[0, pen][0], f"penalties {pen}: the state behind the feed at {depth} drafts equals 0's, bitwise")
+            ok &= check(got[depth, pen][1] == got[0, pen][1], f"penalties {pen}: and so do the reply's ids")
+    ok &= check(got[0, 0.0][1] != got[0, 0.4][1], "the penalties took effect")
+    return ok
+
+
+def case_feed_q8(L):
+    ok = feed_depths(L, {})
+    # a slot's reply, fed at the same token: the own sequence's ids (alone and beside another slot)
+    E = Own(L, 7, 8192)
+    toks = E.tok(reuse_text(60))
+    line = E.tok(b"\nOK, I should stop here and answer from what I've worked out.\n</think>\n\n")
+    N, keep = len(toks), 30
+    L.mk_set_sampling(E.h, 0.0, 1.0, 0, 0.0, 0)
+    want = [E.prefill(toks)]
+    while len(want) <= keep:
+        want += E.step()
+    want = want[:keep] + line + [E.feed(N + keep, line)]
+    while len(want) < keep + 60:
+        want += E.step()
+    ok &= check(L.mk_slots_open2(E.h, 2, 4096, 0) > 0, "slots_open 2 x 4096", L)
+    arr, larr = (ctypes.c_int * N)(*toks), (ctypes.c_int * len(line))(*line)
+    out, cnt = (ctypes.c_int * 32)(), (ctypes.c_int * 2)()
+    for slots in ([0], [0, 1]):
+        ok &= check(all(begin(L, E.h, s, arr, N) for s in slots), f"slots {slots}: begin + prefill", L)
+        ok &= check(L.mk_slot_feed(E.h, 0, N, larr, len(line)) == -1 and "first token is still to come" in err(L),
+                    "a feed before the slot's first token: refused", L)
+        ids, sa = {s: [] for s in slots}, (ctypes.c_int * len(slots))(*slots)
+        fed = False
+        while min(map(len, ids.values())) < keep + 60:
+            if L.mk_slots_step(E.h, sa, len(slots), out, 16, cnt) != 0:
+                return check(False, "slots step", L)
+            for i, s in enumerate(slots):
+                ids[s] += list(out[i * 16:i * 16 + cnt[i]])
+            if not fed and len(ids[0]) >= keep + 1:
+                fed = True
+                ok &= check(L.mk_slot_feed(E.h, 0, N + keep, larr, len(line)) == 0, f"slots {slots}: a feed into slot 0's reply", L)
+                ids[0] = ids[0][:keep] + line
+        ok &= check(ids[0][:keep + 60] == want[:keep + 60], f"slots {slots}: slot 0's ids are the own sequence's")
+        ok &= check(slot_seq(L, E.h, 0) == toks + ids[0], "and its sequence holds them")
+    L.mk_free(E.h)
+    return ok
+
+
+def case_feed_F(L):
+    return feed_depths(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}, 2048)
+
+
+def case_step_ahead(L):
+    """mk_step_ahead against mk_step: ids, counters after every call and the state, greedy and sampled; a cycle left running
+    is ended by every call that reads what it moves, its tokens in the sequence and not in the counters; none is launched
+    past `left`"""
+    os.environ.pop("MK_EXACT", None)
+    E = Own(L, 7)
+    toks = E.tok(reuse_text(60))
+    N, ok, steps = len(toks), True, 40
+    for what, smp in (("greedy", (0.0, 1.0, 0, 0.0, 0)), ("sampled", (1.0, 0.95, 20, 0.0, 7))):
+        L.mk_set_sampling(E.h, *smp)
+        runs = []
+        for left in (None, 1000):
+            L.mk_reset(E.h)
+            first = E.prefill(toks)
+            got = [(E.step(left), E.stats()) for _ in range(steps)]
+            ok &= check(L.mk_step_finish(E.h) == 0 and E.stats() == got[-1][1], f"{what}, left {left}: finish, the counters stay", L)
+            if left is None:
+                plain = E.seq()
+                more = E.step()  # (the cycle the other run had launched)
+            seq = E.seq()
+            runs.append((got, E.digest()))
+        ok &= check(runs[0][0] == runs[1][0], f"{what}: {steps} cycles: the same tokens and counters after every one")
+        ok &= check(seq == plain + more, f"{what}: the cycle past the last one is in the sequence")
+        ok &= check(runs[0][1] == runs[1][1], f"{what}: the state is bitwise that of one mk_step more")
+    whole = [toks + [first] + sum((t for t, _ in runs[0][0][:k]), []) for k in range(steps + 1)]
+    for what, call, want in (("mk_sequence", E.seq, lambda r: r == whole[11]), ("mk_committed", lambda: L.mk_committed(E.h), lambda r: r > N),
+                             ("mk_park_need", lambda: L.mk_park_need(E.h, 1), lambda r: r > 0),
+                             ("mk_keep_warm 1", lambda: L.mk_keep_warm(E.h, 1), lambda r: r > 0),
+                             ("mk_state_digest", E.digest, lambda r: r[1] <= len(whole[11])),
+                             ("mk_truncate", lambda: L.mk_truncate(E.h, len(whole[11])), lambda r: r == 0),
+                             ("mk_slots_open2", lambda: L.mk_slots_open2(E.h, 2, 4096, 0), lambda r: r == 4096)):
+        L.mk_reset(E.h)
+        E.prefill(toks)
+        for _ in range(10):
+            E.step(1000)
+        n = E.stats()
+        ok &= check(want(call()) and E.seq() == whole[11] and E.stats() == n, f"{what} while a cycle runs: it ends first, uncounted", L)
+        if what != "mk_truncate":  # (which wants a prefill next)
+            ok &= check(E.step() == runs[0][0][11][0], "and the reply goes on behind it", L)
+    L.mk_reset(E.h)
+    E.prefill(toks)
+    for k in range(10):
+        ids = E.step(1 if k % 2 else len(runs[0][0][k][0]))
+        ok &= check(ids == runs[0][0][k][0] and L.mk_committed(E.h) == len(whole[k]), f"no launch when {len(ids)} tokens use `left` up")
+    L.mk_free(E.h)
     return ok
 
 

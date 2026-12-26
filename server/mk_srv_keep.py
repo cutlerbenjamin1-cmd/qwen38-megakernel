@@ -279,6 +279,7 @@ class Keeper:
         if v is None:
             return None
         lim = [getattr(a, k, None) for k in ("image_min_tokens", "image_max_tokens", "video_max_tokens", "video_fps")]
+        lim.append(os.environ.get("MK_IMAGE_ALPHA", "").strip())  # (what a transparent picture's pixels become)
         return digest(json.dumps([file_stamp(a.mmproj), device_code(a.vision_lib), v.backend, lim]).encode())
 
     def take_lock(self):

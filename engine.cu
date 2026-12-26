@@ -94,28 +94,32 @@ void MKEngine::Impl::spans_cut(int len) {
     rope_sync();
 }
 
-void MKEngine::Impl::dv_add(const int * toks, size_t n) {
-    if (dv_in.empty()) return; // full-vocabulary draft head
+bool MKEngine::Impl::dv_add(const int * toks, size_t n) {
+    if (dv_in.empty()) return true; // full-vocabulary draft head
     // the previous add's pad (a duplicate of the id before it; only past the base list, whose rows the Q4_K copy holds by
     // position) gives its slot to the first new id: the copies below start there
     const bool pad = (int) dv_ids.size() - 2 >= dv_base && dv_ids.back() == dv_ids[dv_ids.size() - 2];
     if (pad) dv_ids.pop_back();
     const int n0 = (int) dv_ids.size();
-    for (size_t i = 0; i < n && (int) dv_ids.size() < dv_base + DV_EXTRA - 1; i++)
+    bool all = true;
+    for (size_t i = 0; i < n && all; i++)
         if (!dv_in[toks[i]]) {
-            dv_ids.push_back(toks[i]);
-            dv_in[toks[i]] = 1; // (after what can throw: dv_truncate clears the marks of listed ids only)
+            if ((all = (int) dv_ids.size() < dv_base + DV_WORDS)) {
+                dv_ids.push_back(toks[i]);
+                dv_in[toks[i]] = 1; // (after what can throw: dv_truncate clears the marks of listed ids only)
+            }
         }
     if ((int) dv_ids.size() == n0) {
         if (pad) dv_ids.push_back(dv_ids.back()); // (nothing new: the pad stays, as on the device)
-        return;
+        return all;
     }
     if (dv_ids.size() & 1) dv_ids.push_back(dv_ids.back()); // the draft lm_head takes rows in pairs
     const int k = (int) dv_ids.size() - n0;
     // the ids to this list's device copy; its row count to cW's head_d.N while cW's draft list is this one (cur: the
     // solo draft head reads it), and to its count word (dv_nw: a parallel slot's, which its batched launches read)
     const bool cur = hw.draft_ids == dv_dev;
-    Mat & m = hw.head_d;
+    const int rows = (int) dv_ids.size();
+    if (cur) hw.draft_ids = nullptr; // (as dv_point: no list's until the copies are in)
     if (dv_pin) {
         // asynchronous on the launch stream (ordered before the next launch). The staged ids [n0, n0 + k) are not
         // rewritten before a later synchronisation: appends go past them (a pad's slot is restaged by the next dv_add,
@@ -125,23 +129,52 @@ void MKEngine::Impl::dv_add(const int * toks, size_t n) {
         // queued after it, writes the same, or rows past the list's count). The staged row
         // count (dv_pin[dv_base + DV_EXTRA]) is rewritten by every dv_add: a host wait separates any two (the launch's
         // wait_device after a step's or a prefill's dv_add, dv_truncate's copy in dv_rebuild)
-        if (cur) m.N = (int) dv_ids.size();
         memcpy(dv_pin + n0, dv_ids.data() + n0, k * 4);
-        dv_pin[dv_base + DV_EXTRA] = (int) dv_ids.size();
+        dv_pin[dv_base + DV_EXTRA] = rows;
         CK(cudaMemcpyAsync(dv_dev + n0, dv_pin + n0, k * 4, cudaMemcpyHostToDevice, 0));
         if (cur)
             CK(mkl::set_cW_async(dv_pin + dv_base + DV_EXTRA, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N),
                                  cudaMemcpyHostToDevice, 0));
         if (dv_nw) CK(cudaMemcpyAsync(dv_nw, dv_pin + dv_base + DV_EXTRA, sizeof(int), cudaMemcpyHostToDevice, 0));
-        return;
+    } else {
+        CK(cudaMemcpy(dv_dev + n0, dv_ids.data() + n0, k * 4, cudaMemcpyHostToDevice));
+        if (dv_nw) CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
+        if (cur) CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     }
-    CK(cudaMemcpy(dv_dev + n0, dv_ids.data() + n0, k * 4, cudaMemcpyHostToDevice));
-    const int rows = (int) dv_ids.size();
-    if (dv_nw) CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
     if (cur) {
-        m.N = rows;
-        CK(mkl::set_cW(&m.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        hw.draft_ids = dv_dev;
+        hw.head_d.N = rows;
     }
+    return all;
+}
+
+void MKEngine::Impl::dv_reply(const int * toks, size_t n, const float2 * cand, int T) {
+    if (dv_in.empty()) return;
+    std::vector<int> v(toks, toks + n);
+    const int next = (int) seq.size() - 1, m = next - (int) n; // where the next launch begins, and where this one did
+    for (int i = 0; cand && i < T; i++)
+        for (int k = 0; k < pol.feed; k++) {
+            int id;
+            memcpy(&id, &cand[i * TOPK_MAX + k].y, sizeof id);
+            if (id >= 0 && id < VOCAB && !dv_in[id]) dv_wait.push_back({m + i, id});
+        }
+    size_t left = 0;
+    for (const DvWord w : dv_wait) {
+        if (w.at > next + 1) {
+            dv_wait[left++] = w;
+        } else if (!dv_in[w.id] && std::find(v.begin(), v.end(), w.id) == v.end()) {
+            v.push_back(w.id);
+            dv_fed.push_back(w.id);
+        }
+    }
+    dv_wait.resize(left);
+    if (!dv_add(v.data(), v.size()) && pol.newest) dv_rebuild((int) seq.size(), spans, true);
+}
+
+void MKEngine::Impl::cand_fetch(int rows) {
+    if (pol.feed <= 0 || n_draft_max <= 0 || dv_in.empty() || !cand_pin) return; // (no draft would read them)
+    CK(cudaMemcpyAsync(cand_pin, hb.cand, (size_t) rows * TOPK_MAX * sizeof(float2), cudaMemcpyDeviceToHost, 0));
+    cand_rows = rows;
 }
 
 void MKEngine::Impl::dv_point() {
@@ -156,12 +189,39 @@ void MKEngine::Impl::dv_point() {
 
 void MKEngine::Impl::dv_reset() {
     dv_truncate(dv_base);
-    dv_n = 0;
+    dv_wait.clear();
+    dv_fed.clear();
 }
 
-void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp) {
+// text becomes the words in it that `in` does not mark, each once: in the order of their first use or, when they are more
+// than `most`, the `keep` used last, in the order of their last use (true)
+static bool dv_pick(std::vector<int> & text, std::vector<uint8_t> in, size_t most, size_t keep) {
+    std::vector<int> v;
+    const auto take = [&](int t) {
+        if (in[t]) return;
+        in[t] = 1;
+        v.push_back(t);
+    };
+    for (int t : text) take(t);
+    const bool over = v.size() > most;
+    if (over) {
+        for (int t : v) in[t] = 0;
+        v.clear();
+        for (size_t i = text.size(); i-- > 0 && v.size() < keep;) take(text[i]);
+        std::reverse(v.begin(), v.end());
+    }
+    text = std::move(v);
+    return over;
+}
+
+void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp, bool full) {
+    std::vector<int> fed;
+    std::vector<DvWord> wait;
+    if (full) {
+        fed.assign(dv_fed.end() - std::min(dv_fed.size(), (size_t) DV_FREE / 2), dv_fed.end());
+        wait.swap(dv_wait);
+    }
     dv_reset();
-    dv_n = n;
     if (dv_in.empty()) return;
     std::vector<int> text;
     text.reserve((size_t) n);
@@ -170,7 +230,17 @@ void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp) {
         while (k < sp.size() && sp[k].pos + sp[k].n() <= q) k++;
         if (k == sp.size() || q < sp[k].pos) text.push_back(seq[q]);
     }
-    dv_add(text.data(), text.size());
+    const int keep = DV_WORDS - DV_FREE - (int) fed.size();
+    bool over = pol.newest && dv_pick(text, dv_in, full ? keep : DV_WORDS, keep);
+    text.insert(text.end(), fed.begin(), fed.end());
+    dv_fed.swap(fed);
+    dv_wait.swap(wait);
+    over |= !dv_add(text.data(), text.size());
+    if (over && !dv_told) {
+        dv_told = true;
+        fprintf(stderr, "[mk] draft vocabulary: its %d rows for a conversation's own words are full; it holds the words used %s\n",
+                DV_WORDS, pol.newest ? "last" : "first");
+    }
 }
 
 void MKEngine::Impl::dv_truncate(size_t n) {
@@ -183,18 +253,12 @@ void MKEngine::Impl::dv_truncate(size_t n) {
         CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
     }
     if (hw.draft_ids == dv_dev) { // (cW's list: as dv_add)
-        hw.head_d.N = (int) n;
-        CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        const int rows = (int) n;
+        hw.draft_ids = nullptr;
+        CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        hw.draft_ids = dv_dev;
+        hw.head_d.N = rows;
     }
-}
-
-void MKEngine::Impl::dv_back(size_t n, int last) {
-    dv_truncate(n);
-    if (dv_in.empty() || n == 0 || dv_ids.size() != n || dv_ids[n - 1] == last) return;
-    // (a later dv_add gave the pad at n - 1, a duplicate of the id before it, to a new id: the pad goes back)
-    dv_in[dv_ids[n - 1]] = 0;
-    dv_ids[n - 1] = last;
-    CK(cudaMemcpy(dv_dev + n - 1, &last, sizeof(int), cudaMemcpyHostToDevice));
 }
 
 void MKEngine::Impl::wait_device(const char * what, double limit) {
@@ -377,6 +441,7 @@ void MKEngine::Impl::release() noexcept {
     if (ctl_eg_host) mk_host_free(const_cast<Ctl *>(ctl_eg_host));
     if (dv_pin) mk_host_free(dv_pin);
     if (cp_pin) mk_host_free(cp_pin);
+    if (cand_pin) mk_host_free(cand_pin);
 }
 
 void MKEngine::Impl::pool_trim() noexcept {
@@ -405,14 +470,19 @@ void MKEngine::Impl::emb_reserve() {
         emb_host = nullptr;
         throw std::runtime_error("no page-locked host memory for the image rows (" + std::to_string((floats * sizeof(float)) >> 20) + " MiB)");
     }
-    emb_cap = floats;
     float * dev = nullptr;
     CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev), emb_host, 0));
     hp.emb = dev;
     CK(mkl::set_cP(&hp, sizeof(PBufs)));
+    emb_cap = floats; // (last: after a call above failed, the next image prompt allocates again)
 }
 
 void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only) {
+    launch_start(mode, T, last, score, mtp_only);
+    launch_end();
+}
+
+void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp_only) {
     if (score == 2 && T > MAXT_PF) // (the wide passes have no full lm_head: they would leave no logits and no error)
         throw std::runtime_error("a launch with logits takes at most " + std::to_string(MAXT_PF) + " rows, not " + std::to_string(T));
     // the rows this launch writes, from hctl.n: the verify rows with a padded pass's padding rows (T 6 / 7 run MAXT rows,
@@ -470,15 +540,22 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only)
     }
     if (profiling) CK(cudaMemsetAsync(hb.prof, 0, (4096 + 1024 * 128) * 8));
     CK(cudaLaunchCooperativeKernel(mkl::k_mk_cycle, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
+    cand_rows = 0;
+    if (mode == MODE_DECODE && smp_temp > 0.f) cand_fetch(T);
     wd_T = T;
     wd_mode = mode;
-    wait_device(mode == MODE_DECODE ? "a decode launch" : "a prefill launch", wd_limit);
+}
+
+void MKEngine::Impl::launch_end(bool recorded) {
+    const int mode = wd_mode, T = wd_T;
+    const char * const what = mode == MODE_DECODE ? "a decode launch" : "a prefill launch";
+    if (recorded) wait_event(wd_ev, what, wd_limit);
+    else wait_device(what, wd_limit);
     if (err_host[0] | err_host[1]) launch_failed();
     launches_seen++;
     if (memlog && launches_seen == 1) mem_mark("first mk_cycle launch");
     if (launches_seen == 1) vram_check("first mk_cycle launch");
     if (profiling && mode == MODE_DECODE) after_launch([&] { prof_collect(T); }); // (its tables take host memory)
-
 }
 
 static const char * const kPhName[PH_COUNT] = {
@@ -758,8 +835,10 @@ void MKEngine::Impl::bench() {
 
 void MKEngine::Impl::logits_alloc() {
     if (hb.logits) return;
-    hb.logits = dalloc<float>((size_t) MAXT * VOCAB);
-    CK(mkl::set_cBs(&hb.logits, sizeof(hb.logits), live_view * sizeof(Bufs) + offsetof(Bufs, logits)));
+    // (hb.logits only after the kernels' copy, as set_penalty's counts: a failed copy leaves both unset)
+    decltype(hb.logits) lg = dalloc<float>((size_t) MAXT * VOCAB);
+    CK(mkl::set_cBs(&lg, sizeof(lg), live_view * sizeof(Bufs) + offsetof(Bufs, logits)));
+    hb.logits = lg;
     mem_mark("scoring logits");
 }
 
@@ -871,6 +950,14 @@ void MKEngine::Impl::pcnt_clear() {
     pcnt_dirty = false;
 }
 
+void MKEngine::Impl::pcnt_recount() {
+    if (!pcnt_dirty) return;
+    std::vector<unsigned short> n(VOCAB, 0);
+    for (size_t i = (size_t) std::max(resp0, 0); i < seq.size(); i++)
+        if (n[seq[i]] < 0xffff) n[seq[i]]++;
+    CK(cudaMemcpy(hb.pcnt, n.data(), n.size() * sizeof(unsigned short), cudaMemcpyHostToDevice));
+}
+
 void MKEngine::Impl::reset() {
     ck_rs_slot = -1;   // (a restore not issued yet is moot)
     ck_wait_restore(); // (an issued one still writes the state)
@@ -896,8 +983,15 @@ MKEngine::MKEngine(const std::string & path, int ctx, int n_draft, const std::st
     if (ctx < 1) throw std::runtime_error("context of " + std::to_string(ctx) + " positions (-c): expected at least 1");
     if (mkl::abi_sig() != mk_abi_sig())
         throw std::runtime_error("engine build: the device object (qwen38_mk.cu) was compiled with other settings than the host files: rebuild both");
+    const char * pol = getenv("MK_POLICY");
+    int dq4 = -1;
+    try { // (a typing error is refused here, before the weights load)
+        if (pol) Impl::policy_parse(pol, dq4);
+    } catch (const std::runtime_error & e) {
+        throw std::runtime_error(std::string("MK_POLICY: ") + e.what());
+    }
     p_ = new Impl(path, ctx, n_draft, draft_vocab, kv_mode, mtp);
-    struct DeleteOnThrow { // (~MKEngine does not run for a constructor that throws: a bad MK_POLICY, a CUDA error)
+    struct DeleteOnThrow { // (~MKEngine does not run for a constructor that throws: a CUDA error, a bad MK_COPY_ORACLE)
         Impl *& p;
         int n0;
         ~DeleteOnThrow() {
@@ -917,7 +1011,7 @@ MKEngine::MKEngine(const std::string & path, int ctx, int n_draft, const std::st
     // attn_core_w48m for the low-bit MK_KV sides)
     if (n_draft > 4 && !p_->hb.kvq8) throw std::runtime_error("n_draft > 4 needs the q8 KV cache (--kv q8)");
     reset();
-    if (const char * pol = getenv("MK_POLICY")) set_policy(pol);
+    if (pol) set_policy(pol);
     if (const char * f = getenv("MK_COPY_ORACLE"); f && *f) p_->cp_orc = copy_oracle_load(f, VOCAB);
 #if MK_SPEC_LOG
     if (const char * f = getenv("MK_SPEC_LOG_FILE")) p_->slog = fopen(f, "a");
@@ -954,17 +1048,24 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // sampling); dq4=0|1 (MK_DRAFT_Q4=1 only: the draft head reads lm_head / its Q4_K copy; kept until changed);
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
-// g7=0|1 (the depth > 5 gates, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
+// g7=0|1 (the depth > 5 gates, Impl::Policy); dstop=F, tier=F (the deep chain's, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
+// draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
-    Impl::Policy pol;
+    int dq4 = -1; // (applied once every item is read)
+    const Impl::Policy pol = Impl::policy_parse(spec, dq4);
+    if (dq4 >= 0) p_->set_draft_q4(dq4);
+    p_->pol = pol;
+}
+
+auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy {
+    Policy pol;
     float dk[MAXD - 1], sk[MAXD - 1]; // per-draft overrides
     for (int j = 0; j < MAXD - 1; j++) dk[j] = sk[j] = -1.f;
     const auto gate = [](const std::string & k, const std::string & v) {
         return pol_num(k, v, 0.f, std::numeric_limits<float>::max(), "a number >= 0");
     };
-    int dq4 = -1; // (applied once every item is read)
     auto draft_key = [](const std::string & k) { // dropK / stopK: K (1 .. MAXD - 1), else 0
         if (k.size() < 5 || k.size() > 6 || (k.compare(0, 4, "drop") != 0 && k.compare(0, 4, "stop") != 0)) return 0;
         int K = 0;
@@ -1013,14 +1114,15 @@ void MKEngine::set_policy(const std::string & spec) {
         else if (k == "ctail")
             pol.ctail = pol_int(k, v, 0, MAXD - 1, MAXD > MAXT ? "an integer from 0 to 15" : "an integer from 0 to 7");
         else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "newest") pol.newest = pol_int(k, v, 0, 1, "0 or 1"); // (from the next prefill)
+        else if (k == "feed") pol.feed = pol_int(k, v, 0, TOPK_MAX, "an integer from 0 to 32");
         else throw std::runtime_error("policy: unknown key " + k);
     }
     for (int j = 0; j < MAXD - 1; j++) {
         if (dk[j] >= 0.f) pol.gate_drop[j] = dk[j];
         if (sk[j] >= 0.f) pol.gate_stop[j] = sk[j];
     }
-    if (dq4 >= 0) p_->set_draft_q4(dq4);
-    p_->pol = pol;
+    return pol;
 }
 
 MKEngine::~MKEngine() { delete p_; }
@@ -1094,6 +1196,20 @@ int MKEngine::prefill_state(const std::vector<int> & tokens, const std::string &
     return r;
 }
 
+// The tokens a C API call feeds into a running reply (mk_feed, mk_slot_feed), null for every other call. capi.cpp and
+// lanes.cu declare them too: as an argument of prefill they would be in qwen38_mk.h, which the device object is built from.
+// len: the positions of the sequence a slot's feed goes on from (the own sequence's is truncated by the call)
+namespace mkfeed {
+const std::vector<int> *& toks() {
+    thread_local const std::vector<int> * v = nullptr;
+    return v;
+}
+int & len() {
+    thread_local int v = 0;
+    return v;
+}
+} // namespace mkfeed
+
 int MKEngine::prefill(const std::vector<int> & tokens, int ck_at) {
     p_->own_live();
     return prefill(tokens, ck_at >= 0 ? std::vector<int>{ck_at} : std::vector<int>{}, ck_at);
@@ -1134,7 +1250,10 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     const int n0 = c.dn_c;
     const int s0 = (int) seq.size(), end = s0 + (int) tokens.size(); // this prompt's positions: s0 .. end - 1
     const char * mode = getenv("MK_PREFILL");
-    const bool batched = !(mode && std::string(mode) == "mk");
+    // a feed goes on in the running reply: the megakernel's rows, whose bits do not depend on where they start (the
+    // committed position, which follows from the drafts the last cycle accepted), the reply's penalty counts, no checkpoint
+    const bool feeds = mkfeed::toks() != nullptr;
+    const bool batched = !feeds && !(mode && std::string(mode) == "mk");
     const bool rows_only = p_->pf_mid && batched; // (returns -1: no output token)
     // Images, checked before anything changes. The spans after this prompt: the earlier ones before n0, then these.
     // An earlier span cut by n0 (a rewind to a checkpoint inside it) must come again (same position and grid): its rows
@@ -1216,9 +1335,6 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     // checkpoints it saved or evicted are dropped, the last earlier one is restored (KV rows before it were never
     // rewritten; without one: a reset), the draft vocabulary and the image spans go back to their state before the call.
     const std::vector<Span> spans0 = p_->spans;
-    const size_t dv0 = p_->dv_ids.size();
-    const int dvl0 = dv0 ? p_->dv_ids[dv0 - 1] : -1;
-    const int dvn0 = p_->dv_n;
     std::vector<int> ck0;
     for (const auto & k : p_->ck) ck0.push_back(k.pos);
     auto stop_if_cancelled = [&] {
@@ -1252,43 +1368,27 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         if (best >= 0) {
             p_->ck_restore(best);
             p_->spans_cut(back);
-            if (back < s0 || dvn0 == s0) { // (as a fresh prefill of seq[0, back) has it)
-                p_->dv_rebuild(back, p_->spans);
-            } else {
-                p_->dv_back(dv0, dvl0);
-                p_->dv_n = dvn0;
-            }
+            p_->dv_rebuild(back, p_->spans); // (as a fresh prefill of seq[0, back) has it)
         } else {
             reset();
         }
         throw MKCancelled(what + "is back at position " + std::to_string(back));
     };
-    p_->pcnt_clear(); // a new response: the penalties count its generated tokens only
+    if (!feeds) p_->pcnt_clear(); // a new response: the penalties count its generated tokens only
     if (p_->fault_at && ++p_->fault_seen == p_->fault_at) p_->fault_now = true;
     p_->pf_dirty = true;
     seq.insert(seq.end(), tokens.begin(), tokens.end());
-    const bool dv_fresh = p_->dv_n == s0; // (after a reset, rewind or truncate: as a fresh prefill of seq[0, end) builds it)
-    if (dv_fresh) {
-        p_->dv_rebuild(end, nsp);
-    } else if (images.empty()) {
-        p_->dv_add(tokens.data(), tokens.size());
-    } else { // (the draft vocabulary takes the prompt's text tokens, not the image rows' placeholder ids)
-        std::vector<int> text;
-        size_t k = 0;
-        for (int q = s0; q < end; q++) {
-            while (k < images.size() && images[k].pos + images[k].nx * images[k].ny <= q) k++;
-            if (k == images.size() || q < images[k].pos) text.push_back(seq[q]);
-        }
-        p_->dv_add(text.data(), text.size());
-    }
-    if (!dv_fresh) p_->dv_n = -1;
+    if (feeds) p_->pcnt_recount(); // (the launches counted the tokens the truncate dropped, and not the ones fed)
+    else p_->resp0 = end;
+    p_->dv_rebuild(end, nsp);
     p_->spans = nsp;
     p_->rope_sync();
     const int * er = erow.empty() ? nullptr : erow.data();
     const std::vector<int> feed(seq.begin() + n0, seq.end());
     c.mtp_valid = std::min(c.mtp_valid, n0);
     size_t i = 0;
-    bool end_save = !p_->exact; // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part or ends it
+    // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part or ends it
+    bool end_save = !p_->exact && !feeds;
     { // prefill_progress: this call's batched part (an empty range while it is set: total 0)
         const int to = rows_only ? n0 + (int) feed.size() : batched && feed.size() >= 2 ? n0 + (int) feed.size() - 1 : n0;
         p_->pf_to.store(n0);
@@ -1615,10 +1715,33 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
     reset();
 }
 
+// What step does in the C API call that runs on this thread. STEP: one cycle, or the rest of the one that runs. START
+// (mk_step_ahead): the next cycle's launch alone; it runs while the caller hands out the last one's tokens. DRAIN: the end
+// of the cycle that runs; its tokens stay in the sequence, uncounted and in nobody's reply, as those behind a reply's limit
+// do. As an argument it would be in qwen38_mk.h, which the device object is built from
+namespace mkstep {
+enum { STEP, START, DRAIN };
+int & op() {
+    thread_local int v = STEP;
+    return v;
+}
+} // namespace mkstep
+
 int MKEngine::step(std::vector<int> & out) {
     p_->own_live();
-    const int T = p_->step_live(out);
+    const int op = mkstep::op();
+    if (op == mkstep::START) {
+        p_->step_start();
+        p_->step_run_on();
+        return 0;
+    }
+    if (!p_->run.on) {
+        if (op == mkstep::DRAIN) return 0;
+        p_->step_start();
+    }
+    const int T = p_->step_end(out);
     const Ctl & c = p_->hctl;
+    if (op == mkstep::DRAIN) return c.n_out;
     stats.cycles++;
     stats.drafted += T - 1;
     stats.accepted += c.n_acc;
@@ -1665,8 +1788,12 @@ int MKEngine::Impl::solo_T(const Ctl & c, int drafts, bool mtp, int made, float 
     return T;
 }
 
-// MKEngine::step's body on the live sequence; returns the launch's T
 int MKEngine::Impl::step_live(std::vector<int> & out) {
+    step_start();
+    return step_end(out);
+}
+
+void MKEngine::Impl::step_start() {
     Ctl & c = hctl;
     if (c.n + MAXD + 2 >= ctx) throw std::runtime_error("context full"); // (rows past ctx: KV_PAD)
     live_ok("step");
@@ -1697,12 +1824,29 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     if (cp_k > 0 && lk.cont) nd = std::min(nd, pol.ctail);
     if (cp_k > 0) cp_put(lkd, cp_k);
     ndraft = nd;
+    run.T = T;
+    run.nd = nd;
 #if MK_SPEC_LOG
-    const int n0 = c.n;
-    int drafts[MAXD];
-    for (int i = 1; i < T; i++) drafts[i] = c.tok[i];
+    run.n0 = c.n;
+    for (int i = 1; i < T; i++) run.drafts[i] = c.tok[i];
 #endif
-    launch(MODE_DECODE, T, 0, 0, cp_k > 0 && nd == 0 && top > 0);
+    launch_start(MODE_DECODE, T, 0, 0, cp_k > 0 && nd == 0 && top > 0);
+}
+
+void MKEngine::Impl::step_run_on() {
+    if (wd_limit > 0.0 && wd_ev) CK(cudaEventRecord(wd_ev, 0));
+    run.on = true;
+    // (one query: Windows may hold a launch back until a call asks after it. One that finds the kernel running is no error)
+    const cudaError_t before = cudaPeekAtLastError();
+    if (cudaStreamQuery(0) == cudaErrorNotReady && before == cudaSuccess) cudaGetLastError();
+}
+
+int MKEngine::Impl::step_end(std::vector<int> & out) {
+    Ctl & c = hctl;
+    const int T = run.T, nd = run.nd;
+    const bool recorded = run.on && wd_limit > 0.0 && wd_ev;
+    run.on = false;
+    launch_end(recorded);
     after_launch([&] {
         ctl_fetch(c);
         stale_replay = false; // (this launch wrote the replay rows and q' the next one reads)
@@ -1710,12 +1854,11 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
         // dsmp are the previous tail's: nd_avail 0 keeps the next T, the tier rule and the spec log off them)
         nd_avail = nd > 0 ? std::min(nd, c.nd_prod) : 0;
 #if MK_SPEC_LOG
-        slog_cycle(n0, T, drafts, c);
+        slog_cycle(run.n0, T, run.drafts, c);
 #endif
         for (int i = 0; i < c.n_out; i++) out.push_back(c.out[i]);
         seq.insert(seq.end(), c.out, c.out + c.n_out);
-        dv_add(c.out, c.n_out);
-        dv_n = -1;
+        dv_reply(c.out, c.n_out, cand_rows > 0 ? cand_pin : nullptr, T);
         all_acc = c.n_acc == T - 1;
         last_acc = c.n_acc;
         if (cp_k > 0) cix.backoff(cp_k, c.n_acc, pol.cmin, pol.cmiss, pol.cmax);

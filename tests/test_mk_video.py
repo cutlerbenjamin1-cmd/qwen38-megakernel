@@ -186,6 +186,8 @@ class VideoDecoderTests(unittest.TestCase):
                                                                  "mpeg2video,mjpeg,gif,theora")
         self.assertNotIn("av1", self.mk.VideoDecoder.CODECS.split(","))
         self.assertLess(cmd.index("-codec_whitelist"), cmd.index("-i"))
+        # (the decoder's threads: one a core, each with a frame of its own, without the option)
+        self.assertEqual((cmd[cmd.index("-threads") + 1], cmd.index("-threads") < cmd.index("-i")), ("4", True))
         dec = self.mk.VideoDecoder("ffmpeg", "h264,prores")  # (--video-codecs: the list replaced)
         with mock.patch.object(self.mk.subprocess, "Popen", return_value=_FakeProc(_ppm(4, 2))) as popen:
             list(dec.frames(b"video", 4.0, 10))

@@ -12,16 +12,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STUB = r'''import json, os, sys
-print("STUB " + json.dumps({"argv": sys.argv, "env": {k: v for k, v in os.environ.items() if k.startswith("MK_")}}))
+print("STUB " + json.dumps({"argv": sys.argv, "env": {k: v for k, v in os.environ.items() if k.startswith("MK_")},
+                          "prefix": sys.prefix}))
+sys.exit(int(os.environ.get("STUB_EXIT", "0")))
 '''
 
 # serve.bat's lines that set or test what the server gets (the validity checks, the interpreter's PATH search, the
 # banner and the console log left out), as ServeBatTests last ran them on Windows: a change here needs that run again
-BAT_VARS = ("PORT", "CTX", "MK_MODEL", "MK_HOST", "MK_DRAFT", "MK_KV", "MK_KV_WIN", "MK_PF_CAP", "MK_DRAFT_Q4", "KVF", "KVW", "PFA",
+BAT_VARS = ("PORT", "CTX", "MK_MODEL", "MK_HOST", "MK_DRAFT", "MK_KV", "MK_KV_WIN", "MK_PF_CAP", "MK_DRAFT_Q4", "KVF",
             "XR", "MK_EXACT_REUSE", "MK_MMPROJ", "VA", "CT", "SA")
 BAT_BANNER = ("DQ", "KVT", "KVS", "PFC", "XS", "VS", "CTS")
 BAT_CONFIG = [
@@ -39,14 +42,9 @@ BAT_CONFIG = [
     'set "MK_KV=K*=5r,V*=5"',
     'if not defined MK_KV_WIN set "MK_KV_WIN=2048"',
     'set "KVF=1"',
-    'set "PFA="',
-    'set "KVW="',
-    'if defined MK_KV_WIN for /f "tokens=* delims=0+ " %%A in ("%MK_KV_WIN%") do set "KVW=%%A"',
-    'if defined KVW if "%KVW:~0,1%"=="-" set "KVW="',
-    'if defined MK_KV if defined KVW if not "%MK_EXACT_REUSE%"=="0" set "PFA=1"',
-    'if %CTX% GTR 240000 if not defined KVF if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=512"',
     'if %CTX% GTR 240000 if not defined KVF if not defined MK_DRAFT_Q4 set "MK_DRAFT_Q4=0"',
-    'if %CTX% GTR 96000 if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=1024"',
+    'if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 240000 if not defined KVF if not defined MK_PF_CAP set "MK_PF_CAP=512"',
+    'if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 96000 if not defined MK_PF_CAP set "MK_PF_CAP=1024"',
     'set "XR=--exact-reuse"',
     'if "%MK_EXACT_REUSE%"=="0" (',
     'set "XR="',
@@ -64,8 +62,9 @@ BAT_CONFIG = [
     'if defined MK_TOP_P set SA=%SA% --top-p "%MK_TOP_P%"',
     'if defined MK_TOP_K set SA=%SA% --top-k "%MK_TOP_K%"',
     'if defined MK_MIN_P set SA=%SA% --min-p "%MK_MIN_P%"',
+    'if defined MK_THINK_CAP set SA=%SA% --think-cap "%MK_THINK_CAP%"',
     r'"%MK_PYTHON%" "%HERE%\server\mk_server.py" -m "%MK_MODEL%" --host "%MK_HOST%" --port %PORT% -c %CTX% --kv q8 -d '
-    '%MK_DRAFT% %XR% %VA% %CT%%SA%',
+    '%MK_DRAFT% %XR% %VA% %CT%%SA% %3 %4 %5 %6 %7 %8 %9',
 ]
 
 
@@ -126,12 +125,42 @@ class Launcher:
         """the value after flag name in argv, None without it"""
         return argv[argv.index(name) + 1] if name in argv else None
 
-    def check_windows(self):
-        """the launcher leaves the chunk to the engine exactly when the engine opens a window (loader.cu: a number above 0)"""
-        for win, cap in (("2048", None), ("02048", None), ("+640", None), (" 2048 ", None), ("0", "1024"), ("00", "1024"),
-                         ("-1", "1024")):
-            env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN=win)[1]
-            self.assertEqual((env["MK_KV_WIN"], env.get("MK_PF_CAP")), (win, cap))
+    def check_chunk(self, wide):
+        """with exact reuse, where no reply depends on it, the chunk is the engine's (pf_cap_fit: by the memory left beside the
+        cache); without it 1024 above 96k. wide: the launcher's own above 240k with your own MK_KV"""
+        for ctx in ("32768", "96000", "96001", "120000", "176000", "176001", "262144"):
+            for kv in ({}, {"MK_KV": "K*=6,V*=5"}, {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"}):
+                for reuse in ({}, {"MK_EXACT_REUSE": ""}, {"MK_EXACT_REUSE": "1"}):
+                    self.assertNotIn("MK_PF_CAP", self.start("8080", ctx, **kv, **reuse)[1], (ctx, kv, reuse))
+                want = None if int(ctx) <= 96000 else wide if kv and int(ctx) > 240000 else "1024"
+                self.assertEqual(self.start("8080", ctx, MK_EXACT_REUSE="0", **kv)[1].get("MK_PF_CAP"), want, (ctx, kv))
+        for reuse in ("0", "1"):
+            self.assertEqual(self.start("8080", "120000", MK_PF_CAP="768", MK_EXACT_REUSE=reuse)[1]["MK_PF_CAP"], "768")
+
+    def check_venv(self):
+        """without MK_PYTHON the server runs on the .venv beside scripts/ (the quick start's), MK_PYTHON goes first, and
+        a .venv without an interpreter is passed over"""
+        env = self.environ({})
+        env.pop("MK_PYTHON")
+        env["PATH"] = os.pathsep.join([os.path.dirname(sys.executable), env["PATH"]])
+        (self.root / ".venv").mkdir()
+
+        def prefix(**more):
+            r = subprocess.run(self.command(()), capture_output=True, text=True, timeout=60, env={**env, **more},
+                               stdin=subprocess.DEVNULL)
+            line = next((ln for ln in r.stdout.splitlines() if ln.startswith("STUB ")), None)
+            self.assertIsNotNone(line, r.stdout + r.stderr)
+            return os.path.realpath(json.loads(line[5:])["prefix"])
+        self.assertNotEqual(prefix(), os.path.realpath(self.root / ".venv"))
+        venv.create(self.root / ".venv", with_pip=False, symlinks=os.name != "nt")
+        self.assertEqual(prefix(), os.path.realpath(self.root / ".venv"))
+        self.assertEqual(prefix(MK_PYTHON=sys.executable), os.path.realpath(sys.prefix))
+
+    def check_think_cap(self):
+        """MK_THINK_CAP as --think-cap; the words behind port and context come last, so they win"""
+        self.assertEqual(self.start(MK_THINK_CAP="16384")[0][-2:], ["--think-cap", "16384"])
+        argv, _ = self.start("8080", "64000", "--think-cap", "off", "--park-min", "4096", MK_THINK_CAP="auto")
+        self.assertEqual(argv[-6:], ["--think-cap", "auto", "--think-cap", "off", "--park-min", "4096"])
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "serve.sh: bash (Linux / WSL2 / macOS)")
@@ -149,40 +178,31 @@ class ServeShTests(Launcher, unittest.TestCase):
         argv, env = self.start()
         self.assertEqual(argv, ["-m", str(self.model), "--host", "127.0.0.1", "--port", "8080", "-c", "120000", "--kv", "q8",
                                 "-d", "7", "--exact-reuse"])
-        self.assertEqual(env, {"MK_MODEL": str(self.model), "MK_PYTHON": sys.executable, "MK_PF_CAP": "1024"})
+        self.assertEqual(env, {"MK_MODEL": str(self.model), "MK_PYTHON": sys.executable})
 
-    def test_the_prefill_chunk_by_context(self) -> None:
-        for ctx, cap in (("96000", None), ("96001", "1024"), ("176000", "1024")):
+    def test_the_prefill_chunk(self) -> None:
+        self.check_chunk("1024")
+
+    def test_q8_up_to_176k(self) -> None:
+        for ctx in ("4096", "96001", "176000"):
             argv, env = self.start("8080", ctx)
-            self.assertEqual((self.flags(argv, "-c"), env.get("MK_PF_CAP"), "MK_KV" in env), (ctx, cap, False))
-        self.assertEqual(self.start("8080", "120000", MK_PF_CAP="2048")[1]["MK_PF_CAP"], "2048")
-        self.assertEqual(self.start("8080", "32768", MK_PF_CAP="768")[1]["MK_PF_CAP"], "768")
+            self.assertEqual((self.flags(argv, "-c"), "MK_KV" in env), (ctx, False))
 
     def test_preset_f_above_176k(self) -> None:
-        # (the chunk unset: the engine picks it for a window cache with exact reuse)
         for ctx in ("176001", "262144"):
             argv, env = self.start("8080", ctx)
             self.assertEqual((self.flags(argv, "--kv"), env.get("MK_KV"), env.get("MK_KV_WIN"), env.get("MK_PF_CAP"),
                               "MK_DRAFT_Q4" in env), ("q8", "K*=5r,V*=5", "2048", None, False), ctx)
         env = self.start("8080", "262144", MK_KV_WIN="4096", MK_PF_CAP="2048")[1]
         self.assertEqual((env["MK_KV"], env["MK_KV_WIN"], env["MK_PF_CAP"]), ("K*=5r,V*=5", "4096", "2048"))
-        env = self.start("8080", "262144", MK_EXACT_REUSE="0")[1]  # (no MK_EXACT: the launcher's 1024)
-        self.assertEqual((env["MK_KV"], env.get("MK_PF_CAP")), ("K*=5r,V*=5", "1024"))
 
     def test_your_own_preset(self) -> None:
-        # (passed as set; with a window the engine picks the chunk above 96k, without one the launcher's 1024)
+        # (passed as set)
         argv, env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048")
         self.assertEqual((self.flags(argv, "--kv"), env["MK_KV"], env["MK_KV_WIN"], env.get("MK_PF_CAP"), "MK_DRAFT_Q4" in env),
                          ("q8", "K*=6,V*=5", "2048", None, False))
         env = self.start("8080", "120000", MK_KV="K*=6,V*=5")[1]
-        self.assertEqual((env["MK_KV"], "MK_KV_WIN" in env, env.get("MK_PF_CAP")), ("K*=6,V*=5", False, "1024"))
-        env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN="0")[1]
-        self.assertEqual(env.get("MK_PF_CAP"), "1024")
-        env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_PF_CAP="1024")[1]
-        self.assertEqual(env.get("MK_PF_CAP"), "1024")
-
-    def test_a_window_is_a_number_above_0(self) -> None:
-        self.check_windows()
+        self.assertEqual((env["MK_KV"], "MK_KV_WIN" in env), ("K*=6,V*=5", False))
 
     def test_exact_reuse(self) -> None:
         self.assertNotIn("--exact-reuse", self.start(MK_EXACT_REUSE="0")[0])
@@ -195,6 +215,9 @@ class ServeShTests(Launcher, unittest.TestCase):
         self.assertEqual(argv, ["-m", str(self.model), "--host", "0.0.0.0", "--port", "9000", "-c", "32768", "--kv", "q8",
                                 "-d", "4", "--exact-reuse", "--chat-template-file", "/x/t.jinja", "--temp", "0.6",
                                 "--top-p", "0.9", "--top-k", "40", "--min-p", "0.05"])
+
+    def test_the_thinking_cap_and_more_options(self) -> None:
+        self.check_think_cap()
 
     def test_images(self) -> None:
         self.assertNotIn("--mmproj", self.start()[0])  # (no mmproj, no vision library)
@@ -225,6 +248,9 @@ class ServeShTests(Launcher, unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("libqwen38mk.so: run make", r.stderr)
 
+    def test_the_venv_beside_the_scripts(self) -> None:
+        self.check_venv()
+
 
 class ServeBatTests(Launcher, unittest.TestCase):
     """(cmd.exe: defined on Windows only, below; elsewhere ServeBatSourceTests holds serve.bat to the lines these runs
@@ -248,16 +274,17 @@ class ServeBatTests(Launcher, unittest.TestCase):
         argv, env = self.start()
         self.assertEqual(argv, ["-m", str(self.model), "--host", "127.0.0.1", "--port", "8080", "-c", "120000", "--kv", "q8",
                                 "-d", "7", "--exact-reuse"])
-        self.assertEqual(env, self.own(MK_PF_CAP="1024"))
+        self.assertEqual(env, self.own())
 
-    def test_the_prefill_chunk_by_context(self) -> None:
-        for ctx, cap in (("96000", None), ("96001", "1024"), ("176000", "1024")):
+    def test_the_prefill_chunk(self) -> None:
+        self.check_chunk("512")
+
+    def test_q8_up_to_176k(self) -> None:
+        for ctx in ("4096", "96001", "176000"):
             argv, env = self.start("8080", ctx)
-            self.assertEqual((self.flags(argv, "-c"), env.get("MK_PF_CAP"), "MK_KV" in env), (ctx, cap, False))
-        self.assertEqual(self.start("8080", "120000", MK_PF_CAP="2048")[1]["MK_PF_CAP"], "2048")
+            self.assertEqual((self.flags(argv, "-c"), env), (ctx, self.own()))
 
     def test_preset_f_above_176k(self) -> None:
-        # (the chunk unset: the engine picks it for a window cache with exact reuse)
         for ctx in ("176001", "240001", "262144"):
             argv, env = self.start("8080", ctx)
             self.assertEqual(self.flags(argv, "--kv"), "q8")
@@ -270,24 +297,19 @@ class ServeBatTests(Launcher, unittest.TestCase):
         self.assertEqual((self.flags(argv, "-c"), env.get("MK_KV")), ("176001", "K*=5r,V*=5"))
 
     def test_your_own_preset_above_240k(self) -> None:
-        # (the draft head on lm_head unless set; without a window a 512-token chunk, with one the engine picks it)
+        # (the draft head on lm_head unless set)
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5")[1]
-        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_PF_CAP="512", MK_DRAFT_Q4="0"))
+        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_DRAFT_Q4="0"))
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048")[1]
         self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_DRAFT_Q4="0"))
-        env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="0")[1]
-        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="0", MK_PF_CAP="512", MK_DRAFT_Q4="0"))
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_EXACT_REUSE="0")[1]
         self.assertEqual((env["MK_PF_CAP"], env["MK_DRAFT_Q4"]), ("512", "0"))
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_PF_CAP="1024", MK_DRAFT_Q4="1")[1]
         self.assertEqual((env["MK_KV_WIN"], env["MK_PF_CAP"], env["MK_DRAFT_Q4"]), ("2048", "1024", "1"))
-        env = self.start("8080", "120000", MK_KV="K*=6,V*=5")[1]  # (240k and below: as set, the usual chunk)
-        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_PF_CAP="1024"))
+        env = self.start("8080", "120000", MK_KV="K*=6,V*=5")[1]  # (240k and below: as set)
+        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5"))
         env = self.start("8080", "120000", MK_KV="K*=6,V*=5", MK_KV_WIN="2048")[1]
         self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="2048"))
-
-    def test_a_window_is_a_number_above_0(self) -> None:
-        self.check_windows()
 
     def test_a_quote_in_a_compared_setting_is_refused(self) -> None:
         for name in ("MK_KV_WIN", "MK_EXACT_REUSE", "MK_DRAFT_Q4"):
@@ -308,6 +330,12 @@ class ServeBatTests(Launcher, unittest.TestCase):
                                 "-d", "4", "--exact-reuse", "--chat-template-file", r"C:\x\t.jinja", "--temp", "0.6",
                                 "--top-p", "0.9", "--top-k", "40", "--min-p", "0.05"])
 
+    def test_the_thinking_cap_and_more_options(self) -> None:
+        self.check_think_cap()
+
+    def test_the_venv_beside_the_scripts(self) -> None:
+        self.check_venv()
+
     def test_images(self) -> None:
         self.assertNotIn("--mmproj", self.start()[0])
         mm = self.vision(lib=False)
@@ -326,6 +354,42 @@ class ServeBatTests(Launcher, unittest.TestCase):
                                stdin=subprocess.DEVNULL)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn("must be whole numbers", r.stdout)
+
+    def clicked(self, line, **env):
+        """(exit code, output) of cmd.exe started with this command line, its input not a console"""
+        r = subprocess.run(f'"{os.environ.get("ComSpec", "cmd.exe")}" /c {line}', capture_output=True, text=True, timeout=60,
+                           env=self.environ(env), stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+
+    def test_an_error_after_a_double_click_waits_for_a_key(self) -> None:
+        # (Explorer's command line; the wait itself needs a console: without one it returns at once, or this test would
+        # stop here for 10 minutes)
+        bat = str(self.root / "scripts" / self.NAME)
+        self.model.unlink()
+        rc, out = self.clicked(f'""{bat}" "')
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing model", out)
+        self.assertIn("ended with an error (exit code 1)", out)
+        self.model.write_bytes(b"GGUF")
+        rc, out = self.clicked(f'""{bat}" "', STUB_EXIT="3")
+        self.assertEqual((rc, "ended with an error (exit code 3)" in out), (3, True), out)
+        rc, out = self.clicked(f'""{bat}" "')
+        self.assertEqual((rc, "STUB" in out, "ended with an error" in out), (0, True, False), out)
+
+    def test_an_error_of_a_program_s_start_does_not_wait(self) -> None:
+        bat = str(self.root / "scripts" / self.NAME)
+        self.model.unlink()
+        for line in (f'""{bat}""', f'"{bat}"', f'""{bat}" 8080"', f'""{bat}" 8080 120000"', f'call "{bat}"'):
+            rc, out = self.clicked(line)
+            self.assertEqual((rc, "missing model" in out, "ended with an error" in out), (1, True, False), line + out)
+        r = subprocess.run([bat], capture_output=True, text=True, timeout=60, env=self.environ({}), stdin=subprocess.DEVNULL)
+        self.assertEqual((r.returncode, "ended with an error" in r.stdout), (1, False), r.stdout)
+
+    def test_a_console_log_you_named_is_kept(self) -> None:
+        log = Path(self.tmp.name, "mine.log")
+        log.write_text("the engine's last lines\n", encoding="utf-8")
+        rc, out = self.clicked(f'""{self.root / "scripts" / self.NAME}" 8080"', MK_CONSOLE_LOG=str(log), STUB_EXIT="1")
+        self.assertEqual((rc, "the engine's last lines" in out, log.exists()), (1, True, True), out)
 
 
 if os.name != "nt":

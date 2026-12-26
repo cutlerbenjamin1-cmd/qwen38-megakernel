@@ -17,7 +17,9 @@ the server, the launcher, the docs, the licenses (`THIRD_PARTY_NOTICES.md`), `BU
 toolchain) and `QUICKSTART.txt`. They need:
 
 - **GPU:** the engine is compiled for sm_86 (RTX 30-series; tested on an RTX 3090) and needs at least 80 SMs for more
-  than 4 drafts. Compute capability 8.9 GPUs (RTX 40-series) can run sm_86 code but are untested; RTX 50-series
+  than 4 drafts. Compute capability 8.9 GPUs (RTX 40-series) run sm_86 code: an RTX 4090's owner ran a sm_86 build
+  24 times with the same tokens each time, 176 tok/s on short prompts (2026-11-06, [issue
+  1](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/issues/1)). RTX 50-series
   (sm_120) and other architectures need a source build.
 - **Driver:** one that supports CUDA 13.2 (`nvidia-smi` shows "CUDA Version: 13.2" or higher). The CUDA runtime is
   linked into the engine; nothing else from CUDA is needed.
@@ -103,8 +105,8 @@ MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options o
   environment; a system Python under PEP 668, as Ubuntu's, refuses both).
 - **CPU for the fast image encoder:** x86-64 with AVX2 + FMA (x86-64-v3: Zen 2+, Haswell+). The encoder is compiled for
   it in its own object, so the library still loads on older CPUs, which then use libmtmd.
-- **ffmpeg** for video input only (optional): on `PATH`, named by `MK_FFMPEG` / `--ffmpeg`, or the one bundled with
-  `pip install imageio-ffmpeg`. Without it the server answers video requests with a 400. The server lets it use a short
+- **ffmpeg** for video input and WebP pictures (optional): on `PATH`, named by `MK_FFMPEG` / `--ffmpeg`, or the one bundled with
+  `pip install imageio-ffmpeg`. Without it the server answers both with a 400. The server lets it use a short
   list of its decoders only ([SERVER.md](SERVER.md#video-decoders)); AV1 needs a build with libdav1d or libaom-av1
   (Ubuntu's ffmpeg and imageio-ffmpeg's Windows one have one).
 
@@ -122,8 +124,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_h
   images, libmtmd's CPU encoder. `-DGGML_CUDA=ON` (and all its targets) only makes `tools/llama_ref`'s and
   `tools/vision_ref`'s reference runs use the GPU.
 - **Python:** the virtual environment holds the server's packages (Ubuntu 24.04 and Debian 12 refuse a `pip install`
-  into the system Python; there `python3 -m venv` needs `sudo apt install python3-venv`); the launchers take it as
-  `MK_PYTHON=$PWD/.venv/bin/python scripts/serve.sh`.
+  into the system Python; there `python3 -m venv` needs `sudo apt install python3-venv`). `scripts/serve.sh` and
+  `scripts\serve.bat` use a `.venv` in this folder by themselves; `MK_PYTHON` names a Python elsewhere.
 
 What `make` builds:
 - `qwen38_mk`: the command-line engine (benchmarks, accuracy checks, `--ids`).
@@ -200,7 +202,6 @@ Run (cmd):
 
 ```bat
 set MK_MODEL=D:\models\Qwen3.8-27B-UD-Q4_K_XL.gguf
-set MK_PYTHON=%CD%\.venv\Scripts\python.exe
 :: http://127.0.0.1:8080, 120k context, q8_0 KV, 7 drafts
 scripts\serve.bat
 ```
@@ -228,8 +229,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 
 | file | status |
 |---|---|
-| unsloth's `Qwen3.8-27B-UD-Q4_K_XL.gguf` (17.6 GB) | the default; the engine is tuned on it |
-| unsloth's `Qwen3.8-27B-Q4_K_M.gguf` | runs on the same engine ([numbers](BENCHMARKS.md#q4_k_m-and-upstreams-scripts)) |
+| unsloth's `Qwen3.8-27B-UD-Q4_K_XL.gguf` (17.7 GB) | the default, for the best replies; the engine is tuned on it |
+| unsloth's `Qwen3.8-27B-UD-Q4_K_M.gguf` (16.6 GB) | runs on the same engine; 1.1 GB less for a tighter card or more context, and further from the full model: 0.0094 nats of KL on reply tokens against 0.0063 for `UD-Q4_K_XL` (both against the Q8_0 file) |
+| unsloth's older `Qwen3.8-27B-Q4_K_M.gguf` | runs on the same engine ([numbers](BENCHMARKS.md#q4_k_m-and-upstreams-scripts)); no longer in unsloth's repository |
 | another quantizer's Qwen3.8-27B Q4_K_M | runs when every tensor's type is supported; untested |
 | fine-tunes of Qwen3.8-27B (abliterated or uncensored conversions, ...) | run when every tensor's type is supported |
 | a file without the MTP layer | runs without drafting, or with `--mtp` and a separate MTP file |

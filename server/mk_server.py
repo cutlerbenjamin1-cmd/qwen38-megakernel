@@ -42,6 +42,14 @@ import sys
 import threading
 import traceback
 
+try:
+    import jinja2  # noqa: F401  (first: the modules below need it, and a Python without it is the usual first error)
+except ModuleNotFoundError as e:
+    if e.name != "jinja2":
+        raise
+    sys.exit(f"[mk-server] {sys.executable} has no jinja2 (the server renders the chat template with it): install "
+             f"requirements.txt into that Python, or point MK_PYTHON at the one of your virtual environment")
+
 import mk_limits
 import mk_log
 import mk_screen
@@ -55,6 +63,7 @@ from mk_media import VideoDecoder, video_codecs
 from mk_srv_keep import keep_folder
 from mk_srv_prompt import drop_null_thinking, thinking_flag_error
 from mk_template import ChatTemplateArg, chat_template_source, jinja2_too_old
+from mk_think import CAP_AUTO_MIN, CAP_AUTO_MOST, parse_cap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -224,6 +233,12 @@ def main():
                          "deepseek-legacy (also left in the content; a stream: only there), none (left in the content); "
                          "a request's reasoning_format wins; Anthropic replies keep their thinking blocks "
                          "(env MK_REASONING_FORMAT)")
+    ap.add_argument("--think-cap", default=os.environ.get("MK_THINK_CAP") or "auto", metavar="N",
+                    help="cut a reply's thinking after N tokens, or when an eighth of the reply's max_tokens is left (of at "
+                         f"least {CAP_AUTO_MIN:,}), whichever comes first, at the next line's end: a short line and </think> "
+                         "are fed and the model goes on with its answer. auto (the default): only the eighth, and without a "
+                         f"max_tokens {CAP_AUTO_MOST:,} tokens at most; off (or 0): never. An Anthropic request's thinking.budget_tokens lowers it for "
+                         "that request (env MK_THINK_CAP)")
     ap.add_argument("--chat-template-kwargs", default=os.environ.get("MK_CHAT_TEMPLATE_KWARGS") or None, metavar="JSON",
                     help="defaults for every request's chat_template_kwargs (a JSON object of "
                          + ", ".join(TEMPLATE_KWARGS) + "; enable_thinking and preserve_thinking true or false; "
@@ -332,6 +347,12 @@ def main():
         log(f"video decoders: {args.video_codecs.replace(',', ', ')} (--video-codecs, instead of the default list)")
     if args.content_specials not in ("text", "parse"):  # (an MK_CONTENT_SPECIALS default is not checked by choices)
         ap.error(f"MK_CONTENT_SPECIALS: expected text or parse, not {args.content_specials!r}")
+    for k in ("MK_STEP_AHEAD", "MK_SLOW_PCT"):  # (Server's: checked before the model loads)
+        env_int(k, 0, 0)
+    try:
+        args.think_cap = parse_cap(args.think_cap)
+    except ValueError as e:
+        ap.error(f"--think-cap (MK_THINK_CAP): {e}")
     if args.reasoning_format not in REASONING_FORMATS:
         ap.error(f"--reasoning-format: one of {', '.join(REASONING_FORMATS)}, not {args.reasoning_format!r}")
     if args.chat_template_kwargs is not None:
@@ -390,6 +411,7 @@ def main():
     mk_limits.REASONING_MAX_BYTES = reasoning_max_bytes(n_train, longest, args.ctx)
     if args.mmproj:  # (the vision library checks images against it; the video decoder, frames)
         mk_limits.IMAGE_MAX_PIXELS = env_int("MK_IMAGE_MAX_PIXELS", mk_limits.IMAGE_MAX_PIXELS)
+        mk_limits.IMAGE_WEBP = env_int("MK_IMAGE_WEBP", mk_limits.IMAGE_WEBP, 0)
     if args.exact_reuse:
         os.environ["MK_EXACT"] = "1"  # read by the engine at construction
         os.environ.setdefault("MK_STORE_LIVE", "0")  # (a parked conversation resumes at a checkpoint: Server.load_prompt)

@@ -37,7 +37,7 @@ MK_AB_F32 MK_ATTN MK_ATTN_PV16 MK_ATTN_SPLIT MK_CUDAMALLOC MK_DATTN MK_IQ4NL_Q8 
 MK_REENC3 MK_RESERVE_EARLY MK_LOAD_ASYNC MK_LOAD_GPURL MK_LOAD_IO MK_LOAD_PINBG MK_LOAD_POOL MK_LOAD_RQBG MK_LOADLOG
 MK_AGENTS MK_CK_DEVICE MK_CK_SLOTS MK_COPY_ORACLE MK_DRAFT_Q4 MK_EMBD_DEVICE MK_FAULT MK_GSB MK_GSB_REPS MK_K8
 MK_KEEP_WARM_LOAD MK_KEEP_WARM_S MK_L2_ATTN MK_L2_ATTN_CTX MK_L2_CK MK_L2_DN MK_L2_MTP MK_L2_MTP_KEEP MK_L2_MTP_R MK_L2_TOP
-MK_MEMLOG MK_PAR_RMAX MK_PF_GAPS MK_PF_PROFILE MK_PF_SYNC MK_POISON MK_POISON_LOG MK_POISON_SKIP MK_POLICY MK_PROFILE
+MK_MEMLOG MK_PAR_RMAX MK_PF_GAPS MK_PF_PARTS MK_PF_PROFILE MK_PF_SLOTS MK_PF_SYNC MK_POISON MK_POISON_LOG MK_POISON_SKIP MK_POLICY MK_PROFILE
 MK_PROFILE_SEQ MK_PROF_DUMP MK_PROF_DUMP_FILE MK_PROF_DUMP_N MK_SLOT_CK MK_SLOT_RESERVE_MIB MK_SLOT_SPILL MK_SPEC_LOG_FILE
 MK_STACK_LIMIT MK_STATE_WARM_MS MK_STORE_CHUNK_MIB MK_STORE_LIVE MK_TEST_SLOTS_FAIL_AT MK_VERBOSE MK_VOCAB_SERIAL
 MK_VRAM_MARGIN MK_VRAM_OVERCOMMIT MK_WATCHDOG MK_WATCHDOG_SPIN MK_WDIGEST""".split())
@@ -936,6 +936,20 @@ class SettingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.mk = base._load_mk_server()
+
+    def test_what_changes_an_image_s_rows_is_in_its_key(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            for f in ("mmproj", "lib"):
+                Path(d, f).write_bytes(f.encode())
+
+            def key(env=None, backend="vit_cpu", **args):
+                a = types.SimpleNamespace(**{"mmproj": os.path.join(d, "mmproj"), "vision_lib": os.path.join(d, "lib"), "image_max_tokens": 0, **args})
+                srv = types.SimpleNamespace(args=a, vision=types.SimpleNamespace(backend=backend))
+                with mock.patch.dict(os.environ, env or {}):
+                    return self.mk.Keeper(srv, d, 60, 1).vision_key()
+            keys = [key(), key({"MK_IMAGE_ALPHA": "drop"}), key(backend="libmtmd"), key(image_max_tokens=512), key(mmproj=os.path.join(d, "lib"))]
+            self.assertEqual(len(set(keys)), len(keys))
+            self.assertEqual(key(), keys[0])
 
     def test_every_engine_variable_is_in_the_key_or_changes_no_saved_byte(self) -> None:
         read = {n for n, w in docs.read_names().items() if re.match(r"[^/]+\.(cu|cuh|h|cpp)\b", w)}

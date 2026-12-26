@@ -473,12 +473,13 @@ class PromptMixin:
         earlier assistant reply; max_tokens: the request's (-1: none, 0: a cache pre-warm); tools: the request has tools
         (not tool_choice "none"); all three for cache_switch's side request rule"""
         eng = self.eng
-        self.cache_pre, self.cache_s = "", 0.0
+        self.cache_pre, self.cache_s, seq = "", 0.0, None
         if self.keep is not None:  # (--keep-conversations: first, so that what it loads is the live conversation below)
             self.keep_switch(toks, [(p, im.n, im.key) for p, im in images])
         if self.parked is not None:  # (the host cache: --side-max / --park-mib)
-            self.cache_switch(toks, [(p, im.n, im.key) for p, im in images], first_turn, max_tokens, tools)
-        seq = eng.sequence()
+            seq = self.cache_switch(toks, [(p, im.n, im.key) for p, im in images], first_turn, max_tokens, tools)
+        if seq is None:
+            seq = eng.sequence()
         lcp = min(common_prefix(seq, toks), len(toks) - 1)  # at least one token is fed (it produces the next one)
         match, img_cut = lcp, None
         # rewind checkpoint at the last <|im_start|> (the generation prompt): a follow-up turn re-renders this turn

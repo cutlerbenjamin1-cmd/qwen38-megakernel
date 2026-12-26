@@ -43,6 +43,14 @@
 namespace mkslots {
 int & per(); // (lanes.cu: the tokens per slot that the buffer of this thread's slot call takes)
 }
+namespace mkstep { // (engine.cu: which part of a step this thread's MKEngine::step call runs)
+enum { STEP, START, DRAIN };
+int & op();
+}
+namespace mkfeed { // (engine.cu: the tokens this thread's call feeds into a running reply)
+const std::vector<int> *& toks();
+int & len();
+}
 
 namespace mkkeep { // (state_files.cu)
 std::string desc(MKEngine & e);
@@ -303,14 +311,18 @@ struct Handle {
     llama_model * lm = nullptr;
     const llama_vocab * vocab = nullptr;
     Warmer * warm = nullptr; // MK_KEEP_WARM_S > 0
+    // mk_step_ahead launched the cycle after the one whose tokens it returned: it runs (or has ended by itself) until the
+    // next step takes its tokens or ahead_end drains it. ahead_bad: that launch failed, with ahead_err, and the sequence is
+    // undefined: the caller had its tokens, so the next call reports it
+    bool ahead = false, ahead_bad = false;
+    std::string ahead_err;
 };
 
-// the engine of hp, after stopping the keep-warm load: every call that runs GPU work gets the engine through here
-MKEngine * gpu_engine(void * hp) {
-    auto * h = static_cast<Handle *>(hp);
-    if (h->warm) h->warm->pause();
-    return h->eng;
-}
+// a part of a step alone, for the scope
+struct StepOp {
+    explicit StepOp(int op) { mkstep::op() = op; }
+    ~StepOp() { mkstep::op() = mkstep::STEP; }
+};
 
 // The reset after a CUDA error failed too: the error repeats after it was cleared (mk_cuda_fail's test for a sticky
 // one), and a later retry would run calls a caller planned against the pre-error sequence() on an emptied engine.
@@ -321,23 +333,58 @@ MKEngine * gpu_engine(void * hp) {
     std::_Exit(4);
 }
 
+// after a CUDA error on the engine's own sequence, which it leaves undefined: the next prompt is prefilled in full
+void own_reset(Handle * h) {
+    try {
+        if (h->eng->side_active()) h->eng->side_drop(); // (a side request's kept sequence goes too: never restored over an undefined state)
+        else h->eng->reset();
+    } catch (const std::exception & e) {
+        reset_failed(e.what());
+    } catch (...) {
+        reset_failed("unknown exception");
+    }
+}
+
+// the end of the cycle that runs ahead (h->ahead): its tokens join the sequence, uncounted. A failure resets the sequence
+// here (not every caller runs under guarded) and is the caller's error
+void ahead_end(Handle * h) {
+    const bool bad = h->ahead_bad;
+    h->ahead = h->ahead_bad = false;
+    try {
+        if (bad) throw MKCudaError(h->ahead_err);
+        const StepOp drain(mkstep::DRAIN);
+        std::vector<int> v;
+        h->eng->step(v);
+    } catch (...) {
+        own_reset(h);
+        throw;
+    }
+}
+
+// the engine of hp, after stopping the keep-warm load
+MKEngine * cool_engine(void * hp) {
+    auto * h = static_cast<Handle *>(hp);
+    if (h->warm) h->warm->pause();
+    return h->eng;
+}
+
+// the engine of hp with the GPU idle: every call that runs GPU work gets it through here (a step itself: cool_engine)
+MKEngine * gpu_engine(void * hp) {
+    MKEngine * e = cool_engine(hp);
+    auto * h = static_cast<Handle *>(hp);
+    if (h->ahead) ahead_end(h);
+    return e;
+}
+
 // Runs an engine call; an exception becomes -1 with mk_last_error(). A CUDA failure (MKCudaError: the engine
 // threw instead of exiting) leaves the sequence state undefined, so the engine is reset: the next prompt is
 // prefilled in full. (Sticky CUDA errors never get here: the engine exits with code 4, as when that reset fails.)
-template <class F> int guarded(void * hp, F f) {
-    auto * h = static_cast<Handle *>(hp);
+template <class F> int guarded(void * hp, F f, MKEngine * (*engine)(void *) = gpu_engine) {
     try {
-        return f(gpu_engine(hp));
+        return f(engine(hp));
     } catch (const MKCudaError & e) {
         set_err(e.what());
-        try {
-            if (h->eng->side_active()) h->eng->side_drop(); // (a side request's kept sequence goes too: never restored over an undefined state)
-            else h->eng->reset();
-        } catch (const std::exception & e2) {
-            reset_failed(e2.what());
-        } catch (...) {
-            reset_failed("unknown exception");
-        }
+        own_reset(static_cast<Handle *>(hp));
         return -1;
     } catch (const MKCancelled & e) { // (mk_cancel; the engine's sequence and state agree: no reset)
         set_err(e.what());
@@ -360,8 +407,15 @@ template <class F> int guarded_prefill(void * hp, F f) {
     });
 }
 
-// guarded for a call that only copies: the keep-warm load goes on beside it
+// before a call that only reads what a cycle moves (the sequence, its committed position): the cycle that runs ahead, if
+// any, ends. False: it failed and the sequence is reset (mk_last_error)
+bool settled(void * hp) {
+    return !static_cast<Handle *>(hp)->ahead || guarded(hp, [](MKEngine *) { return 0; }) == 0;
+}
+
+// guarded for a call that only copies: the keep-warm load goes on beside it (a cycle that runs ahead ends first)
 template <class F> int beside_warm(void * hp, F f) {
+    if (!settled(hp)) return -1;
     try {
         return f(static_cast<Handle *>(hp)->eng);
     } catch (...) {
@@ -375,10 +429,26 @@ std::vector<int> vec(const int * p, int n) {
     return n > 0 ? std::vector<int>(p, p + n) : std::vector<int>();
 }
 
+// a caller's array for the n values a call gives back (n <= 0: none): a null one is refused before the call does anything,
+// as what the engine did would be lost
+void need(const void * p, int n, const char * what) {
+    if (n > 0 && !p) throw std::runtime_error(std::string("a null array for ") + what);
+}
+
 // a slot step's buffer of n tokens per slot, for the engine's check before anything runs
 struct SlotsPer {
     explicit SlotsPer(int n) { mkslots::per() = n; }
     ~SlotsPer() { mkslots::per() = INT_MAX; }
+};
+
+// tokens fed into a running reply, from position len on, for the engine's prefill
+struct Feed {
+    Feed(const std::vector<int> & v, int len) {
+        if (v.empty()) throw std::runtime_error("no tokens to feed");
+        mkfeed::toks() = &v;
+        mkfeed::len() = len;
+    }
+    ~Feed() { mkfeed::toks() = nullptr; }
 };
 
 // f()'s result; an exception (bad_alloc of a result, a mutex's system_error, ...) becomes `fail` with mk_last_error
@@ -412,6 +482,7 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
     Handle * h = nullptr;
     VocabLog vlog; // (outside the try: a load that throws shows what it logged too)
     try {
+        if (!model) throw std::runtime_error("mk_new: a null model path");
         h = new Handle;
         {
             struct Restore {
@@ -524,6 +595,18 @@ int mk_slot_prefill(void * hp, int slot, int budget) {
     }
 }
 
+// mk_feed for the slot's running reply; its next token comes from the next mk_slots_step, as a prompt's first one: 0, or -1
+int mk_slot_feed(void * hp, int slot, int len, const int * toks, int n) {
+    try {
+        const std::vector<int> v = vec(toks, n);
+        const Feed feed(v, len);
+        return gpu_engine(hp)->slot_prefill(slot, n);
+    } catch (...) {
+        set_err();
+        return -1;
+    }
+}
+
 // one step of the n slots: out[i * per + j] = the j-th token slot i emitted, counts[i] how many (0: its context is full);
 // a slot listed twice, or one that could emit more than per tokens, fails the call (-1) before anything runs
 static void slots_out(const std::vector<std::vector<int>> & em, int n, int * out, int per, int * counts) {
@@ -538,6 +621,8 @@ static void slots_out(const std::vector<std::vector<int>> & em, int n, int * out
 }
 int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int * counts) {
     try {
+        need(out, n, "the slots' tokens");
+        need(counts, n, "the slots' counts");
         const SlotsPer limit(per);
         slots_out(gpu_engine(hp)->slots_step(vec(slots, n)), n, out, per, counts);
         return 0;
@@ -553,6 +638,8 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts, int * remain) {
     int rem = -1, r = 0;
     try {
+        need(out, n, "the slots' tokens");
+        need(counts, n, "the slots' counts");
         const SlotsPer limit(per);
         slots_out(gpu_engine(hp)->slots_step_mixed(pslot, budget, vec(slots, n), rem), n, out, per, counts);
     } catch (...) {
@@ -564,10 +651,11 @@ int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int
     return r;
 }
 
-// the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (0, or -1 for no such slot; long: 32 bits
-// on Windows)
+// the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (0, or -1 for no such slot or a null counter;
+// long: 32 bits on Windows)
 int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * accepted) {
     try {
+        for (const long * p : {cycles, drafted, accepted}) need(p, 1, "a slot's counter");
         const MKStats s = static_cast<Handle *>(hp)->eng->slot_stats(slot); // (host counters: no GPU work)
         *cycles = (long) s.cycles;
         *drafted = (long) s.drafted;
@@ -629,7 +717,11 @@ int mk_chat_template(void * hp, char * buf, int cap) {
 // text -> token ids (special tokens such as <|im_start|> parsed); returns the count (negative: -needed; INT_MIN: error)
 int mk_tokenize(void * hp, const char * text, int len, int * out, int cap) {
     auto * h = static_cast<Handle *>(hp);
-    return vocab_call([&] { return llama_tokenize(h->vocab, text, len, out, cap, false, true); });
+    return vocab_call([&] {
+        need(text, len, "the text");
+        need(out, cap, "the tokens");
+        return llama_tokenize(h->vocab, text, len, out, cap, false, true);
+    });
 }
 
 // mk_tokenize with llama_tokenize's flags: add_special: the vocabulary's BOS / EOS where it adds them; parse_special: the
@@ -637,7 +729,11 @@ int mk_tokenize(void * hp, const char * text, int len, int * out, int cap) {
 // such as <think> are matched either way, as in llama.cpp and Hugging Face tokenizers)
 int mk_tokenize2(void * hp, const char * text, int len, int * out, int cap, int add_special, int parse_special) {
     auto * h = static_cast<Handle *>(hp);
-    return vocab_call([&] { return llama_tokenize(h->vocab, text, len, out, cap, add_special != 0, parse_special != 0); });
+    return vocab_call([&] {
+        need(text, len, "the text");
+        need(out, cap, "the tokens");
+        return llama_tokenize(h->vocab, text, len, out, cap, add_special != 0, parse_special != 0);
+    });
 }
 
 // a token's llama_token_attr bits (LLAMA_TOKEN_ATTR_CONTROL 8, _USER_DEFINED 16, _UNKNOWN 1, ...; the control and unknown
@@ -653,7 +749,10 @@ int mk_token_attr(void * hp, int tok) {
 // token -> its bytes (special tokens rendered as text); returns the byte count (INT_MIN: an id outside the vocabulary)
 int mk_piece(void * hp, int tok, char * buf, int cap) {
     auto * h = static_cast<Handle *>(hp);
-    return vocab_call([&] { return llama_token_to_piece(h->vocab, tok, buf, cap, 0, true); });
+    return vocab_call([&] {
+        need(buf, cap, "the token's bytes");
+        return llama_token_to_piece(h->vocab, tok, buf, cap, 0, true);
+    });
 }
 
 int mk_is_eog(void * hp, int tok) {
@@ -727,6 +826,18 @@ int mk_prefill_img(void * hp, const int * toks, int n, const int * cks, int ncks
     });
 }
 
+// goes on in the running reply with the caller's tokens in place of the model's: drops what was emitted past len positions
+// (as mk_truncate), appends toks and returns the token the model goes on with. Not a new prompt: the decode kernel's rows
+// (the same bits at every draft depth), the reply's penalty counts, no checkpoint
+int mk_feed(void * hp, int len, const int * toks, int n) {
+    return guarded_prefill(hp, [&](MKEngine * e) {
+        const std::vector<int> v = vec(toks, n);
+        const Feed feed(v, len);
+        e->truncate(len);
+        return e->prefill(v);
+    });
+}
+
 // width of an image row (the model's embedding size)
 int mk_n_embd() { return MKEngine::n_embd(); }
 
@@ -753,19 +864,47 @@ void mk_prefill_progress(void * hp, int * done, int * total) {
     });
 }
 
-// one decode cycle; writes 1..n_draft+1 tokens; returns the count (negative on error; a smaller cap: before the step runs)
-int mk_step(void * hp, int * out, int cap) {
+// mk_step, and with left > 0 the launch of the next cycle behind it, for a reply that may still take `left` tokens: only
+// when this one leaves room for more and none of its tokens ends the reply. Nothing of that launch is an error of this call,
+// whose tokens the caller gets: one that cannot be made is met again by the next step, a CUDA error is thrown there
+int mk_step_ahead(void * hp, int * out, int cap, int left) {
     return guarded(hp, [&](MKEngine * e) {
+        auto * h = static_cast<Handle *>(hp);
+        need(out, 1, "the step's tokens");
         if (cap < e->n_draft() + 1)
             throw std::runtime_error("mk_step: the buffer holds " + std::to_string(cap) + " tokens, a step writes up to n_draft + 1 = " +
                                      std::to_string(e->n_draft() + 1));
+        if (h->ahead_bad) ahead_end(h); // (throws)
+        h->ahead = false;
         std::vector<int> v;
-        e->step(v);
-        if ((int) v.size() > cap) throw std::runtime_error("mk_step: " + std::to_string(v.size()) + " tokens, the buffer holds " + std::to_string(cap));
-        for (int i = 0; i < (int) v.size(); i++) out[i] = v[i];
-        return (int) v.size();
-    });
+        e->step(v); // (the cycle that runs ahead, else one from here)
+        const int n = (int) v.size();
+        if (n > cap) throw std::runtime_error("mk_step: " + std::to_string(n) + " tokens, the buffer holds " + std::to_string(cap));
+        for (int i = 0; i < n; i++) out[i] = v[i];
+        if (n >= left || std::any_of(v.begin(), v.end(), [&](int t) { return llama_vocab_is_eog(h->vocab, t); })) return n;
+        try {
+            const StepOp start(mkstep::START);
+            e->step(v);
+            h->ahead = true;
+        } catch (const MKCudaError & x) {
+            h->ahead = h->ahead_bad = true;
+            try {
+                h->ahead_err = x.what();
+            } catch (...) { // (no memory for the text)
+                h->ahead_err.clear();
+            }
+        } catch (...) { // (nothing was launched: the context is full, no host memory)
+        }
+        return n;
+    }, cool_engine);
 }
+
+// one decode cycle; writes 1..n_draft+1 tokens; returns the count (negative on error; a smaller cap: before the step runs)
+int mk_step(void * hp, int * out, int cap) { return mk_step_ahead(hp, out, cap, 0); }
+
+// the cycle mk_step_ahead left running ends, its tokens in the sequence but in no reply: 0 (also when none runs), or -1:
+// it failed, and the sequence is reset
+int mk_step_finish(void * hp) { return settled(hp) ? 0 : -1; }
 
 // (an error is only visible through mk_last_error)
 void mk_reset(void * hp) {
@@ -784,6 +923,7 @@ int mk_truncate(void * hp, int len) {
 
 // copies the sequence so far (up to cap tokens); returns its length (-1: error)
 int mk_sequence(void * hp, int * out, int cap) {
+    if (!settled(hp)) return -1;
     return caught(-1, [&] {
         const auto & s = static_cast<Handle *>(hp)->eng->sequence();
         const int n = (int) s.size();
@@ -794,6 +934,7 @@ int mk_sequence(void * hp, int * out, int cap) {
 }
 
 int mk_committed(void * hp) {
+    if (!settled(hp)) return -1;
     return caught(-1, [&] { return static_cast<Handle *>(hp)->eng->committed(); });
 }
 int mk_checkpoint_pos(void * hp) {
@@ -843,6 +984,17 @@ int mk_exact(void * hp) {
 int mk_state_digest(void * hp, unsigned long long * out, int cap) {
     return guarded(hp, [&](MKEngine * e) {
         const auto v = e->state_digest();
+        if (out)
+            for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
+        return (int) v.size();
+    });
+}
+
+// test helper: the draft vocabulary the engine's next launch drafts from (MKEngine::draft_vocab, which fails when the
+// device's rows are not the host's), into out (up to cap ids); returns the id count (0: a full-vocabulary draft head)
+int mk_draft_vocab(void * hp, int * out, int cap) {
+    return guarded(hp, [&](MKEngine * e) {
+        const auto v = e->draft_vocab();
         if (out)
             for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
         return (int) v.size();
@@ -953,6 +1105,7 @@ int mk_park_drop(void * hp, int id) {
 }
 // (-1: error)
 long long mk_park_need(void * hp, int max_checkpoints) {
+    if (!settled(hp)) return -1;
     return caught(-1LL, [&] { return (long long) static_cast<Handle *>(hp)->eng->park_need(max_checkpoints); });
 }
 
@@ -992,25 +1145,53 @@ int mk_keep_put(void * hp, const int * toks, int n, const int * spans, int nspan
     });
 }
 
+// the GPU's memory as the driver reports it, every program's use counted: 0, or -1
+int mk_device_mem(void * hp, long long * free_bytes, long long * total_bytes) {
+    (void) hp;
+    return caught(-1, [&] {
+        size_t fr = 0, tot = 0;
+        const cudaError_t e = cudaMemGetInfo(&fr, &tot);
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        if (free_bytes) *free_bytes = (long long) fr;
+        if (total_bytes) *total_bytes = (long long) tot;
+        return 0;
+    });
+}
+// the GPU's name (cudaDeviceProp): its length, up to cap bytes copied (-1: error)
+int mk_device_name(void * hp, char * buf, int cap) {
+    (void) hp;
+    return caught(-1, [&] {
+        int dev = 0;
+        cudaDeviceProp prop;
+        cudaError_t e = cudaGetDevice(&dev);
+        if (e == cudaSuccess) e = cudaGetDeviceProperties(&prop, dev);
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        const int n = (int) strlen(prop.name);
+        if (buf && cap > 0) memcpy(buf, prop.name, std::min(n, cap));
+        return n;
+    });
+}
+
 // keep-warm (MK_KEEP_WARM_S): on 1 (re)starts the window now (the server: once ready and after every request), 0 stops
 // the load now. Returns the window in seconds (0: off, also when the load could not start or failed).
 double mk_keep_warm(void * hp, int on) {
     return caught(0.0, [&] {
         auto * h = static_cast<Handle *>(hp);
         if (!h->warm) return 0.0;
+        if (on) settled(hp); // (else the load's first call would meet, and take for its own, an error of the cycle that runs)
         if (on) h->warm->arm();
         else h->warm->pause();
         return h->warm->on() ? h->warm->seconds() : 0.0;
     });
 }
 
-// (long: 32 bits on Windows; mk_stats2 has the 64-bit counts)
+// (each may be null: not wanted; long: 32 bits on Windows; mk_stats2 has the 64-bit counts)
 void mk_stats(void * hp, long * cycles, long * drafted, long * accepted) {
     caught(0, [&] {
         const auto & s = static_cast<Handle *>(hp)->eng->stats;
-        *cycles = (long) s.cycles;
-        *drafted = (long) s.drafted;
-        *accepted = (long) s.accepted;
+        if (cycles) *cycles = (long) s.cycles;
+        if (drafted) *drafted = (long) s.drafted;
+        if (accepted) *accepted = (long) s.accepted;
         return 0;
     });
 }
@@ -1019,7 +1200,8 @@ void mk_stats(void * hp, long * cycles, long * drafted, long * accepted) {
 // its drafts for the next step, its accepted drafts, the page-locked host bytes of the process (mk_host_pinned), the
 // lookup cycles, their drafts, those accepted, the cycles that verified more than 8 tokens; returns the count written (up
 // to cap). Host values only, no GPU work and no wait: callable from any thread (the server's /props reads it from an
-// HTTP thread), the counters then as a step running meanwhile has them
+// HTTP thread), the counters then as a step running meanwhile has them. A cycle that runs ahead (mk_step_ahead) is not
+// ended here: it is not in the counters before a step hands out its tokens
 int mk_stats2(void * hp, long long * out, int cap) {
     return caught(-1, [&] {
         const MKStats & s = static_cast<Handle *>(hp)->eng->stats;

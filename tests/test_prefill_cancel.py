@@ -47,7 +47,7 @@ TU = EXPORT + r'''
 typedef uint32_t u32;
 typedef uint64_t u64;
 constexpr int MAXD = 8, MAXT = 8, MAXT_PF = 5, D = 8, NVH = 48, VOCAB = @VOCAB@, N_ATT_SLOTS = 2, NKV = 1, HD = 32, H_RING = 16, CONV_RING = 16,
-              QKV = 2, DV_EXTRA = 4096, MODE_PREFILL = 1, CTX = @CTX@;
+              QKV = 2, DV_EXTRA = 4096, TOPK_MAX = 32, MODE_PREFILL = 1, CTX = @CTX@;
 typedef unsigned short __half;
 struct float2 { float x, y; };
 struct Ctl { int n, tok[MAXD], dn_c, mtp_valid, n_out, out[MAXD], n_acc, nd_prod; };
@@ -64,6 +64,7 @@ enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cu
 #define CK(x) (void) (x)
 static std::map<const void *, size_t> SIZE; // (the device buffers a memset takes: their size here, not the model's)
 static int cudaMemset(void * p, int v, size_t n) { return memset(p, v, SIZE.count(p) ? std::min(n, SIZE[p]) : n), 0; }
+static int cudaMemsetAsync(void * p, int v, size_t n) { return cudaMemset(p, v, n); }
 static int cudaMemcpy(void * d, const void * s, size_t n, int) { return memcpy(d, s, n), 0; }
 static int cudaMemcpyAsync(void * d, const void * s, size_t n, int, int) { return memcpy(d, s, n), 0; }
 static int cudaEventRecord(cudaEvent_t, cudaStream_t) { return 0; }
@@ -95,6 +96,7 @@ struct MKEngine {
             Ctl * ctl = nullptr;
             int * cnt = nullptr;
             float * logits = nullptr;
+            unsigned short * pcnt = nullptr;
         } hb;
         struct { int cap = @CAP@; } hp;
         int ctx = CTX;
@@ -171,13 +173,19 @@ struct MKEngine {
         void sw_need(int, bool = false) {}
         std::vector<int> dv_ids;
         std::vector<uint8_t> dv_in;
-        int dv_base = 0, dv_n = 0;
+        static constexpr int DV_WORDS = DV_EXTRA - 1, DV_FREE = 512;
+        struct { int newest = 1, feed = 0; } pol;
+        struct DvWord { int at, id; };
+        std::vector<DvWord> dv_wait;
+        std::vector<int> dv_fed;
+        int dv_base = 0;
+        bool dv_told = false;
         int *dv_pin = nullptr, *dv_dev = nullptr, *dv_nw = nullptr;
-        void dv_add(const int * toks, size_t n);
+        bool dv_add(const int * toks, size_t n);
+        void dv_reply(const int * toks, size_t n, const float2 * cand, int T);
         void dv_reset();
-        void dv_rebuild(int n, const std::vector<Span> & sp);
+        void dv_rebuild(int n, const std::vector<Span> & sp, bool full = false);
         void dv_truncate(size_t n);
-        void dv_back(size_t n, int last);
         std::atomic<int> pf_cancel{0}, pf_from{0}, pf_to{0}, pf_pos{0};
         bool pf_cancelled = false, pf_dirty = false, pf_mid = false;
         int pf_stop = 0;
@@ -190,7 +198,10 @@ struct MKEngine {
         void st_save(const std::string &, const std::string &, int) {}
         int fault_at = 0, fault_seen = 0;
         bool fault_now = false;
-        void pcnt_clear() {}
+        bool pen = false, pcnt_dirty = false;
+        int resp0 = 0;
+        void pcnt_clear();
+        void pcnt_recount();
         int nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0;
         bool all_acc = false, stale_replay = false, stale_pcnt = false, live_void = false;
         void live_ok(const char *) const {}
@@ -207,9 +218,11 @@ struct MKEngine {
     int prefill(const std::vector<int> & tokens, const std::vector<int> & cks_in, int ck_exact, const std::vector<MKImage> & images_in);
     bool rewind_to(int pos);
     void reset();
+    void truncate(int len);
     using LogitSink = std::function<void(int, int, const float *)>;
     void score_logits(const std::vector<int> & tokens, int mk_from, int first, const LogitSink & sink, const std::vector<MKImage> & images);
 };
+@FEED@
 @FUNCS@
 
 // ---- the stand-in model: the device's buffers and one row's work ----
@@ -220,6 +233,7 @@ static std::vector<char> RQ[N_ATT_SLOTS], RS[N_ATT_SLOTS]; // (the window rings:
 static std::vector<std::vector<char>> HOST;         // (the checkpoint slots' pinned blocks)
 static std::vector<int> DV, DVP;
 static std::vector<float> LOGITS;
+static std::vector<unsigned short> PCNT; // (the penalty counts)
 static Ctl CTL;
 static int CNT[4];
 static MKEngine::Impl * I = nullptr;
@@ -276,6 +290,7 @@ void MKEngine::Impl::launch(int, int T, int last, int score) {
     c.n += T;
     c.dn_c = c.mtp_valid = c.n;
     if (last) c.out[0] = (int) (mix(word(DST[3]), 1) % VOCAB);
+    if (last && pen) hb.pcnt[c.out[0]]++, pcnt_dirty = true;
 }
 // pf_run as MKEngine::prefill sees it: chunks of hp.cap, the checkpoints on the way, the stop at a chunk boundary (its lines)
 void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<int> * pred, const void * sink, int,
@@ -334,6 +349,7 @@ EXPORT void mkt_open(int exact, int rings, int nck, int stg_n) {
     I->hb.dstate = DST.data(), I->hb.conv = CONV.data(), I->hb.h_hist = HH.data();
     I->hb.rope = ROPE.data(), I->hb.ctl = &CTL, I->hb.cnt = CNT;
     LOGITS.assign((size_t) MAXT * VOCAB, 0.f), I->hb.logits = LOGITS.data();
+    PCNT.assign(VOCAB, 0), I->hb.pcnt = PCNT.data();
     SIZE.clear();
     SIZE[DST.data()] = DST.size() * 4, SIZE[HH.data()] = HH.size() * 4;
     if (rings) {
@@ -420,9 +436,30 @@ EXPORT void mkt_reply(int n) { // (n tokens emitted and processed by the decode 
         CTL.tok[0] = I->seq.back();
         I->launch(MODE_PREFILL, 1, 1);
         I->seq.push_back(CTL.out[0]);
+        I->dv_reply(&I->seq.back(), 1, nullptr, 1);
     }
     I->hctl = CTL;
-    I->dv_n = -1;
+}
+// tokens emitted as accepted drafts: in the sequence and the counts, their rows not committed
+EXPORT void mkt_emit(const int * t, int n) {
+    I->seq.insert(I->seq.end(), t, t + n);
+    for (int k = 0; k < n && I->pen; k++) I->hb.pcnt[t[k]]++;
+}
+EXPORT void mkt_penalty(int on) { I->pen = on != 0; }
+EXPORT int mkt_count(int t) { return PCNT[t]; }
+// mk_feed: the n tokens from position len on; the token that follows, or -3
+EXPORT int mkt_feed(int len, const int * t, int n) {
+    const std::vector<int> v(t, t + n);
+    int r;
+    try {
+        E.truncate(len);
+        mkfeed::toks() = &v;
+        r = E.prefill(v, {}, -1, {});
+    } catch (const std::exception & e) {
+        msg = e.what(), r = -3;
+    }
+    mkfeed::toks() = nullptr;
+    return r;
 }
 EXPORT int mkt_n() { return I->hctl.n == CTL.n ? CTL.n : -1; } // (a step needs the sequence to end one past it)
 EXPORT int mkt_seq(int * out) { return std::copy(I->seq.begin(), I->seq.end(), out), (int) I->seq.size(); }
@@ -464,7 +501,7 @@ EXPORT const char * mkt_state() {
          "rope " + h(ROPE.data(), ROPE.size() * sizeof(float2)) + "images";
     for (const auto & q : I->spans) s += " " + std::to_string(q.pos) + ":" + std::to_string(q.nx) + "x" + std::to_string(q.ny);
     const int nd = cWdev.head_d.N;
-    s += " dv " + std::to_string(I->dv_n) + " " + std::to_string(nd) + " " + h(DV.data(), (size_t) nd * 4) +
+    s += " dv " + std::to_string(nd) + " " + h(DV.data(), (size_t) nd * 4) +
          (nd == (int) I->dv_ids.size() && std::equal(I->dv_ids.begin(), I->dv_ids.end(), DV.begin()) ? "" : "host list differs");
     return s.c_str();
 }
@@ -511,10 +548,13 @@ POOL = ("void MKEngine::Impl::ck_scr_guard() {", "void MKEngine::Impl::ck_guard_
         "int MKEngine::Impl::pin_slot(int P) const {", "void MKEngine::Impl::pin_set(int si, unsigned t) {",
         "std::vector<int> MKEngine::Impl::ck_assign(")
 CORE = ("void MKEngine::Impl::rope_sync() {", "void MKEngine::Impl::spans_cut(int len) {",
-        "void MKEngine::Impl::dv_add(const int * toks, size_t n) {", "void MKEngine::Impl::dv_reset() {",
-        "void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp) {", "void MKEngine::Impl::dv_truncate(size_t n) {",
-        "void MKEngine::Impl::dv_back(size_t n, int last) {", "void MKEngine::Impl::reset() {", "void MKEngine::reset() {",
-        "bool MKEngine::rewind_to(int pos) {")
+        "bool MKEngine::Impl::dv_add(const int * toks, size_t n) {",
+        "void MKEngine::Impl::dv_reply(const int * toks, size_t n, const float2 * cand, int T) {",
+        "void MKEngine::Impl::dv_reset() {", "static bool dv_pick(std::vector<int> & text, ",
+        "void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp, bool full) {",
+        "void MKEngine::Impl::dv_truncate(size_t n) {", "void MKEngine::Impl::reset() {", "void MKEngine::reset() {",
+        "bool MKEngine::rewind_to(int pos) {", "void MKEngine::truncate(int len) {", "void MKEngine::Impl::pcnt_clear() {",
+        "void MKEngine::Impl::pcnt_recount() {")
 
 
 def _tu():
@@ -532,6 +572,7 @@ def _tu():
         "@CKCHUNK@": _line(impl, r"^    struct CkChunk \{.*$"),
         "@SAVEDECL@": _line(impl, r"^    void ck_save_end\(.*;$"),
         "@STOP@": _cut("prefill_host.cu", "        if (c0 > 0 && !pred && !sink && pf_cancel.load("),
+        "@FEED@": _cut("engine.cu", "namespace mkfeed {"),
         "@FUNCS@": "\n".join([_cut("ck_pool.cu", h) for h in POOL] + [_cut("engine.cu", h) for h in CORE] +
                              [_cut("prefill_host.cu", "std::vector<int> MKEngine::Impl::ck_positions("), _prefill(),
                               _cut("engine.cu", "void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int first, "
@@ -681,6 +722,37 @@ class PrefillCancel(unittest.TestCase):
         self.assertEqual(want[0], 40, self.L.mkt_msg())
         self.L.mkt_stopped()
         self.assertEqual(self.score(p.toks, 0, 0), want, self.L.mkt_msg())
+
+    # ---- a feed into a running reply ----
+    def test_a_feed_does_not_depend_on_what_the_last_cycle_committed(self):
+        """mk_feed after 5 of 9 emitted tokens: rows, state, draft list and next token are the same whether 0 to 5 of them were
+        committed (the rest accepted drafts, with 4 more behind the cut); no checkpoint; the penalty counts are the kept, the
+        fed and the next token's"""
+        line = [700, 701, 702, 703, 701, 704, 705]
+        for exact in (1, 0):
+            p, want = Prompt.make(random.Random(21), 700), None
+            self.open(exact=exact, rings=exact)
+            self.assertGreaterEqual(self.feed(p, cks=[256]), 0, self.L.mkt_msg())
+            self.L.mkt_reply(8)
+            reply = self.seq()[700:]
+            self.assertEqual(len(reply), 9)
+            for committed in range(6):
+                self.open(exact=exact, rings=exact)
+                self.L.mkt_penalty(1)
+                self.feed(p, cks=[256])
+                cks = self.cks()
+                self.L.mkt_reply(committed)
+                rest = reply[committed + 1:] + [11, 12]
+                self.L.mkt_emit(_ints(rest), len(rest))
+                r = self.L.mkt_feed(705, _ints(line), len(line))
+                self.assertEqual(self.seq(), p.toks + reply[:5] + line + [r], self.L.mkt_msg())
+                got = r, self.state(), [self.L.mkt_count(t) for t in range(VOCAB)]
+                want = want or got
+                self.assertEqual(got, want, (exact, committed))
+                self.assertEqual(self.cks(), cks)
+                counted = reply[:5] + line + [r]
+                self.assertEqual(got[2], [counted.count(t) for t in range(VOCAB)])
+            self.assertEqual(self.L.mkt_feed(703, _ints(line), 1), ERROR)  # (behind the committed position)
 
     # ---- the decode counters ----
     def test_a_slots_reset_leaves_the_own_sequences_counters(self):

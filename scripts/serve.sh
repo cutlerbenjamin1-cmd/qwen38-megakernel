@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Serve Qwen3.8-27B through the megakernel's OpenAI-compatible server (Linux / WSL2). Usage: scripts/serve.sh [port] [ctx]
+# Serve Qwen3.8-27B through the megakernel's OpenAI-compatible server (Linux / WSL2).
+# Usage: scripts/serve.sh [port] [ctx] [more options of server/mk_server.py, e.g. --think-cap 16384]
 # Defaults: port 8080, 120,000 tokens of context, q8_0 KV cache, 7 MTP drafts, exact reuse on, images on when the mmproj
 # file and libqwen38vision.so exist. Settings (environment):
 #   MK_MODEL            the GGUF (default ~/models/Qwen3.8-27B-UD-Q4_K_XL.gguf; Q4_K_M runs on the same engine). Keep it
@@ -12,7 +13,7 @@
 #   MK_VIDEO_FPS        video input (input_video parts, with the mmproj; needs ffmpeg: on PATH, MK_FFMPEG, or
 #                       pip install imageio-ffmpeg): frames sampled per second (default 2, Qwen3-VL's)
 #   MK_VIDEO_MAX_TOKENS tokens per video frame pair (default: the image limit); fewer fit longer clips
-#   MK_FFMPEG           the ffmpeg executable (or its directory) for video input
+#   MK_FFMPEG           the ffmpeg executable (or its directory) for video input and WebP pictures
 #   MK_HOST             listen address (default 127.0.0.1; 0.0.0.0 for other machines on the LAN: set MK_API_KEY too)
 #   MK_ALLOW_HOSTS      host names clients use besides localhost, IP addresses and MK_HOST (comma-separated; * = any):
 #                       requests for other names get a 403 (DNS rebinding)
@@ -38,9 +39,10 @@
 #                       (docs/SERVER.md). MK_KEEP_IDLE_S: after this many idle seconds (60); MK_KEEP_MIB: at most (32768)
 #   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off): denser ones re-read less
 #                       after an edit of a long prompt (the pool holds MK_CK_SLOTS of them, default 8)
-#   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024: ~0.26 GB less VRAM, prefill ~0.2-0.45%
-#                       slower; there with an MK_KV_WIN window and exact reuse the engine picks it: 1280 when it fits
-#                       beside the cache, ~2.4% faster prefill at 258k, else 1024, 640 or 512)
+#   MK_PF_CAP           prefill chunk tokens (default: the engine picks by the memory left beside the cache: 2048 when a
+#                       GiB stays free, else 1024, ~0.26 GB less VRAM and prefill ~0.2-0.45% slower, 768 or 512; above
+#                       96k context with an MK_KV_WIN window 1280, or 1920 on a GPU of 100 SMs or more, else 1024, 640 or
+#                       512. With MK_EXACT_REUSE=0, where replies depend on it: 1024 above 96k)
 #   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: MK_KV='K*=6,V*=5' MK_KV_WIN=2048 (6-bit K, 5-bit V, the recent window
 #                       at 8 bits: ~1.1 GB less VRAM at 120k; near-lossless, see README; the other presets:
 #                       docs/CONFIGURATION.md). Above 176k context, unless set: preset F (MK_KV='K*=5r,V*=5' MK_KV_WIN=2048),
@@ -57,6 +59,8 @@
 #   MK_TEMP, MK_TOP_P, MK_TOP_K, MK_MIN_P
 #                       sampling of a request that sends none (the server's --temp / --top-p / --top-k / --min-p; defaults
 #                       1.0 / 0.95 / 20 / 0); values a request sends win
+#   MK_THINK_CAP        cut a reply's thinking after this many tokens and let it answer (the server's --think-cap): a
+#                       number, auto (default) or off; a number and auto also cut when an eighth of its max_tokens is left
 #   MK_CONTENT_SPECIALS special-token text (<|im_end|>, ...) inside messages: text (default: tokenized as text, so content
 #                       cannot forge turns) or parse (as the special tokens, as llama-server does)
 #   MK_REASONING_FORMAT auto (default) or deepseek (the thinking as reasoning_content), none (left in the content),
@@ -68,14 +72,19 @@
 #                       request bodies in memory at once (default 256 MB), open connections (256): past them a 503
 #   MK_TIMEOUT_S        seconds a connection may make no progress before it closes (default 600, 0 = never)
 #   MK_REQUEST_TIMEOUT_S seconds a request may take to arrive before its connection closes (default 300, 0 = no limit)
-#   MK_PYTHON           Python with jinja2 (default python3)
+#   MK_PYTHON           Python with jinja2 (default: .venv/bin/python in the folder above scripts/ if it exists, else
+#                       python3)
 #   MK_VERBOSE=1        the console's details too: the engine's load steps, the host cache's parks and evictions (-v)
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${1:-8080}"
 CTX="${2:-120000}"
 MODEL="${MK_MODEL:-$HOME/models/Qwen3.8-27B-UD-Q4_K_XL.gguf}"
-PY="${MK_PYTHON:-python3}"
+PY="${MK_PYTHON:-}"
+if [ -z "$PY" ]; then
+    PY=python3
+    [ ! -x "$HERE/.venv/bin/python" ] || PY="$HERE/.venv/bin/python"
+fi
 case "$PORT$CTX${MK_DRAFT:-7}" in
     *[!0-9]*) echo "the port, the context and MK_DRAFT must be whole numbers: \"$PORT\" \"$CTX\" \"${MK_DRAFT:-7}\"" >&2; exit 2 ;;
 esac
@@ -88,20 +97,16 @@ if [ "$CTX" -gt 176000 ] && [ -z "${MK_KV:-}" ]; then
     export MK_KV='K*=5r,V*=5' MK_KV_WIN="${MK_KV_WIN:-2048}"
     KVS=" (preset F)"
 fi
-# the prefill chunk above 96k: 1024, unless the engine picks it (an MK_KV_WIN window with exact reuse: 1280 when it fits
-# beside the cache, else 1024, 640 or 512)
-PFA=
-# (a window: a number above 0, as the engine reads MK_KV_WIN)
-[ -n "${MK_KV:-}" ] && [[ ${MK_KV_WIN:-} =~ ^[[:space:]]*[+]?0*[1-9][0-9]*[[:space:]]*$ ]] && [ "${MK_EXACT_REUSE:-1}" != 0 ] && PFA=1
-if [ "$CTX" -gt 96000 ] && [ -z "$PFA" ]; then export MK_PF_CAP="${MK_PF_CAP:-1024}"; fi
-PFC="${MK_PF_CAP:-2048}"
-[ -z "${MK_PF_CAP:-}" ] && [ -n "$PFA" ] && [ "$CTX" -gt 96000 ] && PFC="1280 if it fits"
+# without exact reuse a prompt's rows depend on the prefill chunk: 1024 above 96k. With it the engine picks the chunk by
+# the memory left beside the cache
+if [ "$CTX" -gt 96000 ] && [ "${MK_EXACT_REUSE:-1}" = 0 ]; then export MK_PF_CAP="${MK_PF_CAP:-1024}"; fi
+PFC="${MK_PF_CAP:-by the free memory}"
 XR=(--exact-reuse) XS=on
 [ "${MK_EXACT_REUSE:-1}" = 0 ] && XR=() XS=off
 CT=()
 [ -n "${MK_CHAT_TEMPLATE_FILE:-}" ] && CT=(--chat-template-file "$MK_CHAT_TEMPLATE_FILE")
 SA=(${MK_TEMP:+--temp "$MK_TEMP"} ${MK_TOP_P:+--top-p "$MK_TOP_P"} ${MK_TOP_K:+--top-k "$MK_TOP_K"}
-    ${MK_MIN_P:+--min-p "$MK_MIN_P"})
+    ${MK_MIN_P:+--min-p "$MK_MIN_P"} ${MK_THINK_CAP:+--think-cap "$MK_THINK_CAP"})
 if [ -n "${MK_MMPROJ+x}" ]; then MMPROJ="$MK_MMPROJ"
 else
     MMPROJ=
@@ -120,4 +125,4 @@ echo "megakernel: $MODEL, ctx $CTX, KV q8_0${MK_KV:+ + MK_KV=$MK_KV (window ${MK
      "prefill chunk $PFC, exact reuse $XS, images $VS${MK_CHAT_TEMPLATE_FILE:+, chat template $MK_CHAT_TEMPLATE_FILE}," \
      "http://${MK_HOST:-127.0.0.1}:$PORT"
 exec "$PY" "$HERE/server/mk_server.py" -m "$MODEL" --host "${MK_HOST:-127.0.0.1}" --port "$PORT" -c "$CTX" --kv q8 \
-    -d "${MK_DRAFT:-7}" "${XR[@]}" "${VA[@]}" "${CT[@]}" "${SA[@]}"
+    -d "${MK_DRAFT:-7}" "${XR[@]}" "${VA[@]}" "${CT[@]}" "${SA[@]}" "${@:3}"

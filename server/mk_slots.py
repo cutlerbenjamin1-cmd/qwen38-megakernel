@@ -145,8 +145,9 @@ class SlotJob:
 
     POLL_S = 0.05  # how often a request waiting for its tokens asks whether its client is still there
 
-    def __init__(self, sched, toks, sp, max_new, rid=0):
+    def __init__(self, sched, toks, sp, max_new, rid=0, think=None):
         self.sched, self.toks, self.sp, self.max_new, self.rid = sched, toks, sp, max_new, rid
+        self.think = think  # its thinking and the cap on it (mk_think.ThinkCap; None: never cut)
         self.q = queue.Queue()
         self.state, self.slot, self.reused, self.left, self.n = "queued", None, 0, len(toks), 0
         self.passed = 0  # prompt tokens fed to other slots while this prompt waited to be fed (SlotScheduler.cycle)
@@ -212,9 +213,9 @@ class SlotJob:
         self.rest = first[1:]
         return first[0], self.reused
 
-    def step(self):
-        """the tokens of the job's next engine cycle; None: the client left meanwhile (the job is closed); []: the slot's
-        context is full"""
+    def step(self, left=0):
+        """the tokens of the job's next engine cycle (left: Server.own_step's; the scheduler runs ahead by itself); None: the
+        client left meanwhile (the job is closed); []: the slot's context is full"""
         if self.rest:
             out, self.rest = self.rest, []
             return out
@@ -257,8 +258,9 @@ class SlotScheduler:
     The engine's keep-warm load (MK_KEEP_WARM_S) is armed when the scheduler goes idle and stopped before its next GPU
     work (each slot call that runs GPU work stops it too: capi.cpp's gpu_engine)."""
 
-    def __init__(self, eng, n, ctx, asst=()):
+    def __init__(self, eng, n, ctx, asst=(), idle=lambda: None):
         self.eng, self.n, self.ctx = eng, n, ctx
+        self.idle = idle  # called when the last request is done, with the engine at rest
         self.asst = asst  # the tokens an assistant message starts with (Server.asst_marker)
         self.exact = bool(getattr(eng, "exact", False))
         self.mix = env_int("MK_PF_MIX", 256, 0)
@@ -287,9 +289,10 @@ class SlotScheduler:
         self.stats = eng.slot_stats if getattr(eng, "slot_stats_ok", False) else None  # (a slot's draft counters)
         threading.Thread(target=self.run, name="mk-slots", daemon=True).start()
 
-    def submit(self, toks, sp, max_new, rid=0):
-        """a request: toks, sp = (temp, top_p, top_k, min_p, seed), at most max_new tokens; returns its SlotJob"""
-        job = SlotJob(self, toks, sp, max_new, rid)
+    def submit(self, toks, sp, max_new, rid=0, think=None):
+        """a request: toks, sp = (temp, top_p, top_k, min_p, seed), at most max_new tokens, think: its ThinkCap; returns its
+        SlotJob"""
+        job = SlotJob(self, toks, sp, max_new, rid, think)
         with self.cv:
             self.pending.append(job)
             self.cv.notify()
@@ -423,6 +426,12 @@ class SlotScheduler:
             if not toks:  # (its context is full: the reply ends at its length)
                 self._finish(s)
                 continue
+            if job.think is not None:
+                try:
+                    toks = self._end_thinking(s, job, toks)
+                except Exception as e:  # (the slot's own request fails, the others have their tokens)
+                    self._fail(s, self.active.pop(s), e)
+                    continue
             self.seq[s] += toks
             job.n += len(toks)
             if job.st0 is not None:
@@ -435,6 +444,17 @@ class SlotScheduler:
             if job.n >= job.max_new or any(self.eng.is_eog(t) for t in toks):
                 self._finish(s)
         return True
+
+    def _end_thinking(self, slot, job, toks):
+        """the slot's new tokens; where the thinking cap cuts inside them: those before the cut, the ones fed to end the
+        thinking and the one the model goes on with. Decided here, not by the request's thread: that one reads the tokens
+        while the slot's next cycles run"""
+        cut = job.think.look(toks)
+        if cut is None:
+            return toks
+        keep, ids = cut
+        self.eng.slot_feed(slot, len(self.seq[slot]) + keep, ids)
+        return toks[:keep] + ids + self.eng.slots_step([slot])[0]  # (hands out the feed's token, no launch)
 
     def run(self):
         while True:
@@ -460,6 +480,7 @@ class SlotScheduler:
                     break
                 if not self.warm:  # idle: the GPU's clocks stay up for MK_KEEP_WARM_S, as after a request one at a time
                     self.warm = True
+                    self.idle()
                     eng.keep_warm(True)
                 self.cv.wait()
             admit, now = [], self.clock()

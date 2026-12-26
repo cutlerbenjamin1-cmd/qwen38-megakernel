@@ -22,7 +22,13 @@
  * Errors: a call that fails returns the value its comment names (mostly -1, NULL, INT_MIN for the tokenizer) and
  * mk_last_error() says why (per thread). A CUDA error inside a call that runs the engine's own sequence resets that
  * sequence (the next prompt is prefilled in full); a slot call fails its slots instead (mk_slots_open2), as does a
- * failure while a call puts away the slot the last slot call left in the engine. Nothing throws across the API. */
+ * failure while a call puts away the slot the last slot call left in the engine. Nothing throws across the API.
+ *
+ * NULL: an array a call would read or fill (n or cap above 0) is refused like any other error, before the call does
+ * anything; so is a null counter of mk_slot_stats. Allowed: a single value the caller does not want of mk_stats,
+ * mk_kv_sizes and mk_prefill_progress, remain and id, and the out array of a call that returns a length
+ * (mk_chat_template, mk_sequence, mk_slot_sequence, mk_checkpoints, mk_ck_pinned, mk_state_digest), which then only
+ * counts. hp is always a handle mk_new gave. */
 #ifndef QWEN38_MK_C_H
 #define QWEN38_MK_C_H
 
@@ -102,9 +108,22 @@ void mk_prefill_progress(void * hp, int * done, int * total);
 /* one decode cycle: writes 1 .. n_draft + 1 tokens, returns the count (negative: error; a cap below n_draft + 1 is
  * refused before the step runs) */
 int mk_step(void * hp, int * out, int cap);
+/* mk_step for a reply that may still take `left` tokens, this cycle's included: when it returns fewer than that and none
+ * of them ends the reply, it has also launched the next cycle, which runs while the caller hands these tokens out. The next
+ * mk_step_ahead or mk_step returns that cycle's tokens, and any other call that needs the GPU or reads the sequence ends
+ * it first, its tokens then in the sequence only (not in the counters either). So left ends where the caller may drop
+ * tokens (mk_truncate, mk_feed), and a reply that ended is followed by mk_step_finish. An error of that launch is the next
+ * call's. left <= 0: mk_step */
+int mk_step_ahead(void * hp, int * out, int cap, int left);
+/* ends the cycle that mk_step_ahead left running, if one does: 0, or -1 (it failed: the sequence is reset) */
+int mk_step_finish(void * hp);
 void mk_reset(void * hp);
 /* drops emitted tokens beyond len positions */
 int mk_truncate(void * hp, int len);
+/* goes on in the running reply with these tokens instead of the model's own: drops what was emitted past len positions
+ * (as mk_truncate), appends toks and returns the token that follows them (-1: error). Not a new prompt: the rows are the
+ * decode kernel's (the same bits whatever the drafts), the penalty counts stay the reply's, no checkpoint is saved */
+int mk_feed(void * hp, int len, const int * toks, int n);
 /* the sequence so far (up to cap tokens): its length */
 int mk_sequence(void * hp, int * out, int cap);
 /* positions folded into the recurrent state */
@@ -122,6 +141,8 @@ int mk_ck_pin(void * hp, const int * pos, int n);
 int mk_ck_pinned(void * hp, int * out, int cap);
 /* test helper: 64-bit digests of the sequence state (up to cap words): their count */
 int mk_state_digest(void * hp, unsigned long long * out, int cap);
+/* test helper: the draft vocabulary's token ids as the device holds them (up to cap): their count */
+int mk_draft_vocab(void * hp, int * out, int cap);
 
 /* ---- conversation state in host memory: side requests, parked conversations ----
  * A conversation comes back (mk_unpark, mk_side_unpark, mk_side_end) as it was, so a prefill goes on from its end. An
@@ -193,6 +214,9 @@ int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, floa
                   unsigned long long seed);
 /* feeds up to budget prompt tokens: how many remain (0: ready; -1: error; -2: mk_cancel stopped it) */
 int mk_slot_prefill(void * hp, int slot, int budget);
+/* mk_feed for a slot whose reply runs (past its first token): 0, or -1; the token that follows comes from the next
+ * mk_slots_step, which emits it alone */
+int mk_slot_feed(void * hp, int slot, int len, const int * toks, int n);
 /* one step of the n slots: out[i * per + j] the j-th token slot i emitted, counts[i] how many (0: its context is full).
  * per: when one of these slots could emit more tokens than that in this step, the call is refused (-1) before anything
  * runs. Nothing has changed then: call again with a larger buffer. 1 + the n_draft the engine was loaded with is always
@@ -210,6 +234,10 @@ int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * acc
 int mk_slot_sequence(void * hp, int slot, int * out, int cap);
 
 /* ---- keep-warm, statistics ---- */
+/* the memory of the calling thread's GPU as the driver reports it, every program's use counted: 0, or -1 */
+int mk_device_mem(void * hp, long long * free_bytes, long long * total_bytes);
+/* that GPU's name: its length, up to cap bytes copied (-1: error) */
+int mk_device_name(void * hp, char * buf, int cap);
 /* on 1: (re)starts the MK_KEEP_WARM_S window now; 0: stops the load. The window in seconds (0: off) */
 double mk_keep_warm(void * hp, int on);
 /* the engine's own sequence's decode cycles, drafted tokens and accepted drafts (long: 32 bits on Windows, mk_stats2) */

@@ -13,9 +13,10 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(ndraft, l.ndraft);
     std::swap(last_acc, l.last_acc);
     std::swap(demoted, l.demoted);
-    std::swap(dv_n, l.dv_n);
     std::swap(dv_ids, l.dv_ids); // (each sequence's draft vocabulary: dv_point points cW at the live one's)
     std::swap(dv_in, l.dv_in);
+    std::swap(dv_wait, l.dv_wait);
+    std::swap(dv_fed, l.dv_fed);
     std::swap(dv_dev, l.dv_dev);
     std::swap(dv_nw, l.dv_nw);
     std::swap(dv_pin, l.dv_pin);
@@ -31,6 +32,7 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(pen_pres, l.pen_pres); // (the own sequence's penalties and their counts never reach a lane)
     std::swap(pen_freq, l.pen_freq);
     std::swap(pcnt_dirty, l.pcnt_dirty);
+    std::swap(resp0, l.resp0);
     std::swap(spans, l.spans);
     std::swap(rope_spans, l.rope_spans);
     std::swap(ctl_eg_host, l.ctl_eg_host);
@@ -39,13 +41,17 @@ void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(rsides, l.rsides);
 }
 
-void MKEngine::Impl::dv_lane_add(Lane & l, const int * toks, size_t n) {
-    struct In { // (lane l's lists in the Impl's members for the call, as lane_swap puts them, and back, a throw too)
+void MKEngine::Impl::dv_lane_reply(Lane & l, const int * toks, size_t n, const float2 * cand, int T) {
+    struct In { // (lane l's lists and text in the Impl's members for the call, as lane_swap puts them, and back, a throw too)
         Impl * p;
         Lane & l;
         void swap() {
+            std::swap(p->seq, l.seq);
+            std::swap(p->spans, l.spans);
             std::swap(p->dv_ids, l.dv_ids);
             std::swap(p->dv_in, l.dv_in);
+            std::swap(p->dv_wait, l.dv_wait);
+            std::swap(p->dv_fed, l.dv_fed);
             std::swap(p->dv_dev, l.dv_dev);
             std::swap(p->dv_nw, l.dv_nw);
             std::swap(p->dv_pin, l.dv_pin);
@@ -53,7 +59,7 @@ void MKEngine::Impl::dv_lane_add(Lane & l, const int * toks, size_t n) {
         ~In() { swap(); }
     } in{this, l};
     in.swap();
-    dv_add(toks, n);
+    dv_reply(toks, n, cand, T);
 }
 
 void MKEngine::Impl::set_cview(int v) {
@@ -650,6 +656,8 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     }
     if (profiling) CK(cudaMemsetAsync(hb.prof, 0, (4096 + 1024 * 128) * 8));
     CK(cudaLaunchCooperativeKernel(mkl::k_mk_cycle, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
+    cand_rows = 0;
+    if (std::any_of(L.ln, L.ln + L.nl, [](const Launch::Lane & q) { return q.temp > 0.f; })) cand_fetch(rows);
     wd_T = L.T;
     wd_mode = MODE_DECODE;
     wait_device("a batched decode launch", wd_limit);
@@ -666,8 +674,8 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
             l.ndraft = nd[i];
             out[i].assign(c.out, c.out + c.n_out);
             l.seq.insert(l.seq.end(), c.out, c.out + c.n_out);
-            dv_lane_add(l, c.out, (size_t) c.n_out); // (its draft vocabulary takes its tokens, as step_live's dv_add)
-            l.dv_n = -1;
+            const Launch::Lane & q = L.ln[li[i]];
+            dv_lane_reply(l, c.out, (size_t) c.n_out, q.temp > 0.f && cand_rows > 0 ? cand_pin + (size_t) q.r0 * TOPK_MAX : nullptr, q.T);
             l.all_acc = c.n_acc == Ti[i] - 1;
             l.last_acc = c.n_acc;
             l.stats.cycles++;
@@ -799,6 +807,11 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
     return reused;
 }
 
+namespace mkfeed { // (engine.cu)
+const std::vector<int> *& toks();
+int & len();
+} // namespace mkfeed
+
 int MKEngine::slot_prefill(int slot, int budget) {
     Impl & I = *p_;
     struct ClearCancel { // (MKEngine::cancel is for this call, also when it refuses the slot or has nothing to feed)
@@ -808,6 +821,16 @@ int MKEngine::slot_prefill(int slot, int budget) {
     MK_LANE_OUT();
     Impl::Lane & L = I.lane_ok(slot);
     int left = 0;
+    if (const std::vector<int> * toks = mkfeed::toks()) { // (mk_slot_feed: tokens for the slot's running reply)
+        if (L.first >= 0) throw std::runtime_error("slot " + std::to_string(slot) + ": its first token is still to come");
+        I.lane_fed(slot);
+        I.lanes_call({slot}, [&] {
+            I.lane_in(slot);
+            truncate(mkfeed::len());
+            L.first = prefill(*toks);
+        });
+        return 0;
+    }
     I.lanes_call({slot}, [&] {
         I.lane_in(slot);
         if (budget <= 0) { // (abandoned: the sequence keeps what was prefilled)

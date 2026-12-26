@@ -60,7 +60,7 @@ for f in qwen38_mk libqwen38mk.so; do
     [ "$n" = 0 ] || { echo "$f holds PTX (a default build): package a make RELEASE=1 build" >&2; exit 1; }
 done
 GPU_NOTE=""
-[ "$ARCHS" = sm_86 ] && GPU_NOTE=" (compute capability 8.6; 8.9 runs it, untested)"
+[ "$ARCHS" = sm_86 ] && GPU_NOTE=" (compute capability 8.6; 8.9 runs it, tried on an RTX 4090)"
 
 NAME="qwen38-megakernel-$VERSION-linux-x64-${ARCHS//_/}"
 STAGE="$OUT/$NAME"
@@ -129,8 +129,7 @@ qwen38-megakernel: Qwen3.8-27B on one 24 GB NVIDIA GPU, with an OpenAI / Anthrop
 1. Python 3.10+:   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_hub
                    (Debian / Ubuntu: sudo apt install python3-venv first)
 2. The model:      .venv/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
-3. Run:            export MK_PYTHON=$PWD/.venv/bin/python   # the venv's Python, for the lines below
-                   scripts/serve.sh                     # http://127.0.0.1:8080, 120k context
+3. Run:            scripts/serve.sh                     # http://127.0.0.1:8080, 120k context
                    scripts/serve.sh 8080 64000          # port, context
                    scripts/serve.sh 8080 262144         # the full 262k context (preset F above 176k)
                    MK_MODEL=/path/to/model.gguf scripts/serve.sh
