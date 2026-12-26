@@ -6222,12 +6222,12 @@ __device__ __forceinline__ int mdry_neg() {
     asm volatile("mov.b32 %0, %0;" : "+r"(v));
     return v;
 }
-// the passes of this launch run mtp_attn (not a lane's inside a batched launch)
-__device__ __forceinline__ bool mtp_one_row() { return cW.mtp1 && s_mtp[MS_LI] < 0; }
+// the passes of this launch run mtp_attn (not a lane's inside a batched launch, nor at a short context: its pipeline fills
+// slower than the few tiles there take one after the other)
+__device__ __forceinline__ bool mtp_one_row() { return cW.mtp1 && s_mtp[MS_LI] < 0 && s_mtp[MS_P] + 1 >= cW.dl_from; }
 // the first tile that its draft steps read whatever it weighed, tiles before it only when they are on the list; 0: no list
 __device__ __forceinline__ int mtp_list_t0() {
-    const int lc = s_mtp[MS_P] + 1;
-    return mtp_one_row() && cW.dl_n && lc >= cW.dl_from && s_mtp[MS_ND] > 1 ? (lc - MA_NEW) / ATP : 0;
+    return mtp_one_row() && cW.dl_n && s_mtp[MS_ND] > 1 ? (s_mtp[MS_P] + 1 - MA_NEW) / ATP : 0;
 }
 template <class P>
 __device__ __forceinline__ P * mdry_null() {
@@ -6291,11 +6291,10 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
     if (one) {
         // a draft pass reads the list's tiles when there is one, the pass before the first draft step weighs them all
         const int pos = s_mtp[MS_POS0] + R - 1, t0 = mtp_list_t0(), np = draft_row && t0 ? cW.dl_n : 0;
-        mtp_attn_pf(pos, np, np ? t0 : 0);
+        mtp_attn_pf(pos, np, np ? t0 : 0, cW.mtp1 == 1 ? 7 : 4);
         gsync(epoch, PH_MTP_ATTN_PROJ);
         const bool rec = t0 && !draft_row && s_mtp[MS_LG];
-        if (cB.kvrow[N_ATT_SLOTS - 1]) attn_core_row<1, true>(W, N_ATT_SLOTS - 1, pos, 0, RowDA{R, np, np ? t0 : 0, rec});
-        else mtp_attn(W, pos, R, np, np ? t0 : 0, rec);
+        mtp_attn_pass(W, pos, R, np, np ? t0 : 0, rec);
     } else {
         gsync(epoch, PH_MTP_ATTN_PROJ);
         if constexpr (RB == R) attn_core<R>(W, 16, s_mtp[MS_POS0], sm);

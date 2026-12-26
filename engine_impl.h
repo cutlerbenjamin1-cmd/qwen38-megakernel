@@ -101,10 +101,11 @@ struct MKEngine::Impl {
         // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5). mix8: 8-row launches gain
         // from about 22k positions on (attn_core -2.5% at 38k, -5.8% at 97k), launches of up to 5 rows at no context
         int tune = TUNE_FDISC | TUNE_ADISC, mix8 = 24576, mix5 = INT_MAX;
-        // the draft head's passes run one row from the attention on, the same drafts (ModelW::mtp1). With it, dlist: past dlfrom
-        // positions the draft steps after a launch's first read this many blocks of 32 positions, those that weighed most in the
-        // first one, and the newest 1,024 positions (0: every position); 266 fill the attention's 80 items evenly
-        int mtp1 = 0, dlist = 0, dlfrom = 0;
+        // mtp1: in contexts of dlfrom positions and more the draft head's passes run one row from the attention on, the same drafts
+        // (ModelW::mtp1). With it, dlist: the draft steps after a launch's first read this many blocks of 32 positions, those that
+        // weighed most in the first one, and the newest 1,024 positions (0: every position); 266 fill the attention's 80 items
+        // evenly. Below about 11k positions the list costs more than it saves
+        int mtp1 = 0, dlist = 0, dlfrom = 12288;
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);

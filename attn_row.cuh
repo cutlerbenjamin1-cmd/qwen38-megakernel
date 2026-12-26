@@ -48,13 +48,16 @@ __device__ __forceinline__ void kvr_cp_meta(int lane, const __half * s, unsigned
     cp_async16(d + lane * ld, s + (size_t) (row + lane) * (HD / 32));
 }
 
-// The draft head's form (DA, T 1; mtp_attn.cuh has what it is for): the query row at position n, the K / V rows of positions
+// The draft head's forms (T 1; mtp_attn.cuh has what they are for; DA 1: everything, np and t0 are 0; 2: a list, one row to store and
+// nothing to record): the query row at position n, the K / V rows of positions
 // n - r, r < R, stored from rows r of kbuf / vbuf; the np tiles of Bufs::da_ls, then those from tile t0 on; rec: the log of every
 // tile's softmax sum to Bufs::da_rec
 struct RowDA { int R, np, t0; bool rec; };
-template <int T, bool DA = false>
+template <int T, int DA = 0>
 __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, int b0, RowDA da = {1, 0, 0, false}) { // b0: att_rank
     static_assert(!DA || T == 1, "one query row");
+    if constexpr (DA == 1) da.np = da.t0 = 0;
+    if constexpr (DA == 2) da.R = 1, da.rec = false;
     uint8_t * const sm = smem;
     constexpr int R = 6 * T, RP = kvr_rp(T);
     constexpr int MT = (R + 15) / 16, MTA = MT > 2 ? MT : 2; // 16-row MMA tiles of query rows
@@ -73,7 +76,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
     uint8_t * const kring = vmr + KVR_NVM * TP * 16;                     // [NSK] stages
     uint8_t * const vring = kring + NSK * AQ_STG;                        // [NSV] stages
     int * const sT = reinterpret_cast<int *>(vring + NSV * AQ_STG);      // DA with a list: the positions of the chunk's tiles
-    static_assert(!DA || kvr_smem(T) + MA_CHUNK * 4 <= SM_TOTAL, "attn_core_row shared memory");
+    static_assert(DA != 2 || kvr_smem(T) + MA_CHUNK * 4 <= SM_TOTAL, "attn_core_row shared memory");
     const int wsr = kv_ws(L_ctx), wsm = kv_wsm(wsr);
     const int kbm = cB.kvb[0][slot], vbm = cB.kvb[1][slot];
 

@@ -78,8 +78,7 @@ __global__ void __launch_bounds__(NT, 1) k_new(int pos, int R, int np, int t0, i
     if (threadIdx.x == 0) { s_args[0] = pos; s_args[1] = R; s_args[2] = np; s_args[3] = t0; s_args[4] = rec; }
     __syncthreads();
     for (int rep = 0; rep < reps; rep++) {
-        if (cB.kvrow[MA_SLOT]) attn_core_row<1, true>(W, MA_SLOT, s_args[0], 0, RowDA{s_args[1], s_args[2], s_args[3], s_args[4] != 0});
-        else mtp_attn(W, s_args[0], s_args[1], s_args[2], s_args[3], s_args[4]);
+        mtp_attn_pass(W, s_args[0], s_args[1], s_args[2], s_args[3], s_args[4]);
         __syncthreads();
     }
 }

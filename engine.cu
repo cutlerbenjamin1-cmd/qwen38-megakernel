@@ -1185,7 +1185,7 @@ void MKEngine::Impl::set_tune(const Policy & p) {
     // mtp_attn reads the quantized cache with fp16 queries, whole or by its list; the score table holds MA_TILES tiles, and a
     // list needs its tiles in front of the newest MA_NEW positions
     const int mtp1 = p.mtp1 && hb.kvq8 && !hb.att_i8 && hb.mtp_win <= 0 && !MK_KV_EMU;
-    const int dl_n = mtp1 && hb.ctx <= MA_TILES * ATP ? p.dlist : 0, dl_from = std::max(p.dlfrom, dl_n * ATP + MA_NEW);
+    const int dl_n = mtp1 && hb.ctx <= MA_TILES * ATP ? p.dlist : 0, dl_from = std::max(p.dlfrom, dl_n ? dl_n * ATP + MA_NEW : 0);
     // (MK_ATT_I8's int8 queries give other bits than the low-bit layers' attention: there the default is off)
     const int mix8 = hb.att_i8 && p.mix8 == Policy{}.mix8 ? INT_MAX : p.mix8;
     if (hb.att_i8 && (mix8 != INT_MAX || p.mix5 != INT_MAX))
@@ -1257,7 +1257,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 3");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
-        else if (k == "mtp1") pol.mtp1 = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "mtp1") pol.mtp1 = pol_int(k, v, 0, 2, "0, 1 or 2");
         else if (k == "dlist") pol.dlist = pol_int(k, v, 0, MA_PICK, "an integer from 0 to 606");
         else if (k == "dlfrom") pol.dlfrom = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else throw std::runtime_error("policy: unknown key " + k);

@@ -3,7 +3,7 @@
 // One row, because every pass of the draft head needs one row's output: a draft step has one, and of a cycle's catch-up rows
 // only the last one's output is read, the others are there for their K / V (mtp_pass<R, 1>).
 // - Full scan: attn_core_q8_t<1>'s partition and per-row arithmetic, bit for bit (bench/mtp_attn_bench check).
-// Two kernels: mtp_attn for the q8 / q4 .. q7 formats, attn_core_row<1, true> (attn_row.cuh) for a slot in the row format.
+// Two kernels: mtp_attn for the q8 / q4 .. q7 formats, attn_core_row<1, 1 | 2> (attn_row.cuh) for a slot in the row format.
 // - List: the tiles (ATP positions each) named by Bufs::da_ls and every tile from MA_NEW positions back on. The first draft pass
 //   of a launch reads everything and records what each tile weighed, the later ones read the tiles that weighed most: the draft
 //   head looks far back (a plain window of 4,096 positions loses 3.7% of the accepted tokens), but where it looks hardly
@@ -68,7 +68,12 @@ __device__ __forceinline__ int ma_frag_row(int lane, int ld) { return (lane & 7)
 // expands the low-bit K(j + 1) and V(j - 1) to bytes (warps 4-11 and 13-15, V's last 8 rows 4-11: the softmax warp sets the
 // pace when it expands rows too) and issues the copies of K(j + 4) and V(j + 2) (warps 12-15) into the stages that K(j - 1) and V(j - 3) left at the last barrier. So a copy has two intervals to land (three
 // on an all-q8 slot, which has nothing to expand): with one row the products are short and the copies' latency sets the pace.
+// LS: the pass has a list (a draft step: one row to store, nothing to record); without it np and t0 are 0. An instance each: the
+// scan of everything keeps no list in its registers
+template <bool LS>
 __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, int t0, bool rec) {
+    if constexpr (LS) R = 1, rec = false;
+    else np = t0 = 0;
     uint8_t * const sm = smem;
     constexpr int TP = ATP, LDH = MA_LDH, LDP = MA_LDP, LDS = AQ_LDS, NS = MA_NS;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, tig = lane & 3;
@@ -331,14 +336,23 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
     }
 }
 
+__device__ __forceinline__ void mtp_attn_pass(const LayerW & W, int pos, int R, int np, int t0, bool rec) {
+    if (cB.kvrow[MA_SLOT]) {
+        const RowDA da{R, np, t0, rec};
+        np ? attn_core_row<1, 2>(W, MA_SLOT, pos, 0, da) : attn_core_row<1, 1>(W, MA_SLOT, pos, 0, da);
+    } else {
+        np ? mtp_attn<true>(W, pos, R, np, t0, rec) : mtp_attn<false>(W, pos, R, np, t0, rec);
+    }
+}
+
 // the tiles a block's first intervals wait for (K 0 .. 3, V 0 .. 2), to L2 from the end of the phase before mtp_attn
-__device__ __noinline__ void mtp_attn_pf(int pos, int np, int t0) {
+__device__ __noinline__ void mtp_attn_pf(int pos, int np, int t0, int sides) {
     constexpr int LN = 8 * 8 + ATP * (HD / 32) * 2 / 128; // 128-byte lines of a q8 tile side and its scales
     const int tid = threadIdx.x, s = tid / LN, i = tid - s * LN, t = s >> 1, w = s & 1;
     const int lc = pos + 1, nt = ma_tiles(np, t0, lc), item = blockIdx.x;
     int nch, cs;
     attn_dims(nt * ATP, nch, cs);
-    if (item >= NKV * nch || s >= 7) return;
+    if (item >= NKV * nch || s >= sides) return;
     const int g = item / nch, idx = (item - g * nch) * (cs / ATP) + t;
     if (t >= cs / ATP || idx >= nt) return;
     const int p0 = (idx < np ? __ldcg(cB.da_ls + idx) : t0 + idx - np) * ATP;

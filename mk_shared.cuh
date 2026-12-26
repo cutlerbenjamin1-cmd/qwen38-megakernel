@@ -376,9 +376,10 @@ struct ModelW {
     int tune;   // TUNE_* bits: forms of a phase with the same bits, switched at run time (policy tune=)
     int mix8, mix5; // all-q8 slots at contexts past this many positions run the low-bit slots' decode attention (the same
                     // partials): 8-row passes, launches of 5 rows or fewer (policy mix8=, mix5=; INT_MAX: never)
-    int mtp1;          // 1: the draft head's passes run one row from the attention on (mtp_attn; the same drafts)
-    int dl_n, dl_from; // with it, at contexts of dl_from positions and more: draft steps after a launch's first read the dl_n
-                       // tiles that weighed most in the first and the newest MA_NEW positions (0: every position)
+    int mtp1;          // 1: at contexts of dl_from positions and more the draft head's passes run one row from the attention on
+                       // (mtp_attn; the same drafts)
+    int dl_n, dl_from; // with it: draft steps after a launch's first read the dl_n tiles that weighed most in the first and the
+                       // newest MA_NEW positions (0: every position)
 };
 // ModelW::tune
 enum {

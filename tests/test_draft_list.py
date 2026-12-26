@@ -54,7 +54,7 @@ static ModelW cW;
 static int ups;
 namespace mkl { static int set_cW(const void * s, size_t n, size_t o) { return ups++, memcpy((char *) &cW + o, s, n), 0; } }
 struct MKEngine { struct Impl {
-    struct Policy { int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX, mtp1 = 0, dlist = 0, dlfrom = 0; };
+    struct Policy { int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX, mtp1 = 0, dlist = 0, dlfrom = 12288; };
     ModelW hw{};
     Bufs hb{1, 0, 0, 0};
     void set_tune(const Policy & p);
@@ -122,6 +122,7 @@ class DraftList(unittest.TestCase):
     def test_what_switches_the_one_row_passes_and_the_list_off(self):
         self.assertEqual(self.set()[:3], (1, 266, 266 * 32 + 1024))
         self.assertEqual(self.set(dlfrom=20000)[:3], (1, 266, 20000))
+        self.assertEqual(self.set(dlist=0, dlfrom=5000)[:3], (1, 0, 5000))
         self.assertEqual(self.set(mtp1=0)[:2], (0, 0))
         for off in ({"kvq8": 0}, {"att_i8": 1}, {"win": 4096}):
             self.assertEqual(self.set(**off)[:2], (0, 0), off)
