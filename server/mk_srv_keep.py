@@ -693,7 +693,7 @@ class KeepMixin:
         if sync:
             log(f"warning: {folder} is in a {sync} folder: the saved conversations (their token ids, gigabytes) are uploaded")
         have = [f"{len(c.saved.ids):,}" for c in k.convs.values()]
-        log(f"saved conversations: {f'{len(have)} to go on with ({chr(44).join(have)} tok)' if have else 'none yet'}, "
+        log(f"saved conversations: {f'{len(have)} to go on with (tokens: {chr(32).join(have)})' if have else 'none yet'}, "
             f"{mib(k.total())} in {folder}; saved after {k.idle_s:g} s without a request, at most {args.keep_mib:,} MiB")
         self.keep = k
         k.start()

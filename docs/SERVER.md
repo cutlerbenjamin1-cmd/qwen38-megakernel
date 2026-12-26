@@ -426,7 +426,7 @@ was stopped would have resumed it, reads only what comes after it, and with exac
 - **With `--agents`** the option is ignored: the slots' conversations are not saved.
 
 ```text
-saved conversations: 1 to go on with (101,312 tok), 2,601 MiB in /home/me/.cache/qwen38-megakernel/conversations; saved after 60 s without a request, at most 32,768 MiB
+saved conversations: 1 to go on with (tokens: 101,312), 2,601 MiB in /home/me/.cache/qwen38-megakernel/conversations; saved after 60 s without a request, at most 32,768 MiB
 ```
 
 ### What the console shows
