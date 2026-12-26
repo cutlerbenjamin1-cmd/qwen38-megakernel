@@ -459,7 +459,7 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `newest` | `1` | the draft vocabulary of a conversation with more than 4,095 words outside the 33,280 fixed ones: `1` the ones used last, `0` the first ones (from the next prompt on) |
 | `feed` | `8` | sampled replies: how many of the main model's best words in each verified row join the draft vocabulary for the rest of the reply (0-32; `0`: only the conversation's own words). A seeded reply differs between two values, its distribution does not |
 | `tune` | `3` | forms of the kernel's phases with the same bits, a sum: `1` and `2`: the FFN's (from 5 rows on) and the attention's partial sums are discarded from the L2 cache once they are summed, not written back to memory (together 0.5 to 0.6% off a cycle's main pass on an RTX 3090) |
-| `mix8`, `mix5` | off | experiment, the same bits: past position N the 8-bit K / V layers run the low-bit layers' decode attention, in 8-row launches (`mix8`) and in launches of up to 5 rows (`mix5`) |
+| `mix8`, `mix5` | `24576`, off | the same bits: past position N the 8-bit K / V layers run the low-bit layers' decode attention, in 8-row launches (`mix8`: 2.5% faster attention at 38k tokens, 5.8% at 97k, slower below about 22k) and in launches of up to 5 rows (`mix5`: slower up to 38k, even at 97k). A `-DMK_ATT_I8=1` build that runs with `MK_ATT_I8` has both off and refuses them |
 
 No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; the deepest draft is still dropped below
 `droplast`, 0.4), the A/B baseline for the defaults.

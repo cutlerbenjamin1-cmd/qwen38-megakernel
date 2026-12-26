@@ -3969,19 +3969,13 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
         reinterpret_cast<int *>(sm + SM_ATTN_W48)[16 * (threadIdx.x >> 5) + l] =
             l == 0 ? n : l == 1 ? ws : l == 2 ? CS : l == 3 ? L_ctx : l == 4 ? nch : l == 5 ? (nw < 0 ? n : nw) : att_rank(b0);
     }
-#if !MK_DEV
     if ((threadIdx.x & 31) == 8) reinterpret_cast<const float **>(sm + SM_ATTN_W48)[8 * (threadIdx.x >> 5) + 4] = cB.qbuf;
-#endif
     __syncwarp();
     auto w48s = [&](int i) -> int { return reinterpret_cast<volatile const int *>(sm + SM_ATTN_W48)[16 * (tid_x() >> 5) + i]; };
     // the q buffer from the scalar block: cB is cBs[s_view], so cB.qbuf at the item start is an LDS (queued behind the
-    // q-norm / RoPE loads) -> LDC -> the q rows' address chain. With one view it is a constant operand
+    // q-norm / RoPE loads) -> LDC -> the q rows' address chain
     auto w48qb = [&]() -> const float * {
-#if MK_DEV
-        return cB.qbuf;
-#else
         return reinterpret_cast<const float * const volatile *>(sm + SM_ATTN_W48)[8 * (tid_x() >> 5) + 4];
-#endif
     };
     if (nw < 0 && slot < N_ATT_SLOTS - 1 && L_ctx <= MK_ATT_PF_CTX) { // a block without items: resid_o's prefetch (deep
                                                                          // pass: its first call only)

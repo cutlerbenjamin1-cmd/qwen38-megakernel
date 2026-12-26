@@ -1415,6 +1415,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                                 "bit-identical to fp16 Q)\n", ai8);
             else if (ai8)
                 fprintf(stderr, "[mk] MK_ATT_I8=%d ignored (%s)\n", ai8, q8 ? "values: 1, 2" : "fp16 KV cache");
+            set_tune(pol); // (the defaults went up with cW: mix8's is off beside it)
 #else
             if (ai8) fprintf(stderr, "[mk] MK_ATT_I8=%d ignored: int8 attention is not in this build (-DMK_ATT_I8=1: make MKFLAGS=..., build.ps1 -MkFlags ...)\n", ai8);
 #endif

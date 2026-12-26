@@ -370,6 +370,24 @@ Power and energy (`nvidia-smi` once a second, whole card, the desktop's idle dra
 - **Conditions:** fans at 98-99%; GPU 26-39 C through the capped passes, 34-70 C for llama.cpp; the desktop held about
   520 MiB of the card.
 
+### At the full memory clock
+
+For CUDA programs the driver holds an RTX 3090's memory one step below its full clock (power state P2 instead of P0:
+9,851 instead of 10,101 MHz on this card). Every other number on this page was measured that way. On native Windows a
+driver setting lifts it: "CUDA - Force P2 State" (0x50166C5E) set to off in the base profile, for instance with NVIDIA
+Profile Inspector, for every CUDA program started afterwards. Under WSL2 the clock stayed at 9,851 MHz with it.
+
+| greedy decode, native Windows, 2026-12-25 | 9,851 MHz | 10,101 MHz | |
+|---|---|---|---|
+| short prompt, q8_0, 4 drafts | 23.10 ms per cycle | 22.59 | -2.2% |
+| the same, 7 drafts | 25.22 ms | 24.68 | -2.1% |
+| 97k context, preset F, 4 drafts | 32.99 ms | 32.85 | -0.4% |
+| the same, 7 drafts | 37.58 ms | 36.98 | -1.6% |
+
+- **How:** two runs per cell, in the order full, lower, lower, full clock.
+- **Output:** `scripts/exactness.py` passed 91 of 91 checks in 65 minutes at 10,101 MHz, with the greedy results of a run
+  at the lower clock. Another card's memory may not take its full clock under this load: run the script on it.
+
 ## Parallel agents
 
 `--agents N` serves up to four requests at once, each in a parallel slot of the engine with its own context; every slot
@@ -789,10 +807,14 @@ repository, six short ones and four questions behind 4k to 38k tokens of code, a
 
 | path | what the number is | short prompts | behind 4k to 38k tokens |
 |---|---|---|---|
-| `decode:q8` | what decoding a reply costs: its 8-bit activations, nothing else | TBD | TBD |
-| `decode:D`, `decode:F` | the same on the preset's cache, so the difference to `decode:q8` is the price of its low-bit rows | TBD | TBD |
-| `prefill:D`, `prefill:F` | the low-bit rows alone, as a prompt reads them | TBD | TBD |
+| `decode:q8` | what decoding a reply costs: its 8-bit activations, nothing else | 0.00025 (0.00020 to 0.00031) | 0.00018 (0.00014 to 0.00022) |
+| `decode:D` | the same on the preset's cache, so the difference to `decode:q8` is the price of its low-bit rows | 0.00025 (0.00020 to 0.00031) | 0.00032 (0.00025 to 0.00040) |
+| `decode:F` | as `decode:D` | 0.00024 (0.00020 to 0.00030) | 0.00034 (0.00027 to 0.00041) |
+| `prefill:D` | the low-bit rows alone, as a prompt reads them | 0 | 0.00018 (0.00014 to 0.00023) |
+| `prefill:F` | as `prefill:D` | 0.00003 (0.00002 to 0.00003) | 0.00021 (0.00016 to 0.00026) |
 
+- **UD-Q4_K_XL (v3.1), 2026-12-25,** 2,207 reply tokens on the short prompts and 1,536 behind the long ones. The most
+  likely token is the reference's in 99.3% of the rows for the decode paths and 99.9% for the prefill paths.
 - **Mean KL in nats, lower is better,** each with a 95% interval from blocks of 32 rows. On the short prompts every
   position is inside the presets' 8-bit window: D reads q8_0's number there, F another one at the same distance (its
   8-bit rows are rotated too). One undecided token can carry a tenth of a nat, so the intervals say more than the means.
