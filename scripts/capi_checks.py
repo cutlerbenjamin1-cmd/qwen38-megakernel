@@ -1949,6 +1949,9 @@ def case_block_rule(L):
         for w in wrong[:3]:
             note(f"position {w[0]}: {w[1]}")
     begin(b"blk=1", 9)
+    info = (ctypes.c_int * 37)()
+    ok &= check(L.mk_last_cycle(h, info, None, None, None) == 0 and info[0] == 0 and info[2] >= 4 and info[3] == prompt[1] and info[4] == 2,
+                "after a prefill: no verified rows, the first drafts drawn for the block rule", L)
     wrong, drawn = [], set()
     for i in range(24):
         c, w, _ = sc.play(L, h, tap, 9, sc.sampler(1.0, 20, 0.95, 0.0), 2)
