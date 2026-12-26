@@ -368,7 +368,7 @@ Read by the server only (there is no option for them):
 | `MK_MAX_CONNECTIONS` | `256` | open connections; a connection past it gets a 503 |
 | `MK_MAX_IMAGES` | `32` | images per request; more get a 400. A request holds every image it uses in host memory until it ends, past `--image-cache-mb` if need be: an encoded image's rows take 20 KB a token (80 MB at 4,096 tokens: 2.6 GB for 32 such images, 5.3 GB for 66) |
 | `MK_MAX_VIDEO_FRAMES` | `256` | video frames per request, all of its videos (128 s at 2 fps) |
-| `MK_STEP_AHEAD` | `1` | step ahead: the engine launches a reply's next decode cycle before it hands over the last one's tokens, so the GPU does not wait while the server decodes, parses and sends them (0.25 to 0.5 ms a cycle). Not with `--agents`, nor for side requests. `0`: a cycle starts when the server asks for it. Same tokens, drafts and events either way |
+| `MK_STEP_AHEAD` | `1` | step ahead: the engine launches a reply's next decode cycle before it hands over the last one's tokens, so the GPU does not wait while the server decodes, parses and sends them (about 0.13 ms a cycle). Not with `--agents`, nor for side requests. `0`: a cycle starts when the server asks for it. Same tokens, drafts and events either way |
 | `MK_SLOW_PCT` | `10` | the console warns when two long replies in a row took this many percent more time per engine cycle than an RTX 3090 needs at their context ([watching the card](SERVER.md#watching-the-card)); `0`: never. A card you run at a low power limit may need a higher number |
 | `MK_PF_MIX` | `256` | `--agents`: rows of a waiting prompt fed right before each decode cycle of the decoding slots (`mk_slot_prefill`, then `mk_slots_step`: separate launches), so they keep decoding while a long prompt is read; `0`: `MK_PF_CHUNK` tokens between the cycles. With `MK_EXACT` (the `--agents` default) a chunk before the prompt's last ends on the 32-token scan grid (up to 31 tokens off this budget), a last chunk of 32 tokens or fewer joins the one before (so the prompt keeps its checkpoint), and the chunking changes no reply |
 | `MK_PF_CHUNK` | `512` | `--agents` with `MK_PF_MIX=0`: prompt tokens fed between two decode cycles (`0`: the whole prompt, the other slots wait); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX` |
@@ -580,7 +580,7 @@ and experiment flags below and the opt-in deep-pass build's `MK_MAXD=16`. A runn
 The engine always runs wide verify (the verify pass on int8 tensor cores, up to 7 drafts; up to 15 with `MK_MAXD=16`),
 every main-layer Q6_K matrix fragment-ordered on the tensor-core path (ms per cycle -1.5% at 101.6k and -2.6% at 38k
 on q8_0), the split DeltaNet barrier, the per-chunk ffn_down waits and the host egress ([ENGINE.md](ENGINE.md)). ptxas
-needs about 21 GiB of RAM for it on Linux / WSL2 ([BUILDING.md](BUILDING.md#requirements)).
+needs about 27 GiB of RAM for it on Linux / WSL2 ([BUILDING.md](BUILDING.md#requirements)).
 
 Wide verify measured against a dp4a verify pass of at most 4 drafts (another summation order, not in the source):
 [BENCHMARKS.md](BENCHMARKS.md#wide-verify-2026-10-13).

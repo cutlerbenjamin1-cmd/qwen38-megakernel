@@ -499,8 +499,8 @@ is llama.cpp b12845 with the same command and client on 2026-11-29, another sess
 `MK_KV` stores K and V below 8 bits, and `MK_KV_WIN=2048` keeps the most recent 2,561 to 3,200 positions in an 8-bit
 ring next to the low-bit cache (the presets C, D, D', E and F and their syntax:
 [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets)). While a whole sequence fits in the window, every attention read
-comes from the 8-bit ring, so preset D's output is q8_0's: its short-prompt accuracy report is byte-identical to
-q8_0's. Preset F stores K rotated, which changes the ring's rows too.
+comes from the 8-bit ring: the same K and V rows as with `--kv q8`, but D and F round the attention weights to 8 bits and q8
+to 16, so their outputs are close and not identical.
 
 Accuracy against llama.cpp (the reference in [against llama.cpp](#against-llamacpp)), top-token agreement / mean KL in
 nats. The fp16 cache, more precise than q8_0, marks the floor of the measurement:
@@ -814,7 +814,7 @@ more in [100k and 160k context](#100k-and-160k-context)).
 
 ### Against the engine's own exact path
 
-**The table below was measured before the row format, against prefill on q8_0 rows.** Since then `scripts/kl_exact.py` takes
+**The table below was measured before the row format, against prefill on q8_0 rows.** `scripts/kl_exact.py` takes
 prefill on the fp16 cache as its reference: one on 8-bit rows favours whatever reads the same rounded rows, so it read
 the row format's `decode:q8` as 0.00007 worse (0.00025 against 0.00018 behind the long prompts) where fp16 finds no
 difference. Against fp16, q8_0 to the row format (2026-12-26): `decode:q8` 0.00022 to 0.00021 on the short prompts and
@@ -822,9 +822,9 @@ difference. Against fp16, q8_0 to the row format (2026-12-26): `decode:q8` 0.000
 
 The comparison with llama.cpp adds up the rounding of two engines: llama.cpp too rounds the activations of its matrix
 products to 8 bits, as this engine's decode does, so its distributions are not exact ones, and an engine that gets
-closer to exact arithmetic can move away from it. The closest to exact here is the batched prefill path on the q8_0
-cache, which keeps the activations in fp16. Against the Transformers implementation on the same weights it reads 0.00003
-to 0.00005 nats (2026-12-25, 1,000 to 2,000 tokens). `scripts/kl_exact.py` takes that path as the reference and scores
+closer to exact arithmetic can move away from it. The closest to exact here is the batched prefill path, which
+keeps the activations in fp16, on the fp16 cache. Against the Transformers implementation on the same weights it reads 0.00003
+to 0.00006 nats (2026-12-25, 317 positions). `scripts/kl_exact.py` takes that path as the reference and scores
 the others on replies: the engine writes a sampled reply (temperature 1.0, top_p 0.95, top_k 20) to ten prompts of this
 repository, six short ones and four questions behind 4k to 38k tokens of code, and only the replies' tokens count.
 
