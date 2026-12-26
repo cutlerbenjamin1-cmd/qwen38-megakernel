@@ -739,6 +739,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (MK_DEV)
         fprintf(stderr, "[mk] developer build%s: one model file's weight types, no parallel slots\n",
                 MK_DEV_BITS ? " for bits only (its speed means nothing)" : "");
+    if (MK_SOLO_MOD && !solo) fprintf(stderr, "[mk] MK_SOLO=0: every decode launch runs the parallel slots' kernel\n");
     if (file.strs["general.architecture"] != "qwen35") throw std::runtime_error("expected qwen35 architecture");
     // block_count NLA: the 64 layers + the MTP layer; NL: a conversion without the MTP layer
     if ((file.ints["qwen35.block_count"] != NLA && file.ints["qwen35.block_count"] != NL) || file.ints["qwen35.embedding_length"] != D)

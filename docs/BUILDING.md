@@ -331,7 +331,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   AddressSanitizer and UBSan (CPU only, Linux; the CI runs it as the `gguf-fuzz` job).
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
   `python scripts\exactness.py -m <gguf>`) checks the README's [exact output](../README.md#exact-output) claims on the
-  GPU: greedy ids identical at 0, 4 and 7 drafts and without the MTP
+  GPU: greedy ids identical at 0, 4 and 7 drafts, on the parallel slots' decode kernel
+  (`MK_SOLO=0`, with the same draft counts) and without the MTP
   layer, over up to 2,048 tokens at no drafts and 7, and under thirteen draft policies (the defaults, with `MK_POLICY`
   empty whatever the caller set, and twelve `MK_POLICY` settings); the exact-reuse state digest and ids
   independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a window of 8-bit
