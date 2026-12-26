@@ -97,10 +97,10 @@ struct MKEngine::Impl {
         // an earlier one, so chains pay longer than g7 lets them run, and two row counts are enough: 4 drafts always (5 rows),
         // and all n_draft (the 8-row pass) when the chain's confidence after draft 4 is bstop or more (-1: bstop_at, the
         // deeper the context the more a wide pass costs). A parallel slot keeps the per-token rule and its numbers
-        int blk = 0;
+        int blk = 1;
         float bstop = -1.f;
         static float bstop_at(int pos) { return std::min(0.1f + 1.5e-6f * (float) pos, 0.45f); }
-        int reuse = 0; // with blk: the rows behind a rejection help the next drafts (Launch::reuse)
+        int reuse = 1; // with blk: the rows behind a rejection help the next drafts (Launch::reuse)
         // lookup (copy) drafts (step_live, cp_plan): copy 1 proposes the tokens that followed the newest earlier occurrence
         // of the sequence's last cmin tokens (a lookup cycle accepting fewer than cmiss of them doubles that length, up to
         // cmax; one accepting all steps it back down); ctail: the MTP drafts kept at the tail of a lookup cycle whose
