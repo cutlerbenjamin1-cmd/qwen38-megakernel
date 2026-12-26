@@ -42,6 +42,11 @@ barrier; the host only reads back the accepted tokens. Prompts go through batche
   MTP head's own top-1 probabilities falls below a threshold (0.25-0.4, by draft index; at depth > 5 the deeper drafts
   have their own gates). With sampling, the drafts are sampled too. `MK_POLICY` overrides the defaults (a
   `key=value,...` list, documented at `MKEngine::set_policy`; the keys: [CONFIGURATION.md](CONFIGURATION.md)).
+- **Draft steps read the context that matters** (`mtp_attn.cuh`): from 12,288 positions on, the first draft pass of a cycle
+  reads the whole context and records how much of each head's attention falls on every block of 32 positions. The later
+  steps read the 266 blocks that weighed most and the newest 1,024 positions. A plain window loses 3% of the accepted
+  tokens, since the MTP head looks far back; the list loses none that a test could show, because where it looks hardly
+  changes within a cycle. Only drafts depend on it.
 - **Greedy output does not depend on the draft depth:** the attention split-K partition depends only on the context
   length, and the verify GEMMs compute every row the same way at any T. With sampling, the token distribution is the
   one of sampling without drafts.

@@ -50,8 +50,16 @@ __device__ __forceinline__ void kvr_cp_meta(int lane, const __half * s, unsigned
 }
 
 // FINE: the 8 / 8 slots' instance, P in 16 bits (pk_attn9r's note)
-template <int T, bool FINE>
-__device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, int b0) { // b0: att_rank
+// The draft head's forms (T 1; mtp_attn.cuh has what they are for; DA 1: everything, np and t0 are 0; 2: a list, one row to store and
+// nothing to record): the query row at position n, the K / V rows of positions
+// n - r, r < R, stored from rows r of kbuf / vbuf; the np tiles of Bufs::da_ls, then those from tile t0 on; rec: the log of every
+// tile's softmax sum to Bufs::da_rec
+struct RowDA { int R, np, t0; bool rec; };
+template <int T, bool FINE, int DA = 0>
+__device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, int b0, RowDA da = {1, 0, 0, false}) { // b0: att_rank
+    static_assert(!DA || T == 1, "one query row");
+    if constexpr (DA == 1) da.np = da.t0 = 0;
+    if constexpr (DA == 2) da.R = 1, da.rec = false;
     uint8_t * const sm = smem;
     constexpr int R = 6 * T, RP = kvr_rp(T);
     constexpr int MT = (R + 15) / 16, MTA = MT > 2 ? MT : 2; // 16-row MMA tiles of query rows
@@ -59,9 +67,10 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
     constexpr int TP = ATP, NSK = KVR_NSK, NSV = kvr_nsv(T), LDS = AQ_LDS;
     static_assert(R <= RP && TP == 32, "32-position tiles");
     const int L_ctx = n + T;
-    const int ws = mtp_ws(slot, n); // MK_MTP_WIN
+    const int ws = DA ? 0 : mtp_ws(slot, n); // MK_MTP_WIN
+    const int nt = DA ? da.np + (L_ctx + TP - 1) / TP - da.t0 : 0; // (ma_tiles)
     int nch, CS;
-    attn_dims_w(L_ctx, ws, nch, CS);
+    attn_dims_w(DA ? nt * TP : L_ctx, ws, nch, CS);
     int8_t * const sQ = reinterpret_cast<int8_t *>(sm);                 // [RP][KVR_LDQ]
     float * const sS = reinterpret_cast<float *>(sm + RP * KVR_LDQ);    // [2][RP][LDS]; pad columns: m (32), l (33)
     uint8_t * const sP = reinterpret_cast<uint8_t *>(sS + 2 * RP * LDS); // [2][RP][KVR_LDP]
@@ -69,6 +78,8 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
     uint8_t * const vmr = reinterpret_cast<uint8_t *>(sI + 3 * TP);      // [KVR_NVM][32][16]
     uint8_t * const kring = vmr + KVR_NVM * TP * 16;                     // [NSK] stages
     uint8_t * const vring = kring + NSK * AQ_STG;                        // [NSV] stages
+    int * const sT = reinterpret_cast<int *>(vring + NSV * AQ_STG);      // DA with a list: the positions of the chunk's tiles
+    static_assert(DA != 2 || kvr_smem(T, FINE) + MA_CHUNK * 4 <= SM_TOTAL, "attn_core_row shared memory");
     const int wsr = kv_ws(L_ctx), wsm = kv_wsm(wsr);
     const int kbm = cB.kvb[0][slot], vbm = cB.kvb[1][slot];
 
@@ -76,7 +87,16 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
         const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, tig = lane & 3, wi = warp & 3;
         const int g = item / nch, c = item % nch;
         int c0, c1;
+        int i0 = 0, tl = 0; // DA: the chunk's first tile in the order they are read; c0: tile t's position is c0 + 32 t off the list
+        if constexpr (DA) {
+            i0 = c * (CS / TP);
+            c0 = (da.t0 + i0 - da.np) * TP;
+            c1 = c0 + min(CS / TP, nt - i0) * TP;
+            if (da.np && tid < MA_CHUNK && i0 + tid < nt) tl = i0 + tid < da.np ? __ldcg(cB.da_ls + i0 + tid) * TP : c0 + tid * TP;
+        } else {
         attn_chunk(c, ws, CS, L_ctx, c0, c1);
+        }
+        auto tpos = [&](int t) { return DA && da.np ? sT[t] : c0 + t * TP; };
         // ---- item prologue: q rows -> sQ, this cycle's K / V rows -> cache, m / l. The q rows' loads first, then the q-norm and RoPE
         // ones (issued last, the q loads queue behind those)
         float qv[MT][8], qw[8];
@@ -154,10 +174,11 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                 }
             }
         }
-        const int pn0 = max(c0, n), np = min(c1, n + T) - pn0;
+        const int pn0 = max(c0, n), np = DA ? da.R : min(c1, n + T) - pn0;
         for (int j = NW - 1 - warp; j < 2 * np; j += NW) { // attn_core_t's K / V row jobs
             const bool vr = j >= np;
-            const int pp = pn0 + (vr ? j - np : j), t = pp - n;
+            const int t = DA ? (vr ? j - np : j) : pn0 + (vr ? j - np : j) - n, pp = DA ? n - t : n + t;
+            if (DA && (pp < c0 + max(0, da.np - i0) * TP || pp >= c1)) continue; // (another chunk's; new rows are never on the list)
             float v[8];
             if (!vr) {
                 load8(cB.kbuf + t * KVD + g * 256 + lane * 8, v);
@@ -179,14 +200,22 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
             sS[tid * LDS + 33] = 0.f;
         }
         __threadfence_block();
-        __syncthreads();
-
         // ---- the tiles of this chunk: jt < jtr_* from the main buffers (kbm / vbm bits), the others from the 8-bit rings
         const int ntl = (c1 - c0 + TP - 1) / TP;
-        const int jtr_k = kv_ring_tile(cB.kvrp[0][slot] != nullptr, wsr, c0, TP), jtr_v = kv_ring_tile(cB.kvrp[1][slot] != nullptr, wsr, c0, TP);
-        const unsigned rowb = (unsigned) g * (unsigned) cB.kvn + (unsigned) c0;
+        int jtr_k = kv_ring_tile(cB.kvrp[0][slot] != nullptr, wsr, c0, TP), jtr_v = kv_ring_tile(cB.kvrp[1][slot] != nullptr, wsr, c0, TP);
+        if constexpr (DA) {
+            if (da.np && tid < ntl) sT[tid] = tl;
+            const int old = __syncthreads_count(tid < ntl && tl < wsr);
+            if (da.np) {
+                if (jtr_k != 0x7fffffff) jtr_k = old;
+                if (jtr_v != 0x7fffffff) jtr_v = old;
+            }
+        } else {
+        __syncthreads();
+        }
+        const unsigned rowb = (unsigned) g * (unsigned) cB.kvn;
         auto rrow = [&](int t) { // (kv_tile_src's ring row)
-            int r0 = wsm + (c0 + t * TP - wsr);
+            int r0 = wsm + (tpos(t) - wsr);
             if (r0 >= cB.kvrc) r0 -= cB.kvrc;
             return (unsigned) g * cB.kvrc + r0;
         };
@@ -196,15 +225,15 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
             const int tv = jt + NSV - 3, tk = jt + NSK;
             if (tv >= 0 && tv < ntl) {
                 const bool rg = tv >= jtr_v;
-                kvr_cp_codes(wi, lane, rg ? cB.kvrp[1][slot] : cB.kvp[1][slot], rg ? rrow(tv) : rowb + tv * TP, rg ? HD : 32 * vbm, vring + (tv % NSV) * AQ_STG);
+                kvr_cp_codes(wi, lane, rg ? cB.kvrp[1][slot] : cB.kvp[1][slot], rg ? rrow(tv) : rowb + tpos(tv), rg ? HD : 32 * vbm, vring + (tv % NSV) * AQ_STG);
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
             if (tk < ntl) {
                 const bool rg = tk >= jtr_k, rv = tk >= jtr_v;
-                const unsigned rk = rg ? rrow(tk) : rowb + tk * TP;
+                const unsigned rk = rg ? rrow(tk) : rowb + tpos(tk);
                 kvr_cp_codes(wi, lane, rg ? cB.kvrp[0][slot] : cB.kvp[0][slot], rk, rg ? HD : 32 * kbm, kring + (tk % NSK) * AQ_STG);
                 if (wi == 0) kvr_cp_meta(lane, rg ? cB.kvrs[0][slot] : cB.kvs[0][slot], rk, kring + (tk % NSK) * AQ_STG + HD, KVQ_ROW);
-                if (wi == 1) kvr_cp_meta(lane, rv ? cB.kvrs[1][slot] : cB.kvs[1][slot], rv ? rrow(tk) : rowb + tk * TP, vmr + (tk % KVR_NVM) * TP * 16, 16);
+                if (wi == 1) kvr_cp_meta(lane, rv ? cB.kvrs[1][slot] : cB.kvs[1][slot], rv ? rrow(tk) : rowb + tpos(tk), vmr + (tk % KVR_NVM) * TP * 16, 16);
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
         };
@@ -233,7 +262,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                 issue(jt);
                 // ---- softmax of tile jt - 1. Lane l4 of a row's quad holds positions 8 k + 2 l4 + {0, 1} (k 0 .. 3), columns 8 l4 ..
                 if (jt >= 1 && jt <= ntl) {
-                    const int jp = jt - 1, b = jp & 1, tb = c0 + jp * TP, l4 = tig;
+                    const int jp = jt - 1, b = jp & 1, tb = tpos(jp), l4 = tig;
                     constexpr float pc = FINE ? 49152.f : 49152.5f; // P x 255 in the second byte of e x 255 + 1.5 x 2^15: rounded, or cut with 8 more bits below
                     const float4 * const ivp = reinterpret_cast<const float4 *>(sI + (jp % 3) * TP + 8 * l4);
                     const float4 iv0 = ivp[0], iv1 = ivp[1];
@@ -282,6 +311,8 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                             if (l4 == 0) {
                                 *reinterpret_cast<float2 *>(st) = make_float2(mn, __fmaf_rn(ml.y, al, __fmul_rn(ps, pm)));
                                 *reinterpret_cast<float2 *>(prow + 32) = make_float2(al, __fmul_rn(pm, 1.f / 255.f));
+                                if constexpr (DA)
+                                    if (da.rec) cB.da_rec[(size_t) (da.t0 + i0 + jp) * NH + g * 6 + r] = (mt + kvr_lg2(ps)) * (1.f / KVR_L2E);
                             }
                         }
                     }

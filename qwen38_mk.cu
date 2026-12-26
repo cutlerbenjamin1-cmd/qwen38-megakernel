@@ -2692,6 +2692,7 @@ __device__ __noinline__ void attn_proj(const LayerW & W, int slot, int n, uint8_
     pf_block(W.qn, HD * 4);
     pf_block(W.kn, HD * 4);
     pf_block(cB.rope + (size_t) n * 32, T * 32 * 8);
+    if (slot >= N_ATT_SLOTS) return; // (mtp_pass: mtp_attn_pf)
     int nch, CS;
     attn_dims(n + T, nch, CS);
     const size_t ctx = cB.kvq8 ? cB.kvn : cB.ctx;
@@ -4675,6 +4676,8 @@ __device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0) { // 
     }
 }
 
+#include "mtp_attn.cuh"
+
 // final RMS norm rows -> h (fp32) for the MTP head.
 template <int T>
 __device__ __noinline__ void write_h_rows(const float * x, const QBuf & q, const float * w, float * dst_base, int pos0, bool ring,
@@ -6477,6 +6480,13 @@ __device__ __forceinline__ int mdry_neg() {
     asm volatile("mov.b32 %0, %0;" : "+r"(v));
     return v;
 }
+// the passes of this launch run mtp_attn (not a lane's inside a batched launch, nor at a short context: its pipeline fills
+// slower than the few tiles there take one after the other)
+__device__ __forceinline__ bool mtp_one_row() { return cW.mtp1 && s_mtp[MS_LI] < 0 && s_mtp[MS_P] + 1 >= cW.dl_from; }
+// the first tile that its draft steps read whatever it weighed, tiles before it only when they are on the list; 0: no list
+__device__ __forceinline__ int mtp_list_t0() {
+    return mtp_one_row() && cW.dl_n && s_mtp[MS_ND] > 1 ? (s_mtp[MS_P] + 1 - MA_NEW) / ATP : 0;
+}
 template <class P>
 __device__ __forceinline__ P * mdry_null() {
     unsigned long long v = 0;
@@ -6499,8 +6509,11 @@ __device__ __forceinline__ void mdry_head() {
     else lm_head<1, false, false, true>(R - 1, true, smem, mdry_null<int>());
 #endif
 }
-template <int R>
+// RB = 1 < R (cW.mtp1): the catch-up rows run in reverse order, and from the attention on the pass has row 0 alone, the last
+// position: the only one whose output is read. The others end as K / V rows. The same drafts, and the code of a draft step.
+template <int R, int RB = R>
 __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int draft_idx, bool logits, unsigned & epoch) {
+    static_assert(RB == R || RB == 1, "mtp_pass: all rows or the last");
     uint8_t * const sm = smem;
     volatile Ctl * vc = cB.ctl;
     constexpr int M0_NB = MTP_M0_NB;
@@ -6518,11 +6531,15 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
     // M0: concat(enorm(embed(tok)), hnorm(h_prev)) -> qe (mtp_m0_block, M0_NB blocks per row)
     mtp_pf_m0eh();
     if (blockIdx.x < R * M0_NB) {
-        const int r = blockIdx.x / M0_NB, s = blockIdx.x - r * M0_NB;
-        const int pos = pos0 + r;
-        const int tok = draft_row ? dtok : vc->mtp_tok[row0 + r];
+        const int r = blockIdx.x / M0_NB, s = blockIdx.x - r * M0_NB, i = RB < R ? R - 1 - r : r;
+        const int pos = pos0 + i;
+        const int tok = draft_row ? dtok : vc->mtp_tok[row0 + i];
         const float * hsrc = draft_row ? cB.hm : (pos >= 1 ? cB.h_hist + (size_t) ((pos - 1) % H_RING) * D : nullptr);
         mtp_m0_block(r, s, tok, hsrc);
+    }
+    if (R == 1 && draft_idx == 1 && blockIdx.x == gridDim.x - 1) { // (a block without an M0 unit)
+        const int t0 = mtp_list_t0();
+        if (t0) mtp_pick(cW.dl_n, t0);
     }
     // (dry passes in the first 16 blocks to arrive where most blocks wait >= 4 us, here the 72 without an M0 unit; at
     // eh's and ffn_down's barriers only the 4 blocks with one row item instead of two arrive early)
@@ -6531,26 +6548,40 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
     resid_any<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
     mtp_pf_q(W);
     gsync_dry(PH_MTP_EH, 4, [&] { attn_proj<R>(W, mdry_neg(), 0, sm); });
-    attn_proj<R>(W, 16, s_mtp[MS_POS0], sm);
-    gsync(epoch, PH_MTP_ATTN_PROJ);
-    attn_core<R>(W, 16, s_mtp[MS_POS0], sm);
+    const bool one = RB == 1 && mtp_one_row();
+    attn_proj<R>(W, one ? N_ATT_SLOTS : N_ATT_SLOTS - 1, s_mtp[MS_POS0], sm);
+    if (one) {
+        // a draft pass reads the list's tiles when there is one, the pass before the first draft step weighs them all
+        const int pos = s_mtp[MS_POS0] + R - 1, t0 = mtp_list_t0(), np = draft_row && t0 ? cW.dl_n : 0;
+        mtp_attn_pf(pos, np, np ? t0 : 0);
+        gsync(epoch, PH_MTP_ATTN_PROJ);
+        const bool rec = t0 && !draft_row && s_mtp[MS_LG];
+        mtp_attn_pass(W, pos, R, np, np ? t0 : 0, rec);
+    } else {
+        gsync(epoch, PH_MTP_ATTN_PROJ);
+        if constexpr (RB == R) attn_core<R>(W, 16, s_mtp[MS_POS0], sm);
+    }
     mtp_pf_resid(W.o, 12); // (the blocks without attention items at once: through the attention and its combine)
     gsync(epoch, PH_MTP_ATTN_CORE);
-    {
+    if (one) {
+        const int pos = s_mtp[MS_POS0] + R - 1, t0 = mtp_list_t0(), np = draft_row && t0 ? cW.dl_n : 0;
+        attn_combine<1>(ma_tiles(np, np ? t0 : 0, pos + 1) * ATP - 1, 0, N_ATT_SLOTS - 1); // (mtp_attn's chunks)
+        if (t0 && !draft_row && s_mtp[MS_LG]) mtp_pick_score(pos, t0);
+    } else {
         const int p0 = s_mtp[MS_POS0];
         attn_combine<R>(p0, mtp_ws(N_ATT_SLOTS - 1, p0), N_ATT_SLOTS - 1);
     }
-    gsync_dry(PH_MTP_ATTN_COMB, 16, [&] { mdry_resid<R, 6>(W.o, cB.qo, true, W.post_norm); });
-    resid_any<R, 6>(W.o, cB.qo, cB.xm, true, W.post_norm, sm);
+    gsync_dry(PH_MTP_ATTN_COMB, 16, [&] { mdry_resid<RB, 6>(W.o, cB.qo, true, W.post_norm); });
+    resid_any<RB, 6>(W.o, cB.qo, cB.xm, true, W.post_norm, sm);
     mtp_pf_gu(W);
     gsync(epoch, PH_MTP_RESID_O);
-    ffn_gu<R>(W, sm);
+    ffn_gu<RB>(W, sm);
     mtp_pf_resid(W.fd, 12);
-    if constexpr (R * 32 * 17 <= SM_XU) // (R = 5's ffn_down fills K in halves: no dry pass)
-        gsync_dry(PH_MTP_FFN_GU, 16, [&] { mdry_resid<R, 17>(W.fd, cB.qa, true, cW.shnorm); });
+    if constexpr (RB * 32 * 17 <= SM_XU) // (RB = 5's ffn_down fills K in halves: no dry pass)
+        gsync_dry(PH_MTP_FFN_GU, 16, [&] { mdry_resid<RB, 17>(W.fd, cB.qa, true, cW.shnorm); });
     else
         gsync(epoch, PH_MTP_FFN_GU);
-    resid_any<R, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
+    resid_any<RB, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
     // (read before the barrier: without logits this barrier ends the pass, and the next pass's thread 0 rewrites MS_LG)
     const bool lgt = s_mtp[MS_LG];
     if (lgt && !cW.sk_draft) mtp_pf_head();
@@ -6559,13 +6590,13 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
         return;
     }
     if (cW.sk_draft) gsync(epoch, PH_MTP_FFN_DOWN);
-    else gsync_dry(PH_MTP_FFN_DOWN, 4, [&] { mdry_head<R>(); });
+    else gsync_dry(PH_MTP_FFN_DOWN, 4, [&] { mdry_head<RB>(); });
     // (it returns at once on every block but 0: the others skip the call into its cold entry)
     if (ctaid_x() == 0)
-        write_h_rows<R>(cB.xm, cB.qn, cW.shnorm, cB.hm, 0, false, sm);
+        write_h_rows<RB>(cB.xm, cB.qn, cW.shnorm, cB.hm, 0, false, sm);
     if (cW.sk_draft) { // the draft row turned for the sketch, on the blocks but 0
         sk_pf(cW.sd, SD_TILE, (cW.sk_draft + 15) / 16);
-        sd_rotate<1>(cB.qn, R - 1, 1);
+        sd_rotate<1>(cB.qn, RB - 1, 1);
         gsync(epoch, PH_MTP_ROT);
     }
     int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
@@ -6577,17 +6608,17 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
         float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
         const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]); // (the penalty as below)
         const bool pen = pres != 0.f || freq != 0.f;
-        lastb = cW.sk_draft ? sk_draft_head(R - 1, s_tok, tl, true, pen, pres, freq, k)
-                            : lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pen, pres, freq, k);
+        lastb = cW.sk_draft ? sk_draft_head(RB - 1, s_tok, tl, true, pen, pres, freq, k)
+                            : lm_head<1, true, false, true>(RB - 1, true, sm, s_tok, tl, pen, pres, freq, k);
 #else
         float2 * const tl = cB.dq + k * TOPK_MAX;
         // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context (the
         // launch's pres / freq: lane_launch keeps them)
         const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]);
         const bool pen = pres != 0.f || freq != 0.f;
-        lastb = cW.sk_draft ? sk_draft_head(R - 1, s_tok, tl, s_mtp[MS_SMP], pen, pres, freq, k)
-              : s_mtp[MS_SMP] ? lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pen, pres, freq, k)
-                              : lm_head<1, false, false, true>(R - 1, true, sm, s_tok, nullptr, pen, pres, freq, k);
+        lastb = cW.sk_draft ? sk_draft_head(RB - 1, s_tok, tl, s_mtp[MS_SMP], pen, pres, freq, k)
+              : s_mtp[MS_SMP] ? lm_head<1, true, false, true>(RB - 1, true, sm, s_tok, tl, pen, pres, freq, k)
+                              : lm_head<1, false, false, true>(RB - 1, true, sm, s_tok, nullptr, pen, pres, freq, k);
 #endif
     }
     if (lastb) {
@@ -6797,10 +6828,10 @@ __device__ __noinline__ void mtp_tail(const Launch & PL, int li, unsigned & epoc
         const bool want = s_mtp[MS_WANT] && done + R == s_mtp[MS_RT];
         switch (R) {
             case 1: mtp_pass<1>(done, 0, false, 0, want, epoch); break;
-            case 2: mtp_pass<2>(done, 0, false, 0, want, epoch); break;
-            case 3: mtp_pass<3>(done, 0, false, 0, want, epoch); break;
-            case 4: mtp_pass<4>(done, 0, false, 0, want, epoch); break;
-            case 5: mtp_pass<5>(done, 0, false, 0, want, epoch); break;
+            case 2: mtp_one_row() ? mtp_pass<2, 1>(done, 0, false, 0, want, epoch) : mtp_pass<2>(done, 0, false, 0, want, epoch); break;
+            case 3: mtp_one_row() ? mtp_pass<3, 1>(done, 0, false, 0, want, epoch) : mtp_pass<3>(done, 0, false, 0, want, epoch); break;
+            case 4: mtp_one_row() ? mtp_pass<4, 1>(done, 0, false, 0, want, epoch) : mtp_pass<4>(done, 0, false, 0, want, epoch); break;
+            case 5: mtp_one_row() ? mtp_pass<5, 1>(done, 0, false, 0, want, epoch) : mtp_pass<5>(done, 0, false, 0, want, epoch); break;
         }
         if (threadIdx.x == 0) s_mtp[MS_DONE] = s_mtp[MS_DONE] + min(5, s_mtp[MS_RT] - s_mtp[MS_DONE]);
         __syncthreads();

@@ -21,6 +21,7 @@ bench/wvgemm_bench
 bench/attn_bench
 bench/kvattn_bench
 bench/kvattn_tinv
+bench/mtp_attn_bench
 bench/wv_ref.cuh.tmp
 bench/*_tmp/
 # benchmark suite downloads (bench/suite/fetch.py)
