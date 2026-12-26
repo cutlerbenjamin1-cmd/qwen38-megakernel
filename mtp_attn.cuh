@@ -219,14 +219,6 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
                     *reinterpret_cast<float2 *>(sS + ((j & 1) * 8 + g8) * LDS + 8 * warp + 2 * tig) = make_float2(s0, s1);
                 }
             } else if (warp < 12) {
-                if (low && j + 1 < ntl) {
-                    const int kbx = kbt(j + 1);
-                    if (kbx != 8) kvx_tile<4>(kring + ((j + 1) % NS) * AQ_STG, kbx, 4 * (warp - 4));
-                }
-                if (low && j >= 1 && j - 1 < ntl) {
-                    const int vbx = vbt(j - 1);
-                    if (vbx != 8) kvx_tile<1>(vring + ((j - 1) % NS) * AQ_STG, vbx, 24 + warp - 4);
-                }
                 // ---- O = O * alpha + P(j - 2) V(j - 2): B = dims 32 wn + 4 g8 + jj of n8 tile jj
                 if (j >= 2) {
                     const int wn = warp - 4, jp = j - 2, b = jp & 1;
@@ -263,6 +255,14 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
 #pragma unroll
                         for (int jj = 0; jj < 4; jj++) ma_mma(acc[jj][0], acc[jj][1], a0, a2, bf[0][jj], bf[1][jj]);
                     }
+                }
+                if (low && j + 1 < ntl) {
+                    const int kbx = kbt(j + 1);
+                    if (kbx != 8) kvx_tile<4>(kring + ((j + 1) % NS) * AQ_STG, kbx, 4 * (warp - 4));
+                }
+                if (low && j >= 1 && j - 1 < ntl) {
+                    const int vbx = vbt(j - 1);
+                    if (vbx != 8) kvx_tile<1>(vring + ((j - 1) % NS) * AQ_STG, vbx, 24 + warp - 4);
                 }
             } else {
                 // ---- the next copies, into the stages of K(j - 1) and V(j - 3) (last read in interval j - 1)
