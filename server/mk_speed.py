@@ -5,10 +5,10 @@ import platform
 import statistics
 
 # Wall milliseconds per decode cycle on a healthy card: a + b c + d (e + f c), c the context in thousands of tokens, d the
-# drafts verified per cycle, by the driver's name of the card. Fitted for the served build on UD-Q4_K_XL at -d 7, q8_0 and
-# preset F alike, from 0 to 261k tokens (served replies of 100 cycles or more: sd 0.5 to 1%, the worst 4% over it). A build
-# whose cycles take another time needs a new fit: with -v the server logs each long reply's c, d and ms; least squares
-# over a few dozen of them, at short, middle and long context, gives the four numbers. A card without one is not judged
+# drafts verified per cycle, by the driver's name of the card: the served build on UD-Q4_K_XL at -d 7, q8_0 and preset F
+# alike, 0 to 261k tokens; replies of SLOW_CYCLES or more take at most 4% more. A build whose cycles take another time needs
+# a new fit: with -v the server logs each long reply's c, d and ms; least squares over a few dozen of them, at short, middle
+# and long context, gives the four numbers. A card without one is not judged
 CYCLE_FIT = {"NVIDIA GeForce RTX 3090": (20.6, 0.035, 0.71, 0.0049)}
 FIT_MODEL_BYTES = 17.8e9  # the largest model file the fit holds for: more bytes per token take more time (fewer: less)
 SLOW_CYCLES = 100  # a reply of fewer timed cycles is not judged
