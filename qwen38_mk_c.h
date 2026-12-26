@@ -80,7 +80,8 @@ int mk_n_vocab(void * hp);
 int mk_n_embd(void);
 
 /* ---- the engine's own sequence ---- */
-/* temp 0: greedy; else llama.cpp's order top_k (1..32), top_p, min_p, temperature */
+/* temp 0: greedy; else llama.cpp's order top_k (1..32), top_p, min_p, temperature. For the cycles launched after it: one
+ * that mk_step_ahead left running keeps the values it was launched with */
 int mk_set_sampling(void * hp, float temp, float top_p, int top_k, float min_p, unsigned long long seed);
 /* presence / frequency penalty of the engine's own sequence (never the slots) */
 int mk_set_penalty(void * hp, float presence, float frequency);
@@ -122,7 +123,9 @@ void mk_reset(void * hp);
 int mk_truncate(void * hp, int len);
 /* goes on in the running reply with these tokens instead of the model's own: drops what was emitted past len positions
  * (as mk_truncate), appends toks and returns the token that follows them (-1: error). Not a new prompt: the rows are the
- * decode kernel's (the same bits whatever the drafts), the penalty counts stay the reply's, no checkpoint is saved */
+ * decode kernel's (the same bits whatever the drafts), the penalty counts stay the reply's, no checkpoint is saved. The
+ * returned token itself is drawn without the penalties, the ones after it with them. Tokens that cannot be fed (an id
+ * outside the vocabulary, no room in the context) are refused with the reply as it was */
 int mk_feed(void * hp, int len, const int * toks, int n);
 /* the sequence so far (up to cap tokens): its length */
 int mk_sequence(void * hp, int * out, int cap);

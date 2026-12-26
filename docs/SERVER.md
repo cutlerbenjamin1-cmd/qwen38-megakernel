@@ -812,7 +812,8 @@ At the first line's end past the cap (after 128 tokens without one, wherever a c
 its tool call. The line is part of the reasoning the client gets, and its tokens count in the usage, as they are in the
 context. A greedy reply is cut at the same token at every draft depth. A reply whose thinking ends before the cap is the
 one it is without a cap, token for token. Where the line would leave no room for an answer nothing is cut. It works the
-same with `--agents`.
+same with `--agents`. With a `presence_penalty` or `frequency_penalty` the first token after the cut is drawn without it,
+the ones after that with it.
 
 Which number: on 1,890 logged replies of a coding agent with `max_tokens` 32768, 8 thought until the limit and returned
 nothing. After a cut at 16,384 or 8,192 tokens each of those thoughts went on with its tool call. 16,384 also cut 6
