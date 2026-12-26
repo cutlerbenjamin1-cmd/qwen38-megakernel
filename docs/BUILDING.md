@@ -279,7 +279,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   reference. A reference is kept only if all its own checks passed, and holds for the GPU, driver, model files, draft
   word list and `MK_*` environment it was recorded with (the manifest names them, `MK_MODEL` and `MK_API_KEY` aside):
   another model or word list is refused (by content: a renamed file is the same file), another environment is a FAIL, and a check the reference did not run is a skip with a NOTE. Linux or
-  WSL2, the GPU to itself, about 85 minutes on an RTX 3090, most of it the exactness checks. Not in it: the sampled
+  WSL2, the GPU to itself, about 95 minutes on an RTX 3090, most of it the exactness checks. Not in it: the sampled
   distribution tests ([BENCHMARKS.md](BENCHMARKS.md#speculation): one-off runs), a client leaving the server during a
   prefill (the engine's side of it is the C API check above), and Windows against Linux (below).
 - **Kernels without a model:** `make check` builds and runs the benches' self-checks. `bench/wvgemm_bench check`, built
@@ -339,7 +339,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   over before each request: one that reused a prompt token fails. Each per-cache check runs on q8_0 and on presets D and
   F (`--presets`; E by hand), past their 8-bit window, and so do the MTP-layer check and, on F, the draft
   policies and the `--agents` checks. A check whose runs drafted nothing, reused nothing, stopped short of 1,000
-  tokens, never parked or never thought fails: it would prove nothing. It needs the GPU to itself (about 65 minutes on
+  tokens, never parked or never thought fails: it would prove nothing. It needs the GPU to itself (about 70 minutes on
   an RTX 3090; `--legs` narrows it), prints PASS / FAIL per check, exits 1 on a failure and writes every result to
   `exactness-out/exactness.json`. A shell's `MK_*` settings that change results (`MK_EXACT`, `MK_PF_CAP`, `MK_POLICY`,
   ...: [the script's row](CONFIGURATION.md#tools-and-benchmarks)) reach no run; it names the ones it left out.
