@@ -119,13 +119,18 @@ struct MKEngine::Impl {
         int mtp1 = 1, dlist = 266, dlfrom = 12288;
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
         int msk = 1; // the main head on it (MK_HEAD_SK); 2: beside the full pass, every row compared
+        int lnf = LNF_ALL; // forms of a batched launch's phases (ModelW::lnf)
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);
     int sk_on(const Policy & p) const { return p.dsk && sk_rows ? sk_rows : 0; } // ModelW::sk_draft
     int sk_main_on(const Policy & p) const { return head_sk ? p.msk : 0; }       // ModelW::sk_main
     void sk_report();                                                            // the counters of cB.skm, to stderr (msk=2, MK_VERBOSE)
-    void set_tune(const Policy & p); // p's forms of the kernel (tune .. dlfrom, dsk, msk) to the device, from the next launch on
+    // the batched launches' draft heads run on the sketch: no Q4_K copy of their rows is needed (a longer list than a block has room for: it is)
+    bool sk_lanes_on(const Policy & p) const {
+        return sk_on(p) && (p.lnf & LNF_DRAFT) && skd_entries_b(sk_rows + DV_EXTRA, sk_rows, nsm) <= SKD_CAP_B;
+    }
+    void set_tune(const Policy & p); // p's forms of the kernel (tune .. dlfrom, dsk, msk, lanes) to the device, from the next launch on
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
 #if MK_SPEC_LOG
@@ -1467,6 +1472,7 @@ struct MKEngine::Impl {
     static size_t da_rec_n(int rows) { return (size_t) (rows / ATP + 1) * NH; }
     // floats of lm_head<16, true>'s logit lines: 32 per (row pair, warp), line k * nwarps + warp for a warp's k-th pair (~16 MB)
     size_t lmscr_n() const { return (size_t) (VOCAB / 2 + nsm * NW) * 32; }
+    static constexpr size_t LMSCR_SK = (size_t) VOCAB * MAXT / sizeof(float); // the same where only skb_open<MAXT>'s bounds go there
     // a lane's Ctl allocation: the Ctl, then from LANE_DV_OFF on its draft vocabulary (the row count, then up to dv_base +
     // DV_EXTRA ids); the Ctl alone without a draft vocabulary
     size_t lane_ctl_bytes() const {

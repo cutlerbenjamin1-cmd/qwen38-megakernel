@@ -49,13 +49,14 @@ using std::min;
 @CONST@
 enum { MS_LI, MS_ND, MS_P, MS_N };
 static int s_mtp[MS_N];
-struct ModelW { const void * w; int tune, mix8, mix5, mtp1, dl_n, dl_from, sk_draft, sk_main; };
+enum { LNF_DRAFT = 8 };
+struct ModelW { const void * w; int tune, mix8, mix5, mtp1, dl_n, dl_from, lnf, sk_draft, sk_main; };
 struct Bufs { int kvq8, att_i8, mtp_win, ctx; };
 static ModelW cW;
 static int ups;
 namespace mkl { static int set_cW(const void * s, size_t n, size_t o) { return ups++, memcpy((char *) &cW + o, s, n), 0; } }
 struct MKEngine { struct Impl {
-    struct Policy { int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX, mtp1 = 0, dlist = 0, dlfrom = 12288; };
+    struct Policy { int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX, mtp1 = 0, dlist = 0, dlfrom = 12288, lnf = 0; };
     ModelW hw{};
     Bufs hb{1, 0, 0, 0};
     struct Lane { Bufs hb; };
@@ -63,6 +64,7 @@ struct MKEngine { struct Impl {
 @REC@
     int sk_on(const Policy &) const { return 0; } // (the sketches: none here)
     int sk_main_on(const Policy &) const { return 0; }
+    bool sk_lanes_on(const Policy &) const { return false; }
     void sk_report() {}
     void set_tune(const Policy & p);
 }; };
@@ -162,10 +164,14 @@ class DraftList(unittest.TestCase):
                 self.assertLessEqual(w.value, have, (rows, P))
         s = read("lanes.cu")
         s = s[s.index("int MKEngine::Impl::slots_open("):]
-        # (the slots' own when they are longer than the engine's context: allocated, counted before, handed to each)
+        # (several slots: one each, with scores and a list, since a batched launch uses them all; one: its own when it is longer than
+        # the engine's context. Counted before they are allocated)
         self.assertIn("kv_rows(c) > hb.ctx ? da_rec_n(kv_rows(c)) * sizeof(float) + 16 : 0", s[:s.index("auto slots_need") + 700])
-        self.assertIn("float * const rec = kv_rows(lctx) > hb.ctx ? dalloc<float>(da_rec_n(kv_rows(lctx))) : hb.da_rec;", s)
-        self.assertLess(s.index("l.hb = hb;"), s.index("b.da_rec = rec;"))
+        self.assertIn("(size_t) n * (da_rec_n(kv_rows(c)) * sizeof(float) + MA_TILES * sizeof(short) + MA_PICK * sizeof(int) + 3 * 16)", s)
+        self.assertIn("if (n > 1 || kv_rows(lctx) > hb.ctx) b.da_rec = dalloc<float>(da_rec_n(kv_rows(lctx)));", s)
+        self.assertIn("b.da_sc = dalloc<unsigned short>(MA_TILES);", s)
+        self.assertIn("b.da_ls = dalloc<int>(MA_PICK);", s)
+        self.assertLess(s.index("l.hb = hb;"), s.index("b.da_rec = dalloc<float>"))
 
     def test_no_list_below_its_context_for_one_draft_or_in_a_slot(self):
         self.set(dlfrom=12000)

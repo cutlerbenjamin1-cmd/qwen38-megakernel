@@ -33,7 +33,7 @@ TU = EXPORT + r'''
 #include <vector>
 #define MK_MAXD @MAXD@
 constexpr int MAXT = @MAXT@, MAXD = MK_MAXD, RMAX = @RMAX@, ATT_BUCKET = @BUCKET@;
-enum { TUNE_FDISC = 1, TUNE_ADISC = 2, TUNE_ALL = 7 }; // (Policy's default names them)
+enum { TUNE_FDISC = 1, TUNE_ADISC = 2, TUNE_ALL = 7, LNF_ALL = 31 }; // (Policy's default names them)
 @CAP@
 struct Ctl { int n = 0, dn_c = 0, n_acc = 0, dsmp = 0; float dconf[MAXD] = {}; };
 struct MKStats { long long cycles = 0, drafted = 0, accepted = 0; };

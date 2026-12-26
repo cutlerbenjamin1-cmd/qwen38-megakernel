@@ -399,6 +399,16 @@ struct ModelW {
                        // (mtp_attn; the same drafts)
     int dl_n, dl_from; // with it: draft steps after a launch's first read the dl_n tiles that weighed most in the first and the
                        // newest MA_NEW positions (0: every position)
+    int lnf;           // LNF_* bits: forms of a batched launch's phases, switched at run time (policy lanes=)
+};
+// ModelW::lnf
+enum {
+    LNF_DN = 1,    // the delta-net core: heads dealt by the order of arrival, the next state fetched during the present one (dn_lanes)
+    LNF_LAZY = 2,  // with it: the state written back only when the next launch's replay would not hold (dnb_commits)
+    LNF_HEAD = 4,  // the output layer on its sketch, all rows in one pass (main_lm_lanes)
+    LNF_DRAFT = 8, // the draft heads on theirs, all lanes in one pass (sk_draft_heads)
+    LNF_DLIST = 16, // their attention over each lane's own list of tiles, as a launch of one sequence has it (mtp1, dl_n, dl_from)
+    LNF_ALL = 31
 };
 // ModelW::tune
 enum {
@@ -641,6 +651,9 @@ enum { SKMT_ROWS, SKMT_BAD, SKMT_ROUNDS, SKMT_FULL, SKMT_SCORED, SKMT_N };
 constexpr int SKM_BYTES = 80 << 10, SKM_STAT = SKM_BYTES - 64, SKM_GRID = 82, SKM_TILES = 190;
 static_assert(SKM_GRID * SKM_TILES >= SK_NT, "a block's bounds");
 constexpr int SKD_CAP = 4096; // the draft head's estimates per block (sk_draft_head's shared memory)
+// the same per lane slot in a batched launch (sk_draft_heads), and what a list of n rows takes there, nb of them the sketch's
+constexpr int SKD_CAP_B = 648;
+__host__ __device__ constexpr int skd_entries_b(int n, int nb, int grid) { return 16 * (((nb + 15) / 16 + grid - 1) / grid) + 2 * (((n - nb + 1) / 2 + grid - 1) / grid); }
 // the slot rows of a lane verifying T tokens in a batched pass: T <= 5 as they are, else an 8-row slot (padding rows, as a
 // solo MAXT-row pass: the host keeps the slot's rows in one attention partition)
 __host__ __device__ constexpr int lane_slot(int T) { return T <= 5 ? T : MAXT; }

@@ -345,11 +345,12 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
 
 #endif
 
-__device__ __forceinline__ void mtp_attn_pass(const LayerW & W, int pos, int R, int np, int t0, bool rec) {
+// b0: att_rank (a lane of a batched launch; the row format only)
+__device__ __forceinline__ void mtp_attn_pass(const LayerW & W, int pos, int R, int np, int t0, bool rec, int b0 = 0) {
     if (!MA_OLD || cB.kvrow[MA_SLOT]) {
         const RowDA da{R, np, t0, rec};
-        if (cB.kvb[0][MA_SLOT] == 8) np ? attn_core_row<1, true, 2>(W, MA_SLOT, pos, 0, da) : attn_core_row<1, true, 1>(W, MA_SLOT, pos, 0, da);
-        else np ? attn_core_row<1, false, 2>(W, MA_SLOT, pos, 0, da) : attn_core_row<1, false, 1>(W, MA_SLOT, pos, 0, da);
+        if (cB.kvb[0][MA_SLOT] == 8) np ? attn_core_row<1, true, 2>(W, MA_SLOT, pos, b0, da) : attn_core_row<1, true, 1>(W, MA_SLOT, pos, b0, da);
+        else np ? attn_core_row<1, false, 2>(W, MA_SLOT, pos, b0, da) : attn_core_row<1, false, 1>(W, MA_SLOT, pos, b0, da);
     }
 #if MA_OLD
     else np ? mtp_attn<true>(W, pos, R, np, t0, rec) : mtp_attn<false>(W, pos, R, np, t0, rec);
@@ -380,9 +381,7 @@ __device__ __noinline__ void mtp_attn_pf(int pos, int np, int t0) {
 // ---- the list: the np tiles in front of t0 that weighed most in the recording pass
 // Stage 1, beside that pass's attn_combine, on blocks without a combine item: a tile's score is the largest share any head gave
 // it, on a log scale of 1/128 nat steps down to exp(-32). Tile 0 (the positions attention sinks to) always leads.
-__device__ __noinline__ void mtp_pick_score(int pos, int t0) {
-    const int b0 = min((int) gridDim.x / 4, 20), nb = (int) gridDim.x - b0, ib = (int) blockIdx.x - b0;
-    if (ib < 0) return;
+__device__ __forceinline__ void mtp_pick_score_at(int pos, int t0, int ib, int nb) { // this block's part of nb
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int cnt = (t0 + nb - 1) / nb, tile = ib * cnt + tid; // (cnt <= NT: MA_TILES tiles on 38 blocks)
     const bool on = tid < cnt && tile < t0;
@@ -412,6 +411,17 @@ __device__ __noinline__ void mtp_pick_score(int pos, int t0) {
         s = fmaxf(s, fmaxf(fmaxf(v[k].x - z.x, v[k].y - z.y), fmaxf(v[k].z - z.z, v[k].w - z.w)));
     }
     cB.da_sc[tile] = (unsigned short) (tile == 0 ? 4095 : s > -32.f ? min(4094, (int) ((s + 32.f) * 128.f)) : 0);
+}
+__device__ __noinline__ void mtp_pick_score(int pos, int t0) {
+    const int b0 = min((int) gridDim.x / 4, 20), nb = (int) gridDim.x - b0, ib = (int) blockIdx.x - b0;
+    if (ib < 0) return;
+    mtp_pick_score_at(pos, t0, ib, nb);
+}
+// lane q of m in a batched launch, on its share of the blocks
+__device__ __noinline__ void mtp_pick_score_b(int pos, int t0, int q, int m) {
+    const int nb = (int) gridDim.x / m, ib = (int) blockIdx.x - q * nb;
+    if (ib < 0 || ib >= nb) return;
+    mtp_pick_score_at(pos, t0, ib, nb);
 }
 // Stage 2, on one block: the np best of the t0 scores in ascending order of position (equal scores: the oldest first).
 // Whatever the scores hold, the list gets exactly np tiles < t0.

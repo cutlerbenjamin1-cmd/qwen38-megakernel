@@ -250,6 +250,7 @@ __device__ __forceinline__ void gsync(unsigned & /*epoch*/, int tag) {
 // the LAST arriver stamps the release word (the phase boundary) right after its atom returns.
 __shared__ int s_k5h;
 __shared__ unsigned s_k5e;
+template <int N = NVH> // (the items to deal: dn_lanes has more than one per block)
 __device__ __forceinline__ void k5_arrive(unsigned & /*epoch*/, int tag) {
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -261,7 +262,7 @@ __device__ __forceinline__ void k5_arrive(unsigned & /*epoch*/, int tag) {
         unsigned old;
         asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(cB.bar) : "memory");
         const unsigned rank = old - e0; // arrivals of this generation before this one
-        s_k5h = rank < (unsigned) NVH ? (int) rank : -1;
+        s_k5h = rank < (unsigned) N ? (int) rank : -1;
         s_k5e = e0 + gridDim.x;
         if (prof && rank == gridDim.x - 1 && k < 2048) prof[k] = (gtimer() << 8) | (unsigned long long) tag;
     }
@@ -6928,6 +6929,360 @@ __device__ __forceinline__ int cand_argmax(const float2 * c) {
     return max(id, 0);
 }
 
+// ---- the delta-net core of a batched launch ----
+// nl NVH items (lane, head) on the grid's blocks, two or three to a block, dealt by the order of arrival at dn_proj's barrier. The first one
+// starts before that barrier completes, as dn_core's K5 form does. A block's items overlap: while the events of one run, the state of the
+// next (64 KB, from DRAM: 4 lanes' states are 12.6 MB a layer, twice the L2) is on its way to shared memory; while its outputs are made, the
+// inputs of the next are in flight to registers. Per value dn_core's operations in its order.
+// The state goes back with the first new token in it, or stays where it is (Ctl::dn_c too), and the next launch replays this launch's events
+// with its own: the same events in the same order, so the same bits (dnb_commits).
+constexpr int DNB_ST = SM_TOTAL - NT * 128; // the next item's state (128 x 128 fp32); below it the present item's inputs
+static_assert(DNB_ST % 16 == 0, "DNB_ST: cp.async's alignment");
+template <int T> __host__ __device__ constexpr int dnb_gbf() { return 2 * (T + MAXD - 1) > 32 ? (2 * (T + MAXD - 1) + 3) & ~3 : 32; }
+template <int T> __host__ __device__ constexpr int dnb_sm() { return (2 * (T + MAXD - 1) * 144 + (T + MAXD - 1) * 128 + 2 * T * 128 + dnb_gbf<T>() + T * 384) * 4; }
+template <int T> __host__ __device__ constexpr bool dnb_stages() { return dnb_sm<T>() <= DNB_ST; } // (T <= 5; an 8-row slot loads a state when its item starts)
+static_assert(dnb_stages<5>() && dnb_sm<MAXT>() <= SM_TOTAL, "dn_items: a staged state beside a 5-row item");
+// the state is written back unless the replay of the next launch would hold this one's events as well: at most MAXD - 1 in all, what dn_core
+// and the kvgb ring take. (After a launch that wrote it np <= T - 1, so at 4 rows a lane every second launch writes.)
+__device__ __forceinline__ bool dnb_commits(int np, int T) { return np + T > MAXD - 1; }
+// the bytes of resid_sout that dn_commit fetches ahead, over the whole grid, when a block is through with its items
+__device__ __forceinline__ void dnb_pf_sout(const Mat & sout) {
+    const int ub = wv_ubytes(sout.type), nsb = sout.K >> 8, ch = nsb / WV_S;
+    const int L = min((ub + 127) >> 7, (DN_PF_ITEM - ub) >> 7);
+    if (!sout.fm || ch < 2 || L <= 0) return;
+    constexpr int NI = D / 16 * WV_S;
+    for (int j = (int) (threadIdx.x * gridDim.x + blockIdx.x); j < NI * L; j += NT * (int) gridDim.x) {
+        const int it = j % NI, l = j / NI;
+        pf_l2s(sout.w + ((size_t) (it / WV_S) * nsb + ch * (it % WV_S) + 1) * ub + 128 * l);
+    }
+}
+// the lanes' positions (n, dn_c) in s_mlw, which only one-sequence passes use otherwise: written before a batched pass's first grid
+// barrier, read behind it (from Ctl they would be an L2 round trip ahead of every item)
+static_assert(NSEQ <= NW, "dnb_begin: s_mlw");
+__device__ __forceinline__ void dnb_begin(const Launch & P) {
+    const int i = threadIdx.x;
+    if (i >= P.nl) return;
+    const volatile Ctl * c = cBs[view_main(P.ln[i].lane)].ctl;
+    const int n = c->n, d = c->dn_c;
+    s_mlw[i][0] = n;
+    s_mlw[i][1] = d;
+}
+#ifdef DNB_MARKS // (benches: thread 0's time at step k of the block's items)
+__device__ unsigned long long * g_dn_t;
+__shared__ int s_dn_k;
+#define DNB_MARK() do { if (threadIdx.x == 0 && g_dn_t && s_dn_k < 32) g_dn_t[blockIdx.x * 32 + s_dn_k++] = gtimer(); } while (0)
+#else
+#define DNB_MARK() do { } while (0)
+#endif
+// an item: its lane's view and numbers
+struct DnItem {
+    const Bufs * V;
+    int h, n, dn_c;
+    bool commit;
+};
+__device__ __forceinline__ DnItem dn_item(const Launch & P, int it, int T, bool lazy) {
+    const int i = it / NVH, n = s_mlw[i][0], d = s_mlw[i][1];
+    return DnItem{&cBs[view_main(P.ln[i].lane)], it - i * NVH, n, d, !lazy || dnb_commits(n - d, T)};
+}
+// this block's items from `it` on (every gridDim.x-th) while their lanes have T rows; the first one not run. first: dn_proj's barrier is open
+template <int T>
+__device__ __noinline__ int dn_items(const Launch & P, const LayerW & W, int dl, int it, bool first, bool lazy) {
+    uint8_t * const sm = smem;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, G = gridDim.x, tot = P.nl * NVH;
+    const int hf = lane & 1, r = (lane >> 1) & 3, c0 = 8 * warp + 2 * (lane >> 3); // (dn_core's columns and rows)
+    constexpr int NE = T + MAXD - 1, QS = 4 * 36;
+    float * const s_q = reinterpret_cast<float *>(sm); // dn_core's layout; s_v: the replayed tokens' only (the new ones' in s_raw)
+    float * const s_k = s_q + NE * QS;
+    float * const s_v = s_k + NE * QS;
+    float * const s_o = s_v + NE * 128;
+    float * const s_z = s_o + T * 128;
+    float * const s_gb = s_z + T * 128;
+    float * const s_raw = s_gb + dnb_gbf<T>();
+    constexpr bool ST = dnb_stages<T>();
+    const int so = warp * 256 + 128 * hf + 8 * (lane >> 3) + r;
+    const float sn = W.snorm[(warp & 3) * 32 + lane];
+    const auto state = [&](const DnItem & I) { return reinterpret_cast<float4 *>(I.V->dstate + ((size_t) dl * NVH + I.h) * 128 * 128); };
+    const auto runs = [&](int x) { return x < tot && lane_slot(P.ln[x / NVH].T) == T; };
+    const auto stage = [&](int x) { // the state of item x to shared memory
+        if (!ST || !runs(x)) return;
+        const float4 * const p = state(dn_item(P, x, T, lazy));
+#pragma unroll 1
+        for (int i = tid; i < 128 * 128 / 4; i += NT) cp_async16(sm + DNB_ST + 16 * i, p + i);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    // an item's inputs, global memory -> registers -> shared memory: the replayed events' (k, v, g, beta, from the ring), the new tokens'.
+    // Every thread loads, at an address picked for it: a guarded load into these arrays would send them to local memory around the slow paths of
+    // st_new's divisions, and each store there waits for its load
+    constexpr int NK = ((MAXD - 1) * 128 + NT - 1) / NT, NX = T + 3 > 2 * AB_SPLIT ? T + 3 : 2 * AB_SPLIT, NZ = (T * 128 + NT - 1) / NT;
+    float rk[NK], rv[NK], rg = 0.f, rb = 0.f, x[NX], zr[NZ];
+    const auto ld_rep = [&](const DnItem & I) {
+        const float * const ring = I.V->kvgb + (size_t) dl * KV_RING * KVGB;
+#pragma unroll
+        for (int k = 0; k < NK; k++) {
+            const int i = tid + k * NT;
+            const float * const slot = ring + (size_t) ((I.dn_c + (i >> 7)) % KV_RING) * KVGB;
+            rk[k] = __ldcg(slot + (I.h % NKH) * 128 + (i & 127));
+            rv[k] = __ldcg(slot + KVGB_V + I.h * 128 + (i & 127));
+        }
+        const float * const slot = ring + (size_t) ((I.dn_c + (tid & 7)) % KV_RING) * KVGB; // (threads 448 ..: event tid - 448)
+        rg = __ldcg(slot + KVGB_G + I.h);
+        rb = __ldcg(slot + KVGB_B + I.h);
+    };
+    const auto st_rep = [&](const DnItem & I) {
+        const int np = I.n - I.dn_c, e = tid - 448;
+#pragma unroll
+        for (int k = 0; k < NK; k++) {
+            const int i = tid + k * NT, c = i & 127;
+            if (i < np * 128) {
+                s_k[(i >> 7) * QS + (c >> 5) * 36 + (c & 31)] = rk[k];
+                s_v[i] = rv[k];
+            }
+        }
+        if (e >= 0 && e < np) {
+            s_gb[2 * e] = rg;
+            s_gb[2 * e + 1] = rb;
+        }
+    };
+    const auto conv_ch = [&](int h) { const int kh = h % NKH; return tid < 128 ? kh * 128 + tid : tid < 256 ? 2048 + kh * 128 + (tid - 128) : 4096 + h * 128 + (tid - 256); };
+    const bool ab = tid >= 384 && tid < 384 + T;
+    const auto ld_new = [&](const DnItem & I) { // (dn_inputs' roles: conv rows; alpha / beta partials on threads 384 ..; the gate z)
+        const float * const p = I.V->conv + (size_t) dl * CONV_RING * QKV + (tid < 384 ? conv_ch(I.h) : 0);
+        const float * const pa = I.V->ab + (ab ? tid - 384 : 0) * 2 * NVH + I.h;
+#pragma unroll
+        for (int k = 0; k < NX; k++) {
+            const int q = I.n - 3 + (k < T + 3 ? k : 0);
+            const float * const a = k < 2 * AB_SPLIT ? pa + (k % AB_SPLIT) * RMAX * 2 * NVH + (k / AB_SPLIT) * NVH : pa;
+            const float v = __ldcg(ab ? a : p + (max(q, 0) % CONV_RING) * QKV);
+            x[k] = ab || q >= 0 ? v : 0.f;
+        }
+#pragma unroll
+        for (int k = 0; k < NZ; k++) {
+            const int i = min(tid + k * NT, T * 128 - 1);
+            zr[k] = __ldcg(I.V->z + (i >> 7) * VD + I.h * 128 + (i & 127));
+        }
+    };
+    const auto st_new = [&](const DnItem & I) {
+        const int np = I.n - I.dn_c;
+#pragma unroll
+        for (int k = 0; k < NZ; k++) {
+            const int i = tid + k * NT;
+            if (i < T * 128) s_z[i] = zr[k];
+        }
+        if (tid < 384) {
+            const float4 w = *reinterpret_cast<const float4 *>(W.conv + conv_ch(I.h) * 4);
+#pragma unroll
+            for (int t = 0; t < T; t++) s_raw[t * 384 + tid] = silu(w.x * x[t] + w.y * x[t + 1] + w.z * x[t + 2] + w.w * x[t + 3]);
+        } else if (ab) {
+            const float dtv = W.dt[I.h], av = W.A[I.h];
+            float al = 0.f, be = 0.f;
+#pragma unroll
+            for (int c = 0; c < AB_SPLIT; c++) {
+                al += x[c];
+                be += x[AB_SPLIT + c];
+            }
+            float sp = al + dtv;
+            sp = sp > 20.0f ? sp : logf(1.0f + expf(sp));
+            s_gb[2 * (np + tid - 384)] = expf(sp * av);
+            s_gb[2 * (np + tid - 384) + 1] = 1.0f / (1.0f + expf(-be));
+        }
+    };
+
+    DnItem I = dn_item(P, it, T, lazy);
+    float4 S[8];
+    bool staged = false;
+    {
+        const float4 * const p = state(I) + so;
+#pragma unroll
+        for (int i = 0; i < 8; i++) S[i] = __ldcg(p + 32 * (i & 3) + 4 * (i >> 2));
+        ld_rep(I);
+        if (!first) ld_new(I);
+        st_rep(I);
+        if (!first) st_new(I);
+        __syncthreads();
+    }
+    for (;;) {
+        DNB_MARK(); // 0: the item's inputs are in place
+        const int h = I.h, n = I.n, np = I.n - I.dn_c;
+        if (staged) {
+            const float4 * const p = reinterpret_cast<const float4 *>(sm + DNB_ST) + so;
+#pragma unroll
+            for (int i = 0; i < 8; i++) S[i] = p[32 * (i & 3) + 4 * (i >> 2)];
+        }
+#pragma unroll 1
+        for (int e = 0; e < np; e++) {
+            const float g = s_gb[2 * e], beta = s_gb[2 * e + 1];
+            const float4 * kq = reinterpret_cast<const float4 *>(s_k + e * QS + r * 36 + 16 * hf);
+            float4 k4[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) k4[i] = kq[i];
+            float kv0, kv1;
+            dn_kv2(S, k4, kv0, kv1);
+            dn_upd2(S, k4, g, beta, *reinterpret_cast<const float2 *>(s_v + e * 128 + c0), kv0, kv1);
+        }
+        if (first) { // (every block's dn_proj outputs are visible from here)
+            k5_wait();
+            ld_new(I);
+            st_new(I);
+            __syncthreads();
+            first = false;
+        }
+        DNB_MARK(); // 1: replayed
+        // q and k of the new tokens normalised (warp 2 t: q of token t, warp 2 t + 1: k); the gates of this warp's outputs
+        constexpr int RO = (4 * T + NW - 1) / NW;
+        const int jb = warp & 3, co = jb * 32 + lane;
+        int tt[RO];
+        float zo[RO];
+#pragma unroll
+        for (int i = 0; i < RO; i++) {
+            tt[i] = min((warp + NW * i) >> 2, T - 1); // (only the last can be absent: reads token T - 1, no store)
+            zo[i] = s_z[tt[i] * 128 + co];
+        }
+#pragma unroll 1
+        for (int w = warp; w < 2 * T; w += NW) {
+            const int t = w >> 1, isk = w & 1;
+            const float4 v = *reinterpret_cast<const float4 *>(s_raw + t * 384 + isk * 128 + lane * 4);
+            const float ss = wsum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+            float sc = rsqrtf(fmaxf(ss, EPS * EPS));
+            if (!isk) sc *= 0.08838834764831845f; // 1/sqrt(128)
+            float * dst = (isk ? s_k : s_q) + (np + t) * QS + (lane >> 3) * 36 + (lane & 7) * 4;
+            *reinterpret_cast<float4 *>(dst) = make_float4(v.x * sc, v.y * sc, v.z * sc, v.w * sc);
+        }
+        __syncthreads();
+        DNB_MARK(); // 2: normalised
+        const int nx = it + G;
+        const bool more = runs(nx);
+        stage(nx); // (every warp has read the last one's state)
+        {
+            float * const ring = I.V->kvgb + (size_t) dl * KV_RING * KVGB;
+#pragma unroll 1
+            for (int i = tid; i < T * 32; i += NT) {
+                const int t = i >> 5, c4 = (i & 31) * 4;
+                float * slot = ring + (size_t) ((n + t) % KV_RING) * KVGB;
+                if (h < NKH)
+                    *reinterpret_cast<float4 *>(slot + h * 128 + c4) = *reinterpret_cast<const float4 *>(s_k + (np + t) * QS + (c4 >> 5) * 36 + (c4 & 31));
+                *reinterpret_cast<float4 *>(slot + KVGB_V + h * 128 + c4) = *reinterpret_cast<const float4 *>(s_raw + t * 384 + 256 + c4);
+            }
+            if (tid < T) {
+                float * slot = ring + (size_t) ((n + tid) % KV_RING) * KVGB;
+                slot[KVGB_G + h] = s_gb[2 * (np + tid)];
+                slot[KVGB_B + h] = s_gb[2 * (np + tid) + 1];
+            }
+        }
+        { // the new tokens' events, dn_core's K5 pipeline: event e applied, then o_e and the next event's kv from the new state
+            const int e1 = np + T;
+            float4 kn[4];
+            float kv0, kv1, g, beta;
+            float2 v;
+            {
+                const float4 * kq = reinterpret_cast<const float4 *>(s_k + np * QS + r * 36 + 16 * hf);
+#pragma unroll
+                for (int i = 0; i < 4; i++) kn[i] = kq[i];
+                dn_kv2(S, kn, kv0, kv1);
+                g = s_gb[2 * np];
+                beta = s_gb[2 * np + 1];
+                v = *reinterpret_cast<const float2 *>(s_raw + 256 + c0);
+            }
+            float4 * const Sg = state(I) + so;
+#pragma unroll 1
+            for (int e = np; e < e1; e++) {
+                const float4 * qq = reinterpret_cast<const float4 *>(s_q + e * QS + r * 36 + 16 * hf);
+                float4 q4[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) q4[i] = qq[i];
+                dn_upd2(S, kn, g, beta, v, kv0, kv1);
+                const int en = e + 1 < e1 ? e + 1 : e; // (the last event's next kv is not used)
+                const float4 * kq = reinterpret_cast<const float4 *>(s_k + en * QS + r * 36 + 16 * hf);
+                g = s_gb[2 * en];
+                beta = s_gb[2 * en + 1];
+                v = *reinterpret_cast<const float2 *>(s_raw + (en - np) * 384 + 256 + c0);
+                float d[4][4], y[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    kn[i] = kq[i];
+                    d[0][i] = dn_dot4(S[i], q4[i]);
+                    d[1][i] = dn_dot4(S[4 + i], q4[i]);
+                    d[2][i] = dn_dot4(S[i], kn[i]);
+                    d[3][i] = dn_dot4(S[4 + i], kn[i]);
+                }
+                dn_sum2<4>(d, y);
+                const float t0 = __shfl_xor_sync(0xffffffffu, y[2], 1), t1 = __shfl_xor_sync(0xffffffffu, y[3], 1);
+                kv0 = hf ? y[2] : t0;
+                kv1 = hf ? y[3] : t1;
+                if (hf && r == 0) *reinterpret_cast<float2 *>(s_o + (e - np) * 128 + c0) = make_float2(y[0], y[1]);
+                if (e == np && I.commit) { // evict_first: dead for the rest of the launch (dn_commit)
+                    const unsigned long long pol = l2_evict_first();
+#pragma unroll
+                    for (int i = 0; i < 8; i++)
+                        asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1, %2, %3, %4}, %5;" ::"l"(Sg + 32 * (i & 3) + 4 * (i >> 2)),
+                                     "f"(S[i].x), "f"(S[i].y), "f"(S[i].z), "f"(S[i].w), "l"(pol));
+                }
+            }
+        }
+        DNB_MARK(); // 3: the events are through
+        const DnItem N = more ? dn_item(P, nx, T, lazy) : I;
+        if (more) {
+            ld_rep(N);
+            ld_new(N);
+        } else if (nx >= tot) {
+            dnb_pf_sout(W.sout);
+        }
+        __syncthreads(); // (s_o; every other part of the shared memory is free for the next item)
+        if (warp < 4 * T) { // gated rms-norm + quantise (dn_core's)
+            float ss[RO], y[RO];
+#pragma unroll
+            for (int i = 0; i < RO; i++) {
+                const float4 v = *reinterpret_cast<const float4 *>(s_o + tt[i] * 128 + lane * 4);
+                ss[i] = __fmaf_rn(v.w, v.w, __fmaf_rn(v.z, v.z, __fmaf_rn(v.x, v.x, __fmul_rn(v.y, v.y))));
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                for (int i = 0; i < RO; i++) ss[i] = __fadd_rn(ss[i], __shfl_xor_sync(0xffffffffu, ss[i], o));
+#pragma unroll
+            for (int i = 0; i < RO; i++) {
+                const float rs = rsqrtf(__fmaf_rn(ss[i], 0.0078125f, EPS));
+                y[i] = s_o[tt[i] * 128 + co] * rs * sn * silu(zo[i]);
+            }
+            dn_q32_store<RO>(I.V->qo, tt, 4 * h + jb, y, warp + NW * (RO - 1) < 4 * T ? RO : RO - 1);
+        }
+        DNB_MARK(); // 4: the outputs are stored
+        it = nx;
+        if (!more) return it;
+        I = N;
+        st_rep(I);
+        st_new(I);
+        if constexpr (ST) {
+            asm volatile("cp.async.wait_all;" ::: "memory");
+            staged = true;
+        } else {
+            const float4 * const p = state(I) + so;
+#pragma unroll
+            for (int i = 0; i < 8; i++) S[i] = __ldcg(p + 32 * (i & 3) + 4 * (i >> 2));
+        }
+        __syncthreads();
+    }
+}
+// this block's items of layer W, behind k5_arrive<K5_ALL>
+constexpr int K5_ALL = 1 << 30;
+__device__ __noinline__ void dn_lanes(const Launch & P, const LayerW & W, int dl, bool lazy) {
+    const int tot = P.nl * NVH;
+    int it = s_k5h;
+    bool first = true;
+    if (it >= tot) k5_wait();
+    while (it < tot) {
+        switch (lane_slot(P.ln[it / NVH].T)) {
+            case 1: it = dn_items<1>(P, W, dl, it, first, lazy); break;
+            case 2: it = dn_items<2>(P, W, dl, it, first, lazy); break;
+            case 3: it = dn_items<3>(P, W, dl, it, first, lazy); break;
+            case 4: it = dn_items<4>(P, W, dl, it, first, lazy); break;
+            case 5: it = dn_items<5>(P, W, dl, it, first, lazy); break;
+            default: it = dn_items<MAXT>(P, W, dl, it, first, lazy); break;
+        }
+        first = false;
+        __syncthreads(); // (the shared memory of the items that ended)
+    }
+}
+
 // the batched passes' lm_head in LT-row passes over the head (each pass's last block leaves its rows in cB.cand: sampling,
 // the candidates; greedy, the argmax id at .y of the row's first entry), a grid barrier after each
 template <int LT, int RT>
@@ -6941,6 +7296,94 @@ __device__ __forceinline__ void lm_head_passes(bool smp, uint8_t * sm, int * s_t
         gsync(epoch, PH_LMHEAD);
     }
 }
+// main_control for a lane of a batched launch (view: the lane's main view; one thread). A launch that left the delta-net state where it was
+// (dn_lanes) leaves dn_c there too
+__device__ __forceinline__ void lane_main_control(int T, const int * tg) {
+    Ctl * const c = cB.ctl;
+    const int d = c->dn_c, np = c->n - d;
+    main_control(MODE_DECODE, 0, T, tg, false, true);
+    if ((cW.lnf & (LNF_DN | LNF_LAZY)) == (LNF_DN | LNF_LAZY) && !dnb_commits(np, lane_slot(T))) c->dn_c = d;
+}
+// lane i's targets from its rows' lists in view 0's cB.cand, then its control. One thread
+__device__ __noinline__ void lane_control(const Launch & P, int i, bool smp) {
+    const Launch::Lane & l = P.ln[i];
+    const int T = l.T;
+    const float2 * const cand = cB.cand + l.r0 * TOPK_MAX;
+    s_view = view_main(l.lane);
+    int tg[MAXT];
+    if (l.temp > 0.f)
+        sample_targets_ol(MODE_DECODE, l.top_k, l.temp, l.top_p, l.min_p, l.seed, T, T, tg, cand, cB.dq);
+    else
+        for (int t = 0; t < T; t++) tg[t] = smp ? cand_argmax(cand + t * TOPK_MAX) : __float_as_int(cand[t * TOPK_MAX].y);
+    for (int t = 0; t < T; t++) cB.ctl->tgt[t] = tg[t];
+    lane_main_control(T, tg);
+    s_view = 0;
+    __threadfence();
+}
+// write_h_rows for all rows of a batched pass over the whole grid (one block would keep the output layer's sketch waiting)
+template <int RT>
+__device__ __noinline__ void write_h_rows_b(RowTab rt) {
+    static_assert(RT <= NW, "one warp per row");
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float * const s_rs = misc(smem);
+    float ** const s_dst = reinterpret_cast<float **>(s_rs + 32);
+    if (tid < RT) {
+        int r0;
+        const int ln = rt_lane(rt, tid, r0);
+        float * d = nullptr;
+        if (ln >= 0) {
+            const Bufs & V = cBs[view_main(ln)];
+            d = V.h_hist + (size_t) ((((volatile Ctl *) V.ctl)->n + tid - r0) % H_RING) * D;
+        }
+        s_dst[tid] = d;
+    }
+    if (warp < RT) {
+        float acc = 0.f;
+        for (int j = lane; j < U_D; j += 32) acc += __ldcg(cB.qn.ssq + warp * U_D + j);
+        acc = wsum(acc);
+        if (lane == 0) s_rs[warp] = rsqrtf(acc / (float) D + EPS);
+    }
+    __syncthreads();
+    for (int i = blockIdx.x * NT + tid; i < RT * D; i += gridDim.x * NT) {
+        const int t = i / D, e = i - t * D;
+        float * const d = s_dst[t];
+        if (d) d[e] = __ldcg(cB.x + i) * s_rs[t] * cW.onorm[e];
+    }
+    __syncthreads();
+}
+// the output section of a batched launch on the sketch of output.weight: main_lm_sk's steps over the rows of all lanes (skb_open,
+// skb_round), then each lane's sampling and control on a block of its own
+template <int RT>
+__device__ __noinline__ void main_lm_lanes(const Launch & P, bool smp, unsigned & epoch) {
+    constexpr int T = RT > MAXT ? LM_RB : MAXT;
+    static_assert(RT <= LM_RB, "main_lm_lanes: one pass");
+    uint8_t * const sm = smem;
+    write_h_rows_b<RT>(row_tab(P));
+    sk_pf(cW.sk, SK_TILE, SK_NT);
+    sk_rotate<MAXT>(cB.qn, 0, 0, s_mlw[0][0]);
+    if constexpr (T > MAXT) sk_rotate<MAXT, MAXT>(cB.qn, MAXT, 0, s_mlw[0][0] + MAXT);
+    gsync(epoch, PH_LM_ROT);
+    skb_open<T>(P);
+    gsync(epoch, PH_LM_SK);
+    int2 nx = sk_head_next();
+    do {
+        int st = 0;
+        if (nx.y) {
+            lm_head_passes<T, T>(smp, sm, reinterpret_cast<int *>(misc(sm) + 400), epoch);
+            if (blockIdx.x == 0 && threadIdx.x == 0) {
+                skm_reset(T);
+                st = 3;
+            }
+        } else {
+            st = skb_round<T>(smp, nx.x > 0);
+        }
+        if (threadIdx.x == 0 && st > 1) reinterpret_cast<unsigned *>(cB.skm + SKM_STAT)[st == 2 ? SKMT_ROUNDS : SKMT_FULL]++;
+        gsync(epoch, PH_LMHEAD);
+        nx = sk_head_next();
+    } while (nx.x);
+    if (blockIdx.x < P.nl && threadIdx.x == 0) lane_control(P, blockIdx.x, smp);
+    gsync(epoch, PH_LMHEAD);
+}
 // the main pass of a batched launch: RT rows (the lanes' slots, then padding rows up to RT). RT > MAXT (MK_PAR_WIDE): the
 // weight phases in K sub-chunk fills (the _ck phases), lm_head in 16-row passes (8 when RT is not a multiple of 16) with
 // the candidates / argmax in cB.cand
@@ -6948,6 +7391,7 @@ template <int RT>
 __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) {
     uint8_t * const sm = smem;
     constexpr bool CK = RT > MAXT;
+    dnb_begin(P);
     embed_prologue<RT, true>(row_tab(P));
     gsync(epoch, PH_EMBED);
     int dl = 0;
@@ -6995,14 +7439,19 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             else
 #endif
                 dn_proj_wv<RT, true>(L, dl, 0, 0, row_tab(P));
-            gsync(epoch, PH_DN_PROJ);
-            for (int it = blockIdx.x; it < P.nl * NVH; it += gridDim.x) {
-                const int i = it / NVH;
-                set_view(view_main(P.ln[i].lane));
-                volatile Ctl * c = cB.ctl;
-                dn_core_n(lane_slot(P.ln[i].T), W, dl, c->n, c->dn_c, it - i * NVH);
+            if (cW.lnf & LNF_DN) {
+                k5_arrive<K5_ALL>(epoch, PH_DN_PROJ); // (split barrier: dn_lanes waits after its first item's replay)
+                dn_lanes(P, W, dl, cW.lnf & LNF_LAZY);
+            } else {
+                gsync(epoch, PH_DN_PROJ);
+                for (int it = blockIdx.x; it < P.nl * NVH; it += gridDim.x) {
+                    const int i = it / NVH;
+                    set_view(view_main(P.ln[i].lane));
+                    volatile Ctl * c = cB.ctl;
+                    dn_core_n(lane_slot(P.ln[i].T), W, dl, c->n, c->dn_c, it - i * NVH);
+                }
+                set_view(0);
             }
-            set_view(0);
             gsync(epoch, PH_DN_CORE);
 #if MK_PAR_WIDE
             if constexpr (CK) resid_wv_ck<RT, false, VD>(W.sout, cB.qo, W.post_norm, 0);
@@ -7037,6 +7486,12 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             gsync(epoch, PH_FFN_DOWN);
         }
     }
+    bool smp = false;
+    for (int i = 0; i < P.nl; i++) smp |= P.ln[i].temp > 0.f;
+    if ((cW.lnf & LNF_HEAD) && main_sk_takes(MODE_DECODE, 0, 0.f, 0.f)) {
+        main_lm_lanes<RT>(P, smp, epoch);
+        return;
+    }
     for (int i = 0; i < P.nl; i++) { // (block 0 writes them)
         set_view(view_main(P.ln[i].lane));
         write_h_rows_n(lane_slot(P.ln[i].T), ((volatile Ctl *) cB.ctl)->n);
@@ -7044,8 +7499,6 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
     set_view(0);
 
     int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
-    bool smp = false;
-    for (int i = 0; i < P.nl; i++) smp |= P.ln[i].temp > 0.f;
     if constexpr (CK) {
         if constexpr (RT % LM_RB == 0) lm_head_passes<LM_RB, RT>(smp, sm, s_tok, epoch); // (each pass over the whole head)
         else lm_head_passes<8, RT>(smp, sm, s_tok, epoch);
@@ -7063,7 +7516,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
                 else
                     for (int t = 0; t < T; t++) tg[t] = __float_as_int(cand[(r0 + t) * TOPK_MAX].y);
                 for (int t = 0; t < T; t++) cB.ctl->tgt[t] = tg[t];
-                main_control(MODE_DECODE, 0, T, tg, false, true);
+                lane_main_control(T, tg);
             }
             s_view = 0;
             __threadfence();
@@ -7086,7 +7539,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             else
                 for (int t = 0; t < T; t++) tg[t] = s_tok[r0 + t];
             for (int t = 0; t < T; t++) cB.ctl->tgt[t] = tg[t];
-            main_control(MODE_DECODE, 0, T, tg, false, true);
+            lane_main_control(T, tg);
         }
         s_view = 0;
         __threadfence();
@@ -7285,12 +7738,55 @@ __device__ __noinline__ void mtp_kv_pass_b(const MtpRows & mr, unsigned & epoch)
     set_view(0);
 }
 
+// the final h of the pass's rows (write_h_rows<1> per lane, into its hm) on the two blocks that sd_rotate leaves without an item
+template <int R>
+__device__ __noinline__ void mtp_h_rows(const MtpRows & mr) {
+    const int j = gridDim.x - 1 - blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (j >= 2) return;
+    static_assert(R <= 4, "mtp_h_rows: two rows a block");
+    float * const s_rs = misc(smem);
+    if (warp < 2 && 2 * warp + j < R) {
+        float acc = 0.f;
+        for (int i = lane; i < U_D; i += 32) acc += __ldcg(cB.qn.ssq + (2 * warp + j) * U_D + i);
+        acc = wsum(acc);
+        if (lane == 0) s_rs[warp] = rsqrtf(acc / (float) D + EPS);
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int k = 0; k < 2; k++) {
+        const int t = 2 * k + j;
+        if (t >= R || !mr.live[t]) continue;
+        float * const dst = cBs[view_full(t)].hm;
+        for (int e = threadIdx.x; e < D; e += NT) dst[e] = __ldcg(cB.xm + t * D + e) * s_rs[k] * cW.shnorm[e];
+    }
+    __syncthreads();
+}
+
+// lane slot i's draft attention in the pass for draft k + 1, its row at position pos: -1: attn_core over every position; else mtp_attn's kernel, and
+// > 0: the first tile its draft steps read whatever it weighed (mtp_list_t0's rule)
+__device__ __forceinline__ int mtp_lane_t0(const Launch & P, int li, int pos, int k) {
+    const int p1 = pos - k + 1; // (the launch's P + 1)
+    if (!(cW.lnf & LNF_DLIST) || !cW.mtp1 || p1 < cW.dl_from || (MA_OLD && !cB.kvrow[N_ATT_SLOTS - 1])) return -1; // (every view has the same formats)
+    return cW.dl_n && P.ln[li].nd > 1 ? (p1 - MA_NEW) / ATP : 0;
+}
 // a full MTP pass over one row per lane (k = 0: the lanes' last catch-up rows, k >= 1: their draft-k rows) -> draft k + 1
 template <int R>
 __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, const int (&li)[NSEQ], int k, unsigned & epoch) {
     uint8_t * const sm = smem;
     mtp_pf_m0eh();
     mtp_m0_rows<R>(mr);
+    if (k == 1) { // (the lanes' lists, on blocks without an M0 unit)
+        static_assert(R * MTP_M0_NB + R <= NVH, "a block per lane beside the M0 units");
+        const int i = gridDim.x - 1 - blockIdx.x;
+        if (i < R && mr.live[i]) {
+            const int t0 = mtp_lane_t0(P, li[i], mr.pos[i], k);
+            if (t0 > 0) {
+                set_view(view_mtp(i));
+                mtp_pick(cW.dl_n, t0);
+                set_view(0);
+            }
+        }
+    }
     gsync(epoch, PH_MTP_M0);
     const LayerW & W = cW.L[NL];
     resid_any<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
@@ -7302,9 +7798,15 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
     for (int i = 0; i < R; i++) {
         if (!mr.live[i]) continue;
         set_view(view_mtp(i));
-        attn_core<1>(W, 16, mr.pos[i], sm, ab0);
+        const int pos = mr.pos[i], t0 = mtp_lane_t0(P, li[i], pos, k), np = k > 0 && t0 > 0 ? cW.dl_n : 0;
         int nch, cs;
-        attn_dims_w(mr.pos[i] + 1, mtp_ws(N_ATT_SLOTS - 1, mr.pos[i]), nch, cs); // (attn_core<1>'s partition)
+        if (t0 >= 0) {
+            mtp_attn_pass(W, pos, 1, np, np ? t0 : 0, k == 0 && t0 > 0, ab0);
+            attn_dims(ma_tiles(np, np ? t0 : 0, pos + 1) * ATP, nch, cs);
+        } else {
+            attn_core<1>(W, 16, pos, sm, ab0);
+            attn_dims_w(pos + 1, mtp_ws(N_ATT_SLOTS - 1, pos), nch, cs); // (attn_core<1>'s partition)
+        }
         ab0 += NKV * nch;
     }
     set_view(0);
@@ -7314,8 +7816,20 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
     for (int i = 0; i < R; i++) {
         if (!mr.live[i]) continue;
         set_view(view_mtp(i));
-        attn_combine<1>(mr.pos[i], mtp_ws(N_ATT_SLOTS - 1, mr.pos[i]), N_ATT_SLOTS - 1, ab0);
+        const int pos = mr.pos[i], t0 = mtp_lane_t0(P, li[i], pos, k), np = k > 0 && t0 > 0 ? cW.dl_n : 0;
+        if (t0 >= 0) attn_combine<1>(ma_tiles(np, np ? t0 : 0, pos + 1) * ATP - 1, 0, N_ATT_SLOTS - 1, ab0); // (the pass's chunks)
+        else attn_combine<1>(pos, mtp_ws(N_ATT_SLOTS - 1, pos), N_ATT_SLOTS - 1, ab0);
         ab0 += NH / 4;
+    }
+    if (k == 0) { // what the tiles weighed in this pass
+        int m = 0, q = 0;
+        for (int i = 0; i < R; i++) m += mr.live[i] && mtp_lane_t0(P, li[i], mr.pos[i], 0) > 0;
+        for (int i = 0; i < R; i++) {
+            const int t0 = mr.live[i] ? mtp_lane_t0(P, li[i], mr.pos[i], 0) : 0;
+            if (t0 <= 0) continue;
+            set_view(view_mtp(i));
+            mtp_pick_score_b(mr.pos[i], t0, q++, m);
+        }
     }
     set_view(0);
     gsync(epoch, PH_MTP_ATTN_COMB);
@@ -7326,16 +7840,23 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
     mtp_pf_resid(W.fd, 12);
     gsync(epoch, PH_MTP_FFN_GU);
     resid_any<R, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
-    mtp_pf_head();
+    const bool sk = cW.sk_draft && (cW.lnf & LNF_DRAFT);
+    if (!sk) mtp_pf_head();
     gsync(epoch, PH_MTP_FFN_DOWN);
-    for (int i = 0; i < R; i++) { // (block 0)
+    if (sk) { // the rows turned for the sketch; the h rows on the blocks behind them
+        mtp_h_rows<R>(mr);
+        sk_pf(cW.sd, SD_TILE, (cW.sk_draft + 15) / 16);
+        sd_rotate<R>(cB.qn, 0, 0);
+        gsync(epoch, PH_MTP_ROT);
+    }
+    for (int i = 0; i < R && !sk; i++) { // (block 0)
         if (!mr.live[i]) continue;
         set_view(view_mtp(i));
         write_h_rows<1>(cB.xm, cB.qn, cW.shnorm, cB.hm, 0, false, sm);
     }
     // the lanes' draft heads (mtp_pass's, each over its lane's draft vocabulary with its lane's sampling) in one grid pass
-    // over every lane's row per kind: the greedy lanes' (argmax), then the sampled ones' (top-k; MK_SPEC_LOG: every lane's,
-    // as its logged lists need); the rows of lanes not in a pass are computed and dropped. Row i's control (the lane's
+    // over every lane's row on the sketch, else in one per kind: the greedy lanes' (argmax), then the sampled ones' (top-k; MK_SPEC_LOG:
+    // every lane's, as its logged lists need); the rows of lanes not in a pass are computed and dropped. Row i's control (the lane's
     // drafted token, confidence and gates, as mtp_pass's) runs on warp i of the last block. (No penalty: a batched launch
     // has none.)
     set_view(0);
@@ -7349,7 +7870,7 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
     LvRows * const lr = reinterpret_cast<LvRows *>(mm + LM_LVR);
     int * const s_tok = reinterpret_cast<int *>(mm + 400);
     for (int g = 0; g < 2; g++) {
-        const unsigned rows = g ? ps : pg;
+        const unsigned rows = sk ? g ? 0u : pg | ps : g ? ps : pg;
         if (!rows) continue;
         if (threadIdx.x < R) { // row t's entry of lm_head's table (lm_head reads it after its fill's barrier)
             const int t = threadIdx.x;
@@ -7370,9 +7891,12 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
         }
         uint8_t * const lvb = reinterpret_cast<uint8_t *>(lr);
     #if MK_SPEC_LOG
-        const bool lastb = lm_head<R, true, false, true, true>(0, true, lvb, s_tok);
+        const bool lastb = sk ? sk_draft_heads(rows, s_tok) : lm_head<R, true, false, true, true>(0, true, lvb, s_tok);
+        if (lastb && sk && threadIdx.x < R * 32 && (rows >> (threadIdx.x >> 5) & 1)) // (the logged list)
+            lr->cand[threadIdx.x >> 5][threadIdx.x & 31] = reinterpret_cast<const float2 *>(sm + SM_CAND)[threadIdx.x];
     #else
-        const bool lastb = g ? lm_head<R, true, false, true, true>(0, true, lvb, s_tok)
+        const bool lastb = sk ? sk_draft_heads(rows, s_tok)
+                         : g ? lm_head<R, true, false, true, true>(0, true, lvb, s_tok)
                              : lm_head<R, false, false, true, true>(0, true, lvb, s_tok);
     #endif
         if (lastb) {
@@ -7411,7 +7935,7 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
             __syncthreads();
             if (w < R && (rows >> w & 1)) mtp_pf_embd(s_tok[R + w]); // (the row's next draft's token_embd row to L2)
         }
-        if (g == 0 && ps) mtp_pf_head(); // (the next pass's first rows)
+        if (g == 0 && ps && !sk) mtp_pf_head(); // (the next pass's first rows)
         gsync(epoch, PH_MTP_LMHEAD);
     }
 }

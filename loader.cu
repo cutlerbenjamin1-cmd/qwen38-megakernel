@@ -1361,7 +1361,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     mem_mark("token_embd");
     wv_dev_done();
     hw.tune = pol.tune, hw.mix8 = pol.mix8, hw.mix5 = pol.mix5; // (the defaults: set_policy changes them)
-    hw.sk_draft = sk_on(pol), hw.sk_main = sk_main_on(pol);
+    hw.sk_draft = sk_on(pol), hw.sk_main = sk_main_on(pol), hw.lnf = sk_lanes_on(pol) ? pol.lnf : pol.lnf & ~LNF_DRAFT;
 #if MK_SK_DELAY
     hw.sk_delay = mkenv::env_int("MK_SK_DELAY", 0);
     fprintf(stderr, "[mk] MK_SK_DELAY=%d (a test build)\n", hw.sk_delay);

@@ -310,14 +310,18 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // lm_head<16, true>'s logit lines, when some number of busy slots can fill a pass of more than MAXT rows
     bool scr = false;
     for (int k = 2; k <= n; k++) scr |= par_wide && !hb.lmscr && k * lanes_tcap(k) > MAXT;
-    // the batched draft heads read the Q4_K copy of their rows, which the load leaves out when the solo head has its sketch
-    const bool dq4 = draft_q4 && !dq4_rows && !dv_in.empty() && n >= 2;
+    // else, with the output layer's sketch, room for a batched pass's bounds (skb_open)
+    const bool skb = !scr && !hb.lmscr && n >= 2 && sk_mem;
+    // batched draft heads without the sketch read the Q4_K copy of their rows, which the load leaves out when the solo head has its sketch
+    const bool dq4 = draft_q4 && !dq4_rows && !dv_in.empty() && n >= 2 && !sk_lanes_on(pol);
     // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows and the draft head's record when the
     // engine's own do not serve them
     auto slots_need = [&](int c) {
         const size_t rope = rope_win.on || kv_rows(c) > hb.ctx ? (size_t) kv_rows(c) * 32 * sizeof(float2) + 16 : 0;
-        const size_t rec = kv_rows(c) > hb.ctx ? da_rec_n(kv_rows(c)) * sizeof(float) + 16 : 0;
-        return (size_t) n * lane_bytes(c) + rope + rec + (scr ? lmscr_n() * sizeof(float) + 16 : 0) +
+        const size_t rec = n > 1 ? (size_t) n * (da_rec_n(kv_rows(c)) * sizeof(float) + MA_TILES * sizeof(short) + MA_PICK * sizeof(int) + 3 * 16)
+                           : kv_rows(c) > hb.ctx ? da_rec_n(kv_rows(c)) * sizeof(float) + 16 : 0;
+        const size_t lm = scr ? lmscr_n() : skb ? LMSCR_SK : 0;
+        return (size_t) n * lane_bytes(c) + rope + rec + (lm ? lm * sizeof(float) + 16 : 0) +
                (dq4 ? (size_t) DQ4_RB * dv_base + 16 : 0);
     };
     if (head_auto && sk_mem) { // (the slots come first: the main head keeps its table only where the largest of them fit beside it)
@@ -370,8 +374,8 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
             throw std::runtime_error(msg);
         }
     }
-    if (scr) { // (before the lanes copy hb)
-        hb.lmscr = dalloc<float>(lmscr_n());
+    if (scr || (skb && sk_mem)) { // (before the lanes copy hb; the table may be gone by now)
+        hb.lmscr = dalloc<float>(scr ? lmscr_n() : LMSCR_SK);
         CK(mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr)));
     }
     if (dq4) {
@@ -387,9 +391,6 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         rope = dalloc<float2>(rt.size(), false);
         CK(cudaMemcpy(rope, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
     }
-    // the draft head's record over a slot's positions, one for all slots: only a launch of one sequence records (mtp_one_row), and
-    // that launch is the one that reads it
-    float * const rec = kv_rows(lctx) > hb.ctx ? dalloc<float>(da_rec_n(kv_rows(lctx))) : hb.da_rec;
     const int nck = std::max(1, std::min(64, mkenv::env_int("MK_SLOT_CK", 2))); // (1-64, as MK_CK_SLOTS)
     lanes.resize(n);
     for (int k = 0; k < n; k++) {
@@ -466,7 +467,13 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         b.pcnt = nullptr;
         b.logits = nullptr;
         b.rope = rope;
-        b.da_rec = rec;
+        // the draft head's record over the slot's positions, its scores and its list: a batched launch makes and reads them for every
+        // lane at once (a slot alone: the engine's own, unless its context is longer than their record)
+        if (n > 1 || kv_rows(lctx) > hb.ctx) b.da_rec = dalloc<float>(da_rec_n(kv_rows(lctx)));
+        if (n > 1) {
+            b.da_sc = dalloc<unsigned short>(MA_TILES);
+            b.da_ls = dalloc<int>(MA_PICK);
+        }
         {
             Ctl * ce = nullptr;
             CK(mk_host_alloc(reinterpret_cast<void **>(&ce), sizeof(Ctl), cudaHostAllocMapped));
