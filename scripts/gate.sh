@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# The GPU checks of a build in one command (Linux / WSL2; the GPU to itself, ~85 min on an RTX 3090, most of it exactness):
+# The GPU checks of a build in one command (Linux / WSL2; the GPU to itself, ~95 min on an RTX 3090, most of it exactness):
 #   scripts/gate.sh -m <gguf> --record DIR   run every check, keep the outputs in DIR as a reference
 #   scripts/gate.sh -m <gguf> --ref DIR      run every check, and every output must equal DIR's
 #   scripts/gate.sh -m <gguf>                run every check against the build itself only
 # Each check prints ok / FAIL / skip; the exit status is 1 if any failed (2: bad arguments, a stale build, or an --out
 # holding a recorded reference, or files but no earlier gate run's). A reference is kept only if all its checks passed
-# (its MANIFEST says PASS), and it holds for the GPU, driver and model files it was recorded with: the token ids of a
-# sampled run or a KL report are not portable to another GPU. The MANIFEST keeps the MK_* environment the gate
-# inherited (--ref fails on another one) and the kind of build gated: release (make RELEASE=1, machine code only: what
+# (its MANIFEST says PASS), and it holds for the GPU, driver, model files and draft word list it was recorded with (the
+# files by content, whatever their names): the token ids of a sampled run or a KL report are not portable to another
+# GPU. The MANIFEST keeps the MK_* environment the gate inherited (--ref fails on another one) and the kind of build gated: release (make RELEASE=1, machine code only: what
 # the packages ship) or default (also the PTX and line tables), from cuobjdump --list-ptx of the library (unknown
 # without cuobjdump).
 # Options: --out DIR (default gate-out; --record writes to its DIR), --legs LIST (default: all, see LEGS), --model2 <gguf>
-# (a second model: one more greedy run and the 4-slot checks), --kld-ref FILE (tools/llama_ref's reference: the kld leg),
+# (a second model: the exactness checks of EX2, one more greedy run, tinv and the 4-slot checks), --draft-vocab FILE
+# (default the tree's draft_vocab_32k.bin, which the packages ship), --kld-ref FILE (tools/llama_ref's reference: the kld leg),
 # --capi FILE (default scripts/capi_checks.py) and --capi-cases "CASE ..." (default: the script's own), --python PY (with
 # jinja2 for the server checks; default python3), --port N (the server checks, default 18190), --timeout S (per run),
 # --kld-max-kl X / --kld-min-top P (the kld leg's bounds on mean KL and top-token agreement %, with or without --ref;
@@ -21,17 +22,22 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 LEGS_ALL="benches exactness pfcap cli tinv slots capi kld"
 MODEL=${MK_MODEL:-}; MODEL2=; REF=; REC=; O=gate-out; LEGS=$LEGS_ALL; KLD_REF=; PY=python3; PORT=18190; TO=1800
 KLD_MAX_KL=0.002; KLD_MIN_TOP=98.0
+DV=$REPO/draft_vocab_32k.bin
+# (what another weight mix can break: other kernels per tensor type, so the ids at each depth, the prefill's chunks, a
+# reused prompt and two slots at once)
+EX2=(--legs "depth,chunks,server,agents2" --presets "q8,F")
 CAPI=$REPO/scripts/capi_checks.py; CAPI_CASES=; ENV_DIFF=
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2; }
 die() { echo "gate: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
     case $1 in
-        -m|--model|--model2|--record|--ref|--out|--legs|--kld-ref|--capi|--capi-cases|--python|--port|--timeout|--kld-max-kl|--kld-min-top)
+        -m|--model|--model2|--draft-vocab|--record|--ref|--out|--legs|--kld-ref|--capi|--capi-cases|--python|--port|--timeout|--kld-max-kl|--kld-min-top)
             [ $# -ge 2 ] || die "option $1 needs a value" ;;
     esac
     case $1 in
         -m|--model) MODEL=$2; shift 2 ;;
         --model2) MODEL2=$2; shift 2 ;;
+        --draft-vocab) DV=$2; shift 2 ;;
         --record) REC=$2; shift 2 ;;
         --ref) REF=$2; shift 2 ;;
         --out) O=$2; shift 2 ;;
@@ -51,10 +57,11 @@ done
 [ -n "$MODEL" ] && [ -f "$MODEL" ] || die "no model file (-m <gguf> or MK_MODEL)"
 [ -z "$MODEL2" ] || [ -f "$MODEL2" ] || die "no file $MODEL2"
 [ -z "$KLD_REF" ] || [ -f "$KLD_REF" ] || die "no file $KLD_REF"
+[ -f "$DV" ] || die "no draft word list $DV (--draft-vocab)"
 [ -f "$CAPI" ] || die "no file $CAPI (--capi)"
 [ -n "$REC" ] && [ -n "$REF" ] && die "--record and --ref exclude each other"
 for l in $LEGS; do [[ " $LEGS_ALL " == *" $l "* ]] || die "unknown leg $l (legs: $LEGS_ALL)"; done
-BIN=$REPO/qwen38_mk; LIB=$REPO/libqwen38mk.so; DV=$REPO/draft_vocab_32k.bin
+BIN=$REPO/qwen38_mk; LIB=$REPO/libqwen38mk.so
 [ -x "$BIN" ] && [ -f "$LIB" ] || die "build qwen38_mk and libqwen38mk.so first (make)"
 stale=$(find "$REPO" -maxdepth 1 \( -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' \) \( -newer "$BIN" -o -newer "$LIB" \) | head -3)
 [ -z "$stale" ] || die "the binaries are older than $(printf '%s\n' "$stale" | sed 's|.*/||' | tr '\n' ' ')- run make"
@@ -85,7 +92,7 @@ exec > >(tee "$O/gate.log") 2>&1
 TEE=$!
 trap 'exec >&- 2>&-; for _ in $(seq 50); do kill -0 "$TEE" 2>/dev/null || break; sleep 0.1; done' EXIT
 
-# a model file's identity without reading 17 GB: size and the SHA-256 of its first and last 16 MiB
+# a file's name, and its content without reading 17 GB: size and the SHA-256 of its first and last 16 MiB
 fid() { echo "$(basename "$1") $(stat -c %s "$1") $({ head -c 16M "$1"; tail -c 16M "$1"; } | sha256sum | cut -c1-16)"; }
 gpu=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)
 # the MK_* environment the gate inherited, sorted (MK_MODEL: the model line; a variable whose name marks a secret, with
@@ -111,6 +118,7 @@ fi
     echo "gpu: $gpu"
     echo "model: $(fid "$MODEL")"
     [ -z "$MODEL2" ] || echo "model2: $(fid "$MODEL2")"
+    echo "draft_vocab: $(fid "$DV")"
     [ -z "$KLD_REF" ] || echo "kld_ref: $(fid "$KLD_REF")"
     echo "legs: $LEGS"
     echo "env:$mkenv"
@@ -121,9 +129,12 @@ sed 's/^/   /' "$O/MANIFEST.run"
 if [ -n "$REF" ]; then
     echo "== reference $REF"
     sed 's/^/   /' "$REF/MANIFEST"
-    for k in model model2 kld_ref; do
+    for k in model model2 draft_vocab kld_ref; do
         a=$(grep "^$k:" "$O/MANIFEST.run"); b=$(grep "^$k:" "$REF/MANIFEST")
-        [ -z "$a" ] || [ -z "$b" ] || [ "$a" = "$b" ] || die "the reference was recorded with another $k (${b#*: })"
+        [ -n "$b" ] || [ $k != draft_vocab ] || echo "   NOTE: the reference does not say which draft word list it ran"
+        # (by size and hash, its last two fields: one file can have two names)
+        [ -z "$a" ] || [ -z "$b" ] || [ "$(awk '{ print $(NF - 1), $NF }' <<< "$a")" = "$(awk '{ print $(NF - 1), $NF }' <<< "$b")" ] ||
+            die "the reference was recorded with another $k (${b#*: })"
     done
     [ "$(grep '^gpu:' "$REF/MANIFEST")" = "gpu: $gpu" ] || echo "   NOTE: recorded on another GPU / driver; a difference there may be the machine's"
     b=$(grep '^env:' "$REF/MANIFEST")
@@ -169,22 +180,32 @@ leg_benches() {
     else fail "benches: tools/mkv_test (benches/mkv_test.log)"; fi
 }
 
-# README's exact-output claims (scripts/exactness.py), and with --ref every result equal to the reference's run
+# README's exact-output claims (scripts/exactness.py), and with --ref every result equal to the reference's run; with
+# --model2 the checks of EX2 on it too
 leg_exactness() {
-    local a=(-m "$MODEL" --out "$O/exactness/run" --port "$PORT")
+    exactness_on exactness "$MODEL" run exactness.log
+    if [ -n "$MODEL2" ]; then exactness_on "exactness m2" "$MODEL2" run_m2 exactness_m2.log "${EX2[@]}"
+    else skip "exactness m2: no --model2"; fi
+}
+exactness_on() { # name, model, its results' folder, its log, more options
+    local what=$1 run=$3 log=$O/exactness/$4 l
+    local a=(-m "$2" --out "$O/exactness/$3" --port "$PORT" --draft-vocab "$DV")
+    shift 4
     if [ -n "$REF" ]; then
-        if grep -q '^legs:.*\bexactness\b' "$REF/MANIFEST"; then a+=(--compare "$REF/exactness/run")
-        else skip "exactness reference: NOTE: leg exactness not recorded (results not compared)"; fi
+        # (the second model's results: only a reference with --model2 has them)
+        if grep -q '^legs:.*\bexactness\b' "$REF/MANIFEST" && { [ "$run" = run ] || grep -q '^model2:' "$REF/MANIFEST"; }; then
+            a+=(--compare "$REF/exactness/$run")
+        else skip "$what reference: NOTE: not recorded (results not compared)"; fi
     fi
-    "$PY" "$REPO/scripts/exactness.py" "${a[@]}" > "$O/exactness/exactness.log" 2>&1 < /dev/null
-    local rc=$? l
-    grep -E '^(PASS|FAIL)' "$O/exactness/exactness.log" | sed 's/^/   /'
-    [ $rc = 0 ] && ok "exactness: $(grep -c '^PASS' "$O/exactness/exactness.log") checks" || fail "exactness: exit $rc (exactness/exactness.log)"
+    "$PY" "$REPO/scripts/exactness.py" "${a[@]}" "$@" > "$log" 2>&1 < /dev/null
+    local rc=$?
+    grep -E '^(PASS|FAIL)' "$log" | sed 's/^/   /'
+    [ $rc = 0 ] && ok "$what: $(grep -c '^PASS' "$log") checks" || fail "$what: exit $rc (${log#"$O"/})"
     # a check the script could not run here (its SKIP lines: e.g. image without a vision projector), and results of this
     # run the reference has none of (checks added since it was recorded): notes, not failures
-    while read -r l; do skip "exactness ${l#SKIP }: NOTE"; done < <(grep '^SKIP ' "$O/exactness/exactness.log")
-    if [ -n "$REF" ] && grep -q '^     (not compared: ' "$O/exactness/exactness.log"; then
-        skip "exactness reference: NOTE: results of one run only are not compared (exactness/exactness.log: not compared)"
+    while read -r l; do skip "$what ${l#SKIP }: NOTE"; done < <(grep '^SKIP ' "$log")
+    if [ -n "$REF" ] && grep -q '^     (not compared: ' "$log"; then
+        skip "$what reference: NOTE: results of one run only are not compared (${log#"$O"/}: not compared)"
     fi
 }
 
@@ -305,7 +326,7 @@ leg_slots() {
         set -f # (no pathname expansion of $e: MK_KV values hold *)
         shift 2
         # shellcheck disable=SC2086
-        env $e timeout -s KILL "$TO" "$PY" "$REPO/bench/slots_bench.py" "$@" --lib "$LIB" > "$d/$k.out" 2>&1 < /dev/null
+        env $e timeout -s KILL "$TO" "$PY" "$REPO/bench/slots_bench.py" "$@" --lib "$LIB" --draft-vocab "$DV" > "$d/$k.out" 2>&1 < /dev/null
     }
     same_as_solo() { # name, env, model, slot count or "stagger", then more slots_bench.py arguments
         local k=$1 e=$2 m=$3 mode=exact n=$4

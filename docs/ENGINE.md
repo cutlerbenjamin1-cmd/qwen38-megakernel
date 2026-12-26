@@ -79,7 +79,9 @@ next-token distributions (same GGUF; reference: llama.cpp b10246 generating toke
 the q8_0 KV cache agrees on 98.737% of the top tokens with a mean KL divergence of 0.00119 nats (without exact reuse,
 the CLI's default; with it 98.662% / 0.00118, 2026-10-14). llama.cpp's own batched run scores 98.489% / 0.00166
 against the same reference: a scale for how far two orderings of the same arithmetic drift apart, since the reference
-is not exact either (it rounds its KV cache to q8_0). Most disagreements are near-ties. The
+is not exact either (it rounds its KV cache to q8_0 and the activations of its matrix products to 8 bits). Against the
+engine's own prefill path, which does not round them, decode is measured in
+[BENCHMARKS.md](BENCHMARKS.md#against-the-engines-own-exact-path). Most disagreements are near-ties. The
 tables (the prefill-only and `mixed` paths, 32k to 160k context, Q4_K_M, image prompts) and the commands that
 reproduce them are in [BENCHMARKS.md](BENCHMARKS.md#against-llamacpp).
 

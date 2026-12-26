@@ -3,7 +3,7 @@ prefill chunk by context and cache, preset F above 176k, on Windows the draft he
 images): each runs here from a copy of scripts/ beside a stand-in server/mk_server.py that prints the command line and
 the MK_* environment it gets, which must be today's (README.md's defaults, CONFIGURATION.md's launcher table). The
 interpreter is this Python, given by its full path (no PATH search). serve.sh needs bash (skipped on Windows);
-serve.bat runs on Windows only."""
+serve.bat runs on Windows only. The steps of the packages' QUICKSTART.txt run here too, against the same stand-in."""
 import json
 import os
 import re
@@ -93,7 +93,7 @@ class Launcher:
         self.root, self.models, self.home = d / "mk", d / "models", d / "home"
         for p in (self.root / "scripts", self.root / "server", self.models, self.home):
             p.mkdir(parents=True)
-        shutil.copyfile(ROOT / "scripts" / self.NAME, self.root / "scripts" / self.NAME)
+        shutil.copy(ROOT / "scripts" / self.NAME, self.root / "scripts" / self.NAME)  # (executable, as a package holds it)
         (self.root / "server" / "mk_server.py").write_text(STUB, encoding="utf-8")
         (self.root / self.LIB).write_bytes(b"")
         self.model = self.models / "model.gguf"
@@ -394,6 +394,100 @@ class ServeBatTests(Launcher, unittest.TestCase):
 
 if os.name != "nt":
     del ServeBatTests
+
+
+def quickstart(name):
+    """the QUICKSTART.txt that scripts/<name> writes into its package"""
+    text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+    if name.endswith(".sh"):
+        return re.search(r"QUICKSTART\.txt\" << 'EOF'\n(.*?)\nEOF\n", text, re.S)[1]
+    lines = re.search(r'QUICKSTART\.txt" @\(\n(.*?)\n\)\n', text, re.S)[1].splitlines()
+    return "\n".join(re.fullmatch(r'\s*"([^"`$]*)",?', ln)[1] for ln in lines)
+
+
+def commands(text):
+    """a quick start's command lines, without a step's label and a comment"""
+    got = [re.sub(r"\s+#.*", "", re.sub(r"^\d\. [^:]*: +", "", ln)).strip() for ln in text.splitlines()]
+    return [c for c in got if re.match(r"(python3? |\.venv\b|export |set |MK_\w+=|scripts[/\\])", c)]
+
+
+def download(text):
+    """(the files of a quick start's hf download line, the folder it puts them in)"""
+    m = re.search(r"hf download \S+ ((?:\S+\.gguf )+)--local-dir (\S+)", text)
+    return m[1].split(), m[2]
+
+
+class QuickstartTextTests(unittest.TestCase):
+    def test_what_they_name_is_the_launchers(self) -> None:
+        for packager, launcher, home, sep in (("package_release.sh", "serve.sh", "~", "/"),
+                                              ("package_release.ps1", "serve.bat", "%USERPROFILE%", "\\")):
+            text, script = quickstart(packager), (ROOT / "scripts" / launcher).read_text(encoding="utf-8")
+            files, folder = download(text)
+            path = sep.join((folder, files[0])).replace(home, "$HOME" if home == "~" else home)
+            self.assertTrue(re.search(r"MK_MODEL(:-|=)" + re.escape(path), script), f"{launcher}'s model is not {path}")
+            self.assertTrue(files[1] in script, files[1])
+            for name in set(re.findall(r"\bMK_\w+", text)):
+                self.assertTrue(re.search(r"\b" + name + r"\b", script), f"{packager} names {name}, which {launcher} does not read")
+            for doc in re.findall(r"\bdocs[/\\]\w+\.md", text):
+                self.assertTrue((ROOT / doc.replace("\\", "/")).is_file(), doc)
+
+
+class QuickstartTests(Launcher, unittest.TestCase):
+    """step 3 of this system's quick start, in a package folder with steps 1 and 2 done"""
+    WIN = os.name == "nt"
+    NAME, LIB, VISION = (("serve.bat", "qwen38mk.dll", "qwen38vision.dll") if WIN else
+                         ("serve.sh", "libqwen38mk.so", "libqwen38vision.so"))
+
+    @unittest.skipUnless(WIN or shutil.which("bash"), "serve.sh: bash")
+    def test_each_step_starts_the_server_it_describes(self) -> None:
+        text = quickstart("package_release.ps1" if self.WIN else "package_release.sh")
+        steps = commands(text)
+        self.assertRegex(steps[0], r"^python3? -m venv \.venv")
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(self.root / ".venv")], check=True, timeout=120)
+        files, folder = download(text)
+        folder = Path(re.sub(r"^(~|%USERPROFILE%)", lambda m: str(self.home), folder))
+        folder.mkdir(parents=True)
+        for f in files:
+            (folder / f).write_bytes(b"GGUF")
+        (self.root / self.VISION).write_bytes(b"")
+        self.assertIn("http://127.0.0.1:8080", text)
+        self.assertIn("120k context", text)
+        sets, runs = [], []
+        for c in (re.sub(r"MK_MODEL=\S+", lambda m: f"MK_MODEL={self.model}", c) for c in steps if ".venv" not in c or "MK_" in c):
+            if re.match(r"(export|set) ", c):
+                sets.append(c)
+            else:
+                runs.append(sets + [c])
+        if len(sets) > len(runs[-1]) - 1:  # (a setting shown after the last start)
+            runs.append(sets + [r"scripts\serve.bat" if self.WIN else "scripts/serve.sh"])
+        self.assertGreaterEqual(len(runs), 3)
+        for run in runs:
+            got = self.follow(run)
+            argv, env = got["argv"], got["env"]
+            args = run[-1].split(self.NAME)[1].split()
+            port, ctx = args + ["8080", "120000"][len(args):]
+            own = any("MK_MODEL=" in c for c in run)
+            self.assertTrue(os.path.samefile(got["prefix"], self.root / ".venv"), (run, got))
+            self.assertEqual((self.flags(argv, "--port"), self.flags(argv, "-c")), (port, ctx), run)
+            self.assertTrue(os.path.samefile(self.flags(argv, "-m"), self.model if own else folder / files[0]), (run, argv))
+            self.assertEqual("MK_KV" in env, int(ctx) > 176000, run)
+            if not own:
+                self.assertTrue(os.path.samefile(self.flags(argv, "--mmproj"), folder / files[1]), (run, argv))
+
+    def follow(self, lines):
+        """what the stand-in server got from these lines, typed into a new shell in the package's folder"""
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("MK_")}
+        env["USERPROFILE" if self.WIN else "HOME"] = str(self.home)
+        if self.WIN:
+            script = Path(self.tmp.name, "steps.bat")
+            script.write_text("\r\n".join(["@echo off", *lines[:-1], "call " + lines[-1]]) + "\r\n", encoding="utf-8", newline="")
+            cmd = [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(script)]
+        else:
+            cmd = ["bash", "-c", "\n".join(lines)]
+        r = subprocess.run(cmd, cwd=self.root, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        line = next((ln for ln in r.stdout.splitlines() if ln.startswith("STUB ")), None)
+        self.assertEqual((r.returncode, line is not None), (0, True), f"{lines}\n{r.stdout}{r.stderr}")
+        return json.loads(line[5:])
 
 
 class ServeBatSourceTests(unittest.TestCase):

@@ -19,7 +19,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "exactness.py")
 
 # qwen38_mk: ids and a digest from the prompt (+ STUB_SALT); STUB_BREAK=d<n> / cap<n> / policy <spec> changes them at that
-# depth / chunk / draft policy (a job's --policy, else MK_POLICY, as the engine takes it; at depths above 0); depths above
+# depth / chunk / draft policy (a job's --policy, else MK_POLICY, as the engine takes it; at depths above 0), win/d<n> at that
+# depth with MK_KV_WIN_ALL; every prompt has STUB_PROMPT tokens (1275: the 12 ids pass position 1280); depths above
 # 0 report drafts unless STUB_NO_DRAFTS=1; with MK_VERBOSE the prefill chunk line (STUB_BREAK=pfcap: 2048 whatever
 # MK_PF_CAP asks; nopfline: none). Both stubs append the MK_* environment they were started with to STUB_ENV_LOG
 STUB_ENV = r'''
@@ -44,15 +45,16 @@ def run(args, out, err):
         elif a == "--policy": policy = args[i + 1]; i += 1
         elif a in ("-n", "-o", "--top-p", "--top-k", "--seed"): i += 1
         i += 1
-    kv = os.environ.get("MK_KV", "")
+    kv = os.environ.get("MK_KV", "").replace("K*=8,V*=8", "")  # (the q8_0 cache by another name)
     brk = os.environ.get("STUB_BREAK", "") in ("d" + depth, "cap" + os.environ.get("MK_PF_CAP", "-"),
                                                "policy " + policy if depth != "0" else "-",  # (a policy only chooses drafts)
+                                               "win/d" + depth if os.environ.get("MK_KV_WIN_ALL") else "-",
                                                kv + "/d" + depth if kv else "-", kv + "/cap" + os.environ.get("MK_PF_CAP", "-") if kv else "-")
     h = hashlib.sha256((os.environ.get("STUB_SALT", "") + kv + prompt + ("s" if sampled else "")).encode()).digest()
     ids = [str(b) for b in h[:12]]
     if brk: ids[5] = "99999"
     out.write("IN_IDS: 1 2 3\nIDS: " + " ".join(ids) + "\n")
-    err.write("[mk] prompt %d tok in 0.1 s\n" % len(prompt.split()))
+    err.write("[mk] prompt %s tok in 0.1 s\n" % os.environ.get("STUB_PROMPT", "1275"))
     drafts = 0 if depth == "0" or os.environ.get("STUB_NO_DRAFTS") else 6
     err.write("[mk] decode 12 tok in 0.1 s = 1.00 tok/s | cycles 4, accepted %d/%d drafts (50.0%%), 3.00 tok/cycle\n"
               % (drafts // 2, drafts))
@@ -80,7 +82,7 @@ else:
 '''
 
 # the server's Python: answers /health and chat requests, reporting reused prompt tokens from a server's second request
-# on, except that a server that parks nothing (MK_PARK_MIB=0) or has slots of its own (--agents 2) reuses only the last
+# on, except that a server that parks nothing (MK_PARK_MIB=0) or has slots of its own (--agents 2, 3) reuses only the last
 # request's first message (STUB_BREAK=sticky: these reuse as the others do); STUB_BREAK=warm changes every reply after a
 # server's first but those that reuse nothing, STUB_BREAK=nocache reports no reuse, STUB_BREAK=solo<n>
 # changes the replies of a server started with MK_PF_SOLO=n, STUB_BREAK=nolog logs no park or side request; /v1/messages
@@ -88,14 +90,14 @@ else:
 # without --mmproj is refused; with --agents and -v the slot prefill chunk line (STUB_BREAK=slotchunk: 0 whatever
 # MK_PF_SOLO asks; noslotline: none), with -v the engine's prefill chunk line (STUB_BREAK=nochunkline: none).
 # STUB_BREAK=srvd0 changes the replies of a server started with -d 0; its reply lines name drafts unless -d is 0 or
-# STUB_NO_DRAFTS=1. With --agents 2 a chat request takes 0.4 s and GET /slots shows the requests in
+# STUB_NO_DRAFTS=1. With --agents 2 or 3 a chat request takes 0.4 s and GET /slots shows the requests in
 # flight as decoding (STUB_BREAK=serial: one at a time; beside: a reply that had another beside it changes)
 STUB_SERVER = STUB_ENV + r'''
 import contextlib, hashlib, json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port = int(sys.argv[sys.argv.index("--port") + 1])
 served, last = [0], [None]
-AG2 = "--agents" in sys.argv and sys.argv[sys.argv.index("--agents") + 1] == "2"
+SLOTS = int(sys.argv[sys.argv.index("--agents") + 1]) if "--agents" in sys.argv else 0
 inflight, lock, serial = [0], threading.Lock(), threading.Lock()
 if os.environ.get("MK_KV_WIN") and os.environ.get("STUB_BREAK") != "nowindow":
     print("[mk] KV recent window", flush=True)
@@ -117,7 +119,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def do_GET(self):
         if self.path == "/slots":
-            self.send([{"id": i, "state": "decode" if i < inflight[0] else "idle"} for i in range(2)])
+            self.send([{"id": i, "state": "decode" if i < inflight[0] else "idle"} for i in range(SLOTS)])
             return
         self.send({"status": "ok"})
     def do_POST(self):
@@ -126,7 +128,7 @@ class H(BaseHTTPRequestHandler):
             self.send({"tokens": json.loads(body)["content"].split()})
             return
         beside = False
-        if AG2:
+        if SLOTS > 1:
             with serial if os.environ.get("STUB_BREAK") == "serial" else contextlib.nullcontext():
                 with lock:
                     inflight[0] += 1
@@ -137,14 +139,14 @@ class H(BaseHTTPRequestHandler):
         served[0] += 1
         d = json.loads(body)
         opening = d.get("system") or d.get("instructions") or (d.get("messages") or d.get("input"))[0]["content"]
-        forgets = (AG2 or os.environ.get("MK_PARK_MIB") == "0") and os.environ.get("STUB_BREAK") != "sticky"
+        forgets = (SLOTS > 1 or os.environ.get("MK_PARK_MIB") == "0") and os.environ.get("STUB_BREAK") != "sticky"
         fresh = served[0] == 1 or forgets and opening != last[0]
         last[0] = opening
         if served[0] > 1 and os.environ.get("STUB_BREAK") != "nolog":
             print("#2 parked the cached conversation\n#2 side request done", flush=True)
         if drafts != "0" and not os.environ.get("STUB_NO_DRAFTS"):
             print("#1 reply: 7 tok in 0.1 s | 2.33 tok/cycle, 50% of 1,024 drafts accepted | finish stop", flush=True)
-        key = os.environ.get("STUB_SALT", "") + os.environ.get("MK_KV", "") + json.dumps(d, sort_keys=True)
+        key = os.environ.get("STUB_SALT", "") + os.environ.get("MK_KV", "").replace("K*=8,V*=8", "") + json.dumps(d, sort_keys=True)
         text = hashlib.sha256(key.encode()).hexdigest()[:24]
         if os.environ.get("STUB_BREAK") == "warm" and not fresh: text += "!"
         if os.environ.get("STUB_BREAK") == "solo" + os.environ.get("MK_PF_SOLO", "-"): text += "?"
@@ -216,12 +218,13 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         passes = [ln for ln in out.splitlines() if ln.startswith("PASS ")]
         self.assertEqual(len(passes), len(set(passes)), out)  # (no check twice)
-        # depth 2 + D, F; mtp 2 + D, F; long q8 2 + D, F; policy 1 + F; chunks 2 per cache; server 3 per cache; per cache: park
-        # 3 + side 2, resume 3, deep 5; full 1; agents 1 + F; agents2 2 + F; thinking 2 (image: skipped, no --mmproj)
+        # depth 2 + D, F; mtp 2 + D, F; long q8 2 + D, F; policy 1 + F; chunks 2 per cache; window 1 + 3; server 3 per cache;
+        # per cache: park 3 + side 2, resume 3, deep 5; full 1; agents 1 + F; agents2 2 + F; agents3 3 + F; thinking 2
+        # (image: skipped, no --mmproj)
         self.assertEqual(collections.Counter(re.match(r"PASS (\w+)", ln)[1] for ln in passes),
-                         {"depth": 4, "mtp": 4, "long": 4, "policy": 2, "chunks": 6, "server": 9, "park": 15, "resume": 9,
-                          "deep": 15, "full": 1, "agents": 2, "agents2": 4, "thinking": 2}, out)
-        self.assertIn("77 passed, 0 failed", out)
+                         {"depth": 4, "mtp": 4, "long": 4, "policy": 2, "chunks": 6, "window": 4, "server": 9, "park": 15,
+                          "resume": 9, "deep": 15, "full": 1, "agents": 2, "agents2": 4, "agents3": 6, "thinking": 2}, out)
+        self.assertIn("87 passed, 0 failed", out)
         self.assertIn("SKIP image: no vision projector", out)
 
     def test_a_depth_that_changes_the_ids_fails(self) -> None:
@@ -451,6 +454,29 @@ class ExactnessScriptTests(unittest.TestCase):
         rc, out = self.run_script("ag2s", "--legs", "agents2", "--presets", "q8", STUB_BREAK="serial")
         self.assertEqual(rc, 1, out)
         self.assertEqual(out.count("GET /slots never showed both requests decoding (at most 1 at once)"), 2, out)
+
+    def test_three_requests_at_once_that_answer_differently_from_alone_fail(self) -> None:
+        rc, out = self.run_script("ag3b", "--legs", "agents3", "--presets", "q8,F", STUB_BREAK="beside")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL agents3, essay: the greedy reply beside two other requests (--agents 3) equals the reply alone", out)
+        self.assertIn("FAIL agents3 F, code: ", out)
+        rc, out = self.run_script("ag3s", "--legs", "agents3", "--presets", "q8", STUB_BREAK="serial")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("GET /slots never showed all three requests decoding (at most 1 at once)"), 3, out)
+
+    def test_a_window_of_8_bit_rows_that_changes_the_ids_fails(self) -> None:
+        for brk in ("win/d0", "win/d7"):
+            rc, out = self.run_script("win" + brk[-1], "--legs", "window", STUB_BREAK=brk)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("FAIL window: greedy ids with a window of 8-bit rows beside the q8_0 cache equal those without one "
+                          "(positions 1275 to 1287)", out)
+            self.assertIn("3 passed, 1 failed", out)  # (the warm server's turns)
+        rc, out = self.run_script("winin", "--legs", "window", STUB_PROMPT="1281")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no multiple of 640 among them, so the window never moved", out)
+        rc, out = self.run_script("winoff", "--legs", "window", STUB_BREAK="nowindow")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL window_d0: the engine reports no KV window", out)
 
     def test_a_callers_kv_settings_do_not_reach_the_q8_checks(self) -> None:
         # a shell that serves preset F (MK_KV, MK_KV_WIN): the q8 checks still run, and record, the q8_0 cache's results
