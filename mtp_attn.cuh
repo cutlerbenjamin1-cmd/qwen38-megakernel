@@ -68,6 +68,13 @@ __device__ __forceinline__ int ma_frag_row(int lane, int ld) { return (lane & 7)
 // expands the low-bit K(j + 1) and V(j - 1) to bytes (warps 4-11 and 13-15, V's last 8 rows 4-11: the softmax warp sets the
 // pace when it expands rows too) and issues the copies of K(j + 4) and V(j + 2) (warps 12-15) into the stages that K(j - 1) and V(j - 3) left at the last barrier. So a copy has two intervals to land (three
 // on an all-q8 slot, which has nothing to expand): with one row the products are short and the copies' latency sets the pace.
+// The kernel for slots that are not in the row format: a build without those formats (MK_KV_OLD=0) leaves it out
+#if !defined(MK_KV_OLD) || MK_KV_OLD || MK_MAXD > 8 || MK_ATT_I8
+#define MA_OLD 1
+#else
+#define MA_OLD 0
+#endif
+#if MA_OLD
 // LS: the pass has a list (a draft step: one row to store, nothing to record); without it np and t0 are 0. An instance each: the
 // scan of everything keeps no list in its registers
 template <bool LS>
@@ -336,14 +343,17 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
     }
 }
 
+#endif
+
 __device__ __forceinline__ void mtp_attn_pass(const LayerW & W, int pos, int R, int np, int t0, bool rec) {
-    if (cB.kvrow[MA_SLOT]) {
+    if (!MA_OLD || cB.kvrow[MA_SLOT]) {
         const RowDA da{R, np, t0, rec};
         if (cB.kvb[0][MA_SLOT] == 8) np ? attn_core_row<1, true, 2>(W, MA_SLOT, pos, 0, da) : attn_core_row<1, true, 1>(W, MA_SLOT, pos, 0, da);
         else np ? attn_core_row<1, false, 2>(W, MA_SLOT, pos, 0, da) : attn_core_row<1, false, 1>(W, MA_SLOT, pos, 0, da);
-    } else {
-        np ? mtp_attn<true>(W, pos, R, np, t0, rec) : mtp_attn<false>(W, pos, R, np, t0, rec);
     }
+#if MA_OLD
+    else np ? mtp_attn<true>(W, pos, R, np, t0, rec) : mtp_attn<false>(W, pos, R, np, t0, rec);
+#endif
 }
 
 // the tiles a block's first intervals wait for (K 0 .. 3, V 0 .. 2), to L2 from the end of the phase before mtp_attn

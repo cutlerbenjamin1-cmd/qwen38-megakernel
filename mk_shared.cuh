@@ -398,7 +398,8 @@ struct ModelW {
 enum {
     TUNE_FDISC = 1, // resid_wv, ffn_down at 5 rows and more: the split-K partial lines discarded once they are summed
     TUNE_ADISC = 2, // attn_combine: the attention's partial lines discarded once they are summed
-    TUNE_ALL = 3
+    TUNE_GLU = 4,   // glu_store: the tokens' shuffle chains interleaved
+    TUNE_ALL = 7
 };
 
 // Quantised activation vector(s) in the "unit" layout consumed by the GEMV:

@@ -186,7 +186,7 @@ bench/kvattn_tinv: bench/kvattn_bench.cu build/kvattn/kvattn_new.inc build/kvatt
 # mtp_attn_bench check: the draft head's one-row attention (mtp_attn.cuh) against the decode attention above, bit for bit, and
 # its list of tiles against a host sort
 bench/mtp_attn_bench: bench/mtp_attn_bench.cu mtp_attn.cuh kvrow.cuh attn_row.cuh build/kvattn/kvattn_new.inc mk_shared.cuh
-	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -I. -Ibench/stub -Ibuild/kvattn $< -o $@
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -DMK_KV_OLD=1 -I. -Ibench/stub -Ibuild/kvattn $< -o $@
 
 # mmq_bench check: the prefill GEMM kernels (prefill_gemm.cuh) against a scalar reference on the engine's layouts
 bench/mmq_bench: bench/mmq_bench.cu prefill_gemm.cuh mk_shared.cuh mk_launch.h wv_host.cuh

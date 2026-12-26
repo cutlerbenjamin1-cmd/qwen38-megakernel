@@ -110,7 +110,7 @@ struct MKEngine::Impl {
         int newest = 1, feed = 8;
         // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5). mix8: 8-row launches gain
         // from about 27k positions on (attn_core -3% at 45k, -5.8% at 109k), launches of up to 5 rows at no context
-        int tune = TUNE_FDISC | TUNE_ADISC, mix8 = 28672, mix5 = INT_MAX;
+        int tune = TUNE_ALL, mix8 = 28672, mix5 = INT_MAX;
         // mtp1: in contexts of dlfrom positions and more the draft head's passes run one row from the attention on, the same drafts
         // (ModelW::mtp1). With it, dlist: the draft steps after a launch's first read this many blocks of 32 positions, those that
         // weighed most in the first one, and the newest 1,024 positions (0: every position); 266 fill the attention's 80 items
