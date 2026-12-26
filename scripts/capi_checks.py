@@ -1251,14 +1251,14 @@ def case_slots_rows(L):
         return tot
     alone = [run([s])[0][0] for s in range(4)]
     seen = {}
-    for n, policies in ((2, ("", "lwide=1", "lwide=2")), (3, ("lgate=3", "", "ldeal=1")), (4, ("", "lgate=5", "ldeal=1"))):
+    for n, policies in ((2, ("", "lwide=1", "lwide=2")), (3, ("lgate=3", "", "ldeal=1")), (4, ("ldeal=0", "lgate=5,ldeal=0", ""))):
         for p in policies:
             if not check(L.mk_set_policy(h, p.encode()) == 0, f"policy {p!r}", L):
                 return False
             ids_, seen[n, p] = run(list(range(n)))
             ok &= check(ids_ == alone[:n], f"{n} slots, policy {p!r}: the {N} greedy ids of each prompt alone ({seen[n, p]:.2f} drafts verified per cycle)")
     ok &= check(seen[2, ""] <= 3.0 < 4.0 < seen[2, "lwide=2"] and seen[2, "lwide=1"] <= seen[2, "lwide=2"] + 0.5, "two slots: more than 3 drafts only with lwide")
-    ok &= check(seen[3, "lgate=3"] < seen[3, ""] and seen[4, ""] < seen[4, "lgate=5"], "the gates drop drafts where they run")
+    ok &= check(seen[3, "lgate=3"] < seen[3, ""] and seen[4, "ldeal=0"] < seen[4, "lgate=5,ldeal=0"], "the gates drop drafts where they run")
     for p in ("lgate=2", "lgate=6", "ldeal=2", "lwide=3", "lwmin=-1"):
         ok &= check(L.mk_set_policy(h, p.encode()) < 0, f"policy {p!r}: refused")
     L.mk_free(h)
