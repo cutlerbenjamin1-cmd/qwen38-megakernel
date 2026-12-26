@@ -519,9 +519,7 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   does not fit its slot gets the usual 400. The KV cache is q8_0 (`--kv f16` is refused at startup); the presets
   (`MK_KV`, `MK_KV_WIN`) apply to every slot.
 - **The same replies:** a greedy reply is the one the request gets when it runs alone on the server, bit for bit,
-  whatever runs beside it, its follow-up turns included (one exception, rare: beside a sampled request, a greedy one
-  picks among its top candidates after the final norm scale, so two logits within one float step of each other can
-  tie there and pick the smaller token id, where alone it compares them unscaled). Each slot decodes as it decodes
+  whatever runs beside it, its follow-up turns included. Each slot decodes as it decodes
   alone, and `--agents` turns on `MK_EXACT` (unless it is set), so a prompt never reuses the rows a slot decoded, which
   are not a fresh prompt's bits (decode rounds its inputs to int8, prefill keeps them in fp16): a follow-up that reaches
   into its last reply resumes at a checkpoint inside its last prompt, as with

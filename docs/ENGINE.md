@@ -110,6 +110,17 @@ llama.cpp the prefill-only path scores a KL of 0.00124 and the mixed one, what a
 ([BENCHMARKS.md](BENCHMARKS.md#against-llamacpp)). This is why exact reuse prefills a reply's rows again instead of
 keeping the decoded ones.
 
+One residual channel of Qwen3.8-27B (3994) is 45 to 69 times larger than a row's average. In an int8 block it sets the
+scale, and its 31 neighbours keep one or two steps. Decode therefore leaves it out of the rounding in front of the
+DeltaNet's input projections and the FFN's gate and up: the writers see its norm weight as 0, and those products add
+`x * column` in fp32 after their sums, so every row count gives the same bits (`hot_add` in `wv.cuh`). The columns are
+made at load (12 MiB). The file names the channel itself: training gives it the smallest weight in nearly every FFN
+norm, 7.7 times below the layer's median, where the next channel is 2.4 times below; the load takes the smallest one if
+it is at least 4 times below, and a model without such a channel decodes as before. Against the engine's exact path the
+KL of decoded rows falls by 30% (q8 cache, behind 4k to 38k tokens) and 32% (short prompts), at no measurable cost with
+four parallel slots. A layer whose gate, up or projection is not in the tensor-core layout keeps the plain rounding
+(Q3_K: one FFN of UD-Q4_K_XL). `MK_LOUD=0` or the policy key `loud=0` switch it off.
+
 Speculative verification is exact: greedy output is the main model's greedy choice at every draft depth. With
 sampling each draft is drawn from the MTP's own sampling distribution q' (the request's sampling settings on the MTP's
 logits) and accepted with probability min(1, p / q'), a rejected position is resampled from the residual max(0, p - q')

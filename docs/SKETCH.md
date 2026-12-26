@@ -103,4 +103,5 @@ Each step adds to the bound or is taken away exactly. rho is per row of the laye
   threshold (`skb_open`, `skb_round`). A row of a greedy slot stands beside sampled ones; rows that belong to no slot ask for nothing.
 - **The draft vocabulary** is fed the best 8 words of each sampled row (policy `feed`): the threshold is at most the 8th best known value, so these are complete too and a
   seed's reply is the same with and without the sketch.
-- **Ties**: equal logits keep the order of the full pass, through a key that says where that pass would meet the row.
+- **Ties**: equal logits keep the order of the full pass, through a key that says where that pass would meet the row. Greedy, the best is the largest
+  logit after the final norm scale and, among equal ones, the lowest token id, in the full pass, in every sketch and in the lists of a sampled launch.

@@ -20,6 +20,7 @@ CAPI_COMMIT_MIN_GB (default 45) of Windows commit free. CAPI_DEVOOM=0 skips them
 import ctypes
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -32,7 +33,7 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "slots_reserve", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
-         "slots_deep", "slots_share_q8", "slots_share_D", "slots_share_F",
+         "slots_deep", "slots_sketch", "slots_share_q8", "slots_share_D", "slots_share_F",
          "slots_edges_q8", "slots_edges_F", "slots_rows", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list", "block_rule",
          "rows_q8", "rows_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
@@ -1194,6 +1195,60 @@ def shared_beginning(L, env):
     ok &= check(cks == [S], f"the own sequence keeps its checkpoint ({cks})")
     ok &= verify()
     L.mk_free(h)
+    return ok
+
+
+def case_slots_sketch(L):
+    """The output layer's sketch in batched launches (MK_HEAD_SK=1), every row beside the full pass (policy msk=2): 2, 3 and 4 slots, a
+    greedy one beside samplers that differ in top_k, top_p and min_p. The engine counts the rows whose kept words, order or bits differ,
+    and the replies are the full pass's (msk=0) token for token."""
+    os.environ["MK_HEAD_SK"] = "1"
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+    keep, tmp = os.dup(2), tempfile.TemporaryFile()
+
+    def captured(f):  # (the counts are a line of the library's stderr)
+        sys.stderr.flush()
+        tmp.seek(0)
+        tmp.truncate()
+        os.dup2(tmp.fileno(), 2)
+        try:
+            r = f()
+        finally:
+            os.dup2(keep, 2)
+        tmp.seek(0)
+        return r, tmp.read().decode(errors="replace")
+
+    h, log = captured(lambda: new(L, 2048))
+    if not check(bool(h), "engine", L):
+        return False
+    if "MK_HEAD_SK ignored" in log:
+        L.mk_free(h)
+        return skip("this GPU is too small for MK_HEAD_SK=1")
+    ok = check(L.mk_slots_open2(h, 4, 4096, 0) > 0, "slots_open 4 x 4096", L)
+    toks, n = ids(L, h)
+    smp = ((0.0, 1.0, 20, 0.0), (1.0, 0.95, 20, 0.0), (0.7, 1.0, 32, 0.05), (1.0, 0.8, 32, 0.0))  # temperature, top_p, top_k, min_p
+
+    def replies(slots, steps):
+        for s in slots:
+            assert L.mk_slot_begin2(h, s, toks, n, *smp[s], 40 + s, 0, 0) >= 0 and L.mk_slot_prefill(h, s, 1 << 30) == 0, err(L)
+        sa, out, cnt, got = (ctypes.c_int * len(slots))(*slots), (ctypes.c_int * (16 * len(slots)))(), (ctypes.c_int * len(slots))(), []
+        for _ in range(steps):
+            assert L.mk_slots_step(h, sa, len(slots), out, 16, cnt) == 0, err(L)
+            got.append([tuple(out[16 * i:16 * i + cnt[i]]) for i in range(len(slots))])
+        return got
+
+    for slots in ([0, 1], [1, 2, 3], [0, 1, 2, 3], [0, 3, 1]):
+        got = {}
+        for pol in (b"msk=0", b"msk=2"):
+            assert L.mk_set_policy(h, pol) == 0, err(L)
+            got[pol] = replies(slots, 120)
+        ok &= check(got[b"msk=0"] == got[b"msk=2"], f"slots {slots}: the replies on the sketch are the full pass's over 120 steps")
+    rc, log = captured(lambda: L.mk_set_policy(h, b""))
+    m = re.search(r"output sketch: (\d+) rows compared with the full pass, (\d+) differ", log)
+    ok &= check(rc == 0 and m is not None and int(m[1]) > 4000 and int(m[2]) == 0, "every row of the batched launches keeps the full pass's words: "
+                + (m[0] if m else f"no counts in {log[-200:]!r}"))
+    L.mk_free(h)
+    os.close(keep)
     return ok
 
 

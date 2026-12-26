@@ -454,7 +454,7 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `chain` | `1` | what the gates compare: `1` the running product of the top-1 probabilities, `0` each draft's own top-1 probability, `2` with sampled drafts the product of the drafted tokens' own probabilities (drop gates off) |
 | `h1` | `1` | when sampling, draft by sampling the MTP head (`0`: its top-1 token) |
 | `dsk` | `1` | the draft head: `1` its table of 344 bytes per row (`MK_DRAFT_SK`), `0` every row |
-| `msk` | `1` | the main head while it has its table (`MK_HEAD_SK`): `1` the table, `0` every row, `2` both, every row's result compared (the counts go to stderr when `msk` changes and at the end) |
+| `msk` | `1` | the main head while it has its table (`MK_HEAD_SK`): `1` the table, `0` every row, `2` both, every row's result compared, with parallel slots too (the counts go to stderr when `msk` changes and at the end) |
 | `dq4` | - | the draft head without the table (`dsk=0`): `1` the Q4_K copy of its rows, made at the first use, `0` lm_head (from the next launch) |
 | `copy` | `0` | `1` (the server's and the CLI's `--lookup`, `MK_LOOKUP=1`): lookup drafts. When the sequence's last `cmin` tokens occurred earlier in it, the tokens that followed the newest such occurrence are verified in place of the MTP's drafts, as many as the draft depth (`-d`, 4 from `dctx` on; none at 0): more than 7 only in the 16-row pass of a deep-pass build loaded with `-d` 8 or more (the engine's own sequence, not parallel slots; [EXPERIMENTAL.md](EXPERIMENTAL.md#lookup-drafts)) |
 | `cmin` | `16` | the tokens the end of the sequence must match before a copy is proposed, 4 to 64 |

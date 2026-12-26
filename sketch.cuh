@@ -68,10 +68,10 @@ __device__ __forceinline__ void sk_planes(int v, int b, int w, uint8_t * pl, flo
 // item = 32 of a 256-block's 256 values; two items per block at a time, 8 warps each, 4 values (and at most one of the block's
 // products with c and the directions) per warp. The step of the 8-bit values is SK_CLIP standard deviations of a turned value / 127;
 // the sum of what lies beyond it is kept (SKA_CL). They are rounded at random, up with the probability of their fraction, by
-// numbers of the row's position pos + t (the bound needs errors of mean zero). skip: the first `skip` blocks take no items.
+// numbers of the row's position pos(t) (the bound needs errors of mean zero). skip: the first `skip` blocks take no items.
 // D0: their first row in cB.skact.
-template <int T, int D0 = 0>
-__device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, int pos) {
+template <int T, int D0 = 0, class Pos>
+__device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, Pos pos) {
     static_assert(2 * T <= NW, "sk_rotate: a warp per item and row packs the planes");
     constexpr int NI = SK_NB * 8, NO = 5;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, half = warp >> 3, j = warp & 7;
@@ -142,7 +142,7 @@ __device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, int pos
                 const float st = sqrtf(ss) * (SK_CLIP / 16.f / 127.f), inv = st > 0.f ? 1.f / st : 0.f;
                 if (lane < 4) {
                     const float z = (lane == 0 ? y[0] : lane == 1 ? y[1] : lane == 2 ? y[2] : y[3]) * inv;
-                    const float c = fminf(fmaxf(z, -127.f), 127.f), u1 = sk_unif((unsigned) (pos + t), 256 * b + 32 * w + 4 * j + lane);
+                    const float c = fminf(fmaxf(z, -127.f), 127.f), u1 = sk_unif((unsigned) pos(t), 256 * b + 32 * w + 4 * j + lane);
                     si[(half * T + t) * 32 + 4 * j + lane] = min((int) floorf(c + u1), 127);
                     sc[(half * T + t) * 32 + 4 * j + lane] = fabsf(z - c) * st;
                 }

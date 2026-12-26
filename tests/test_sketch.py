@@ -374,6 +374,26 @@ class Sketch(unittest.TestCase):
         self.assertGreaterEqual(min(at), 0, at)
         self.assertEqual(at, sorted(at), at)
 
+    def test_every_greedy_choice_compares_the_scaled_logits(self):
+        """two row sums a rounding step apart can be one logit after the norm scale: a pass that compared the sums would take the larger one,
+        another one the lower id, and a greedy reply would hang on the launch's width or on MK_HEAD_SK (bench: the slots_sketch case of
+        scripts/capi_checks.py)"""
+        src = (ROOT / "qwen38_mk.cu").read_text(encoding="utf-8")
+        head = src[src.index("template <int TL, bool TOPK = false, bool FULL = false"):]
+        head = head[:head.index("\n}\n")]
+        self.assertEqual(re.findall(r"if \(a\[[01]\]\[\w+\] > bv", head), [])
+        self.assertEqual(len(re.findall(r"if \(v[01] > bv\[\w+\]\)", head)), 6)  # (16 rows, up to 8, the slots' draft heads: two words each)
+        self.assertIn("m[LV ? LM_LVB + warp : LM_BEST] = b;", head)
+
+    def test_a_batched_row_is_rounded_by_its_own_position(self):
+        """sk_rotate's random numbers hang on the row's position: from shared memory that nobody wrote, two runs of one launch would score other rows"""
+        src = (ROOT / "qwen38_mk.cu").read_text(encoding="utf-8")
+        f = src[src.index("__device__ __noinline__ void main_lm_lanes("):]
+        f = f[:f.index("\n}\n")]
+        self.assertNotIn("s_mlw", f)
+        self.assertLess(f.index("s_pos[t] = "), f.index("__syncthreads();"))
+        self.assertLess(f.index("__syncthreads();"), f.index("sk_rotate<"))
+
     def test_the_tables_inputs_are_in_the_activation_buffers_order(self):
         src = (ROOT / "qwen38_mk.cu").read_text(encoding="utf-8")  # (value 32 j + lane of a row, q32_store)
         self.assertTrue(re.search(r"const int b = j >> 3, p = \(j >> 1\) & 3, part = j & 1, hh = lane >> 4, byte = lane & 15;\s+"
