@@ -1259,7 +1259,7 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
     pf_block(cB.rope + (size_t) n * 32, T * 32 * 8);
     int nch, CS;
     attn_dims(n + T, nch, CS);
-    const size_t ctx = cB.ctx;
+    const size_t ctx = cB.kvq8 ? cB.kvn : cB.ctx;
     const int rk = cB.kvq8 ? HD * cB.kvb[0][slot] / 8 : HD * 2, rv = cB.kvq8 ? HD * cB.kvb[1][slot] / 8 : HD * 2;
     const int lk = rk / 128, lv = rv / 128, lines = max(lk, lv);
     const uint8_t * Kc = cB.kvq8 ? reinterpret_cast<const uint8_t *>(cB.kvp[0][slot])
@@ -1267,7 +1267,7 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
     const uint8_t * Vc = cB.kvq8 ? reinterpret_cast<const uint8_t *>(cB.kvp[1][slot])
                                  : static_cast<const uint8_t *>(cB.vc) + (size_t) slot * NKV * ctx * rv;
     for (int item = blockIdx.x; item < NKV * nch; item += gridDim.x) {
-        const int g = item / nch, c0 = (item % nch) * CS, c1 = min(n, min(c0 + CS, c0 + 64));
+        const int g = item / nch, c0 = (item % nch) * CS, c1 = min(min(n, (int) ctx), min(c0 + CS, c0 + 64));
         for (int i = threadIdx.x; i < (c1 - c0) * lines; i += NT) {
             const size_t pos = (size_t) g * ctx + c0 + i / lines;
             const int l = i % lines;
@@ -1280,49 +1280,8 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
 
 // q16_store of chunk j from lane layout (lanes < 16: row r of each token); lane = threadIdx.x & 31, passed in (ffn_gu_wv
 // reads it after its tile calls)
-// TUNE_GLU: the (T + 1) / 2 calls' shuffle chains interleaved (as q32_store_n's), each call's operations, operands and order
-// as q16_store's
 template <int T>
 __device__ __forceinline__ void glu_store(int j, const float (&act)[T], int lane) {
-    if (cW.tune & TUNE_GLU) {
-        constexpr int N = (T + 1) / 2;
-        float v[N], am[N];
-        int qi[N], qs[N];
-#pragma unroll
-        for (int i = 0; i < N; i++) {
-            const int t = 2 * i;
-            const float other = __shfl_sync(0xffffffffu, act[t + 1 < T ? t + 1 : t], lane & 15);
-            v[i] = lane < 16 ? act[t] : other;
-            am[i] = fabsf(v[i]);
-        }
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1)
-#pragma unroll
-            for (int i = 0; i < N; i++) am[i] = fmaxf(am[i], __shfl_xor_sync(0xffffffffu, am[i], o));
-#pragma unroll
-        for (int i = 0; i < N; i++) {
-            const float d = am[i] / 127.0f;
-            qi[i] = am[i] == 0.0f ? 0 : (int) roundf(v[i] / d);
-            am[i] = d;
-            qs[i] = qi[i];
-        }
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1)
-#pragma unroll
-            for (int i = 0; i < N; i++) qs[i] += __shfl_xor_sync(0xffffffffu, qs[i], o);
-        const int b = j >> 4, p = (j >> 2) & 3, part = (j >> 1) & 1, hh = j & 1, byte = lane & 15;
-#pragma unroll
-        for (int i = 0; i < N; i++) {
-            if (lane >= 16 && 2 * i + 1 >= T) continue; // (q16_store's valid: no row 2 i + 1)
-            const int gi = (2 * i + (lane >> 4)) * cB.qa.U + 8 * b + 2 * p + hh;
-            (part ? cB.qa.xb : cB.qa.xa)[gi * 16 + byte] = (int8_t) qi[i];
-            if (byte == 0) {
-                reinterpret_cast<__half *>(cB.qa.meta + gi)[part] = __float2half_rn(am[i]);
-                reinterpret_cast<short *>(cB.qa.meta + gi)[2 + part] = (short) qs[i];
-            }
-        }
-        return;
-    }
 #pragma unroll
     for (int t = 0; t < T; t += 2) {
         const float other = __shfl_sync(0xffffffffu, act[t + 1 < T ? t + 1 : t], lane & 15);
@@ -1552,10 +1511,7 @@ __device__ __noinline__ void resid_wv(const Mat & Wm, const QBuf & in, const flo
         }
         const unsigned old = wv_arrive(cnt + (tile >> 1), lane);
         if (old == 2 * WV_S - 1) { // last arrival at this 32-row group
-            // (TUNE_FENCE: lane 0's atom, a strong read of the count, and this acquire fence synchronize with every arrival's
-            // release; fence.sc's total order over the sc fences orders nothing here)
-            if (cW.tune & TUNE_FENCE) asm volatile("fence.acq_rel.gpu;" ::: "memory");
-            else __threadfence();
+            __threadfence();
             // (lane 0's atom -> fence is the acquire; bar.warp.sync, unlike the SHFL of the count, orders lanes 1-31's
             // partial loads after it: PTX 9.7.13.2)
             __syncwarp();

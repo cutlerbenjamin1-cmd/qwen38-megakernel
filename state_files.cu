@@ -80,8 +80,8 @@ void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, 
     k << " mtp " << mtp_desc; // (the MTP block's weights decide its KV slot; none: no slot)
     k << " ctx " << ctx << " kvq8 " << hb.kvq8 << " kvb";
     for (int w = 0; w < 2; w++)
-        for (int s = 0; s < N_ATT_SLOTS; s++) k << " " << hb.kvb[w][s] << (w ? hb.kvrv[s] : hb.kvr[s]);
-    k << " win " << hb.kvwin << " " << hb.kvrc << " exact " << exact << " cap " << hp.cap << " slots " << N_ATT_SLOTS << " nkv " << NKV
+        for (int s = 0; s < N_ATT_SLOTS; s++) k << " " << hb.kvb[w][s] << (w ? hb.kvrv[s] : hb.kvr[s]) << (hb.kvrow[s] ? "w" : "");
+    k << " win " << hb.kvwin << " " << hb.kvrc << " rows " << (hb.kvq8 ? hb.kvn : hb.ctx) << " exact " << exact << " cap " << hp.cap << " slots " << N_ATT_SLOTS << " nkv " << NKV
       << " hring " << H_RING << " conv " << CONV_RING;
     // environment: every MK_* setting except those that only change decode, logging, timing or the load path, and no
     // variable whose name marks a secret
@@ -111,7 +111,7 @@ void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, 
 
 std::vector<std::pair<char *, size_t>> MKEngine::Impl::st_regions(int hend) {
     std::vector<std::pair<char *, size_t>> r;
-    const size_t cx = (size_t) hb.ctx, n = (size_t) hend; // (row stride per kv head)
+    const size_t cx = (size_t) (hb.kvq8 ? hb.kvn : hb.ctx), n = std::min(cx, (size_t) hend); // (row stride per kv head)
     for (int s = 0; s < kv_slots; s++)
         for (int w = 0; w < 2; w++)
             for (int g = 0; g < NKV; g++) {
@@ -319,7 +319,7 @@ std::string MKEngine::Impl::keep_desc(MKEngine & e) {
     std::ostringstream k;
     k << "gpu " << prop.name << " sm_" << prop.major << prop.minor << " " << prop.multiProcessorCount << " kvq8 " << I.hb.kvq8 << " kvb";
     for (int w = 0; w < 2; w++)
-        for (int s = 0; s < N_ATT_SLOTS; s++) k << " " << I.hb.kvb[w][s] << (w ? I.hb.kvrv[s] : I.hb.kvr[s]);
+        for (int s = 0; s < N_ATT_SLOTS; s++) k << " " << I.hb.kvb[w][s] << (w ? I.hb.kvrv[s] : I.hb.kvr[s]) << (I.hb.kvrow[s] ? "w" : "");
     k << " win " << I.hb.kvwin << " " << I.hb.kvrc << " exact " << I.exact << " slots " << I.kv_slots << " nkv " << NKV << " hring "
       << H_RING << " conv " << CONV_RING << " row " << I.kv_token_bytes() << " ck " << I.ck_block_bytes() << " " << I.ring_bytes_ck;
     return k.str();
@@ -354,6 +354,8 @@ int MKEngine::Impl::keep_rows(MKEngine & e, int id, int a, int b, char * buf, in
         throw std::runtime_error("keep: rows " + std::to_string(a) + " .. " + std::to_string(b) + " of " + std::to_string(top));
     const size_t n = I.kv_token_bytes() * (size_t) (b - a);
     if (!buf || cap < 0 || n > (size_t) cap) throw std::runtime_error("keep: the rows take " + std::to_string(n) + " bytes");
+    const bool part = I.hb.kvq8 && b > I.hb.kvn; // (rows the main buffers do not hold: zeros, which keep_put_rows knows)
+    if (part) memset(buf, 0, n);
     if (pk) {
         for (const KvRange & r : pk->kv) {
             const int x = std::max(a, r.a), y = std::min(b, r.b);
@@ -364,6 +366,7 @@ int MKEngine::Impl::keep_rows(MKEngine & e, int id, int a, int b, char * buf, in
         return (int) n;
     }
     char * const st = I.keep_stage(n);
+    if (st && part) memset(st, 0, n);
     for (const HsPiece & p : I.kv_pieces({{a, b, 0}}, a, b))
         CK(cudaMemcpyAsync((st ? st : buf) + p.off, p.p, p.n, cudaMemcpyDeviceToHost, 0));
     I.wait_device("a conversation's copies", I.wd_long());
@@ -415,6 +418,15 @@ void MKEngine::Impl::keep_put_rows(MKEngine & e, int a, int b, int upto, const c
         throw std::runtime_error("keep: rows " + std::to_string(a) + " .. " + std::to_string(upto) + " do not follow row " +
                                  std::to_string(I.keep_hi) + " of " + std::to_string(I.ctx));
     if (!buf || n < 0 || (size_t) n != I.kv_token_bytes() * (size_t) (b - a)) throw std::runtime_error("keep: rows of another size");
+    if (I.hb.kvq8) {
+        // a row saved with a smaller context, whose main buffers end earlier (kv_main_rows), is in its checkpoint's window ring alone: this
+        // engine would read it from the main buffer once the window has moved on. Its scales are zeros, a written K row's never are
+        const size_t sb = (HD / 32) * sizeof(__half), v0 = (size_t) (b - a) * (HD * I.hb.kvb[0][0] / 8);
+        static const char zero[(HD / 32) * sizeof(__half)] = {};
+        for (int p = a; p < std::min(upto, I.hb.kvn); p++)
+            if (!memcmp(buf + v0 + (size_t) (p - a) * sb, zero, sb))
+                throw std::runtime_error("keep: row " + std::to_string(p) + " was saved with a smaller context, which kept it in its window only");
+    }
     if (a == 0) I.hs_quiesce();
     I.kv_note(a, upto); // (park copies)
     char * const st = I.keep_stage((size_t) n);

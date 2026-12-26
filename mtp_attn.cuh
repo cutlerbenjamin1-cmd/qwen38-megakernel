@@ -3,6 +3,7 @@
 // One row, because every pass of the draft head needs one row's output: a draft step has one, and of a cycle's catch-up rows
 // only the last one's output is read, the others are there for their K / V (mtp_pass<R, 1>).
 // - Full scan: attn_core_q8_t<1>'s partition and per-row arithmetic, bit for bit (bench/mtp_attn_bench check).
+// Two kernels: mtp_attn for the q8 / q4 .. q7 formats, attn_core_row<1, true> (attn_row.cuh) for a slot in the row format.
 // - List: the tiles (ATP positions each) named by Bufs::da_ls and every tile from MA_NEW positions back on. The first draft pass
 //   of a launch reads everything and records what each tile weighed, the later ones read the tiles that weighed most: the draft
 //   head looks far back (a plain window of 4,096 positions loses 3.7% of the accepted tokens), but where it looks hardly
@@ -37,7 +38,7 @@ __device__ __forceinline__ void ma_copy(int w, int g, int p0, int rows, int wsr,
             q = cB.kvrp[w][MA_SLOT];
             s = cB.kvrs[w][MA_SLOT];
         } else {
-            row = (unsigned) g * cB.ctx + p0;
+            row = (unsigned) g * cB.kvn + p0;
             q = cB.kvp[w][MA_SLOT];
             s = cB.kvs[w][MA_SLOT];
         }

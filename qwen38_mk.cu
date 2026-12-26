@@ -2175,6 +2175,8 @@ __device__ __forceinline__ void kv_store_qn(int8_t * q, __half * sc, const float
     if ((lane & 3) == 0) sc[lane >> 2] = __float2half_rn(d);
 }
 
+#include "kvrow.cuh"
+
 // one K (w = 0) or V (w = 1) row (kv head g, position pos) of attention slot `slot` in its MK_KV format; with a recent-window
 // ring (MK_KV_WIN) the row is also stored q8 in the ring (same rotation: every tile of a slot must share the basis)
 __device__ __forceinline__ void kv_store(int w, int slot, int g, int pos, const float (&vin)[8]) {
@@ -2183,9 +2185,17 @@ __device__ __forceinline__ void kv_store(int w, int slot, int g, int pos, const 
     for (int k = 0; k < 8; k++) v[k] = vin[k];
     if (w == 0 ? cB.kvr[slot] : cB.kvrv[slot]) fwht256(v);
     const int bits = cB.kvb[w][slot];
-    const size_t row = (size_t) g * cB.ctx + pos;
+    const size_t row = (size_t) g * cB.kvn + pos;
+    const bool mr = pos < cB.kvn; // (a row past them is read from the ring alone)
     __half * sc = cB.kvs[w][slot] + row * (HD / 32);
-    if (bits == 8) kv_store_q8(cB.kvp[w][slot] + row * HD, sc, v);
+    if (cB.kvrow[slot]) {
+        int8_t * const rp = cB.kvrp[w][slot];
+        const size_t rr = rp ? (size_t) g * cB.kvrc + pos % cB.kvrc : 0;
+        kvr_store(w, mr ? cB.kvp[w][slot] + row * (HD * bits / 8) : nullptr, sc, rp ? rp + rr * HD : nullptr, cB.kvrs[w][slot] + rr * (HD / 32), v, bits);
+        return;
+    }
+    if (!mr) {
+    } else if (bits == 8) kv_store_q8(cB.kvp[w][slot] + row * HD, sc, v);
     else if (bits == 4) kv_store_q4(cB.kvp[w][slot] + row * (HD / 2), sc, v);
     else kv_store_qn(cB.kvp[w][slot] + row * (HD * bits / 8), sc, v, bits);
     if (cB.kvrp[w][slot]) {
@@ -2231,7 +2241,7 @@ __device__ __forceinline__ void kv_tile_src(int w, int slot, int g, int p0, int 
         q = cB.kvrp[w][slot] + rr * HD;
         s = cB.kvrs[w][slot] + rr * (HD / 32);
     } else {
-        const size_t row = (size_t) g * cB.ctx + p0;
+        const size_t row = (size_t) g * cB.kvn + p0;
         q = cB.kvp[w][slot] + row * (HD * bits / 8);
         s = cB.kvs[w][slot] + row * (HD / 32);
     }
@@ -2575,10 +2585,16 @@ __global__ void __launch_bounds__(256) k_ring_refill(int p0, int p1) { MK_VIEW_I
         const int p = p0 + (i >> 1) / (N_ATT_SLOTS * NKV);
         if (!cB.kvrp[w][slot]) continue;
         const int bits = cB.kvb[w][slot];
-        const size_t row = (size_t) g * cB.ctx + p;
+        const size_t row = (size_t) g * cB.kvn + p;
         const uint8_t * rp = reinterpret_cast<const uint8_t *>(cB.kvp[w][slot] + row * (HD * bits / 8));
-        const float d = __half2float(cB.kvs[w][slot][row * (HD / 32) + (lane >> 2)]);
+        const size_t rr = (size_t) g * cB.kvrc + p % cB.kvrc;
         float v[8];
+        if (cB.kvrow[slot]) {
+            kvr_load(w, reinterpret_cast<const int8_t *>(rp), cB.kvs[w][slot] + row * (HD / 32), v, bits);
+            kvr_store(w, cB.kvrp[w][slot] + rr * HD, cB.kvrs[w][slot] + rr * (HD / 32), nullptr, nullptr, v, 8);
+            continue;
+        }
+        const float d = __half2float(cB.kvs[w][slot][row * (HD / 32) + (lane >> 2)]);
         if (bits == 8) {
             const uint2 qq = *reinterpret_cast<const uint2 *>(rp + lane * 8);
 #pragma unroll
@@ -2594,7 +2610,6 @@ __global__ void __launch_bounds__(256) k_ring_refill(int p0, int p1) { MK_VIEW_I
             }
         }
         __syncwarp();
-        const size_t rr = (size_t) g * cB.kvrc + p % cB.kvrc;
         kv_store_q8(cB.kvrp[w][slot] + rr * HD, cB.kvrs[w][slot] + rr * (HD / 32), v);
     }
 }
@@ -2686,7 +2701,7 @@ __device__ __noinline__ void attn_proj(const LayerW & W, int slot, int n, uint8_
     if (slot >= N_ATT_SLOTS) return; // (mtp_pass: mtp_attn_pf)
     int nch, CS;
     attn_dims(n + T, nch, CS);
-    const size_t ctx = cB.ctx;
+    const size_t ctx = cB.kvq8 ? cB.kvn : cB.ctx;
     // bytes and 128-byte lines per K / V row (fp16 256 x 2, q8 256, q4 128)
     const int rk = cB.kvq8 ? HD * cB.kvb[0][slot] / 8 : HD * 2, rv = cB.kvq8 ? HD * cB.kvb[1][slot] / 8 : HD * 2;
     const int lk = rk / 128, lv = rv / 128, lines = max(lk, lv);
@@ -2695,7 +2710,7 @@ __device__ __noinline__ void attn_proj(const LayerW & W, int slot, int n, uint8_
     const uint8_t * Vc = cB.kvq8 ? reinterpret_cast<const uint8_t *>(cB.kvp[1][slot])
                                  : static_cast<const uint8_t *>(cB.vc) + (size_t) slot * NKV * ctx * rv;
     for (int item = blockIdx.x; item < NKV * nch; item += gridDim.x) {
-        const int g = item / nch, c0 = (item % nch) * CS, c1 = min(n, min(c0 + CS, c0 + 64));
+        const int g = item / nch, c0 = (item % nch) * CS, c1 = min(min(n, (int) ctx), min(c0 + CS, c0 + 64));
         for (int i = threadIdx.x; i < (c1 - c0) * lines; i += NT) {
             const size_t pos = (size_t) g * ctx + c0 + i / lines;
             const int l = i % lines;
@@ -3394,7 +3409,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
     auto sM = [&](int r) -> float & { return sS[r * LDS + 32]; };
     auto sL = [&](int r) -> float & { return sS[r * LDS + 33]; };
     auto sAl = [&](int b, int r) -> float & { return sS[(b * 32 + r) * LDS + 34]; };
-    const size_t ctx = cB.ctx;
+    const size_t ctx = cB.kvn;
     const size_t slot0 = (size_t) slot * NKV * ctx; // first row of this slot
     (void) slot0;
     // MK_KV per-slot formats (MIX only): tiles are copied in the slot's format (per tile: kv_tbits, since with MK_KV_WIN the
@@ -3435,7 +3450,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
         };
         // MIX: tiles below jff are full (aqx_side; the partial last tile of a chunk: aq_issue); the first row of this (kv head, chunk) in 32 bits
         const int jff = MIX ? (c1 - c0) / TP : 0;
-        const unsigned rowb = (unsigned) g * (unsigned) ctx + (unsigned) c0;
+        const unsigned rowb = (unsigned) g * (unsigned) cB.kvn + (unsigned) c0;
         auto rrow = [&](int t) { // (kv_tile_src's ring row)
             int r0 = wsm + (c0 + t * TP - wsr);
             if (r0 >= cB.kvrc) r0 -= cB.kvrc;
@@ -3649,20 +3664,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             }
             __syncthreads();
         }
-        // MIX, the P V warps: K(jt + 2) and V(jt - 1) -> bytes (both landed by the end of jt - 1 and are read from jt + 1 on;
-        // all TP rows: stale ones past np stay finite under zero scales)
-        auto kv_bytes = [&](int jt) {
-            if (jt + 2 < ntl) {
-                const int kbx = kbt(jt + 2);
-                if (kbx != 8) kvx_tile<4>(kring + ((jt + 2) % NSK) * AQ_STG, kbx, 4 * (warp - 4));
-            }
-            if constexpr (T > AQX_VH) {
-                if (jt >= 1 && jt - 1 < ntl) {
-                    const int vbx = vbt(jt - 1);
-                    if (vbx != 8) kvx_tile<4>(vring + ((jt - 1) % NSV) * AQ_STG, vbx, 4 * (warp - 4));
-                }
-            }
-        };
         for (int jt = 0; jt < ntl + 2; jt++) {
             // MIX: the two warp groups (one warp of each per SMSP), rC: this interval's converting group
             const int sg = warp < 4 ? 0 : warp >= 12 ? 1 : -1;
@@ -3756,9 +3757,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                     }
                 }
             } else if (warp >= 4 && warp < 12) {
-                // (TUNE_KVX: the expansions first, as attn_core_w48 has them: the S warps get the tensor pipe first)
-                if constexpr (MIX && T > AQX_CP)
-                    if (cW.tune & TUNE_KVX) kv_bytes(jt);
                 // ---- O = O * alpha + P(jt - 2) V(jt - 2): B = dims 32 wn + 4 g8 + jj of n8 tile jj, all row tiles
                 if (jt >= 2) {
                     const int wn = warp - 4, jp = jt - 2, b = jp & 1;
@@ -3865,7 +3863,19 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             if (warp >= 4) {
                 if constexpr (MIX) {
                     if (warp < 12) {
-                        if (T <= AQX_CP || !(cW.tune & TUNE_KVX)) kv_bytes(jt);
+                        // K(jt + 2) and V(jt - 1) -> bytes (both landed by the end of jt - 1; all TP rows: stale ones past np stay finite
+                        // under zero scales). After the P V products also at 3 to 5 rows, unlike attn_core_w48: in front of them
+                        // attn_core takes 5% longer there
+                        if (jt + 2 < ntl) {
+                            const int kbx = kbt(jt + 2);
+                            if (kbx != 8) kvx_tile<4>(kring + ((jt + 2) % NSK) * AQ_STG, kbx, 4 * (warp - 4));
+                        }
+                        if constexpr (T > AQX_VH) {
+                            if (jt >= 1 && jt - 1 < ntl) {
+                                const int vbx = vbt(jt - 1);
+                                if (vbx != 8) kvx_tile<4>(vring + ((jt - 1) % NSV) * AQ_STG, vbx, 4 * (warp - 4));
+                            }
+                        }
                         if constexpr (T <= AQX_CP) { // the copies of interval jt - 1 landed; the next ones
                             asm volatile("cp.async.wait_group 0;" ::: "memory");
                             if (jt + 4 < ntl) issue_kp(jt + 4, kring + ((jt + 4) % NSK) * AQ_STG);
@@ -4009,7 +4019,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
     auto sM = [&](int r) -> float & { return sS[r * LDS + 32]; };
     auto sL = [&](int r) -> float & { return sS[r * LDS + 33]; };
     auto sAl = [&](int b, int r) -> float & { return sS[(b * RP + r) * LDS + 34]; };
-    const size_t ctx = cB.ctx;
+    const size_t ctx = cB.kvn;
     const size_t slot0 = (size_t) slot * NKV * ctx; // first row of this slot
     (void) slot0;
     const int wsr = MIX ? kv_ws(L_ctx) : 0, wsm = MIX ? kv_wsm(wsr) : 0;
@@ -4176,7 +4186,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
             __syncthreads();
         }
         const int jff = MIX ? (c1 - c0) / TP : 0;
-        const unsigned rowb = (unsigned) g * (unsigned) ctx + (unsigned) c0;
+        const unsigned rowb = (unsigned) g * (unsigned) cB.kvn + (unsigned) c0;
         auto rrow = [&](int t) { // (kv_tile_src's ring row)
             int r0 = wsm + (c0 + t * TP - wsr);
             if (r0 >= cB.kvrc) r0 -= cB.kvrc;
@@ -4505,12 +4515,18 @@ __device__ __forceinline__ bool attn_idle(const LayerW & W, int slot, int n, int
     return true;
 }
 
+#include "attn_row.cuh"
+
 // q8 cache: the pipelined kernel when a chunk has more than one tile (L_ctx > ATT_BUCKET), attn_core_t for
 // one-tile chunks (the pipeline fill does not pay there). Every choice gives the same partials.
 // MK_ATT_I8 (cB.att_i8, q8 cache): all-q8 slots take the same choice in the int8 Q.K^T instances (attn_core_q8i,
 // attn_core_ti, attn_core_w48i; aq_i8_s: again the same partials in every one); other slots keep fp16 Q.
 template <int T>
 __device__ __noinline__ void attn_core(const LayerW & W, int slot, int n, uint8_t * /*sm*/, int b0 = 0) { // b0: att_rank
+    if (cB.kvrow[slot]) {
+        if (!attn_idle<T>(W, slot, n, b0)) attn_core_row<T>(W, slot, n, b0);
+        return;
+    }
     if constexpr (T > 5) { // q8 cache (checked by the host): the pipelined kernel at every context, one pass over all
                            // 6 T rows (attn_core_w48); slots with a low-bit MK_KV side run the MIX form (the same partials
                            // per row)
@@ -6289,7 +6305,9 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
         const int pos = s_mtp[MS_POS0] + R - 1, t0 = mtp_list_t0(), np = draft_row && t0 ? cW.dl_n : 0;
         mtp_attn_pf(pos, np, np ? t0 : 0);
         gsync(epoch, PH_MTP_ATTN_PROJ);
-        mtp_attn(W, pos, R, np, np ? t0 : 0, t0 && !draft_row && s_mtp[MS_LG]);
+        const bool rec = t0 && !draft_row && s_mtp[MS_LG];
+        if (cB.kvrow[N_ATT_SLOTS - 1]) attn_core_row<1, true>(W, N_ATT_SLOTS - 1, pos, 0, RowDA{R, np, np ? t0 : 0, rec});
+        else mtp_attn(W, pos, R, np, np ? t0 : 0, rec);
     } else {
         gsync(epoch, PH_MTP_ATTN_PROJ);
         if constexpr (RB == R) attn_core<R>(W, 16, s_mtp[MS_POS0], sm);
@@ -7576,7 +7594,23 @@ void pk_attn9_combx(dim3 grid, int T, int n0, int nfull, int S, int segt, int ex
                     int exa) {
     ::pk_attn9_combx<<<grid, 256>>>(T, n0, nfull, S, segt, exh, r0, part, part2, exa);
 }
+#define MKL_ROW(X) X(5, 5) X(6, 5) X(8, 8)
+void pk_attn9r(int kb, int vb, bool exact, dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0, int segt, int exh,
+               float * part2, int exa) {
+#define X(KB, VB)                                                                                                                             \
+    if (kb == KB && vb == VB) {                                                                                                               \
+        if (exact) ::pk_attn9r<KB, VB, true><<<grid, A2_NT, A9R_SMEM>>>(T, n0, slot, nfull, S, part, r0, segt, exh, part2, exa);              \
+        else ::pk_attn9r<KB, VB, false><<<grid, A2_NT, A9R_SMEM>>>(T, n0, slot, nfull, S, part, r0, segt, exh, part2, exa);                   \
+        return;                                                                                                                               \
+    }
+    MKL_ROW(X)
+#undef X
+    throw std::runtime_error("prefill attention: no row-format kernel for these K / V bits");
+}
 void pk_attn_attr() {
+#define X(KB, VB) CK(cudaFuncSetAttribute(::pk_attn9r<KB, VB, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A9R_SMEM));
+    MKL_ROW(X)
+#undef X
     CK(cudaFuncSetAttribute(::pk_attn2<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
     CK(cudaFuncSetAttribute(::pk_attn2<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
     CK(cudaFuncSetAttribute(::pk_attn9<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
@@ -7586,6 +7620,9 @@ void pk_attn_attr() {
     CK(cudaFuncSetAttribute(::pk_attn9<false, false, 0, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
 }
 void pk_attn9_exa_attr() {
+#define X(KB, VB) CK(cudaFuncSetAttribute(::pk_attn9r<KB, VB, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A9R_SMEM));
+    MKL_ROW(X)
+#undef X
     CK(cudaFuncSetAttribute(::pk_attn9<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
     CK(cudaFuncSetAttribute(::pk_attn9<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
     CK(cudaFuncSetAttribute(::pk_attn9<true, true, 6, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));

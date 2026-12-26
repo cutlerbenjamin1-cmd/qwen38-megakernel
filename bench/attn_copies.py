@@ -10,7 +10,7 @@ import sys
 repo = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 # name -> the engine file that defines it
 COPIES = {n: "qwen38_mk.cu" for n in ("cp_async16 mma16816 kv_ws kv_wsm KvFmt kv_fmt kv_ring_tile kv_tile_src kv_src kv_hi kv_hi4 "
-                                      "kv_spread4 kv_rows_expand kv_tile_expand").split()}
+                                      "kv_spread4 kv_rows_expand kv_tile_expand wsum wmax").split()}
 COPIES.update({n: "prefill_gemm.cuh" for n in "cpa_commit cpa_wait ldsm_x4 hmma16 hmma16z u2h".split()})
 COPIES["a2_plan"] = "prefill_host.cu"
 

@@ -586,7 +586,7 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
 #if MK_TEST_NAN
     if (mode == MODE_DECODE && test_nan_at > 0 && ++test_nan_n == test_nan_at) {
         __half * ks = hb.kvs[0][0] ? hb.kvs[0][0] : hb.ksc;
-        if (ks) CK(cudaMemset(ks, 0xff, (size_t) NKV * hb.ctx * (HD / 32) * sizeof(__half)));
+        if (ks) CK(cudaMemset(ks, 0xff, (size_t) NKV * (hb.kvq8 ? hb.kvn : hb.ctx) * (HD / 32) * sizeof(__half)));
         fprintf(stderr, "[mk] MK_TEST_NAN: NaN K scales before decode launch %d\n", test_nan_n);
     }
 #endif
@@ -1319,7 +1319,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "newest") pol.newest = pol_int(k, v, 0, 1, "0 or 1"); // (from the next prefill)
         else if (k == "feed") pol.feed = pol_int(k, v, 0, TOPK_MAX, "an integer from 0 to 32");
-        else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 63");
+        else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 7");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mtp1") pol.mtp1 = pol_int(k, v, 0, 1, "0 or 1");
@@ -2149,7 +2149,7 @@ bool MKEngine::has_mtp() const { return p_->has_mtp; }
 // state_digest (test helper for the exact-reuse probes; slow, host-side hashing): 64-bit words
 //   [0] 0x4d4b444701, [1] n = committed position (dn_c), [2] mtp_valid, [3] kvrc (0: no MK_KV_WIN ring),
 //   [4] ring_lo = max(0, n - kvrc), [5] N_ATT_SLOTS, [6] NKV, [7] H_RING; then
-//   per (slot, w = K / V, kv head g, position p < n): its row in the main buffer (values + scales);
+//   per (slot, w = K / V, kv head g, position p < n): its row in the main buffer (values + scales; 0: a row only the ring holds);
 //   per (slot, w, g, position ring_lo <= p < n): its q8 ring row (0: the side has no ring);
 //   48 DeltaNet states, 48 conv rings, H_RING h ring rows (ring index order).
 static unsigned long long dg_hash(const void * p, size_t nb, unsigned long long h = 0xcbf29ce484222325ULL) {
@@ -2176,7 +2176,8 @@ std::vector<unsigned long long> MKEngine::state_digest() {
     typedef unsigned long long u64;
     const int n = c.dn_c, rc = I.hb.kvwin > 0 ? I.hb.kvrc : 0, rlo = rc ? std::max(0, n - rc) : n;
     std::vector<u64> out = {0x4d4b444701ULL, (u64) n, (u64) c.mtp_valid, (u64) rc, (u64) rlo, (u64) I.kv_slots, (u64) NKV, (u64) H_RING};
-    const size_t ctx = (size_t) I.hb.ctx, sbq = (HD / 32) * sizeof(__half); // (row stride per kv head)
+    const size_t ctx = (size_t) (I.hb.kvq8 ? I.hb.kvn : I.hb.ctx), sbq = (HD / 32) * sizeof(__half); // (row stride per kv head)
+    const int nm = std::min(n, (int) ctx);                                                             // (rows the main buffers hold)
     std::vector<unsigned char> vb, sb;
     auto d2h = [&](std::vector<unsigned char> & dst, const void * src, size_t nb) {
         dst.resize(std::max<size_t>(1, nb));
@@ -2188,14 +2189,15 @@ std::vector<unsigned long long> MKEngine::state_digest() {
                 size_t rb, srb = 0;
                 if (I.hb.kvq8) {
                     rb = (size_t) HD * I.hb.kvb[w][s] / 8;
-                    d2h(vb, I.hb.kvp[w][s] + (size_t) g * ctx * rb, n * rb);
+                    d2h(vb, I.hb.kvp[w][s] + (size_t) g * ctx * rb, nm * rb);
                     srb = sbq;
-                    d2h(sb, I.hb.kvs[w][s] + (size_t) g * ctx * (HD / 32), n * srb);
+                    d2h(sb, I.hb.kvs[w][s] + (size_t) g * ctx * (HD / 32), nm * srb);
                 } else {
                     rb = (size_t) HD * sizeof(__half);
                     d2h(vb, static_cast<const __half *>(w ? I.hb.vc : I.hb.kc) + ((size_t) s * NKV + g) * ctx * HD, n * rb);
                 }
-                for (int p = 0; p < n; p++) out.push_back(dg_hash(sb.data() + p * srb, srb, dg_hash(vb.data() + p * rb, rb)));
+                for (int p = 0; p < nm; p++) out.push_back(dg_hash(sb.data() + p * srb, srb, dg_hash(vb.data() + p * rb, rb)));
+                out.insert(out.end(), n - nm, 0ULL);
             }
     for (int s = 0; s < I.kv_slots; s++)
         for (int w = 0; w < 2; w++)

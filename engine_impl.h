@@ -99,7 +99,7 @@ struct MKEngine::Impl {
         // sampled reply also the best `feed` words of each verified row (0: none)
         int newest = 1, feed = 8;
         // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5)
-        int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX;
+        int tune = TUNE_FDISC | TUNE_ADISC, mix8 = INT_MAX, mix5 = INT_MAX;
         // the draft head's passes run one row from the attention on, the same drafts (ModelW::mtp1). With it, dlist: past dlfrom
         // positions the draft steps after a launch's first read this many blocks of 32 positions, those that weighed most in the
         // first one, and the newest 1,024 positions (0: every position); 266 fill the attention's 80 items evenly
@@ -608,6 +608,7 @@ struct MKEngine::Impl {
     bool has_mtp = true;
     std::string mtp_desc = "model"; // (state-file key) "model", "none" or the --mtp file's identity
     int kv_slots = N_ATT_SLOTS;     // KV slots allocated (N_ATT_SLOTS - 1 without the MTP block: its slot is the last)
+    bool kv_ringed = false;         // every side of them has a window ring: the main buffers end where the last window starts (Bufs::kvn)
     static bool is_mtp_name(const std::string & n);
     const gguf::File & src_of(const std::string & name) const { return mtpf && is_mtp_name(name) ? *mtpf : file; }
 

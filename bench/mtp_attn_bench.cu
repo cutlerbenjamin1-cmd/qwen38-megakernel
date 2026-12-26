@@ -5,7 +5,7 @@
 //     record: per chunk and head the tiles' recorded shares sum to the chunk's softmax sum
 //     list: every tile named = the full scan bit for bit; a random list = the full scan of a cache that holds only those tiles
 //     pick: the engine's two stages = a host sort of the same scores
-//   bench/mtp_attn_bench time <F|D|q8> <pos> <picks> <rounds> <reps>    us per call, arms in turns
+//   bench/mtp_attn_bench time <F|FR|D|q8> <pos> <picks> <rounds> <reps>   us per call (FR: F in the row format), arms in turns
 //   bench/mtp_attn_bench stress <F|D|q8> <pos> <picks> <runs>           the same launch again and again: races
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -46,13 +46,18 @@ __shared__ int s_args[6]; // the call's scalars through shared memory, as in the
 __device__ __forceinline__ void pf_l2(const void * p) { asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(p)); }
 __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
 template <int T> __device__ __forceinline__ void attn_combine(int, int, int, int = 0) {} // (idle blocks' dry pass: writes nothing)
+__device__ __forceinline__ float wsum(float v); // (kvattn_new.inc has them)
+__device__ __forceinline__ float wmax(float v);
+#include "kvrow.cuh"
 #include "kvattn_new.inc"
+#include "attn_row.cuh"
 #include "mtp_attn.cuh"
 template <int T> __device__ __noinline__ void core_t(const LayerW & W, int slot, int n) { attn_core_t<T, true>(W, slot, n, 0); }
 
 #define OLD_CASE(TT)                                                       \
     case TT:                                                               \
-        if (n + TT <= ATT_BUCKET) core_t<TT>(W, MA_SLOT, n);               \
+        if (cB.kvrow[MA_SLOT]) attn_core_row<TT>(W, MA_SLOT, n, 0);        \
+        else if (n + TT <= ATT_BUCKET) core_t<TT>(W, MA_SLOT, n);          \
         else if (q8) attn_core_q8<TT>(W, MA_SLOT, n, 0);                   \
         else attn_core_q8m<TT>(W, MA_SLOT, n, 0);                          \
         break;
@@ -73,8 +78,28 @@ __global__ void __launch_bounds__(NT, 1) k_new(int pos, int R, int np, int t0, i
     if (threadIdx.x == 0) { s_args[0] = pos; s_args[1] = R; s_args[2] = np; s_args[3] = t0; s_args[4] = rec; }
     __syncthreads();
     for (int rep = 0; rep < reps; rep++) {
-        mtp_attn(W, s_args[0], s_args[1], s_args[2], s_args[3], s_args[4]);
+        if (cB.kvrow[MA_SLOT]) attn_core_row<1, true>(W, MA_SLOT, s_args[0], 0, RowDA{s_args[1], s_args[2], s_args[3], s_args[4] != 0});
+        else mtp_attn(W, s_args[0], s_args[1], s_args[2], s_args[3], s_args[4]);
         __syncthreads();
+    }
+}
+// the row format's cache: every row as its writer stores it, from values of about N(0, 1)
+__global__ void __launch_bounds__(NT, 1) k_rows(int ctx) {
+    const int lane = threadIdx.x & 31;
+    for (int i = blockIdx.x * NW + (threadIdx.x >> 5); i < 2 * NKV * ctx; i += gridDim.x * NW) {
+        float v[8];
+        unsigned x = (i * 32u + lane) * 2654435761u + 12345u;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            float u = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+                u += (float) (x >> 8) * (1.f / 16777216.f) - 0.5f;
+            }
+            v[k] = u * 1.7f;
+        }
+        kv_store(i & 1, MA_SLOT, (i >> 1) % NKV, (i >> 1) / NKV, v);
     }
 }
 __global__ void __launch_bounds__(NT, 1) k_score(int pos, int t0) { mtp_pick_score(pos, t0); }
@@ -145,6 +170,7 @@ struct Fmt {
     int kb, vb, kr, win;
     const char * name;
     int vr = 0; // V stored rotated (MK_KV "r" on V)
+    int row = 0; // the row format (kvrow.cuh)
 };
 
 // the KV buffers are big enough for q8 at this context and hold the same random bytes for every format
@@ -161,6 +187,7 @@ void set_fmt(const Fmt & f) {
         hb.kvb[1][s] = f.vb;
         hb.kvr[s] = f.kr;
         hb.kvrv[s] = f.vr;
+        hb.kvrow[s] = f.row;
         hb.kvrp[0][s] = f.win && f.kb != 8 ? g_krq : nullptr;
         hb.kvrp[1][s] = f.win && f.vb != 8 ? g_vrq : nullptr;
         hb.kvrs[0][s] = f.win && f.kb != 8 ? g_krs : nullptr;
@@ -194,7 +221,7 @@ void setup(int ctx_positions) {
     fill_bytes(g_vrq, rr * HD, 6, tmp);
     fill_scales(g_krs, rr * (HD / 32), 7);
     fill_scales(g_vrs, rr * (HD / 32), 8);
-    hb.ctx = g_ctx;
+    hb.ctx = hb.kvn = g_ctx;
     hb.kvq8 = 1;
     hb.qbuf = dalloc<float>((size_t) MAXD * QG + 64);
     hb.kbuf = dalloc<float>((size_t) MAXD * KVD + 64);
@@ -241,6 +268,11 @@ void launch(const void * k, int blocks, A... a) {
 }
 void run_old(int T, int n, int reps = 1) { launch((const void *) k_old, NB, T, n, reps); }
 void run_new(int pos, int R, int np, int t0, int rec, int reps = 1) { launch((const void *) k_new, NB, pos, R, np, t0, rec, reps); }
+
+void set_fmt_rows(const Fmt & f) { // set_fmt, and rows of the format when random bytes are none
+    set_fmt(f);
+    if (f.row) launch((const void *) k_rows, NB, g_ctx);
+}
 
 template <class X>
 std::vector<X> get(const X * p, size_t n) {
@@ -416,7 +448,7 @@ int check_list_some(const Fmt & f, int pos, int np) {
         rope = dalloc<float2>((size_t) ctx2 * 32);
     }
     View v;
-    v.h.ctx = ctx2;
+    v.h.ctx = v.h.kvn = ctx2;
     v.h.rope = rope;
     CK(cudaMemcpy(rope + (size_t) pos2 * 32, hb.rope + (size_t) pos * 32, 32 * 8, cudaMemcpyDeviceToDevice));
     for (int w = 0; w < 2; w++) {
@@ -488,10 +520,10 @@ int check_pick(int pos, int np, int kind) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: mtp_attn_bench check [smoke] | time|stress <F|D|q8> <pos> <picks> <rounds> [reps]\n");
+        fprintf(stderr, "usage: mtp_attn_bench check [smoke] | time|stress <F|FR|D|q8> <pos> <picks> <rounds> [reps]\n");
         return 2;
     }
-    const Fmt F{5, 5, 1, 2048, "F"}, D{6, 5, 0, 2048, "D"}, Q{8, 8, 0, 0, "q8"};
+    const Fmt F{5, 5, 1, 2048, "F"}, D{6, 5, 0, 2048, "D"}, Q{8, 8, 0, 0, "q8"}, FR{5, 5, 1, 2048, "FR", 1, 1};
     auto alloc_rows = [&]() {
         g_rq = dalloc<float>((size_t) MAXD * QG + 64), g_rk = dalloc<float>((size_t) MAXD * KVD + 64), g_rv = dalloc<float>((size_t) MAXD * KVD + 64);
         CK(cudaMemset(g_rq, 0, ((size_t) MAXD * QG + 64) * 4));
@@ -501,18 +533,18 @@ int main(int argc, char ** argv) {
         setup(smoke ? 42000 : 233000);
         alloc_rows();
         long bad = 0;
-        const std::vector<Fmt> fmts = {Q, F, D, {4, 4, 0, 2048, "44"}, {7, 6, 0, 0, "76"}, {8, 5, 0, 2048, "85"}, {5, 8, 1, 2048, "58"}, {6, 4, 1, 2048, "E", 1}};
+        const std::vector<Fmt> fmts = {Q, F, D, {4, 4, 0, 2048, "44"}, {7, 6, 0, 0, "76"}, {8, 5, 0, 2048, "85"}, {5, 8, 1, 2048, "58"}, {6, 4, 1, 2048, "E", 1}, FR, {6, 5, 1, 2048, "DR", 1, 1}, {8, 8, 1, 0, "QR", 1, 1}};
         const std::vector<int> ns = smoke ? std::vector<int>{0, 31, 636, 700, 5000, 40013}
                                           : std::vector<int>{0, 1, 31, 66, 100, 600, 636, 650, 1300, 2049, 2600, 5000, 10007, 40013, 101600, 200031, 231900};
         for (const Fmt & f : fmts) {
-            set_fmt(f);
+            set_fmt_rows(f);
             for (int n : ns)
                 for (int R = 1; R <= 5; R++) bad += check_full(f, n, R);
             for (int pos : {1100, 1311, 5000, 9599, 9600, 12345, 20000}) bad += check_list_all(f, pos);
         }
-        for (Fmt f : {Q, F, D, Fmt{4, 7, 0, 0, "47"}}) {
+        for (Fmt f : {Q, F, D, Fmt{4, 7, 0, 0, "47"}, FR}) {
             f.win = 0;
-            set_fmt(f);
+            set_fmt_rows(f);
             for (int pos : {12000, 20001, 33333, 41983})
                 for (int np : {40, 246, 266, 606}) bad += check_list_some(f, pos, np);
             if (!smoke)
@@ -526,11 +558,11 @@ int main(int argc, char ** argv) {
     }
     if (argc < 6) return 2;
     const char * p = argv[2];
-    const Fmt f = !strcmp(p, "F") ? F : !strcmp(p, "D") ? D : Q;
+    const Fmt f = !strcmp(p, "F") ? F : !strcmp(p, "FR") ? FR : !strcmp(p, "D") ? D : Q;
     const int pos = atoi(argv[3]), np = atoi(argv[4]), rounds = atoi(argv[5]), reps = argc > 6 ? atoi(argv[6]) : 200;
     setup(std::max(pos, 10000) + 32);
     alloc_rows();
-    set_fmt(f);
+    set_fmt_rows(f);
     const int t0 = (pos + 1 - MA_NEW) / ATP, nt = np ? ma_tiles_h(np, t0, pos + 1) : 0;
     if (np) put(hb.da_ls, random_list(np, t0, 1));
     if (!strcmp(argv[1], "stress")) {
