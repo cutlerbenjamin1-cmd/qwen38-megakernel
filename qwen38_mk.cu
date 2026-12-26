@@ -6469,11 +6469,18 @@ __shared__ const Launch * volatile s_mtp_pl;
 __shared__ volatile float s_mtpg[2][MAXD - 1];
 // draft_reuse: the last token and the drafts so far, then the tokens of the launch's own rows; warp 1 of every block copies
 // them while the pass's first phase runs
+#if MK_MAXD > 8
+#define s_mtpt (&s_mlw[0][0]) // (its 128 bytes are main_forward's, dead during the MTP passes: a variable more would not fit)
+static_assert(2 * MAXD * sizeof(int) <= sizeof(s_mlw), "s_mtpt in s_mlw");
+constexpr int SM_MTPT = 0;
+#else
 __shared__ volatile int s_mtpt[2 * MAXD];
+constexpr int SM_MTPT = sizeof(s_mtpt);
+#endif
 // mk_cycle's static shared memory: every __shared__ variable above, here and in wv.cuh, s_view as 4 bytes (s_mtp_pl's 8-byte
 // alignment pads at most 4). A block gets 99 KB of a 128 KB SM's L1: a new variable goes into this sum
 constexpr int SM_STATIC = 4 /* s_view */ + sizeof(s_bar_k) + sizeof(s_bar0) + sizeof(s_c1b) + sizeof(s_k5h) + sizeof(s_k5e) +
-                          sizeof(s_c1n) + sizeof(s_mlw) + sizeof(s_mlb) + sizeof(s_mlp) + sizeof(s_mtp) + sizeof(s_mtp_pl) + sizeof(s_mtpg) + sizeof(s_mtpt);
+                          sizeof(s_c1n) + sizeof(s_mlw) + sizeof(s_mlb) + sizeof(s_mlp) + sizeof(s_mtp) + sizeof(s_mtp_pl) + sizeof(s_mtpg) + SM_MTPT;
 static_assert(SM_TOTAL + SM_STATIC + 4 <= 99 * 1024, "mk_cycle's dynamic + static shared memory");
 
 // one MTP pass over R consecutive positions; rows read from ctl (catch-up: row0) or a draft row (draft_idx; dtok: its

@@ -902,6 +902,10 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
     __syncthreads();
     uint16_t * const rw = reinterpret_cast<uint16_t *>(ms + SKMS_ROW); // [NR] their entries, 0xffff: none (a repeated one: once)
     if (warp < T) {
+        // (bounds of NaN: every lane hands over the same word and rank 0, and the other places must read "none", not what the
+        // shared memory held)
+        if (lane < M::BB) rw[warp * M::BB + lane] = 0xffff;
+        __syncwarp();
         const unsigned e = lane < NW ? w2[warp * NW + lane] : 0u;
         int rank = 0;
 #pragma unroll 1
