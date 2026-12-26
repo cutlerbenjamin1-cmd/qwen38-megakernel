@@ -11,6 +11,7 @@ import mk_limits
 from mk_chat import TEMPLATE_KWARGS
 from mk_engine import Engine
 from mk_errors import BadRequest, ContextOverflow
+from mk_limits import env_int
 from mk_log import CON, log, mib, one_line, plural, secs, vlog
 from mk_media import VIDEO_PARTS, VideoDecoder, Vision, find_ffmpeg
 from mk_slots import FifoLock, SLOT_OWN_CTX, SlotScheduler
@@ -18,7 +19,9 @@ from mk_srv_cache import CacheMixin, SIDE_STORE_MIB
 from mk_srv_gen import GenerateMixin
 from mk_srv_info import InfoMixin
 from mk_srv_prompt import MISS_MIN, PromptMixin
+from mk_speed import CYCLE_FIT, FIT_MODEL_BYTES, SpeedAlarm
 from mk_template import CHATML_TEMPLATE, TEMPLATE_EXAMPLE, LiteralTemplate, effort_high, make_template
+from mk_think import CAP_AUTO_MOST, cap_text
 
 
 class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
@@ -68,6 +71,18 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
     job = None
     slot_sp = None
     queued_s = 0.0
+    # --think-cap: mk_think.parse_cap's value (None: off), the id of </think> (-1: no such token; None: not looked up yet),
+    # the running reply's mk_think.ThinkCap (None: its thinking is never cut)
+    think_cap = None
+    think_close = None
+    think = None
+    # what watches the card (mk_speed): the alarm on slow replies (None: off, or no fit for this card), the running reply's
+    # CycleClock and then (ms per cycle, context, drafts per cycle), and the GPU's free memory in MiB as last read (None:
+    # unknown), whose shortage was told
+    speed = None
+    timed = None
+    vram_free, vram_told = None, False
+    ahead = False  # step ahead: a step launches the next cycle before its tokens go out (the engine's own sequence)
 
     def __init__(self, args):
         self.args = args
@@ -131,8 +146,14 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             log(f"pinned host memory: {pin:,.1f} MiB{more}")
         drafts = f"{args.draft} drafts" if self.eng.has_mtp else "no drafts (no MTP layer)"
         exact = ", exact reuse" if self.eng.exact else ""
+        self.setup_think_cap(args)
+        self.ahead = env_int("MK_STEP_AHEAD", 1, 0) > 0 and self.sched is None and getattr(self.eng, "steps_ahead", False)
+        self.speed = self.speed_alarm(args)
         self.t_start = time.time()
-        log(f"ready in {time.time() - t0:.1f} s: {self.model_id}, {self.ctx_text()}, {drafts}{exact}{self.ready_media()}")
+        self.vram_free = getattr(self.eng, "vram_free", lambda: None)()
+        left = f", {self.vram_free:,} MiB of VRAM free" if self.vram_free is not None else ""
+        log(f"ready in {time.time() - t0:.1f} s: {self.model_id}, {self.ctx_text()}, {drafts}{exact}{self.ready_media()}{left}")
+        self.watch_vram(self.vram_free)
         CON.event("ready", model=self.model_id, ctx=args.ctx, slots=self.sched.n if self.sched is not None else 0,
                   drafts=args.draft if self.eng.has_mtp else 0, exact=bool(self.eng.exact), images=bool(self.vision),
                   video=bool(self.vision) and self.video_ok, gauges=self.gauges)
@@ -183,6 +204,30 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             return ""
         return (f", images{' and video' if self.video_ok else ''} on the CPU ({os.path.basename(self.args.mmproj)}, "
                 f"{self.vision.backend}, {self.vision.n_threads} threads)")
+
+    def speed_alarm(self, args):
+        """the alarm on slow replies (MK_SLOW_PCT; 0: off), where CYCLE_FIT holds: this card, a model file no larger than the
+        fit's, the q8_0 cache and its presets, passes of at most 8 rows, one conversation"""
+        pct, name = env_int("MK_SLOW_PCT", 10, 0), getattr(self.eng, "gpu_name", lambda: None)()
+        build = self.eng.build if isinstance(getattr(self.eng, "build", None), dict) else {}
+        try:
+            size = os.path.getsize(args.model)
+        except OSError:
+            return None
+        fits = name in CYCLE_FIT and size <= FIT_MODEL_BYTES and args.kv == "q8" and build.get("maxd") == 8
+        return SpeedAlarm(CYCLE_FIT[name], pct) if fits and pct and self.sched is None else None
+
+    def setup_think_cap(self, args):
+        """--think-cap, and the console's line on the cap in force"""
+        cap = getattr(args, "think_cap", None)
+        if cap is not None and not getattr(self.eng, "feeds", False):
+            log(f"thinking cap: off: {os.path.basename(args.lib)} has no mk_feed (rebuild it)")
+            return
+        self.think_cap = cap
+        what = {None: "off: a reply can spend its whole limit on its thinking (--think-cap auto or a number of tokens)",
+                "auto": f"auto: a reply's thinking is cut when an eighth of its max_tokens is left, without a max_tokens after "
+                        f"{CAP_AUTO_MOST:,} tokens at most (--think-cap N or off)"}
+        log(f"thinking cap: {what.get(cap) or f'{cap_text(cap)}, or when an eighth of a reply is left; then it goes on with its answer'}")
 
     def setup_slots(self, args):
         """(SlotServer: opens the engine's parallel slots and starts their scheduler)"""
@@ -286,6 +331,7 @@ class SlotServer(Server):
     job = PerRequest()
     slot_sp = PerRequest()
     queued_s = PerRequest()
+    think = PerRequest()
 
     def __init__(self, args):
         self.local = threading.local()
@@ -306,7 +352,7 @@ class SlotServer(Server):
                                f"(rebuild it)")
         args.ctx = self.eng.slots_open(args.agents, args.ctx)
         self.lock = NoLock()
-        self.sched = SlotScheduler(self.eng, args.agents, args.ctx, self.asst_marker)
+        self.sched = SlotScheduler(self.eng, args.agents, args.ctx, self.asst_marker, self.watch_vram)
         s = self.sched
         kv = " ".join(f"{k}={os.environ[k]}" for k in ("MK_KV", "MK_KV_WIN") if os.environ.get(k))
         if s.mix:
@@ -393,7 +439,7 @@ class SlotServer(Server):
         return desc
 
     def start_reply(self, toks, max_new, images, gone, first_turn, asked, tools):
-        job = self.job = self.sched.submit(toks, self.slot_sp, max_new, self.rid)
+        job = self.job = self.sched.submit(toks, self.slot_sp, max_new, self.rid, self.think)
         progress = self.on_progress
         if CON.view is not None:  # (a full-screen console: the prefill's progress on its screen too)
             rid, client = self.rid, progress

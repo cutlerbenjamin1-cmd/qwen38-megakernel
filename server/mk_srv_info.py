@@ -28,8 +28,8 @@ MK_PAR_RMAX MK_PFX MK_PF_BN MK_PF_CAP MK_PF_CHUNK MK_PF_GAPS MK_PF_GLU_MIX MK_PF
 MK_PF_SLOTS MK_PF_SOLO MK_PF_SYNC
 MK_PF_Y1 MK_PLAIN MK_POISON MK_POISON_LOG MK_POISON_SKIP MK_POLICY MK_PREFILL MK_PROFILE MK_PROFILE_SEQ MK_PROF_DUMP
 MK_PROF_DUMP_FILE MK_PROF_DUMP_N MK_PYTHON MK_RC MK_REASONING_FORMAT MK_REENC3 MK_REQUEST_TIMEOUT_S MK_RESERVE_EARLY
-MK_SIDE_MAX MK_SLOT_CK MK_SLOT_RESERVE_MIB MK_SLOT_SPILL MK_SPEC_LOG_FILE MK_STACK_LIMIT MK_STATE MK_STATE_WARM_MS
-MK_STORE_CHUNK_MIB MK_STORE_LIVE MK_TEMP MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT MK_TIMEOUT_S MK_TOP_K MK_TOP_P MK_VERBOSE
+MK_SIDE_MAX MK_SLOW_PCT MK_SLOT_CK MK_SLOT_RESERVE_MIB MK_SLOT_SPILL MK_SPEC_LOG_FILE MK_STACK_LIMIT MK_STATE MK_STATE_WARM_MS MK_STEP_AHEAD
+MK_STORE_CHUNK_MIB MK_STORE_LIVE MK_TEMP MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT MK_THINK_CAP MK_TIMEOUT_S MK_TOP_K MK_TOP_P MK_VERBOSE
 MK_VIDEO_CACHE_MB MK_VIDEO_CODECS MK_VIDEO_FPS
 MK_VIDEO_MAX_TOKENS MK_VOCAB_SERIAL MK_VRAM_MARGIN MK_VRAM_OVERCOMMIT MK_WATCHDOG MK_WATCHDOG_SPIN MK_WDIGEST
 """.split())
@@ -65,7 +65,7 @@ class InfoMixin:
     METRICS = ("requests", "requests_bad", "requests_failed", "requests_cancelled", "deferred", "prompt_tokens",
                "prompt_tokens_reused", "prompt_seconds", "tokens_predicted", "predicted_seconds", "decode_cycles",
                "draft_tokens", "draft_tokens_accepted", "side_requests", "side_dropped", "side_kept", "side_resumed", "parks",
-               "park_restores", "park_evictions")
+               "park_restores", "park_evictions", "thinking_cut")
     _mlock = threading.Lock()
     t_start = 0.0
     warm_s = 0.0
@@ -120,6 +120,8 @@ class InfoMixin:
             "checkpoints": {"pool": bool(g(e, "pool", False)), "every": g(a, "ck_every"), "messages": bool(g(a, "ck_msgs")),
                             "pinned": bool(g(a, "ck_pin") and g(e, "ck_pins", False)),
                             "slots": self.env_number("MK_CK_SLOTS", 8)},
+            "think_cap": "off" if self.think_cap is None else self.think_cap, "step_ahead": self.ahead,
+            "vram_free_mib": self.vram_free,  # (every program's use counted; as read after the last request)
             "keep_warm_s": self.warm_s, "prefill_cancel": bool(g(e, "_cancel", False)),
             "pinned_host_mib": g(e, "pinned_mib", lambda: None)(),  # (page-locked host memory now; None: an older library)
             "host_cache": None if self.parked is None else {
@@ -210,6 +212,7 @@ class InfoMixin:
              m["requests_failed"]),
             ("megakernel:requests_cancelled_total", "counter", "Generation requests whose client disconnected.",
              m["requests_cancelled"]),
+            ("megakernel:thinking_cut_total", "counter", "Replies whose thinking the thinking cap ended.", m["thinking_cut"]),
             ("megakernel:side_requests_total", "counter", "Side requests (the cached sequence kept in host memory).",
              m["side_requests"]),
             ("megakernel:side_requests_dropped_total", "counter", "Side requests after which the cached sequence was lost.",

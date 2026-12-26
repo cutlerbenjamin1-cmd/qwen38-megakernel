@@ -1,5 +1,6 @@
 @echo off
-REM Serve Qwen3.8-27B through the megakernel's OpenAI-compatible server (native Windows). Usage: scripts\serve.bat [port] [ctx]
+REM Serve Qwen3.8-27B through the megakernel's OpenAI-compatible server (native Windows).
+REM Usage: scripts\serve.bat [port] [ctx] [up to 7 more words for server\mk_server.py, e.g. --think-cap 16384]
 REM Defaults as scripts/serve.sh: port 8080, 120,000 tokens of context, q8_0 KV cache, 7 MTP drafts, exact reuse on, images
 REM on when the mmproj file and qwen38vision.dll exist. Settings (environment):
 REM   MK_MODEL            the GGUF (default %USERPROFILE%\models\Qwen3.8-27B-UD-Q4_K_XL.gguf)
@@ -38,6 +39,8 @@ REM   MK_CHAT_TEMPLATE_FILE  a Jinja chat template file used instead of the GGUF
 REM   MK_CHAT_TEMPLATE_KWARGS  defaults under every request's chat_template_kwargs: set "MK_CHAT_TEMPLATE_KWARGS={"enable_thinking": false}"
 REM   MK_TEMP, MK_TOP_P, MK_TOP_K, MK_MIN_P  sampling of a request that sends none (--temp / --top-p / --top-k / --min-p;
 REM                       defaults 1.0 / 0.95 / 20 / 0); values a request sends win
+REM   MK_THINK_CAP        cut a reply's thinking after this many tokens and let it answer (the server's --think-cap): a
+REM                       number, auto (default) or off; a number and auto also cut when an eighth of its max_tokens is left
 REM   MK_CONTENT_SPECIALS special-token text inside messages: text (default) or parse (as llama-server; see scripts/serve.sh)
 REM   MK_REASONING_FORMAT auto (default) or deepseek (the thinking as reasoning_content), none (left in the content),
 REM                       deepseek-legacy
@@ -169,6 +172,7 @@ if defined MK_TEMP set SA=%SA% --temp "%MK_TEMP%"
 if defined MK_TOP_P set SA=%SA% --top-p "%MK_TOP_P%"
 if defined MK_TOP_K set SA=%SA% --top-k "%MK_TOP_K%"
 if defined MK_MIN_P set SA=%SA% --min-p "%MK_MIN_P%"
+if defined MK_THINK_CAP set SA=%SA% --think-cap "%MK_THINK_CAP%"
 set "DQ="
 if "%MK_DRAFT_Q4%"=="0" set "DQ=, draft head on lm_head"
 set "KVT=q8_0"
@@ -184,7 +188,7 @@ REM back here and the log (the engine's last lines in it) is shown; a file you n
 set "OWNLOG="
 if not defined MK_CONSOLE_LOG set "OWNLOG=1"
 if defined OWNLOG set "MK_CONSOLE_LOG=%TEMP%\mk-server-%RANDOM%%RANDOM%.log"
-"%MK_PYTHON%" "%HERE%\server\mk_server.py" -m "%MK_MODEL%" --host "%MK_HOST%" --port %PORT% -c %CTX% --kv q8 -d %MK_DRAFT% %XR% %VA% %CT%%SA%
+"%MK_PYTHON%" "%HERE%\server\mk_server.py" -m "%MK_MODEL%" --host "%MK_HOST%" --port %PORT% -c %CTX% --kv q8 -d %MK_DRAFT% %XR% %VA% %CT%%SA% %3 %4 %5 %6 %7 %8 %9
 set "MK_RC=%ERRORLEVEL%"
 if not exist "%MK_CONSOLE_LOG%" exit /b %MK_RC%
 REM (the child cmd's last line is the escape character; its banner lines come before it)

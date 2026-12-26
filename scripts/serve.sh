@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Serve Qwen3.8-27B through the megakernel's OpenAI-compatible server (Linux / WSL2). Usage: scripts/serve.sh [port] [ctx]
+# Serve Qwen3.8-27B through the megakernel's OpenAI-compatible server (Linux / WSL2).
+# Usage: scripts/serve.sh [port] [ctx] [more options of server/mk_server.py, e.g. --think-cap 16384]
 # Defaults: port 8080, 120,000 tokens of context, q8_0 KV cache, 7 MTP drafts, exact reuse on, images on when the mmproj
 # file and libqwen38vision.so exist. Settings (environment):
 #   MK_MODEL            the GGUF (default ~/models/Qwen3.8-27B-UD-Q4_K_XL.gguf; Q4_K_M runs on the same engine). Keep it
@@ -55,6 +56,8 @@
 #   MK_TEMP, MK_TOP_P, MK_TOP_K, MK_MIN_P
 #                       sampling of a request that sends none (the server's --temp / --top-p / --top-k / --min-p; defaults
 #                       1.0 / 0.95 / 20 / 0); values a request sends win
+#   MK_THINK_CAP        cut a reply's thinking after this many tokens and let it answer (the server's --think-cap): a
+#                       number, auto (default) or off; a number and auto also cut when an eighth of its max_tokens is left
 #   MK_CONTENT_SPECIALS special-token text (<|im_end|>, ...) inside messages: text (default: tokenized as text, so content
 #                       cannot forge turns) or parse (as the special tokens, as llama-server does)
 #   MK_REASONING_FORMAT auto (default) or deepseek (the thinking as reasoning_content), none (left in the content),
@@ -100,7 +103,7 @@ XR=(--exact-reuse) XS=on
 CT=()
 [ -n "${MK_CHAT_TEMPLATE_FILE:-}" ] && CT=(--chat-template-file "$MK_CHAT_TEMPLATE_FILE")
 SA=(${MK_TEMP:+--temp "$MK_TEMP"} ${MK_TOP_P:+--top-p "$MK_TOP_P"} ${MK_TOP_K:+--top-k "$MK_TOP_K"}
-    ${MK_MIN_P:+--min-p "$MK_MIN_P"})
+    ${MK_MIN_P:+--min-p "$MK_MIN_P"} ${MK_THINK_CAP:+--think-cap "$MK_THINK_CAP"})
 if [ -n "${MK_MMPROJ+x}" ]; then MMPROJ="$MK_MMPROJ"
 else
     MMPROJ=
@@ -119,4 +122,4 @@ echo "megakernel: $MODEL, ctx $CTX, KV q8_0${MK_KV:+ + MK_KV=$MK_KV (window ${MK
      "prefill chunk $PFC, exact reuse $XS, images $VS${MK_CHAT_TEMPLATE_FILE:+, chat template $MK_CHAT_TEMPLATE_FILE}," \
      "http://${MK_HOST:-127.0.0.1}:$PORT"
 exec "$PY" "$HERE/server/mk_server.py" -m "$MODEL" --host "${MK_HOST:-127.0.0.1}" --port "$PORT" -c "$CTX" --kv q8 \
-    -d "${MK_DRAFT:-7}" "${XR[@]}" "${VA[@]}" "${CT[@]}" "${SA[@]}"
+    -d "${MK_DRAFT:-7}" "${XR[@]}" "${VA[@]}" "${CT[@]}" "${SA[@]}" "${@:3}"

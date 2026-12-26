@@ -77,6 +77,7 @@ on when the vision projector is found. These are the settings worth knowing:
 | Smallest parked conversation | (not passed) | `--park-min` | 1024 tokens | 4096 halved the real evictions in a replay of recorded client sessions |
 | Several agents at once | `MK_AGENTS` (with context `0`) | `--agents N` | off | serve up to 4 requests at once, each in a slot of its own context ([SERVER.md](SERVER.md#several-agents-at-once---agents)) |
 | Prefill chunk | `MK_PF_CAP` | (engine) | the engine's [pick](#prefill) by the memory left beside the cache: 2048 when a GiB stays free, else 1024, 768 or 512; a window cache (`MK_KV_WIN`) above 96k 1280 when it fits (1920 on a GPU of 100 SMs or more), else 1024, 640 or 512. Without exact reuse the launchers set 1024 above 96k | 1024 frees ~0.26 GB of VRAM (with exact reuse) |
+| Thinking cap | `MK_THINK_CAP`, or `--think-cap N` behind port and context | `--think-cap` | `auto` | a number cuts every reply's thinking after that many tokens (or when an eighth of its `max_tokens` is left, if that comes first) and lets the model answer: 16384 for a coding agent whose replies sometimes think until their limit and return nothing; `off` never cuts ([SERVER.md](SERVER.md#the-thinking-cap)) |
 | Thinking off by default | `MK_CHAT_TEMPLATE_KWARGS` | `--chat-template-kwargs` | thinking on | `{"enable_thinking": false}` |
 | Python | `MK_PYTHON` | - | the `.venv` beside `scripts/`, else `python3` (Windows: `python.exe` on PATH, never the current folder's) | a virtual environment elsewhere |
 
@@ -95,6 +96,7 @@ scripts/serve.sh 8080 262144                                    # the model's fu
 MK_KV='K*=6,V*=5' MK_KV_WIN=2048 scripts/serve.sh 8080 240000   # preset D (~250k fit beside a desktop)
 MK_HOST=0.0.0.0 MK_ALLOW_HOSTS=gpu-box MK_API_KEY=change-me scripts/serve.sh   # the LAN, reached as http://gpu-box:8080
 MK_CHAT_TEMPLATE_KWARGS='{"enable_thinking": false}' scripts/serve.sh   # thinking off unless a request asks
+scripts/serve.sh 8080 120000 --think-cap 16384                  # no reply thinks for longer (or MK_THINK_CAP=16384)
 MK_PARK_MIB=4096 MK_KEEP_WARM_S=0 scripts/serve.sh              # less host memory, no keep-warm
 MK_WATCHDOG_SPIN=0 scripts/serve.sh                             # no CPU core held at 100% while it generates
 ```
@@ -111,6 +113,9 @@ scripts\serve.bat 8080 262144
 
 REM thinking off unless a request asks (the quotes around the whole assignment keep the inner ones)
 set "MK_CHAT_TEMPLATE_KWARGS={"enable_thinking": false}"
+
+REM no reply thinks for longer than 16,384 tokens (or: scripts\serve.bat 8080 120000 --think-cap 16384)
+set "MK_THINK_CAP=16384"
 ```
 
 The server directly, with the launchers' settings plus two that the launchers do not pass:
@@ -216,8 +221,8 @@ noise floor of the 32k test set; at 1,024 they were still near-lossless, but mea
 
 ## Launchers: scripts/serve.sh and scripts/serve.bat
 
-`scripts/serve.sh [port] [ctx]` (Linux / WSL2) and `scripts\serve.bat [port] [ctx]` (native Windows) check that the
-engine library and the model file exist, print one line with the settings, and start the server as
+`scripts/serve.sh [port] [ctx] [options]` (Linux / WSL2) and `scripts\serve.bat [port] [ctx] [options]` (native Windows)
+check that the engine library and the model file exist, print one line with the settings, and start the server as
 
 ```text
 <MK_PYTHON> server/mk_server.py -m <MK_MODEL> --host <MK_HOST> --port <port> -c <ctx> --kv q8 -d <MK_DRAFT>
@@ -225,9 +230,12 @@ engine library and the model file exist, print one line with the settings, and s
     --mmproj <file> --image-cache 32 [--image-max-tokens N] [--video-fps F] [--video-max-tokens N]   (when images are on)
     --chat-template-file <MK_CHAT_TEMPLATE_FILE>    (when set)
     --temp / --top-p / --top-k / --min-p <MK_TEMP / MK_TOP_P / MK_TOP_K / MK_MIN_P>   (each when set)
+    --think-cap <MK_THINK_CAP>                      (when set)
+    [options]                                       (the launcher's words from the 3rd on, the last word on a repeated one)
 ```
 
-with the environment passed on unchanged. The defaults are port 8080 and 120,000 tokens of context; the KV cache is
+with the environment passed on unchanged. `serve.bat` hands on up to seven such words; cmd splits them at spaces, commas
+and `=`, so put one that holds any of these in quotes. The defaults are port 8080 and 120,000 tokens of context; the KV cache is
 always q8_0 (`--kv q8`), with or without a low-bit preset on top. After an error `serve.bat` keeps a window that a
 double-click opened until a key is pressed, 10 minutes at most; started any other way it ends at once with the exit
 code.
@@ -246,6 +254,7 @@ These variables are read by the launchers themselves and turned into options:
 | `MK_VIDEO_MAX_TOKENS` | the image limit | `--video-max-tokens`, with images on |
 | `MK_CHAT_TEMPLATE_FILE` | the GGUF's template | `--chat-template-file` |
 | `MK_TEMP`, `MK_TOP_P`, `MK_TOP_K`, `MK_MIN_P` | the server's: 1.0, 0.95, 20, 0 | `--temp`, `--top-p`, `--top-k`, `--min-p`: the sampling of a request that sends none of its own (values a request sends win) |
+| `MK_THINK_CAP` | the server's: `auto` | `--think-cap`: the [thinking cap](SERVER.md#the-thinking-cap), a number of tokens, `auto` or `off` |
 | `MK_PYTHON` | `.venv/bin/python` (Windows `.venv\Scripts\python.exe`) in the folder above `scripts/` when it exists, else `python3` (Windows `python`) | the Python that runs the server (needs jinja2). `serve.bat` looks a name without a folder up on PATH only (cmd would run a `python.exe` / `python.bat` in the current folder first) |
 | `MK_KV`, `MK_KV_WIN` | unset (q8_0): the launchers set preset F (`K*=5r,V*=5`, window `2048`) above 176,000 | read by the engine ([KV cache presets](#kv-cache-presets)) |
 | `MK_PF_CAP` | unset: the engine picks the chunk. With `MK_EXACT_REUSE=0`, where a prompt's rows depend on it, the launchers set `1024` when the context is above 96,000 (`serve.bat` `512` above 240,000 when `MK_KV` was set by you) | read by the engine ([Prefill](#prefill)) |
@@ -260,9 +269,9 @@ launcher: `MK_KV`, `MK_KV_WIN`, `MK_KEEP_WARM_S`, `MK_DRAFT_Q4`, `MK_MTP`, `MK_N
 `MK_CK_EVERY`, `MK_VERBOSE`, `MK_PLAIN`, `MK_CONSOLE_LOG` (most of them also described at the top of
 `scripts/serve.sh`) and every engine variable below.
 
-The launchers do not pass `--park-min`, `--park-cks`, `--ck-every`, `--ck-msgs`, `--ck-pin`, `--image-min-tokens`,
+The launchers set no `--park-min`, `--park-cks`, `--ck-every`, `--ck-msgs`, `--ck-pin`, `--image-min-tokens`,
 `--video-cache`, `--vision-threads`, `--vision-backend`, `--chat-template`, `--lib`, `--vision-lib`
-or `--draft-vocab`: those keep the server's defaults unless the server is started directly.
+or `--draft-vocab`: those keep the server's defaults unless you add them behind the port and the context.
 
 ## Server options
 
@@ -302,6 +311,7 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--chat-template-file PATH` | `MK_CHAT_TEMPLATE_FILE` (launchers) | the GGUF's template | a Jinja chat template file instead of the GGUF's (llama-server's option) | changes (prompt) |
 | `--chat-template TEMPLATE` | - | the GGUF's template | the template itself (`chatml`: llama.cpp's ChatML); the last of the two options wins | changes (prompt) |
 | `--reasoning-format` | `MK_REASONING_FORMAT` | `auto` | llama-server's: `auto` / `deepseek` (thinking as `reasoning_content`), `deepseek-legacy`, `none` (left in the content); a request's `reasoning_format` wins | - (formatting) |
+| `--think-cap N` | `MK_THINK_CAP` | `auto` | cuts a reply's thinking after N tokens or when an eighth of the reply's `max_tokens` is left (of at least 1,024), whichever comes first, at the next line's end, and lets the model answer; `auto`: only the eighth, and without a `max_tokens` 65,536 tokens at most; `off` or `0`: never ([the thinking cap](SERVER.md#the-thinking-cap)) | a reply past the cap changes, one under it does not |
 | `--chat-template-kwargs JSON` | `MK_CHAT_TEMPLATE_KWARGS` | none | defaults under every request's `chat_template_kwargs` (keys `enable_thinking`, `preserve_thinking`, `reasoning_effort`; `enable_thinking` and `preserve_thinking` `true`, `false` or `null`, else the server does not start; `null` counts as left out); the request's own win | changes (prompt) |
 | `--temp` | - | `1.0` | sampling temperature of a request that sends none (0: greedy) | - (sampling) |
 | `--top-p` | - | `0.95` | top_p of a request that sends none; (0, 1] | - (sampling) |
@@ -345,6 +355,8 @@ Read by the server only (there is no option for them):
 | `MK_MAX_CONNECTIONS` | `256` | open connections; a connection past it gets a 503 |
 | `MK_MAX_IMAGES` | `32` | images per request; more get a 400. A request holds every image it uses in host memory until it ends, past `--image-cache-mb` if need be: an encoded image's rows take 20 KB a token (80 MB at 4,096 tokens: 2.6 GB for 32 such images, 5.3 GB for 66) |
 | `MK_MAX_VIDEO_FRAMES` | `256` | video frames per request, all of its videos (128 s at 2 fps) |
+| `MK_STEP_AHEAD` | `1` | step ahead: the engine launches a reply's next decode cycle before it hands over the last one's tokens, so the GPU does not wait while the server decodes, parses and sends them (0.25 to 0.5 ms a cycle). Not with `--agents`, nor for side requests. `0`: a cycle starts when the server asks for it. Same tokens, drafts and events either way |
+| `MK_SLOW_PCT` | `10` | the console warns when two long replies in a row took this many percent more time per engine cycle than an RTX 3090 needs at their context ([watching the card](SERVER.md#watching-the-card)); `0`: never. A card you run at a low power limit may need a higher number |
 | `MK_PF_MIX` | `256` | `--agents`: rows of a waiting prompt fed right before each decode cycle of the decoding slots (`mk_slot_prefill`, then `mk_slots_step`: separate launches), so they keep decoding while a long prompt is read; `0`: `MK_PF_CHUNK` tokens between the cycles. With `MK_EXACT` (the `--agents` default) a chunk before the prompt's last ends on the 32-token scan grid (up to 31 tokens off this budget), a last chunk of 32 tokens or fewer joins the one before (so the prompt keeps its checkpoint), and the chunking changes no reply |
 | `MK_PF_CHUNK` | `512` | `--agents` with `MK_PF_MIX=0`: prompt tokens fed between two decode cycles (`0`: the whole prompt, the other slots wait); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX` |
 | `MK_PF_SOLO` | `0` | `--agents`: prompt tokens fed per call while no slot decodes (`0`: the whole prompt); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX`. With `-v` the server names it at start (`[mk] slot prefill chunk: 100 tokens (MK_PF_SOLO 100)`) |
@@ -353,8 +365,8 @@ Read by the server only (there is no option for them):
 | `MK_IMAGE_MAX_PIXELS` | `100000000` | largest image or video frame in pixels, checked from the file header before decoding; also read by the vision library. The server reads it only with `--mmproj`. An image's decode is held to its header's size by fixed limits (no setting: a JPEG's scans, a GIF's LZW strings, the decode's memory at 32 bytes a pixel), which no valid file reaches ([SERVER.md](SERVER.md#limits)) |
 
 `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`, `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_MAX_VIDEO_FRAMES` and (with
-`--mmproj`) `MK_IMAGE_MAX_PIXELS` must be positive integers, `MK_IMAGE_WEBP` and the three `MK_PF_*` (with `--agents`)
-integers >= 0: anything
+`--mmproj`) `MK_IMAGE_MAX_PIXELS` must be positive integers, `MK_IMAGE_WEBP`, `MK_STEP_AHEAD`, `MK_SLOW_PCT` and the three
+`MK_PF_*` (with `--agents`) integers >= 0: anything
 else ends the server at startup with a message. `MK_SIDE_MAX`, `MK_PARK_MIB`, `MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`,
 `MK_CK_EVERY`, `MK_TIMEOUT_S` and `MK_REQUEST_TIMEOUT_S` accept `0` (off).
 The server sets `MK_EXACT=1` for the engine when `--exact-reuse` is given, and
@@ -719,7 +731,7 @@ These are for measuring and checking, not for serving. Each one's usage text is 
 | `bench/think_bench.py` (thinking-mode decode, both engines) | `--seeds N` (2), `-n N` (1024) |
 | `bench/wv_extract.py` | `[qwen38_mk.cu] [out.cuh]`: copies the engine's dp4a GEMV code from `mk_shared.cuh` and `qwen38_mk.cu` into `bench/wv_ref.cuh` for `wvgemm_bench` (`make check` runs it first) |
 | `scripts/gate.sh` (every GPU check of a build: [checking a build](BUILDING.md#checking-a-build)) | `-m GGUF` (default `MK_MODEL`), `--record DIR` (keep the outputs as a reference) or `--ref DIR` (every output, and the inherited `MK_*` environment, must equal the reference's; a check it did not run is a skip), `--out DIR` (default `gate-out`; one holding a recorded reference is refused), `--legs LIST` (default `benches,exactness,pfcap,cli,tinv,slots,capi,kld`), `--model2 GGUF`, `--kld-ref FILE` (the kld leg), `--capi FILE` (default `scripts/capi_checks.py`), `--capi-cases "CASE ..."` (one or more), `--python PY` (with jinja2), `--port N` (default 18190), `--timeout S` (per run, default 1800), `--kld-max-kl X` / `--kld-min-top P` (the kld reports' bounds, default 0.002 / 98.0%); exit 1 if a check failed, 2 for bad arguments, a stale build or a refused `--out` |
-| `scripts/exactness.py` (the exact-output checks: [checking a build](BUILDING.md#checking-a-build)) | `-m GGUF` (default `MK_MODEL`), `--bin FILE` (the CLI), `--draft-vocab FILE`, `--depths LIST` (default `0,4,7`; two or more for the depth leg), `--legs LIST` (default every leg: `depth,mtp,long,policy,chunks,server,park,resume,deep,full,agents,agents2,thinking,image`), `--presets LIST` (default `q8,D,F`; also `E`), `--long-tokens N` (2048), `--long-min N` (1000), `--deep-tokens N` (100000), `--full-tokens N` (258000), `--out DIR` (default `exactness-out`), `--compare DIR` (another run's results and draft counts must be identical, on the same model file and draft word list by content), `--new-drafts` (with it the draft counts are named, not judged, and seeded sampled replies are left out: for a build that drafts differently on purpose), `--port N` (18190), `--python PY` (the server's, with jinja2), `--mmproj FILE` (the image leg's vision projector; `''`: none, a SKIP; default as `scripts/serve.sh` finds it), `--vision-lib FILE` (default the build's vision library), `--timeout S` (1800, per run, server start or request); every run starts from the q8_0 cache's `MK_KV` / `MK_KV_WIN` (empty) unless its preset sets them, and without the shell's `MK_*` settings that change results, drafts, the prefill / checkpoint / slot path, the server's prompt or reply, or inject faults (`ENV_RESET` in the script: `MK_EXACT`, `MK_PF_CAP`, `MK_POLICY`, `MK_NO_MTP`, `MK_LOOKUP`, `MK_AGENTS`, `MK_CHAT_TEMPLATE_KWARGS`, ...; a check sets those it tests); `exactness.json` records the shell's `MK_*` settings (secrets left out, the home folder as `~`) and lists the ones no run takes (`env_reset`); exit 1 on a FAIL |
+| `scripts/exactness.py` (the exact-output checks: [checking a build](BUILDING.md#checking-a-build)) | `-m GGUF` (default `MK_MODEL`), `--bin FILE` (the CLI), `--draft-vocab FILE`, `--depths LIST` (default `0,4,7`; two or more for the depth leg), `--legs LIST` (default every leg: `depth,mtp,long,policy,chunks,server,park,resume,deep,full,agents,agents2,thinking,image`), `--presets LIST` (default `q8,D,F`; also `E`), `--long-tokens N` (2048), `--long-min N` (1000), `--deep-tokens N` (100000), `--full-tokens N` (258000), `--out DIR` (default `exactness-out`), `--compare DIR` (another run's results and draft counts must be identical, on the same model file and draft word list by content), `--new-drafts` (with it the draft counts are named, not judged, and seeded sampled replies are left out: for a build that drafts differently on purpose), `--port N` (18190), `--python PY` (the server's, with jinja2), `--mmproj FILE` (the image leg's vision projector; `''`: none, a SKIP; default as `scripts/serve.sh` finds it), `--vision-lib FILE` (default the build's vision library), `--timeout S` (1800, per run, server start or request); every run starts from the q8_0 cache's `MK_KV` / `MK_KV_WIN` (empty) unless its preset sets them, and without the shell's `MK_*` settings that change results, drafts, the prefill / checkpoint / slot path, the server's prompt or reply, or inject faults (`ENV_RESET` in the script: `MK_EXACT`, `MK_PF_CAP`, `MK_POLICY`, `MK_NO_MTP`, `MK_LOOKUP`, `MK_AGENTS`, `MK_THINK_CAP`, `MK_CHAT_TEMPLATE_KWARGS`, ...; a check sets those it tests); `exactness.json` records the shell's `MK_*` settings (secrets left out, the home folder as `~`) and lists the ones no run takes (`env_reset`); exit 1 on a FAIL |
 | `bench/slots_bench.py` (parallel slots over the C API: speed and exactness; the gate's slots leg) | `MODEL`, `speed\|exact\|stagger\|all` (default `speed`), `--lib FILE`, `--draft-vocab FILE` (`''`: none), `--n N` (slots, default 4), `--nmin N` (speed: the fewest, 1), `--gen N` (tokens per slot, 256), `--draft N` (7), `--ctx N` (positions per slot, 8192), `--temp T` (speed, 0.6), `--reps N` (1), `--long` (3.8k-5.7k-token prompts, past the presets' window), `--budget N` (stagger: the late slot's chunk, 1024), `--lead N` (stagger: steps before it, 8), `--ref-chunked`; exit 1 when an exactness check differs, the repeat reuses no prompt token or the late prompt is fed in fewer than 2 chunks beside the others' steps |
 | `scripts/capi_checks.py` (the C API: engine errors and roll-backs, out-of-memory inside the free VRAM, penalties, policies, a slot listed twice, a model's values the kernel does not have, the state after a resume, a park and a side request against a fresh prefill, a step right after a restore, an `MK_EXACT` slot's checkpoint, the engine's own sequence between a slot's steps) | `LIB MODEL DRAFT_VOCAB [CASE ...]`: the given cases (default: all), each in its own process, PASS / FAIL / SKIP, exit 1 on a FAIL and 2 for an unknown case; env `CAPI_DEVOOM=0` (skip the device out-of-memory cases), `CAPI_COMMIT_MIN_GB` (Windows commit those wait for, default 45) |
 | `bench/suite/fetch.py` (downloads the benchmark items and checks each against `bench/suite/items.json`) | `--data DIR` (default `bench/suite/data`), `--sets NAME ...` (default all, and `pf101k`), `--check` (check the files already there, download nothing) |

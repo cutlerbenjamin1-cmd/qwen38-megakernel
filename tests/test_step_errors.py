@@ -1,7 +1,7 @@
 """The decode steps' error paths without a GPU, cut out of the sources into a small library (a C++ compiler on PATH) around the
 Impl members they use. A host failure after a launch (no memory for the sequence or a draft list) is an MKCudaError, so the
 C API resets the sequence and a batched step fails every slot it ran on, the ones whose turn did not come too (engine_impl.h's
-after_launch and lanes_call, the ends of step_live and lanes_step). MKEngine::slot_begin refuses a prompt that does not fit, or
+after_launch and lanes_call, the ends of step_end and lanes_step). MKEngine::slot_begin refuses a prompt that does not fit, or
 bad sampling values, before anything of the slot changes. A launch without a finite logit clears the activations' scales,
 which a later batched pass reads for the rows that no slot owns (launch_failed). An exception that leaves pf_run between a
 side stream's launch and its join puts stream 0 behind that stream (SideJoin). A slot call that fails on a device which
@@ -68,6 +68,7 @@ static cudaError_t cudaMemset(void * p, int v, size_t n) { return memset(p, v, n
 struct Exit { int code; };
 [[noreturn]] static void mkt_exit(int code) { throw Exit{code}; }
 static void check_ids(const std::vector<int> &, size_t) {}
+@FEED@
 struct MKEngine {
     struct Impl {
         struct Lane {
@@ -112,6 +113,9 @@ struct MKEngine {
         bool pf_mid = false;
         int live = -1; // (every slot's state is in its Lane here)
         size_t slot_chunk(int k, int budget) const;
+        void lane_fed(int k) const {
+            if (!lanes[k].pend.empty()) throw std::runtime_error("its prompt is not fully prefilled");
+        }
         void lane_out_nothrow() noexcept {}
         void lane_dead(int k, const std::string & why);
         void launch_failed();
@@ -121,8 +125,8 @@ struct MKEngine {
 @SIDE@;
 @CALL@
 @AFTER@
-        // the end of step_live (a launch of T rows that asked for nd drafts has run) and of lanes_step (lanes ks)
-        void step_end(std::vector<int> & out, int T, int nd) {
+        // the ends of step_end (a launch of T rows that asked for nd drafts has run) and of lanes_step (lanes ks)
+        void solo_end(std::vector<int> & out, int T, int nd) {
             Ctl & c = hctl;
 @SOLO@);
         }
@@ -203,7 +207,7 @@ EXPORT int mkt_solo(int fail_at) {
     I.fail_at = fail_at, I.adds = 0;
     I.next = Ctl{}, I.next.n_out = 1;
     std::vector<int> out;
-    return run([&] { I.step_end(out, 4, 3); });
+    return run([&] { I.solo_end(out, 4, 3); });
 }
 EXPORT int mkt_batch(int n, int fail_at) {
     I.fail_at = fail_at, I.adds = 0;
@@ -243,6 +247,18 @@ EXPORT int mkt_fill(int slot, int budget) {
     I.pf_cancel.store(1);
     const int r = run([&] { E.slot_prefill(slot, budget); });
     return I.pf_cancel.v ? -1 : r;
+}
+// mk_slot_feed's slot_prefill: two tokens from position len on, once the prompt is fed and its first token handed out
+EXPORT int mkt_feed(int slot, int len, int fed, int first) {
+    auto & l = I.lanes[slot];
+    if (fed) l.pend.clear();
+    l.first = first;
+    I.seq = l.seq;
+    const std::vector<int> v(2, 9);
+    mkfeed::toks() = &v, mkfeed::len() = len;
+    const int r = run([&] { E.slot_prefill(slot, 2); });
+    mkfeed::toks() = nullptr;
+    return r ? r : 1000 * (int) I.seq.size() + l.first;
 }
 // lane k: 0 dead, 1 its first token, 2 queued tokens, 3 sequence length, 4 hctl.n, 5 the sampling temperature (x 100)
 EXPORT int mkt_lane(int k, int what) {
@@ -310,10 +326,11 @@ def _tu():
         "@CALL@": _cut("engine_impl.h", "    template <class F> void lanes_call("),
         "@SIDE@": _cut("engine_impl.h", "    struct SideJoin {"),
         "@AFTER@": _cut("engine_impl.h", "    template <class F> static void after_launch("),
-        "@SOLO@": _after("engine.cu", "int MKEngine::Impl::step_live("),
+        "@SOLO@": _after("engine.cu", "int MKEngine::Impl::step_end("),
         "@BATCH@": _after("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step("),
         "@PROFS@": _line("engine.cu", r"^    if \(profiling\b.*\bprof_collect\(T\).*$"),
         "@PROFB@": _line("lanes.cu", r"^    if \(profiling\b.*\bprof_collect\(0\).*$"),
+        "@FEED@": _cut("engine.cu", "namespace mkfeed {"),
         "@DEAD@": _cut("lanes.cu", "void MKEngine::Impl::lane_dead("),
         "@FAILED@": _cut("engine.cu", "void MKEngine::Impl::launch_failed() {"),
         # (noexcept in the engine: the stand-in for the process's end is an exception)
@@ -395,6 +412,15 @@ class StepErrors(unittest.TestCase):
         self.assertEqual(self.L.mkt_fill(0, 5), RUNTIME)
         self.assertEqual((self.lane(1)["pend"], self.L.mkt_fill(1, 0), self.lane(1)["pend"]), (3, 0, 0))  # (abandoned)
         self.assertEqual(self.L.mkt_fill(1, 5), 0)  # (nothing queued)
+
+    # ---- a feed into a slot's reply ----
+    def test_a_feed_waits_for_the_prompt_and_its_first_token(self):
+        self.L.mkt_open(1)
+        self.assertEqual(self.L.mkt_feed(0, 8, 0, -1), RUNTIME)  # (tokens of the prompt still queued)
+        self.assertIn(b"not fully prefilled", self.L.mkt_msg())
+        self.assertEqual(self.L.mkt_feed(0, 8, 1, 42), RUNTIME)
+        self.assertIn(b"first token is still to come", self.L.mkt_msg())
+        self.assertEqual(self.L.mkt_feed(0, 8, 1, -1), 1000 * 10 + 5)  # (8 kept, 2 fed; the next step hands out its token)
 
     # ---- launch_failed ----
     def test_a_launch_without_a_finite_logit_clears_the_scales(self):

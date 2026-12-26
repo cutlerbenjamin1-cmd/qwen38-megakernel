@@ -478,6 +478,11 @@ void MKEngine::Impl::emb_reserve() {
 }
 
 void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only) {
+    launch_start(mode, T, last, score, mtp_only);
+    launch_end();
+}
+
+void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp_only) {
     if (score == 2 && T > MAXT_PF) // (the wide passes have no full lm_head: they would leave no logits and no error)
         throw std::runtime_error("a launch with logits takes at most " + std::to_string(MAXT_PF) + " rows, not " + std::to_string(T));
     // the rows this launch writes, from hctl.n: the verify rows with a padded pass's padding rows (T 6 / 7 run MAXT rows,
@@ -539,13 +544,18 @@ void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only)
     if (mode == MODE_DECODE && smp_temp > 0.f) cand_fetch(T);
     wd_T = T;
     wd_mode = mode;
-    wait_device(mode == MODE_DECODE ? "a decode launch" : "a prefill launch", wd_limit);
+}
+
+void MKEngine::Impl::launch_end(bool recorded) {
+    const int mode = wd_mode, T = wd_T;
+    const char * const what = mode == MODE_DECODE ? "a decode launch" : "a prefill launch";
+    if (recorded) wait_event(wd_ev, what, wd_limit);
+    else wait_device(what, wd_limit);
     if (err_host[0] | err_host[1]) launch_failed();
     launches_seen++;
     if (memlog && launches_seen == 1) mem_mark("first mk_cycle launch");
     if (launches_seen == 1) vram_check("first mk_cycle launch");
     if (profiling && mode == MODE_DECODE) after_launch([&] { prof_collect(T); }); // (its tables take host memory)
-
 }
 
 static const char * const kPhName[PH_COUNT] = {
@@ -940,6 +950,14 @@ void MKEngine::Impl::pcnt_clear() {
     pcnt_dirty = false;
 }
 
+void MKEngine::Impl::pcnt_recount() {
+    if (!pcnt_dirty) return;
+    std::vector<unsigned short> n(VOCAB, 0);
+    for (size_t i = (size_t) std::max(resp0, 0); i < seq.size(); i++)
+        if (n[seq[i]] < 0xffff) n[seq[i]]++;
+    CK(cudaMemcpy(hb.pcnt, n.data(), n.size() * sizeof(unsigned short), cudaMemcpyHostToDevice));
+}
+
 void MKEngine::Impl::reset() {
     ck_rs_slot = -1;   // (a restore not issued yet is moot)
     ck_wait_restore(); // (an issued one still writes the state)
@@ -1178,6 +1196,20 @@ int MKEngine::prefill_state(const std::vector<int> & tokens, const std::string &
     return r;
 }
 
+// The tokens a C API call feeds into a running reply (mk_feed, mk_slot_feed), null for every other call. capi.cpp and
+// lanes.cu declare them too: as an argument of prefill they would be in qwen38_mk.h, which the device object is built from.
+// len: the positions of the sequence a slot's feed goes on from (the own sequence's is truncated by the call)
+namespace mkfeed {
+const std::vector<int> *& toks() {
+    thread_local const std::vector<int> * v = nullptr;
+    return v;
+}
+int & len() {
+    thread_local int v = 0;
+    return v;
+}
+} // namespace mkfeed
+
 int MKEngine::prefill(const std::vector<int> & tokens, int ck_at) {
     p_->own_live();
     return prefill(tokens, ck_at >= 0 ? std::vector<int>{ck_at} : std::vector<int>{}, ck_at);
@@ -1218,7 +1250,10 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     const int n0 = c.dn_c;
     const int s0 = (int) seq.size(), end = s0 + (int) tokens.size(); // this prompt's positions: s0 .. end - 1
     const char * mode = getenv("MK_PREFILL");
-    const bool batched = !(mode && std::string(mode) == "mk");
+    // a feed goes on in the running reply: the megakernel's rows, whose bits do not depend on where they start (the
+    // committed position, which follows from the drafts the last cycle accepted), the reply's penalty counts, no checkpoint
+    const bool feeds = mkfeed::toks() != nullptr;
+    const bool batched = !feeds && !(mode && std::string(mode) == "mk");
     const bool rows_only = p_->pf_mid && batched; // (returns -1: no output token)
     // Images, checked before anything changes. The spans after this prompt: the earlier ones before n0, then these.
     // An earlier span cut by n0 (a rewind to a checkpoint inside it) must come again (same position and grid): its rows
@@ -1339,10 +1374,12 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
         }
         throw MKCancelled(what + "is back at position " + std::to_string(back));
     };
-    p_->pcnt_clear(); // a new response: the penalties count its generated tokens only
+    if (!feeds) p_->pcnt_clear(); // a new response: the penalties count its generated tokens only
     if (p_->fault_at && ++p_->fault_seen == p_->fault_at) p_->fault_now = true;
     p_->pf_dirty = true;
     seq.insert(seq.end(), tokens.begin(), tokens.end());
+    if (feeds) p_->pcnt_recount(); // (the launches counted the tokens the truncate dropped, and not the ones fed)
+    else p_->resp0 = end;
     p_->dv_rebuild(end, nsp);
     p_->spans = nsp;
     p_->rope_sync();
@@ -1350,7 +1387,8 @@ int MKEngine::prefill(const std::vector<int> & tokens, const std::vector<int> & 
     const std::vector<int> feed(seq.begin() + n0, seq.end());
     c.mtp_valid = std::min(c.mtp_valid, n0);
     size_t i = 0;
-    bool end_save = !p_->exact; // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part or ends it
+    // a checkpoint at the end of the prompt, unless ck_exact is inside the batched part or ends it
+    bool end_save = !p_->exact && !feeds;
     { // prefill_progress: this call's batched part (an empty range while it is set: total 0)
         const int to = rows_only ? n0 + (int) feed.size() : batched && feed.size() >= 2 ? n0 + (int) feed.size() - 1 : n0;
         p_->pf_to.store(n0);
@@ -1677,10 +1715,33 @@ void MKEngine::score_logits(const std::vector<int> & tokens, int mk_from, int fi
     reset();
 }
 
+// What step does in the C API call that runs on this thread. STEP: one cycle, or the rest of the one that runs. START
+// (mk_step_ahead): the next cycle's launch alone; it runs while the caller hands out the last one's tokens. DRAIN: the end
+// of the cycle that runs; its tokens stay in the sequence, uncounted and in nobody's reply, as those behind a reply's limit
+// do. As an argument it would be in qwen38_mk.h, which the device object is built from
+namespace mkstep {
+enum { STEP, START, DRAIN };
+int & op() {
+    thread_local int v = STEP;
+    return v;
+}
+} // namespace mkstep
+
 int MKEngine::step(std::vector<int> & out) {
     p_->own_live();
-    const int T = p_->step_live(out);
+    const int op = mkstep::op();
+    if (op == mkstep::START) {
+        p_->step_start();
+        p_->step_run_on();
+        return 0;
+    }
+    if (!p_->run.on) {
+        if (op == mkstep::DRAIN) return 0;
+        p_->step_start();
+    }
+    const int T = p_->step_end(out);
     const Ctl & c = p_->hctl;
+    if (op == mkstep::DRAIN) return c.n_out;
     stats.cycles++;
     stats.drafted += T - 1;
     stats.accepted += c.n_acc;
@@ -1727,8 +1788,12 @@ int MKEngine::Impl::solo_T(const Ctl & c, int drafts, bool mtp, int made, float 
     return T;
 }
 
-// MKEngine::step's body on the live sequence; returns the launch's T
 int MKEngine::Impl::step_live(std::vector<int> & out) {
+    step_start();
+    return step_end(out);
+}
+
+void MKEngine::Impl::step_start() {
     Ctl & c = hctl;
     if (c.n + MAXD + 2 >= ctx) throw std::runtime_error("context full"); // (rows past ctx: KV_PAD)
     live_ok("step");
@@ -1759,12 +1824,29 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
     if (cp_k > 0 && lk.cont) nd = std::min(nd, pol.ctail);
     if (cp_k > 0) cp_put(lkd, cp_k);
     ndraft = nd;
+    run.T = T;
+    run.nd = nd;
 #if MK_SPEC_LOG
-    const int n0 = c.n;
-    int drafts[MAXD];
-    for (int i = 1; i < T; i++) drafts[i] = c.tok[i];
+    run.n0 = c.n;
+    for (int i = 1; i < T; i++) run.drafts[i] = c.tok[i];
 #endif
-    launch(MODE_DECODE, T, 0, 0, cp_k > 0 && nd == 0 && top > 0);
+    launch_start(MODE_DECODE, T, 0, 0, cp_k > 0 && nd == 0 && top > 0);
+}
+
+void MKEngine::Impl::step_run_on() {
+    if (wd_limit > 0.0 && wd_ev) CK(cudaEventRecord(wd_ev, 0));
+    run.on = true;
+    // (one query: Windows may hold a launch back until a call asks after it. One that finds the kernel running is no error)
+    const cudaError_t before = cudaPeekAtLastError();
+    if (cudaStreamQuery(0) == cudaErrorNotReady && before == cudaSuccess) cudaGetLastError();
+}
+
+int MKEngine::Impl::step_end(std::vector<int> & out) {
+    Ctl & c = hctl;
+    const int T = run.T, nd = run.nd;
+    const bool recorded = run.on && wd_limit > 0.0 && wd_ev;
+    run.on = false;
+    launch_end(recorded);
     after_launch([&] {
         ctl_fetch(c);
         stale_replay = false; // (this launch wrote the replay rows and q' the next one reads)
@@ -1772,7 +1854,7 @@ int MKEngine::Impl::step_live(std::vector<int> & out) {
         // dsmp are the previous tail's: nd_avail 0 keeps the next T, the tier rule and the spec log off them)
         nd_avail = nd > 0 ? std::min(nd, c.nd_prod) : 0;
 #if MK_SPEC_LOG
-        slog_cycle(n0, T, drafts, c);
+        slog_cycle(run.n0, T, run.drafts, c);
 #endif
         for (int i = 0; i < c.n_out; i++) out.push_back(c.out[i]);
         seq.insert(seq.end(), c.out, c.out + c.n_out);

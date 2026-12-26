@@ -99,7 +99,7 @@ what they do.
 | model and engine | `-m` / `--model` (required), `-c` / `--ctx` [32768], `-d` / `--draft` [4], `--kv auto\|f16\|q8` [auto], `--draft-vocab` [draft_vocab_32k.bin], `--mtp FILE` (`MK_MTP`), `--no-mtp` (`MK_NO_MTP=1`), `--lookup` (`MK_LOOKUP=1`: [lookup drafts](EXPERIMENTAL.md#lookup-drafts)), `--lib` |
 | network | `--host` [127.0.0.1], `--port` [18080], `--allow-host NAME` (`MK_ALLOW_HOSTS`), `--cors-origin ORIGIN` (`MK_CORS_ORIGINS`), `--api-key KEY` (`MK_API_KEY`): [Security](#security) |
 | conversation cache | `--exact-reuse` (`MK_EXACT=1`), `--ck-every` [4096], `--ck-msgs` [1], `--ck-pin` [1], `--side-max` [8192] (`MK_SIDE_MAX`), `--park-mib` [8192] (`MK_PARK_MIB`), `--park-min` [1024], `--park-cks` [2]: [the conversation cache](#the-conversation-cache) |
-| templates and output | `--chat-template-file PATH`, `--chat-template TEMPLATE`, `--chat-template-kwargs JSON` (`MK_CHAT_TEMPLATE_KWARGS`), `--reasoning-format` [auto] (`MK_REASONING_FORMAT`), `--content-specials` [text] (`MK_CONTENT_SPECIALS`) |
+| templates and output | `--chat-template-file PATH`, `--chat-template TEMPLATE`, `--chat-template-kwargs JSON` (`MK_CHAT_TEMPLATE_KWARGS`), `--reasoning-format` [auto] (`MK_REASONING_FORMAT`), `--think-cap` [auto] (`MK_THINK_CAP`: [the thinking cap](#the-thinking-cap)), `--content-specials` [text] (`MK_CONTENT_SPECIALS`) |
 | sampling defaults | `--temp` [1.0], `--top-p` [0.95], `--top-k` [20; <= 0: off], `--min-p` [0]: for requests that leave the field out; [sampling](#sampling) |
 | images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--image-cache-mb` [2048] (`MK_IMAGE_CACHE_MB`), `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--video-cache-mb` [5120] (`MK_VIDEO_CACHE_MB`), `--video-codecs` [[the decoder list](#video-decoders)] (`MK_VIDEO_CODECS`), `--ffmpeg` (`MK_FFMPEG`) |
 | engine environment | `MK_CK_SLOTS` [8; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_WATCHDOG_SPIN` [0.25; 0 frees the CPU core the engine's GPU waits hold: [configuration](CONFIGURATION.md#keep-warm-and-watchdog)], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256 or 2 x `MK_MAX_BODY_MB`, the larger], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
@@ -601,8 +601,8 @@ them; the request is translated to a chat request, as llama-server does.
 - **Thinking:** `thinking` `enabled` or `adaptive` turns it on; `disabled`, `between_tools` or absent turns it off
   (absent: as Claude 4.8 and earlier; later Claude models think by default); `chat_template_kwargs` win. So
   `--chat-template-kwargs '{"enable_thinking": ...}'` and Qwen's soft switches do not reach `/v1/messages`
-  ([Thinking](#thinking)). `budget_tokens` is accepted but not enforced (the reasoning ends when the model ends it,
-  within `max_tokens`; the console warns once). The thinking's text is always sent, also with `display` `omitted`
+  ([Thinking](#thinking)). `budget_tokens` lowers [the thinking cap](#the-thinking-cap) for the request; with
+  `--think-cap off` it is not enforced (the console warns once). The thinking's text is always sent, also with `display` `omitted`
   (Claude Code asks for that). Earlier turns' thinking blocks that a client sends back (Claude Code does) stay in the
   prompt: Qwen3.8's template keeps them unless `preserve_thinking` is false (`--chat-template-kwargs
   '{"preserve_thinking": false}'` drops those before the last user message).
@@ -789,6 +789,33 @@ Where the thinking goes: `--reasoning-format` / a request's `reasoning_format` (
 default). `auto` and `deepseek` return it as `reasoning_content` (streamed too); `none` leaves it in `content` as
 generated (with the `<think>` the prompt opened it with, then `</think>` and the answer); `deepseek-legacy` does both (a
 stream sends it in `content` only, as llama-server). `/v1/messages` replies keep their thinking blocks.
+
+### The thinking cap
+
+Thinking and answer share the reply's `max_tokens`, and now and then a thought does not end: the reply then stops at its
+limit without an answer or a tool call, and the client gets nothing for minutes of work. `--think-cap` (`MK_THINK_CAP`)
+ends such a thought and lets the model act on what it has:
+
+| `--think-cap` | a reply's thinking is cut |
+|---|---|
+| `auto` (the default) | when an eighth of the reply's limit is left: with `max_tokens` 32768, after 28,672 tokens. A request without a `max_tokens` has the rest of the context as its limit, and its thinking is cut after 65,536 tokens at most. A limit under 1,024 tokens: never |
+| a number, such as `16384` | after that many tokens, or when an eighth of the reply's limit is left (a limit of at least 1,024), whichever comes first: a request with a smaller limit does not end inside its thinking either |
+| `off` (or `0`) | never |
+
+A request that carries a thinking budget of its own (`thinking.budget_tokens` on `/v1/messages`) is cut at the smaller of
+the two. The console's start lines name the cap in force, and so does `/props` (`engine.think_cap`).
+
+At the first line's end past the cap (after 128 tokens without one, wherever a character ends) the server feeds the line
+`OK, I should stop here and answer from what I've worked out.` and `</think>`, and the model goes on with its answer or
+its tool call. The line is part of the reasoning the client gets, and its tokens count in the usage, as they are in the
+context. A greedy reply is cut at the same token at every draft depth. A reply whose thinking ends before the cap is the
+one it is without a cap, token for token. Where the line would leave no room for an answer nothing is cut. It works the
+same with `--agents`.
+
+Which number: on 1,890 logged replies of a coding agent with `max_tokens` 32768, 8 thought until the limit and returned
+nothing. After a cut at 16,384 or 8,192 tokens each of those thoughts went on with its tool call. 16,384 also cut 6
+replies that would have ended by themselves, 8,192 cut 24. Hard questions can need more: good thoughts of 17,000 and
+30,000 tokens have been reported, so the default waits for the reply's own limit.
 
 ### Stop strings
 
@@ -1069,8 +1096,8 @@ warm until the prefill's first launch. `MK_KEEP_WARM_LOAD` changes the load (for
 ### The console
 
 Every server line on stderr is `[mk-server] HH:MM:SS ...`; the engine's own lines start with `[mk]`. At startup the
-console shows the port, the engine's load summary and KV cache, the host cache's limits and a last `ready` line (model,
-context or slots, drafts, exact reuse, vision; with `--agents`, text only and what is off); `-v` (`MK_VERBOSE=1`) adds
+console shows the port, the engine's load summary and KV cache, the host cache's limits, the thinking cap and a last
+`ready` line (model, context or slots, drafts, exact reuse, vision, the free VRAM; with `--agents`, text only and what is off); `-v` (`MK_VERBOSE=1`) adds
 the load's details. A generation request is numbered (`#12`) and logs three lines, the same with `--agents`:
 
 - **request:** route, stream, the `model` field, prompt tokens, messages, tools, images / videos, thinking,
@@ -1083,7 +1110,7 @@ the load's details. A generation request is numbered (`#12`) and logs three line
 - **reply:** `tok in s = tok/s` over the decode (from the first token to the end of the reply), `tok/cycle` (tokens
   per engine cycle: 1 plus the accepted MTP drafts) and the share of drafts accepted, the tokens of the thinking /
   answer / tool calls, the finish reason and the whole request's time. A one-token reply, made by the prefill, shows no
-  rate.
+  rate. Thinking that [the cap](#the-thinking-cap) ended has a line of its own when it happens, and shows here again.
 
 With `-v` each park, restore, eviction and side request also logs a line of its own
 ([examples](#what-the-console-shows)); without it, only the ones that could not keep a conversation (not parked for lack
@@ -1093,6 +1120,20 @@ resetting an idle keep-alive connection is not logged. Written to a file or a pi
 Text from a request stays on its line: control characters show escaped (`\x1b`, and in a 4xx message, a path or a
 warning also `\x0a` for a line break and `\x09` for a tab), and a 4xx message or warning shows at most 2,000 of its
 characters, a path 200 (the client's error body has the whole message).
+
+#### Watching the card
+
+Two things make replies slow without any error: another program that keeps the GPU busy, and one that takes the VRAM
+beside the model. On Windows and WSL2 the driver then moves part of the engine's memory to system RAM, and decoding
+drops to a fraction of its speed for as long as that lasts. The console warns of both, once until it is over:
+
+- **Little free VRAM** (Windows, WSL2): under 256 MiB at the start or after a request. Close programs that use the card
+  (browsers, game launchers, games), or start with a smaller context.
+- **Slow replies:** two long replies in a row (100 engine cycles or more each) that took over 10% more time per engine
+  cycle than the card needs for their context and drafts. `MK_SLOW_PCT` sets the limit, 0 turns it off. The expected
+  times are measured ones of an RTX 3090 with the `UD-Q4_K_XL` file or a smaller one, `--kv q8` (with or without a preset)
+  and one conversation at a time: with another card or file, or with `--agents`, nothing is judged. `-v` logs each long
+  reply's time beside the expected one.
 
 #### The full-screen view
 
@@ -1176,6 +1217,7 @@ the rest:
 | `megakernel:prompt_tokens_reused_total` | prompt tokens reused from the cache |
 | `megakernel:decode_cycles_total`, `megakernel:draft_tokens_total`, `megakernel:draft_tokens_accepted_total` | engine cycles, MTP drafts made and accepted |
 | `megakernel:requests_total`, `..._bad_total`, `..._failed_total`, `..._cancelled_total` | generation requests: received, answered 4xx (but a message thread's routine 404), failed 5xx, client disconnected |
+| `megakernel:thinking_cut_total` | replies whose thinking [the cap](#the-thinking-cap) ended |
 | `megakernel:side_requests_total`, `megakernel:side_requests_dropped_total` | side requests; those after which the cached conversation was lost |
 | `megakernel:side_conversations_parked_total`, `megakernel:side_conversations_resumed_total` | side conversations kept; continued as side requests |
 | `megakernel:parks_total`, `megakernel:park_restores_total`, `megakernel:park_evictions_total` | conversations parked, brought back, evicted |
@@ -1381,7 +1423,10 @@ reading the code:
 | side requests | `mk_side_begin`, `mk_side_end`, `mk_side_drop`, `mk_side_active`, `mk_side_end_park`, `mk_side_unpark` | `MKEngine::side_begin` / `side_end` / `side_end_park` / `side_unpark` |
 | stopping a prefill | `mk_cancel` (a host flag read between prefill chunks, no device sync) | `MKEngine::cancel` |
 | the console's prefill progress | `mk_prefill_progress` (host counters per chunk, no device sync) | `MKEngine::prefill_progress` |
+| step ahead | `mk_step_ahead`, `mk_step_finish` (a library before them: `mk_step`) | `MKEngine::step`, whose halves `capi.cpp` runs in two calls |
+| the thinking cap | `mk_feed`, `mk_slot_feed` | `MKEngine::truncate` and `prefill` through the decode kernel, without a checkpoint |
 | keep-warm | `mk_keep_warm` | `capi.cpp` |
+| free VRAM, the card's name | `mk_device_mem`, `mk_device_name` | - |
 | `--agents` | `mk_slots_open2`, `mk_slot_begin2`, `mk_slot_prefill`, `mk_slots_step`, `mk_slot_sequence`, `mk_slot_stats` (open-jet's slot API, which also has `mk_slots_step_mixed`) | `MKEngine::slots_open`, the lanes and their batched launch |
 | `/props` `build_info` | `mk_build_info` (from `mk_build_info.h`, which the Makefile and `build.ps1` write) | - |
 | decode counters, `/props` `pinned_host_mib` | `mk_stats2` (a library before it: `mk_stats`, no pinned total) | `MKEngine::stats`, `host_pin.h` |

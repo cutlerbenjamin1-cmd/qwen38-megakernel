@@ -580,7 +580,28 @@ static int & per() {
     return v;
 }
 }
+namespace mkstep {
+enum { STEP, START, DRAIN };
+static int & op() {
+    static int v = STEP;
+    return v;
+}
+}
+namespace mkfeed {
+static const std::vector<int> *& toks() {
+    static const std::vector<int> * v = nullptr;
+    return v;
+}
+static int & len() {
+    static int v = 0;
+    return v;
+}
+}
 struct MKEngine {
+    int step(std::vector<int> &) { return 0; } // (step ahead: tests/test_step_ahead.py)
+    int cut = 0; // (truncate's length)
+    void truncate(int len) { cut = len; }
+    int slot_prefill(int, int budget) { return mkfeed::toks() ? 100 * mkfeed::len() + (int) mkfeed::toks()->size() - budget : -7; }
     int done() { return ran++, flag = 0, 5; }
     int prefill(const std::vector<int> &, int = -1) { return done(); }
     int prefill(const std::vector<int> &, const std::vector<int> &, int) { return done(); }
@@ -619,6 +640,13 @@ int main() {
     show(mk_slots_step_mixed(&h, 0, 4, nullptr, 1, out, 8, counts, &remain));
     show(mk_prefill(&h, t, 2));
     show(mk_slots_step_mixed(&h, 0, 4, t, 1, out, 8, counts, &remain));
+    // a feed: its tokens reach the engine for that call only, behind a truncate; none is refused
+    int r = mk_feed(&h, 9, t, 2);
+    printf("%d %d %d\n", r, e.cut, mkfeed::toks() == nullptr);
+    r = mk_slot_feed(&h, 0, 9, t, 2);
+    printf("%d %d %d\n", r, mk_feed(&h, 8, t, 0), mk_slot_feed(&h, 0, 8, nullptr, 2));
+    printf("%d %d\n", e.cut, mkfeed::toks() == nullptr);
+    flag = 1, ran = 0;
     // the engine sees each slot step's buffer, and only during that call; slots_out holds what the engine let through
     printf("%d %d\n", held, mkslots::per() == INT_MAX);
     for (int per : {5, 1}) {
@@ -638,7 +666,7 @@ class CancelFlagTests(unittest.TestCase):
         guarded = src[a:src.index("\n// f()'s result; an exception", a)]
         calls = []
         for head in ("static void slots_out(", "int mk_slots_step(", "int mk_slots_step_mixed(", "int mk_prefill(",
-                     "int mk_prefill_ck(", "int mk_prefill_cks(", "int mk_prefill_img("):
+                     "int mk_prefill_ck(", "int mk_prefill_cks(", "int mk_prefill_img(", "int mk_feed(", "int mk_slot_feed("):
             a = src.index("\n" + head)
             calls.append(src[a:src.index("\n}\n", a) + 3])
         tu = CANCEL_TU.replace("@ERR@", err).replace("@GUARDED@", guarded).replace("@CALLS@", "".join(calls))
@@ -653,7 +681,7 @@ class CancelFlagTests(unittest.TestCase):
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         # (null arrays: refused, the engine not called, no flag left for the next prompt; then a prefill that runs, and a
         # mixed step that fails after its chunk: the flag set meanwhile stays)
-        self.assertEqual(r.stdout.splitlines(), ["-1 0 0"] * 5 + ["5 0 1", "-1 1 1", "8 1", "0 5 1", "-1 1 1"], r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["-1 0 0"] * 5 + ["5 0 1", "-1 1 1", "5 9 1", "900 -1 -1", "9 1", "8 1", "0 5 1", "-1 1 1"], r.stderr)
 
 
 # the calls that fill a caller's arrays (@CALLS@), each with a null one, over an engine that counts its runs
@@ -680,6 +708,23 @@ static int & per() {
     return v;
 }
 }
+namespace mkstep {
+enum { STEP, START, DRAIN };
+static int & op() {
+    static int v = STEP;
+    return v;
+}
+}
+namespace mkfeed {
+static const std::vector<int> *& toks() {
+    static const std::vector<int> * v = nullptr;
+    return v;
+}
+static int & len() {
+    static int v = 0;
+    return v;
+}
+}
 struct MKEngine {
     MKStats stats;
     MKStats slot_stats(int) const { return stats; }
@@ -696,6 +741,7 @@ struct MKEngine {
     void reset() {}
 };
 // (libllama: three tokens for any text, three bytes for any token; a buffer too small: -3)
+static bool llama_vocab_is_eog(const llama_vocab *, int) { return false; }
 static int llama_tokenize(const llama_vocab *, const char * text, int len, int * out, int cap, bool, bool) {
     ran += len > 0 && text[0];
     if (cap < 3) return -3;
@@ -761,7 +807,8 @@ class NullArrayTests(unittest.TestCase):
         guarded = src[a:src.index('\n}\n\nextern "C" {', a)]
         calls = []
         for head in ("static void slots_out(", "int mk_slots_step(", "int mk_slots_step_mixed(", "int mk_slot_stats(", "int mk_tokenize(",
-                     "int mk_tokenize2(", "int mk_piece(", "int mk_step(", "void mk_stats("):
+                     "int mk_tokenize2(", "int mk_piece(", "int mk_step_ahead(", "int mk_step(",
+                     "void mk_stats("):
             a = src.index("\n" + head)
             calls.append(src[a:src.index("\n}\n", a) + 3])
         tu = NULL_TU.replace("@ERR@", err).replace("@GUARDED@", guarded).replace("@CALLS@", "".join(calls))

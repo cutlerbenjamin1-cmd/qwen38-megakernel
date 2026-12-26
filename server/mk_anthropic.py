@@ -275,9 +275,11 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
     eff = EFFORT.get(oc.get("effort")) if isinstance(oc, dict) else None
     if eff and kw["enable_thinking"]:  # (over chat_template_kwargs' reasoning_effort, as on the chat route: render)
         out["reasoning_effort"] = eff
-    if on and think.get("budget_tokens") is not None:
-        notes.append(("anthropic-thinking-budget", "Anthropic thinking.budget_tokens is not enforced: the reasoning ends "
-                      "when the model ends it, within max_tokens"))
+    budget = think.get("budget_tokens") if on else None
+    if budget is not None:
+        if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
+            raise BadRequest("thinking.budget_tokens: a positive integer")
+        out["thinking_budget"] = budget  # (Server.think_for: it can lower the server's thinking cap)
     out["chat_template_kwargs"] = kw
     return out
 

@@ -62,8 +62,9 @@ BAT_CONFIG = [
     'if defined MK_TOP_P set SA=%SA% --top-p "%MK_TOP_P%"',
     'if defined MK_TOP_K set SA=%SA% --top-k "%MK_TOP_K%"',
     'if defined MK_MIN_P set SA=%SA% --min-p "%MK_MIN_P%"',
+    'if defined MK_THINK_CAP set SA=%SA% --think-cap "%MK_THINK_CAP%"',
     r'"%MK_PYTHON%" "%HERE%\server\mk_server.py" -m "%MK_MODEL%" --host "%MK_HOST%" --port %PORT% -c %CTX% --kv q8 -d '
-    '%MK_DRAFT% %XR% %VA% %CT%%SA%',
+    '%MK_DRAFT% %XR% %VA% %CT%%SA% %3 %4 %5 %6 %7 %8 %9',
 ]
 
 
@@ -155,6 +156,12 @@ class Launcher:
         self.assertEqual(prefix(), os.path.realpath(self.root / ".venv"))
         self.assertEqual(prefix(MK_PYTHON=sys.executable), os.path.realpath(sys.prefix))
 
+    def check_think_cap(self):
+        """MK_THINK_CAP as --think-cap; the words behind port and context come last, so they win"""
+        self.assertEqual(self.start(MK_THINK_CAP="16384")[0][-2:], ["--think-cap", "16384"])
+        argv, _ = self.start("8080", "64000", "--think-cap", "off", "--park-min", "4096", MK_THINK_CAP="auto")
+        self.assertEqual(argv[-6:], ["--think-cap", "auto", "--think-cap", "off", "--park-min", "4096"])
+
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "serve.sh: bash (Linux / WSL2 / macOS)")
 class ServeShTests(Launcher, unittest.TestCase):
@@ -208,6 +215,9 @@ class ServeShTests(Launcher, unittest.TestCase):
         self.assertEqual(argv, ["-m", str(self.model), "--host", "0.0.0.0", "--port", "9000", "-c", "32768", "--kv", "q8",
                                 "-d", "4", "--exact-reuse", "--chat-template-file", "/x/t.jinja", "--temp", "0.6",
                                 "--top-p", "0.9", "--top-k", "40", "--min-p", "0.05"])
+
+    def test_the_thinking_cap_and_more_options(self) -> None:
+        self.check_think_cap()
 
     def test_images(self) -> None:
         self.assertNotIn("--mmproj", self.start()[0])  # (no mmproj, no vision library)
@@ -319,6 +329,9 @@ class ServeBatTests(Launcher, unittest.TestCase):
         self.assertEqual(argv, ["-m", str(self.model), "--host", "0.0.0.0", "--port", "9000", "-c", "32768", "--kv", "q8",
                                 "-d", "4", "--exact-reuse", "--chat-template-file", r"C:\x\t.jinja", "--temp", "0.6",
                                 "--top-p", "0.9", "--top-k", "40", "--min-p", "0.05"])
+
+    def test_the_thinking_cap_and_more_options(self) -> None:
+        self.check_think_cap()
 
     def test_the_venv_beside_the_scripts(self) -> None:
         self.check_venv()
