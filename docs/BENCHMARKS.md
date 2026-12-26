@@ -370,6 +370,24 @@ Power and energy (`nvidia-smi` once a second, whole card, the desktop's idle dra
 - **Conditions:** fans at 98-99%; GPU 26-39 C through the capped passes, 34-70 C for llama.cpp; the desktop held about
   520 MiB of the card.
 
+### At the full memory clock
+
+For CUDA programs the driver holds an RTX 3090's memory one step below its full clock (power state P2 instead of P0:
+9,851 instead of 10,101 MHz on this card). Every other number on this page was measured that way. On native Windows a
+driver setting lifts it: "CUDA - Force P2 State" (0x50166C5E) set to off in the base profile, for instance with NVIDIA
+Profile Inspector, for every CUDA program started afterwards. Under WSL2 the clock stayed at 9,851 MHz with it.
+
+| greedy decode, native Windows, 2026-12-25 | 9,851 MHz | 10,101 MHz | |
+|---|---|---|---|
+| short prompt, q8_0, 4 drafts | 23.10 ms per cycle | 22.59 | -2.2% |
+| the same, 7 drafts | 25.22 ms | 24.68 | -2.1% |
+| 97k context, preset F, 4 drafts | 32.99 ms | 32.85 | -0.4% |
+| the same, 7 drafts | 37.58 ms | 36.98 | -1.6% |
+
+- **How:** two runs per cell, in the order full, lower, lower, full clock.
+- **Output:** `scripts/exactness.py` passed 91 of 91 checks in 65 minutes at 10,101 MHz, with the greedy results of a run
+  at the lower clock. Another card's memory may not take its full clock under this load: run the script on it.
+
 ## Parallel agents
 
 `--agents N` serves up to four requests at once, each in a parallel slot of the engine with its own context; every slot
