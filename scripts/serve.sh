@@ -56,7 +56,7 @@
 #                       sampling of a request that sends none (the server's --temp / --top-p / --top-k / --min-p; defaults
 #                       1.0 / 0.95 / 20 / 0); values a request sends win
 #   MK_THINK_CAP        cut a reply's thinking after this many tokens and let it answer (the server's --think-cap): a
-#                       number, auto (default: when an eighth of its max_tokens is left) or off
+#                       number, auto (default) or off; a number and auto also cut when an eighth of its max_tokens is left
 #   MK_CONTENT_SPECIALS special-token text (<|im_end|>, ...) inside messages: text (default: tokenized as text, so content
 #                       cannot forge turns) or parse (as the special tokens, as llama-server does)
 #   MK_REASONING_FORMAT auto (default) or deepseek (the thinking as reasoning_content), none (left in the content),

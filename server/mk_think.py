@@ -34,12 +34,13 @@ def cap_for(setting, limit, own, budget=None):
     if setting is None:
         return None, ""
     cap, why = None, ""
-    if setting != "auto":
-        cap, why = setting, f"--think-cap {setting}"
-    elif limit >= CAP_AUTO_MIN:
+    if limit >= CAP_AUTO_MIN:  # (under a number too: a reply whose limit is below it must not end inside its thinking)
         cap, why = limit - limit // 8, "an eighth of the reply's limit was left"
-        if not own and cap > CAP_AUTO_MOST:
+    if setting == "auto":
+        if cap is not None and not own and cap > CAP_AUTO_MOST:
             cap, why = CAP_AUTO_MOST, "the request sets no limit"
+    elif cap is None or setting < cap:
+        cap, why = setting, f"--think-cap {setting}"
     if budget is not None and (cap is None or budget < cap):
         cap, why = budget, f"the request's thinking budget of {budget:,}"
     return cap, why

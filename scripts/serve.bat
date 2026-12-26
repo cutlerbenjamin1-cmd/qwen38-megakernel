@@ -40,7 +40,7 @@ REM   MK_CHAT_TEMPLATE_KWARGS  defaults under every request's chat_template_kwar
 REM   MK_TEMP, MK_TOP_P, MK_TOP_K, MK_MIN_P  sampling of a request that sends none (--temp / --top-p / --top-k / --min-p;
 REM                       defaults 1.0 / 0.95 / 20 / 0); values a request sends win
 REM   MK_THINK_CAP        cut a reply's thinking after this many tokens and let it answer (the server's --think-cap): a
-REM                       number, auto (default: when an eighth of its max_tokens is left) or off
+REM                       number, auto (default) or off; a number and auto also cut when an eighth of its max_tokens is left
 REM   MK_CONTENT_SPECIALS special-token text inside messages: text (default) or parse (as llama-server; see scripts/serve.sh)
 REM   MK_REASONING_FORMAT auto (default) or deepseek (the thinking as reasoning_content), none (left in the content),
 REM                       deepseek-legacy

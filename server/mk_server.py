@@ -215,10 +215,10 @@ def main():
                          "a request's reasoning_format wins; Anthropic replies keep their thinking blocks "
                          "(env MK_REASONING_FORMAT)")
     ap.add_argument("--think-cap", default=os.environ.get("MK_THINK_CAP") or "auto", metavar="N",
-                    help="cut a reply's thinking after N tokens, at the next line's end: a short line and </think> are fed "
-                         "and the model goes on with its answer. auto (the default): only when an eighth of the reply's "
-                         f"max_tokens is left (of at least {CAP_AUTO_MIN:,}), without a max_tokens after {CAP_AUTO_MOST:,} "
-                         "tokens at most; off (or 0): never. An Anthropic request's thinking.budget_tokens lowers it for "
+                    help="cut a reply's thinking after N tokens, or when an eighth of the reply's max_tokens is left (of at "
+                         f"least {CAP_AUTO_MIN:,}), whichever comes first, at the next line's end: a short line and </think> "
+                         "are fed and the model goes on with its answer. auto (the default): only the eighth, and without a "
+                         f"max_tokens {CAP_AUTO_MOST:,} tokens at most; off (or 0): never. An Anthropic request's thinking.budget_tokens lowers it for "
                          "that request (env MK_THINK_CAP)")
     ap.add_argument("--chat-template-kwargs", default=os.environ.get("MK_CHAT_TEMPLATE_KWARGS") or None, metavar="JSON",
                     help="defaults for every request's chat_template_kwargs (a JSON object of "

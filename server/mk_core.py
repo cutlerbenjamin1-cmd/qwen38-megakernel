@@ -227,7 +227,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
         what = {None: "off: a reply can spend its whole limit on its thinking (--think-cap auto or a number of tokens)",
                 "auto": f"auto: a reply's thinking is cut when an eighth of its max_tokens is left, without a max_tokens after "
                         f"{CAP_AUTO_MOST:,} tokens at most (--think-cap N or off)"}
-        log(f"thinking cap: {what.get(cap) or f'{cap_text(cap)}, then the reply goes on with its answer'}")
+        log(f"thinking cap: {what.get(cap) or f'{cap_text(cap)}, or when an eighth of a reply is left; then it goes on with its answer'}")
 
     def setup_slots(self, args):
         """(SlotServer: opens the engine's parallel slots and starts their scheduler)"""

@@ -798,7 +798,7 @@ ends such a thought and lets the model act on what it has:
 | `--think-cap` | a reply's thinking is cut |
 |---|---|
 | `auto` (the default) | when an eighth of the reply's limit is left: with `max_tokens` 32768, after 28,672 tokens. A request without a `max_tokens` has the rest of the context as its limit, and its thinking is cut after 65,536 tokens at most. A limit under 1,024 tokens: never |
-| a number, such as `16384` | after that many tokens |
+| a number, such as `16384` | after that many tokens, or when an eighth of the reply's limit is left (a limit of at least 1,024), whichever comes first: a request with a smaller limit does not end inside its thinking either |
 | `off` (or `0`) | never |
 
 A request that carries a thinking budget of its own (`thinking.budget_tokens` on `/v1/messages`) is cut at the smaller of

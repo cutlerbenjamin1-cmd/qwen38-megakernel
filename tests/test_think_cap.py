@@ -208,6 +208,10 @@ class ThinkCapTests(unittest.TestCase):
         self.assertEqual(f(16384, 32768, True), 16384)
         self.assertEqual(f(16384, 32768, True, 8000), 8000)
         self.assertEqual(f(16384, 32768, True, 20000), 16384)
+        # (a number has the eighth under it, whichever comes first; not auto's ceiling for a request without a limit)
+        self.assertEqual([f(16384, n, True) for n in (8192, 18724, 18725, 1024, 1023)], [7168, 16384, 16384, 896, 16384])
+        self.assertEqual([f(100000, n, False) for n in (200000, 60000)], [100000, 52500])
+        self.assertEqual(f(16384, 8192, True, 5000), 5000)
 
     def test_the_cut_is_the_same_token_at_each_place_of_a_cycle(self) -> None:
         """the first line end past the cap, wherever its cycle holds it; own sequence and slots"""
@@ -260,9 +264,10 @@ class ThinkCapTests(unittest.TestCase):
     def test_auto_cuts_with_an_eighth_left(self) -> None:
         voc = Vocab()
         model = Model(voc, lines(400))
-        for limit, cut in ((1600, 1409), (1000, None)):  # (1,400, then the next line's end; too short a limit: no cut)
+        # (1,400, then the next line's end; too short a limit: no cut)
+        for limit, cut, setting in ((1600, 1409, "auto"), (1000, None, "auto"), (1600, 1409, "16384"), (1000, None, "16384")):
             eng = CapEngine(model, lambda k: 3)
-            _, http_ = self.serve(eng, "auto")
+            _, http_ = self.serve(eng, setting)
             got = self.ask(http_, max_tokens=limit)
             self.assertEqual([at for at, _ in eng.fed], [cut] if cut else [])
             self.assertEqual((got[1], got[3]), ("Done: the answer.", "stop") if cut else ("", "length"))
