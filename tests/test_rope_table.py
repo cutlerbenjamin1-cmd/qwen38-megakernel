@@ -2,9 +2,11 @@
 out of the source into a small library (a C++ compiler on PATH), must give bit for bit the table of the per-element
 expression it replaces (std::pow per element, one thread), at the engine's largest context and at small ones. engine.cu's
 rope_sync and spans_cut (the device table is host memory here): after any change of the image spans every row holds the
-angles of its M-RoPE position, computed here position by position, and a failed copy is made good by the next change."""
+angles of its M-RoPE position, computed here position by position, and a failed copy is made good by the next change.
+rope_cover (MK_ROPE_WIN: only a window of the table is on the device): the rows a launch reads equal the whole table's."""
 import ctypes
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -39,6 +41,7 @@ template <class F> static void parallel_rows(int64_t n, F f) {
         });
     for (auto & t : th) t.join();
 }
+typedef int cudaEvent_t;
 static int copies = 0, fail_at = 0; // (rope_sync's copies so far; the one that fails, from 1: 0 none)
 enum { cudaMemcpyHostToDevice = 1 };
 static int cudaMemcpy(void * d, const void * s, size_t n, int) {
@@ -46,19 +49,32 @@ static int cudaMemcpy(void * d, const void * s, size_t n, int) {
     memcpy(d, s, n);
     return 0;
 }
+static int cudaMemcpyAsync(void * d, const void * s, size_t n, int k, int) { return cudaMemcpy(d, s, n, k); }
+static int cudaEventRecord(cudaEvent_t, int) { return 0; }
 #define CK(x) do { if ((x) != 0) throw std::runtime_error("copy failed"); } while (0)
+struct Bufs { int ctx = 0; const float2 * rope = nullptr; };
+static Bufs CB; // (the kernels' copy)
+namespace mkl { static int set_cBs_async(const void * s, size_t n, size_t off, int k, int) { return cudaMemcpy(reinterpret_cast<char *>(&CB) + off, s, n, k); } }
 struct MKEngine { struct Impl {
 @SPAN@
     std::vector<Span> spans, rope_spans;
     std::vector<float2> rope_base;
-    struct { int ctx = 0; const float2 * rope = nullptr; } hb;
+    Bufs hb;
+    int live = -1;
     static std::vector<float2> rope_table(int rows);
+@WIN@
+    void rope_cover(int a, int b);
+    void rope_rows(int a, int n, float2 * out) const;
+    double wd_long() const { return 0; }
+    void wait_event(cudaEvent_t, const char *, double) {}
     void rope_sync();
     void spans_cut(int len);
 }; };
 @TABLE@
 @SYNC@
 @CUT@
+@ROWS@
+@COVER@
 // the per-element expression rope_table replaces (loader.cu dev_bufs and lanes.cu slots_open, one thread)
 static std::vector<float2> per_element(int rows) {
     std::vector<float2> rt((size_t) rows * 32);
@@ -102,6 +118,39 @@ EXPORT int mkt_sync(const int * v, int n, int fail) {
     }
     return copies;
 }
+// the same sequence with a window of the table; mkt_cover: before a launch at positions a .. b - 1. Returns the copies it took,
+// -1: a copy failed, -2 - p: row p of them differs from the whole table's, or lies outside the window's memory
+static MKEngine::Impl W;
+static std::vector<float2> wdev, wpin;
+EXPORT int mkt_win_rows() { return MKEngine::Impl::RopeWin::ROWS; }
+EXPORT void mkt_win(int rows) {
+    W = MKEngine::Impl{};
+    CB = Bufs{};
+    W.hb.ctx = rows;
+    const size_t n = (size_t) MKEngine::Impl::RopeWin::ROWS * 32;
+    wdev.assign(n, {9.f, 9.f}), wpin.assign(2 * n, {8.f, 8.f});
+    W.rope_base = MKEngine::Impl::rope_table(rows);
+    W.rope_win.on = true, W.rope_win.dev = wdev.data(), W.rope_win.pin = wpin.data();
+}
+EXPORT void mkt_win_spans() { // (the spans mkt_sync gave the whole table)
+    W.spans = I.spans;
+    W.rope_sync();
+}
+EXPORT int mkt_cover(int a, int b, int fail) {
+    copies = 0, fail_at = fail;
+    try {
+        W.rope_cover(a, b);
+    } catch (const std::runtime_error &) {
+        fail_at = 0;
+        return -1;
+    }
+    fail_at = 0;
+    for (int p = a; p < std::min(b, W.hb.ctx); p++) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(CB.rope) + (size_t) p * 32 * sizeof(float2), lo = reinterpret_cast<uintptr_t>(wdev.data());
+        if (at < lo || at + 256 > lo + wdev.size() * sizeof(float2) || memcmp(reinterpret_cast<const void *>(at), dev.data() + (size_t) p * 32, 256)) return -2 - p;
+    }
+    return copies;
+}
 EXPORT int mkt_cut(int len) { // (reset, rewind, truncate; returns the spans left)
     I.spans_cut(len);
     return (int) I.spans.size();
@@ -131,7 +180,12 @@ def tu():
     span = re.search(r"^( *)struct Span \{\n.*?^\1\};", (ROOT / "engine_impl.h").read_text(encoding="utf-8"), re.M | re.S)
     if span is None:
         raise LookupError("engine_impl.h: no struct Span: update tests/test_rope_table.py")
-    return (TU.replace("@BASE@", m.group(1)).replace("@SPAN@", span.group(0))
+    win = re.search(r"^( *)struct RopeWin \{\n.*?^\1\} rope_win;", (ROOT / "engine_impl.h").read_text(encoding="utf-8"), re.M | re.S)
+    if win is None or "ROWS = 4096" not in win.group(0):
+        raise LookupError("engine_impl.h: no struct RopeWin with ROWS = 4096: update tests/test_rope_table.py")
+    return (TU.replace("@BASE@", m.group(1)).replace("@WIN@", win.group(0).replace("ROWS = 4096", "ROWS = 256"))
+            .replace("@ROWS@", _cut("engine.cu", "void MKEngine::Impl::rope_rows("))
+            .replace("@COVER@", _cut("engine.cu", "void MKEngine::Impl::rope_cover(")).replace("@SPAN@", span.group(0))
             .replace("@TABLE@", _cut("loader.cu", "std::vector<float2> MKEngine::Impl::rope_table(int rows) {"))
             .replace("@SYNC@", _cut("engine.cu", "void MKEngine::Impl::rope_sync() {"))
             .replace("@CUT@", _cut("engine.cu", "void MKEngine::Impl::spans_cut(int len) {")))
@@ -217,6 +271,45 @@ class RopeTable(unittest.TestCase):
         for n, left in ((200, 2), (121, 2), (120, 1), (38, 1), (37, 0)):  # (an image cut by the length stays)
             self.assertEqual(self.L.mkt_cut(n), left)
             self.check(self.TWO[:left], f"cut to {n}")
+
+    def test_a_window_has_the_rows_a_launch_reads(self):
+        """prompts, decode steps, rewinds and image changes in random order, some copies failing"""
+        rng, rows = random.Random(5), 3000
+        n = self.L.mkt_win_rows()
+        for _ in range(60):
+            self.L.mkt_open(rows)
+            self.L.mkt_win(rows)
+            at = refills = steps = 0
+            for _ in range(60):
+                k = rng.randrange(8)
+                if k == 0:  # (other images; the sequence goes on behind some of them)
+                    spans, p = [], rng.randrange(60)
+                    while p < rows - 200 and len(spans) < 4:
+                        spans.append((p, rng.randrange(1, 12), rng.randrange(1, 12)))
+                        p += spans[-1][1] * spans[-1][2] + rng.choice((0, 1, 37, 700))
+                    self.sync(spans)
+                    self.L.mkt_win_spans()
+                elif k == 1:
+                    at = rng.randrange(rows)
+                elif k == 2:  # (a prefill of some chunks)
+                    for _ in range(rng.randrange(1, 5)):
+                        T = min(rng.randrange(1, n + 1), rows - at)
+                        if T > 0:
+                            self.assertGreaterEqual(self.L.mkt_cover(at, at + T, 0), 0)
+                            at += T
+                elif k == 3:
+                    self.assertIn(self.L.mkt_cover(at, at + 16, rng.randrange(1, 3)), (-1, 0))
+                else:
+                    for _ in range(rng.randrange(1, 60)):
+                        if at + 16 > rows:
+                            break
+                        c = self.L.mkt_cover(max(0, at - rng.randrange(9)), at + 16, 0)
+                        self.assertGreaterEqual(c, 0)
+                        refills, steps, at = refills + (c > 0), steps + 1, at + rng.randrange(1, 9)
+            self.assertLess(refills, 25 + steps // 8)
+        self.L.mkt_win(rows)  # (at the context's end: rows past the table are not asked for)
+        self.L.mkt_open(rows)
+        self.assertEqual([self.L.mkt_cover(rows - 5, rows + 11, 0) for _ in range(3)], [2, 0, 0])
 
     def test_the_host_table_is_made_by_the_first_image(self):
         self.open()

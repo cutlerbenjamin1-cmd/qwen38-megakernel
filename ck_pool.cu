@@ -123,6 +123,7 @@ void MKEngine::Impl::ck_free() {
 void MKEngine::Impl::ck_make_plan() {
     ck_plan.clear();
     stg_n = (int) std::min<size_t>(STG_MAX, (size_t) hp.cap * D / STG_F);
+    if (pf_head) return; // (a lent scratch belongs to the output layer again by then: straight from the state)
     if (std::all_of(ck.begin(), ck.end(), [](const CkSlot & s) { return s.dmem; })) return; // (device: copies on stream 0)
     const size_t cap = hp.cap;
     const std::pair<void *, size_t> scr[] = {

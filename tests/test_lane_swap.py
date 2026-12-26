@@ -428,6 +428,7 @@ OWN_EXEMPT = {
     "store_budget": "the host store (no sequence)", "store_reserve": "the host store (no sequence)",
     "store_info": "the host store's counters",
     "kv_sizes": "byte sizes of the formats, the same for every sequence",
+    "keep_desc": "the GPU, the formats and sizes, the same for every sequence",
     "side_begin": "refused while slots are open",
     "side_end": "needs a side request: slots are never open then",
     "side_end_park": "needs a side request: slots are never open then",

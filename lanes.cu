@@ -312,9 +312,9 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     for (int k = 2; k <= n; k++) scr |= par_wide && !hb.lmscr && k * lanes_tcap(k) > MAXT;
     // the batched draft heads read the Q4_K copy of their rows, which the load leaves out when the solo head has its sketch
     const bool dq4 = draft_q4 && !dq4_rows && !dv_in.empty() && n >= 2;
-    // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows when the engine's table is too short
+    // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows when the engine's table does not serve them
     auto slots_need = [&](int c) {
-        const size_t rope = kv_rows(c) > hb.ctx ? (size_t) kv_rows(c) * 32 * sizeof(float2) + 16 : 0;
+        const size_t rope = rope_win.on || kv_rows(c) > hb.ctx ? (size_t) kv_rows(c) * 32 * sizeof(float2) + 16 : 0;
         return (size_t) n * lane_bytes(c) + rope + (scr ? lmscr_n() * sizeof(float) + 16 : 0) +
                (dq4 ? (size_t) DQ4_RB * dv_base + 16 : 0);
     };
@@ -377,9 +377,9 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         CK(mkl::set_cW(&hw.dq4, sizeof(hw.dq4), offsetof(ModelW, dq4)));
         CK(mkl::set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n)));
     }
-    // RoPE rows for the lanes (plain positions; the engine's own table when it is long enough)
+    // RoPE rows for the lanes (plain positions; the engine's own table when it is whole and long enough)
     float2 * rope = const_cast<float2 *>(hb.rope);
-    if (kv_rows(lctx) > hb.ctx) {
+    if (rope_win.on || kv_rows(lctx) > hb.ctx) {
         const std::vector<float2> rt = rope_table(kv_rows(lctx));
         rope = dalloc<float2>(rt.size(), false);
         CK(cudaMemcpy(rope, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
@@ -672,6 +672,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
             set_view_once(view_mtp(ks[i]), lane_main_view(l, ks[i]));
     }
     void * args[] = {&L};
+    lent_ready();
     ck_wait_restore();
     ck_guard_state();
     ring_snap_guard();

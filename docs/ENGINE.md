@@ -361,12 +361,18 @@ D', E and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accura
 [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
 Before the cache is allocated, the engine checks it against the free device memory: its bytes, the window rings, the
-prefill scratch, the scoring launches' logits (7.6 MiB) and `MK_VRAM_MARGIN` must fit, else the load stops with an
+prefill scratch (without exact reuse; with it the scratch lies in the output layer's memory, [Prefill](#prefill)), the
+scoring launches' logits (7.6 MiB) and `MK_VRAM_MARGIN` must fit, else the load stops with an
 error naming the `-c` that fits (the presence / frequency penalty's counts are allocated before the check). A smaller
 `-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1` the load goes on with a warning: a driver with
 the CUDA sysmem fallback (Windows, WSL2) puts the rest in system memory, read over PCIe and much slower, and without
 the fallback (Linux) the allocation fails with an error that names the cache's size, the free memory and what fits.
 `--agents`' slots have their own check (`MK_SLOT_SPILL`).
+
+Of the RoPE table the device holds a window of 4,096 rows (1 MiB; the whole table takes 256 bytes per position): only
+the rows of new positions are ever read, since keys are stored rotated. `Bufs::rope` points as far before the window as
+row 0 would lie, so the kernels index it by position, and a launch whose rows lie outside brings the window along first
+(`rope_cover`, a copy on the launch stream every few thousand tokens). `MK_ROPE_WIN=0`: the whole table.
 
 Each layer's cache and the RoPE table hold 2 x MAXD rows (`KV_PAD`: 16, 32 in the deep-pass build) past the context,
 rounded up to a multiple of 64 rows (`kv_rows`; the row format's kernels copy whole tiles), ~2 MB in all: with more
@@ -516,6 +522,14 @@ the previous chunk, so the GPU does not idle between chunks (`MK_PF_SYNC=1`: wai
 next); on Windows those waits use a high-resolution waitable timer, since a plain sleep ends at the next timer tick
 (15.6 ms by default).
 
+- **The scratch lies in the output layer's memory** (exact mode, `MK_PF_HEAD`). No prefill kernel reads the output
+  layer, and the megakernel reads it 64 layers into its launch, so the chunk's buffers (231 KB per token) borrow its
+  first rows instead of 307 MiB of their own (at a 1,280 chunk). `lent` lists the borrowed bytes, `lent_write` before a kernel writes
+  them; the prompt's last chunk hands each buffer back as soon as its kernels are done with it (`lent_back`: a copy from
+  page-locked memory on a stream of its own, behind an event), and `lent_ready`, before every megakernel launch, brings
+  back what is left and has the launch wait for the copies. A cancelled or failed prefill hands nothing back itself: the
+  next launch does. The last chunk's last FFN and its MTP part run in two row ranges each, the second one in the first one's buffers,
+  so less is left to hand back at the end. `tests/test_lent_scratch.py` checks the order of every access on the traces of random prompts.
 - **GEMMs on fp16 tensor cores straight from the k-quants** (`prefill_gemm.cuh`): 128 x 128 tiles (narrower token tiles
   for short prompts), software-pipelined through cp.async stages; weights stay in their GGUF blocks and are dequantised
   to fp16 in registers (exact small integers via the `0x6400` trick, then one fp16 scale and min per sub-block: the
@@ -584,7 +598,8 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
   the prefill attention
 - `loader.cuh` - the host side of the model load (read-ahead, reusable buffers); `gguf.h` - minimal mmap GGUF reader
 - `capi.cpp` - C API (engine + libllama tokenizer + keep-warm) for `libqwen38mk.so`; `qwen38_mk_c.h` - its public
-  header ([The C API](#the-c-api)); `host_pin.h` - every pinned host allocation, counted
+  header ([The C API](#the-c-api)); `host_pin.h` - every pinned host allocation, counted;
+  `byte_ranges.h` - the output layer's bytes that hold prefill scratch
 - `env_num.h` - the one reader of the numeric `MK_*` settings (whole parses, blanks taken, anything else refused);
   `load_checks.h` - the load's checks of what a model file declares besides tensor shapes; `copy_index.h` - lookup
   drafts' index of the sequence's tokens ([EXPERIMENTAL.md](EXPERIMENTAL.md)); `watchdog.h` - the watchdog's limits and

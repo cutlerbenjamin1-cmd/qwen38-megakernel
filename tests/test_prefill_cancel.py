@@ -106,6 +106,7 @@ struct MKEngine {
 @SPAN@
         std::vector<Span> spans, rope_spans;
         std::vector<float2> rope_base;
+        struct { bool on = false; int lo = 0, hi = 0; } rope_win; // (MK_ROPE_WIN=0; tests/test_rope_table.py has the window)
         std::vector<const float *> emb_src;
         static std::vector<float2> rope_table(int rows) { // (each row its own: tests/test_rope_table.py has the angles)
             if (no_rope) throw std::bad_alloc();
