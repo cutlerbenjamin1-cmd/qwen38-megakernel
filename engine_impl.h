@@ -746,7 +746,7 @@ struct MKEngine::Impl {
     // after the weights: the staging buffer and the gather tables go back (before the KV cache is allocated)
     void wv_dev_done();
 
-    QBuf qbuf(int U, int meta_fill = 1); // (meta_fill: dalloc's fill of the scales)
+    QBuf qbuf(int U, int meta_fill = 1); // (meta_fill: dalloc's fill of the scales and the sums of squares)
 
     // MK_FAULT=cuda:<n> | sticky:<n> (tests of the error path only): the n-th prefill (1-based) fails half-way
     // through the batched layers, with a rejected CUDA call (non-sticky: an invalid memcpy direction; the state is

@@ -92,7 +92,7 @@ struct MKEngine {
         bool exact = true, all_acc = false, stale_replay = false, err_mtp_warned = false;
         float temp = 0.f;
         int err_host[2] = {0, 0};
-        struct QBuf { uint2 * meta; int U; };
+        struct QBuf { uint2 * meta; float * ssq; int U; };
         struct { QBuf qo, qn; } hb{};
         struct { int cmin = 0, cmiss = 0, cmax = 0; } pol;
         struct { void backoff(int, int, int, int, int) {} } cix;
@@ -293,15 +293,17 @@ EXPORT int mkt_lane(int k, int what) {
     const int v[] = {l.dead, l.first, (int) l.pend.size(), (int) l.seq.size(), l.hctl.n, (int) (I.temp * 100)};
     return v[what];
 }
-// a launch's flags (err_host) with qo's and qn's scales all ones: launch_failed's end; *left: the scales that are not zero
+// a launch's flags (err_host) with qo's and qn's scales and sums of squares all NaN: launch_failed's end; *left: those that are not zero
 EXPORT int mkt_failed(int bad, int mtp, int * left) {
     META.assign((size_t) RMAX * (12 + 5), uint2{~0u, ~0u});
-    I.hb.qo = {META.data(), 12}, I.hb.qn = {META.data() + (size_t) RMAX * 12, 5};
+    std::vector<float> ssq(META.size(), NAN);
+    I.hb.qo = {META.data(), ssq.data(), 12}, I.hb.qn = {META.data() + (size_t) RMAX * 12, ssq.data() + (size_t) RMAX * 12, 5};
     I.err_mtp_warned = true;
     I.err_host[0] = bad, I.err_host[1] = mtp;
     const int r = run([&] { I.launch_failed(); });
     *left = 0;
     for (const uint2 & m : META) *left += m.x || m.y;
+    for (float s : ssq) *left += s != 0.f;
     return I.err_host[0] || I.err_host[1] ? -1 : r;
 }
 '''
@@ -470,12 +472,13 @@ class StepErrors(unittest.TestCase):
         self.assertEqual(self.L.mkt_failed(1, 1, ctypes.byref(left)), CUDA)
         self.assertEqual(left.value, 0)
         self.assertEqual(self.L.mkt_failed(0, 1, ctypes.byref(left)), 0)  # (the MTP's flag alone: a warning)
-        self.assertEqual(left.value, 16 * (12 + 5))
+        self.assertEqual(left.value, 2 * 16 * (12 + 5))
 
     def test_the_scales_start_at_zero(self):
         # (MK_POISON fills every buffer with NaNs but those whose zeros are their initial value)
-        self.assertRegex(_src("loader.cu"), r"(?m)^ *hb\.qo = qbuf\(U_VD, DA_INIT0\);")
-        self.assertRegex(_src("loader.cu"), r"(?m)^ *q\.meta = dalloc<uint2>\(\(size_t\) RMAX \* U, meta_fill\);")
+        for line in (r"hb\.qo = qbuf\(U_VD, DA_INIT0\);", r"hb\.qn = qbuf\(U_D, DA_INIT0\);",
+                     r"q\.meta = dalloc<uint2>\(\(size_t\) RMAX \* U, meta_fill\);", r"q\.ssq = dalloc<float>\(\(size_t\) RMAX \* U, meta_fill\);"):
+            self.assertRegex(_src("loader.cu"), r"(?m)^ *" + line)
 
     # ---- pf_run's side streams ----
     def test_an_exception_joins_the_prefills_side_streams(self):

@@ -43,8 +43,12 @@ void MKEngine::Impl::launch_failed() {
     }
     if (bad) {
         // a batched pass also computes the rows that no slot owns, from the activations (qo, and qn in front of the output head)
-        // an earlier pass left there: their scales go back to zero, or a NaN of this launch would fail the next ones with it
-        for (const QBuf * q : {&hb.qo, &hb.qn}) CK(cudaMemset(q->meta, 0, (size_t) RMAX * q->U * sizeof(uint2)));
+        // an earlier pass left there: they go back to zero, or a NaN of this launch would fail the next ones with it
+        // (ssq: the norm scale comes from it, and 0 x NaN is NaN)
+        for (const QBuf * q : {&hb.qo, &hb.qn}) {
+            CK(cudaMemset(q->meta, 0, (size_t) RMAX * q->U * sizeof(uint2)));
+            CK(cudaMemset(q->ssq, 0, (size_t) RMAX * q->U * sizeof(float)));
+        }
         throw MKCudaError("no finite logit in the output head (NaN / inf model state); the sequence is reset (a parallel "
                           "slot's when it begins its next prompt)");
     }

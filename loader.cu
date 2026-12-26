@@ -809,7 +809,7 @@ QBuf MKEngine::Impl::qbuf(int U, int meta_fill) {
     q.xa = dalloc<int8_t>((size_t) RMAX * U * 16);
     q.xb = dalloc<int8_t>((size_t) RMAX * U * 16);
     q.meta = dalloc<uint2>((size_t) RMAX * U, meta_fill);
-    q.ssq = dalloc<float>((size_t) RMAX * U);
+    q.ssq = dalloc<float>((size_t) RMAX * U, meta_fill);
     return q;
 }
 
@@ -1464,8 +1464,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
 
     hb.x = dalloc<float>(RMAX * D);
     hb.xm = dalloc<float>(RMAX * D);
-    hb.qn = qbuf(U_D);
-    hb.qo = qbuf(U_VD, DA_INIT0); // (a batched pass reads the rows that no slot owns too: scale 0 until a pass writes them)
+    hb.qn = qbuf(U_D, DA_INIT0); // (a batched pass reads the rows that no slot owns too, qo's as well: 0 until a pass writes them)
+    hb.qo = qbuf(U_VD, DA_INIT0);
     hb.qa = qbuf(U_FF);
     hb.qe = qbuf(U_EH);
     hb.z = dalloc<float>(RMAX * VD);
