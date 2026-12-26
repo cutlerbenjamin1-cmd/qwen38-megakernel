@@ -1,5 +1,5 @@
-"""The 1-bit sketch of output.weight without a GPU: sketch.cu's rotations and value order, cut out of the source into a small
-library (a C++ compiler on PATH). The rotations are the same numbers on every system (the drafts of a reply, so a reference's
+"""The 1-bit sketch of output.weight without a GPU: sketch.cu's rotations and value order and sketch.cuh's thresholds, cut out of
+the sources into a small library (a C++ compiler on PATH). The rotations are the same numbers on every system (the drafts of a reply, so a reference's
 draft counts, depend on them), orthogonal, and their estimates have the error the bound assumes; the table's input order is the
 activation buffers' (q32_store)."""
 import ctypes
@@ -106,21 +106,85 @@ EXPORT void mkt_errors(int draws, int nw, double * out) {
     const double n = (double) draws * nw;
     out[0] = s1 / n, out[1] = std::sqrt(s2 / n), out[2] = mx;
 }
+
+// the thresholds against the sampler's own rule
+#define __device__
+#define __noinline__
+#define __forceinline__ inline
+struct float2 { float x, y; };
+struct Launch { int top_k; float temp, top_p, min_p; };
+constexpr int TOPK_MAX = 32;
+constexpr float SKM_SL = @SL@f;
+using std::min;
+#define __expf mkt_expf // (glibc has the names)
+#define __logf mkt_logf
+static float mkt_expf(float x) { return expf(x); }
+static float mkt_logf(float x) { return logf(x); }
+#undef INFINITY
+constexpr float INFINITY = HUGE_VALF;
+@THETA@
+@CLOSED@
+@PROBS@
+// n rows' logits; what a first pass knows: the best one and each other row with probability kn (percent). Runs the rounds as
+// sk_head_round does, with adversarial garbage in place of the rows never scored, against the sampler on all rows.
+// ret: rounds, or -1: another kept count, kept row or probability
+EXPORT int mkt_rounds(unsigned seed, int n, int shape, int kn, int top_k, float top_p, float min_p, float temp, int * scored) {
+    Rng g{seed * 1000003ull + 17};
+    std::vector<float> all(n);
+    const float w = shape == 0 ? 1.5f : shape == 1 ? 6.f : 0.3f;
+    for (float & x : all) x = (float) (20.0 + w * g.normal());
+    if (shape == 1)
+        for (int i = 0; i < n / 4; i++) all[g.next() % n] = all[g.next() % n]; // (ties)
+    std::sort(all.begin(), all.end(), [](float a, float b) { return a > b; });
+    Launch P{top_k, temp, top_p, min_p};
+    const int K = top_k > 0 ? min(top_k, TOPK_MAX) : TOPK_MAX;
+    std::vector<uint8_t> known(n, 0);
+    known[0] = g.next() % 8 != 0; // (now and then the best row is missed too)
+    for (int i = 1; i < n; i++) known[i] = (int) (g.next() % 100) < kn;
+    known[g.next() % n] = 1;
+    float2 c[TOPK_MAX], r[TOPK_MAX];
+    float v[TOPK_MAX], e[TOPK_MAX], p[TOPK_MAX], q[TOPK_MAX];
+    const auto list = [&] {
+        int m = 0;
+        for (int i = 0; i < n && m < TOPK_MAX; i++)
+            if (known[i]) c[m].x = v[m] = all[i], c[m++].y = (float) i;
+        for (; m < TOPK_MAX; m++) c[m].x = v[m] = -INFINITY, c[m].y = -1.f;
+    };
+    list();
+    float th = skm_theta(v, e, K, top_p, min_p);
+    int rounds = 0;
+    for (;;) {
+        rounds++;
+        for (int i = 0; i < n; i++) known[i] |= all[i] >= th;
+        list();
+        if (skm_closed(v, e, th, K, top_p, min_p)) break;
+        if (rounds == 40) return -2;
+        th = min(skm_theta(v, e, K, top_p, min_p), th) - 0.3f;
+    }
+    *scored = 0;
+    for (uint8_t x : known) *scored += x;
+    for (int i = 0; i < TOPK_MAX; i++) r[i].x = all[i], r[i].y = (float) i;
+    const int a = cand_probs(c, P, p), b = cand_probs(r, P, q);
+    if (a != b) return -1;
+    for (int j = 0; j < a; j++)
+        if (c[j].y != r[j].y || p[j] != q[j]) return -1;
+    return rounds;
+}
 '''
 
 
-def _cut(head):
-    """the definition starting at the line `head` begins in sketch.cu, through its body's closing brace"""
-    src = (ROOT / "sketch.cu").read_text(encoding="utf-8")
+def _cut(head, path="sketch.cu"):
+    """the definition starting at the line `head` begins in ROOT / path, through its body's closing brace"""
+    src = (ROOT / path).read_text(encoding="utf-8")
     i = src.find("\n" + head)
     if i < 0:
-        raise LookupError(f"sketch.cu: {head!r} not found: the source changed, update tests/test_sketch.py")
+        raise LookupError(f"{path}: {head!r} not found: the source changed, update tests/test_sketch.py")
     j, depth = src.index("{", i), 0
     for k in range(j, len(src)):
         depth += {"{": 1, "}": -1}.get(src[k], 0)
         if depth == 0:
             return src[i + 1:k + 1]
-    raise LookupError(f"sketch.cu: {head!r}: no closing brace")
+    raise LookupError(f"{path}: {head!r}: no closing brace")
 
 
 class Sketch(unittest.TestCase):
@@ -132,8 +196,18 @@ class Sketch(unittest.TestCase):
             if cmd is None:
                 raise unittest.SkipTest(NO_CXX)
             src = Path(cls.dir, "sketch.cpp")
-            src.write_text(TU.replace("@RNG@", _cut("struct Rng {")).replace("@HAAR@", _cut("void haar256(uint64_t seed, double * q) {"))
-                           .replace("@POS@", _cut("int unit_pos(int j) {")), encoding="utf-8")
+            tu = TU
+            for name, head, path in (("@RNG@", "struct Rng {", "sketch.cu"), ("@HAAR@", "void haar256(uint64_t seed, double * q) {", "sketch.cu"),
+                                     ("@POS@", "int unit_pos(int j) {", "sketch.cu"),
+                                     ("@THETA@", "__device__ __noinline__ float skm_theta(", "sketch.cuh"),
+                                     ("@CLOSED@", "__device__ __noinline__ bool skm_closed(", "sketch.cuh"),
+                                     ("@PROBS@", "__device__ int cand_probs(const float2 * c, const Launch & P, float (&p)[TOPK_MAX]) {", "qwen38_mk.cu")):
+                tu = tu.replace(name, _cut(head, path))
+            cuh = (ROOT / "sketch.cuh").read_text(encoding="utf-8")
+            tu = tu.replace("@SL@", re.search(r"SKM_SL = ([0-9.e-]+)f;", cuh).group(1))
+            if "fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t]) - 0.3f" not in cuh:
+                raise LookupError("sketch.cuh: the next round's threshold changed: update mkt_rounds")
+            src.write_text(tu, encoding="utf-8")
             lib = Path(cls.dir, "sketch.dll" if os.name == "nt" else "sketch.so")
             r = subprocess.run(cmd(src.name, lib.name), cwd=cls.dir, capture_output=True, text=True, errors="replace", timeout=300)
             if r.returncode:
@@ -145,6 +219,7 @@ class Sketch(unittest.TestCase):
             cls.lib.mkt_ln.argtypes, cls.lib.mkt_ln.restype = [ctypes.c_double], ctypes.c_double
             cls.lib.mkt_normals.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p]
             cls.lib.mkt_errors.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+            cls.lib.mkt_rounds.argtypes = [ctypes.c_uint] + [ctypes.c_int] * 4 + [ctypes.c_float] * 3 + [ctypes.POINTER(ctypes.c_int)]
         except BaseException:
             shutil.rmtree(cls.dir, ignore_errors=True)
             raise
@@ -190,6 +265,20 @@ class Sketch(unittest.TestCase):
         self.assertLess(abs(o[0]), 0.1)
         self.assertTrue(0.9 < o[1] < 1.08, o[1])
         self.assertLess(o[2], 6.0)
+
+    def test_the_thresholds_settle_what_the_sampler_keeps(self):
+        n, more = 0, 0
+        scored = ctypes.c_int()
+        for shape in range(3):
+            for kn in (0, 5, 50, 95):
+                for top_k, top_p, min_p in ((20, 0.95, 0), (0, 0.95, 0), (5, 0.8, 0), (1, 0.95, 0), (20, 1, 0), (0, 1, 0), (0, 1, 0.05), (20, 0.95, 0.1),
+                                            (40, 0.5, 0), (20, 0.999, 0), (32, 0.9999, 0.001)):
+                    for seed in range(40):
+                        r = self.lib.mkt_rounds(seed, 300, shape, kn, top_k, top_p, min_p, 0.7, ctypes.byref(scored))
+                        self.assertGreater(r, 0, (r, seed, shape, kn, top_k, top_p, min_p))
+                        n, more = n + 1, more + (r > 1)
+        self.assertGreater(more, n // 100)  # (the further rounds were tried)
+        self.assertLess(more, n // 2)
 
     def test_the_tables_inputs_are_in_the_activation_buffers_order(self):
         src = (ROOT / "qwen38_mk.cu").read_text(encoding="utf-8")  # (value 32 j + lane of a row, q32_store)

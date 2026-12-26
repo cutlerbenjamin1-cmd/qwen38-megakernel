@@ -265,7 +265,8 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, const int * ids, int 
             F += powf(g, 4.f / 3.f);
             gm = fmaxf(gm, g);
         }
-        const float rho = SK_Z * 1.0005f * sqrtf(sqrtf(A) / 255.f) + 6e-4f * powf(N, 0.75f) + 16.f * SK_RERR * powf(F, 0.75f) + 0.5f * SK_S1 * st;
+        const float det = 6e-4f * powf(N, 0.75f) + 16.f * SK_RERR * powf(F, 0.75f) + 0.5f * SK_S1 * st;
+        const float rho = fmaxf(SK_Z * 1.0005f * sqrtf(sqrtf(A) / 255.f) + det, det / SK_DET);
         __half * const s = reinterpret_cast<__half *>(to + SK_S);
         s[r] = sh;
         s[16 + r] = off(r) ? __float2half_rn(-INFINITY) : zero[r] ? __float2half_rn(INFINITY) : __float2half_ru(rho * 1.0001f);

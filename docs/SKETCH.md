@@ -46,11 +46,12 @@ moments are below those of a normal variable of variance 1 / 255.
 
     P(<w, h> - E > z H sqrt(|A|_2 / 255)) <= exp(-z^2 / 2)
 
-z = `SK_Z` = 7.9 gives 2.8e-14.
+rho holds z = `SK_Z` = 7.9 of them, a chance of 2.8e-14. A row whose result hangs on K values needs sqrt(2 ln(K 1e12)): 7.43 for greedy, 7.83 for top_k 20, 7.89 for 32
+(`skm_zf` scales H; the part of rho that is no multiple of z, at most `SK_DET` of it, stays whole).
 
 **A served row.** The result of a row is a function of its K best values, K = top_k (at most 32; greedy: 1). A round scores every row whose bound reaches the threshold
 th. If none of the K best rows with a value at or above th has a bound below th, all of them are known, and `skm_closed` accepts only if what is known fixes the kept
-count whatever the rest is below th. The chance that one of K rows breaks its bound is at most 32 x 2.8e-14 = 9e-13. The other 248,288 rows cannot change the result, so
+count whatever the rest is below th. The chance that one of the K rows breaks its bound is at most K exp(-z^2 / 2) = 1e-12. The other 248,288 rows cannot change the result, so
 they do not enter.
 
 **Why the row may not depend on the rotations, and does not.** The bound needs w and h fixed before R is drawn. w is the model. h depends on the tokens before it, and the

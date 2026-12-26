@@ -9,6 +9,15 @@
 // block's best, SKW_TH the thresholds, SKW_PUT the values handed over, SKW_CAND the candidates, SKW_DBEST and SKW_DLSE the draft
 // head's best rows and sums. ModelW::sk_delay: the points (bits) that wait. A barrier that does not cover the write shows as another result.
 enum { SKW_ROT = 1, SKW_BEST = 2, SKW_TH = 4, SKW_PUT = 8, SKW_CAND = 16, SKW_DBEST = 32, SKW_DLSE = 64 };
+// benches (SKM_STATS): thread 0's time at step k of this block, [k][block] at g_sk_t
+#ifdef SKM_STATS
+__device__ unsigned long long * g_sk_t;
+__device__ __forceinline__ void sk_mark(int k) {
+    if (threadIdx.x == 0 && g_sk_t) g_sk_t[k * 128 + blockIdx.x] = gtimer();
+}
+#else
+__device__ __forceinline__ void sk_mark(int) {}
+#endif
 __device__ __forceinline__ void sk_wait(int point, bool here) {
 #if MK_SK_DELAY
     if (here && (cW.sk_delay & point)) {
@@ -73,7 +82,8 @@ __device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, int pos
                 }
             }
             const int u = 8 * b + ((lane & 15) >> 1), part = lane >> 4;
-#pragma unroll
+            // (cold code, run once per launch: one body for the T rows, not T copies to fetch)
+#pragma unroll 1
             for (int t = 0; t < T; t++) {
                 const size_t gu = (size_t) (t0 + t) * q.U + u;
                 const uint2 hv = __ldcg(reinterpret_cast<const uint2 *>((part ? q.xb : q.xa) + gu * 16 + 8 * (lane & 1)));
@@ -141,41 +151,40 @@ __device__ __forceinline__ void sk_pf(int rows) {
 }
 
 // a block's copy of T rotated rows in shared memory at `at`: planes uint2 [T][SK_NB][32], then per row and 256-block the lanes'
-// (factor of the popcounts, offset) float2 [T][SK_NB][4], then the products with c and the directions, float [T][1 + SK_J]
+// (factor of the popcounts, offset) float2 [T][SK_NB][4], then the products with c and the directions, float [T][1 + SK_J].
+// aux: room for the rows' scalars, float [T][SK_NB][SKA_N] (the caller may read them until its next barrier). sk_fill_copy issues
+// the copies (the caller commits, waits, and has a barrier), sk_fill_sum makes the rest from them (a barrier before the readers)
 constexpr int SK_CFB = SK_NB * 4 * 8;
 constexpr int sk_sm_bytes(int T) { return T * (SK_PLB + SK_CFB + (1 + SK_J) * 4); }
 template <int T>
-__device__ __forceinline__ void sk_fill(uint8_t * at) {
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    for (int i = tid; i < T * SK_PLB / 16; i += NT) {
-        const int t = i / (SK_PLB / 16);
-        cp_async16(at + i * 16, cB.skact + (size_t) t * SK_ACT + (i - t * (SK_PLB / 16)) * 16);
+__device__ __forceinline__ void sk_fill_copy(uint8_t * at, uint8_t * aux) {
+    for (int i = threadIdx.x; i < T * SK_ACT / 16; i += NT) {
+        const int t = i / (SK_ACT / 16), k = i - t * (SK_ACT / 16);
+        cp_async16(k < SK_PLB / 16 ? at + (t * (SK_PLB / 16) + k) * 16 : aux + (t * ((SK_ACT - SK_PLB) / 16) + k - SK_PLB / 16) * 16,
+                   cB.skact + (size_t) i * 16);
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
-    if (warp < T) {
-        const float * af = reinterpret_cast<const float *>(cB.skact + (size_t) warp * SK_ACT + SK_PLB) + lane * SKA_N;
-        const bool in = lane < SK_NB;
-        const float4 a0 = in ? __ldcg(reinterpret_cast<const float4 *>(af)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 a1 = in ? __ldcg(reinterpret_cast<const float4 *>(af) + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float st = in ? __ldcg(af + SKA_D) : 0.f;
-        float p[1 + SK_J];
-#pragma unroll
-        for (int k = 0; k <= SK_J; k++) p[k] = in ? __ldcg(af + SKA_P + k) : 0.f;
-        // est_b = g st (2 sum_p +-2^p popcount_p - x): lane c of a row's four holds planes 2 c, 2 c + 1, weights 4^c (1, +-2)
-        const int x = __float_as_int(a0.x) + __float_as_int(a0.y) + __float_as_int(a0.z) + __float_as_int(a0.w) +
-                      __float_as_int(a1.x) + __float_as_int(a1.y) + __float_as_int(a1.z) + __float_as_int(a1.w);
-        float2 * const cf = reinterpret_cast<float2 *>(at + T * SK_PLB) + (warp * SK_NB + lane) * 4;
-        if (in)
-#pragma unroll
-            for (int c = 0; c < 4; c++) cf[c] = make_float2(st * (float) (2 << (2 * c)), -0.25f * st * (float) x);
-        float * const sp = reinterpret_cast<float *>(at + T * (SK_PLB + SK_CFB)) + warp * (1 + SK_J);
-#pragma unroll
-        for (int k = 0; k <= SK_J; k++) {
-            const float v = wsum(p[k]);
-            if (lane == 0) sp[k] = v;
-        }
+}
+template <int T>
+__device__ __forceinline__ void sk_fill_sum(uint8_t * at, const uint8_t * aux) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (warp >= T) return;
+    const bool in = lane < SK_NB;
+    const float * const af = reinterpret_cast<const float *>(aux) + (warp * SK_NB + (in ? lane : 0)) * SKA_N;
+    const float st = af[SKA_D];
+    int x = 0;
+#pragma unroll 1
+    for (int k = 0; k < 8; k++) x += __float_as_int(af[SKA_X + k]);
+    // est_b = g st (2 sum_p +-2^p popcount_p - x): lane c of a row's four holds planes 2 c, 2 c + 1, weights 4^c (1, +-2)
+    float2 * const cf = reinterpret_cast<float2 *>(at + T * SK_PLB) + (warp * SK_NB + lane) * 4;
+    if (in)
+#pragma unroll 1
+        for (int c = 0; c < 4; c++) cf[c] = make_float2(st * (float) (2 << (2 * c)), -0.25f * st * (float) x);
+    float * const sp = reinterpret_cast<float *>(at + T * (SK_PLB + SK_CFB)) + warp * (1 + SK_J);
+#pragma unroll 1
+    for (int k = 0; k <= SK_J; k++) {
+        const float v = wsum(in ? af[SKA_P + k] : 0.f);
+        if (lane == 0) sp[k] = v;
     }
-    asm volatile("cp.async.wait_all;" ::: "memory");
 }
 
 // one tile (16 rows) against T rotated rows: lane l gets rows ra = l / 4 (a[0]) and ra + 8 (a[1]), the same on a row's 4 lanes
@@ -242,6 +251,35 @@ __device__ __forceinline__ void wargmax(float & v, int & i) {
     }
 }
 
+// lane l's (v, key) sorted over the warp, best first (larger v, then smaller key); two sorted lists -> the best 32 of both. (Loops,
+// not unrolled: they run in the last block's cold serial part)
+__device__ __forceinline__ void skm_step(float & v, int & k, int d, bool low) { // low: this lane keeps the better of the pair
+    const float ov = __shfl_xor_sync(0xffffffffu, v, d);
+    const int ok = __shfl_xor_sync(0xffffffffu, k, d);
+    if (low == tk_before(ov, ok, v, k)) {
+        v = ov;
+        k = ok;
+    }
+}
+__device__ __forceinline__ void skm_sort(float & v, int & k) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll 1
+    for (int h = 1; h <= 16; h *= 2)
+#pragma unroll 1
+        for (int d = h; d >= 1; d >>= 1) skm_step(v, k, d, ((lane & d) == 0) != ((lane & (2 * h)) != 0 && h < 16));
+}
+__device__ __forceinline__ void skm_merge(float & v, int & k, float bv, int bk) {
+    const int lane = threadIdx.x & 31;
+    const float rv = __shfl_sync(0xffffffffu, bv, 31 - lane);
+    const int rk = __shfl_sync(0xffffffffu, bk, 31 - lane);
+    if (tk_before(rv, rk, v, k)) {
+        v = rv;
+        k = rk;
+    }
+#pragma unroll 1
+    for (int d = 16; d >= 1; d >>= 1) skm_step(v, k, d, (lane & d) == 0);
+}
+
 // The draft head on the sketch (LSE: lm_head<1, .., LSE>'s results, for one sequence's list cW.draft_ids): row `row` of cB.qn, its
 // rotated copy in cB.skact row 0. The list's first cW.sk_draft rows are screened: each block estimates its tiles' rows and scores
 // the SK_KEEP best of them exactly (the rows of lm_head itself). The rows after them, the sequence's own words, are scored exactly as they stream. Returns true in the block that
@@ -256,10 +294,13 @@ __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, 
     const SX sx = make_sx(sm, U_D);
     float * const m = misc(sm);
     float * const est = reinterpret_cast<float *>(sm + SKD_EST);
-    sk_fill<1>(sm + SKD_AT);
+    sk_fill_copy<1>(sm + SKD_AT, reinterpret_cast<uint8_t *>(est));
     volatile int * const xts = reinterpret_cast<volatile int *>(m + LM_XT);
     if (pen && tid < MAXD - 1) xts[tid] = ((volatile Ctl *) cB.ctl)->tok[1 + tid];
-    fill_xs<1>(cB.qn, row, true, sx, m);
+    fill_xs<1>(cB.qn, row, true, sx, m); // (it waits for the copies above too)
+    sk_fill_sum<1>(sm + SKD_AT, reinterpret_cast<const uint8_t *>(est));
+    __syncthreads();
+    sk_mark(0);
     const Mat head = cW.head;
     const bool q8 = !MK_DEV && head.type == T_Q8_0;
     const int * const ids = cW.draft_ids;
@@ -300,6 +341,7 @@ __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, 
         }
     }
     __syncthreads();
+    sk_mark(1);
     const int ne = 16 * nkt + 2 * (nk - nkt);
     // each warp's two best of its sixteenth of the entries, then the SK_KEEP best of the block's 32: warp w takes rank w
     float2 * const bw = reinterpret_cast<float2 *>(m + 16); // [32] (estimate, entry), then the warps' exact (value, id)
@@ -358,6 +400,7 @@ __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, 
             }
         }
         __syncthreads(); // (every warp has read the block's 32)
+        sk_mark(2);
         if (lane == 0 && warp < SK_KEEP) {
             if (id >= 0) est[en] = v;
             bw[warp] = make_float2(v, __int_as_float(id));
@@ -389,116 +432,101 @@ __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, 
         s_last[0] = old == gridDim.x - 1;
     }
     __syncthreads();
+    sk_mark(3);
     if (!s_last[0]) return false;
 #if MK_PROFILE
     sub_stamp(0);
 #endif
-    // the last block: the grid's best rows and the sum. Warp NW - 1 the sum, every warp a share of the blocks' rows
-    float * const tkv = reinterpret_cast<float *>(sm);
-    int * const tki = reinterpret_cast<int *>(sm) + 512, * const tks = reinterpret_cast<int *>(sm) + 1024;
-    {
-        // list w: entries [32 w, + 32) and [32 w + NT, + 32) .. of the blocks' [G][SK_KEEP], each sorted (value, then entry), merged
-        float v = -INFINITY;
-        int id = -1, s = 0;
-        const int n = G * SK_KEEP;
-        float2 e[(MK_MAX_GRID * SK_KEEP + NT - 1) / NT];
+    // the last block: the sum on warp NW - 1; the blocks' best rows, those within SKD_NEAR logits of the best (the others' share of a
+    // proposal is below e^-SKD_NEAR) put together in shared memory, sorted by 32s and merged pairwise
+    constexpr float SKD_NEAR = 12.f;
+    constexpr int NE = (MK_MAX_GRID * SK_KEEP + NT - 1) / NT;
+    float2 * const ls = reinterpret_cast<float2 *>(sm); // (value, id)
+    int * const ctr = reinterpret_cast<int *>(m) + 16;
+    float2 e[NE];
 #pragma unroll
-        for (int k = 0; k < (MK_MAX_GRID * SK_KEEP + NT - 1) / NT; k++) {
-            const int i = tid + k * NT;
-            e[k] = i < n ? __ldcg(cB.blk_best + i) : make_float2(-INFINITY, __int_as_float(-1));
-        }
-        float dch = 0.f;
-        float2 l[(MK_MAX_GRID + 31) / 32];
-        if (warp == NW - 1) {
-            dch = __ldcg(&cB.ctl->dchain);
+    for (int k = 0; k < NE; k++) {
+        const int i = tid + k * NT;
+        e[k] = i < G * SK_KEEP ? __ldcg(cB.blk_best + i) : make_float2(-INFINITY, __int_as_float(-1));
+    }
+    if (warp == NW - 1) {
+        constexpr int NL2 = (MK_MAX_GRID + 31) / 32;
+        const float dch = __ldcg(&cB.ctl->dchain);
+        float2 l[NL2];
 #pragma unroll
-            for (int k = 0; k < (MK_MAX_GRID + 31) / 32; k++)
-                l[k] = lane + 32 * k < G ? __ldcg(cB.blk_lse + lane + 32 * k) : make_float2(-INFINITY, 0.f);
-        }
-        if (smp) {
-#pragma unroll 1
-            for (int k = 0; k < (MK_MAX_GRID * SK_KEEP + NT - 1) / NT; k++) {
-                if (k * NT >= n) break;
-                float bv = e[k].x;
-                int bid = __float_as_int(e[k].y), bs = tid + k * NT;
-                // a bitonic sort of the 32: halves sorted in opposite directions, merged at each size
+        for (int k = 0; k < NL2; k++) l[k] = lane + 32 * k < G ? __ldcg(cB.blk_lse + lane + 32 * k) : make_float2(-INFINITY, 0.f);
+        float mx = -INFINITY, t = 0.f;
 #pragma unroll
-                for (int h = 1; h <= 16; h *= 2)
+        for (int k = 0; k < NL2; k++) mx = fmaxf(mx, l[k].x);
+        mx = wmax(mx);
 #pragma unroll
-                    for (int d = h; d >= 1; d >>= 1) {
-                        const float ov = __shfl_xor_sync(0xffffffffu, bv, d);
-                        const int oi = __shfl_xor_sync(0xffffffffu, bid, d), os = __shfl_xor_sync(0xffffffffu, bs, d);
-                        const bool up = (lane & (2 * h)) && h < 16; // (this run ascending)
-                        if ((((lane & d) == 0) != up) == tk_before(ov, os, bv, bs)) {
-                            bv = ov;
-                            bid = oi;
-                            bs = os;
-                        }
-                    }
-                if (k == 0) {
-                    v = bv;
-                    id = bid;
-                    s = bs;
-                } else {
-                    tk_merge(v, id, s, bv, bid, bs);
-                }
-            }
-            tkv[tid] = v;
-            tki[tid] = id;
-            tks[tid] = s;
-        } else {
-            v = e[0].x;
-            id = __float_as_int(e[0].y);
-#pragma unroll
-            for (int k = 1; k < (MK_MAX_GRID * SK_KEEP + NT - 1) / NT; k++)
-                if (e[k].x > v || (e[k].x == v && __float_as_int(e[k].y) < id)) {
-                    v = e[k].x;
-                    id = __float_as_int(e[k].y);
-                }
-            wargmax(v, id);
-            if (lane == 0) {
-                tkv[warp] = v;
-                tki[warp] = id;
-            }
-        }
-        if (warp == NW - 1) {
-            float mx = -INFINITY, t = 0.f;
-#pragma unroll
-            for (int k = 0; k < (MK_MAX_GRID + 31) / 32; k++) mx = fmaxf(mx, l[k].x);
-            mx = wmax(mx);
-#pragma unroll
-            for (int k = 0; k < (MK_MAX_GRID + 31) / 32; k++) t += l[k].y * __expf(l[k].x - mx);
-            t = wsum(t);
-            if (lane == 0) {
-                m[LM_LSE] = mx + __logf(t);
-                m[LM_DCH] = dch;
-            }
+        for (int k = 0; k < NL2; k++) t += l[k].y * __expf(l[k].x - mx);
+        t = wsum(t);
+        if (lane == 0) {
+            m[LM_LSE] = mx + __logf(t);
+            m[LM_DCH] = dch;
         }
     }
-    __syncthreads();
-    if (smp) {
-        tk_tree16<1>(tkv, tki, tks);
-        if (warp == 0) {
-            const float v = tkv[lane];
-            const int id = tki[lane];
-            cand[lane] = make_float2(v, __int_as_float(id));
-            reinterpret_cast<float2 *>(sm + SM_CAND)[lane] = make_float2(v, __int_as_float(id));
-            if (lane == 0) {
-                s_tok[0] = id;
-                m[LM_BEST] = v;
-            }
+    float v = -INFINITY;
+    int id = 1 << 30;
+#pragma unroll
+    for (int k = 0; k < NE; k++)
+        if (e[k].x > v || (e[k].x == v && __float_as_int(e[k].y) < id)) {
+            v = e[k].x;
+            id = __float_as_int(e[k].y);
         }
-    } else if (warp == 0) {
-        float v = lane < NW ? tkv[lane] : -INFINITY;
-        int id = lane < NW ? tki[lane] : 1 << 30;
-        wargmax(v, id);
-        if (lane == 0) {
-            s_tok[0] = max(id, 0); // (no finite logit: token 0, as lm_head's)
-            m[LM_BEST] = v;
+    wargmax(v, id);
+    float2 * const wb = reinterpret_cast<float2 *>(m) + 16; // [NW] the warps' best
+    if (lane == 0) wb[warp] = make_float2(v, __int_as_float(id));
+    if (tid == 0) ctr[0] = 0;
+    __syncthreads();
+    v = wb[lane & 15].x;
+    id = __float_as_int(wb[lane & 15].y);
+    wargmax(v, id);
+    const float best = v;
+    if (tid == 0) {
+        m[LM_BEST] = v;
+        s_tok[0] = v > -INFINITY ? id : 0; // (no finite logit: token 0, as lm_head's)
+    }
+    if (smp) {
+#pragma unroll
+        for (int k = 0; k < NE; k++)
+            if (e[k].x >= best - SKD_NEAR) ls[atomicAdd(ctr, 1)] = e[k];
+        __syncthreads();
+        const int n = ctr[0], nl = (n + 31) / 32;
+        // (the order of equal values: by id, whatever order the atomics gave)
+#pragma unroll 1
+        for (int w = warp; w < nl; w += NW) {
+            const float2 q = 32 * w + lane < n ? ls[32 * w + lane] : make_float2(-INFINITY, __int_as_float(-1));
+            v = q.x;
+            id = __float_as_int(q.y);
+            skm_sort(v, id);
+            __syncwarp();
+            ls[32 * w + lane] = make_float2(v, __int_as_float(id));
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int d = 1; d < nl; d *= 2) {
+#pragma unroll 1
+            for (int a = 2 * d * warp; a + d < nl; a += 2 * d * NW) {
+                const float2 x = ls[32 * a + lane], y = ls[32 * (a + d) + lane];
+                v = x.x;
+                id = __float_as_int(x.y);
+                skm_merge(v, id, y.x, __float_as_int(y.y));
+                __syncwarp();
+                ls[32 * a + lane] = make_float2(v, __int_as_float(id));
+            }
+            __syncthreads();
+        }
+        if (warp == 0) {
+            const float2 q = n > 0 ? ls[lane] : make_float2(-INFINITY, __int_as_float(-1));
+            cand[lane] = q;
+            reinterpret_cast<float2 *>(sm + SM_CAND)[lane] = q;
         }
     }
     if (tid == 0) *cB.cnt = 0;
     __syncthreads();
+    sk_mark(4);
 #if MK_PROFILE
     sub_stamp(1);
 #endif
@@ -508,13 +536,13 @@ __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, 
 // ---- the main head ----
 // Over tl rows of cB.qn (their rotated copies in cB.skact), in place of lm_head's pass over every row:
 //   sk_head_open: every block bounds its rows' logits from above (docs/SKETCH.md: estimate + margin, wrong for a needed row with a
-//     chance below 1e-12) and scores its SKM_BB best rows per hidden row exactly. The block that finishes last derives from those,
+//     chance below 1e-12) and scores its best rows per hidden row (SkM::BB) exactly. The block that finishes last derives from those,
 //     per hidden row, a threshold: the logits at or above it settle the result.
 //   sk_head_round, behind a grid barrier: every block scores exactly each of its rows whose bound reaches a threshold (lm_head's own
 //     arithmetic, so the values have lm_head's bits) and hands over the values that do. The last block merges them. If the kept
 //     count of a sampled row is not settled by what is known, it publishes a lower threshold and all blocks run another round.
 // Ties keep lm_head's order through a key: sampled, the place in which lm_head's merge meets a row; greedy, the token id.
-constexpr int SKM_CAP = 512, SKM_BB = 2;
+constexpr int SKM_CAP = 512, SKM_PB = 3; // values handed over per hidden row; a block's best ones published ahead of the threshold
 struct SkHdr {                       // cB.skm
     float th[RMAX], prev[RMAX];      // this round's thresholds; the last one's (values at or above it are handed over already)
     int again, full;                 // another round; lm_head's full pass instead (no finite best logit, a full list)
@@ -527,17 +555,22 @@ __device__ __forceinline__ SkHdr * skm_hdr() { return reinterpret_cast<SkHdr *>(
 __device__ __forceinline__ float2 * skm_lb(int t) { return reinterpret_cast<float2 *>(cB.skm + SKM_LB) + t * TOPK_MAX; }
 __device__ __forceinline__ float2 * skm_ap(int t) { return reinterpret_cast<float2 *>(cB.skm + SKM_AP) + t * SKM_CAP; }
 
-// shared memory: at 0 the rotated rows, later the activations (T <= 5: behind them, loaded ahead), then the bounds fp16 [tiles]
-// [16][T], in the last KB the scalars
+// Shared memory: at 0 the rotated rows, later the activations (T <= 5: behind them, loaded ahead); the bounds, a byte each, [tiles][16]
+// [T]; room for the rows' scalars while they are summed, then the scored rows' values and the last block's lists; in the last KB
+// the scalars. A bound u is kept as the smallest c with c / SKM_Q >= u, 0 .. 255 (255: that or more): c >= floor(th SKM_Q) holds for
+// every u >= th. 0 also marks a row that is done with or not to be seen, so a threshold below SKM_LOW takes the full pass.
+constexpr float SKM_Q = 5.f, SKM_LOW = 0.5f;
 template <int T> struct SkM {
     static constexpr bool PRE = T <= 5;
     static constexpr int PL = (sk_sm_bytes(T) + 127) / 128 * 128, ACT = T * U_D * 40, AT = PRE ? PL : 0;
-    static constexpr int UB = PRE ? PL + ACT : PL > ACT ? PL : ACT, MS = SM_TOTAL - 1024;
-    static constexpr int NTILE = (MS - UB) / (32 * T); // tiles a block can hold
+    static constexpr int UB = PRE ? PL + ACT : PL > ACT ? PL : ACT, SC = UB + (SKM_TILES * 16 * T + 127) / 128 * 128, MS = SM_TOTAL - 1024;
+    static constexpr int BB = 32 / T < 8 ? 32 / T : 8, NR = BB * T; // rows a block scores ahead of the threshold, two per warp
+    static constexpr int LS = SC + NR * 8 * 4;                       // [T][32] (value, key): the block's sorted; the last block's behind them, and [T][64] floats
+    static_assert(NR <= 2 * NW && LS + 2 * T * 32 * 8 + T * 64 * 4 <= SM_MISC, "the main head's lists, below misc() (s_tok)");
+    static_assert(UB + T * SK_NB * SKA_N * 4 + SK_NB * SK_J * SK_J * 4 <= MS, "the scalars' room");
 };
-enum { SKMS_M = 0, SKMS_H = 8, SKMS_C = 16, SKMS_TH = 24, SKMS_PV = 32, SKMS_ROW = 40, SKMS_V = 64, SKMS_CTR = 192, SKMS_OK = 200 }; // (floats / ints)
-static_assert(SKMS_OK + 8 <= 256 && MAXT <= 8, "the main head's scalars");
-static_assert(SkM<MAXT>::NTILE >= SKM_TILES && SkM<5>::NTILE >= SKM_TILES && SKM_TILES * SKM_GRID >= VOCAB / 16, "the bounds of a block's tiles");
+enum { SKMS_M = 0, SKMS_H = 8, SKMS_C = 16, SKMS_TH = 24, SKMS_PV = 32, SKMS_TQ = 40, SKMS_ROW = 48, SKMS_OK = 80, SKMS_CTR = 88, SKMS_W2 = 128 }; // (floats / ints)
+static_assert(SKMS_W2 + MAXT * NW <= 256 && MAXT <= 8, "the main head's scalars");
 template <int T>
 __device__ __forceinline__ SX skm_sx() {
     uint8_t * const a = smem + SkM<T>::AT;
@@ -597,48 +630,18 @@ __device__ __forceinline__ void skm_score(const int (&id)[2], float (&a)[2][T], 
         }
     }
 }
-// lane l's (v, key) sorted over the warp, best first; two sorted lists -> the best 32 of both
-__device__ __forceinline__ void skm_sort(float & v, int & k) {
-#pragma unroll
-    for (int h = 1; h <= 16; h *= 2)
-#pragma unroll
-        for (int d = h; d >= 1; d >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, v, d);
-            const int ok = __shfl_xor_sync(0xffffffffu, k, d), lane = threadIdx.x & 31;
-            const bool up = (lane & (2 * h)) && h < 16;
-            if ((((lane & d) == 0) != up) == tk_before(ov, ok, v, k)) {
-                v = ov;
-                k = ok;
-            }
-        }
-}
-__device__ __forceinline__ void skm_merge(float & v, int & k, float bv, int bk) {
-    const int lane = threadIdx.x & 31;
-    {
-        const float rv = __shfl_sync(0xffffffffu, bv, 31 - lane);
-        const int rk = __shfl_sync(0xffffffffu, bk, 31 - lane);
-        if (tk_before(rv, rk, v, k)) {
-            v = rv;
-            k = rk;
-        }
-    }
-#pragma unroll
-    for (int d = 16; d >= 1; d >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, v, d);
-        const int ok = __shfl_xor_sync(0xffffffffu, k, d);
-        if (((lane & d) == 0) == tk_before(ov, ok, v, k)) {
-            v = ov;
-            k = ok;
-        }
-    }
-}
-
 // cand_probs keeps the first K' of a row's K = top_k best logits: K' by top_p of the sum over those K, then min_p. Single thread, v
 // the known true logits, best first, e[32] scratch. SKM_SL covers the rounding of cand_probs's own sums.
 // skm_theta: a threshold th such that the logits at or above it and "the rest is below th" fix K' if v is complete.
 // skm_closed: they do, with v complete down to th.
 constexpr float SKM_SL = 1e-4f;
 __device__ __forceinline__ int skm_K(const Launch & P) { return P.top_k > 0 ? min(P.top_k, TOPK_MAX) : TOPK_MAX; }
+// H's factor for a row whose result hangs on K values: rho holds SK_Z standard deviations, sqrt(2 ln(K 1e12)) are enough for a chance of
+// 1e-12 that one of the K breaks its bound (K = 32: 7.893); rho's other part, at most SK_DET of it, stays whole
+__device__ __forceinline__ float skm_zf(int K) {
+    const float f = sqrtf(2.f * __logf((float) K * 1e12f)) * (1.0001f / SK_Z);
+    return fminf(1.f, f + SK_DET * (1.f - f));
+}
 __device__ __noinline__ float skm_theta(const float * v, float * e, int K, float top_p, float min_p) {
     int n = K;
     while (n > 1 && !(v[n - 1] > -INFINITY)) n--;
@@ -680,62 +683,64 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, G = gridDim.x;
     float * const ms = reinterpret_cast<float *>(sm + M::MS);
     int * const mi = reinterpret_cast<int *>(ms);
-    __half * const ub = reinterpret_cast<__half *>(sm + M::UB);
-    sk_fill<T>(sm);
-    if constexpr (M::PRE) skm_fill_act<T>();
-    if (warp < T) { // the norm scale (as fill_xs's), and the bound's numbers of row `warp`
+    uint8_t * const ub = sm + M::UB;
+    {
+        uint8_t * const aux = sm + M::UB, * const gr = aux + T * SK_NB * SKA_N * 4;
+        sk_fill_copy<T>(sm, aux);
+        if (tid < SK_NB * SK_J * SK_J / 4) cp_async16(gr + 16 * tid, reinterpret_cast<const uint8_t *>(cW.sk_rot + SK_GRAM) + 16 * tid);
+        if constexpr (M::PRE) skm_fill_act<T>();
+        else asm volatile("cp.async.commit_group;" ::: "memory");
         float p[U_D / 32];
 #pragma unroll
-        for (int k = 0; k < U_D / 32; k++) p[k] = __ldcg(cB.qn.ssq + warp * U_D + lane + 32 * k);
-        const bool in = lane < SK_NB;
-        const float * af = reinterpret_cast<const float *>(cB.skact + (size_t) warp * SK_ACT + SK_PLB) + lane * SKA_N;
-        const float ss = in ? __ldcg(af + SKA_SS) : 0.f;
-        float u[SK_J], cl = 0.f;
+        for (int k = 0; k < U_D / 32; k++) p[k] = warp < T ? __ldcg(cB.qn.ssq + warp * U_D + lane + 32 * k) : 0.f;
+        asm volatile("cp.async.wait_all;" ::: "memory");
+        __syncthreads();
+        sk_fill_sum<T>(sm, aux);
+        __syncwarp();
+        if (warp < T) { // the norm scale (as fill_xs's), and the bound's numbers of row `warp`
+            float acc = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; k++) cl += in ? __ldcg(af + SKA_CL + k) : 0.f;
+            for (int k = 0; k < U_D / 32; k++) acc += p[k];
+            const float m = rsqrtf(wsum(acc) / (float) D + EPS);
+            // B = |h_b less its parts along the directions|^2, the parts taken with the row's coefficients hj
+            const bool in = lane < SK_NB;
+            const float * const af = reinterpret_cast<const float *>(aux) + (warp * SK_NB + (in ? lane : 0)) * SKA_N;
+            const float * const g = reinterpret_cast<const float *>(gr) + (in ? lane : 0) * SK_J * SK_J;
+            const float * const hj = reinterpret_cast<const float *>(sm + T * (SK_PLB + SK_CFB)) + warp * (1 + SK_J) + 1;
+            const float ss = in ? af[SKA_SS] : 0.f;
+            float s1 = 0.f, B = ss, cl = 0.f;
+#pragma unroll 1
+            for (int k = 0; k < SK_J; k++) {
+                float q = -2.f * af[SKA_P + 1 + k];
 #pragma unroll
-        for (int k = 0; k < SK_J; k++) u[k] = in ? __ldcg(af + SKA_P + 1 + k) : 0.f;
-        float acc = 0.f;
-#pragma unroll
-        for (int k = 0; k < U_D / 32; k++) acc += p[k];
-        acc = wsum(acc);
-        // B = |h_b less its parts along the directions|^2, the parts taken with the row's coefficients hj
-        float hj[SK_J], s1 = 0.f, B = ss;
-        const float * gr = reinterpret_cast<const float *>(cW.sk_rot + SK_GRAM) + (in ? lane : 0) * SK_J * SK_J;
-#pragma unroll
-        for (int k = 0; k < SK_J; k++) {
-            hj[k] = wsum(u[k]);
-            s1 += fabsf(hj[k]);
+                for (int l = 0; l < SK_J; l++) q += hj[l] * g[k * SK_J + l];
+                B += hj[k] * q;
+                s1 += fabsf(hj[k]);
+                cl += af[SKA_CL + k];
+            }
+            static_assert(SK_J == 8, "SKA_CL's eight sums in the loop over the directions");
+            B = in ? fmaxf(B, 0.f) + 1e-5f * ss : 0.f;
+            const float ra = wmax(B > 0.f ? ss / B : 0.f); // (SK_VDITH counts on at most 4)
+            float H = sqrtf(sqrtf(wsum(B * B)));
+            H = fmaxf(H * fmaxf(1.f, 0.5f * sqrtf(ra)), s1 * (1.f / SK_S1)) * skm_zf(smp ? skm_K(P) : 1) * 1.00001f;
+            cl = wsum(in ? cl : 0.f);
+            if (lane == 0) {
+                ms[SKMS_M + warp] = m;
+                ms[SKMS_H + warp] = H;
+                ms[SKMS_C + warp] = cW.sk_gmax * cl + 0.02f / m; // (0.02 logits: the float sums of the estimate and of the exact value)
+            }
         }
-#pragma unroll
-        for (int k = 0; k < SK_J; k++) {
-            float g = 0.f;
-#pragma unroll
-            for (int l = 0; l < SK_J; l++) g += hj[l] * gr[k * SK_J + l];
-            B += hj[k] * (g - 2.f * u[k]);
-        }
-        B = in ? fmaxf(B, 0.f) + 1e-5f * ss : 0.f;
-        const float ra = wmax(B > 0.f ? ss / B : 0.f); // (SK_VDITH counts on at most 4)
-        float H = sqrtf(sqrtf(wsum(B * B)));
-        H = fmaxf(H * fmaxf(1.f, 0.5f * sqrtf(ra)), s1 / SK_S1) * 1.00001f;
-        cl = wsum(cl);
-        if (lane == 0) {
-            const float m = rsqrtf(acc / (float) D + EPS);
-            ms[SKMS_M + warp] = m;
-            ms[SKMS_H + warp] = H;
-            ms[SKMS_C + warp] = cW.sk_gmax * cl + 0.02f / m; // (0.02 logits: the float sums of the estimate and of the exact value)
-        }
+        __syncthreads();
     }
-    asm volatile("cp.async.wait_all;" ::: "memory");
-    __syncthreads();
     mark_fill();
+    sk_mark(0);
     const int nt = (cW.sk_n + 15) / 16, nkt = (nt - (int) blockIdx.x + G - 1) / G;
     float bv[T];
     int bi[T];
 #pragma unroll
     for (int t = 0; t < T; t++) {
-        bv[t] = -INFINITY;
-        bi[t] = 1 << 30;
+        bv[t] = 0.f;
+        bi[t] = 0xffff;
     }
     for (int s = gwarp(); s < nt; s += nwarps()) {
         const uint8_t * const p = cW.sk + (size_t) s * SK_TILE;
@@ -752,8 +757,8 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
             const float u0 = (a[0][t] + h * q0 + c) * m, u1 = (a[1][t] + h * q1 + c) * m;
             const int i0 = 16 * k + (lane >> 2);
             if ((lane & 3) == 0) {
-                ub[i0 * T + t] = __float2half_ru(u0);
-                ub[(i0 + 8) * T + t] = __float2half_ru(u1);
+                ub[i0 * T + t] = (uint8_t) __float2uint_ru(fminf(fmaxf(u0 * SKM_Q, 0.f), 255.f));
+                ub[(i0 + 8) * T + t] = (uint8_t) __float2uint_ru(fminf(fmaxf(u1 * SKM_Q, 0.f), 255.f));
             }
             if (u0 > bv[t]) {
                 bv[t] = u0;
@@ -765,57 +770,70 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
             }
         }
     }
-    // the block's two best bounds per hidden row, of its warps' best: [T][NW] fp16 value << 16 | entry
-    unsigned * const w2 = reinterpret_cast<unsigned *>(ms + SKMS_V);
-    static_assert(T * NW <= SKMS_CTR - SKMS_V && 16 * M::NTILE <= 0xffff, "the warps' best bounds");
+    // the block's BB best bounds per hidden row, of its warps' best: [T][NW] fp16 value << 16 | entry
+    unsigned * const w2 = reinterpret_cast<unsigned *>(ms + SKMS_W2);
+    static_assert(16 * SKM_TILES <= 0xffff, "a block's entries");
     __syncthreads();
+    sk_mark(1);
     if constexpr (!M::PRE) skm_fill_act<T>(); // (over the rotated rows, done with)
 #pragma unroll
     for (int t = 0; t < T; t++) {
         wargmax(bv[t], bi[t]);
-        if (lane == t) w2[t * NW + warp] = (unsigned) __half_as_ushort(__float2half_ru(bv[t])) << 16 | (unsigned) min(bi[t], 0xffff);
+        if (lane == t) w2[t * NW + warp] = (unsigned) __half_as_ushort(__float2half_rn(bv[t])) << 16 | (unsigned) bi[t];
     }
     if constexpr (!M::PRE) asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
+    uint16_t * const rw = reinterpret_cast<uint16_t *>(ms + SKMS_ROW); // [NR] their entries, 0xffff: none (a repeated one: once)
     if (warp < T) {
-        const unsigned e = lane < NW ? w2[warp * NW + lane] : 0xfc00ffffu; // (-inf, none)
-        float v = __half2float(__ushort_as_half((unsigned short) (e >> 16)));
-        int i = e & 0xffff;
-        const int own = i;
-        float v1 = v;
-        wargmax(v1, i);
-        if (own == i) v = -INFINITY;
-        int j = own;
-        wargmax(v, j);
-        const bool on = warp < tl;
-        if (lane == 0) mi[SKMS_ROW + 2 * warp] = on && i < 16 * nkt ? i : -1;
-        if (lane == 0) mi[SKMS_ROW + 2 * warp + 1] = on && v > -INFINITY && j < 16 * nkt ? j : -1;
+        const unsigned e = lane < NW ? w2[warp * NW + lane] : 0u;
+        int rank = 0;
+#pragma unroll 1
+        for (int k = 0; k < NW; k++) {
+            const unsigned o = w2[warp * NW + k]; // (positive fp16 values order as integers; the entry breaks ties)
+            rank += o > e;
+        }
+        if (lane < NW && rank < M::BB) rw[warp * M::BB + rank] = warp < tl ? (uint16_t) e : 0xffff;
     }
     __syncthreads();
-    if (warp < tl) {
-        int id[2];
+    float * const vt = reinterpret_cast<float *>(sm + M::SC); // [NR][8] their values, less than any where there is none
+    int * const kt = mi + SKMS_W2;                            // [NR] their tie keys
+    if (warp < M::NR / 2) {
+        int id[2], en[2];
 #pragma unroll
         for (int k = 0; k < 2; k++) {
-            const int i = mi[SKMS_ROW + 2 * warp + k];
-            id[k] = i < 0 ? -1 : __ldg(cW.sk_ids + 16 * ((int) blockIdx.x + (i >> 4) * G) + (i & 15));
+            en[k] = rw[2 * warp + k];
+            for (int o = 0; o < 2 * warp + k; o++)
+                if (rw[o] == en[k]) en[k] = 0xffff;
+            id[k] = en[k] == 0xffff ? -1 : __ldg(cW.sk_ids + 16 * ((int) blockIdx.x + (en[k] >> 4) * G) + (en[k] & 15));
         }
         const int sc[2] = {max(id[0], 0), max(id[1], 0)};
         float a[2][T];
         skm_score<T>(sc, a, pen, pres, freq);
-        sk_wait(SKW_BEST, warp == tl - 1 && blockIdx.x % 16 == 11);
+        // (the entry list is read by every warp until the barrier below)
 #pragma unroll
         for (int t = 0; t < T; t++) {
-            if (lane == 2 * t) ms[SKMS_V + (warp * 2 + 0) * 8 + t] = a[0][t];
-            if (lane == 2 * t + 1) ms[SKMS_V + (warp * 2 + 1) * 8 + t] = a[1][t];
-            if (t == warp && lane < 2)
-                cB.blk_best[((size_t) blockIdx.x * MAXT + warp) * 2 + lane] =
-                    lane == 0 ? make_float2(id[0] < 0 ? -INFINITY : a[0][t], __int_as_float(skm_key(id[0], smp)))
-                              : make_float2(id[1] < 0 ? -INFINITY : a[1][t], __int_as_float(skm_key(id[1], smp)));
+            if (lane == 2 * t) vt[(2 * warp) * 8 + t] = id[0] < 0 ? -INFINITY : a[0][t];
+            if (lane == 2 * t + 1) vt[(2 * warp + 1) * 8 + t] = id[1] < 0 ? -INFINITY : a[1][t];
         }
-        if (lane < 2 && mi[SKMS_ROW + 2 * warp + lane] >= 0) { // scored: off the bounds
-            const int i = mi[SKMS_ROW + 2 * warp + lane];
-            for (int t = 0; t < T; t++) ub[i * T + t] = __float2half_rn(-INFINITY);
+        if (lane < 2) kt[2 * warp + lane] = id[lane] < 0 ? 1 << 30 : skm_key(id[lane], smp);
+        if (lane < 2 && en[lane] != 0xffff) // scored: off the bounds
+#pragma unroll 1
+            for (int t = 0; t < T; t++) ub[en[lane] * T + t] = 0;
+    }
+    __syncthreads();
+    // per hidden row the values sorted, the SKM_PB best to the last block (the others wait for the threshold: sk_head_round)
+    float2 * const ls = reinterpret_cast<float2 *>(sm + M::LS);
+    if (warp < tl) {
+        float v = lane < M::NR ? vt[lane * 8 + warp] : -INFINITY;
+        int k = lane < M::NR ? kt[lane] : 1 << 30;
+        if (!(v > -INFINITY)) { // (NaN: as no value)
+            v = -INFINITY;
+            k = 1 << 30;
         }
+        skm_sort(v, k);
+        ls[warp * 32 + lane] = make_float2(v, __int_as_float(k));
+        sk_wait(SKW_BEST, warp == tl - 1 && blockIdx.x % 16 == 11);
+        if (lane < SKM_PB) cB.blk_best[((size_t) blockIdx.x * MAXT + warp) * SKM_PB + lane] = make_float2(v, __int_as_float(k));
     }
     __syncthreads();
     if (tid == 0) {
@@ -824,39 +842,40 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
         mi[SKMS_CTR] = old == gridDim.x - 1;
     }
     __syncthreads();
+    sk_mark(2);
     if (!mi[SKMS_CTR]) return;
-    // the last block: per hidden row the best known 32 and the threshold (its scratch: the activations' place, filled again below)
-    float * const sl = reinterpret_cast<float *>(sm); // [T][64] floats
+    // the last block: per hidden row the best known 32 and the threshold
+    float * const sl = reinterpret_cast<float *>(ls + T * 32); // [T][64] scratch
     if (warp < tl) {
-        const int t = warp;
+        const int t = warp, n = SKM_PB * G;
         float v = -INFINITY;
         int k = 1 << 30;
-#pragma unroll 1
-        for (int i0 = 0; i0 < 2 * G; i0 += 32) {
-            const int i = i0 + lane;
-            const float2 e = i < 2 * G ? __ldcg(cB.blk_best + ((size_t) (i >> 1) * MAXT + t) * 2 + (i & 1)) : make_float2(-INFINITY, __int_as_float(1 << 30));
-            float ev = e.x;
-            int ek = ev > -INFINITY ? __float_as_int(e.y) : 1 << 30; // (NaN: as no value)
-            if (!(ev > -INFINITY)) ev = -INFINITY;
+        constexpr int NL = (SKM_PB * MK_MAX_GRID + 31) / 32;
+        float2 e[NL];
+#pragma unroll
+        for (int j = 0; j < NL; j++) {
+            const int i = 32 * j + lane, b = i / SKM_PB;
+            e[j] = i < n ? __ldcg(cB.blk_best + ((size_t) b * MAXT + t) * SKM_PB + i - b * SKM_PB) : make_float2(-INFINITY, __int_as_float(1 << 30));
+        }
+#pragma unroll
+        for (int j = 0; j < NL; j++) {
+            if (32 * j >= n) break;
+            float ev = e[j].x;
+            int ek = __float_as_int(e[j].y);
             skm_sort(ev, ek);
-            if (i0 == 0) {
-                v = ev;
-                k = ek;
-            } else {
-                skm_merge(v, k, ev, ek);
-            }
+            skm_merge(v, k, ev, ek);
         }
         skm_lb(t)[lane] = make_float2(v, __int_as_float(k));
         float * const vl = sl + t * 64;
         vl[lane] = v;
         __syncwarp();
         if (lane == 0) {
-            const bool fin = fabsf(v) < INFINITY;
             SkHdr * const h = skm_hdr();
+            const float th = !(fabsf(v) < INFINITY) ? -INFINITY : smp ? skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p) : v;
             sk_wait(SKW_TH, t == tl - 1);
-            h->th[t] = !fin ? INFINITY : smp ? skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p) : v;
+            h->th[t] = th;
             h->prev[t] = INFINITY;
-            mi[SKMS_OK + t] = fin;
+            mi[SKMS_OK + t] = th >= SKM_LOW;
         }
     }
     __syncthreads();
@@ -867,11 +886,8 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
         skm_hdr()->again = 0;
         *cB.cnt = 0;
     }
-    if constexpr (!M::PRE) {
-        skm_fill_act<T>();
-        asm volatile("cp.async.wait_all;" ::: "memory");
-    }
     __syncthreads();
+    sk_mark(3);
 }
 // (lm_head's full pass has ended a launch the sketch began: the hand-over words as a settled round leaves them; one thread)
 __device__ __forceinline__ void skm_reset(int tl) {
@@ -892,28 +908,28 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, G = gridDim.x;
     float * const ms = reinterpret_cast<float *>(sm + M::MS);
     int * const mi = reinterpret_cast<int *>(ms);
-    const __half * const ub = reinterpret_cast<const __half *>(sm + M::UB);
+    const uint8_t * const ub = sm + M::UB;
+    float2 * const ls = reinterpret_cast<float2 *>(sm + M::LS);
     const int nt = (cW.sk_n + 15) / 16, nkt = (nt - (int) blockIdx.x + G - 1) / G;
-    if (tid < T) ms[SKMS_TH + tid] = tid < tl ? __ldcg(&skm_hdr()->th[tid]) : INFINITY;
-    else if (tid < 2 * T) ms[SKMS_PV + tid - T] = tid - T < tl ? __ldcg(&skm_hdr()->prev[tid - T]) : INFINITY;
+    if (tid < T) {
+        const float th = tid < tl ? __ldcg(&skm_hdr()->th[tid]) : INFINITY;
+        ms[SKMS_TH + tid] = th;
+        mi[SKMS_TQ + tid] = th < INFINITY ? (int) floorf(fminf(th * SKM_Q, 255.f)) : 256;
+    } else if (tid < 2 * T) {
+        ms[SKMS_PV + tid - T] = tid - T < tl ? __ldcg(&skm_hdr()->prev[tid - T]) : INFINITY;
+    }
     if (tid == 32) mi[SKMS_CTR] = 0;
     __syncthreads();
-    const auto put = [&](int t, float v, int id) { // (one lane)
+    const auto put = [&](int t, float v, int key) { // (one lane)
         sk_wait(SKW_PUT, blockIdx.x % 16 == 13);
         const unsigned i = atomicAdd(&skm_hdr()->cnt[t], 1u);
-        if (i < (unsigned) SKM_CAP) skm_ap(t)[i] = make_float2(v, __int_as_float(skm_key(id, smp)));
+        if (i < (unsigned) SKM_CAP) skm_ap(t)[i] = make_float2(v, __int_as_float(key));
     };
     const auto id_of = [&](int i) { return __ldg(cW.sk_ids + 16 * ((int) blockIdx.x + (i >> 4) * G) + (i & 15)); };
-    // the rows sk_head_open scored: their values for the hidden rows they were not picked for
-    if (tid < 2 * T) {
-        const int i = mi[SKMS_ROW + tid];
-        bool first = i >= 0;
-        for (int o = 0; o < tid; o++) first = first && mi[SKMS_ROW + o] != i;
-        if (first)
-            for (int t = 0; t < tl; t++) {
-                const float v = ms[SKMS_V + tid * 8 + t];
-                if (v >= ms[SKMS_TH + t] && v < ms[SKMS_PV + t] && mi[SKMS_ROW + 2 * t] != i && mi[SKMS_ROW + 2 * t + 1] != i) put(t, v, id_of(i));
-            }
+    // the values sk_head_open has: those it did not publish
+    if (warp < tl && lane >= SKM_PB) {
+        const float2 e = ls[warp * 32 + lane];
+        if (e.x >= ms[SKMS_TH + warp] && e.x < ms[SKMS_PV + warp]) put(warp, e.x, __float_as_int(e.y));
     }
     int pend = -1;
     const auto score = [&](int i, int j) { // (j < 0: one row)
@@ -926,8 +942,8 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
 #pragma unroll
         for (int t = 0; t < T; t++) {
             const float th = ms[SKMS_TH + t], pv = ms[SKMS_PV + t];
-            if (a[0][t] >= th && a[0][t] < pv && lane == 0) put(t, a[0][t], id[0]);
-            if (j >= 0 && a[1][t] >= th && a[1][t] < pv && lane == 0) put(t, a[1][t], id[1]);
+            if (a[0][t] >= th && a[0][t] < pv && lane == 0) put(t, a[0][t], skm_key(id[0], smp));
+            if (j >= 0 && a[1][t] >= th && a[1][t] < pv && lane == 0) put(t, a[1][t], skm_key(id[1], smp));
         }
     };
     for (;;) {
@@ -940,7 +956,7 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
 #pragma unroll
         for (int t = 0; t < (T + 1) / 2; t++) {
             const int tt = 2 * t + (lane & 1);
-            if (tt < T) hit = hit || __half2float(ub[(16 * k + (lane >> 1)) * T + tt]) >= ms[SKMS_TH + tt];
+            if (tt < T) hit = hit || (int) ub[(16 * k + (lane >> 1)) * T + tt] >= mi[SKMS_TQ + tt];
         }
         unsigned w = __ballot_sync(0xffffffffu, hit);
         w = (w | (w >> 1)) & 0x55555555u;
@@ -957,17 +973,20 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
     }
     if (pend >= 0) score(pend, -1);
     __syncthreads();
+    sk_mark(4);
     if (tid == 0) {
         unsigned old;
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(cB.cnt) : "memory");
         mi[SKMS_CTR] = old == gridDim.x - 1;
     }
     __syncthreads();
+    sk_mark(5);
     if (!mi[SKMS_CTR]) return 0;
 #if MK_PROFILE
     sub_stamp(0);
 #endif
-    float2 * const sl = reinterpret_cast<float2 *>(sm); // [T][32] the merged lists, then [T][64] floats of scratch
+    // (another round reads the block's own list again: the merged ones go behind it)
+    float2 * const sl = ls + T * 32; // [T][32], and scratch: float [T][64] behind them
     if (warp < tl) {
         const int t = warp;
         const int n = (int) __ldcg(&skm_hdr()->cnt[t]);
@@ -1012,13 +1031,6 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
             h->again = 1;
             h->full = full;
             *cB.cnt = 0;
-        }
-        if constexpr (!M::PRE) { // (the lists lay over the activations)
-            __syncthreads();
-            skm_fill_act<T>();
-            asm volatile("cp.async.wait_all;" ::: "memory");
-        } else { // (the rotated rows' place: free)
-            static_assert(T * 32 * 8 + T * 64 * 4 <= M::PL, "the lists end below the activations");
         }
         __syncthreads();
         return 2;
