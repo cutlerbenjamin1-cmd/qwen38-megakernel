@@ -559,15 +559,15 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   for clients' short requests (titles).
   While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
   (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
-  while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`: tokens per call). When
+  while a long prompt is read; with no slot decoding, a prompt is fed 4,096 tokens per call (`MK_PF_SOLO`; one slot: whole). When
   several wait, the one with the fewest tokens left goes first (a short request does not wait for a long prompt's whole
   feed), unless one was passed over for as many tokens as it has left: that one goes on to its end, so no prompt waits
   longer than its own feed takes. The order changes no output (each slot's rows do not depend on what runs beside it).
   A stop string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of the next cycle; a
   client that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed stops it at the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot
   decoding), the engine's next 1,024-token chunk inside the call (`mk_cancel`). The slot keeps what was fed, so the same
-  prompt sent again goes on from there. A prompt fed whole holds the scheduler until it is read: requests that arrive
-  meanwhile wait for it.
+  prompt sent again goes on from there. A request that arrives while a long prompt is read alone waits for the call in
+  progress, about 2 s, not for the prompt's end.
 - **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
   (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
   The single-conversation cache features are off: side requests, parked and saved conversations, pinned checkpoints and the
