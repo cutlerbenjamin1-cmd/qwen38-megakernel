@@ -238,12 +238,14 @@ __global__ void __launch_bounds__(BT) kd_build(const Mat m, const int * ids, int
         for (int b = SD_NB; b < SD_GN; b++) reinterpret_cast<unsigned *>(to + SD_NB * 512)[tid * SD_GN + b] = 0u;
 }
 
-// The main head's sketch, one tile per block, 512 threads. rot: SK_ROT rows of 256 per 256-block (mk_shared.cuh); r64: the rotations unrounded, [SK_NB][output]
-// [input], inputs in unit order; ur: the directions turned, [SK_NB][SK_J][256]; gmax: the largest factor of the table.
+// The main head's sketch, one tile per block, 512 threads. rot: SK_ROT rows of 256 per 256-block (mk_shared.cuh); r64, r32: the
+// rotations unrounded and as fp32, [SK_NB][output][input], inputs in unit order; ur: the directions turned, [SK_NB][SK_J][256]; gmax:
+// the largest factor of the table.
 // A row's signs are those of its exact turned values: a value too close to 0 for the fp32 sum is taken again in fp64 (the bound's
 // proof needs signs that depend on the rotation only through the turned row).
 constexpr int BSM = 16 * 256 * 4 * 2 + 16 * (2 * SK_J + SK_NB * 2 + 4) * 4;
-__global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __half * rot, const double * r64, const float4 * r32, const float * ur, uint8_t * out, float * gmax) {
+__global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __half * rot, const double * r64, const float4 * r32, const float * ur, uint8_t * out,
+                                              float * gmax) {
     extern __shared__ __align__(16) float sm[];
     float * const W = sm, * const Y = sm + 16 * 256;              // [16][256] a 256-block's rows, before and after the rotation
     float * const cf = Y + 16 * 256, * const kp = cf + 16 * SK_J; // [16][SK_J] parts along the directions; the estimate's own parts
@@ -518,9 +520,9 @@ float sk_build(const void * head, const float * mean, void * rot, uint8_t * out)
         if (e == cudaSuccess) e = cudaFuncSetAttribute(k_build, cudaFuncAttributeMaxDynamicSharedMemorySize, BSM);
         if (e != cudaSuccess) return e;
         for (int t0 = 0; t0 < SK_NT; t0 += 4096) // (short launches: the display driver shares the card on Windows)
-            k_build<<<std::min(4096, SK_NT - t0), BT, BSM>>>(*static_cast<const Mat *>(head), t0, static_cast<const __half *>(rot), reinterpret_cast<const double *>(tmp),
-                                                             reinterpret_cast<const float4 *>(tmp + n1), reinterpret_cast<const float *>(tmp + n1 + n2), out,
-                                                             reinterpret_cast<float *>(tmp + n1 + n2 + n3));
+            k_build<<<std::min(4096, SK_NT - t0), BT, BSM>>>(*static_cast<const Mat *>(head), t0, static_cast<const __half *>(rot),
+                                                             reinterpret_cast<const double *>(tmp), reinterpret_cast<const float4 *>(tmp + n1),
+                                                             reinterpret_cast<const float *>(tmp + n1 + n2), out, reinterpret_cast<float *>(tmp + n1 + n2 + n3));
         e = cudaGetLastError();
         return e == cudaSuccess ? cudaMemcpy(&g, tmp + n1 + n2 + n3, 4, cudaMemcpyDeviceToHost) : e;
     };

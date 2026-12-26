@@ -264,15 +264,19 @@ void MKEngine::Impl::sk_make() {
     auto _ = lc.scope("output sketch");
     const auto t0 = lclk::now();
     const std::vector<float> mean = sk_mean(&hw.head);
-    if (hw.sd) sd_build(&hw.head, std::vector<int>(dv_ids.begin(), dv_ids.begin() + sk_rows), mean.data(), const_cast<uint8_t *>(hw.sd_rot), const_cast<uint8_t *>(hw.sd));
+    if (hw.sd)
+        sd_build(&hw.head, std::vector<int>(dv_ids.begin(), dv_ids.begin() + sk_rows), mean.data(), const_cast<uint8_t *>(hw.sd_rot),
+                 const_cast<uint8_t *>(hw.sd));
     const double t1 = lsec(t0);
     if (hw.sk) {
         hw.sk_gmax = sk_build(&hw.head, mean.data(), const_cast<__half *>(hw.sk_rot), const_cast<uint8_t *>(hw.sk));
         CK(mkl::set_cW(&hw.sk_gmax, sizeof(float), offsetof(ModelW, sk_gmax)));
     }
-    if (mk_verbose())
-        fprintf(stderr, "[mk] output layer: a 1-bit sketch of %d draft rows (%.1f MiB, %.2f s)%s\n", sk_rows, (double) ((sk_rows + 15) / 16) * SD_TILE / 1048576.0, t1,
-                hw.sk ? (", one of every row (" + std::to_string((int) ((size_t) SK_NT * SK_TILE >> 20)) + " MiB, " + std::to_string((int) (1000.0 * (lsec(t0) - t1))) + " ms)").c_str() : "");
+    if (hw.sd && mk_verbose())
+        fprintf(stderr, "[mk] output layer: a 1-bit sketch of the draft vocabulary's %d rows (%.1f MiB) in %.2f s\n", sk_rows,
+                (double) ((sk_rows + 15) / 16) * SD_TILE / 1048576.0, t1);
+    if (hw.sk && mk_verbose())
+        fprintf(stderr, "[mk] output layer: a 1-bit sketch of every row (%.1f MiB) in %.2f s\n", (double) SK_NT * SK_TILE / 1048576.0, lsec(t0) - t1);
 }
 
 void MKEngine::Impl::sk_report() {

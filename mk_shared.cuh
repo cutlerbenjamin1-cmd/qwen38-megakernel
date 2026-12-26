@@ -581,7 +581,8 @@ constexpr int SK_GRAM = SK_NB * SK_ROT * 256, SK_ROTN = SK_GRAM + 2 * SK_NB * SK
 // block's variance, times 255 / g^2 (64 step^2 with step = SK_CLIP / (16 127), four times over for the parts along the directions);
 // SK_DET: the part of rho that is no multiple of SK_Z is at most this share of it; SK_RERR: the largest spectral norm of a rotation
 // table's rounding errors; SK_S1: the activation's parts along the directions sum to at most SK_S1 H
-constexpr float SK_CLIP = 5.f, SK_Z = 7.9f, SK_VDITH = 4.f * 255.f * 64.f * SK_CLIP * SK_CLIP / (256.f * 127.f * 127.f), SK_RERR = 5e-4f, SK_S1 = 8.f, SK_DET = 0.05f;
+constexpr float SK_CLIP = 5.f, SK_Z = 7.9f, SK_VDITH = 4.f * 255.f * 64.f * SK_CLIP * SK_CLIP / (256.f * 127.f * 127.f);
+constexpr float SK_RERR = 5e-4f, SK_S1 = 8.f, SK_DET = 0.05f;
 // a turned activation row (Bufs::skact): SK_NB x 8 bit planes of 256 values (uint2 [SK_NB][32], the MMA's B fragments), then per
 // 256-block 32 floats: the int sums of its 8 32-groups, what clipping cut off in each, the step, |h_b|^2, h_b's products with c
 // and the directions
