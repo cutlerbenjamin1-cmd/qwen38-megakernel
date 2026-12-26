@@ -1107,12 +1107,24 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // g7=0|1 (the depth > 5 gates, Impl::Policy); dstop=F, tier=F (the deep chain's, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
+// forms of the decode kernel with the same bits: tune=N (the sum of TUNE_* bits), mix8=N, mix5=N (all-q8 K / V layers past
+// position N run the low-bit layers' attention: 8-row launches, launches of up to 5 rows);
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
     int dq4 = -1; // (applied once every item is read)
     const Impl::Policy pol = Impl::policy_parse(spec, dq4);
     if (dq4 >= 0) p_->set_draft_q4(dq4);
+    p_->set_tune(pol);
     p_->pol = pol;
+}
+
+void MKEngine::Impl::set_tune(const Policy & p) {
+    if (p.tune == hw.tune && p.mix8 == hw.mix8 && p.mix5 == hw.mix5) return;
+    if (hb.att_i8 && (p.mix8 != INT_MAX || p.mix5 != INT_MAX)) // (their fp16 queries give other bits than MK_ATT_I8's)
+        throw std::runtime_error("policy mix8 / mix5: not with MK_ATT_I8");
+    hw.tune = p.tune, hw.mix8 = p.mix8, hw.mix5 = p.mix5;
+    static_assert(offsetof(ModelW, mix5) == offsetof(ModelW, tune) + 2 * sizeof(int), "one copy of the three");
+    CK(MK_BOTH(set_cW(&hw.tune, 3 * sizeof(int), offsetof(ModelW, tune))));
 }
 
 auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy {
@@ -1172,6 +1184,9 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "newest") pol.newest = pol_int(k, v, 0, 1, "0 or 1"); // (from the next prefill)
         else if (k == "feed") pol.feed = pol_int(k, v, 0, TOPK_MAX, "an integer from 0 to 32");
+        else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 63");
+        else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
+        else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else throw std::runtime_error("policy: unknown key " + k);
     }
     for (int j = 0; j < MAXD - 1; j++) {

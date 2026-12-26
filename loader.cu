@@ -1260,6 +1260,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     wrec_on = false;
     mem_mark("token_embd");
     wv_dev_done();
+    hw.tune = pol.tune, hw.mix8 = pol.mix8, hw.mix5 = pol.mix5; // (the defaults: set_policy changes them)
     CK(MK_BOTH(set_cW(&hw, sizeof(ModelW))));
     mem_mark("cW symbol (module load)");
     if (n_conv && mk_verbose())

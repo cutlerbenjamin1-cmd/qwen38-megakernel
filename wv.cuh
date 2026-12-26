@@ -479,8 +479,10 @@ __device__ __noinline__ void mark_fill_ool() { mark_fill(); }
 // q6 (q32 fills): also the per-chunk qsum table mx4 of the FM Q6_K tiles' m16n8k16 form
 // dry (the wrappers' dry passes, gsync_dry): the copies read nothing and land zeros, which the real fill overwrites;
 // the ssq loads stay (a zero sum would send the norm's division to its slow path)
+// pf: a line to prefetch to L2 once the copies are issued (wv_pf_top; nullptr: none)
 template <int T, bool X16, int US>
-__device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool min2 = false, bool q6 = false, bool dry = false) {
+__device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool min2 = false, bool q6 = false, bool dry = false,
+                                        const void * pf = nullptr) {
     using C = WvCfg<T, X16>;
     constexpr int LDU = US + 2;
     static_assert(wv_smem<US, T, X16>() <= SM_MISC, "wv activations");
@@ -514,6 +516,7 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
         cp_async16_z(xb + t * LDU + u, q.xb + (size_t) gi * 16, dry);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
+    if (pf) asm volatile("prefetch.global.L2 [%0];" ::"l"(pf)); // (pf_l2n)
     float * s_rs = misc(sm);
     if (norm) { // normed consumers always read the K = D residual stream (U_D = 160 partial sums)
         if (warp < T) {
@@ -869,6 +872,21 @@ __device__ __forceinline__ void wv_pf_unit(const Mat & m, int tile, int sb, int 
     if ((128 * lane < pb) & (off < ((size_t) tile + 1) * nsb * ub)) pf_l2n(m.w + off);
 #endif
 }
+// The normed phase tops' wv_pf_unit. TUNE_PFO: the lane's line is returned instead and wv_fill prefetches it behind the
+// activation copies, so that those (L2 hits) go ahead of the unit's DRAM misses, which still overlap the fill
+__device__ __forceinline__ const void * wv_pf_top(const Mat & m, int tile, int sb, int part = 0, int nparts = 1) {
+#if MK_L2_TUNE
+    wv_pf_unit(m, tile, sb, part, nparts);
+    return nullptr;
+#else
+    const int lane = threadIdx.x & 31, ub = c_wv_ub[m.type & 31], pb = ub / nparts;
+    const size_t nsb = (size_t) (m.K >> 8), off = ((size_t) tile * nsb + sb) * ub + part * pb + 128 * lane;
+    const void * const p = (128 * lane < pb) & (off < ((size_t) tile + 1) * nsb * ub) ? m.w + off : nullptr;
+    if (cW.tune & TUNE_PFO) return p;
+    if (p) pf_l2n(p);
+    return nullptr;
+#endif
+}
 
 // ---- phases ----------------------------------------------------------------------------------------------------------
 // Work split of a phase (bench k_wv): block b takes the tiles [ntile b / G, ntile (b + 1) / G) of the phase's tile space
@@ -974,10 +992,11 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
     const int nt_q = W.qkv.fm && W.gate.fm ? -1 : W.qkv.fm ? QKV / 16 : 0; // (dn_tile)
     const int ntile = (W.qkv.fm ? QKV / 16 : 0) + (W.gate.fm ? VD / 16 : 0);
     const int t0 = ntile * blockIdx.x / gridDim.x, t1 = ntile * (blockIdx.x + 1) / gridDim.x;
+    const void * pfl = nullptr;
     if (!dry && t0 + (NW - 1 - warp) < t1) { // (the warp's first tile, below; a dry pass prefetches nothing)
         int lt;
         const bool isq = dn_tile(t0 + (NW - 1 - warp), nt_q, lt);
-        wv_pf_unit(isq ? W.qkv : W.gate, lt, 0);
+        pfl = wv_pf_top(isq ? W.qkv : W.gate, lt, 0);
     }
     float ** const s_cvp = reinterpret_cast<float **>(misc(nullptr) + 64); // (BAT: per row, its conv-ring row or null)
     if constexpr (BAT) {
@@ -995,7 +1014,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
         }
         // (published by wv_fill's barrier)
     }
-    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.qkv.type == T_Q6K || W.gate.type == T_Q6K, dry);
+    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.qkv.type == T_Q6K || W.gate.type == T_Q6K, dry, pfl);
     if (dry) return; // (a dry pass ends here: its fill wrote only shared memory, which the real fill rewrites)
     const float * s_rs = misc(nullptr);
     float * conv = cB.conv + (size_t) dl * CONV_RING * QKV;
@@ -1184,13 +1203,14 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
     const int sk = W.k.type == T_Q8_0 ? ks : 1, sv = W.v.type == T_Q8_0 ? ks : 1;
     const int nkk = nk * sk, ni = nq + nkk + nv * sv;
     const int i0 = blockIdx.x + gridDim.x * (NW - 1 - warp), i1 = ni;
+    const void * pfl = nullptr;
     if (!dry && i0 < i1) { // (the warp's first item, below; a dry pass prefetches nothing)
         const int w = i0 < nq ? 0 : i0 < nq + nkk ? 1 : 2;
         const int j = i0 - (w == 0 ? 0 : w == 1 ? nq : nq + nkk), ns = w == 0 ? 1 : w == 1 ? sk : sv;
-        wv_pf_unit(w == 0 ? W.q : w == 1 ? W.k : W.v, j / ns, 0, j - j / ns * ns, ns);
+        pfl = wv_pf_top(w == 0 ? W.q : w == 1 ? W.k : W.v, j / ns, 0, j - j / ns * ns, ns);
     }
     const WvXS xs =
-        wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.q.type == T_Q6K || W.k.type == T_Q6K || W.v.type == T_Q6K, dry);
+        wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.q.type == T_Q6K || W.k.type == T_Q6K || W.v.type == T_Q6K, dry, pfl);
     if (dry) return; // (as dn_proj_wv's)
     const float * s_rs = misc(nullptr);
     int lo = 0;
@@ -1260,8 +1280,49 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
 
 // q16_store of chunk j from lane layout (lanes < 16: row r of each token); lane = threadIdx.x & 31, passed in (ffn_gu_wv
 // reads it after its tile calls)
+// TUNE_GLU: the (T + 1) / 2 calls' shuffle chains interleaved (as q32_store_n's), each call's operations, operands and order
+// as q16_store's
 template <int T>
 __device__ __forceinline__ void glu_store(int j, const float (&act)[T], int lane) {
+    if (cW.tune & TUNE_GLU) {
+        constexpr int N = (T + 1) / 2;
+        float v[N], am[N];
+        int qi[N], qs[N];
+#pragma unroll
+        for (int i = 0; i < N; i++) {
+            const int t = 2 * i;
+            const float other = __shfl_sync(0xffffffffu, act[t + 1 < T ? t + 1 : t], lane & 15);
+            v[i] = lane < 16 ? act[t] : other;
+            am[i] = fabsf(v[i]);
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1)
+#pragma unroll
+            for (int i = 0; i < N; i++) am[i] = fmaxf(am[i], __shfl_xor_sync(0xffffffffu, am[i], o));
+#pragma unroll
+        for (int i = 0; i < N; i++) {
+            const float d = am[i] / 127.0f;
+            qi[i] = am[i] == 0.0f ? 0 : (int) roundf(v[i] / d);
+            am[i] = d;
+            qs[i] = qi[i];
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1)
+#pragma unroll
+            for (int i = 0; i < N; i++) qs[i] += __shfl_xor_sync(0xffffffffu, qs[i], o);
+        const int b = j >> 4, p = (j >> 2) & 3, part = (j >> 1) & 1, hh = j & 1, byte = lane & 15;
+#pragma unroll
+        for (int i = 0; i < N; i++) {
+            if (lane >= 16 && 2 * i + 1 >= T) continue; // (q16_store's valid: no row 2 i + 1)
+            const int gi = (2 * i + (lane >> 4)) * cB.qa.U + 8 * b + 2 * p + hh;
+            (part ? cB.qa.xb : cB.qa.xa)[gi * 16 + byte] = (int8_t) qi[i];
+            if (byte == 0) {
+                reinterpret_cast<__half *>(cB.qa.meta + gi)[part] = __float2half_rn(am[i]);
+                reinterpret_cast<short *>(cB.qa.meta + gi)[2 + part] = (short) qs[i];
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int t = 0; t < T; t += 2) {
         const float other = __shfl_sync(0xffffffffu, act[t + 1 < T ? t + 1 : t], lane & 15);
@@ -1355,7 +1416,8 @@ __device__ __noinline__ void ffn_gu_wv(const LayerW & W, bool c1 = false, bool d
     const int t0 = dw & 0xffffu, t1 = dw >> 16;
     const bool gw = W.fg.fm, uw = W.fu.fm;
     // (its first pair; a dry pass prefetches nothing)
-    if (!dry && t0 + (NW - 1 - warp) < t1 && (gw || uw)) wv_pf_unit(gw ? W.fg : W.fu, t0 + (NW - 1 - warp), 0);
+    const void * pfl = nullptr;
+    if (!dry && t0 + (NW - 1 - warp) < t1 && (gw || uw)) pfl = wv_pf_top(gw ? W.fg : W.fu, t0 + (NW - 1 - warp), 0);
     // the loop's state in one word, j | t1 << 12 | gw << 24 | uw << 25 | c1 << 26 | dry << 27, made opaque here: W and
     // st are all that crosses the fill (its norm's division call) and the tile calls (unpacked, W.fg.fm and t1 go to
     // stack slots); dry rides in st, not as one more live value across the fill
@@ -1363,7 +1425,7 @@ __device__ __noinline__ void ffn_gu_wv(const LayerW & W, bool c1 = false, bool d
     unsigned st = (unsigned) (t0 + (NW - 1 - warp)) | (unsigned) t1 << 12 | (unsigned) gw << 24 | (unsigned) uw << 25 |
                   (unsigned) c1 << 26 | (unsigned) dry << 27;
     asm volatile("" : "+r"(st));
-    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.fg.type == T_Q6K || W.fu.type == T_Q6K, st >> 27 & 1u);
+    const WvXS xs = wv_fill<T, false, U_D>(cB.qn, 0, true, false, W.fg.type == T_Q6K || W.fu.type == T_Q6K, st >> 27 & 1u, pfl);
     if (st >> 27 & 1u) return; // (as dn_proj_wv's)
     const float * s_rs = misc(nullptr);
     for (; (int) (st & 0xfffu) < (int) (st >> 12 & 0xfffu); st += NW) {
@@ -1490,7 +1552,10 @@ __device__ __noinline__ void resid_wv(const Mat & Wm, const QBuf & in, const flo
         }
         const unsigned old = wv_arrive(cnt + (tile >> 1), lane);
         if (old == 2 * WV_S - 1) { // last arrival at this 32-row group
-            __threadfence();
+            // (TUNE_FENCE: lane 0's atom, a strong read of the count, and this acquire fence synchronize with every arrival's
+            // release; fence.sc's total order over the sc fences orders nothing here)
+            if (cW.tune & TUNE_FENCE) asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            else __threadfence();
             // (lane 0's atom -> fence is the acquire; bar.warp.sync, unlike the SHFL of the count, orders lanes 1-31's
             // partial loads after it: PTX 9.7.13.2)
             __syncwarp();
@@ -1505,6 +1570,22 @@ __device__ __noinline__ void resid_wv(const Mat & Wm, const QBuf & in, const flo
             for (int tb = 0; tb < NB * TB; tb += TB) k2_combine<TB>(x, tb, j, row, wn);
             if constexpr (TL > 0) k2_combine<TL>(x, NB * TB, j, row, wn);
             if (lane == 0) cnt[j] = 0;
+            // TUNE_FDISC: ffn_down's partial lines of the group are dead until the next resid call's tiles rewrite them, behind
+            // a grid barrier: dropped from L2 here instead of written back to DRAM under dn_proj / attn_proj. A discarded line
+            // is undefined; no path reads one before its rewrite. (Not after ssm_out / out, where the hint on the end chain
+            // costs more than the FFN phase gains; at T < 5 it gains nothing)
+            if constexpr (X16 && T >= 5) {
+                static_assert(WV_S * T <= 32, "one wvpart line per lane");
+                if (cW.tune & TUNE_FDISC) {
+                    __syncwarp(); // (every lane's partial loads above before any lane's discard)
+                    // (chunk lane % WV_S, token lane / WV_S: the line of rows 32 j .. 32 j + 31. discard takes 128-byte aligned
+                    // addresses: the allocator's base is looked at, not assumed)
+                    if (lane < WV_S * T && (reinterpret_cast<size_t>(cB.wvpart) & 127) == 0) {
+                        const float * const pl = cB.wvpart + ((size_t) (lane % WV_S) * RMAX + lane / WV_S) * D + 32 * j;
+                        asm volatile("discard.global.L2 [%0], 128;" ::"l"(pl) : "memory");
+                    }
+                }
+            }
         }
     }
 }

@@ -365,6 +365,19 @@ struct ModelW {
     const uint8_t * dq4;
     int dq4_n;
     int embd_t; // token_embd's type: T_Q4K, T_Q6K or T_Q8_0 (ggml rows, embd_rb<type>() bytes)
+    int tune;   // TUNE_* bits: forms of a phase with the same bits, switched at run time (policy tune=)
+    int mix8, mix5; // all-q8 slots at contexts past this many positions run the low-bit slots' decode attention (the same
+                    // partials): 8-row passes, launches of 5 rows or fewer (policy mix8=, mix5=; INT_MAX: never)
+};
+// ModelW::tune
+enum {
+    TUNE_KVX = 1,    // attn_core_q8_t, 3 to 5 rows: low-bit K / V tiles to bytes before the P V products, not after
+    TUNE_FDISC = 2,  // resid_wv, ffn_down at 5 rows and more: the split-K partial lines discarded once they are summed
+    TUNE_ADISC = 4,  // attn_combine: the attention's partial lines discarded once they are summed
+    TUNE_GLU = 8,    // glu_store: the tokens' shuffle chains interleaved
+    TUNE_FENCE = 16, // resid_wv's last arrival: fence.acq_rel instead of fence.sc
+    TUNE_PFO = 32,   // the normed phase tops: the first unit's prefetch after the activation copies are issued, not before
+    TUNE_ALL = 63
 };
 
 // Quantised activation vector(s) in the "unit" layout consumed by the GEMV:

@@ -98,9 +98,12 @@ struct MKEngine::Impl {
         // the draft vocabulary. newest: of a sequence with more than DV_WORDS words, those used last (0: the first); feed: in a
         // sampled reply also the best `feed` words of each verified row (0: none)
         int newest = 1, feed = 8;
+        // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5)
+        int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX;
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);
+    void set_tune(const Policy & p); // p's tune, mix8 and mix5 to the kernels, from the next launch on
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
 #if MK_SPEC_LOG
