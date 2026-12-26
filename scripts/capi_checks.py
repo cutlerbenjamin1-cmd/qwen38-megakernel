@@ -32,11 +32,11 @@ import types
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "slots_reserve_q8", "slots_reserve_F", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
-         "park_step", "keep_q8", "keep_F",
+         "park_step", "keep_q8", "keep_F", "keep_ctx",
          "slots_deep", "slots_sketch", "slots_stale", "slots_share_q8", "slots_share_D", "slots_share_F",
          "slots_edges_q8", "slots_edges_F", "slots_rows", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list", "block_rule",
-         "rows_q8", "rows_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
+         "rows_q8", "rows_F", "last_window_q8", "last_window_F", "last_fault_q8", "last_fault_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -2068,6 +2068,78 @@ def case_keep_F(L):
     return keep_buffers(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
+def case_keep_ctx(L):
+    """In the last partition of a context with window rings the last attention layer reads everything instead of its window (MK_PF_LASTW), so
+    the draft head's rows there depend on the context's length. A conversation of a context of 16,384 positions goes into one of
+    8,192 up to that partition, with the state and the reply of a fresh prompt, and is refused inside it; a slot of 8,192 positions
+    starts from the own sequence no later either"""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048", "MK_PF_LASTW": "2048"})
+    tx, llp = ctypes.c_char_p, ctypes.POINTER(ctypes.c_longlong)
+    L.mk_kv_sizes.argtypes = [vp, llp, llp, llp, llp]
+    L.mk_keep_rows.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, tx, ctypes.c_int]
+    L.mk_keep_ck.argtypes = [vp, ctypes.c_int, ctypes.c_int, tx, ctypes.c_int, ip]
+    L.mk_keep_put_rows.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, tx, ctypes.c_int]
+    L.mk_keep_put.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, tx, ctypes.c_int]
+    L.mk_slot_digest.argtypes = [vp, ctypes.c_int, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    N, EDGE, before, inside = 7900, 7680, 7616, 7840  # (8,256 rows: 13 partitions of 640, the last from 7,680 on)
+    h = new(L, 16384)
+    if not check(bool(h), "a context of 16,384", L):
+        return False
+    o = own_sequence(L, h)
+    toks = o.tok(b"<|im_start|>user\n" + reuse_text(400))[:N - 40]
+    toks += o.tok(b"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    N = len(toks)
+    arr = (ctypes.c_int * N)(*toks)
+    o.feed(toks, (before, inside))
+    longer = o.digest()
+    sizes = [ctypes.c_longlong() for _ in range(4)]
+    L.mk_kv_sizes(h, *[ctypes.byref(x) for x in sizes])
+    pt, ckb = sizes[0].value, sizes[3].value
+    rows, cks = ctypes.create_string_buffer(pt * inside), {}
+    ok = check(L.mk_keep_rows(h, 0, 0, inside, rows, len(rows)) == len(rows), f"its {N:,} tokens: {inside:,} rows copied", L)
+    for p in (before, inside):
+        buf, mtp = ctypes.create_string_buffer(ckb), ctypes.c_int(-1)
+        ok &= check(L.mk_keep_ck(h, 0, p, buf, ckb, ctypes.byref(mtp)) == ckb, f"the checkpoint at {p:,}", L)
+        cks[p] = buf, mtp.value
+    if not check(L.mk_slots_open2(h, 1, 8192, 0) == 8192, "slots_open 1 x 8192", L):
+        return False
+    at = L.mk_slot_begin2(h, 0, arr, N, 0.0, 1.0, 20, 0.0, 1, 0, 0)
+    ok &= check(at == before, f"the slot starts at {at:,}", L)
+    ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "and reads the rest", L)
+    k = L.mk_slot_digest(h, 0, None, 0)
+    d = (ctypes.c_ulonglong * max(k, 1))()
+    L.mk_slot_digest(h, 0, d, k)
+    slot, slot_reply = list(d[:max(k, 0)]), slot_ids(L, h, 0, 48)
+    L.mk_free(h)
+
+    h = new(L, 8192)
+    if not check(bool(h), "a context of 8,192", L):
+        return False
+    o = own_sequence(L, h)
+    first = o.feed(toks)
+    fresh, reply = o.digest(), o.decode(first, 48)
+    ok &= check(slot == fresh and slot_reply == reply, "the slot's state and its 48 greedy ids are those of a fresh prompt here")
+    (_, ring), (_, live) = row_digests(fresh)
+    (_, ring0), _ = row_digests(longer)
+    differ = sorted({(k[0], live + i) for k in ring for i, (a, b) in enumerate(zip(ring[k], ring0[k])) if a != b})
+    ok &= check(bool(differ) and {s for s, _ in differ} == {16} and min(p for _, p in differ) >= EDGE,
+                f"the rows of the two lengths differ in the draft head's layer alone, from {differ[0][1] if differ else 0:,} on")
+    for p, taken in ((before, True), (inside, False)):
+        o.reset()
+        put = L.mk_keep_put_rows(h, 0, inside, p, rows, len(rows)) == 0
+        got = L.mk_keep_put(h, arr, p, None, 0, cks[p][1], cks[p][0], ckb)
+        if taken:
+            ok &= check(put and got == 0, f"the conversation as of {p:,}: put back", L)
+            first = o.feed(toks[p:])
+            ok &= check(o.digest() == fresh and o.decode(first, 48) == reply, "and read on: the state and the 48 greedy ids of the fresh prompt")
+        else:
+            ok &= check(put and got < 0 and "larger context" in err(L), f"as of {p:,}: refused ({err(L)})")
+    o.reset()
+    ok &= check(o.decode(o.feed(toks), 48) == reply, "the prompt fresh again: the same ids")
+    L.mk_free(h)
+    return ok
+
+
 def case_digest_W1024(L):
     """MK_EXACT with MK_KV_WIN=1024: window rings of 1952 rows, shorter than the default prefill chunk (2048), which the
     engine then caps at 1920. Resumes at checkpoints inside a chunk (1024: its window starts at 0; 3072), each bitwise
@@ -2826,6 +2898,151 @@ def case_rows_q8(L):
 
 def case_rows_F(L):
     return decoded_rows(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def last_window(L, env):
+    """MK_PF_LASTW: on prompt rows the last attention layer reads a window whose start depends on the row's position alone. A
+    prompt read on from a checkpoint around the window's length and around the first row that leaves positions out, and one read
+    in a slot in pieces, give the rows, the state and the seeded reply of the prompt read in one go; against no window only the
+    draft head's rows and its input (the h ring) differ, from that first row on, and the greedy ids are the same"""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", **env})
+    os.environ.pop("MK_PF_LASTW", None)
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_slot_digest.argtypes = [vp, ctypes.c_int, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    h = new(L, 32768)
+    if not check(bool(h), "engine", L):
+        return False
+    o = own_sequence(L, h)
+    W, G = 16384, 3232 if env else 4096  # (the ring's rows with a window of 2,048; a key segment without one)
+    toks = o.tok(b"<|im_start|>user\n" + reuse_text(900))[:W + 2 * G + 700] + o.tok(
+        b"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    N, cuts = len(toks), [W - 32, W, W + 32, W + G - 32, W + G, W + G + 32, W + 2 * G]
+    ok = check(N > W + 2 * G + 600, f"a prompt of {N:,} tokens; rows from {W + G:,} on leave positions out")
+
+    def read(seed, cks=()):
+        o.reset()
+        L.mk_set_sampling(h, 0.8 if seed else 0.0, 0.95, 20, 0.0, seed)
+        first = o.feed(toks, cks)
+        return o.digest(), o.decode(first, 64)
+    fresh, sampled = read(11, cuts)
+    have = o.cks()
+    ok &= check(set(cuts) <= set(have), f"checkpoints at {cuts}")
+    for c in reversed(cuts):  # (a rewind drops the later ones)
+        if not check(L.mk_rewind_to(h, c) == 0, f"back to {c:,}", L):
+            return False
+        first = o.feed(toks[c:])
+        d = o.digest()
+        diff = sum(x != y for x, y in zip(d, fresh)) + abs(len(d) - len(fresh))
+        ok &= check(diff == 0 and o.decode(first, 64) == sampled, f"read on from {c:,}: {diff} of {len(fresh):,} state words differ, the seeded reply is the same")
+    fresh0, greedy = read(0)
+
+    def where(d, d0):
+        """the state words that differ, and the rows they belong to: (layer slot, position)"""
+        n = sum(x != y for x, y in zip(d, d0)) + abs(len(d) - len(d0))
+        if n and len(d) == len(d0):
+            end, first, slots, heads = d[1], d[4], d[5], d[6]
+            rows_, held = 2 * slots * heads * end, 2 * slots * heads * (end - first)
+            at = [i - 8 for i, (a, b) in enumerate(zip(d, d0)) if a != b]
+            cache = sorted({(i // end // (2 * heads), i % end) for i in at if 0 <= i < rows_})
+            ring = sorted({((i - rows_) // (end - first) // (2 * heads), first + (i - rows_) % (end - first)) for i in at if rows_ <= i < rows_ + held})
+            note(f"rows that differ (layer slot, position): cache {cache[:8]}, ring {ring[:8]} (it holds {first} .. {end - 1}, windows read from "
+                 f"{row_digests(d)[1][1]} on at most); state words that differ: {sum(i >= rows_ + held for i in at)}")
+        return n
+    n = where(fresh0, fresh)
+    note(f"greedy against sampled, the prompt read whole: {n} state words differ")
+    os.environ["MK_PF_LASTW"] = "0"
+    whole, greedy0 = read(0)
+    del os.environ["MK_PF_LASTW"]
+    ok &= check(greedy == greedy0, "the same 64 greedy ids without the window")
+    (rows, rings), _ = row_digests(fresh0)
+    (rows0, rings0), _ = row_digests(whole)
+    main_ = sum(a != b for m, m0 in ((rows, rows0), (rings, rings0)) for k in m if k[0] < 16 for a, b in zip(m[k], m0[k]))
+    ok &= check(main_ == 0, f"the main model's rows are the same without it ({main_} differ)")
+    first = min(next((i for i, (a, b) in enumerate(zip(rows[k], rows0[k])) if a != b), N) for k in rows if k[0] == 16)
+    ok &= check(W + G <= first <= W + G + 1, f"the draft head's rows differ from {first:,} on")
+    if not check(L.mk_slots_open2(h, 1, 32768, 0) > 0, "slots_open 1 x 32768", L):
+        return False
+    ok &= check(L.mk_slot_begin2(h, 0, (ctypes.c_int * N)(*toks), N, 0.0, 1.0, 20, 0.0, 1, 0, 0) == 0, "a slot reads the prompt")
+    while (left := L.mk_slot_prefill(h, 0, 4096)) > 0:
+        pass
+    k = L.mk_slot_digest(h, 0, None, 0) if left == 0 else 0
+    d = (ctypes.c_ulonglong * max(k, 1))()
+    L.mk_slot_digest(h, 0, d, k)
+    diff = where(d, fresh0)
+    ok &= check(diff == 0 and slot_ids(L, h, 0, 64) == greedy, f"in pieces of 4,096: {diff} state words differ, the same greedy ids", L)
+    L.mk_free(h)
+    return ok
+
+
+def case_last_window_q8(L):
+    return last_window(L, {})
+
+
+def case_last_window_F(L):
+    return last_window(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def last_fault(L, env):
+    """MK_FAULT=last: a prefill fails while the kernels' view of the last attention layer is moved. The next prompt then has the rows,
+    the state and the reply that a fresh engine gives, also behind a trip through the host's memory (which copies from where the rows
+    belong), and so has a slot that decodes beside another one"""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "4", **env})
+    ctx = 24576
+
+    def engine(fault):
+        os.environ.pop("MK_FAULT", None)
+        if fault:
+            os.environ["MK_FAULT"] = "last:1"
+        h = new(L, ctx)
+        os.environ.pop("MK_FAULT", None)
+        return h
+    h = engine(False)
+    if not check(bool(h), "a fresh engine", L):
+        return False
+    o = own_sequence(L, h)
+    end = o.tok(b"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    toks = o.tok(b"<|im_start|>user\n" + reuse_text(900))[:16384 + (3232 if env else 4096) + 900] + end
+    short, N = o.tok(b"<|im_start|>user\n" + reuse_text(20)) + end, len(toks)
+    first = o.feed(toks)
+    ref, want = o.digest(), o.decode(first, 48)
+    L.mk_free(h)
+
+    h = engine(True)
+    if not check(bool(h), "an engine whose prefill will fail", L):
+        return False
+    o = own_sequence(L, h)
+    ok = check(L.mk_prefill(h, (ctypes.c_int * N)(*toks), N) < 0 and "cudaMemcpy" in err(L), f"a prompt of {N:,} tokens fails ({err(L)[:60]})")
+    L.mk_reset(h)
+    first = o.feed(toks)
+    ok &= check(o.digest() == ref, f"the same prompt again: {len(ref):,} state words as in a fresh engine")
+    ok &= check(o.around(lambda: (o.reset(), o.decode(o.feed(short), 8))), "parked, another conversation, back", L)
+    ok &= check(o.decode(first, 48) == want, "the same 48 ids")
+    L.mk_free(h)
+
+    h = engine(True)
+    if not check(bool(h) and L.mk_slots_open2(h, 2, ctx, 0) > 0, "slots_open 2 x 24576, a prefill will fail", L):
+        return False
+    a, b = (ctypes.c_int * N)(*toks), (ctypes.c_int * len(short))(*short)
+    ok &= check(not begin(L, h, 0, a, N) and "cudaMemcpy" in err(L), "slot 0's prompt fails")
+    ok &= check(begin(L, h, 0, a, N) and begin(L, h, 1, b, len(short)), "slot 0 begins it again, slot 1 another one", L)
+    k = L.mk_slot_digest(h, 0, None, 0)
+    d = (ctypes.c_ulonglong * max(k, 1))()
+    L.mk_slot_digest(h, 0, d, k)
+    ok &= check(list(d[:k]) == ref, "slot 0 has the state of the fresh engine")
+    ok &= check(slot_steps(L, h, [0, 1], 30), "30 steps of both", L)
+    out = (ctypes.c_int * ctx)()
+    n = L.mk_slot_sequence(h, 0, out, ctx)
+    ok &= check(n - N >= 30 and out[N:min(n, N + 48)] == want[:n - N], f"slot 0 beside slot 1: the same {min(n - N, 48)} ids")
+    L.mk_free(h)
+    return ok
+
+
+def case_last_fault_q8(L):
+    return last_fault(L, {})
+
+
+def case_last_fault_F(L):
+    return last_fault(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
 def declare(L):

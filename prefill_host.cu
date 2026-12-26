@@ -236,6 +236,7 @@ void MKEngine::Impl::pf_switches() {
     pf_slots = mkenv::env_ll("MK_PF_SLOTS", 1, 0, 1) != 0;
     pf_part_lvl = (int) mkenv::env_ll("MK_PF_PARTS", 2, 0, 2);
     pf_apart = pf_head && mkenv::env_ll("MK_PF_HEAD", 1, 0, 2) == 0;
+    pf_lastw = last_window();
 }
 
 auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap, bool late) -> ExPlan {
@@ -357,6 +358,72 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
         mkl::pk_attn2<false>(grid, T, n, slot, nfull, S, hp.y1, r0);
     }
     if (N > nfull) mkl::pk_attn2_comb(dim3(N - nfull, 6 * A2_Q / 8), T, nfull, S, hp.y1); // (a row per warp)
+}
+
+auto MKEngine::Impl::last_piece(int n, int a, int T, int slot) const -> LastPiece {
+    const bool ring = hb.kvrp[0][slot] || hb.kvrp[1][slot];
+    const int p = n + a, G = ring ? hb.kvrc : ex_segt * A2_K, st = p < pf_lastw ? 0 : (p - pf_lastw) / G * G;
+    const int b = std::min(T, pf_lastw + st + G - n);
+    if (!ring) return {b, st};
+    // (a launch's rows share the ring / main split of their partition, which is counted from st too)
+    const int e = (p - st) / ATT_BUCKET + 1, wb = (hb.kvwin + ATT_BUCKET - 1) / ATT_BUCKET;
+    // Counted from st the window can start up to a partition later than counted from 0, and the main buffers end where the
+    // latest window counted from 0 starts (kv_main_rows): there a row reads everything
+    if (st + (e - 1 - wb) * ATT_BUCKET > hb.kvn) return {pf_piece(n, a, T), 0};
+    return {std::min(b, st + e * ATT_BUCKET - n), st};
+}
+
+void MKEngine::Impl::attn_last(int T, int n, int slot, const LayerW & W) {
+    const bool ring = hb.kvrp[0][slot] || hb.kvrp[1][slot];
+    struct Ptrs { int8_t * p[2][N_ATT_SLOTS]; __half * s[2][N_ATT_SLOTS]; };
+    static_assert(offsetof(Bufs, kvs) == offsetof(Bufs, kvp) + sizeof(Ptrs::p), "Bufs: kvp, kvs");
+    // the kernel counts positions from st: it sees main buffers that begin there
+    const auto view = [&](int st) {
+        Ptrs v;
+        memcpy(v.p, hb.kvp, sizeof v.p);
+        memcpy(v.s, hb.kvs, sizeof v.s);
+        for (int w = 0; w < 2; w++) {
+            v.p[w][slot] += (size_t) st * (HD * hb.kvb[w][slot] / 8);
+            v.s[w][slot] += (size_t) st * (HD / 32);
+        }
+        CK(mkl::set_cBs_async(&v, sizeof v, live_view * sizeof(Bufs) + offsetof(Bufs, kvp), cudaMemcpyHostToDevice, 0));
+    };
+    int cur = 0; // the position the device's view begins at
+    // Nothing else uploads these pointers again: left moved by an exception, every later row of this layer would be stored and read
+    // cur rows off while the host's copies (park, slots, saved conversations) go to the right place: wrong replies without an error
+    struct Back {
+        const decltype(view) & to;
+        const int & cur;
+        ~Back() {
+            for (int i = 0; cur && i < 2; i++) {
+                try {
+                    to(0);
+                    return;
+                } catch (...) {
+                    cudaGetLastError();
+                }
+            }
+            if (!cur) return;
+            fprintf(stderr, "[mk] the CUDA error repeats while the last attention layer's view is put back: exiting with code 4\n");
+            fflush(stdout);
+            fflush(stderr);
+            _exit(4);
+        }
+    } back{view, cur};
+    if (!ring) pf_time("attn_prep", [&] { mkl::pk_attn_prep(T, n, slot, W.qn, W.kn, 1, 0); }); // (the partial sums may take k / v's place)
+    for (int a = 0; a < T;) {
+        const LastPiece q = last_piece(n, a, T, slot);
+        const int rows = q.b - a;
+        if (ring) {
+            if (cur) view(0), cur = 0; // (the prep stores the rows at their positions)
+            pf_time("attn_prep", [&] { mkl::pk_attn_prep(rows, n, slot, W.qn, W.kn, 1, a); }, rows);
+        }
+        if (q.st != cur) view(cur = q.st);
+        if (cur && fault_now && fault_kind == 3) fault_inject();
+        pf_time("attn", [&] { attn(rows, n + a - q.st, slot, a); }, rows);
+        a = q.b;
+    }
+    if (cur) view(0), cur = 0;
 }
 
 int MKEngine::Impl::pf_nb(int ntok, int nrt) const {
@@ -632,10 +699,12 @@ void MKEngine::Impl::lent_parts(ByteRanges & w, int T, int n, int slot, bool lat
     const bool pcs = hb.kvrp[0][slot] || hb.kvrp[1][slot];
     const auto pt = ex_part(pcs);
     const size_t o[2] = {lent_off(pt.first), lent_off(pt.second)};
+    const bool last = pf_lastw > 0 && slot == NL / 4 - 1; // (attn_last)
     for (int a = 0, b; a < T; a = b) {
-        b = pcs ? pf_piece(n, a, T) : T;
+        const LastPiece q = last ? last_piece(n, a, T, slot) : LastPiece{pcs ? pf_piece(n, a, T) : T, 0};
+        b = q.b;
         size_t k[2];
-        ex_extent(ex_plan(b - a, n + a, ex_cap(pcs), late), b - a, k);
+        ex_extent(ex_plan(b - a, n + a - q.st, ex_cap(pcs), late), b - a, k);
         for (int i = 0; i < 2; i++) w.add(o[i], o[i] + k[i]);
     }
 }
@@ -845,7 +914,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 give_mid(live_rows, L / 4);
                 pf_late = late;
             }
-            if (fault_now && L == NL / 2) fault_inject();
+            if (fault_now && fault_kind != 3 && L == NL / 2) fault_inject();
             pf_time("norm_quant", [&] { pf_norm_quant(hp.x, W.attn_norm, T); });
             const bool fk = pf_fork && !pf_prof; // (MK_PF_PROFILE times every launch in order on stream 0)
             if (W.attn) {
@@ -877,7 +946,9 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 pf_beside = false;
                 const int sl = L / 4;
                 if (rsnap) CK(cudaStreamWaitEvent(0, rs_ev[sl], 0)); // (the rings' whole copies are done)
-                if (exact && (hb.kvrp[0][sl] || hb.kvrp[1][sl])) {
+                if (pf_lastw > 0 && L == NL - 1 && !pred && !sink) {
+                    attn_last(T, n, sl, W);
+                } else if (exact && (hb.kvrp[0][sl] || hb.kvrp[1][sl])) {
                     // MK_EXACT with a KV window ring: the chunk in pieces ending at multiples of ATT_BUCKET (as decode
                     // launches end): a piece's rows read the window of their bucket (PBufs::wsrow), which the ring
                     // (kvrc rows) still holds after the piece's own rows are stored; a whole chunk's rows would have

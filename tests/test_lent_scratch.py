@@ -26,10 +26,13 @@ TU = EXPORT + r'''
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <map>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -47,6 +50,11 @@ enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost, cudaMe
 // (attn launches pk_attn9r for a slot in the row format and, in a build with the older kernels, pk_attn9 for any other: half the
 // slots each here. A build without them refuses to load a slot in another format)
 #define KV_OLD 1
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 @CONST@
 constexpr int NLA = NL + 1, N_ATT_SLOTS = 17, ATT_BUCKET = 640, NVH = 48, H_RING = 16, CONV_RING = 16, MAXD = 8, MODE_PREFILL = 0, T_Q4K = 12, T_Q6K = 14, T_Q8_0 = 8;
 namespace pf { enum { OUT_STORE = 0, OUT_ADD = 1 }; }
@@ -79,10 +87,26 @@ struct LayerW { int attn, abh; const float *attn_norm, *post_norm, *ab, *conv, *
                 const float *qn, *kn; Mat qkv, gate, sout, q, k, v, o, fg, fu, fd; };
 struct PBufs { int cap; float *x, *xm, *rs; __half *xh, *xh2; float *y0, *y1, *y2; __half * dq; float *gb, *ab, *h; __half * qh;
                int *tok, *erow; const float * emb; int * amax; int wsrow; };
+struct Bufs { bool kvq8 = true; int kvb[2][17] = {}, kvwin = 2048, kvrc = 3232, kvn = 1 << 30;
+              bool kvrow[17] = {false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false};
+              void * kvrp[2][17] = {}; int8_t * kvp[2][17] = {}; __half * kvs[2][17] = {}; float *dstate = fake<float>(8), *h_hist = fake<float>(9); };
 static PBufs * HP = nullptr;
+static Bufs VIEW;               // (the slots' pointers as the kernels see them)
+static std::vector<int> LASTS;  // (every launch of the last layer's prep and attention: 0 / 1, the position its view begins at, n0, first row, rows)
+static int THROW = 0, VFAIL = 0; // (the THROW-th attention launch of the last layer from now on has no memory; then VFAIL uploads fail)
+static void last_op(int kind, int slot, int n0, int r0, int T) {
+    if (slot == NL / 4 - 1 && kind == 1 && THROW && !--THROW) {
+        VFAIL = -VFAIL;
+        throw std::bad_alloc();
+    }
+    if (slot == NL / 4 - 1) LASTS.insert(LASTS.end(), {kind, (int) ((VIEW.kvs[0][slot] - fake<__half>(60)) / (HD / 32)), n0, r0, T});
+}
 namespace mkenv { static int env_int(const char *, int d) { return d; } }
 namespace mkl {
 static PBufs & P() { return *HP; }
+static int set_cBs_async(const void * v, size_t n, size_t at, int, cudaStream_t) {
+    if (VFAIL > 0) throw MKCudaError(std::to_string(VFAIL--));
+    return memcpy(reinterpret_cast<char *>(&VIEW) + at, v, n), 0; }
 template <int> static void pk_embed(int T) { op(0, {}, {{P().x, (size_t) T * D * 4, X}}); }
 template <int> static void pk_embed_img(int T) { pk_embed<0>(T); }
 static void pk_norm_quant1(int T, const float * src, const float *) {
@@ -114,7 +138,8 @@ static void pk_dn_scan(int T, int t0, const float * a, float * b) { scan(T, t0, 
 static void pk_dn_out(int T, const float *) {
     op(0, {{P().y2, (size_t) T * VD * 4, Y2}, {P().y1, (size_t) T * VD * 4, Y1}}, {{P().xh, (size_t) T * VD * 2, XH}});
 }
-static void pk_attn_prep(int T, int n0, int, const float *, const float *, int do_q, int r0) {
+static void pk_attn_prep(int T, int n0, int slot, const float *, const float *, int do_q, int r0) {
+    last_op(0, slot, n0, r0, T);
     std::vector<Acc> r = {{P().y1 + (size_t) r0 * 2 * KVD, (size_t) T * 2 * KVD * 4, Y1}}, w;
     if (do_q) r.push_back({P().y0 + (size_t) r0 * QG, (size_t) T * QG * 4, Y0}), w.push_back({P().qh + (size_t) r0 * NH * HD, (size_t) T * NH * HD * 2, QH});
     else w.push_back({fake<char>(40) + n0 + r0, (size_t) T, MTP_KV}); // (a byte per position)
@@ -122,7 +147,8 @@ static void pk_attn_prep(int T, int n0, int, const float *, const float *, int d
 }
 static size_t part_b(int ns, int S) { return (size_t) std::max(0, ns) * S * A2_PART * 4; }
 template <bool, bool, int = 0, int = 0>
-static void pk_attn9(int, int T, int, int, int nfull, int S, float * p1, int r0, int, int, float * p2, int nA) {
+static void pk_attn9(int, int T, int n0, int slot, int nfull, int S, float * p1, int r0, int, int, float * p2, int nA) {
+    last_op(1, slot, n0, r0, T);
     const int ns = (T + A2_Q - 1) / A2_Q * NKV - nfull;
     op(0, {{P().qh + (size_t) r0 * NH * HD, (size_t) T * NH * HD * 2, QH}},
        {{P().y2 + (size_t) r0 * VD, (size_t) T * VD * 4, Y2}, {p1, part_b(std::min(ns, nA), S), PART}, {p2, part_b(ns - nA, S), PART2}});
@@ -150,7 +176,11 @@ struct MKEngine {
     using LogitSink = std::function<void(int, int, const float *)>;
     struct Impl {
         struct { Mat head, eh; const float * onorm; LayerW L[NLA]; int embd_t = T_Q6K; } hw{};
-        struct { bool kvq8 = true; int kvb[2][17] = {}, kvrc = 0; bool kvrow[17] = {false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false}; void * kvrp[2][17] = {}; float *dstate = fake<float>(8), *h_hist = fake<float>(9); } hb;
+        Bufs hb;
+        int pf_lastw = 0, live_view = 0;
+@LASTP@
+        LastPiece last_piece(int n, int a, int T, int slot) const;
+        void attn_last(int T, int n, int slot, const LayerW & W);
         PBufs hp{}, hp_other{};
         int pf_head = 1, a2_slots = 82, attn_s8 = 1, pfx_bits = 0, kv_top = 0, pf_stop = 0, pf_rows = 0, wd_T = 0, wd_mode = 0, live = -1;
         bool pf_own = false, pf_apart = false, exact = true, poison = false, pf_sync = false, pf_gaps = false, pf_fork = true, pf_prof = false, k8_ab = false, pf_beside = false,
@@ -242,6 +272,7 @@ struct MKEngine {
         void ring_snap_begin(int, const int *) {}
         void ring_snap_rows(int, int, int, const int *, const int *) {}
         void rope_cover(int, int) {}
+        int fault_kind = 1;
         void fault_inject() { throw std::runtime_error("fault"); }
         double wd_long() const { return 0; }
         void wait_device(const char *, double) {}
@@ -284,7 +315,21 @@ EXPORT void mkt_new(int cap, int rings, int fork, int pfx, int k8, int mtp, int 
     for (int ** p : {&I->hp.tok, &I->hp.erow, &I->hp.amax}) *p = fake<int>(40);
     I->hp.rs = fake<float>(41);
     I->stg_n = (int) std::min<size_t>(MKEngine::Impl::STG_MAX, (size_t) cap * D / MKEngine::Impl::STG_F);
+    for (int s = 0; s < 17; s++) I->hb.kvp[0][s] = I->hb.kvp[1][s] = fake<int8_t>(50), I->hb.kvs[0][s] = I->hb.kvs[1][s] = fake<__half>(60);
+    VIEW = I->hb;
     LOG.clear();
+    LASTS.clear();
+}
+// MK_PF_LASTW, and the rows of the main buffers (0: enough)
+EXPORT void mkt_lastw(int w, int kvn) { I->pf_lastw = w, I->hb.kvn = kvn ? kvn : 1 << 30; }
+// the k-th attention launch of the last layer throws, and the next `uploads` view uploads behind it
+EXPORT void mkt_throw(int k, int uploads) { THROW = k, VFAIL = -uploads; }
+// the device's view has the pointers hb has
+EXPORT int mkt_view_ok() { return !memcmp(VIEW.kvp, I->hb.kvp, sizeof VIEW.kvp) && !memcmp(VIEW.kvs, I->hb.kvs, sizeof VIEW.kvs); }
+EXPORT int mkt_lasts(const int ** p) { return *p = LASTS.data(), (int) LASTS.size(); }
+EXPORT void mkt_piece(int n, int a, int T, int * out) {
+    const auto q = I->last_piece(n, a, T, NL / 4 - 1);
+    out[0] = q.b, out[1] = q.st;
 }
 EXPORT long long mkt_bytes() { return (long long) I->lent_n; }
 EXPORT int mkt_stg_n() { return I->stg_n; }
@@ -299,9 +344,10 @@ EXPORT int mkt_run(int N, int n0, int k, const int * pos, int cancel, int mid, i
     I->live = mid ? 0 : -1;
     if (mid == 2) I->lanes[1].seq = {1};
     I->fault_now = fault != 0;
+    I->fault_kind = fault == 3 ? 3 : 1;
     try {
         I->pf_run(std::vector<int>((size_t) N, 1), n0, nullptr, nullptr, 0, &v);
-    } catch (const std::runtime_error &) {
+    } catch (const std::exception &) {
         I->stg_drain(); // (reset)
         I->fault_now = false;
         return -1;
@@ -367,12 +413,13 @@ def _tu():
         "@PART@": _cut(IMPL, "    std::pair<float *, float *> ex_part(bool pieces) {"),
         "@CAP@": _cut(IMPL, "    std::pair<size_t, size_t> ex_cap(bool pieces) const {"),
         "@PLAN_T@": _line(IMPL, r"^    (struct ExPlan \{.*\};)$"),
+        "@LASTP@": _line(IMPL, r"^    struct LastPiece \{.*?\};"),
         "@STG@": _line(IMPL, r"^    static constexpr size_t STG_F = .*$") + "\n" + _line(IMPL, r"^    static constexpr int STG_MAX = .*$"),
         "@FUNCS@": "\n".join([_cut(HOST, h) for h in (
             "void MKEngine::Impl::pf_y_floats(", "size_t MKEngine::Impl::pf_carve(", "auto MKEngine::Impl::ex_plan(", "void MKEngine::Impl::attn(",
             "void MKEngine::Impl::lent_after(", "void MKEngine::Impl::lent_back(", "void MKEngine::Impl::lent_back_but(",
             "void MKEngine::Impl::lent_wait(", "void MKEngine::Impl::lent_ready(", "void MKEngine::Impl::lent_write(",
-            "void MKEngine::Impl::ex_extent(", "void MKEngine::Impl::lent_parts(", "ByteRanges MKEngine::Impl::lent_rows(",
+            "void MKEngine::Impl::ex_extent(", "auto MKEngine::Impl::last_piece(", "void MKEngine::Impl::attn_last(", "void MKEngine::Impl::lent_parts(", "ByteRanges MKEngine::Impl::lent_rows(",
             "void MKEngine::Impl::pf_norm_quant(", "void MKEngine::Impl::pf_dn_prep(", "void MKEngine::Impl::pf_run(")] +
             [_cut(POOL, h) for h in ("int MKEngine::Impl::stg_take(", "void MKEngine::Impl::stg_flush(", "void MKEngine::Impl::stg_drain(")]),
     }
@@ -488,9 +535,16 @@ class LentScratch(unittest.TestCase):
         cls.addClassCleanup(unload, cls.L)
         cls.L.mkt_bytes.restype = cls.L.mkt_log.restype = ctypes.c_longlong
 
-    def new(self, cap=1280, rings=1, fork=1, pfx=0, k8=0, mtp=1, two=0, slots=1, poison=0):
+    def new(self, cap=1280, rings=1, fork=1, pfx=0, k8=0, mtp=1, two=0, slots=1, poison=0, lastw=16384):
         self.L.mkt_new(cap, rings, fork, pfx, k8, mtp, two, slots, poison)
+        self.L.mkt_lastw(lastw, 0)
         self.size = self.L.mkt_bytes()
+
+    def lasts(self):
+        """the last attention layer's launches: (prep / attn, the position its view begins at, n0, first row, rows)"""
+        p = ctypes.POINTER(ctypes.c_int)()
+        n = self.L.mkt_lasts(ctypes.byref(p))
+        return [tuple(p[i:i + 5]) for i in range(0, n, 5)]
 
     def run_pf(self, N, n0, cks=(), cancel=0, mid=0, fault=0):
         return self.L.mkt_run(N, n0, len(cks), (ctypes.c_int * max(1, len(cks)))(*cks), cancel, mid, fault)
@@ -584,7 +638,8 @@ class LentScratch(unittest.TestCase):
         for it in range(120):
             cap = rng.choice((512, 640, 1024, 1280, 1280, 1920, 2048))
             kw = dict(cap=cap, rings=rng.randrange(3), fork=rng.randrange(4) > 0, pfx=rng.choice((0, 0, 4, 8, 12)), k8=rng.randrange(2),
-                      mtp=rng.randrange(5) > 0, two=rng.randrange(4) == 0, slots=rng.randrange(4) > 0, poison=rng.randrange(6) == 0)
+                      mtp=rng.randrange(5) > 0, two=rng.randrange(4) == 0, slots=rng.randrange(4) > 0, poison=rng.randrange(6) == 0,
+                      lastw=rng.choice((0, 2048, 16384, 16384, 65536)))
             self.new(**kw)
             did = [kw]
             for _ in range(rng.randrange(1, 4)):
@@ -600,6 +655,85 @@ class LentScratch(unittest.TestCase):
                     self.L.mkt_ready()
             self.L.mkt_ready()
             self.check(did)
+
+    def test_the_last_layers_window(self):
+        """a row of the last attention layer reads its newest pf_lastw positions and up to a step more, from a position that is the
+        same however the prompt was cut; the prep stores rows through the whole view; every row has one of each"""
+        rng = random.Random(9)
+        for it in range(60):
+            W, rings, cap = rng.choice((2048, 16384)), rng.randrange(2), rng.choice((1024, 1280, 2048))
+            G, start = 3232 if rings else 4096, {}
+            lo, N = 32 * rng.randrange(0, 1500), rng.randrange(1000, 7000)
+            for cut in (0, 1):  # (in one run, or in several from grid points on)
+                self.new(cap=cap, rings=rings, lastw=W)
+                at = sorted({lo, *(lo + 32 * rng.randrange(1, N // 32) for _ in range(3 * cut))})
+                for a, b in zip(at, at[1:] + [lo + N]):
+                    self.run_pf(b - a, a)
+                self.L.mkt_ready()
+                self.check((W, rings, cap, lo, N, at))
+                rows, seen = {0: [], 1: []}, {}
+                for kind, st, n0, r0, T in self.lasts():
+                    if kind == 0:
+                        self.assertEqual(st, 0)
+                    p = n0 + r0 if kind == 0 else n0 + st  # (the attention's n0 is its first row's position, counted from st)
+                    rows[kind] += range(p, p + T)
+                    if kind == 1:
+                        self.assertEqual((p % 32, st % G), (0, 0))
+                        seen.update((q, st) for q in range(p, p + T))
+                self.assertEqual(rows[0], list(range(lo, lo + N)))
+                self.assertEqual(rows[1], rows[0])
+                for p, st in seen.items():
+                    self.assertTrue(st == 0 if p < W + G else W <= p - st < W + G, (p, st))
+                    if rings:  # (its ring / main split: the ring holds the rows from there to the partition's end)
+                        end = st + ((p - st) // 640 + 1) * 640
+                        self.assertLessEqual(end - max(st, end - 5 * 640), 3232 - 32)
+                start[cut] = seen
+            self.assertEqual(start[0], start[1])
+
+    def test_an_error_in_the_last_layer_leaves_its_pointers_where_they_belong(self):
+        """a prefill that fails while the last attention layer's view is moved puts it back, also when the first upload that does so
+        fails, and the next prompt's rows go to their positions"""
+        for rings, first in ((1, 16384 + 3232), (0, 16384 + 4096)):
+            for how in ("fault", *range(1, 12)):
+                for uploads in (0, 1) if how != "fault" else (0,):
+                    self.new(rings=rings)
+                    moved = []
+                    if how == "fault":
+                        self.assertEqual(self.run_pf(1200, 4096, fault=3), self.run_pf(1200, 4096))  # (no moved view yet: no fault)
+                        r = self.run_pf(3000, first, fault=3)
+                    else:
+                        self.L.mkt_throw(how, uploads)
+                        r = self.run_pf(3000, first)
+                        self.L.mkt_throw(0, 0)
+                    moved = [x for x in self.lasts() if x[1]]
+                    self.assertEqual(self.L.mkt_view_ok(), 1, (rings, how, uploads))
+                    if r >= 0:
+                        self.assertGreater(how, 3 if rings else 2)  # (it had fewer launches than that)
+                        continue
+                    self.assertTrue(moved or how in ("fault", 1), (rings, how))
+                    n = len(self.lasts())
+                    self.run_pf(3000, 64)
+                    self.assertEqual({x[1] for x in self.lasts()[n:]}, {0})
+                    self.assertEqual(self.L.mkt_view_ok(), 1)
+
+    def test_the_last_layers_window_at_the_end_of_the_context(self):
+        """with a ring the main buffers end where the context's last window starts: a row whose split would lie behind that reads everything"""
+        self.new(rings=1)
+        ctx, full = 33000 // 64 * 64, 0
+        kvn = ((ctx + 639) // 640 - 1 - 4) * 640
+        self.L.mkt_lastw(16384, kvn)
+        out, a, n = (ctypes.c_int * 2)(), 0, 16384 + 3232 * 3 - 64
+        while n + a < ctx:
+            self.L.mkt_piece(n, a, ctx - n, out)
+            b, st = out
+            p, last = n + a, n + b - 1
+            self.assertEqual((p - st) // 640, (last - st) // 640)
+            self.assertLessEqual(st + max(0, (p - st) // 640 - 4) * 640, kvn)
+            full += st == 0
+            if st == 0:
+                self.assertGreaterEqual(p, kvn + 4 * 640)  # (Impl::own_rows_from)
+            a = b
+        self.assertGreater(full, 0)
 
     def test_a_reply_right_after_a_long_read_waits_for_little(self):
         """the bytes that come back behind the prefill's last kernel: at most what the MTP part itself holds (20 KB a row and the 8 KB of its k and v)"""

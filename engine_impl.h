@@ -746,9 +746,10 @@ struct MKEngine::Impl {
 
     QBuf qbuf(int U, int meta_fill = 1); // (meta_fill: dalloc's fill of the scales and the sums of squares)
 
-    // MK_FAULT=cuda:<n> | sticky:<n> (tests of the error path only): the n-th prefill (1-based) fails half-way
+    // MK_FAULT=cuda:<n> | sticky:<n> | last:<n> (tests of the error path only): the n-th prefill (1-based) fails half-way
     // through the batched layers, with a rejected CUDA call (non-sticky: an invalid memcpy direction; the state is
-    // left half-updated) or a trapping kernel (sticky: the context is lost)
+    // left half-updated) or a trapping kernel (sticky: the context is lost). last: with the rejected call, in the last attention
+    // layer while its view is moved (attn_last; the first prefill from the n-th on that moves it)
     int fault_kind = 0, fault_at = 0, fault_seen = 0;
     bool fault_now = false;
     void fault_inject();
@@ -909,6 +910,23 @@ struct MKEngine::Impl {
     // xh2 with rows rows of a T-row chunk, or h's T + 1 rows there
     static size_t lent_xh2(int T, int rows) { return std::max((size_t) rows * FF * 2, (size_t) (T + 1) * D * 4); }
     void lent_parts(ByteRanges & w, int T, int n, int slot, bool late);
+    // The last attention layer on prompt rows (exact mode): only the draft head reads its result there, so a row reads its newest
+    // pf_lastw .. pf_lastw + G - 1 positions instead of all (other drafts, the same tokens; 0: all). Where a row's keys begin
+    // depends on its position alone, so its result is the same however the sequence was cut into prefills. G: the ring's length,
+    // so that a position's ring row stays the same counted from there, or a key segment without a ring
+    int pf_lastw = 0; // (last_window() as pf_switches found it)
+    int last_window() const { // MK_PF_LASTW
+        const int w = (int) mkenv::env_ll("MK_PF_LASTW", 16384, 0, 1 << 24) / 32 * 32;
+        return exact && hb.kvq8 ? w : 0;
+    }
+    struct LastPiece { int b, st; }; // rows a .. b - 1 of the chunk read the keys from position st on
+    LastPiece last_piece(int n, int a, int T, int slot) const;
+    // Rows from here on depend on the length of their context, whose main buffers hold kvn rows: in its last partition last_piece may
+    // read everything. A context of another length does not take them over
+    int own_rows_from(int kvn) const {
+        return kv_ringed && last_window() > 0 ? kvn + (hb.kvwin + ATT_BUCKET - 1) / ATT_BUCKET * ATT_BUCKET : INT_MAX;
+    }
+    void attn_last(int T, int n, int slot, const LayerW & W);
     int pf_piece(int n, int a, int T) const { // the end of the piece from row a of a chunk of T rows at n (rings: pf_run)
         return std::min(T, ((n + a) / ATT_BUCKET + 1) * ATT_BUCKET - n);
     }
@@ -927,8 +945,8 @@ struct MKEngine::Impl {
     // after a restore, are faster than with 8192 or 16384)
     int ex_segt = 128;
     // The number of the host's rules for a prompt row's bits: raise it when a change here gives the same prompt other rows (ex_segt,
-    // the pieces of a chunk, the ring's length). Saved conversations of another number are not used (keep_desc); the kernels' own
-    // changes are in the key by the device code's digest
+    // the last layer's window in last_piece, the pieces of a chunk, the ring's length). Saved conversations of another number are not
+    // used (keep_desc); the kernels' own changes are in the key by the device code's digest
     static constexpr int ROW_RULES = 1;
     // EXA partials: two buffers that hold nothing while an attention layer's queries run. First xh2 (the ffn_down input),
     // xh (dead after the q / k / v GEMMs until pk_attn_out) and dq (delta-net layers only), one block (pf_init); then y1,
@@ -1189,6 +1207,7 @@ struct MKEngine::Impl {
     } keep_buf; // the copies' page-locked staging
     char * keep_stage(size_t n); // (nullptr: no page-locked memory)
     int keep_hi = 0;             // rows 0 .. keep_hi - 1 are in (keep_put_rows)
+    bool keep_longer = false;    // they come from a longer context: its main buffers held the first row that this one's do not
     // ---- conversation state in host memory (MKEngine::side_begin / park) ----
     // Host store: pinned host chunks of hs_chunk bytes (MK_STORE_CHUNK_MIB, default 32), allocated on first use and kept in
     // a free list (cudaHostAlloc runs at ~1 GB/s under WSL2, a first touch of pageable memory about as slow: a chunk is

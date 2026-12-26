@@ -818,8 +818,8 @@ QBuf MKEngine::Impl::qbuf(int U, int meta_fill) {
 
 void MKEngine::Impl::fault_inject() {
     fault_now = false;
-    fprintf(stderr, "[mk] MK_FAULT: injecting a %s CUDA error\n", fault_kind == 1 ? "non-sticky" : "sticky");
-    if (fault_kind == 1) CK(cudaMemcpy(hp.h, hp.h, 4, (cudaMemcpyKind) 99));
+    fprintf(stderr, "[mk] MK_FAULT: injecting a %s CUDA error\n", fault_kind == 2 ? "sticky" : "non-sticky");
+    if (fault_kind != 2) CK(cudaMemcpy(hp.h, hp.h, 4, (cudaMemcpyKind) 99));
     else mkl::pk_fault();
 }
 
@@ -1087,7 +1087,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (const char * f = getenv("MK_FAULT")) {
         const std::string s = f;
         const size_t c = s.find(':');
-        fault_kind = s.compare(0, c, "cuda") == 0 ? 1 : s.compare(0, c, "sticky") == 0 ? 2 : 0;
+        fault_kind = s.compare(0, c, "cuda") == 0 ? 1 : s.compare(0, c, "sticky") == 0 ? 2 : s.compare(0, c, "last") == 0 ? 3 : 0;
         fault_at = 1;
         if (c != std::string::npos) {
             try {
@@ -1096,7 +1096,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 fault_at = 0; // (refused below, with the whole value)
             }
         }
-        if (!fault_kind || fault_at < 1) throw std::runtime_error("MK_FAULT=" + s + ": cuda:<n> or sticky:<n>");
+        if (!fault_kind || fault_at < 1) throw std::runtime_error("MK_FAULT=" + s + ": cuda:<n>, sticky:<n> or last:<n>");
     }
     if (memlog) {
         CK(cudaFree(0));

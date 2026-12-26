@@ -29,7 +29,8 @@ TU = EXPORT + r'''
 #include <string>
 #include <vector>
 struct Ctl { int n = 0, dn_c = 0, mtp_valid = 0; };
-struct Bufs { int kvn = 0; };
+struct Bufs { int kvn = 0, kvwin = 2048; };
+constexpr int ATT_BUCKET = 640;
 struct MKEngine { struct Impl {
     struct CkSlot { int mem = -1; int pos = -1; bool ring_ok = true, pin = false; Ctl ctl{}; }; // (mem: the block's number)
     struct Span { int pos; };
@@ -61,6 +62,9 @@ struct MKEngine { struct Impl {
     size_t ring_bytes_ck = 0;
     bool exact = true;
     void lend_fed(int n0, int end, bool batched);
+    bool kv_ringed = false;
+    int last_window() const { return 16384; }
+@OWNROWS@
     int ck_find(int pos) const {
         for (int i = 0; i < (int) ck.size(); i++)
             if (ck[i].pos == pos && pos >= 0) return i;
@@ -145,9 +149,10 @@ EXPORT int mkt_fed(int n0, int end, int batched) {
     I.lend_fed(n0, end, batched != 0);
     return I.seq_ref(-1).rows;
 }
-EXPORT void mkt_flags(int k, int dead, int kvn_own, int span) {
+EXPORT void mkt_flags(int k, int dead, int kvn_own, int span, int ringed) {
     if (k >= 0) I.lanes[k].dead = dead;
     I.hb.kvn = kvn_own;
+    I.kv_ringed = ringed;
     I.spans.clear();
     if (span >= 0) I.spans.push_back({span});
 }
@@ -245,7 +250,7 @@ def _tu():
     code.append(_cut(lanes, "MKEngine::Impl::ShareLend::ShareLend(Impl & i, const std::vector<int> & prompt, const int (&save)[2], int a, int b) : I(i) "))
     return (TU.replace("@SHARE@", _cut(impl, "    struct ShareCk ") + ";").replace("@SEQREF@", _cut(impl, "    struct SeqRef ") + ";")
             .replace("@PICK@", _cut(impl, "    struct SharePick ") + ";").replace("@LEND@", _cut(impl, "    struct ShareLend ") + ";")
-            .replace("@MIN@", least[0]).replace("@CODE@", "\n".join(code)))
+            .replace("@OWNROWS@", _cut(impl, "    int own_rows_from(")).replace("@MIN@", least[0]).replace("@CODE@", "\n".join(code)))
 
 
 def _build(d):
@@ -342,7 +347,7 @@ class SlotShare(unittest.TestCase):
         self.holds(0, SYS + [5] * 80, [9] * 30)
         self.assertEqual(self.pick(1, prompt), (S, 1, 0, 0, S))
         self.assertEqual(self.pick(0, prompt), (S, 1, 0, S, S))  # (slot 0's own rows: no copy)
-        self.L.mkt_flags(0, 1, 100000, -1)
+        self.L.mkt_flags(0, 1, 100000, -1, 0)
         self.assertEqual(self.pick(1, prompt)[0], 0)  # (a failed slot's rows are undefined)
 
     def test_the_checkpoint_lies_inside_the_common_part(self):
@@ -387,8 +392,11 @@ class SlotShare(unittest.TestCase):
 
     def test_the_own_sequence_as_the_source(self):
         prompt = SYS + [7] * 50
-        for flags, want in (((100000, -1), S), ((1280, -1), 0), ((100000, 1500), 0), ((100000, S), S)):
-            self.open()  # (as it is; its main buffers end earlier; it holds an image)
+        for flags, kvn, want in (((100000, -1, 0), 100000, S), ((1280, -1, 0), 100000, 0), ((100000, 1500, 0), 100000, 0), ((100000, S, 0), 100000, S),
+                                 ((100000, -1, 1), S - 2560, S), ((100000, -1, 1), S - 2592, 0), ((S - 2592, -1, 1), S - 2592, S), ((100000, -1, 0), S - 2592, S)):
+            # (as it is; its main buffers end earlier; it holds an image; with window rings a slot of a shorter context takes no row
+            # of its own last partition, unless the own context is as short)
+            self.open(kvn=kvn)
             self.holds(-1, SYS + [5] * 80, cks=[S])
             self.L.mkt_flags(-1, 0, *flags)
             for live in (-1, 1):

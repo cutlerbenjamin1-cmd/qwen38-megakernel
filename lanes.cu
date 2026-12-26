@@ -297,6 +297,7 @@ auto MKEngine::Impl::share_pick(int k, const std::vector<int> & toks) const -> S
         const SeqRef q = seq_ref(j);
         int n = same(q.seq, std::min(q.rows, end));
         if (q.hb.kvn < kvn) n = std::min(n, q.hb.kvn); // (rows from there on are in its rings only: kv_main_rows)
+        if (q.hb.kvn > kvn) n = std::min(n, own_rows_from(kvn));
         m[j + 1] = n;
         if (j == k) r.own = n;
         if (n > r.most || (n == r.most && j == k)) r.most = n, r.src = j;

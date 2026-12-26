@@ -323,7 +323,7 @@ std::string MKEngine::keep_desc() const {
         for (int s = 0; s < N_ATT_SLOTS; s++) k << " " << I.hb.kvb[w][s] << (w ? I.hb.kvrv[s] : I.hb.kvr[s]) << (I.hb.kvrow[s] ? "w" : "");
     k << " win " << I.hb.kvwin << " " << I.hb.kvrc << " exact " << I.exact << " slots " << I.kv_slots << " nkv " << NKV << " hring "
       << H_RING << " conv " << CONV_RING << " row " << I.kv_token_bytes() << " ck " << I.ck_block_bytes() << " " << I.ring_bytes_ck
-      << " rules " << Impl::ROW_RULES;
+      << " lastw " << I.last_window() << " rules " << Impl::ROW_RULES; // (lastw: the draft head's rows)
     if (!I.exact) k << " loud " << (I.pol.loud && I.hw.hc >= 0); // (decode's rows, which only then are saved)
     return k.str();
 }
@@ -429,6 +429,9 @@ void MKEngine::keep_put_rows(int a, int b, int upto, const char * buf, int n) {
         for (int p = a; p < std::min(upto, I.hb.kvn); p++)
             if (!memcmp(buf + v0 + (size_t) (p - a) * sb, zero, sb))
                 throw std::runtime_error("keep: row " + std::to_string(p) + " was saved with a smaller context, which kept it in its window only");
+        const int k = I.hb.kvn;
+        if (a == 0) I.keep_longer = false;
+        if (a <= k && k < upto) I.keep_longer = memcmp(buf + v0 + (size_t) (k - a) * sb, zero, sb) != 0;
     }
     if (a == 0) I.hs_quiesce();
     I.kv_note(a, upto); // (park copies)
@@ -450,6 +453,9 @@ void MKEngine::keep_put(const std::vector<int> & toks, const std::vector<int> & 
     if (P < 1 || P > I.keep_hi || P + 8 > I.ctx)
         throw std::runtime_error("keep: " + std::to_string(P) + " tokens with " + std::to_string(I.keep_hi) + " rows of " + std::to_string(I.ctx));
     if (I.exact && P % 32) throw std::runtime_error("keep: exact reuse resumes on the 32-token scan grid, not at " + std::to_string(P));
+    if (I.keep_longer && P > I.own_rows_from(I.hb.kvn))
+        throw std::runtime_error("keep: position " + std::to_string(P) + " was saved with a larger context and lies in the last " +
+                                 std::to_string(ATT_BUCKET) + " of this one, whose rows depend on its length");
     if (mtp_valid < 0 || mtp_valid > P) throw std::runtime_error("keep: MTP rows to " + std::to_string(mtp_valid));
     check_ids(toks, 0);
     if (grids.size() % 3) throw std::runtime_error("keep: image positions come as (position, nx, ny)");
