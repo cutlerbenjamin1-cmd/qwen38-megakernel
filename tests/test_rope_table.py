@@ -311,6 +311,11 @@ class RopeTable(unittest.TestCase):
         self.L.mkt_open(rows)
         self.assertEqual([self.L.mkt_cover(rows - 5, rows + 11, 0) for _ in range(3)], [2, 0, 0])
 
+    def test_the_window_moves_before_the_deep_pass_copies_its_pointer(self):
+        """set_view_hi uploads a copy of hb, rope included, for the rows from MAXT on (MK_MAXD > 8)"""
+        s = _cut("engine.cu", "void MKEngine::Impl::launch_start(")
+        self.assertLess(s.index("rope_cover("), s.index("set_view_hi();"))
+
     def test_the_host_table_is_made_by_the_first_image(self):
         self.open()
         self.assertEqual((self.sync([]), self.L.mkt_cut(0), self.L.mkt_base()), (0, 0, 0))  # (text: none)

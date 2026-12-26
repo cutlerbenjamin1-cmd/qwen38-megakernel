@@ -574,10 +574,10 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
         L.freq = pen_freq;
         pcnt_dirty = true;
     }
-#if MK_MAXD > 8
-    if (mode == MODE_DECODE && T > MAXT) set_view_hi();
-#endif
     rope_cover(std::min(hctl.n, hctl.mtp_valid), hctl.n + 2 * MAXD); // (the MTP's catch-up rows .. its draft rows)
+#if MK_MAXD > 8
+    if (mode == MODE_DECODE && T > MAXT) set_view_hi(); // (behind rope_cover: the view has a copy of hb.rope)
+#endif
     dv_point(); // (the draft head drafts from the live sequence's vocabulary: a host compare unless parallel slots switch it)
     if (!alt.empty()) {
         alt_i = -1;
