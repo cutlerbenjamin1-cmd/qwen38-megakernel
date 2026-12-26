@@ -122,7 +122,7 @@ struct MKEngine::Impl {
         // gate only removes some; ldeal: four slots draft 4 each, and the pass's 12 draft rows go to the drafts with the
         // highest products of confidences (0: 3 each); lwide: two slots draft up to n_draft under g7's gates and take the wide
         // pass when their first three confidences promise lwmin tokens more there than at 4 rows each (2: always, 0: never)
-        int lgate = 4, ldeal = 0, lwide = 0;
+        int lgate = 4, ldeal = 1, lwide = 0;
         float lwmin = 1.f;
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
         int msk = 1; // the main head on it (MK_HEAD_SK); 2: beside the full pass, every row compared

@@ -1066,7 +1066,7 @@ class ParkCopies(_Case):
                 continue
             fn = None
             for i, ln in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
-                m = re.match(r"^(?:[\w:<>*&, ]+ )?MKEngine::(?:Impl::)?(~?\w+)\(", ln)
+                m = re.match(r"^(?:[\w:<>*&, ]+ )?MKEngine::(?:Impl::)?(?:ShareLend::)?(~?\w+)\(", ln)
                 if m:
                     fn = m[1]
                 code = ln.split("//")[0]
@@ -1087,11 +1087,21 @@ class ParkCopies(_Case):
     def test_the_checkpoint_pool_is_set_by_its_allocation_and_freed_with_the_engine(self):
         # a parked block refers to a slot of the engine's own pool: the pool (the vector ck) changes only in ck_alloc and
         # lane_swap (a slot's own pool in, then back), its slots' memory only there and in the parallel slots' own pools
-        # (ck_new_slots); ck_alloc runs from the constructor only, ck_free from release only (with the store)
+        # (ck_new_slots); ck_alloc runs from the constructor only, ck_free from release only (with the store). share_take and
+        # ShareLend change the pool of a parallel slot that a slot call has made live, never the engine's own
         own = r"(?:^|[^\w.>])(?:(?:I|p|p_|this)(?:\.|->))?"
         pool = self.where(own + r"ck\s*=(?!=)", own + r"ck\.(?:resize|erase|push_back|clear|assign|emplace\w*|insert|pop_back|swap)\(",
                           r"swap\(\s*(?:(?:I|p|p_)(?:\.|->))?ck\b")
-        self.assertEqual(sorted(pool), [("ck_pool.cu", "ck_alloc"), ("lanes.cu", "lane_swap")], pool)
+        self.assertEqual(sorted(pool), [("ck_pool.cu", "ck_alloc"), ("lanes.cu", "ShareLend"), ("lanes.cu", "lane_swap"),
+                                        ("lanes.cu", "share_take"), ("lanes.cu", "~ShareLend")], pool)
+        users = self.where(r"\bshare_take\(", r"\bShareLend \w+\(")
+        self.assertEqual(sorted(k for k in users if k[0] != "engine_impl.h"),
+                         [("lanes.cu", "share_take"), ("lanes.cu", "slot_begin"), ("lanes.cu", "slot_prefill")], users)
+        lanes = (ROOT / "lanes.cu").read_text(encoding="utf-8")
+        for call, first in (("I.share_take(", "int MKEngine::slot_begin("), ("ShareLend lend(", "int MKEngine::slot_prefill(")):
+            body = lanes[lanes.index(first):]
+            self.assertLess(0, body.index("I.lane_in(slot);"))
+            self.assertLess(body.index("I.lane_in(slot);"), body.index(call))
         mem = self.where(r"\.(?:mem|ring|dmem|hhist|hdev)\s*=(?!=)")
         self.assertEqual(sorted(mem), [("ck_pool.cu", "ck_alloc"), ("lanes.cu", "ck_new_slots")], mem)
         calls = {n: sorted(self.where(r"(?:^\s*|[;{}]\s*)(?:p->|I\.|this->)?" + n + r"\(\);")) for n in ("ck_alloc", "ck_free")}

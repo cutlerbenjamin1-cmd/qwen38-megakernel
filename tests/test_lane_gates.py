@@ -129,7 +129,7 @@ class LaneGates(unittest.TestCase):
 
     def test_from_which_number_of_lanes_on(self):
         off, on = ([0.0] * 7, [0.0] * 7), ([0, 0, 0.4, 0, 0, 0, 0], [0.0] + [0.4] * 6)
-        self.assertEqual((self.gates(3, 3), self.gates(4, 3)), (off, on))  # (the default)
+        self.assertEqual((self.gates(3, 4), self.gates(4, 4)), (off, off))  # (the default: four slots' rows are dealt)
         for lgate, want in ((3, (on, on)), (4, (off, on)), (5, (off, off))):
             self.L.mkt_rows(lgate, 0, 0)
             self.assertEqual((self.gates(3, 3), self.gates(4, 3)), want, lgate)

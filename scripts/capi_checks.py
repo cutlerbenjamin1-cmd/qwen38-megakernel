@@ -1137,8 +1137,12 @@ def shared_edges(L, env):
         ok &= check(slot_steps(L, h, [0, 1, 2], 1 + k), f"three slots: the prompts' first tokens and {k} batched launches", L)
         reply = slot_seq(L, h, 0)[len(prompts[0]):]
         own = (len(prompts[0]) - 1) // 32 * 32
-        ok &= check(start(1, prompts[0] + reply + turn[6]) == own, f"slot 1, a fork of slot 0 after {k} launches: at {own}")
-        ok &= check(start(0, prompts[0] + reply + turn[7]) == own, f"slot 0, its next turn: at {own}")
+        fork, on = (prompts[0] + reply + turn[t] for t in (6, 7))
+        ok &= check(start(1, fork) == own, f"slot 1, a fork of slot 0 after {k} launches: at {own}")
+        # (slot 1 has read the reply as a prompt: its checkpoint serves slot 0 too where it lies inside the text both have)
+        same = next(i for i, (a, b) in enumerate(zip(fork, on)) if a != b)
+        at = max([own] + [p for p in [(len(fork) - 1) // 32 * 32] if p <= same])
+        ok &= check(start(0, on) == at, f"slot 0, its next turn: at {at}, parting from slot 1's at {same}")
         ok &= check(start(2, base + turn[5]) == len(base) // 32 * 32, "slot 2, back to the shared beginning")
     ok &= verify()
     L.mk_free(h)
@@ -1251,14 +1255,14 @@ def case_slots_rows(L):
         return tot
     alone = [run([s])[0][0] for s in range(4)]
     seen = {}
-    for n, policies in ((2, ("", "lwide=1", "lwide=2")), (3, ("lgate=3", "", "ldeal=1")), (4, ("", "lgate=5", "ldeal=1"))):
+    for n, policies in ((2, ("", "lwide=1", "lwide=2")), (3, ("lgate=3", "", "ldeal=1")), (4, ("ldeal=0", "lgate=5,ldeal=0", ""))):
         for p in policies:
             if not check(L.mk_set_policy(h, p.encode()) == 0, f"policy {p!r}", L):
                 return False
             ids_, seen[n, p] = run(list(range(n)))
             ok &= check(ids_ == alone[:n], f"{n} slots, policy {p!r}: the {N} greedy ids of each prompt alone ({seen[n, p]:.2f} drafts verified per cycle)")
     ok &= check(seen[2, ""] <= 3.0 < 4.0 < seen[2, "lwide=2"] and seen[2, "lwide=1"] <= seen[2, "lwide=2"] + 0.5, "two slots: more than 3 drafts only with lwide")
-    ok &= check(seen[3, "lgate=3"] < seen[3, ""] and seen[4, ""] < seen[4, "lgate=5"], "the gates drop drafts where they run")
+    ok &= check(seen[3, "lgate=3"] < seen[3, ""] and seen[4, "ldeal=0"] < seen[4, "lgate=5,ldeal=0"], "the gates drop drafts where they run")
     for p in ("lgate=2", "lgate=6", "ldeal=2", "lwide=3", "lwmin=-1"):
         ok &= check(L.mk_set_policy(h, p.encode()) < 0, f"policy {p!r}: refused")
     L.mk_free(h)

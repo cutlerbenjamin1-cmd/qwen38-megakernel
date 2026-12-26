@@ -478,13 +478,14 @@ No gates: `depth=0,drop=0,stop=0,chain=0,h1=0` (adaptive depth, top-1 drafts; th
 `droplast`, 0.4), the A/B baseline for the defaults.
 
 Parallel slots (`--agents`): a launch that decodes two or three slots together runs without the `stop` / `drop` /
-`droplast` gates (its rows hold every draft, gated or not); four slots use them. These keys change it. Greedy replies stay the
+`droplast` gates (its rows hold every draft, gated or not); four slots make 4 drafts each, without the gates too, and the
+drafts most likely to be accepted get the rows (+3% on thinking agents and on greedy code). These keys change it. Greedy replies stay the
 same, a seeded sampled reply of a slot beside others can differ between two values, its distribution does not:
 
 | Key | Default | What it does |
 |---|---|---|
-| `lgate` | `4` | the gates run from this many slots on, `3` to `5` (`5`: never) |
-| `ldeal` | `0` | `1`: four slots make 4 drafts each, and the pass's 12 draft rows go to the drafts most likely to be accepted (`0`: 3 each) |
+| `lgate` | `4` | the gates run from this many slots on, `3` to `5` (`5`: never); with `ldeal=1` not at four slots |
+| `ldeal` | `1` | four slots make 4 drafts each, and the pass's 12 draft rows go to the drafts most likely to be accepted (`0`: 3 each) |
 | `lwide`, `lwmin` | `0`, `1` | two slots: `1` makes up to `-d` drafts each, with the gates of a slot alone (`g7`), and verifies them in the 16-row pass when the first three confidences of both promise `lwmin` tokens more there than 4 rows each give; `2` always, `0` never |
 
 ### Prefill
