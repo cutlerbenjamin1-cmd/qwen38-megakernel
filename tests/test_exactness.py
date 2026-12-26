@@ -99,7 +99,7 @@ else:
 # without --mmproj is refused; with --agents and -v the slot prefill chunk line (STUB_BREAK=slotchunk: 0 whatever
 # MK_PF_SOLO asks; noslotline: none), with -v the engine's prefill chunk line (STUB_BREAK=nochunkline: none).
 # STUB_BREAK=srvd0 changes the replies of a server started with -d 0; its reply lines name drafts unless -d is 0 or
-# STUB_NO_DRAFTS=1. With --agents 2 or 3 a chat request takes 0.4 s and GET /slots shows the requests in
+# STUB_NO_DRAFTS=1. With --agents 2 or 3 a chat request takes 0.8 s and GET /slots shows the requests in
 # flight as decoding (STUB_BREAK=serial: one at a time; beside: a reply that had another beside it changes)
 STUB_SERVER = STUB_ENV + r'''
 import contextlib, hashlib, json, os, sys, threading, time
@@ -107,7 +107,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port = int(sys.argv[sys.argv.index("--port") + 1])
 served, last = [0], [None]
 SLOTS = int(sys.argv[sys.argv.index("--agents") + 1]) if "--agents" in sys.argv else 0
-inflight, lock, serial = [0], threading.Lock(), threading.Lock()
+flight, cond, serial = [], threading.Condition(), threading.Lock()  # (flight: a dict per request that is running)
 if os.environ.get("MK_KV_WIN") and os.environ.get("STUB_BREAK") != "nowindow":
     print("[mk] KV recent window", flush=True)
 if "-v" in sys.argv and os.environ.get("STUB_BREAK") != "nochunkline":
@@ -128,7 +128,12 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def do_GET(self):
         if self.path == "/slots":
-            self.send([{"id": i, "state": "decode" if i < inflight[0] else "idle"} for i in range(SLOTS)])
+            with cond:
+                n = len(flight)
+                for r in flight:
+                    r["asked"], r["seen"] = True, r["seen"] or n >= SLOTS
+                cond.notify_all()
+            self.send([{"id": i, "state": "decode" if i < n else "idle"} for i in range(SLOTS)])
             return
         self.send({"status": "ok"})
     def do_POST(self):
@@ -139,12 +144,18 @@ class H(BaseHTTPRequestHandler):
         beside = False
         if SLOTS > 1:
             with serial if os.environ.get("STUB_BREAK") == "serial" else contextlib.nullcontext():
-                with lock:
-                    inflight[0] += 1
-                time.sleep(0.4)
-                with lock:
-                    beside = inflight[0] > 1
-                    inflight[0] -= 1
+                me = {"beside": False, "asked": False, "seen": False}
+                with cond:
+                    flight.append(me)
+                    if len(flight) > 1:
+                        for r in flight: r["beside"] = True
+                time.sleep(0.8)
+                # a client that asks for /slots meanwhile sends as many requests as there are slots: they run until it has seen them
+                # together, however late a loaded machine lets it ask (a request alone is not asked about)
+                with cond:
+                    if os.environ.get("STUB_BREAK") != "serial": cond.wait_for(lambda: me["seen"] or not me["asked"], 30)
+                    flight.remove(me)
+                    beside = me["beside"]
         served[0] += 1
         d = json.loads(body)
         opening = d.get("system") or d.get("instructions") or (d.get("messages") or d.get("input"))[0]["content"]
