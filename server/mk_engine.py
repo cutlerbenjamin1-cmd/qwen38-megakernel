@@ -175,6 +175,15 @@ class Engine:
         if self.side_keep:
             L.mk_side_end_park.restype, L.mk_side_end_park.argtypes = ctypes.c_int, [vp, ctypes.c_int, ip]
             L.mk_side_unpark.restype, L.mk_side_unpark.argtypes = ctypes.c_int, [vp, ctypes.c_int]
+        # a conversation's state in the caller's buffers (--keep-conversations; libraries before it: nothing is saved)
+        ci, tx = ctypes.c_int, ctypes.c_char_p
+        keeps = {"mk_keep_desc": [vp, tx, ci], "mk_keep_rows": [vp, ci, ci, ci, tx, ci], "mk_keep_ck": [vp, ci, ci, tx, ci, ip],
+                 "mk_keep_spans": [vp, ci, ip, ci], "mk_keep_put_rows": [vp, ci, ci, ci, tx, ci],
+                 "mk_keep_put": [vp, ip, ci, ip, ci, ci, tx, ci]}
+        self.keeps = self.store and all(hasattr(L, name) for name in keeps)
+        for name, args in keeps.items() if self.keeps else ():
+            f = getattr(L, name)
+            f.restype, f.argtypes = ci, args
         # pinned checkpoints: a prompt's shared prefix (a client's system prompt and tools) survives the pool's thinning
         # and parking (libraries before them: nothing is pinned, parked conversations keep their newest checkpoints only)
         self.ck_pins = hasattr(L, "mk_ck_pin") and hasattr(L, "mk_ck_pinned")
@@ -614,6 +623,46 @@ class Engine:
 
     def park_need(self, max_cks):
         return self.L.mk_park_need(self.h, max_cks)
+
+    # ---- a conversation's state in buffers of the caller (a bytearray; pid 0: the engine's own sequence, else a parked one) ----
+    def _keep(self, r):
+        if r < 0:
+            raise self._err("saved conversation")
+        return r
+
+    def keep_desc(self):
+        """the GPU, the KV format and the sizes a saved conversation depends on, as text"""
+        buf = ctypes.create_string_buffer(4096)
+        n = self._keep(self.L.mk_keep_desc(self.h, buf, 4096))
+        return buf.raw[:min(n, 4096)].decode(errors="replace")
+
+    def keep_rows(self, pid, a, b, buf):
+        """KV rows a .. b - 1 into buf: their bytes"""
+        out = (ctypes.c_char * len(buf)).from_buffer(buf)
+        return self._keep(self.L.mk_keep_rows(self.h, pid, a, b, out, len(buf)))
+
+    def keep_ck(self, pid, pos, buf):
+        """the checkpoint at pos into buf: (its bytes, the MTP rows valid at it)"""
+        out, mtp = (ctypes.c_char * len(buf)).from_buffer(buf), ctypes.c_int()
+        return self._keep(self.L.mk_keep_ck(self.h, pid, pos, out, len(buf), ctypes.byref(mtp))), mtp.value
+
+    def keep_spans(self, pid):
+        """the conversation's images: (position, nx, ny)"""
+        n = self._keep(self.L.mk_keep_spans(self.h, pid, None, 0))
+        out = (ctypes.c_int * max(n, 1))()
+        v = ints(out, min(n, self._keep(self.L.mk_keep_spans(self.h, pid, out, n))))
+        return list(zip(v[::3], v[1::3], v[2::3]))
+
+    def keep_put_rows(self, a, b, upto, buf, n):
+        """after reset(), from row 0 on in order: rows a .. upto - 1 of the n bytes keep_rows(a, b) wrote"""
+        self._keep(self.L.mk_keep_put_rows(self.h, a, b, upto, (ctypes.c_char * n).from_buffer(buf), n))
+
+    def keep_put(self, toks, grids, mtp, buf, n):
+        """then the tokens before the checkpoint, the images in them and the checkpoint: the engine is as after
+        rewind_to(len(toks)) in that conversation"""
+        flat = c_ints([x for g in grids for x in g])
+        self._keep(self.L.mk_keep_put(self.h, c_ints(toks), len(toks), flat, len(grids), mtp,
+                                      (ctypes.c_char * n).from_buffer(buf), n))
 
     # ---- parallel slots (--agents: SlotScheduler drives them from its thread) ----
     SLOT_PER = 16  # tokens a slot can emit in one cycle that the output arrays hold (1 + its drafts, at most MAXD)

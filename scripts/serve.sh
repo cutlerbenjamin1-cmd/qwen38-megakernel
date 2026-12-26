@@ -34,6 +34,9 @@
 #                       continues beside the cached one)
 #   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB, allocated on first use; 0 = off): a request
 #                       for another conversation parks the cached one, and it comes back bit for bit with its next request
+#   MK_KEEP_CONVERSATIONS=1   save the conversations to disk while the server is idle and go on with them after a restart
+#                       (default off; a folder instead of 1: there). They hold your conversations' token ids, unencrypted
+#                       (docs/SERVER.md). MK_KEEP_IDLE_S: after this many idle seconds (60); MK_KEEP_MIB: at most (32768)
 #   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off): denser ones re-read less
 #                       after an edit of a long prompt (the pool holds MK_CK_SLOTS of them, default 8)
 #   MK_PF_CAP           prefill chunk tokens (default: the engine picks by the memory left beside the cache: 2048 when a

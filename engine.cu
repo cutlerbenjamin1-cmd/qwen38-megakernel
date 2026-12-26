@@ -1787,6 +1787,10 @@ void MKEngine::truncate(int len) {
     std::vector<int> & seq = p_->seq;
     if (len < p_->hctl.dn_c || len > (int) seq.size())
         throw std::runtime_error("truncate: can only drop tokens emitted after the committed position");
+    if (const std::vector<int> * f = mkfeed::toks()) { // (tokens prefill would refuse: before the reply is cut for them)
+        check_ids(*f, len);
+        if (len + f->size() + 8 > (size_t) p_->ctx) throw std::runtime_error("the tokens to feed exceed the context");
+    }
     p_->ring_rewind(len); // MK_KV_WIN: the dropped positions' ring slots held window rows
     seq.resize(len);
     p_->cix.cut(len);
