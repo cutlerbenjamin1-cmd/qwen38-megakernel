@@ -1131,11 +1131,8 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
         }
     }
     __syncthreads();
-    int ok = 1, full = 0;
-    for (int t = 0; t < tl; t++) {
-        ok &= mi[SKMS_OK + t] == 1;
-        full |= mi[SKMS_OK + t] == 2;
-    }
+    int ok = 1;
+    for (int t = 0; t < tl; t++) ok &= mi[SKMS_OK + t] == 1;
     if (!ok) {
         SkHdr * const h = skm_hdr();
         if (warp < tl) {
@@ -1145,13 +1142,18 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
             if (lane == 0) {
                 h->cnt[t] = 0;
                 h->prev[t] = ms[SKMS_TH + t];
-                h->th[t] = mi[SKMS_OK + t] == 1 ? INFINITY : fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t] - 0.05f);
+                const float th = mi[SKMS_OK + t] == 1 ? INFINITY : fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t] - 0.05f);
+                h->th[t] = th;
+                if (th < SKM_LOW) mi[SKMS_OK + t] = 2; // (as sk_head_open: the bounds cannot tell such a row from one that is done with)
             }
         }
+        __syncthreads();
         if (tid == 0) {
             const int n = __ldcg(&h->again) + 1;
+            int full = n > SKM_ROUNDS;
+            for (int t = 0; t < tl; t++) full |= mi[SKMS_OK + t] == 2;
             h->again = n;
-            h->full = full || n > SKM_ROUNDS;
+            h->full = full;
             *cB.cnt = 0;
         }
         __syncthreads();
