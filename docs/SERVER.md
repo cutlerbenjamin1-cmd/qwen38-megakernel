@@ -397,6 +397,9 @@ was stopped would have resumed it, reads only what comes after it, and with exac
   F and exact reuse. A turn that added 2,000 tokens costs 245 MiB (q8_0) or 334 MiB (F), and nothing at all when the next
   one follows within the idle time. A longer `--keep-idle` writes less. Each save logs the bytes it wrote and the sum since
   the start; `/props` (`engine.saved_conversations`) and `/metrics` have them too.
+- **What it takes** (RTX 3090 under WSL2, preset F, exact reuse, one run): a conversation of 24,256 tokens was saved in 3.2 s
+  (842 MiB) and loaded in 1.2 s. Its follow-up had its first token 2.3 s after the request on the restarted server, and
+  12.4 s after it on a server that read the whole prompt.
 - **What it leaves out:** conversations under 4,096 tokens (read again in about 2 seconds), side requests' own ones, the
   ones parked with low priority, and a conversation with an image whose identity the server does not know. An image is
   saved as its place and the hash of its file; the encoder's output is in the KV rows, so it is not encoded again.
