@@ -1443,7 +1443,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     auto dev_bufs = [&] {
         hb.apart = dalloc<float>((size_t) NKV * MAX_CH * AR * 256);
         hb.aml = dalloc<float2>((size_t) NKV * MAX_CH * AR);
-        hb.da_rec = dalloc<float>((size_t) (hb.ctx / ATP + 1) * NH); // (3 bytes per position)
+        hb.da_rec = dalloc<float>(da_rec_n(hb.ctx)); // (3 bytes per position)
         hb.da_sc = dalloc<unsigned short>(MA_TILES);
         hb.da_ls = dalloc<int>(MA_PICK);
 #if MK_MAXD > 8

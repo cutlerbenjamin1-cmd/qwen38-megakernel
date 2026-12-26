@@ -32,7 +32,7 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
-         "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
+         "slots_deep", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list", "block_rule",
          "rows_q8", "rows_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -958,6 +958,57 @@ def case_slots_own(L):
     ok &= check(seen, "the own sequence's getters between them: its own sequence, committed position and checkpoints")
     ok &= check(got[:48] == slot_ref, f"slot 1 between own calls: the 48 greedy ids of slot 0 alone ({got[:6]}...)")
     ok &= check(seq0[n:n + 48] == own_ref, "own sequence between slot steps: the 48 greedy ids it gives alone")
+    L.mk_free(h)
+    return ok
+
+
+def case_slots_deep(L):
+    # slots longer than the engine's own context (as --agents opens them: 1,024 positions), one of them alone past the 12,288
+    # positions from which the draft head reads by its list: what it records for every tile of the slot's context stays off the
+    # own sequence's buffers (its state digest and its reply), and the slot alone gives the greedy ids of a batched launch,
+    # which drafts without the list
+    os.environ["MK_EXACT"] = "1"
+    L.mk_reset.argtypes = [vp]
+    L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    h = new(L, 1024)
+    if not check(bool(h), "engine, 1,024 positions", L):
+        return False
+    toks, n = ids(L, h)
+    text, out = reuse_text(700), (ctypes.c_int * 16)()
+    buf = (ctypes.c_int * len(text))()
+    m = min(L.mk_tokenize(h, text, len(text), buf, len(buf)), 17000)
+    ok = check(m > 16000, f"the slots' prompt has {m} tokens", L)
+
+    def digest():
+        a = (ctypes.c_ulonglong * max(1, L.mk_state_digest(h, None, 0)))()
+        return list(a[:L.mk_state_digest(h, a, len(a))])
+
+    def own_reply():
+        L.mk_reset(h)
+        got = [L.mk_prefill(h, toks, n)]
+        state = digest()
+        while len(got) < 48 and (k := L.mk_step(h, out, 16)) > 0:
+            got += out[:k]
+        return state, got[:48]
+    ref = own_reply()
+    ok &= check(len(ref[1]) == 48 and own_reply() == ref, "own sequence: the same state and 48 greedy ids twice", L)
+    ok &= check(L.mk_slots_open2(h, 2, 20480, 0) > 0, "slots_open 2 x 20480", L)
+    ok &= check(begin(L, h, 0, buf, m), "slot 0: begin + prefill", L)
+    L.mk_reset(h)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0, "own sequence: prefill", L)
+    state = digest()
+    alone = slot_ids(L, h, 0, 48)
+    now = digest()
+    diff = [i for i in range(len(state)) if len(now) != len(state) or now[i] != state[i]]
+    ok &= check(alone is not None and not diff, f"slot 0 alone, 48 tokens: the own sequence's state is as before ({len(diff)} words differ: {diff[:4]})", L)
+    ok &= check(own_reply() == ref, "own sequence: the state and the ids it gave before the slots", L)
+    ok &= check(begin(L, h, 0, buf, m) and slot_ids(L, h, 0, 48) == alone, "slot 0 alone again: the same 48 greedy ids", L)
+    ok &= check(all(begin(L, h, s, buf, m) for s in (0, 1)), "slots 0 and 1: begin + prefill", L)
+    sa, sout, cnt, got = (ctypes.c_int * 2)(0, 1), (ctypes.c_int * 32)(), (ctypes.c_int * 2)(), [[], []]
+    while min(map(len, got)) < 48 and L.mk_slots_step(h, sa, 2, sout, 16, cnt) == 0 and min(cnt) > 0:
+        for s in (0, 1):
+            got[s] += sout[16 * s:16 * s + cnt[s]]
+    ok &= check(got[0][:48] == alone and got[1][:48] == alone, f"both slots in batched launches: the 48 greedy ids of slot 0 alone ({(alone or [])[:6]}...)", L)
     L.mk_free(h)
     return ok
 

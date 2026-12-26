@@ -1463,6 +1463,8 @@ struct MKEngine::Impl {
     std::string kv_label() const;
     // device bytes of one lane of ctx positions (KV cache; state, rings, partials, ctl)
     size_t lane_bytes(int lctx) const;
+    // Bufs::da_rec in floats for a context of `rows` rows: a recording pass writes NH of them for every tile up to its position's
+    static size_t da_rec_n(int rows) { return (size_t) (rows / ATP + 1) * NH; }
     // floats of lm_head<16, true>'s logit lines: 32 per (row pair, warp), line k * nwarps + warp for a warp's k-th pair (~16 MB)
     size_t lmscr_n() const { return (size_t) (VOCAB / 2 + nsm * NW) * 32; }
     // a lane's Ctl allocation: the Ctl, then from LANE_DV_OFF on its draft vocabulary (the row count, then up to dv_base +
