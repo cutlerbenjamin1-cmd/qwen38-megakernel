@@ -41,9 +41,11 @@ enum { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2 };
 static int cudaMemcpy(void * d, const void * s, size_t n, int) { return memcpy(d, s, n), 0; }
 static int cudaMemcpyAsync(void * d, const void * s, size_t n, int, int) { return memcpy(d, s, n), 0; }
 static ModelW cWdev;
+namespace mkl {
+static int set_cW(const void * s, size_t n, size_t off) { return memcpy(reinterpret_cast<char *>(&cWdev) + off, s, n), 0; }
+static int set_cW_async(const void * s, size_t n, size_t off, int, int) { return set_cW(s, n, off); }
+}
 struct MKEngine { struct Impl {
-    static int one_cW(const void * s, size_t n, size_t off) { return memcpy(reinterpret_cast<char *>(&cWdev) + off, s, n), 0; }
-    static int one_cW_async(const void * s, size_t n, size_t off) { return one_cW(s, n, off); }
     struct Span {
         int pos, nx, ny;
         int n() const { return nx * ny; }

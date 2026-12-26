@@ -20,12 +20,10 @@
 
 namespace {
 __constant__ ModelW cW;
-#if MK_SOLO_TU || MK_DEV
+#if MK_DEV
 // one buffer set, at constant addresses: a field is an operand of the instruction that uses it
-#define MK_ONE_VIEW 1
 __constant__ Bufs cBs[1];
 #else
-#define MK_ONE_VIEW 0
 __constant__ Bufs cBs[NVIEW];
 __constant__ int cView;
 #endif
@@ -35,7 +33,7 @@ __constant__ L2Tune cL2; // (its own symbol: cB's fields are an LDS of s_view pl
 #else
 #define MK_ATT_PF_CTX (2 * ATT_BUCKET)
 #endif
-#if MK_ONE_VIEW
+#if MK_DEV
 #define cB cBs[0]
 #define MK_VIEW_INIT() \
     do {               \
@@ -2391,7 +2389,6 @@ __device__ __noinline__ void kv_store_emu(int8_t * q, __half * sc, const float (
 // Recent-window emulation ("win=N"): rows are stored as plain q8 and demoted to their slot's mode once they are older
 // than N positions. Re-quantises rows of positions p0 .. p1 - 1 of every emulated K / V slot (one warp per row; q8
 // in, kv_store_emu with the force bit out; sink rows are re-stored as q8, which is idempotent).
-#if !MK_SOLO_TU
 __global__ void __launch_bounds__(256) k_kv_demote(int p0, int p1) { MK_VIEW_INIT();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int n = p1 - p0;
@@ -2412,7 +2409,6 @@ __global__ void __launch_bounds__(256) k_kv_demote(int p0, int p1) { MK_VIEW_INI
         kv_store_emu(q, sc, v, mode | 1024, p);
     }
 }
-#endif
 #endif
 
 // fp16 store of one KV row (same lane layout)
@@ -2576,7 +2572,6 @@ __device__ __forceinline__ void kv_tile_to_f16(const uint8_t * src, __half * dK,
 // MK_KV_WIN after a checkpoint restore to position p1: the ring rows of positions p0 .. p1 - 1 may have been overwritten by
 // the abandoned continuation, so they are refilled from the main buffer (its low-bit values, re-stored as q8: the window
 // is at the main format's precision until those rows age out). One warp per row.
-#if !MK_SOLO_TU
 __global__ void __launch_bounds__(256) k_ring_refill(int p0, int p1) { MK_VIEW_INIT();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int n = p1 - p0;
@@ -2613,7 +2608,6 @@ __global__ void __launch_bounds__(256) k_ring_refill(int p0, int p1) { MK_VIEW_I
         kv_store_q8(cB.kvrp[w][slot] + rr * HD, cB.kvrs[w][slot] + rr * (HD / 32), v);
     }
 }
-#endif
 
 // async copy of q8 / q4..q7 K/V rows r < np of one tile (Kq / Ks, Vq / Vs: the tile's first row, kv_src) into the staging
 // layout (rows >= np: zero scales). Chunk order: the value chunks of K then V, then the rows' scale chunks (aq_issue's)
@@ -3975,7 +3969,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
         reinterpret_cast<int *>(sm + SM_ATTN_W48)[16 * (threadIdx.x >> 5) + l] =
             l == 0 ? n : l == 1 ? ws : l == 2 ? CS : l == 3 ? L_ctx : l == 4 ? nch : l == 5 ? (nw < 0 ? n : nw) : att_rank(b0);
     }
-#if !MK_ONE_VIEW
+#if !MK_DEV
     if ((threadIdx.x & 31) == 8) reinterpret_cast<const float **>(sm + SM_ATTN_W48)[8 * (threadIdx.x >> 5) + 4] = cB.qbuf;
 #endif
     __syncwarp();
@@ -3983,7 +3977,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
     // the q buffer from the scalar block: cB is cBs[s_view], so cB.qbuf at the item start is an LDS (queued behind the
     // q-norm / RoPE loads) -> LDC -> the q rows' address chain. With one view it is a constant operand
     auto w48qb = [&]() -> const float * {
-#if MK_ONE_VIEW
+#if MK_DEV
         return cB.qbuf;
 #else
         return reinterpret_cast<const float * const volatile *>(sm + SM_ATTN_W48)[8 * (tid_x() >> 5) + 4];
@@ -5748,7 +5742,7 @@ __device__ __forceinline__ void ml_begin(int n_commit) {
         s_mlb[0] = vc->n;
         s_mlb[1] = vc->dn_c;
         s_mlb[2] = n_commit;
-#if !MK_ONE_VIEW
+#if !MK_DEV
         s_mlb[3] = s_view;
 #endif
     }
@@ -6547,7 +6541,7 @@ __device__ __noinline__ void mtp_tail(const Launch & PL, int li, unsigned & epoc
     }
 }
 
-#if !MK_ONE_VIEW
+#if !MK_DEV
 // ---- batched launches (MKEngine::slots_step): the rows of several lanes in one pass ----
 // The weight phases run once over all rows (view 0's row buffers). The per-sequence phases run per lane in its main view
 // (its rows from row 0): attention, its combine and the delta-net core as the lanes' items back to back (no grid barrier
@@ -6775,7 +6769,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
     gsync(epoch, PH_LMHEAD);
     }
 }
-#endif // !MK_ONE_VIEW
+#endif // !MK_DEV
 
 #if MK_MAXD > 8
 // deep decode pass, T = MAXT + 1 .. MAXD as one MAXD-row pass (padding rows as main_forward's wide pass; bit-identical rows)
@@ -6859,7 +6853,7 @@ __device__ __noinline__ void main_forward_d(const Launch & P, unsigned & epoch) 
 }
 #endif
 
-#if !MK_ONE_VIEW
+#if !MK_DEV
 template <int T>
 __device__ void bench_phase(int which, int layer, uint8_t * /*sm*/, unsigned & epoch) {
     uint8_t * const sm = smem;
@@ -7171,7 +7165,7 @@ __device__ __noinline__ void mtp_batch(const Launch & P, unsigned & epoch) {
     }
 }
 #endif
-#endif // !MK_ONE_VIEW
+#endif // !MK_DEV
 
 // Egress: block 0 copies the launch's Ctl to a mapped host mirror after the launch's last grid barrier (step() reads the
 // mirror instead of a device-to-host copy), the barrier counts run on across launches (each launch starts from the counts
@@ -7193,7 +7187,7 @@ __device__ __forceinline__ void mk_egress() {
     }
 }
 
-#if !MK_ONE_VIEW
+#if !MK_DEV
 // a batched launch: the main pass, each lane's MTP passes (its full view: rows from 0), then mk_egress per lane
 __device__ __noinline__ void run_batch(const Launch & P, unsigned & epoch) {
     switch (P.T) {
@@ -7234,7 +7228,7 @@ __device__ __noinline__ void run_batch(const Launch & P, unsigned & epoch) {
 // P is __grid_constant__: the out-of-line callees take it by reference, and a plain parameter whose address is taken is
 // copied to local memory (320 B of the stack frame, which the driver reserves for every thread slot of the GPU)
 __global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch P) {
-#if !MK_ONE_VIEW
+#if !MK_DEV
     if (threadIdx.x == 0) s_view = P.view; // (MK_VIEW_INIT's, from the launch: a slot's lone step sets no cView)
     __syncthreads();
 #endif
@@ -7245,7 +7239,7 @@ __global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch
         s_c1b = __ldcg(cB.bar + C1_BASE);
         s_bar_k = 0;
     }
-#if !MK_ONE_VIEW
+#if !MK_DEV
     if (P.mode == MODE_BENCH) {
         if (P.last == 3) { // gsync bench: P.ndraft barriers of form P.score
             switch (P.score) {
@@ -7265,7 +7259,7 @@ __global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch
 #endif
     if (cB.prof && blockIdx.x == 0 && threadIdx.x == 0) cB.prof[0] = gtimer() << 8;
     if (threadIdx.x == 0) s_c1n = 0; // (C1 split edges passed: c1_wait's target)
-#if !MK_ONE_VIEW
+#if !MK_DEV
     if (P.nl > 0) {
         run_batch(P, epoch);
         return;
@@ -7296,7 +7290,6 @@ __global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch
     mk_egress();
 }
 
-#if !MK_SOLO_TU
 #include "prefill.cuh"
 
 // MK_FAULT (tests of the error path only, see Impl::fault_*): a kernel that traps, i.e. a sticky error
@@ -7363,18 +7356,13 @@ __global__ void kw_warm(const unsigned * stop, unsigned long long ns, int spin) 
 }
 
 #include "wv_dev.cuh"
-#endif // !MK_SOLO_TU
 
 } // namespace
 
 // mk_launch.h's definitions (the kernels and symbols above are in the anonymous namespace: the host TU reaches them here)
-#if MK_SOLO_TU
-namespace mks {
-#else
 namespace mkl {
-#endif
 
-unsigned long long abi_sig() { return mk_abi_sig(MK_SOLO_TU); }
+unsigned long long abi_sig() { return mk_abi_sig(); }
 extern const void * const k_mk_cycle = (const void *) ::mk_cycle;
 
 cudaError_t set_cW(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cW, src, count, offset); }
@@ -7427,7 +7415,6 @@ cudaError_t wv_deal_init(int nsm) {
 cudaError_t set_g_iq3s_grid(const void * src, size_t count, size_t offset) {
     return cudaMemcpyToSymbol(::g_iq3s_grid, src, count, offset);
 }
-#if !MK_SOLO_TU
 #if MK_DEV
 cudaError_t set_cView(const void *, size_t, size_t) { return cudaErrorNotSupported; }
 #else
@@ -7654,6 +7641,5 @@ MKL_MMH(pf::TQ4K, true, 1) MKL_MMH(pf::TQ5K, true, 1) MKL_MMH(pf::TIQ4, true, 1)
     template void pf_mmh_mix_attr<TG, LG, TU, LU>();
 MK_GLU_MIX_PAIRS(MKL_MIX)
 #undef MKL_MIX
-#endif // !MK_SOLO_TU
 
-} // namespace mkl, mks
+} // namespace mkl

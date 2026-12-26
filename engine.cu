@@ -133,12 +133,13 @@ bool MKEngine::Impl::dv_add(const int * toks, size_t n) {
         dv_pin[dv_base + DV_EXTRA] = rows;
         CK(cudaMemcpyAsync(dv_dev + n0, dv_pin + n0, k * 4, cudaMemcpyHostToDevice, 0));
         if (cur)
-            CK(one_cW_async(dv_pin + dv_base + DV_EXTRA, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+            CK(mkl::set_cW_async(dv_pin + dv_base + DV_EXTRA, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N),
+                                 cudaMemcpyHostToDevice, 0));
         if (dv_nw) CK(cudaMemcpyAsync(dv_nw, dv_pin + dv_base + DV_EXTRA, sizeof(int), cudaMemcpyHostToDevice, 0));
     } else {
         CK(cudaMemcpy(dv_dev + n0, dv_ids.data() + n0, k * 4, cudaMemcpyHostToDevice));
         if (dv_nw) CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
-        if (cur) CK(one_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        if (cur) CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     }
     if (cur) {
         hw.draft_ids = dv_dev;
@@ -180,8 +181,8 @@ void MKEngine::Impl::dv_point() {
     if (dv_in.empty() || (hw.draft_ids == dv_dev && hw.head_d.N == (int) dv_ids.size())) return;
     const int rows = (int) dv_ids.size();
     hw.draft_ids = nullptr; // (no list's until both copies are in: after one that fails the next call makes them again)
-    CK(one_cW(&dv_dev, sizeof(dv_dev), offsetof(ModelW, draft_ids)));
-    CK(one_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    CK(mkl::set_cW(&dv_dev, sizeof(dv_dev), offsetof(ModelW, draft_ids)));
+    CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     hw.draft_ids = dv_dev;
     hw.head_d.N = rows;
 }
@@ -254,7 +255,7 @@ void MKEngine::Impl::dv_truncate(size_t n) {
     if (hw.draft_ids == dv_dev) { // (cW's list: as dv_add)
         const int rows = (int) n;
         hw.draft_ids = nullptr;
-        CK(one_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
         hw.draft_ids = dv_dev;
         hw.head_d.N = rows;
     }
@@ -476,58 +477,6 @@ void MKEngine::Impl::emb_reserve() {
     emb_cap = floats; // (last: after a call above failed, the next image prompt allocates again)
 }
 
-const void * MKEngine::Impl::one_cycle() const {
-#if MK_SOLO_MOD
-    if (solo && !(alt_i >= 0 && alt[alt_i].main)) return mks::k_mk_cycle;
-#endif
-    return mkl::k_mk_cycle;
-}
-
-const void * MKEngine::Impl::one_kernel() {
-#if MK_SOLO_MOD
-    if (solo && !(one_ok && memcmp(&one_cb, &hb, sizeof(Bufs)) == 0)) { // (another sequence, or a buffer allocated since)
-        one_ok = false;
-        CK(mks::set_cBs_async(&hb, sizeof(Bufs), 0, cudaMemcpyHostToDevice, 0));
-        memcpy(&one_cb, &hb, sizeof(Bufs));
-        one_ok = true;
-    }
-#endif
-    return one_cycle();
-}
-
-cudaError_t MKEngine::Impl::one_cW(const void * src, size_t n, size_t off) {
-#if MK_SOLO_MOD
-    if (solo && !alt.empty()) return MK_BOTH(set_cW(src, n, off));
-    if (solo) return mks::set_cW(src, n, off);
-#endif
-    return mkl::set_cW(src, n, off);
-}
-
-cudaError_t MKEngine::Impl::one_cW_async(const void * src, size_t n, size_t off) {
-#if MK_SOLO_MOD
-    if (solo && !alt.empty()) return MK_BOTH(set_cW_async(src, n, off, cudaMemcpyHostToDevice, 0));
-    if (solo) return mks::set_cW_async(src, n, off, cudaMemcpyHostToDevice, 0);
-#endif
-    return mkl::set_cW_async(src, n, off, cudaMemcpyHostToDevice, 0);
-}
-
-cudaError_t MKEngine::Impl::one_cW_get(void * dst, size_t n, size_t off) const {
-#if MK_SOLO_MOD
-    if (solo) return mks::get_cW(dst, n, off);
-#endif
-    return mkl::get_cW(dst, n, off);
-}
-
-void MKEngine::Impl::cycle_load(const void * k) {
-    cudaFuncAttributes fa{};
-    CK(cudaFuncGetAttributes(&fa, k));
-    if ((size_t) fa.localSizeBytes > stack_res) {
-        CK(cudaDeviceSetLimit(cudaLimitStackSize, (size_t) fa.localSizeBytes));
-        stack_res = (size_t) fa.localSizeBytes;
-    }
-    CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, SM_TOTAL));
-}
-
 void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only) {
     launch_start(mode, T, last, score, mtp_only);
     launch_end();
@@ -579,7 +528,6 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
         if (mode == MODE_DECODE) alt_next();
     }
     void * args[] = {&L};
-    const void * const kernel = one_kernel();
     ck_wait_restore(); // (cheap no-ops unless a checkpoint copy is pending on ck_st)
     ck_guard_state();
     ring_snap_guard();
@@ -595,7 +543,7 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
         bar_live = true;
     }
     if (profiling) CK(cudaMemsetAsync(hb.prof, 0, (4096 + 1024 * 128) * 8));
-    CK(cudaLaunchCooperativeKernel(kernel, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
+    CK(cudaLaunchCooperativeKernel(mkl::k_mk_cycle, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
     cand_rows = 0;
     if (mode == MODE_DECODE && smp_temp > 0.f) cand_fetch(T);
     wd_T = T;
@@ -678,25 +626,15 @@ static double g_sub[MAXD + 1][PH_COUNT][4];
 static long g_sub_n[MAXD + 1][PH_COUNT];
 #endif
 
-// "arm;arm;...": an arm is a list of main, tune=N, mix8=N, mix5=N (the policy keys), "" the engine as it runs without it
+// "arm;arm;...": an arm is a list of the policy keys tune=N, mix8=N, mix5=N, "" the engine as it runs without it
 void MKEngine::Impl::alt_parse(const char * s) {
     std::istringstream in(std::string(s) + ";");
     for (std::string a; std::getline(in, a, ';');) {
         ProfArm arm;
         arm.name = a.empty() ? "served" : a;
-        std::istringstream it(a);
-        std::string keys;
-        for (std::string k; std::getline(it, k, ',');) {
-            if (k == "main") arm.main = true;
-            else keys += k + ",";
-        }
         int dq4 = -1;
-        arm.pol = policy_parse(keys, dq4);
+        arm.pol = policy_parse(a, dq4);
         alt.push_back(arm);
-    }
-    if (std::any_of(alt.begin(), alt.end(), [](const ProfArm & a) { return a.main; })) {
-        if (!solo) throw std::runtime_error("MK_PROFILE_ALT: main needs an engine that runs qwen38_solo.cu's kernel");
-        cycle_load(mkl::k_mk_cycle);
     }
 }
 
@@ -962,7 +900,6 @@ void MKEngine::Impl::gsync_bench_host(int N) {
 
 void MKEngine::Impl::bench() {
     if (MK_DEV) throw std::runtime_error("the bench launches are not in a developer build (MK_DEV=1)");
-    cycle_load(mkl::k_mk_cycle);
     bar_live = false; // (these launches zero the barrier words themselves and leave no BAR_BASE)
     if (const auto g = mkenv::opt_int("MK_GSB")) {
         gsync_bench_host(std::max(1, *g));
@@ -1161,12 +1098,8 @@ MKEngine::MKEngine(const std::string & path, int ctx, int n_draft, const std::st
     : p_(nullptr), n_draft_(n_draft) {
     if (n_draft < 0 || n_draft > MAXD - 1) throw std::runtime_error("n_draft must be in [0, " + std::to_string(MAXD - 1) + "]");
     if (ctx < 1) throw std::runtime_error("context of " + std::to_string(ctx) + " positions (-c): expected at least 1");
-    if (mkl::abi_sig() != mk_abi_sig(false))
+    if (mkl::abi_sig() != mk_abi_sig())
         throw std::runtime_error("engine build: the device object (qwen38_mk.cu) was compiled with other settings than the host files: rebuild both");
-#if MK_SOLO_MOD
-    if (mks::abi_sig() != mk_abi_sig(true))
-        throw std::runtime_error("engine build: the device object of qwen38_solo.cu was compiled with other settings than the host files: rebuild both");
-#endif
     const char * pol = getenv("MK_POLICY");
     int dq4 = -1;
     try { // (a typing error is refused here, before the weights load)
@@ -1252,7 +1185,7 @@ void MKEngine::Impl::set_tune(const Policy & p) {
         throw std::runtime_error("policy mix8 / mix5: not with MK_ATT_I8");
     hw.tune = p.tune, hw.mix8 = p.mix8, hw.mix5 = p.mix5;
     static_assert(offsetof(ModelW, mix5) == offsetof(ModelW, tune) + 2 * sizeof(int), "one copy of the three");
-    CK(MK_BOTH(set_cW(&hw.tune, 3 * sizeof(int), offsetof(ModelW, tune))));
+    CK(mkl::set_cW(&hw.tune, 3 * sizeof(int), offsetof(ModelW, tune)));
 }
 
 auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy {
@@ -1312,7 +1245,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "newest") pol.newest = pol_int(k, v, 0, 1, "0 or 1"); // (from the next prefill)
         else if (k == "feed") pol.feed = pol_int(k, v, 0, TOPK_MAX, "an integer from 0 to 32");
-        else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 7");
+        else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 3");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else throw std::runtime_error("policy: unknown key " + k);
@@ -2127,7 +2060,7 @@ std::vector<int> MKEngine::draft_vocab() {
     const Impl & I = *p_;
     if (I.dv_in.empty()) return {};
     int n = 0;
-    CK(I.one_cW_get(&n, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+    CK(mkl::get_cW(&n, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     std::vector<int> v((size_t) std::max(n, 0));
     if (n > 0) CK(cudaMemcpy(v.data(), I.hw.draft_ids, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost));
     if (v != I.dv_ids || I.hw.head_d.N != n) throw std::runtime_error("draft vocabulary: the device's rows differ from the host's list");
