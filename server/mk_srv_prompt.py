@@ -474,6 +474,8 @@ class PromptMixin:
         (not tool_choice "none"); all three for cache_switch's side request rule"""
         eng = self.eng
         self.cache_pre, self.cache_s, seq = "", 0.0, None
+        if self.keep is not None:  # (--keep-conversations: first, so that what it loads is the live conversation below)
+            self.keep_switch(toks, [(p, im.n, im.key) for p, im in images])
         if self.parked is not None:  # (the host cache: --side-max / --park-mib)
             seq = self.cache_switch(toks, [(p, im.n, im.key) for p, im in images], first_turn, max_tokens, tools)
         if seq is None:
@@ -544,6 +546,7 @@ class PromptMixin:
         # the last checkpoint at or before the divergence (all of them sit inside earlier batched prefills, on the
         # absolute 32-token scan grid) and prefilling from there computes what a prefill from 0 computes, bit for bit.
         if seq and lcp >= eng.committed() and not eng.exact:
+            self.keep_turn(toks, match, eng.committed())
             eng.truncate(lcp)
             self.cache_note = f"{had}: continued from there"
             r = feed(lcp)
@@ -551,9 +554,11 @@ class PromptMixin:
             # the last checkpoint at or before the divergence (one inside a kept image: the image is fed again)
             ck = max((p for p in eng.checkpoints() if 0 < p <= lcp), default=0)
             if ck and eng.rewind_to(ck):
+                self.keep_turn(toks, match, ck)
                 self.cache_note = f"{had}: resumed at the checkpoint at {ck:,}"
                 r = resume(ck)
             else:
+                self.keep_turn(toks, match, 0)
                 eng.reset()
                 self.cache_note = ("nothing cached" if not seq else f"CACHE MISS: {had}, no checkpoint before that"
                                    if match >= MISS_MIN else f"nothing reused: {had}")

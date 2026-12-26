@@ -65,6 +65,8 @@ class WebpTests(unittest.TestCase):
 
     def test_what_is_refused_before_ffmpeg(self) -> None:
         mk = self.mk
+        for kind in (b"VP8X", b"VP8L", b"VP8 "):  # (a chunk header that is the file's last 8 bytes)
+            self.refused(riff(kind + struct.pack("<I", 10)), "no picture in it")
         self.refused(RED_LOSSY, "WebP is not supported here (it needs ffmpeg on the server): send PNG or JPEG", exe=None)
         self.refused(riff(vp8l(16384, 16384)), "over the limit of 100000000 pixels (MK_IMAGE_MAX_PIXELS)")
         self.refused(riff(vp8x(1 << 24, 1 << 24), vp8l(8, 8)), "sizes do not agree")

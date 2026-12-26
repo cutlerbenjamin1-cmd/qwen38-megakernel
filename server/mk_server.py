@@ -60,6 +60,7 @@ from mk_http import listen, make_handler, make_loading_handler
 from mk_limits import TIMEOUT_S, env_int
 from mk_log import CON, log
 from mk_media import VideoDecoder, video_codecs
+from mk_srv_keep import keep_folder
 from mk_srv_prompt import drop_null_thinking, thinking_flag_error
 from mk_template import ChatTemplateArg, chat_template_source, jinja2_too_old
 from mk_think import CAP_AUTO_MIN, CAP_AUTO_MOST, parse_cap
@@ -206,6 +207,16 @@ def main():
     ap.add_argument("--park-cks", type=int, default=2, metavar="N",
                     help="checkpoints kept with a parked conversation (the newest, besides its pinned ones: --ck-pin; with "
                          "exact reuse any checkpoint gives the same bits, fewer only mean more re-prefill after an edit)")
+    ap.add_argument("--keep-conversations", nargs="?", const="1", default=os.environ.get("MK_KEEP_CONVERSATIONS") or None,
+                    metavar="DIR",
+                    help="save the conversations in memory to disk while no request runs, and go on with them after a restart "
+                         "(same model and settings): the next prompt of one reads only its new tokens. DIR, or without one a "
+                         "folder of the user's local application data / cache. The files hold the conversations' token ids; "
+                         "not with --agents (off by default; 0: off; env MK_KEEP_CONVERSATIONS, 1: the default folder)")
+    ap.add_argument("--keep-idle", type=int, default=env_int("MK_KEEP_IDLE_S", 60, 1), metavar="S",
+                    help="seconds without a request before the conversations that changed are saved (env MK_KEEP_IDLE_S)")
+    ap.add_argument("--keep-mib", type=int, default=env_int("MK_KEEP_MIB", 32768, 1), metavar="MIB",
+                    help="most the saved conversations take on disk: the oldest are deleted first (env MK_KEEP_MIB)")
     ap.add_argument("--content-specials", choices=["text", "parse"],
                     default=os.environ.get("MK_CONTENT_SPECIALS") or "text",
                     help="special-token text (<|im_end|>, <|im_start|>, ...) inside messages, tool results, tool calls and "
@@ -325,6 +336,9 @@ def main():
     for k in ("side_max", "park_mib", "park_min", "park_cks", "image_cache_mb", "video_cache_mb"):
         if getattr(args, k) < 0:
             ap.error(f"--{k.replace('_', '-')}: expected a number >= 0")
+    if args.keep_idle < 1 or args.keep_mib < 1:
+        ap.error("--keep-idle / --keep-mib: expected a number >= 1")
+    args.keep_conversations = keep_folder(args.keep_conversations)
     try:
         args.video_codecs = video_codecs(args.video_codecs)
     except ValueError as e:

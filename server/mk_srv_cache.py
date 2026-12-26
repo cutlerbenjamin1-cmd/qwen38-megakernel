@@ -15,6 +15,7 @@ class Parked:
         self.id, self.seq, self.cks, self.committed = pid, seq, cks, committed
         self.img_spans, self.gen, self.nbytes, self.t, self.side = img_spans, gen, nbytes, time.time(), side
         self.low, self.tools, self.pins = low, tools, tuple(pins)
+        self.kept = None  # its files (mk_srv_keep.Conversation; None: not on disk)
 
 
 SIDE_STORE_MIB = 1024  # host store of side requests when parking is off (--park-mib 0)
@@ -63,7 +64,7 @@ class CacheMixin:
         conversation cannot be parked, the pre-warm is a side request: it never costs that conversation. Returns the
         engine's sequence, None when a switch changed it (load_prompt then reads it)."""
         eng, a = self.eng, self.args
-        self.cache_pre, self.next_low, self.debris = "", "", None
+        self.next_low, self.debris = "", None
         seq = eng.sequence()
         live = self.resume_point(seq, eng.committed(), eng.checkpoints(), self.img_spans, toks, spans)
         lost = len(seq) - live[2]  # cached positions the normal path would discard
@@ -190,6 +191,7 @@ class CacheMixin:
     def evict(self, pid, why):
         e = self.parked.pop(pid)
         self.eng.park_drop(pid)
+        self.keep_drop(e.kept)
         self.count(park_evictions=1)
         self.store_update()
         # (on the prompt line: a later request for it prefills in full, and this says why; after a side request's reply
@@ -237,6 +239,7 @@ class CacheMixin:
             return
         e = Parked(pid, seq, cks, eng.committed(), self.img_spans, self.live_gen, need, low=bool(low),
                    tools=self.live_tools, pins=pins)
+        e.kept, self.live_kept = self.live_kept, None
         self.parked[pid] = e
         info = self.store_update()
         self.count(parks=1)
@@ -255,9 +258,12 @@ class CacheMixin:
         except RuntimeError:  # (an engine error: the entry goes too, with its host memory)
             self.parked.pop(e.id, None)
             eng.park_drop(e.id)
+            self.keep_drop(e.kept)
             self.store_update()
             raise
         del self.parked[e.id]
+        self.keep_release()
+        self.live_kept = e.kept
         self.img_spans, self.live_gen, self.live_tools, self.live_low = e.img_spans, e.gen, e.tools, ""
         info = self.store_update()
         self.count(park_restores=1)
@@ -291,6 +297,7 @@ class CacheMixin:
             log(f"#{self.rid} side request: no room in the host store: the cached {len(seq):,} tok are not kept")
             return
         self.side = (len(seq), self.img_spans, self.live_gen, self.live_tools, self.live_low, after)
+        self.side_kept, self.live_kept = self.live_kept, None
         self.side_ready = False
         self.count(side_requests=1)
         self.cache_pre += f"side request: the cached {len(seq):,} tok are kept aside; "
@@ -347,6 +354,7 @@ class CacheMixin:
             return
         n, spans, gen, tools, low, after = self.side
         self.side, eng, a = None, self.eng, self.args
+        kept_files, self.side_kept = self.side_kept, None
         ok, pid, own, room = False, None, None, True
         try:
             if eng.side_active():
@@ -377,8 +385,10 @@ class CacheMixin:
                     f"{info.get('side_park_ms', 0.0):.0f} ms | {len(self.parked)} parked, {mib(info['used'])} in use")
         elif own is not None and ok:
             kept = "; its own conversation was not parked (no room in the host store)"
+        if not ok:
+            self.keep_drop(kept_files)
         if ok:
-            self.img_spans, self.live_gen, self.live_tools = spans, gen, tools
+            self.img_spans, self.live_gen, self.live_tools, self.live_kept = spans, gen, tools, kept_files
             self.live_low = after if after and self.answer_tokens >= SUMMARY_ANSWER_MIN else low
             # (its own conversation not parked: a loss, its next turn prefills in full; else routine bookkeeping)
             (log if own is not None and pid is None else vlog)(

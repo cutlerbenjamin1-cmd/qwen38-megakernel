@@ -1,4 +1,4 @@
-"""A typing error in MK_KV, MK_KV_WIN, MK_POLICY or MK_PF_CAP is refused before the weights load. load_checks.h's readers of
+"""A typing error in MK_KV, MK_KV_WIN, MK_POLICY, MK_PF_CAP or a prefill switch is refused before the weights load. load_checks.h's readers of
 the first two, built as a small library (a C++ compiler on PATH), against a model of their grammar in Python; the order of
 the load's steps, and of the policy's reading ahead of them, in the sources."""
 import ctypes
@@ -141,7 +141,7 @@ class OrderTests(unittest.TestCase):
 
     def test_the_settings_are_read_before_the_weights(self) -> None:
         # (the first read-ahead thread, the CUDA context, the first upload)
-        for t in ("mkload::parse_kv(", "mkload::parse_kv_win(", 'mkenv::opt_int("MK_PF_CAP");'):
+        for t in ("mkload::parse_kv(", "mkload::parse_kv_win(", 'mkenv::opt_int("MK_PF_CAP");', "    pf_switches();\n"):
             self.order("loader.cu", t, "pfx.reset(new Prefetch(file, nio, (size_t) 3 << 30));", 'lc.scope("CUDA context")',
                        "upl.start(cuda_dev);")
 

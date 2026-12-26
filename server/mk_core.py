@@ -18,13 +18,14 @@ from mk_slots import FifoLock, SLOT_OWN_CTX, SlotScheduler
 from mk_srv_cache import CacheMixin, SIDE_STORE_MIB
 from mk_srv_gen import GenerateMixin
 from mk_srv_info import InfoMixin
+from mk_srv_keep import KeepMixin
 from mk_srv_prompt import MISS_MIN, PromptMixin
 from mk_speed import CYCLE_FIT, FIT_MODEL_BYTES, SpeedAlarm
 from mk_template import CHATML_TEMPLATE, TEMPLATE_EXAMPLE, LiteralTemplate, effort_high, make_template
 from mk_think import CAP_AUTO_MOST, cap_text
 
 
-class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
+class Server(CacheMixin, KeepMixin, InfoMixin, PromptMixin, GenerateMixin):
     vision = None   # Vision (--mmproj), else text only
     decoder = None  # VideoDecoder (an ffmpeg was found): video input with the vision encoder
     video_ok = False  # video input works in this process (mmproj loaded, frame-pair encoder, ffmpeg): /props
@@ -140,6 +141,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
         self.lock = FifoLock()
         self.warned = set()
         self.setup_slots(args)
+        self.setup_keep(args)
         pin = getattr(self.eng, "pinned_mib", lambda: None)()  # (page-locked host memory; None: an older library)
         if pin is not None:
             more = f"; the host cache pins up to {self.store_mib:,} MiB more as it fills" if self.parked is not None else ""
@@ -345,6 +347,10 @@ class SlotServer(Server):
 
     def setup_store(self, args):
         """(no host cache: side requests and parked conversations move the engine's one sequence aside)"""
+
+    def setup_keep(self, args):
+        if getattr(args, "keep_conversations", None):
+            log("--keep-conversations ignored: the slots' conversations are not saved (the server without --agents saves its own)")
 
     def setup_slots(self, args):
         if not getattr(self.eng, "slots", False):

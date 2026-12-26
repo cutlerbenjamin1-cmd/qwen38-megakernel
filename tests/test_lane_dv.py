@@ -61,20 +61,18 @@ static void host_wait() {
 static int cudaMemcpy(void * d, const void * s, size_t n, int) { ops += tag(d); host_wait(); memcpy(d, s, n); return 0; }
 static int cudaMemcpyAsync(void * d, const void * s, size_t n, int, int) { ops += tag(d); late.push_back({d, s, n, {}}); return 0; }
 static int fail_at = 0; // (the write to cW from now on that fails: 0 none)
-namespace mkl {
-static int set_cW(const void * s, size_t n, size_t off) {
+static int one_cW(const void * s, size_t n, size_t off) { // (the module that drafts: engine.cu's members of these names)
     if (fail_at > 0 && --fail_at == 0) return 1;
     ops += off == offsetof(ModelW, draft_ids) ? 'p' : 'c';
     host_wait();
     memcpy(reinterpret_cast<char *>(&cWdev) + off, s, n);
     return 0;
 }
-static int set_cW_async(const void * s, size_t n, size_t off, int, int) {
+static int one_cW_async(const void * s, size_t n, size_t off) {
     if (fail_at > 0 && --fail_at == 0) return 1;
     ops += 'c';
     late.push_back({reinterpret_cast<char *>(&cWdev) + off, s, n, {}});
     return 0;
-}
 }
 struct MKEngine { struct Impl {
     struct Span {

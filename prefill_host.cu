@@ -189,7 +189,6 @@ void MKEngine::Impl::pf_init() {
         CK(cudaStreamCreateWithFlags(&pf_s3, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&pf_e2, cudaEventDisableTiming));
     }
-    pf_switches(); // (a bad value stops the load)
     if (const auto e = mkenv::opt_int("MK_PF_SYNC")) pf_sync = *e != 0;
     if (const auto e = mkenv::opt_int("MK_PF_GAPS")) pf_gaps = *e != 0;
     for (cudaEvent_t & e : pf_cev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
