@@ -1245,7 +1245,7 @@ __device__ __noinline__ void embed_prologue(RowTab rt = RowTab{}) {
                 v = embed_elem_other(tok, s, e);
             }
             cB.x[t * D + e] = v;
-            q32_store(cB.qn, t, j, v * w0[e], v * v, true);
+            q32_store(cB.qn, t, j, v * w0[e], __fmul_rn(v, v), true);
         }
         return;
     }
@@ -1272,7 +1272,7 @@ __device__ __noinline__ void embed_prologue(RowTab rt = RowTab{}) {
         v = embed_elem_other(tok, s, e);
     }
     cB.x[t * D + e] = v;
-    q32_store(cB.qn, t, j, v * w0[e], v * v, true);
+    q32_store(cB.qn, t, j, v * w0[e], __fmul_rn(v, v), true);
 }
 
 // ffn_down (K = FF) whole-K rows out of line (half_rows) at the T of mask bit T: inlined into resid32's item loop,
@@ -1314,7 +1314,7 @@ __device__ __noinline__ void resid32(const Mat W, const QBuf in, float * x, bool
             float xv = s_res[t * 32 + lane];
             if (add) xv += __ldcg(x + t * D + row);
             x[t * D + row] = xv;
-            q32_store(cB.qn, t, j, xv * wnext[row], xv * xv, true);
+            q32_store(cB.qn, t, j, xv * wnext[row], __fmul_rn(xv, xv), true);
         }
         __syncthreads();
     };
