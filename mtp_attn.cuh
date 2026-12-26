@@ -68,8 +68,8 @@ __device__ __forceinline__ int ma_frag_row(int lane, int ld) { return (lane & 7)
 // expands the low-bit K(j + 1) and V(j - 1) to bytes (warps 4-11 and 13-15, V's last 8 rows 4-11: the softmax warp sets the
 // pace when it expands rows too) and issues the copies of K(j + 4) and V(j + 2) (warps 12-15) into the stages that K(j - 1) and V(j - 3) left at the last barrier. So a copy has two intervals to land (three
 // on an all-q8 slot, which has nothing to expand): with one row the products are short and the copies' latency sets the pace.
-// The kernel for slots that are not in the row format: a build without those formats (MK_KV_OLD=0) leaves it out
-#if !defined(MK_KV_OLD) || MK_KV_OLD || MK_MAXD > 8 || MK_ATT_I8
+// The kernel for slots that are not in the row format: a build without those formats (KV_OLD 0) leaves it out
+#if !defined(KV_OLD) || KV_OLD
 #define MA_OLD 1
 #else
 #define MA_OLD 0
