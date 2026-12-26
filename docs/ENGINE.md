@@ -333,8 +333,25 @@ and greedy output stays independent of the draft depth. Each ring holds `(ceil(W
 head; the 32 take the draft rows a launch writes past its partition. Why the presets use W = 2048:
 [CONFIGURATION.md](CONFIGURATION.md#choosing-the-window-and-rotation). The decode attention expands low-bit tiles in
 shared memory to bytes in the q8_0 layout (left biased, q + 2^(bits - 1): its fp16 conversion subtracts the bias for
-free) and runs the same pipelined kernel as the q8_0 cache; the prefill attention expands low-bit K tiles to int8. With
-exact reuse, each checkpoint also holds the window rings as of its position. The `MK_KV` syntax and the presets C, D,
+free) and runs the same pipelined kernel as the q8_0 cache; the prefill attention expands low-bit K tiles to int8.
+
+Layers with K at 5 or 6 bits and V at 5 (presets D and F) use the row format instead (`kvrow.cuh`, `MK_KV_ROW`): K and V
+Hadamard-rotated, one fp16 scale S per row, a whole number r = 1 .. 8 (6 bits: 1 .. 4) per 8 values, value = S x r x
+code. r x code fits 8 bits, so both products run on int8 tensor cores: a score is one int32 sum over the 256 values,
+times the query's and the key's scale; V's scale joins the scores as a logarithm, and P, rounded to 8 bits against its
+largest value in the tile (prefill: two tiles), multiplies V's integers. That rounding is the arithmetic's largest error,
+but smaller than the 5-bit rows' own; layers with 8 bits on both sides (`MK_KV_ROW=2`) take P in 16 bits, in two
+products. The codes, their high bits as bit planes, and the 16 bytes that hold the 8 scales elsewhere (here the ratios in
+3 bits each and S) take the same bytes per row, so everything that copies rows (parking, checkpoints, slots, state files)
+treats both alike. Decode: `attn_row.cuh`, one kernel for every row count and context; prefill: `prefill_row.cuh`, two
+tiles per step.
+
+When every side has a window ring (D, E, F, not C and D'), the main buffers end where the window of a full context
+starts (`Bufs::kvn`, 2,624 to 3,200 rows per KV head before the cache's end with W = 2048): a launch never reads the rows
+after it from them. Parking, side requests, state files and saved conversations leave those rows out; a conversation saved
+that close to the end of its context does not load into an engine with a larger one, which would read them.
+
+With exact reuse, each checkpoint also holds the window rings as of its position. The `MK_KV` syntax and the presets C, D,
 D', E and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accuracy, VRAM and speed:
 [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
@@ -346,9 +363,10 @@ the CUDA sysmem fallback (Windows, WSL2) puts the rest in system memory, read ov
 the fallback (Linux) the allocation fails with an error that names the cache's size, the free memory and what fits.
 `--agents`' slots have their own check (`MK_SLOT_SPILL`).
 
-Each layer's cache and the RoPE table hold 2 x MAXD rows (`KV_PAD`: 16, ~0.6 MB in all; 32 in the deep-pass build)
-past the context: with more than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to
-4 positions past it (the deep-pass build: with more than 9 drafts, up to 12).
+Each layer's cache and the RoPE table hold 2 x MAXD rows (`KV_PAD`: 16, 32 in the deep-pass build) past the context,
+rounded up to a multiple of 64 rows (`kv_rows`; the row format's kernels copy whole tiles), ~2 MB in all: with more
+than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to 4 positions past it (the
+deep-pass build: with more than 9 drafts, up to 12).
 
 In the per-layer scans made for the low-bit formats, K was ~2.3x as sensitive as V, and no setting that saved 0.5 GB
 or more stayed within the KL-divergence noise of the q8_0 cache, so the presets are opt-in.

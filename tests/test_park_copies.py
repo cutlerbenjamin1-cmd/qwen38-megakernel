@@ -105,7 +105,7 @@ struct MKEngine {
 struct MKEngine::Impl {
 @AFTER@
     struct {
-        int ctx = 0, kvq8 = 1, kvwin = 0, kvrc = 0;
+        int ctx = 0, kvq8 = 1, kvwin = 0, kvrc = 0, kvn = 0;
         int kvb[2][N_ATT_SLOTS] = {};
         int8_t * kvp[2][N_ATT_SLOTS] = {};
         __half * kvs[2][N_ATT_SLOTS] = {};
@@ -261,9 +261,10 @@ static char * dev(size_t n) {
     return DEV.back().data();
 }
 struct Arr { char * row0; size_t rb; };
+static int held_rows() { return I.hb.kvq8 ? I.hb.kvn : I.hb.ctx; } // (the main buffers' rows: positions past them are in the rings alone)
 static std::vector<Arr> arrays() { // every KV array as kv_put lays them (its formula, not kv_pieces')
     std::vector<Arr> v;
-    const size_t cx = (size_t) I.hb.ctx;
+    const size_t cx = (size_t) held_rows();
     for (int s = 0; s < I.kv_slots; s++)
         for (int w = 0; w < 2; w++)
             for (int g = 0; g < NKV; g++)
@@ -295,6 +296,7 @@ static void fill(char * p, size_t n) {
 }
 static std::string rows(int a, int b) {
     std::string s;
+    b = std::min(b, held_rows()), a = std::min(a, b);
     for (const Arr & x : arrays()) s.append(x.row0 + (size_t) a * x.rb, (size_t) (b - a) * x.rb);
     return s;
 }
@@ -345,11 +347,17 @@ template <class F> static bool throws(F f) {
     return false;
 }
 // the C API's copies of an entry just parked and of the live sequence it was made from, and the rows' way back
+static std::string kept(int a, int b) { // rows a .. b - 1 as keep_rows writes them: zeros for those the main buffers do not hold
+    std::string s;
+    const int m = std::max(a, std::min(b, held_rows()));
+    for (const Arr & x : arrays()) s.append(x.row0 + (size_t) a * x.rb, (size_t) (m - a) * x.rb), s.append((size_t) (b - m) * x.rb, '\0');
+    return s;
+}
 static bool keep_ok(int id) {
     const MKEngine::Impl::Parked & e = I.parked.at(id);
     const size_t d2h = D2H, h2d = H2D, ktb = I.kv_token_bytes(); // (the copies the other checks count: not these)
     const int a = (int) (RNG() % (unsigned) e.top), b = a + 1 + (int) (RNG() % (unsigned) (e.top - a));
-    const std::string want = rows(a, b);
+    const std::string want = kept(a, b);
     std::string buf(want.size() + 1, 'x');
     const int cap = (int) want.size();
     for (int k : {id, 0}) {
@@ -375,7 +383,7 @@ static bool keep_ok(int id) {
     }
     // back into an engine without a sequence, in two files of which the first counts to `cut` only
     const int T = e.top, m = 1 + (int) (RNG() % (unsigned) T), cut = 1 + (int) (RNG() % (unsigned) m);
-    const std::string all = rows(0, T), one = rows(0, m), two = rows(cut, T);
+    const std::string all = rows(0, T), one = kept(0, m), two = kept(cut, T);
     const std::vector<int> seq = I.seq;
     const int lo = I.kw_lo, hi = I.kw_hi, on = I.sw_on;
     const size_t past = (size_t) (I.hb.ctx - T);
@@ -383,7 +391,13 @@ static bool keep_ok(int id) {
     if (!on) {
         if (!throws([&] { I.keep_put_rows(E, 0, m, m, one.data(), (int) one.size()); })) return ERR = "keep_put_rows over a sequence", false;
         I.seq.clear();
-        for (const Arr & x : arrays()) memset(x.row0, 0, (size_t) T * x.rb);
+        for (const Arr & x : arrays()) memset(x.row0, 0, (size_t) std::min(T, held_rows()) * x.rb);
+        if (const int n = I.hb.kvn; I.hb.kvq8 && n < m) { // (an engine of a larger context would read those rows)
+            I.hb.kvn = I.hb.ctx;
+            const bool no = throws([&] { I.keep_put_rows(E, 0, m, m, one.data(), (int) one.size()); });
+            I.hb.kvn = n;
+            if (!no) return ERR = "keep_put_rows: rows a smaller context kept in its rings only were taken", false;
+        }
         I.keep_put_rows(E, 0, m, cut, one.data(), (int) one.size());
         if (!throws([&] { I.keep_put_rows(E, cut + 1, T + 1, T + 1, two.data(), (int) two.size()); }) ||
             !throws([&] { I.keep_put_rows(E, 0, m, m + 1, one.data(), (int) one.size()); }) ||
@@ -445,7 +459,7 @@ EXPORT void mkt_init(int q8, int ctx, int chunk, int budget, int kvrc, int exact
     D2H = H2D = 0;
     NOTE = CKGEN = true;
     I.hs_chunk = (size_t) chunk, I.hs_budget = (size_t) chunk * budget;
-    I.hb.ctx = I.ctx = ctx, I.hb.kvq8 = q8;
+    I.hb.ctx = I.hb.kvn = I.ctx = ctx, I.hb.kvq8 = q8;
     const int bits[2][N_ATT_SLOTS] = {{8, 5, 4}, {8, 6, 4}};
     if (q8) {
         size_t vb[2] = {0, 0};
@@ -482,6 +496,7 @@ EXPORT void mkt_init(int q8, int ctx, int chunk, int budget, int kvrc, int exact
         if (I.ring_bytes_ck) c.ring = dev(I.ring_bytes_ck);
     }
 }
+EXPORT void mkt_main_rows(int n) { I.hb.kvn = n; }
 EXPORT void mkt_keep_live(int on) { I.keep_live = on != 0; }
 EXPORT void mkt_seed(unsigned s) { RNG.seed(s), BYTE = s * 2654435761u + 1; }
 EXPORT void mkt_note(int on) { NOTE = on != 0; }
@@ -493,7 +508,8 @@ EXPORT void mkt_write(int a, int b, int drafts) {
     const int w = std::min(b + drafts, I.hb.ctx);
     I.sw_need(w);
     if (NOTE) I.kv_note(a, w);
-    for (const Arr & x : arrays()) fill(x.row0 + (size_t) a * x.rb, (size_t) (w - a) * x.rb);
+    if (const int m = std::min(w, held_rows()); m > a)
+        for (const Arr & x : arrays()) fill(x.row0 + (size_t) a * x.rb, (size_t) (m - a) * x.rb);
     for (const auto & x : live()) fill(x.first, x.second);
     I.seq.assign((size_t) b, 7);
     I.kv_top = std::max(I.kv_top, w);
@@ -866,8 +882,10 @@ class _Case(unittest.TestCase):
     def err(self):
         return self.L.mkt_err().decode()
 
-    def init(self, q8=1, ctx=400, chunk=256, budget=100000, kvrc=16, exact=1, ncks=4, dmem=0, live=1):
+    def init(self, q8=1, ctx=400, chunk=256, budget=100000, kvrc=16, exact=1, ncks=4, dmem=0, live=1, main=0):
         self.L.mkt_init(q8, ctx, chunk, budget, kvrc, exact, ncks, dmem)
+        if main:
+            self.L.mkt_main_rows(main)
         self.L.mkt_keep_live(live)
         self.L.mkt_seed(1)
         self.ktb = self.L.mkt_token_bytes()
@@ -887,7 +905,7 @@ class ParkCopies(_Case):
         # (q8 / fp16 KV, window rings with or without rings in the checkpoints, device checkpoints, chunks smaller than a
         # row's bytes and larger than an entry, budgets that evict the shadow and refuse parks)
         configs = [dict(), dict(q8=0), dict(kvrc=0, exact=0), dict(exact=0), dict(dmem=1, kvrc=0, exact=0, ncks=1),
-                   dict(chunk=61), dict(chunk=4096), dict(budget=500), dict(budget=1000, chunk=97), dict(live=0),
+                   dict(chunk=61), dict(chunk=4096), dict(main=60), dict(budget=500), dict(budget=1000, chunk=97), dict(live=0),
                    dict(live=0, kvrc=0, chunk=61), dict(live=0, budget=500)]
         total = [0] * 11
         for cfg in configs:
@@ -1059,7 +1077,7 @@ class ParkCopies(_Case):
     def test_only_the_constructor_and_lane_swap_set_the_kv_buffers(self):
         # every store copy lives in the Impl and maps rows through hb: the own sequence's KV buffers (and their format,
         # row stride, rings) are set by the constructor and only exchanged by lane_swap (a slot's state in, then back)
-        fields = r"(?:kc|vc|ksc|vsc|kvp|kvs|kvrp|kvrs|kvb|kvr|kvrv|ctx|kvq8|kvwin|kvrc)"
+        fields = r"(?:kc|vc|ksc|vsc|kvp|kvs|kvrp|kvrs|kvb|kvr|kvrv|kvrow|ctx|kvn|kvq8|kvwin|kvrc)"
         own = r"(?:^|[^\w.>])(?:(?:I|p|p_|this)(?:\.|->))?"
         got = self.where(own + r"hb\." + fields + r"\b(?:\[[^\]]*\])*\s*=(?!=)",
                          r"(?:^|[;{])\s*(?:(?:I|p|p_|this)(?:\.|->))?hb\s*=(?!=)",  # (the member as a whole, not a local hb)

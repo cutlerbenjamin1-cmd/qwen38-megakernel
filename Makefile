@@ -100,8 +100,8 @@ build/nvflags: FORCE
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log
-GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh sketch.cuh
-qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.cuh wv_dev.cuh build/nvflags
+GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh sketch.cuh kvrow.cuh attn_row.cuh
+qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.cuh prefill_row.cuh wv_dev.cuh build/nvflags
 	$(NVCC) $(NVFLAGS) $(MK_RDC) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_mk.cu -o $@ 2> ptxas.log || (cat ptxas.log; false)
 
 
@@ -193,19 +193,28 @@ bench/mmq_bench: bench/mmq_bench.cu prefill_gemm.cuh mk_shared.cuh mk_launch.h w
 # split items' partials in one buffer or two) and whole or in pieces; pk_attn2 (MK_ATTN_S8=0 on q8 / F, the fp16 cache's
 # prefill attention: f16) against the same reference; its copies of the engine's helpers must be the engine's text
 # (bench/attn_copies.py)
-bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh mk_shared.cuh qwen38_mk.cu prefill_gemm.cuh prefill_host.cu bench/attn_copies.py
+bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh prefill_row.cuh kvrow.cuh mk_shared.cuh qwen38_mk.cu prefill_gemm.cuh prefill_host.cu bench/attn_copies.py
 	@python3 bench/attn_copies.py
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $< -o $@
 
-check: bench/wvgemm_bench bench/kvattn_tinv bench/mmq_bench bench/attn_bench
+# kvrow_bench check: the row format's decode attention (attn_row.cuh) on rows its writer stored, against fp64 and against one-row
+# launches (KVB_NOOLD: without the other formats' kernels, which only `time` runs)
+bench/kvrow_bench: bench/kvrow_bench.cu build/kvattn/kvattn_new.inc kvrow.cuh attn_row.cuh mk_shared.cuh
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -DKVB_NOOLD -I. -Ibench/stub -Ibuild/kvattn $< -o $@
+
+check: bench/wvgemm_bench bench/kvattn_tinv bench/kvrow_bench bench/mmq_bench bench/attn_bench
 	bench/wvgemm_bench check
 	bench/mmq_bench check
 	bench/kvattn_tinv tinv
-	for f in F D q8 Vl any45; do bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done
+	bench/kvrow_bench check
+	for f in F D q8 Vl any45 RF RD R8; do bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done
 	EXA=1 bench/attn_bench F 16384 0 1024:6000
 	EXA=2 bench/attn_bench D 16384 0 1024:6000
 	EXA=3 bench/attn_bench F 16384 0 1024:6000
 	EXA=3 bench/attn_bench F 65536 0 1024:40000
+	EXA=1 bench/attn_bench RF 16384 0 1024:6000
+	EXA=2 bench/attn_bench RD 16384 0 1024:6000
+	EXA=3 bench/attn_bench RF 65536 0 1024:40000
 	for f in f16 q8 F; do A2=1 bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done
 
 # every GPU check of a build in one run (scripts/gate.sh; the GPU to itself, ~85 min on an RTX 3090):
@@ -216,7 +225,7 @@ gate: qwen38_mk libqwen38mk.so
 
 clean:
 	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o $(HOST_OBJ) qwen38_mk.o.d $(HOST_OBJ:=.d) ptxas.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check tools/mkv_test vision/vit_cpu.o tests/gguf_fuzz \
-		bench/wvgemm_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/wv_ref.cuh.tmp build/nvflags build/mk_build_info.h
+		bench/wvgemm_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/kvrow_bench bench/wv_ref.cuh.tmp build/nvflags build/mk_build_info.h
 	rm -rf build/kvattn
 
 .PHONY: all dev dev-bits vision clean exactness check gate FORCE
