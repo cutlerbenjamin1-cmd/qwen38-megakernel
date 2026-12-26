@@ -516,11 +516,26 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         return (size_t) n * lane_bytes(c) + rope + rec + (lm ? lm * sizeof(float) + 16 : 0) +
                (dq4 ? (size_t) DQ4_RB * dv_base + 16 : 0);
     };
-    if (head_auto && sk_mem) { // (the slots come first: the main head keeps its table only where the largest of them fit beside it)
+    // the device's free memory + what the allocation pool holds unused
+    auto free_mem = [&] {
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        const size_t need = slots_need(lctx > 0 ? lctx : lmax), slack = slot_reserve();
-        if (need + slack > free_b && (lctx <= 0 || need <= free_b + SK_MAIN_B)) { // (slots that do not fit either way leave it)
+        if (use_pool) {
+            cudaMemPool_t pool;
+            unsigned long long res = 0, used = 0;
+            if (cudaDeviceGetMemPool(&pool, cuda_dev) == cudaSuccess &&
+                cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &res) == cudaSuccess &&
+                cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used) == cudaSuccess && res > used)
+                free_b += res - used;
+            cudaGetLastError();
+        }
+        return free_b;
+    };
+    // The output layer's sketch stays beside the slots (their launches read it too), also when their size is the most that fits. It goes only
+    // for a size given by hand that has no room beside it and has some without
+    if (head_auto && sk_mem && lctx > 0) {
+        const size_t need = slots_need(lctx) + slot_reserve(), free_b = free_mem();
+        if (need > free_b && need <= free_b + SK_MAIN_B) {
             sk_main_drop();
             fprintf(stderr, "[mk] parallel slots: they take the memory of the output layer's sketch (MK_HEAD_SK=1 keeps it)\n");
         }
@@ -538,24 +553,12 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         lctx = lo / ATT_BUCKET * ATT_BUCKET;
         if (lctx < 2 * ATT_BUCKET) throw std::runtime_error("parallel slots: not enough free device memory");
     }
-    // the slots' device memory and the reserve against the device's free memory (+ what the allocation pool holds unused),
-    // before any of it is allocated: past it a driver with the CUDA sysmem fallback (Windows and WSL2, on by default) does
-    // not fail but puts the rest in system memory, charged to Windows commit, and the KV cache is then read over PCIe (4 x 200000
+    // the slots' device memory and the reserve against the free memory, before any of it is allocated: past it a driver with the
+    // CUDA sysmem fallback (Windows and WSL2, on by default) does not fail but puts the rest in system memory, charged to Windows commit, and the KV cache is then read over PCIe (4 x 200000
     // positions beside a ctx 8192 engine on a 24 GB GPU: ~26 GB of it, Windows commit down to 0 free).
     // MK_SLOT_SPILL=1: no check (the driver decides).
     if (mkenv::env_int("MK_SLOT_SPILL", 0) == 0) {
-        const size_t need = slots_need(lctx), reserve = slot_reserve();
-        size_t free_b = 0, total_b = 0;
-        CK(cudaMemGetInfo(&free_b, &total_b));
-        if (use_pool) {
-            cudaMemPool_t pool;
-            unsigned long long res = 0, used = 0;
-            if (cudaDeviceGetMemPool(&pool, cuda_dev) == cudaSuccess &&
-                cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &res) == cudaSuccess &&
-                cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used) == cudaSuccess && res > used)
-                free_b += res - used;
-            cudaGetLastError();
-        }
+        const size_t need = slots_need(lctx), reserve = slot_reserve(), free_b = free_mem();
         if (need + reserve > free_b) {
             char msg[512];
             snprintf(msg, sizeof msg,

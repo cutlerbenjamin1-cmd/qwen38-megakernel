@@ -241,8 +241,8 @@ The draft head reads a sketch of its rows (`MK_DRAFT_SK`, on by default; [SKETCH
 each of the 33,280 rows of the draft vocabulary and a few numbers per row, 11 MiB, made at load. Each draft pass estimates
 every row from it and scores the best 8 of each block with lm_head's rows, an eighth of the bytes of all rows in Q4_K.
 Tokens added to the draft vocabulary on the fly are scored from lm_head as they stream. Greedy output and the sampled
-distribution are unchanged (the main head verifies); the policy key `dsk=0|1` switches it at run time. Without it
-(`MK_DRAFT_SK=0`), and in the parallel slots' batched draft passes, the draft head reads a Q4_K copy of its rows
+distribution are unchanged (the main head verifies); the policy key `dsk=0|1` switches it at run time. Parallel slots draft
+from the same sketch, one pass for all of them. Without it (`MK_DRAFT_SK=0`) the draft head reads a Q4_K copy of its rows
 (`MK_DRAFT_Q4`, 91 MiB, 0.8 s to make; `0`: lm_head itself). The main head uses a table of one bit per weight of the
 whole output layer where 165 MiB are left for it (`MK_HEAD_SK`).
 

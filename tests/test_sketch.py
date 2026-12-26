@@ -369,8 +369,8 @@ class Sketch(unittest.TestCase):
         self.assertGreaterEqual(min(at), 0, at)
         # slots: the table goes before the slots' own checks read the free memory
         src = (ROOT / "lanes.cu").read_text(encoding="utf-8")
-        at = [src.find(x) for x in ("auto slots_need = [&](int c) {", "if (head_auto && sk_mem) {", "sk_main_drop();", "if (lctx <= 0) {\n        size_t free_b",
-                                    "const size_t need = slots_need(lctx), reserve = slot_reserve();")]
+        at = [src.find(x) for x in ("auto slots_need = [&](int c) {", "if (head_auto && sk_mem && lctx > 0) {", "sk_main_drop();", "if (lctx <= 0) {\n        size_t free_b",
+                                    "const size_t need = slots_need(lctx), reserve = slot_reserve(), free_b = free_mem();")]
         self.assertGreaterEqual(min(at), 0, at)
         self.assertEqual(at, sorted(at), at)
 

@@ -98,7 +98,9 @@ Each step adds to the bound or is taken away exactly. rho is per row of the laye
 - **Penalties** lower logits: the bound of the plain logit stays a bound. Negative ones raise them: the launch takes the full pass.
 - **No finite logit** (NaN activations), more than 512 values at or above a threshold, or a 5th further round: the full pass, which reports an error as before.
 - **top_p 1 without min_p** needs the K best values: the threshold is the K-th best known value. More rows are scored, nothing else changes.
-- **Scoring, prompts, parallel slots**: the full pass.
+- **Scoring, prompts**: the full pass.
+- **Parallel slots** (`--agents`) run the same bounds and rounds over the rows of all slots, up to 16 in one pass, each row with its slot's sampling and its own
+  threshold (`skb_open`, `skb_round`). A row of a greedy slot stands beside sampled ones; rows that belong to no slot ask for nothing.
 - **The draft vocabulary** is fed the best 8 words of each sampled row (policy `feed`): the threshold is at most the 8th best known value, so these are complete too and a
   seed's reply is the same with and without the sketch.
 - **Ties**: equal logits keep the order of the full pass, through a key that says where that pass would meet the row.
