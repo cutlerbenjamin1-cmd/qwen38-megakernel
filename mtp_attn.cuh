@@ -64,8 +64,8 @@ __device__ __forceinline__ int ma_frag_row(int lane, int ld) { return (lane & 7)
 // pos: the query row's position (row 0 of qbuf); the pass also stores the K / V rows of positions pos - r, r < R (rows r of
 // kbuf / vbuf). np, t0: ma_tiles. rec (full scan): Bufs::da_rec gets the log of every tile's softmax sum per head.
 // Interval j multiplies S(j) = Q K(j)^T (warps 0-3), P(j - 2) V(j - 2) (warps 4-11), runs the softmax of tile j - 1 (warp 12),
-// expands the low-bit K(j + 1) and V(j - 1) to bytes (warps 4-11 and 12-15) and issues the copies of K(j + 4) and V(j + 2)
-// (warps 12-15) into the stages that K(j - 1) and V(j - 3) left at the last barrier. So a copy has two intervals to land (three
+// expands the low-bit K(j + 1) and V(j - 1) to bytes (warps 4-11 and 13-15, V's last 8 rows 4-11: the softmax warp sets the
+// pace when it expands rows too) and issues the copies of K(j + 4) and V(j + 2) (warps 12-15) into the stages that K(j - 1) and V(j - 3) left at the last barrier. So a copy has two intervals to land (three
 // on an all-q8 slot, which has nothing to expand): with one row the products are short and the copies' latency sets the pace.
 __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, int t0, bool rec) {
     uint8_t * const sm = smem;
@@ -223,6 +223,10 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
                     const int kbx = kbt(j + 1);
                     if (kbx != 8) kvx_tile<4>(kring + ((j + 1) % NS) * AQ_STG, kbx, 4 * (warp - 4));
                 }
+                if (low && j >= 1 && j - 1 < ntl) {
+                    const int vbx = vbt(j - 1);
+                    if (vbx != 8) kvx_tile<1>(vring + ((j - 1) % NS) * AQ_STG, vbx, 24 + warp - 4);
+                }
                 // ---- O = O * alpha + P(j - 2) V(j - 2): B = dims 32 wn + 4 g8 + jj of n8 tile jj
                 if (j >= 2) {
                     const int wn = warp - 4, jp = j - 2, b = jp & 1;
@@ -304,9 +308,9 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
                         if (rec && r < MA_NQ) cB.da_rec[(size_t) (t0 + i0 + j - 1) * NH + g * MA_NQ + r] = mnew + logf(ps);
                     }
                 }
-                if (low && j >= 1 && j - 1 < ntl) {
+                if (low && warp > 12 && j >= 1 && j - 1 < ntl) {
                     const int vbx = vbt(j - 1);
-                    if (vbx != 8) kvx_tile<8>(vring + ((j - 1) % NS) * AQ_STG, vbx, 8 * (warp - 12));
+                    if (vbx != 8) kvx_tile<8>(vring + ((j - 1) % NS) * AQ_STG, vbx, 8 * (warp - 13));
                 }
             }
             asm volatile("cp.async.commit_group;" ::: "memory"); // (every warp: they all issued the first groups)
