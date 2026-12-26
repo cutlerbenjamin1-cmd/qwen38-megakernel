@@ -115,7 +115,7 @@ record) and `--out` (a JSON-lines file; records are appended). Times are for an 
 
 | Step | Server | Command | Time |
 |---|---|---|---|
-| speed | 120k (q8_0 or preset D) | `python -I bench/suite/speed_client.py --label q8 --out speed.jsonl` | ~@SPEED_MIN@ min |
+| speed | 120k (q8_0 or preset D) | `python -I bench/suite/speed_client.py --label q8 --out speed.jsonl` | ~7 min (llama-server ~12) |
 | questions | the same server, after the speed step | `python -I bench/suite/qa_client.py --label q8 --out qa.jsonl` | ~28 min |
 | from-scratch prefill | 120k, side requests and parking off | `python -I bench/suite/scratch_client.py --label q8 --out scratch.jsonl` | ~2 min |
 | full context | preset F at 262,144 | `python -I bench/suite/maxctx_client.py --label max_f --ctx 262144 --out max.jsonl` | ~37 min |
@@ -149,7 +149,8 @@ context. So each depth has two lines, and the kind of text is the same in the co
 Each task gets 512 tokens: greedy at all three depths, and sampled (temperature 1.0, top_p 0.95, top_k 20, seed 11) at 38k
 and 101.6k. Thinking is off in both, because thinking text is prose about the task whatever the task is, so the code line
 would not write code; decode with thinking is timed on the short prompts. A row is the mean of its three requests' rates.
-The tasks ask for the same thing at every depth, and those of a line share their context, which is read once.
+The tasks ask for the same thing at every depth, and those of a line share their context, which is read once (this engine
+reads again from its last checkpoint, at most ~4,000 tokens, so that a cached request gives the bits of a fresh one).
 
 **Which line is yours?** On this engine the greedy code line runs about @RATIO@ times as fast as the prose line at the same
 depth, because @ACC_CODE@ of the drafts hold in code and @ACC_PROSE@ in prose. An agent that edits files is near the code line, a

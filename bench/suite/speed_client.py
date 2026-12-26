@@ -180,7 +180,6 @@ def main():
         m += [{"role": "assistant", "content": r1.get("content") or "", "reasoning_content": r1.get("reasoning_content") or ""},
               {"role": "user", "content": "Now name two risks the text mentions."}]
         c.req("followup_turn2", m, max_tokens=200, **GREEDY)
-        line(c, "code", "11k", code["11k"], sampled=False)
         q101 = rec = None
         for name, doc in (("pf38k", pf38k), ("pf101k", pf101k)):
             q101 = [{"role": "user", "content": doc + "\n\nWhat is the main purpose of the code above? Answer in detail."}]
@@ -191,6 +190,8 @@ def main():
             c.other()
             c.req("long_pf101k_fresh", q101, max_tokens=16, cache_prompt=False, **GREEDY, **NO_THINK)
         print(f"== {c.label}: VRAM after long prompts {c.gpu.vram_mib()} MiB", flush=True)
+        # (not before pf38k: it would leave pf38k's beginning in the cache, and that prompt's read is a row)
+        line(c, "code", "11k", code["11k"], sampled=False)
     if a.mode == "lines":
         for d, doc in code.items():
             line(c, "code", d, doc, sampled=d != "11k")

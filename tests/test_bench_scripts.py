@@ -310,10 +310,12 @@ class SpeedClientTests(unittest.TestCase):
             self.assertTrue(by[f"line_{kind}_101k_greedy_q0"][1]["messages"][0]["content"].startswith(doc))
             self.assertEqual(r["tok_per_cycle"], 2.54)  # (99 tokens after the prompt's in 39 cycles)
             self.assertEqual((r["think_share"], r["code_share"]), (0.0, 0.5))
-        # the code lines run behind the older request that has read their context
+        # the deep code lines run behind the older request that has read their context; nothing runs between the follow-up turn
+        # and pf38k, whose read from an empty cache is a row
         names = [r["test"] for r in recs]
-        for old, line in (("followup_turn2", "code_11k"), ("long_pf38k", "code_38k"), ("long_pf101k", "code_101k")):
-            self.assertEqual(names[names.index(old) + 1], f"line_{line}_greedy_q0")
+        for before, after in (("followup_turn2", "long_pf38k"), ("long_pf38k", "line_code_38k_greedy_q0"),
+                              ("long_pf101k", "line_code_101k_greedy_q0"), ("long_pf101k_fresh", "line_code_11k_greedy_q0")):
+            self.assertEqual(names[names.index(before) + 1], after)
         self.assertIn("| decode at 101.6k context, code, greedy (tok/s) | 100.0 |", table)
         self.assertIn("| decode at 101.6k context, prose, greedy (tok/s) | 50.0 |", table)
         self.assertIn("| decode at 38k context, prose, sampled (tok/s) | 50.0 |", table)
