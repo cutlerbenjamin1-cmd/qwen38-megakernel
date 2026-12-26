@@ -1,12 +1,12 @@
 // Decode attention on the row format (kvrow.cuh, attn_row.cuh): checked against fp64 attention on the rows it stored, its rows
-// against one-row launches bit for bit, and timed against the kernels of the other low-bit formats (cut out of qwen38_mk.cu by
-// bench/kvattn_gen.py) on random data, with the engine's launch shape (82 blocks x 512 threads).
+// against one-row launches bit for bit, and timed against the kernels of the other low-bit formats ("old", cut out of qwen38_mk.cu
+// by bench/kvattn_gen.py) on random data, with the engine's launch shape (82 blocks x 512 threads).
 //   python3 bench/kvattn_gen.py . WORK <gen>/kvattn_new.inc; python3 bench/kvattn_gen.py . <WORK or a revision> <gen>/kvattn_old.inc
 //   nvcc -O3 -std=c++17 -arch=sm_86 -Xptxas=-dlcm=cg,-v -I. -Ibench/stub -I<gen> bench/kvrow_bench.cu -o bench/kvrow_bench
 //   ./kvrow_bench check                                   fp64 and T-invariance, exit 1 on a failure
 //   ./kvrow_bench time <F|D|q8> <n> <T> <rounds> <reps>   interleaved old / new, ms per call (q8: the q8_0 kernels against row-format
 //                                                         rows at 8 bits)
-//   ./kvrow_bench stress <F|D|q8> <n> <T> <runs>          the new kernel again and again: any difference is a race
+//   ./kvrow_bench stress <F|D|q8> <n> <T> <runs>          the row format's kernel again and again: any difference is a race
 // ptxas schedules the same function differently in the engine: judge a gain there.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -40,7 +40,7 @@ __shared__ int s_args[4]; // the call's scalars through shared memory, as in the
 
 __constant__ ModelW cW;
 #ifndef KVB_NOOLD
-namespace kold { // the other low-bit formats' kernels, of the tree the first cut was made from
+namespace kold { // the other low-bit formats' kernels
 __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
 template <int T> __device__ __forceinline__ void attn_combine(int, int, int, int = 0) {}
 __device__ __forceinline__ float wsum(float v);
@@ -166,7 +166,7 @@ void set_fmt(const Fmt & f, float kscale) {
     hb.kvrc = f.win ? (wb + 1) * ATT_BUCKET + ATP : 0;
     for (int s = 0; s < N_ATT_SLOTS; s++) {
         hb.kvb[0][s] = f.kb, hb.kvb[1][s] = f.vb;
-        hb.kvr[s] = hb.kvrv[s] = f.kb != 8; // (q8: the old kernels' rows are plain)
+        hb.kvr[s] = hb.kvrv[s] = f.kb != 8; // (q8: kold's kernels read plain rows)
         hb.kvrow[s] = 1;
         for (int w = 0; w < 2; w++) {
             hb.kvp[w][s] = g_q[w], hb.kvs[w][s] = g_s[w];

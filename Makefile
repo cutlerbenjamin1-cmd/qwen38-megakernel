@@ -105,7 +105,8 @@ qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.c
 	$(NVCC) $(NVFLAGS) $(MK_RDC) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_mk.cu -o $@ 2> ptxas.log || (cat ptxas.log; false)
 
 
-# the host side (no device code but sketch.cu's small load-time kernels: a change here does not rebuild qwen38_mk.o); the same flags, so the shared definitions agree
+# the host side (no device code but sketch.cu's small load-time kernels: a change here does not rebuild qwen38_mk.o); the same
+# flags, so the shared definitions agree
 HOST_SRC = engine.cu ck_pool.cu loader.cu prefill_host.cu state_files.cu host_store.cu lanes.cu sketch.cu
 HOST_HDR = sketch.h engine_impl.h env_num.h mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h load_checks.h loader.cuh wv_host.cuh host_pin.h \
            byte_ranges.h copy_index.h watchdog.h
