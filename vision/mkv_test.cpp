@@ -3,9 +3,9 @@
 // size before any decode (MK_IMAGE_MAX_PIXELS, an aspect ratio over 200), sizes at the limits accepted, files past the
 // decoder's limits refused (decode_limits.h: a JPEG of too many scans, a GIF whose LZW data expands past its frame, a
 // PNG that inflates past its header's size) beside valid ones, an mmproj whose tensors lie past its end refused before
-// they are allocated, transparent areas on white (or black behind white ink, or dropped), a lone video frame encoded as the still image of its pixels, frame pairs, rows independent of the
-// thread count, the default thread count from the CPUs the process may run on (Linux). Prints one line per check and a
-// hash of each encode's rows.
+// they are allocated, transparent areas on white (or black behind white ink, or dropped), a lone video
+// frame encoded as the still image of its pixels, frame pairs, rows independent of the thread count, the default thread
+// count from the CPUs the process may run on (Linux). Prints one line per check and a hash of each encode's rows.
 // Build (after `make vision`, with the same llama.cpp), from the repo root, as one line:
 //   g++ -O2 -std=c++17 -Ivision -I$LLAMA/ggml/include vision/mkv_test.cpp -L. -lqwen38vision -Wl,-rpath,'$ORIGIN/..'
 //       -L$LLAMA/build/bin -lggml-base -Wl,-rpath,$LLAMA/build/bin -o tools/mkv_test

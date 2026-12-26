@@ -15,12 +15,11 @@ the exact law of the emitted sequence is known. Tests (chi-square goodness of fi
   classes: (per-token rule only, where the class is fixed by the random numbers before t) the same for the positions
            whose verified draft had been drafted before (a re-draft: position keys reuse its number), for first drafts
            and for rows without a draft.
-Results on 2026-10-17 (200k seeds per configuration; 1M for blk_pos / blk_fix / tok_chain2_fix): the per-token rule
+Results at 200k seeds per configuration (1M for blk_pos / blk_fix / tok_chain2_fix): the per-token rule
 with position keys (tok_pos, the default) fits everywhere, the re-draft class included (396k positions, p = 0.28);
 blk=1 with position keys is biased (blk_pos_ng, no gates: p = 4e-10; with the default gates the effect is below what
 1M seeds resolve) and fits with the salted keys; chain=2 with a drop gate is biased (tok_chain2: p = 2e-7;
 tok_chain2_d1: total variation up to 0.07) and fits without drop gates.
-The blk configurations are the record of this analysis.
 
 Lookup (copy) drafts, MK_POLICY copy=1 (the cp configurations): before each launch tests/copy_ref.py's index of the
 committed tokens proposes up to 7 drafts in place of the MTP chain's (here cmin 2, cmax 4, cmiss 2, so that matches are
@@ -29,7 +28,7 @@ rule for dsmp = 0). The backoff follows each lookup cycle's accept count, and a 
 ctail MTP drafts at its tail, so a position the MTP chain drafted can be re-drafted by the lookup and the other way
 round (the re-draft class holds both). cp_peek is the negative control: it keeps a lookup only when the acceptance
 number of its first draft would accept it, a rule that reads a random number, which the law test must reject.
-Results on 2026-12-06 (200k seeds per configuration): cp_t0 and cp_t2 fit (law: min p 0.020 and 0.052 over the 12
+Results at 200k seeds per configuration: cp_t0 and cp_t2 fit (law: min p 0.020 and 0.052 over the 12
 positions, 0.24 and 0.62 after Bonferroni; the re-draft class, 867k and 950k positions, p = 0.70 and 1.00; about a
 fifth of the launches were lookup cycles); cp_peek is rejected from t6 on (p = 0 in double precision, total variation
 up to 0.055), so the test sees a proposal rule that reads the random numbers.

@@ -62,13 +62,14 @@ __device__ __forceinline__ void ma_ldm(unsigned & a0, unsigned & a2, unsigned ad
 }
 __device__ __forceinline__ int ma_frag_row(int lane, int ld) { return (lane & 7) * ld + ((lane >> 3) & 1) * 8; }
 
+// The kernel for slots that are not in the row format: a build without those formats (KV_OLD 0) leaves it out.
 // pos: the query row's position (row 0 of qbuf); the pass also stores the K / V rows of positions pos - r, r < R (rows r of
 // kbuf / vbuf). np, t0: ma_tiles. rec (full scan): Bufs::da_rec gets the log of every tile's softmax sum per head.
 // Interval j multiplies S(j) = Q K(j)^T (warps 0-3), P(j - 2) V(j - 2) (warps 4-11), runs the softmax of tile j - 1 (warp 12),
 // expands the low-bit K(j + 1) and V(j - 1) to bytes (warps 4-11 and 13-15, V's last 8 rows 4-11: the softmax warp sets the
-// pace when it expands rows too) and issues the copies of K(j + 4) and V(j + 2) (warps 12-15) into the stages that K(j - 1) and V(j - 3) left at the last barrier. So a copy has two intervals to land (three
-// on an all-q8 slot, which has nothing to expand): with one row the products are short and the copies' latency sets the pace.
-// The kernel for slots that are not in the row format: a build without those formats (KV_OLD 0) leaves it out
+// pace when it expands rows too) and issues the copies of K(j + 4) and V(j + 2) (warps 12-15) into the stages
+// that K(j - 1) and V(j - 3) left at the last barrier. So a copy has two intervals to land (three on an all-q8 slot, which has
+// nothing to expand): with one row the products are short and the copies' latency sets the pace.
 #if !defined(KV_OLD) || KV_OLD
 #define MA_OLD 1
 #else
@@ -130,7 +131,7 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
             if (low) asm volatile("cp.async.wait_group 2;" ::: "memory");
             else asm volatile("cp.async.wait_group 3;" ::: "memory");
         };
-        // the first copies go out now, unless one of their tiles gets a row from this pass
+        // the first copies go out here, unless one of their tiles gets a row from this pass
         const bool early = np + (pos - R + 1) / TP - t0 - i0 >= min(4, ntl);
         if (early) fill();
 

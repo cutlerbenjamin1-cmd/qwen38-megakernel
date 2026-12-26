@@ -38,8 +38,9 @@ MK_KEEP_CONVERSATIONS MK_KEEP_IDLE_S MK_KEEP_MIB MK_SLOT_CK MK_SLOT_SHARE MK_SLO
 MK_CHAT_TEMPLATE_KWARGS MK_CONTENT_SPECIALS MK_IMAGE_ALPHA MK_REASONING_FORMAT MK_STEP_AHEAD MK_THINK_CAP
 MK_FAULT MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT
 """.split()))
-# every MK_POLICY key but loud only chooses drafts, or a form of the kernel with the same bits (docs/CONFIGURATION.md): the first is the defaults, so it comes first in a --batch;
-# dq4 last (it sets the draft head for the launches after it, not only its own job)
+# every MK_POLICY key but loud only chooses drafts, or a form of the kernel with the same bits (docs/CONFIGURATION.md):
+# the first is the defaults, so it comes first in a --batch; dq4 last (it sets the draft head for the launches after it,
+# not only its own job)
 POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"), ("adaptive depth", "depth=2"),
             ("tight gates", "stop=0.9,drop=0.9"), ("loose gates", "stop=0.05,drop=0.05"),
             ("adaptive depth from 3", "depth=2,dmin=3"), ("4 drafts from position 600", "dctx=600"),

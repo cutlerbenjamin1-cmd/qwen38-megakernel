@@ -143,7 +143,7 @@ plain q8_0 cache (the deep pass is in active development; low-bit support is on 
 | D' | `MK_KV='K*=6,V*=5,*16=8' MK_KV_WIN=2048` | 6 / 5, row format; the MTP layer at 8 / 8 |
 | F | `MK_KV='K*=5r,V*=5' MK_KV_WIN=2048` | 5 / 5, row format; the launchers above 176k |
 
-Two earlier presets need a [`-DMK_KV_OLD=1`](#engine--d-flags) build; the served one refuses them:
+Two more presets need a [`-DMK_KV_OLD=1`](#engine--d-flags) build; the served one refuses them:
 
 - C, `MK_KV='V*=5'`: use D, `MK_KV='K*=6,V*=5' MK_KV_WIN=2048`.
 - E, `MK_KV='K*=6r,V*=4r'`: use F, `MK_KV='K*=5r,V*=5' MK_KV_WIN=2048`.
@@ -151,8 +151,8 @@ Two earlier presets need a [`-DMK_KV_OLD=1`](#engine--d-flags) build; the served
 The row format (`MK_KV_ROW`) is what the 8-bit cache and D's and F's layers use: both sides Hadamard-rotated,
 one scale per row of 256 values and a whole-number ratio per 8 of them, in the bytes the other widths use. Its
 rounding error is smaller than that of a scale per 32 values (squared, on K 0.75 of it at 5 bits and 0.65 at 6, on V
-0.52, on cached conversations of 97k and 123k tokens), and both attention products run on 8-bit integers. `MK_KV_ROW=0` (a `-DMK_KV_OLD=1` build) stores a
-scale per 32 values, D's sides plain and of F's only K rotated.
+0.52), and both attention products run on 8-bit integers. `MK_KV_ROW=0` (a `-DMK_KV_OLD=1` build) stores a scale per 32
+values, D's sides plain and of F's only K rotated.
 
 C, D and E side by side (what each frees at 120k, the launchers' default context, how much context fits in the VRAM
 q8_0 uses there, KL, decode and prefill cost): [BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side). F runs the
@@ -163,9 +163,10 @@ D' is D with the MTP layer's cache at 8 bits: ~70 MB more, and the drafts read q
 [BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side)).
 
 **Preset D** frees ~1.1 GB at 120k context. On 24 GB it fits the model's full 262,144-token context on a card without a
-desktop on it; beside one (Windows, 0.65 GB of the card) about 250,000 tokens, and the engine refuses more. With
-`MK_KV_ROW=0`, the format D's and F's numbers here and in BENCHMARKS.md were measured in, a prompt that fits in the
-window reads only q8_0 rows, so its output is q8_0's; past the window, KL at 32k is 0.00236 against q8_0's 0.00219, the 282 questions score the same 230, and prompts read about 4% slower. Decode tok/s also depends on
+desktop on it; beside one (Windows, 0.65 GB of the card) about 250,000 tokens, and the engine refuses more. D's and F's
+numbers here and in BENCHMARKS.md are those of `MK_KV_ROW=0`, where a prompt that fits in the window reads only q8_0
+rows, so its output is q8_0's; past the window, KL at 32k is 0.00236 against q8_0's 0.00219, the 282 questions score the
+same 230, and prompts read about 4% slower. Decode tok/s also depends on
 the text: with D the reply differs from q8_0's, and with it the draft acceptance. At the full context (2026-10-20,
 7322fbd) a 260,896-token prompt was read in 326 s, decode at that depth ran at 66 tok/s, a follow-up turn took 1.28 s,
 the card held 23.5 GB, and 4 of 4 needle-in-a-haystack and 4 of 6 LongBench v2 questions at that length were right.
@@ -197,24 +198,24 @@ head. Numbers: [BENCHMARKS.md](BENCHMARKS.md#preset-f).
 - With exact reuse on, a reused or restored conversation under a preset continues bit for bit as the same request sent
   fresh under that preset (`scripts/exactness.py` and the state digest of `scripts/capi_checks.py`, on q8_0, D and F).
 
-Per-layer scans showed K about 2.3 times as sensitive as V, and no setting that saved 0.5 GB or more
-stayed within the KL noise of the q8_0 cache, which is why the presets are opt-in. A plain 4-bit cache
+K is about 2.3 times as sensitive as V, and no setting that saves 0.5 GB or more
+stays within the KL noise of the q8_0 cache, which is why the presets are opt-in. A plain 4-bit cache
 (`MK_KV='*=4'`, no window) scores 0.00547 on the short prompts.
 
 ### Choosing the window and rotation
 
 Every preset uses `MK_KV_WIN=2048` because the accuracy a low-bit cache loses comes almost entirely from the most
-recent ~0.5-2k positions, where attention puts most of its weight. Keeping those at 8 bits removes it. Of the windows
-tried (512, 1,024 and 2,048 positions), 2,048 was the smallest at which K at 6 bits and V at 5 bits measured at the
-noise floor of the 32k test set; at 1,024 they were still near-lossless, but measurably worse. The numbers:
+recent ~0.5-2k positions, where attention puts most of its weight. Keeping those at 8 bits removes it. Of 512,
+1,024 and 2,048 positions, 2,048 is the smallest window at which K at 6 bits and V at 5 bits read at the
+noise floor of the 32k test set; at 1,024 they are still near-lossless, but measurably worse. The numbers:
 [BENCHMARKS.md](BENCHMARKS.md#the-window-size-and-rotation).
 
 - **The ring is small and does not grow with the context.** With preset D (K and V low-bit in the 16 attention layers
   and the MTP layer: 34 rings) it takes 46 / 69 / 114 / 182 MiB at `MK_KV_WIN` 512 / 1024 / 2048 / 4096, at 32k context
   or at 262k. The presets' savings
   ([BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side)) are net of it. A smaller window saves tens of MiB at a
-  measurable cost in accuracy. Larger windows gain nothing: at 2,048 preset D already read at the noise floor of
-  the 32k set in the emulator, and F reads the same from 2,048 to
+  measurable cost in accuracy. Larger windows gain nothing: at 2,048 preset D reads at the noise floor of
+  the 32k set, and F reads the same from 2,048 to
   4,608 ([BENCHMARKS.md](BENCHMARKS.md#preset-f)).
 - **The window is rounded up to steps of 640 positions**, the attention kernel's tile partition (which also keeps
   greedy output independent of the draft depth): `MK_KV_WIN=2048` keeps the last 2,561 to 3,200 positions at 8 bits,
@@ -224,10 +225,10 @@ noise floor of the 32k test set; at 1,024 they were still near-lossless, but mea
   (`MK_PF_CAP`) fewer of their latest positions at 8 bits (at 2,048 and the default chunk as few as 513); decode and
   exact reuse give every row its own window.
 - **Rotation (`r`)** spreads each block's outliers over the block before rounding, so the one scale per 32 values fits
-  the rest of the block better. Without a window it halved 6-bit K's extra KL, and it helped V on short prompts but not
-  at 32k. Under the 2,048 window it made no measurable difference, so preset D stores K and V unrotated (no rotation of
-  the queries, no rotating back of the attention output). It earns its place when going lower: the former preset E stores V at 4
-  bits, rotated.
+  the rest of the block better. Without a window it halves 6-bit K's extra KL, and it helps V on short prompts but not
+  at 32k. Under the 2,048 window it makes no measurable difference, so with `MK_KV_ROW=0` preset D stores K and V
+  unrotated (no rotation of the queries, no rotating back of the attention output); the row format always rotates both.
+  It earns its place when going lower: preset E stores V at 4 bits, rotated.
 
 ## Launchers: scripts/serve.sh and scripts/serve.bat
 
@@ -368,7 +369,7 @@ Read by the server only (there is no option for them):
 | `MK_MAX_CONNECTIONS` | `256` | open connections; a connection past it gets a 503 |
 | `MK_MAX_IMAGES` | `32` | images per request; more get a 400. A request holds every image it uses in host memory until it ends, past `--image-cache-mb` if need be: an encoded image's rows take 20 KB a token (80 MB at 4,096 tokens: 2.6 GB for 32 such images, 5.3 GB for 66) |
 | `MK_MAX_VIDEO_FRAMES` | `256` | video frames per request, all of its videos (128 s at 2 fps) |
-| `MK_STEP_AHEAD` | `1` | step ahead: the engine launches a reply's next decode cycle before it hands over the last one's tokens, so the GPU does not wait while the server decodes, parses and sends them (0.25 to 0.5 ms a cycle). Not with `--agents`, nor for side requests. `0`: a cycle starts when the server asks for it. Same tokens, drafts and events either way |
+| `MK_STEP_AHEAD` | `1` | step ahead: the engine launches a reply's next decode cycle before it hands over the last one's tokens, so the GPU does not wait while the server decodes, parses and sends them (about 0.13 ms a cycle). Not with `--agents`, nor for side requests. `0`: a cycle starts when the server asks for it. Same tokens, drafts and events either way |
 | `MK_SLOW_PCT` | `10` | the console warns when two long replies in a row took this many percent more time per engine cycle than an RTX 3090 needs at their context ([watching the card](SERVER.md#watching-the-card)); `0`: never. A card you run at a low power limit may need a higher number |
 | `MK_PF_MIX` | `256` | `--agents`: rows of a waiting prompt fed right before each decode cycle of the decoding slots (`mk_slot_prefill`, then `mk_slots_step`: separate launches), so they keep decoding while a long prompt is read; `0`: `MK_PF_CHUNK` tokens between the cycles. With `MK_EXACT` (the `--agents` default) a chunk before the prompt's last ends on the 32-token scan grid (up to 31 tokens off this budget), a last chunk of 32 tokens or fewer joins the one before (so the prompt keeps its checkpoint), and the chunking changes no reply |
 | `MK_PF_CHUNK` | `512` | `--agents` with `MK_PF_MIX=0`: prompt tokens fed between two decode cycles (`0`: the whole prompt, the other slots wait); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX` |
@@ -493,7 +494,7 @@ same, a seeded sampled reply of a slot beside others can differ between two valu
 | Variable | Default | What it does | Output | Status |
 |---|---|---|---|---|
 | `MK_PF_CAP` | the engine picks it by what its scratch leaves free beside the cache, past `MK_VRAM_MARGIN` (the load's KV cache line names it). With exact reuse (`MK_EXACT`): `2048` when another GiB stays free, else `1024`, `768` or `512`; for an `MK_KV` cache with `MK_KV_WIN` above 96k context `1280` when it fits (`1920` on a GPU of 100 SMs or more), else `1024`, `640` or `512`. Without: `2048`, and a smaller one only where that does not fit. `--agents`: `1024` | tokens per prefill chunk, 128-2048 in steps of 128. A larger chunk is not always faster (the cost follows how the GEMMs' blocks fill the GPU's SMs): a q8_0 prefill of 101k tokens took 3.1% longer at 896 and 1.4% longer at 1152 than at 1024, and 0.7% less at 1536 (the same rows at each). The scratch is 0.25-0.32 MB per token (the least with exact reuse and every gate / up pair fused): 1024 frees 0.26-0.32 GB, and prefill is 0.2-0.45% slower than at 2048 on UD-Q4_K_XL (RTX 3090; 3% on an RTX 4090, whose 128 SMs a 1024 chunk's matrix blocks do not fill). With exact reuse a window cache's prefill attention runs in pieces that end at multiples of 640 positions, which a 1280 (or 640) chunk keeps whole in a prefill that starts on such a multiple, as a fresh prompt's does: prefill 2.3-2.4% faster than at 1024 at 240k-258k (presets D and F), for 61 MiB more scratch. With exact reuse and `MK_KV_WIN` up to 1,280 the engine lowers it to the window ring's length (1,280 or 1,920: a chunk must not wrap the rings a checkpoint saves) and says so at load. With `MK_VERBOSE` the load names the chunk it runs and the one asked for (`[mk] prefill chunk: 1280 tokens (MK_PF_CAP 2048)`) | same with exact reuse; not checked without | served |
-| `MK_ATTN_S8` | `1` | layers without the row format (`MK_KV_ROW`), prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `0` fp16 tensor cores. Another value stops the load (one Q scale per row, +5% in the kernel with 1.6 times the Q rounding noise, is not in the build) | changes | served (`1`) |
+| `MK_ATTN_S8` | `1` | layers without the row format (`MK_KV_ROW`), prefill attention: `1` int8 Q K^T with one Q scale per 32 dims (+16.7% prefill at 101.6k); `0` fp16 tensor cores. Another value stops the load | changes | served (`1`) |
 | `MK_PREFILL` | batched | `mk`: prompts go through the decode megakernel instead of the batched prefill kernels; slower even at 42 tokens (460 vs 404 ms) | changes | earlier path (upstream's) |
 | `MK_PF_Y1` | `0` | `1`: exact mode keeps the full-size y1 prefill buffer instead of the smaller one it needs when every gate / up pair is fused (about -44 MiB) | same | debug |
 | `MK_PF_HEAD` | `1` | exact mode (`MK_EXACT=1`): the prefill's scratch lies in the memory of the output layer, which no prefill kernel reads, instead of taking its own (307 MiB less device memory at a 1,280 chunk, 245 at 1,024, 491 at 2,048). Page-locked host memory keeps the output layer's rows meanwhile (282 MiB at 1,280), and they come back before the next decode launch, nearly all of them while the prefill still runs. `--kld` scoring reads the output layer inside the prefill, so its first run takes a scratch of its own and is refused when none fits. `0`: the scratch has device memory of its own, as without exact mode (set after a load with `1`, the next prefill takes such a scratch beside it: both can be timed in one process). `2`: `1`, and the rows are compared with the host's before a launch reads them (tests; slow). Without page-locked memory for the copy the load goes on as with `0` and says so | same | served |
@@ -592,7 +593,7 @@ and experiment flags below and the opt-in deep-pass build's `MK_MAXD=16`. A runn
 The engine always runs wide verify (the verify pass on int8 tensor cores, up to 7 drafts; up to 15 with `MK_MAXD=16`),
 every main-layer Q6_K matrix fragment-ordered on the tensor-core path (ms per cycle -1.5% at 101.6k and -2.6% at 38k
 on q8_0), the split DeltaNet barrier, the per-chunk ffn_down waits and the host egress ([ENGINE.md](ENGINE.md)). ptxas
-needs about 21 GiB of RAM for it on Linux / WSL2 ([BUILDING.md](BUILDING.md#requirements)).
+needs about 27 GiB of RAM for it on Linux / WSL2 ([BUILDING.md](BUILDING.md#requirements)).
 
 Wide verify measured against a dp4a verify pass of at most 4 drafts (another summation order, not in the source):
 [BENCHMARKS.md](BENCHMARKS.md#wide-verify-2026-10-13).

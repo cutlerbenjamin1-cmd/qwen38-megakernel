@@ -165,11 +165,11 @@ characters). `summarize.py` prints them in a table of their own, so that a diffe
 The story is original: it was written for this benchmark, by an AI model, so the model under test cannot recite it, which a
 famous novel would invite and which would make the drafts look too good. It is as hard as ordinary prose: behind the
 first 11.6k tokens of the story and behind the same length of the Federal Reserve's Beige Books of September to November
-2026, which are newer than the model, three writing tasks each gave 2.45 and 2.48 tokens per cycle, with 38% and 36% of
+2026, which are newer than the model, three writing tasks each gave 2.50 and 2.48 tokens per cycle, with 38% and 36% of
 the drafts accepted (q8_0, 7 drafts, greedy, 2026-12-26).
 
 The rows "one reply about code" (`dec11k`, `dec38k`, `dec101k`; the "code context" rows of the published tables up to
-2026-12-15) come from older requests that stay as they were: one greedy reply of 200 to 256 tokens that explains the code in
+2026-12-15) are one greedy reply of 200 to 256 tokens that explains the code in
 the context. They compare with earlier runs, not with the two lines.
 
 ### HumanEval executes model-written code

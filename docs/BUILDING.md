@@ -85,8 +85,8 @@ MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options o
   CUDA 13.2; it links the CUDA runtime statically, so at run time only the driver is needed.
 - **OS:** Linux, WSL2, or Windows 10 / 11 x64.
 - **RAM to compile:** most of the build is ptxas on the megakernel (`qwen38_mk.cu`, the device code), one thread with a
-  large heap. For the served configuration it peaks at about 24 GiB on Linux / WSL2 (15 to 22
-  minutes, 2026-12-26). Builds that also have the older attention kernels (`-DMK_KV_OLD=1`, the
+  large heap. For the served configuration it peaks at about 27 GiB on Linux / WSL2 (15 to 22
+  minutes). Builds that also have the attention kernels for a scale per 32 values (`-DMK_KV_OLD=1`, the
   [deep-pass build](EXPERIMENTAL.md#the-deep-pass), [int8 decode attention](EXPERIMENTAL.md#int8-decode-attention)) need
   about 35 GiB; natively on Windows expect about the same. A change to the host side alone (`engine.cu`, `engine_impl.h` and the other host files)
   does not recompile it: `make -j2` rebuilds and links in about 10 s for one host file and 30 s for `engine_impl.h` (all
@@ -279,7 +279,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   prompt fed in short chunks keeping its checkpoint, the rows a reply writes at 0, 4 and 7 drafts bit for bit the same, a
   prompt tokenized in pieces with the ids of the whole text, and at least one check of every exported call), and
   with `--kld-ref <file>` the KL reports against llama.cpp within bounds (q8_0; D inside its window, which must be
-  q8_0's report; D and F past a 640-position window);
+  F's report; D and F past a 640-position window);
   `--model2 <gguf>` adds a second model: the exactness script's `depth`, `chunks`, `server` and `agents2` checks on q8_0
   and F, the bench prompts' ids at each draft depth and 4 slots. Each check prints ok / FAIL / skip (the C API leg skips when none of its cases
   can run); the exit status is 1 if one failed, 2 for bad arguments, a stale build or an `--out` that holds a recorded
@@ -359,7 +359,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   `./qwen38_mk -m <gguf> --kld <ref> --score-path mixed --kv q8` scores the engine against it
   ([BENCHMARKS.md](BENCHMARKS.md#against-llamacpp) has the full recipe and the expected numbers).
 - **Accuracy against the engine's own exact path:** `python3 scripts/kl_exact.py -m <gguf>` scores decode and the presets'
-  caches on replies against the batched prefill on q8_0; with `--ref <an earlier run>` a build is compared with another
+  caches on replies against the batched prefill on the fp16 cache; with `--ref <an earlier run>` a build is compared with another
   row by row ([what the numbers mean](BENCHMARKS.md#against-the-engines-own-exact-path)).
 - **Images:** `make tools/mkv_test && tools/mkv_test` checks the vision library's C API on the CPU with a tiny tower it
   writes itself (no model files): sizes refused before a decode, frames, rows the same at any thread count.

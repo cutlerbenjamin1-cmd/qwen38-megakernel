@@ -1,7 +1,7 @@
 """Tests of server/mk_server.py's smaller behaviours without a GPU: an exclusive listening port (Windows), a console
 line per token-count request, no decode rate for a one-token reply, Codex's reasoning efforts max / ultra, and Qwen3's
-soft switches (/no_think, /think, an empty <think></think>), how a failed stream is counted, a Python without jinja2. Fake engines and the test
-server come from test_mk_server.py."""
+soft switches (/no_think, /think, an empty <think></think>), how a failed stream is counted, a
+Python without jinja2. Fake engines and the test server come from test_mk_server.py."""
 import contextlib
 import http.client
 import http.server

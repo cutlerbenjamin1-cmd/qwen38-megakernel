@@ -15,7 +15,7 @@ from mk_think import THINK_CLOSE, ThinkCap, cap_for
 # prompt tokens below which the prompt line shows no rate: a few launches' latency (and with --agents the other slots'
 # cycles in between), not a throughput, which would read as a slow prefill
 RATE_MIN = 128
-# vLLM's request fields for constrained output, in the names its versions have had
+# vLLM's request fields for constrained output, in every version's names
 GUIDED_FIELDS = ("guided_json", "guided_regex", "guided_choice", "guided_grammar", "structured_outputs")
 
 

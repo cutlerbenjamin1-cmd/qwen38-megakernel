@@ -7,9 +7,9 @@
 # holding a recorded reference, or files but no earlier gate run's). A reference is kept only if all its checks passed
 # (its MANIFEST says PASS), and it holds for the GPU, driver, model files and draft word list it was recorded with (the
 # files by content, whatever their names): the token ids of a sampled run or a KL report are not portable to another
-# GPU. The MANIFEST keeps the MK_* environment the gate inherited (--ref fails on another one) and the kind of build gated: release (make RELEASE=1, machine code only: what
-# the packages ship) or default (also the PTX and line tables), from cuobjdump --list-ptx of the library (unknown
-# without cuobjdump).
+# GPU. The MANIFEST keeps the MK_* environment the gate inherited (--ref fails on another one) and the kind of build gated:
+# release (make RELEASE=1, machine code only: what the packages ship) or default (also the PTX and line tables), from
+# cuobjdump --list-ptx of the library (unknown without cuobjdump).
 # Options: --out DIR (default gate-out; --record writes to its DIR), --legs LIST (default: all, see LEGS), --model2 <gguf>
 # (a second model: the exactness checks of EX2, one more greedy run, tinv and the 4-slot checks), --draft-vocab FILE
 # (default the tree's draft_vocab_32k.bin, which the packages ship), --kld-ref FILE (tools/llama_ref's reference: the kld leg),
@@ -387,9 +387,9 @@ leg_capi() {
 }
 
 # accuracy against llama.cpp (qwen38_mk --kld): each report within --kld-max-kl / --kld-min-top and, with --ref, equal to
-# the reference's. The reference's sequences are ~2k tokens: inside the presets' 2,048-position 8-bit window, whose rows are
-# the same in D and F, so their reports there must be equal; D and F with MK_KV_WIN=640 (the smallest step: the last 641..1280 positions at 8 bits)
-# read their 6 / 5-bit rows for most keys, so those reports must differ from q8_0's
+# the reference's. The reference's sequences are ~2k tokens: inside the presets' 2,048-position 8-bit window, whose rows
+# are the same in D and F, so their reports there must be equal; D and F with MK_KV_WIN=640 (the smallest step: the last
+# 641..1280 positions at 8 bits) read their 6 / 5-bit rows for most keys, so those reports must differ from q8_0's
 leg_kld() {
     [ -n "$KLD_REF" ] || { skip "kld: no --kld-ref"; return; }
     local d=$O/kld

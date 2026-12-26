@@ -175,8 +175,8 @@ def check(prev, cur, seed, smp):
 
 
 def play(L, h, tap, seed, smp, tokens):
-    """decodes a reply (to its end token at the latest) behind the prefill the caller has done, every cycle checked: (its cycles as (made by, verified in) pairs of
-    Tap.read, what differs [(position, text)], cycles too close to call)"""
+    """decodes a reply (to its end token at the latest) behind the prefill the caller has done, every cycle checked: (its
+    cycles as (made by, verified in) pairs of Tap.read, what differs [(position, text)], cycles too close to call)"""
     out = (ctypes.c_int * (MAXD + 1))()
     L.mk_is_eog.argtypes = [ctypes.c_void_p, ctypes.c_int]
     prev, got, cycles, wrong, close = tap.read(), 1, [], [], 0

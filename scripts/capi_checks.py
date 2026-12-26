@@ -398,7 +398,8 @@ def case_slots_dup(L):
     got = [slot_ids(L, h, s, 16) for s in (2, 3)]
     ok &= check(got[0] is not None and got[0] == got[1], f"slots 2 and 3: the same 16 greedy ids after it ({got[0]} / {got[1]})", L)
     # the slots have a RoPE table of their own (MK_ROPE_WIN): an image on the engine's own sequence changes none of their
-    # rows, so slot 3 goes on after it as slot 2 did before it; the own sequence prefills as before
+    # rows, so slot 3 goes on after it as slot 2 did before it; the own sequence prefills as it did
+    # before the image
     ref = slot_ids(L, h, 2, 16)
     rows = (ctypes.c_float * (4 * L.mk_n_embd()))()
     embd = (ctypes.POINTER(ctypes.c_float) * 1)(ctypes.cast(rows, ctypes.POINTER(ctypes.c_float)))
@@ -2463,7 +2464,8 @@ def trunk(d, win=0):
 def feed_depths(L, env, win=0):
     """mk_feed into a greedy reply cut at one token, at 0, 4 and 7 drafts: the state behind the fed tokens and the ids after
     them are the same although each depth's last cycle committed and drafted something else; no checkpoint is saved; with
-    penalties too, whose counts leave out the tokens dropped and reach the first token behind the feed; and a follow-up that resumes at a checkpoint is the fresh one"""
+    penalties too, whose counts leave out the tokens dropped and reach the first token behind the feed; and a
+    follow-up that resumes at a checkpoint is the fresh one"""
     os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "4", **env})
     keep, got, ok = 50, {}, True
     for depth in (0, 4, 7):

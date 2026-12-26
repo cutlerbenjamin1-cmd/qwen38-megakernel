@@ -7,8 +7,8 @@ The prefill chunk the fit check picks without MK_PF_CAP (engine_impl.h's pf_cap_
 pf_cap_eff, cut out the same way): 2048 when it fits (with MK_EXACT on a cache without rings: and leaves 1 GiB more), else
 1024, 768 or 512; for an MK_EXACT ring cache above 96k 1280 (1920 from 100 SMs on), 1024, 640 or 512; MK_PF_CAP as set
 whatever fits, and the ring clamp after either. A refusal names a context that the engine and the launchers then load
-(load_checks.h's ctx_hint). The load's MK_KV_WIN rings
-(loader.cu, cut out the same way): a window whose every side has 8 bits makes none and is no window."""
+(load_checks.h's ctx_hint). The load's MK_KV_WIN rings (loader.cu, cut out the same way): a window whose every side has 8
+bits makes none and is no window."""
 import ctypes
 import itertools
 import os
@@ -300,12 +300,12 @@ class PfCapChoice(unittest.TestCase):
         for cap, want in (("1024", 1024), ("2048", 2048), ("640", 640), ("1300", 1280), ("64", 128), ("4096", 2048)):
             for room in (2048, 0):
                 self.assertEqual(self.chunk(cap=cap, room=room), (want, ""), (cap, room))
-        self.assertEqual(self.chunk(cap="abc"), (-1, ""))  # (env_num.h's error, as before)
+        self.assertEqual(self.chunk(cap="abc"), (-1, ""))  # (env_num.h's error)
 
     def test_the_ring_clamp_applies_after(self):
         # a window of up to 640 positions: rings of 1312 rows, which an MK_EXACT chunk must not pass (pf_cap_eff)
         self.assertEqual(self.chunk(cap="2048", kvrc=1312), (1280, ""))
-        self.assertEqual(self.chunk(ctx=32768, kvrc=1312), (1280, "2048"))  # (the default 2048, clamped as before)
+        self.assertEqual(self.chunk(ctx=32768, kvrc=1312), (1280, "2048"))  # (the default 2048, clamped)
         self.assertEqual(self.chunk(kvrc=1312), (1280, "1280"))
         self.assertEqual(self.chunk(cap="2048", kvrc=1312, ex=0), (2048, ""))
 

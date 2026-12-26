@@ -139,7 +139,7 @@ def nats(x, sign=""):
     return f"{round(x, 6) + 0.0:{sign}.6f}"  # (+ 0.0: a KL a rounding error below 0 is not "-0.000000")
 
 
-REFERENCE = "prefill:f16"  # (path:cache; a kl.json that names none was scored against prefill on q8_0 rows, prefill:q8)
+REFERENCE = "prefill:f16"  # (path:cache; a kl.json that names none has prefill:q8)
 
 
 def score(a, name, ref, path, preset, out):

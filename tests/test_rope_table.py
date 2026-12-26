@@ -1,6 +1,6 @@
 """The host RoPE table without a GPU: loader.cu's rope_table (the frequencies once, the rows on the loader's threads), cut
-out of the source into a small library (a C++ compiler on PATH), must give bit for bit the table of the per-element
-expression it replaces (std::pow per element, one thread), at the engine's largest context and at small ones. engine.cu's
+out of the source into a small library (a C++ compiler on PATH), must give bit for bit the table of the plain
+per-element expression (std::pow per element, one thread), at the engine's largest context and at small ones. engine.cu's
 rope_sync and spans_cut (the device table is host memory here): after any change of the image spans every row holds the
 angles of its M-RoPE position, computed here position by position, and a failed copy is made good by the next change.
 rope_cover (MK_ROPE_WIN: only a window of the table is on the device): the rows a launch reads equal the whole table's."""

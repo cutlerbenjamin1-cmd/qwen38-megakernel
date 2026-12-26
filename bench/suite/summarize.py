@@ -228,7 +228,7 @@ def main():
         row = {"key": key, "metric": label, "unit": unit}
         for lb, _ in cols:
             row[lb] = metric(sessions, subs.get(lb, {}).get(key, lb), key, fn, better)
-        if key not in line_keys or any(row[lb] is not None for lb, _ in cols):  # (files from before the lines have none)
+        if key not in line_keys or any(row[lb] is not None for lb, _ in cols):  # (not every file has the lines)
             rows.append(row)
     lines = []
     for x in LINES:

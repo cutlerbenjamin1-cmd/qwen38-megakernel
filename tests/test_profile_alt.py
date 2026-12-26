@@ -119,7 +119,7 @@ class ProfileArms(unittest.TestCase):
             self.assertLess(abs(d / (1e3 * whole * 1.05) - want), 0.004 + 0.05 * abs(want), (phase, d))
 
     def test_differences_below_the_noise_of_a_launch_are_not_shrunk(self):
-        # (a launch in its own window is its own median now and then: such zeros made 0.10% read 0.06%)
+        # (a launch in its own window is its own median now and then: such zeros would shrink 0.10% to 0.06%)
         for want in (0.05, 0.10, -0.45, -2.0):
             got = [self.table(({}, {"ffn_down": want / 100}), 1000, 0.04, seed)[0]["ffn_down"][0][0] for seed in range(16)]
             mean = sum(got) / len(got)

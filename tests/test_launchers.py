@@ -1,7 +1,7 @@
 """scripts/serve.sh and scripts/serve.bat decide the served configuration (the KV cache, the drafts, exact reuse, the
 prefill chunk by context and cache, preset F above 176k, on Windows the draft head with your own MK_KV above 240k,
 images): each runs here from a copy of scripts/ beside a stand-in server/mk_server.py that prints the command line and
-the MK_* environment it gets, which must be today's (README.md's defaults, CONFIGURATION.md's launcher table). The
+the MK_* environment it gets, which must be README.md's defaults and CONFIGURATION.md's launcher table. The
 interpreter is this Python, given by its full path (no PATH search). serve.sh needs bash (skipped on Windows);
 serve.bat runs on Windows only. The steps of the packages' QUICKSTART.txt run here too, against the same stand-in."""
 import json

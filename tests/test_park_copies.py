@@ -7,7 +7,7 @@ q8 and fp16 KV, window rings, checkpoints with rings, device checkpoints and sma
 note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row. A host allocation
 that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold;
 one that fails in the copies a side request makes is a full store, and one in an unpark leaves an empty sequence.
-Without the live state in the copies (MK_STORE_LIVE=0) the KV rows and the checkpoints come back as before. After every park
+Without the live state in the copies (MK_STORE_LIVE=0) the KV rows and the checkpoints come back the same. After every park
 state_files.cu's keep_rows / keep_ck read the same bytes from the entry as from the device, and keep_put_rows puts them back;
 rows, sizes and checkpoints that are not there are refused."""
 import ctypes

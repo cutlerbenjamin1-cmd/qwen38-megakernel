@@ -45,7 +45,7 @@ barrier; the host only reads back the accepted tokens. Prompts go through batche
 - **Draft steps read the context that matters** (`mtp_attn.cuh`): from 12,288 positions on, the first draft pass of a cycle
   reads the whole context and records how much of each head's attention falls on every block of 32 positions. The later
   steps read the 266 blocks that weighed most and the newest 1,024 positions. A plain window loses 3% of the accepted
-  tokens, since the MTP head looks far back; the list loses none that a test could show, because where it looks hardly
+  tokens, since the MTP head looks far back; the list loses none measurably, because where it looks hardly
   changes within a cycle. Only drafts depend on it.
 - **Greedy output does not depend on the draft depth:** the attention split-K partition depends only on the context
   length, and the verify GEMMs compute every row the same way at any T. With sampling, the token distribution is the
@@ -116,7 +116,7 @@ DeltaNet's input projections and the FFN's gate and up: the writers see its norm
 `x * column` in fp32 after their sums, so every row count gives the same bits (`hot_add` in `wv.cuh`). The columns are
 made at load (12 MiB). The file names the channel itself: training gives it the smallest weight in nearly every FFN
 norm, 7.7 times below the layer's median, where the next channel is 2.4 times below; the load takes the smallest one if
-it is at least 4 times below, and a model without such a channel decodes as before. Against the engine's exact path the
+it is at least 4 times below, and a model without such a channel keeps the plain rounding. Against the engine's exact path the
 KL of decoded rows falls by 30% (q8 cache, behind 4k to 38k tokens) and 32% (short prompts), at no measurable cost with
 four parallel slots. A layer whose gate, up or projection is not in the tensor-core layout keeps the plain rounding
 (Q3_K: one FFN of UD-Q4_K_XL). `MK_LOUD=0` or the policy key `loud=0` switch it off.
@@ -390,8 +390,8 @@ rounded up to a multiple of 64 rows (`kv_rows`; the row format's kernels copy wh
 than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to 4 positions past it (the
 deep-pass build: with more than 9 drafts, up to 12).
 
-In the per-layer scans made for the low-bit formats, K was ~2.3x as sensitive as V, and no setting that saved 0.5 GB
-or more stayed within the KL-divergence noise of the q8_0 cache, so the presets are opt-in.
+K is ~2.3x as sensitive as V, and no setting that saves 0.5 GB
+or more stays within the KL-divergence noise of the q8_0 cache, so the presets are opt-in.
 
 ## Images (vision)
 

@@ -2,7 +2,7 @@
 
 The output layer has 248,320 rows of 5,120 weights, 1 GB. The main model needs about 20 of the products per token, the draft head 1 to 20.
 A sketch keeps a few hundred bytes of signs and factors per row instead of 4,200. A pass over it estimates every product; the rows that
-can matter are then scored exactly, with the same kernel code as before, so a served value has the same bits.
+can matter are then scored exactly, with the full pass's own kernel code, so a served value has the same bits.
 
 Code: `sketch.cu` (builds the tables at load), `sketch.cuh` (the passes), `mk_shared.cuh` (layouts and constants, `SK_*` and `SD_*`).
 Switches: `MK_DRAFT_SK`, `MK_HEAD_SK`, policy keys `dsk`, `msk` ([CONFIGURATION.md](CONFIGURATION.md)).
@@ -70,7 +70,7 @@ served.
 
 A year of decoding without a pause is about 5e9 rows: the chance of one wrong row in it is below 0.5%.
 
-## Our own rounding
+## The kernels' own rounding
 
 Each step adds to the bound or is taken away exactly. rho is per row of the layer, H, C and m per activation row; the bound the kernel compares is
 
@@ -96,7 +96,7 @@ Each step adds to the bound or is taken away exactly. rho is per row of the laye
 ## What a round does not cover, and what then runs
 
 - **Penalties** lower logits: the bound of the plain logit stays a bound. Negative ones raise them: the launch takes the full pass.
-- **No finite logit** (NaN activations), more than 512 values at or above a threshold, or a 5th further round: the full pass, which reports an error as before.
+- **No finite logit** (NaN activations), more than 512 values at or above a threshold, or a 5th further round: the full pass, which reports the error.
 - **top_p 1 without min_p** needs the K best values: the threshold is the K-th best known value. More rows are scored, nothing else changes.
 - **Scoring, prompts**: the full pass.
 - **Parallel slots** (`--agents`) run the same bounds and rounds over the rows of all slots, up to 16 in one pass, each row with its slot's sampling and its own

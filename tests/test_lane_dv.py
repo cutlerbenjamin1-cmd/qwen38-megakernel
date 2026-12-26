@@ -1,12 +1,12 @@
 """Per-slot draft vocabularies without a GPU: engine.cu's dv_ functions, lanes.cu's dv_lane_reply and
-host_store.cu's dv_set, cut out of the sources into a small library (a C++ compiler on PATH) around host arrays that stand in for the device copies and
-for cW's draft list (its id pointer and row count). Each sequence (the engine's own, two slots) keeps its own list on its
-own device copy; a slot's row-count word follows its list; cW is pointed at the live sequence's list only by dv_point, and a
-list's row count reaches cW only while cW reads that list. The engine's own list without slots takes the same copies as
-before (ids into its buffer, the count to cW). The asynchronous copies read their pinned source as late as the device may:
-when the host next waits for it. A launch must find its own list then. A sequence with more words than the list holds
-keeps those used last (the reference below), the same ones however it was built, and one that fits all of its words, in
-the order of their first use."""
+host_store.cu's dv_set, cut out of the sources into a small library (a C++ compiler on PATH) around host arrays that
+stand in for the device copies and for cW's draft list (its id pointer and row count). Each sequence (the engine's own,
+two slots) keeps its own list on its own device copy; a slot's row-count word follows its list; cW is pointed at the live
+sequence's list only by dv_point, and a list's row count reaches cW only while cW reads that list. Without slots the
+engine's own list takes two copies: its ids into its buffer, its count to cW. The asynchronous copies read their pinned
+source as late as the device may: when the host next waits for it. A launch must find its own list then. A sequence with
+more words than the list holds keeps those used last (the reference below), the same ones however it was built, and one
+that fits all of its words, in the order of their first use."""
 import ctypes
 import os
 import random
