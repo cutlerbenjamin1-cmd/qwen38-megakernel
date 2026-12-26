@@ -387,8 +387,8 @@ leg_capi() {
 }
 
 # accuracy against llama.cpp (qwen38_mk --kld): each report within --kld-max-kl / --kld-min-top and, with --ref, equal to
-# the reference's. The reference's sequences are ~2k tokens: inside preset D's 2,048-position 8-bit window, so D's report
-# there must be q8_0's (README); D and F with MK_KV_WIN=640 (the smallest step: the last 641..1280 positions at 8 bits)
+# the reference's. The reference's sequences are ~2k tokens: inside preset D's 2,048-position 8-bit window, whose rows are
+# those of an 8-bit cache in the row format (MK_KV_ROW=2), so D's report there must be that cache's; D and F with MK_KV_WIN=640 (the smallest step: the last 641..1280 positions at 8 bits)
 # read their 6 / 5-bit rows for most keys, so those reports must differ from q8_0's
 leg_kld() {
     [ -n "$KLD_REF" ] || { skip "kld: no --kld-ref"; return; }
@@ -408,9 +408,10 @@ leg_kld() {
         ref "${k/_/ } report" "$d/$k.out"
     }
     kld_one kld || return
+    kld_one kld_rows MK_KV_ROW=2 || return
     kld_one kld_D "MK_KV=K*=6,V*=5" MK_KV_WIN=2048 || return
-    if cmp -s "$d/kld.out" "$d/kld_D.out"; then ok "kld D: inside its 8-bit window, the report is q8_0's"
-    else fail "kld D: inside its 8-bit window, the report differs from q8_0's (kld/kld_D.out)"; fi
+    if cmp -s "$d/kld_rows.out" "$d/kld_D.out"; then ok "kld D: inside its 8-bit window, the report is the 8-bit row format's"
+    else fail "kld D: inside its 8-bit window, the report differs from the 8-bit row format's (kld/kld_D.out)"; fi
     local k
     for k in "D640 K*=6,V*=5" "F640 K*=5r,V*=5"; do
         set -- $k

@@ -19,6 +19,14 @@ constexpr float KVR_MAGIC = 12582912.f;        // 1.5 x 2^23: as_float(KVR_MAGIC
 constexpr int KVR_MAGIC_I = 0x4B400000;
 constexpr float KVR_SMIN = 6.103515625e-5f; // (the least normal fp16: a row of zeros still has a logarithm)
 
+// first position from which the products take P in 16 bits instead of 8, for context length L (they do so in the first tile as well): the
+// most recent positions and the text's first tokens carry most of the attention's weight. P's rounding to 8 bits is the largest error of this arithmetic (on 32k tokens of text, more KL than K, V and Q in
+// 8 bits together). The start of a window of 2,048 positions (kv_ws), whatever MK_KV_WIN is: 8-bit rows give the same result from a ring
+// and from a main buffer
+__device__ __forceinline__ int kvr_fine_from(int L) {
+    const int ws = (L + ATT_BUCKET - 1) / ATT_BUCKET - 1 - (2048 + ATT_BUCKET - 1) / ATT_BUCKET;
+    return ws > 0 ? ws * ATT_BUCKET : 0;
+}
 // S out of the first two words of a row's 16 B
 __device__ __forceinline__ float kvr_scale(unsigned m0, unsigned m1) {
     return __half2float(__ushort_as_half((unsigned short) __byte_perm(m0, m1, 0x0073)));

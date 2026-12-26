@@ -325,9 +325,10 @@ Layers with K at 5 or 6 bits and V at 5 (presets D and F) use the row format ins
 Hadamard-rotated, one fp16 scale S per row, a whole number r = 1 .. 8 (6 bits: 1 .. 4) per 8 values, value = S x r x
 code. r x code fits 8 bits, so both products run on int8 tensor cores: a score is one int32 sum over the 256 values,
 times the query's and the key's scale; V's scale joins the scores as a logarithm, and P, rounded to 8 bits against its
-largest value in the tile (prefill: two tiles), multiplies V's integers. The codes, their high bits as bit planes, and
-the 16 bytes that hold the 8 scales elsewhere (here the ratios in 3 bits each and S) take the same bytes per row, so
-everything that copies rows (parking, checkpoints, slots, state files) treats both alike. Decode: `attn_row.cuh`, one
+largest value in the tile (prefill: two tiles), multiplies V's integers; the first tile and those of the last 2,048
+positions or more, which carry most of the attention's weight, take P in 16 bits, in two products. The codes, their high bits as bit planes, and the 16 bytes
+that hold the 8 scales elsewhere (here the ratios in 3 bits each and S) take the same bytes per row, so everything that
+copies rows (parking, checkpoints, slots, state files) treats both alike. Decode: `attn_row.cuh`, one
 kernel for every row count and context; prefill: `prefill_row.cuh`, two tiles per step.
 
 When every side has a window ring (D, E, F, not C and D'), the main buffers end where the window of a full context

@@ -9,13 +9,15 @@
 //   rounded to u8, the row sum takes P S_v / S_v before rounding, and outputs are o / l as ever.
 // - P V: half hf takes dims 128 hf .. + 127. Two chained m16n8k32 MMAs over the 64 positions, one int32 result scaled into the fp32 sums:
 //   the kernel is bound by its instruction count, and these two multiply-adds per output and step are its largest part.
+// - The first step and the most recent positions' (kvr_fine_from) take P in 16 bits, the low 8 through a second pass of products.
 // Steps are absolute (positions 64 i ..), so a row's result does not depend on its chunk or on how the work is split.
-// A step's life: K(i) copied from the middle of step i - 2 on, V(i) from the start of step i - 1, both converted (K's bytes in place, V to
-// words of four positions) in the second half of step i - 1, read in step i. Two block barriers per step: at its start (everything
-// converted, every warp done with the last products) and before P V (the next step's copies landed, P exchanged, K(i) read).
+// A step's life: copied during the P V products of step i - 2, converted (K's bytes in place, V to words of four positions) beside the
+// score products of step i - 1, whose tensor cores leave the other units idle, read in step i. Two block barriers per step: at its start
+// (the next step's copies landed, this one converted, every warp done with the last products) and before P V (P exchanged, K(i) and the V
+// codes read).
 // KB / VB: the slot's main-buffer bits (5 / 5, 6 / 5, 8 / 8). Steps at positions >= the window start come from the 8-bit rings (a window
-// starts on a whole step): other copies, no K conversion, another V conversion, all behind the P V products (the ones between them are of
-// the main format: a branch there costs ~9%). Every thread's conversion stores go to slots of its own.
+// starts on a whole step): other copies, no K conversion, another V conversion, all behind the products (the ones between them are of the
+// main format: a branch there costs ~9%). Every thread's conversion stores go to slots of its own.
 constexpr int A9R_P = 64;                                    // positions per step
 constexpr int A9R_CVL = HD + 16;                             // row stride of a converted V tile (256 B per group of 8 dims)
 constexpr int A9R_K = 0, A9R_KS = A9R_P * A8_KLD;            // K codes / bytes [2 sets][64][272], the rows' 16 B behind their 256
@@ -56,11 +58,10 @@ __device__ __forceinline__ void a9r_k_rows(uint8_t * st, int r0, int rs, unsigne
 // product's column sit side by side, so four 16-B loads bring a lane its 8 register pairs; the row stride spreads both the stores and the
 // loads over the banks
 template <int B>
-__device__ __forceinline__ void a9r_cv(const uint8_t * sm, uint8_t * cv, int t, int q) {
+__device__ __forceinline__ void a9r_cv_rows(const uint8_t * sm, unsigned (&lo)[4], unsigned (&hi)[4], int t, int q, int i0, int i1) { // rows i0 .. i1 - 1 of the job's four
     const int c = threadIdx.x & 31;
-    unsigned lo[4], hi[4];
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
+    for (int i = i0; i < i1; i++) {
         const int p = 32 * t + 16 * (q >> 2) + 2 * (q & 3) + (i & 1) + 8 * (i >> 1);
         const uint8_t * row = sm + A9R_V + p * HD;
         if constexpr (B == 8) {
@@ -76,12 +77,21 @@ __device__ __forceinline__ void a9r_cv(const uint8_t * sm, uint8_t * cv, int t, 
             hi[i] = (kvr_n4<B>(w >> 4, kvr_rotl(x, rt - (B - 4))) * r + b) ^ 0x80808080u;
         }
     }
+}
+__device__ __forceinline__ void a9r_cv_put(uint8_t * cv, const unsigned (&lo)[4], const unsigned (&hi)[4], int t, int q) {
+    const int c = threadIdx.x & 31;
     unsigned y0[4], y1[4];
     kvr_t4(lo, y0);
     kvr_t4(hi, y1);
     unsigned * d = reinterpret_cast<unsigned *>(cv + (32 * t + c) * A9R_CVL + 64 * (q & 3) + 4 * (q >> 2));
 #pragma unroll
     for (int j = 0; j < 4; j++) d[2 * j] = y0[j], d[8 + 2 * j] = y1[j];
+}
+template <int B>
+__device__ __forceinline__ void a9r_cv(const uint8_t * sm, uint8_t * cv, int t, int q) {
+    unsigned lo[4], hi[4];
+    a9r_cv_rows<B>(sm, lo, hi, t, q, 0, 4);
+    a9r_cv_put(cv, lo, hi, t, q);
 }
 // the scales of tile t's rows out of their 16 B (one warp, lane = position)
 __device__ __forceinline__ void a9r_scales(const uint8_t * sm, const uint8_t * k, uint8_t * tb, int t) {
@@ -153,6 +163,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
     const int ip0 = it0 >> 1, ip1 = (it1 + 1) >> 1;                         // steps: tiles 2 ip, 2 ip + 1
     static_assert(ATT_BUCKET % A9R_P == 0, "a window starts on a whole step");
     const int ipr = kv_ring_tile(cB.kvrp[0][slot] != nullptr, wsr, 0, A9R_P); // first step from the rings (both sides have one or neither)
+    const int ipf = kvr_fine_from(cP.wsrow ? pmax + 1 : n0 + T) / A9R_P; // first step with P in 16 bits
 
     // ---- this thread's fixed share of a main-format step's copies, all 64 rows (those past the chunk are masked; kv_rows): slot k of K:
     // chunk tid + A2_NT k of its codes; of V: its codes, then V's 16 B per row, then K's
@@ -294,13 +305,15 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
     };
     pf::cpa_wait<0>();
     __syncthreads();
-    copy_all(ip0 + 1, false);
     if (ip0 < ip1) {
         conv_w(ip0, ip0 < ipr);
         conv_v(ip0);
         conv_k(ip0, ip0 < ipr);
         if (ip0 >= ipr) conv_ring(ip0);
     }
+    __syncthreads(); // (the V codes are read)
+    copy_all(ip0 + 1, true);
+    copy_all(ip0 + 1, false);
     float o[16][4];
 #pragma unroll
     for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
@@ -418,26 +431,75 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
                 m0 = m1 = KVR_NEG, l0 = l1 = 0.f;
             }
         }
-        for (int ip = sb >> 1; ip < (se + 1) >> 1; ip++) {
-            __syncthreads(); // step ip is converted; every warp is done with the last products
+        // P in 16 bits at step 0 (the text's first tokens draw a large weight) and from ipf on: two copies of the step's code, since the
+        // choice inside one costs the other steps 5%
+        for (int ip = sb >> 1, ie = (se + 1) >> 1; ip < ie;)
+#pragma unroll
+        for (int ph = 0; ph < 2; ph++)
+        for (const int ep = min(ie, ph ? max(ipf, 1) : ip == 0 ? 1 : ip >= ipf ? ie : ip); ip < ep; ip++) {
+            const bool fine = ph == 0;
+            pf::cpa_wait<KB == 8>(); // own copies of step ip + 1 (8-bit K, the last group, is not converted: a step later)
+            __syncthreads();   // everyone's landed, step ip is converted, every warp is done with the last products
             const int kb = ip * A9R_P;
-            const unsigned ka = kofs + (ip & 1) * A9R_KS, vok = ip + 1 < min(ipr, ip1);
+            const unsigned ka = kofs + (ip & 1) * A9R_KS, kon = ip + 1 < ipr;
             // scores of this warp's 32 positions, n8 tile ni = positions 32 hf + 8 ni ..
             float s[4][4], iv[4][2];
             {
                 int d[4][4];
 #pragma unroll
                 for (int ni = 0; ni < 4; ni++) d[ni][0] = d[ni][1] = qz[0], d[ni][2] = d[ni][3] = qz[1];
+                auto mma = [&](int b0, int b1) {
 #pragma unroll
-                for (int b = 0; b < 8; b++) {
+                    for (int b = b0; b < b1; b++)
 #pragma unroll
-                    for (int h = 0; h < 2; h++) {
-                        unsigned kf[4];
-                        pf::ldsm_x4(kf, ka + 32 * b + h * 16 * A8_KLD);
-                        a9r_imma_su(d[2 * h], qf[b], kf[0], kf[1]);
-                        a9r_imma_su(d[2 * h + 1], qf[b], kf[2], kf[3]);
-                    }
-                    if (b % 2 == 1 && b / 2 < NSV) copy_v(ip + 1, vok, b / 2); // (off the barrier's load burst)
+                        for (int h = 0; h < 2; h++) {
+                            unsigned kf[4];
+                            pf::ldsm_x4(kf, ka + 32 * b + h * 16 * A8_KLD);
+                            a9r_imma_su(d[2 * h], qf[b], kf[0], kf[1]);
+                            a9r_imma_su(d[2 * h + 1], qf[b], kf[2], kf[3]);
+                        }
+                };
+                // step ip + 1 is converted beside these products, whose tensor cores leave the other units idle
+                uint8_t * const kn = asm_ + (ip + 1 & 1) * A9R_KS, * const cn = sC + (ip + 1 & 1) * A9R_CS;
+                {
+                    unsigned lo[4], hi[4];
+                    mma(0, 1);
+                    a9r_cv_rows<VB>(asm_, lo, hi, warp >> 3, warp & 7, 0, 2);
+                    __syncwarp();
+                    mma(1, 2);
+                    a9r_cv_rows<VB>(asm_, lo, hi, warp >> 3, warp & 7, 2, 4);
+                    __syncwarp();
+                    mma(2, 3);
+                    a9r_cv_put(cn, lo, hi, warp >> 3, warp & 7);
+                    __syncwarp();
+                }
+                mma(3, 4);
+                a9r_k_rows<KB, 2>(kn, warp, 12, kon);
+                __syncwarp();
+                if (warp < 4) {
+                    unsigned lo[4], hi[4];
+                    mma(4, 5);
+                    a9r_cv_rows<VB>(asm_, lo, hi, 1, 4 + warp, 0, 2);
+                    __syncwarp();
+                    mma(5, 6);
+                    a9r_cv_rows<VB>(asm_, lo, hi, 1, 4 + warp, 2, 4);
+                    __syncwarp();
+                    mma(6, 7);
+                    a9r_cv_put(cn, lo, hi, 1, 4 + warp);
+                    __syncwarp();
+                    mma(7, 8);
+                } else {
+                    mma(4, 5);
+                    a9r_k_rows<KB, 2>(kn, 24 + 5 * (warp - 4), 1, kon);
+                    __syncwarp();
+                    mma(5, 6);
+                    a9r_k_rows<KB, 2>(kn, 26 + 5 * (warp - 4), 1, kon);
+                    __syncwarp();
+                    mma(6, 7);
+                    a9r_k_rows<KB, 1>(kn, 28 + 5 * (warp - 4), 1, kon);
+                    if (warp >= 10) a9r_scales(asm_, kn, sT + (ip + 1 & 1) * A9R_TS, warp - 10);
+                    __syncwarp();
+                    mma(7, 8);
                 }
                 const uint8_t * const tb = asm_ + A9R_T + (ip & 1) * A9R_TS;
                 const float4 * const sl = reinterpret_cast<const float4 *>(tb) + 16 * hf + t4;
@@ -453,8 +515,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
                     iv[ni][0] = v.x, iv[ni][1] = v.y;
                 }
             }
-            if (ip + 1 >= ipr && ip + 1 < ip1) copy_ring(ip + 1, 1);
-            pf::cpa_commit();
+            if (ip + 1 >= ipr) conv_ring(ip + 1);
             if (kb + A9R_P - 1 > qpos0) { // causal mask
 #pragma unroll
                 for (int ni = 0; ni < 4; ni++) {
@@ -482,7 +543,9 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
             const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
             const float al0 = a9_ex2(m0 - mn0), al1 = a9_ex2(m1 - mn1), pm0 = a9_ex2(mx0 - mn0), pm1 = a9_ex2(mx1 - mn1);
             float ps0 = 0.f, ps1 = 0.f; // this warp's part of the row sums, in units of pm
-            unsigned pw[4];
+            // P x 255 in the second byte of e x 255 + 1.5 x 2^15: rounded, or (fine) cut, with 8 more bits in the first byte
+            const float pc = fine ? 49152.f : 49152.5f;
+            unsigned pw[4], pl[4];
 #pragma unroll
             for (int h = 0; h < 2; h++) { // P words: rows g8, g8 + 8 x positions 32 hf + 16 h + 2 t4 + {0, 1, 8, 9}
                 unsigned w[2][4];
@@ -493,15 +556,18 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
                         const float e = a9_ex2(s[2 * h + ni][j] - (j < 2 ? mx0 : mx1));
                         float & ps = j < 2 ? ps0 : ps1;
                         ps = fmaf(e, iv[2 * h + ni][j & 1], ps);
-                        w[ni][j] = __float_as_uint(fmaf(e, 255.f, KVR_MAGIC));
+                        w[ni][j] = __float_as_uint(fmaf(e, 255.f, pc));
                     }
-                pw[2 * h] = __byte_perm(__byte_perm(w[0][0], w[0][1], 0x0040), __byte_perm(w[1][0], w[1][1], 0x0040), 0x5410);
-                pw[2 * h + 1] = __byte_perm(__byte_perm(w[0][2], w[0][3], 0x0040), __byte_perm(w[1][2], w[1][3], 0x0040), 0x5410);
+                pw[2 * h] = __byte_perm(__byte_perm(w[0][0], w[0][1], 0x0051), __byte_perm(w[1][0], w[1][1], 0x0051), 0x5410);
+                pw[2 * h + 1] = __byte_perm(__byte_perm(w[0][2], w[0][3], 0x0051), __byte_perm(w[1][2], w[1][3], 0x0051), 0x5410);
+                if (fine) {
+                    pl[2 * h] = __byte_perm(__byte_perm(w[0][0], w[0][1], 0x0040), __byte_perm(w[1][0], w[1][1], 0x0040), 0x5410);
+                    pl[2 * h + 1] = __byte_perm(__byte_perm(w[0][2], w[0][3], 0x0040), __byte_perm(w[1][2], w[1][3], 0x0040), 0x5410);
+                }
             }
             xp[tid] = make_uint4(pw[0], pw[1], pw[2], pw[3]);
             if (hf == 0) xmax[tid | 32] = make_float2(ps0, ps1);
-            pf::cpa_wait<0>(); // own copies of step ip + 1
-            __syncthreads();   // everyone's landed, P and the partial row sums are out, K(ip) is read
+            __syncthreads(); // P and the partial row sums are out, K(ip) and the V codes of step ip + 1 are read
             // half 1's row sums, in every warp and without a branch, finished between the products; half 0's result is dropped
             float rs0, rs1;
             {
@@ -509,21 +575,28 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
                 rs0 = t.x + ps0, rs1 = t.y + ps1;
             }
             m0 = mn0, m1 = mn1;
-            const unsigned kon = ip + 1 < ipr, kok = ip + 2 < min(ipr, ip1);
-            conv_w(ip + 1, kon);
+            const unsigned cok = ip + 2 < min(ipr, ip1);
             {
                 const uint4 P0 = xp[tid & ~32], P1 = xp[tid | 32];
                 const unsigned A0[4] = {P0.x, P0.y, P0.z, P0.w}, A1[4] = {P1.x, P1.y, P1.z, P1.w};
-                const float f0 = pm0 * (1.f / 255.f), f1 = pm1 * (1.f / 255.f), c0 = -KVR_MAGIC * f0, c1 = -KVR_MAGIC * f1;
+                if (fine) {
+                    a2_pair_sync(hq); // (both have read the high bytes)
+                    xp[tid] = make_uint4(pl[0], pl[1], pl[2], pl[3]);
+                }
+                const float f0 = pm0 * (1.f / 255.f), f1 = pm1 * (1.f / 255.f), mg = fine ? -KVR_MAGIC * (1.f + 1.f / 256.f) : -KVR_MAGIC; // (both passes')
+                const float c0 = mg * f0, c1 = mg * f1;
                 const unsigned va = va0 + (ip & 1) * A9R_CS;
 #pragma unroll
                 for (int m = 0; m < 2; m++)
 #pragma unroll
                     for (int k = 0; k < 4; k++) {
                         const int u = 4 * m + k;
-                        if (u < NSK) copy_k(ip + 2, kok, u); // (K(ip)'s set is free from the barrier on)
-                        if (u == 1) conv_v(ip + 1);
-                        if (u == 4) conv_k(ip + 1, kon);
+                        if (u < NSV) copy_v(ip + 2, cok, u); // (K(ip)'s set and the V codes' buffer are free from the barrier on)
+                        else if (u < NSV + NSK) copy_k(ip + 2, cok, u - NSV);
+                        if (KB == 8 && u == NSV - 1) {
+                            if (ip + 2 >= ipr && ip + 2 < ip1) copy_ring(ip + 2, 1);
+                            pf::cpa_commit();
+                        }
                         if (u == 1) rs0 += __shfl_xor_sync(0xffffffffu, rs0, 1), rs1 += __shfl_xor_sync(0xffffffffu, rs1, 1);
                         if (u == 2) rs0 += __shfl_xor_sync(0xffffffffu, rs0, 2), rs1 += __shfl_xor_sync(0xffffffffu, rs1, 2);
                         uint4 b[2];
@@ -542,12 +615,38 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
                             y[3] = fmaf(__int_as_float(d[3]), f1, fmaf(y[3], al1, c1));
                         }
                     }
+                if (fine) { // the low bytes' products
+                    a2_pair_sync(hq);
+                    const uint4 L0 = xp[tid & ~32], L1 = xp[tid | 32];
+                    const unsigned B0[4] = {L0.x, L0.y, L0.z, L0.w}, B1[4] = {L1.x, L1.y, L1.z, L1.w};
+                    const float g0 = f0 * (1.f / 256.f), g1 = f1 * (1.f / 256.f);
+#pragma unroll
+                    for (int u = 0; u < 8; u++) {
+                        uint4 b[2];
+#pragma unroll
+                        for (int t = 0; t < 2; t++)
+                            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[t].x), "=r"(b[t].y), "=r"(b[t].z), "=r"(b[t].w) : "r"(va + (u >> 2) * 8 * A9R_CVL + 16 * (u & 3) + t * 32 * A9R_CVL));
+#pragma unroll
+                        for (int j = 0; j < 2; j++) {
+                            int d[4];
+                            a9r_imma_us(d, B0, j ? b[0].z : b[0].x, j ? b[0].w : b[0].y, mgc);
+                            a9r_imma_us(d, B1, j ? b[1].z : b[1].x, j ? b[1].w : b[1].y, d);
+                            float(&y)[4] = o[2 * u + j];
+                            y[0] = fmaf(__int_as_float(d[0]), g0, y[0]);
+                            y[1] = fmaf(__int_as_float(d[1]), g0, y[1]);
+                            y[2] = fmaf(__int_as_float(d[2]), g1, y[2]);
+                            y[3] = fmaf(__int_as_float(d[3]), g1, y[3]);
+                        }
+                    }
+                }
             }
-            if (ip + 2 >= ipr && ip + 2 < ip1) copy_ring(ip + 2, 0);
+            if (ip + 2 >= ipr && ip + 2 < ip1) {
+                copy_ring(ip + 2, 0);
+                if (KB != 8) copy_ring(ip + 2, 1);
+            }
             pf::cpa_commit();
             l0 = fmaf(l0, al0, rs0 * pm0);
             l1 = fmaf(l1, al1, rs1 * pm1);
-            if (ip + 1 >= ipr) conv_ring(ip + 1);
         }
     }
     pf::cpa_wait<0>();
