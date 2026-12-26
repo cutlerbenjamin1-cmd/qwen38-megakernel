@@ -462,6 +462,9 @@ class GateHttpTests(_GateCase):
         self.addCleanup(loading.shutdown)
         st, h, _ = self.ask(types.SimpleNamespace(port=loading.server_address[1]), "GET", "/health", [("Host", "localhost")])
         self.assertEqual((st, {k: h[k] for k in want}), (503, want))
+        # (a connection's thread returns its slot after the answer; swapped before that, the new semaphore would get it)
+        slots = http_.httpd.slots
+        RequestLimitTests.until(lambda: slots._value == slots._initial_value, "every slot back")
         http_.httpd.slots = threading.BoundedSemaphore(1)  # (past MK_MAX_CONNECTIONS: the accept loop's own 503)
         with socket.create_connection(("127.0.0.1", http_.port), timeout=10) as hold:
             t0 = time.monotonic()
