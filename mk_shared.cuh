@@ -303,6 +303,9 @@ inline int att_cap_T(int n, int T_req) {
     const int lim = ATT_BUCKET * ((n + ATT_BUCKET) / ATT_BUCKET) - n; // rows with n + 1 + t <= next multiple
     return T_req < lim ? T_req : lim;
 }
+// The draft head's attention over a list of tiles (mtp_attn.cuh): the positions always read besides the list, the longest context
+// it serves in tiles, the most tiles of a chunk, and with them the most tiles a list can name (the newest take up to 34 more)
+constexpr int MA_NEW = 1024, MA_TILES = 16384, MA_CHUNK = 32, MA_PICK = ATT_NCH * MA_CHUNK - MA_NEW / ATP - 2;
 constexpr int KVQ_ROW = 256 + 16; // staged q8 K or V row: 256 int8 values + 8 fp16 scales
 // K/V tile region: fp16 cache: 2 stages of fp16 K/V tiles; q8 cache: one fp16 K/V tile + 2 stages of q8 tiles
 constexpr int SM_ATTN_KV = (4 * ATP * (256 + 8) * 2 > 2 * ATP * (256 + 8) * 2 + 4 * ATP * KVQ_ROW)
@@ -372,6 +375,9 @@ struct ModelW {
     int tune;   // TUNE_* bits: forms of a phase with the same bits, switched at run time (policy tune=)
     int mix8, mix5; // all-q8 slots at contexts past this many positions run the low-bit slots' decode attention (the same
                     // partials): 8-row passes, launches of 5 rows or fewer (policy mix8=, mix5=; INT_MAX: never)
+    int mtp1;          // 1: the draft head's passes run one row from the attention on (mtp_attn; the same drafts)
+    int dl_n, dl_from; // with it, at contexts of dl_from positions and more: draft steps after a launch's first read the dl_n
+                       // tiles that weighed most in the first and the newest MA_NEW positions (0: every position)
 };
 // ModelW::tune
 enum {
@@ -467,6 +473,9 @@ struct Bufs {
                  // exact across depths / lanes, KLD-gated), 0 off (default; always 0 unless built with -DMK_ATT_I8=1)
     int mtp_win; // MK_MTP_WIN > 0: the MTP block's decode attention sees the last mtp_win positions only (drafts only)
     int mtp_kvc; // K / V-only MTP catch-up rows (mtp_kv_pass) on (default), 0 with env MK_MTP_KVC=0
+    float * da_rec;         // [tile][NH] the draft head's first pass: log of a tile's softmax sum in each head (mtp_attn)
+    unsigned short * da_sc; // [MA_TILES] its tiles' scores (mtp_pick_score)
+    int * da_ls;            // [MA_PICK] the tiles its later passes read, ascending (mtp_pick)
     float * wvpart;  // wv split-K partial sums [WV_S][RMAX][D] (resid_wv)
     unsigned * wvcnt; // [2][D / 32] arrivals per 32-row group (out, ffn_down); the last arrival resets it to 0
     int * err; // mapped host words, set only on failure: [0] no finite main logit (tested on the best logit; greedy without

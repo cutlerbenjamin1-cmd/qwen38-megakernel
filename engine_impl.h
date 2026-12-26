@@ -100,10 +100,14 @@ struct MKEngine::Impl {
         int newest = 1, feed = 8;
         // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5)
         int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX;
+        // the draft head's passes run one row from the attention on, the same drafts (ModelW::mtp1). With it, dlist: past dlfrom
+        // positions the draft steps after a launch's first read this many blocks of 32 positions, those that weighed most in the
+        // first one, and the newest 1,024 positions (0: every position); 266 fill the attention's 80 items evenly
+        int mtp1 = 0, dlist = 0, dlfrom = 0;
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);
-    void set_tune(const Policy & p); // p's tune, mix8 and mix5 to the kernels, from the next launch on
+    void set_tune(const Policy & p); // p's forms of the kernel (tune .. dlfrom) to the device, from the next launch on
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
 #if MK_SPEC_LOG

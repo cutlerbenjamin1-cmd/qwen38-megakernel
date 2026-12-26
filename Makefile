@@ -100,7 +100,7 @@ build/nvflags: FORCE
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log
-GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh
+GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh mtp_attn.cuh
 qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.cuh wv_dev.cuh build/nvflags
 	$(NVCC) $(NVFLAGS) $(MK_RDC) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_mk.cu -o $@ 2> ptxas.log || (cat ptxas.log; false)
 
@@ -186,6 +186,11 @@ build/kvattn/kvattn_old.inc: build/kvattn/kvattn_new.inc
 	@cp $< $@
 
 bench/kvattn_tinv: bench/kvattn_bench.cu build/kvattn/kvattn_new.inc build/kvattn/kvattn_old.inc mk_shared.cuh
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -I. -Ibench/stub -Ibuild/kvattn $< -o $@
+
+# mtp_attn_bench check: the draft head's one-row attention (mtp_attn.cuh) against the decode attention above, bit for bit, and
+# its list of tiles against a host sort
+bench/mtp_attn_bench: bench/mtp_attn_bench.cu mtp_attn.cuh build/kvattn/kvattn_new.inc mk_shared.cuh
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -I. -Ibench/stub -Ibuild/kvattn $< -o $@
 
 # mmq_bench check: the prefill GEMM kernels (prefill_gemm.cuh) against a scalar reference on the engine's layouts

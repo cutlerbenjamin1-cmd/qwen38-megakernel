@@ -1341,6 +1341,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     auto dev_bufs = [&] {
         hb.apart = dalloc<float>((size_t) NKV * MAX_CH * AR * 256);
         hb.aml = dalloc<float2>((size_t) NKV * MAX_CH * AR);
+        hb.da_rec = dalloc<float>((size_t) (hb.ctx / ATP + 1) * NH); // (3 bytes per position)
+        hb.da_sc = dalloc<unsigned short>(MA_TILES);
+        hb.da_ls = dalloc<int>(MA_PICK);
 #if MK_MAXD > 8
         if (n_draft_cap > MAXT - 1) {
             apart_hi = dalloc<float>((size_t) NKV * MAX_CH * AR * 256);
@@ -1426,6 +1429,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         if (hb.mtp_win > 0) fprintf(stderr, "[mk] MTP decode attention window %d positions (MK_MTP_WIN)\n", hb.mtp_win);
         // the catch-up rows before the last 5 run K / V only (same drafts; not in MK_KV_EMU builds); env MK_MTP_KVC=0: off
         hb.mtp_kvc = mkenv::env_int("MK_MTP_KVC", 1) != 0;
+        set_tune(pol); // (again: what the draft head's one-row passes may do depends on the cache)
         // MK_KV (q8 cache): per attention slot and K / V, q8_0 (default), q4 (kv_store_q4) or q5 / q6 / q7
         // (kv_store_qn), e.g. "V*=6r,K16=4r": comma-separated <K|V|*><slot>=<4..8>[r], slot 0..15 = attention layer
         // 4 slot + 3, 16 = MTP block, * or empty = all slots; r: stored Hadamard-rotated (K: the queries get the same

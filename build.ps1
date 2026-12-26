@@ -143,7 +143,7 @@ if (& $want "engine") {
         Write-Host ("$src compiled in {0:n0} s" -f ((Get-Date) - $t0).TotalSeconds)
     }
     # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log (as with make)
-    $gpuHdr = @("mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "compat_win32.h", "wv.cuh")
+    $gpuHdr = @("mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "compat_win32.h", "wv.cuh", "mtp_attn.cuh")
     Build-Cu "qwen38_mk.cu" ($gpuHdr + @("prefill.cuh", "prefill_gemm.cuh", "prefill_attn.cuh", "wv_dev.cuh")) "ptxas.log"
     # its second module, the decode kernel for launches of one sequence, after it (two ptxas runs at once would take twice
     # the RAM); a developer build has no second module, its one is this kernel
