@@ -14,6 +14,8 @@
 // - EXA: a row's result is a function of its position only: the other split form (EXA 1 <-> 2, 3 -> 1) and the chunk run in
 //   pieces (cut at the first multiple of ATT_BUCKET, as pf_run cuts a chunk with a window ring, and mid-chunk; rows r0 ..)
 //   give the reference variant's bits.
+// RF, RD, R8: pk_attn9r on the row format (kvrow.cuh) at preset F's, D's and 8 / 8 bits: variants 0 and 1 are the one kernel; AB_VARS=21 times
+// it against pk_attn9 on a cache of the same bits in the other format (timings only).
 // A2=1 (and fmt f16) runs pk_attn2 instead, the prefill attention of MK_ATTN_S8=0 (pk_attn2<true>, any q8-cache format) and of
 // the fp16 KV cache (pk_attn2<false>, fmt f16): written elements and the fp64 reference as above (its Q the fp16 rows as stored;
 // the bound with the K tiles' fp16 conversion and fp16 Q K^T MMAs), a run-to-run check (both variants are the one kernel).
@@ -213,6 +215,18 @@ __device__ __forceinline__ void kv_tile_expand(uint8_t * st, int bits, int np, i
 }
 
 #include "../prefill_attn.cuh"
+__device__ __forceinline__ float wsum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float wmax(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+#include "../kvrow.cuh"
+#include "../prefill_row.cuh"
 
 // ---- host
 inline void a2_plan(int T, int n0, int slots, size_t part_floats, int & nfull, int & S) { // prefill_host.cu
@@ -234,13 +248,23 @@ inline void a2_plan(int T, int n0, int slots, size_t part_floats, int & nfull, i
     if (S > 1) nfull = N - rem;
 }
 
-enum Form { F_Q8, F_D, F_F, F_ANY };
+enum Form { F_Q8, F_D, F_F, F_ANY, F_RF, F_RD, F_R8 }; // (R*: the row format, pk_attn9r)
 struct Plan {
     dim3 grid;
     int T, n0, r0, nfull, S, segt, exh, exa; // r0: the launch's first row of qh / y2 (EXA pieces)
     float *part, *part2;
 };
-#define L_(K, ...) K<__VA_ARGS__><<<p.grid, A2_NT, A8_SMEM>>>(p.T, p.n0, 0, p.nfull, p.S, p.part, p.r0, p.segt, p.exh, p.part2, p.exa)
+void launch_row(Form f, bool exa, const Plan & p) {
+#define LR(KB, VB)                                                                                                                                                   \
+    if (exa) pk_attn9r<KB, VB, true><<<p.grid, A2_NT, A9R_SMEM>>>(p.T, p.n0, 0, p.nfull, p.S, p.part, p.r0, p.segt, p.exh, p.part2, p.exa);                          \
+    else pk_attn9r<KB, VB, false><<<p.grid, A2_NT, A9R_SMEM>>>(p.T, p.n0, 0, p.nfull, p.S, p.part, p.r0, p.segt, p.exh, p.part2, p.exa)
+    if (f == F_RF) { LR(5, 5); }
+    else if (f == F_RD) { LR(6, 5); }
+    else { LR(8, 8); }
+#undef LR
+}
+#define L_(K, ...) K<__VA_ARGS__><<<p.grid, A2_NT, A8_SMEM>>>(p.T, p.n0, g_slot, p.nfull, p.S, p.part, p.r0, p.segt, p.exh, p.part2, p.exa)
+int g_slot = 0; // the cache slot of pk_attn9's launches (1: variant 2 of the R* formats, the same bits in the other format)
 // one launch of variant v of form f (exa: EXA)
 template <int V> void launch1(Form f, bool klow, bool exa, const Plan & p);
 #define LAUNCH_BODY(K)                                                                           \
@@ -356,16 +380,72 @@ void decode_row(const uint8_t * row, const __half * sc, int bits, float * out) {
         out[i] = (float) q * __half2float(sc[i / 32]);
     }
 }
+// the row format (kvrow.cuh), from its description: w 0 K, 1 V. store: any scale and ratios that hold the row
+void store_rowf(const float * v, int w, int bits, uint8_t * row, __half * meta) {
+    uint32_t m[4] = {0, 0, 0, 0};
+    float am = 1e-6f;
+    for (int i = 0; i < HD; i++) am = std::max(am, std::fabs(v[i]));
+    const int h = 1 << (bits - 1), R = bits == 8 ? 1 : 1 << (8 - bits);
+    __half s = __float2half(am / (float) (h - 1) / (float) R);
+    const float S = __half2float(s);
+    if (bits != 8) memset(row, 0, HD * bits / 8);
+    for (int c = 0; c < HD / 8; c++) {
+        float a = 0.f;
+        for (int k = 0; k < 8; k++) a = std::max(a, std::fabs(v[8 * c + k]));
+        const int r = std::max(1, std::min(R, (int) std::ceil(a / (float) (h - 1) / S - 1e-3f)));
+        m[c / 8] |= (uint32_t) (r - 1) << (3 * (c % 8));
+        for (int k = 0; k < 8; k++) {
+            const int q = std::max(-h, std::min(h - 1, (int) std::lrint(v[8 * c + k] / (S * r))));
+            if (bits == 8) {
+                row[8 * c + k] = (uint8_t) (w ? q : q + 128);
+                continue;
+            }
+            const int n = q + h, hb = bits - 4, g = 2 * c + k / 4, pw = 8 / hb;
+            row[4 * c + k % 4] |= (n & 15) << (k < 4 ? 0 : 4);
+            row[128 + 4 * (g / pw) + k % 4] |= (n >> 4) << (hb * (g % pw)); // (value v's field sits in byte v of the plane word)
+        }
+    }
+    uint16_t u;
+    if (w == 0 && am == am && (int) (am * 1e6f) % 2) { // K's scale may be negative: the codes' sign then flips with it (8 bits only, whose range allows it)
+        if (bits == 8) {
+            for (int i = 0; i < HD; i++) row[i] = (uint8_t) (256 - (row[i] ? row[i] : 1));
+            s = __float2half(-S);
+        }
+    }
+    memcpy(&u, &s, 2);
+    m[0] |= (uint32_t) (u & 255) << 24, m[1] |= (uint32_t) (u >> 8) << 24;
+    memcpy(meta, m, 16);
+}
+float decode_rowf(const uint8_t * row, const __half * meta, int w, int bits, float * out) { // -> |S|
+    uint32_t m[4];
+    memcpy(m, meta, 16);
+    const uint16_t u = (uint16_t) ((m[0] >> 24) | ((m[1] >> 24) << 8));
+    __half s;
+    memcpy(&s, &u, 2);
+    const float S = __half2float(s);
+    for (int i = 0; i < HD; i++) {
+        if (bits == 8) {
+            out[i] = S * (float) (w ? (int) (int8_t) row[i] : (int) row[i] - 128);
+            continue;
+        }
+        const int c = i / 8, k = i % 8, hb = bits - 4, g = 2 * c + k / 4, pw = 8 / hb;
+        uint32_t pl;
+        memcpy(&pl, row + 128 + 4 * (g / pw), 4);
+        const int n = ((row[4 * c + k % 4] >> (k < 4 ? 0 : 4)) & 15) | (int) ((pl >> (8 * (k % 4) + hb * (g % pw))) & ((1u << hb) - 1)) << 4;
+        out[i] = S * (float) (1 + ((m[c / 8] >> (3 * (c % 8))) & 7)) * (float) (n - (1 << (bits - 1)));
+    }
+    return std::fabs(S);
+}
 struct Side {
     int8_t * q = nullptr;
     __half * s = nullptr;
-    int bits = 8;
+    int bits = 8, rf = -1;    // rf: the row format, side 0 (K) or 1 (V); -1: not
     size_t rows = 0;          // per kv head
     std::vector<uint8_t> hq; // host copies of the device rows [g][rows][HD bits / 8] and scales [g][rows][HD / 32]
     std::vector<__half> hs;
 };
 // [g][rows][..]: every row a copy of one of NROWS_RAND random rows (the kernels' timing does not depend on the values)
-Side make_side(std::mt19937 & rng, int bits, size_t rows_per_head) {
+Side make_side(std::mt19937 & rng, int bits, size_t rows_per_head, int rf = -1) {
     std::normal_distribution<float> nd(0.f, 1.f);
     const size_t rb = HD * bits / 8, total = rows_per_head * NKV;
     std::vector<uint8_t> rq(NROWS_RAND * rb);
@@ -374,6 +454,16 @@ Side make_side(std::mt19937 & rng, int bits, size_t rows_per_head) {
         float v[HD], dv[HD];
         const float gain = std::exp(0.3f * nd(rng));
         for (int i = 0; i < HD; i++) v[i] = nd(rng) * gain;
+        if (rf >= 0) {
+            store_rowf(v, rf, bits, rq.data() + r * rb, rs.data() + r * (HD / 32));
+            const float S = decode_rowf(rq.data() + r * rb, rs.data() + r * (HD / 32), rf, bits, dv);
+            for (int i = 0; i < HD; i++)
+                if (!(std::fabs(dv[i] - v[i]) <= S * (bits == 8 ? 1.2f : bits == 6 ? 2.2f : 4.2f))) {
+                    fprintf(stderr, "decode_rowf does not invert store_rowf (side %d, bits %d, row %d, value %d: %g vs %g)\n", rf, bits, r, i, dv[i], v[i]);
+                    exit(1);
+                }
+            continue;
+        }
         store_row(v, bits, rq.data() + r * rb, rs.data() + r * (HD / 32));
         // the reference's decoder must invert store_row: |decoded - v| <= d / 2 + (2^(bits-1)) |d - fp16(d)| (bits 16: fp16's
         // rounding, 2^-11 relative, 2^-25 absolute below 2^-14)
@@ -402,13 +492,13 @@ Side make_side(std::mt19937 & rng, int bits, size_t rows_per_head) {
     CK(cudaMalloc(&d, total * (HD / 32) * 2));
     CK(cudaMemcpy(d, hs.data(), total * (HD / 32) * 2, cudaMemcpyHostToDevice));
     o.s = static_cast<__half *>(d);
-    o.bits = bits, o.rows = rows_per_head, o.hq = std::move(hq), o.hs = std::move(hs);
+    o.bits = bits, o.rf = rf, o.rows = rows_per_head, o.hq = std::move(hq), o.hs = std::move(hs);
     return o;
 }
 
 // ---- the fp64 reference
 struct RefKV { // the decoded rows [g][rows][HD] of one side
-    std::vector<float> v;
+    std::vector<float> v, s; // (s: the row format's |S| per row)
     size_t rows = 0;
     const float * row(int g, size_t r) const { return v.data() + ((size_t) g * rows + r) * HD; }
 };
@@ -416,11 +506,13 @@ RefKV decode_side(const Side & sd, size_t rows) { // positions 0 .. rows - 1 of 
     RefKV o;
     o.rows = rows;
     o.v.resize((size_t) NKV * rows * HD);
+    if (sd.rf >= 0) o.s.resize((size_t) NKV * rows);
     const size_t rb = HD * sd.bits / 8;
     for (int g = 0; g < NKV; g++)
         for (size_t r = 0; r < rows; r++) {
             const size_t i = (size_t) g * sd.rows + r;
-            decode_row(sd.hq.data() + i * rb, sd.hs.data() + i * (HD / 32), sd.bits, o.v.data() + ((size_t) g * rows + r) * HD);
+            if (sd.rf >= 0) o.s[(size_t) g * rows + r] = decode_rowf(sd.hq.data() + i * rb, sd.hs.data() + i * (HD / 32), sd.rf, sd.bits, o.v.data() + ((size_t) g * rows + r) * HD);
+            else decode_row(sd.hq.data() + i * rb, sd.hs.data() + i * (HD / 32), sd.bits, o.v.data() + ((size_t) g * rows + r) * HD);
         }
     return o;
 }
@@ -435,6 +527,7 @@ struct RefIn {
     int kvrc, win;
     const __half * q; // [rows][NH][HD]
     bool exa;
+    bool rf;       // the row format: Q with one scale per row, P rounded to u8 per step of A9R_P positions
     bool a2, kf16; // pk_attn2: Q K^T in fp16 (Q as stored); kf16: the K tiles converted to fp16 (the q8 cache's formats)
 };
 struct RefStat {
@@ -455,8 +548,10 @@ void ref_row(const RefIn & c, int T, int n0, int t, int h, const float * y, std:
     float qv[HD];
     double qd[HD];
     for (int i = 0; i < HD; i++) qv[i] = __half2float(c.q[((size_t) t * NH + h) * HD + i]);
+    float qam = 0.f;
+    for (int i = 0; i < HD; i++) qam = std::max(qam, std::fabs(qv[i]));
     for (int b = 0; b < HD; b += 32) {
-        float am = 0.f;
+        float am = c.rf ? qam : 0.f;
         for (int i = b; i < b + 32; i++) am = std::max(am, std::fabs(qv[i]));
         const float inv = am > 0.f ? 127.f / am : 0.f;
         for (int i = b; i < b + 32; i++) qd[i] = c.a2 ? (double) qv[i] : std::nearbyint((double) qv[i] * inv) * ((double) am / 127.0);
@@ -479,19 +574,34 @@ void ref_row(const RefIn & c, int T, int n0, int t, int h, const float * y, std:
     // each K value rounded once to fp16 (2^-11 of |q k|, 2^-25 |q| below 2^-14)
     double l = 0, eps = 0;
     for (int p = 0; p <= P; p++) {
+        if (c.rf) { // the int32 sum is exact; as_float(MAGIC + d) x scale - MAGIC x scale: at most 1.5 units of d; lg2 / ex2 / rcp: 2^-21 each
+            const RefKV & k = c.kr && p >= ws ? *c.kr : *c.km;
+            const double Sk = k.s[(size_t) g * k.rows + (c.kr && p >= ws ? p % c.kvrc : p)];
+            eps = std::max(eps, 1.5 * qam / 127.0 * Sk + 24 * U * sa[p] + 2 * U * A8_L2E * (M - s[p]) + 0x1p-19);
+        } else
         if (c.a2) eps = std::max(eps, (256 * U + (c.kf16 ? 0x1p-11 : 0.0)) * sa[p] + (c.kf16 ? 0x1p-25 * qa : 0.0) + 2 * U * (M - s[p]));
         else
         eps = std::max(eps, 24 * U * sa[p] + 2 * U * A8_L2E * (M - s[p]));
         s[p] = std::exp(s[p] - M);
         l += s[p];
     }
-    double yr[HD] = {}, aw[HD] = {}, av[HD] = {};
+    double yr[HD] = {}, aw[HD] = {}, av[HD] = {}, pq[HD] = {}, tv[HD] = {}, tm = 0; // pq: P's rounding to u8 against the step's largest P S_v
     for (int p = 0; p <= P; p++) {
         const float * v = c.vr && p >= ws ? c.vr->row(g, p % c.kvrc) : c.vm->row(g, p);
         const double w = s[p];
         for (int d = 0; d < HD; d++) {
             const double x = v[d];
             yr[d] += w * x, aw[d] += w * std::fabs(x), av[d] += std::fabs(x);
+        }
+        if (c.rf) {
+            const RefKV & k = c.vr && p >= ws ? *c.vr : *c.vm;
+            const double Sv = k.s[(size_t) g * k.rows + (c.vr && p >= ws ? p % c.kvrc : p)];
+            tm = std::max(tm, w * Sv);
+            for (int d = 0; d < HD; d++) tv[d] += std::fabs(v[d]) / Sv;
+            if (p % A9R_P == A9R_P - 1 || p == P) {
+                for (int d = 0; d < HD; d++) pq[d] += tm / 255 * (0.501 * tv[d] + 3.0), tv[d] = 0;
+                tm = 0;
+            }
         }
     }
     // relative to sum w |v|: P and V in fp16 (2^-11 each), two fp16-accumulated m16n8k16 steps per tile (2^-9 + 2^-10
@@ -500,7 +610,7 @@ void ref_row(const RefIn & c, int T, int n0, int t, int h, const float * y, std:
     const int nt = P / A2_K + 1;
     const double R = 0x1p-10 + 6 * 0x1p-10 + 2 * (eps + 0x1p-21) + (nt + 64) * 0x1p-20;
     for (int d = 0; d < HD; d++) {
-        const double r = yr[d] / l, bound = R * aw[d] / l + (av[d] + 2 * nt + l) * 0x1p-24 / l;
+        const double r = yr[d] / l, bound = R * aw[d] / l + (av[d] + 2 * nt + l) * 0x1p-24 / l + pq[d] / l;
         const double yk = y[(size_t) t * VD + h * HD + d], e = std::fabs(yk - r) / bound;
         st.n++;
         if (!std::isfinite(yk)) st.nonfinite++;
@@ -612,7 +722,11 @@ int main(int argc, char ** argv) {
     else if (fs == "Vl") f = F_ANY, kb = 8, vb = 5, win = 0;
     else if (fs.rfind("any", 0) == 0 && fs.size() == 5) f = F_ANY, kb = fs[3] - '0', vb = fs[4] - '0', win = 2048;
     else if (fs == "f16") kb = 16, vb = 16, win = 0;
+    else if (fs == "RF") f = F_RF, kb = 5, vb = 5, win = 2048;
+    else if (fs == "RD") f = F_RD, kb = 6, vb = 5, win = 2048;
+    else if (fs == "R8") f = F_R8;
     else if (fs != "q8") { fprintf(stderr, "bad format %s\n", fs.c_str()); return 1; }
+    const bool rf = f >= F_RF;
     const int ctx = atoi(argv[2]), reps = atoi(argv[3]);
     const bool klow = kb != 8;
     const int exa_mode = getenv("EXA") ? atoi(getenv("EXA")) : 0;
@@ -640,6 +754,8 @@ int main(int argc, char ** argv) {
     ATTR_ALL(pk_attn9);
     ATTR1(pk_attn9, false, false, 0, 8);
     ATTR1(pk_attn9, false, true, 0, 8);
+#define ATTRR(KB, VB, X) CK(cudaFuncSetAttribute(pk_attn9r<KB, VB, X>, cudaFuncAttributeMaxDynamicSharedMemorySize, A9R_SMEM))
+    ATTRR(5, 5, false); ATTRR(5, 5, true); ATTRR(6, 5, false); ATTRR(6, 5, true); ATTRR(8, 8, false); ATTRR(8, 8, true);
     CK(cudaFuncSetAttribute(pk_attn2<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
     CK(cudaFuncSetAttribute(pk_attn2<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
     int nsm = 0, occ = 0;
@@ -656,7 +772,7 @@ int main(int argc, char ** argv) {
     memset(static_cast<void *>(&b), 0, sizeof b);
     b.kvq8 = f16 ? 0 : 1; // (f16: kc / vc hold the fp16 rows)
     b.ctx = ctx;
-    Side sk = make_side(rng, kb, ctx), sv = make_side(rng, vb, ctx), srk, srv; // main buffers, q8 rings (MK_KV_WIN)
+    Side sk = make_side(rng, kb, ctx, rf ? 0 : -1), sv = make_side(rng, vb, ctx, rf ? 1 : -1), srk, srv; // main buffers, q8 rings (MK_KV_WIN)
     b.kvp[0][0] = sk.q, b.kvs[0][0] = sk.s, b.kvb[0][0] = kb;
     b.kvp[1][0] = sv.q, b.kvs[1][0] = sv.s, b.kvb[1][0] = vb;
     b.kc = sk.q, b.vc = sv.q, b.ksc = sk.s, b.vsc = sv.s;
@@ -665,12 +781,22 @@ int main(int argc, char ** argv) {
         b.kvwin = win;
         b.kvrc = (Wb + 1) * ATT_BUCKET + ATP;
         if (kb != 8) {
-            srk = make_side(rng, 8, b.kvrc);
+            srk = make_side(rng, 8, b.kvrc, rf ? 0 : -1);
             b.kvrp[0][0] = srk.q, b.kvrs[0][0] = srk.s;
         }
         if (vb != 8) {
-            srv = make_side(rng, 8, b.kvrc);
+            srv = make_side(rng, 8, b.kvrc, rf ? 1 : -1);
             b.kvrp[1][0] = srv.q, b.kvrs[1][0] = srv.s;
+        }
+    }
+    if (rf && vsel.find('2') != std::string::npos) { // variant 2: pk_attn9 as the engine runs it on the same bits in the other format (slot 1)
+        for (int w = 0; w < 2; w++) {
+            const Side m = make_side(rng, w ? vb : kb, ctx);
+            b.kvp[w][1] = m.q, b.kvs[w][1] = m.s, b.kvb[w][1] = w ? vb : kb;
+            if (win) {
+                const Side r = make_side(rng, 8, b.kvrc);
+                b.kvrp[w][1] = r.q, b.kvrs[w][1] = r.s;
+            }
         }
     }
     RefKV rkm, rvm, rkr, rvr;
@@ -700,7 +826,7 @@ int main(int argc, char ** argv) {
         CK(cudaMemcpy(qh, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
         CK(cudaMalloc(&y2, (size_t) (maxT + A2_Q) * VD * 4));
     }
-    const RefIn rin{&rkm, &rvm, srk.q ? &rkr : nullptr, srv.q ? &rvr : nullptr, b.kvrc, win, hq.data(), exa, a2, a2 && !f16};
+    const RefIn rin{&rkm, &rvm, srk.q ? &rkr : nullptr, srv.q ? &rvr : nullptr, b.kvrc, win, hq.data(), exa, rf, a2, a2 && !f16};
     const size_t part_floats = (size_t) std::max(maxT * 17408, 64 * 64 * A2_PART);
     float * part, * part2 = nullptr; // part2: EXA=3's second partial buffer
     CK(cudaMalloc(&part, part_floats * 4));
@@ -717,11 +843,18 @@ int main(int argc, char ** argv) {
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
     auto run = [&](int v, const Plan & pl) {
-        if (v != 0 && v != 1) {
+        if (rf && v == 2) {
+            g_slot = 1;
+            launch1<1>(f == F_RF ? F_F : f == F_RD ? F_D : F_Q8, klow, exa, pl);
+            g_slot = 0;
+        } else if (rf) {
+            launch_row(f, exa, pl);
+        } else if (v != 0 && v != 1) {
             fprintf(stderr, "variant v%d: 0 or 1\n", v);
             exit(1);
         }
-        if (a2) { // (either variant: the one kernel)
+        if (rf) {
+        } else if (a2) { // (either variant: the one kernel)
             if (f16) pk_attn2<false><<<pl.grid, A2_NT, A2_SMEM>>>(pl.T, pl.n0, 0, pl.nfull, pl.S, pl.part, pl.r0);
             else pk_attn2<true><<<pl.grid, A2_NT, A2_SMEM>>>(pl.T, pl.n0, 0, pl.nfull, pl.S, pl.part, pl.r0);
         } else if (v == 0) launch1<0>(f, klow, exa, pl);
@@ -829,6 +962,7 @@ int main(int argc, char ** argv) {
         std::vector<float> ref, out;
         std::vector<int> vs;
         for (char c : vsel) vs.push_back(c - '0');
+        const bool other = rf && vsel.find('2') != std::string::npos; // (two caches: timings only)
         if (ncu_n > 0) { // profiler run: N launches of the one variant
             for (int i = 0; i < ncu_n; i++) {
                 run(vs[0], pl);
@@ -838,7 +972,7 @@ int main(int argc, char ** argv) {
         }
         bool have_ref = false;
         const int oreps = getenv("OUT_REPS") ? atoi(getenv("OUT_REPS")) : 1; // (> 1: a race would show as an occasional difference)
-        for (int orep = 0; orep < oreps; orep++)
+        for (int orep = 0; orep < (other ? 0 : oreps); orep++)
         for (int v : vs) { // outputs (non-final launches may start at cold clocks: not timed)
             if (orep > 0 && v == vs[0]) continue;
             char what[16];
@@ -881,9 +1015,9 @@ int main(int argc, char ** argv) {
             }
             fflush(stdout);
         }
-        printf("HASH %s%s exa %d T %d n0 %d v%d: %016llx\n", a2 ? "a2:" : "", fs.c_str(), exa_mode, T, n0, vs[0],
+        if (!other) printf("HASH %s%s exa %d T %d n0 %d v%d: %016llx\n", a2 ? "a2:" : "", fs.c_str(), exa_mode, T, n0, vs[0],
                (unsigned long long) fnv1a(ref.data(), ny * 4));
-        if (f64) {
+        if (f64 && !other) {
             const auto t1 = std::chrono::steady_clock::now();
             const RefStat r = ref_check(rin, T, n0, ref.data());
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
@@ -891,7 +1025,7 @@ int main(int argc, char ** argv) {
                    "bound %.3g) [%.1f s]%s\n", r.bad, r.n, r.nonfinite, r.worst, r.wt, r.wh, r.wd, r.wy, r.wr, r.wb, sec, r.bad ? "  <<< FAIL" : "");
             nfail += r.bad != 0 || r.n == 0;
         }
-        if (exa) { // rows as a function of their position: the other split form, and the chunk in pieces, give the same bits
+        if (exa && !other) { // rows as a function of their position: the other split form, and the chunk in pieces, give the same bits
             const int ve = std::find(vs.begin(), vs.end(), 1) != vs.end() ? 1 : vs[0]; // (the engine's instance)
             std::vector<float> base, alt;
             run_out(ve, pl, T, base);

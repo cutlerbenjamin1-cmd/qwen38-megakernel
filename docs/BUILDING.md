@@ -306,8 +306,10 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   the engine's layouts) against a scalar fp64 reference (relative error at most 3e-3), and every form the engine
   launches (each type and layout, the fused and the mixed gate / up pairs) at token tiles of 64 and 32 bit for bit
   against its 128-token tile.
-  `bench/attn_bench` tests the engine's prefill attention kernel (`prefill_attn.cuh`, on random data in the engine's KV
-  layouts, past the q8 window) against a host fp64 attention over the stored bytes, within a bound built from the
+  `bench/kvrow_bench check` tests the decode attention of the row format (`attn_row.cuh`, presets D and F) on rows its own
+  writer stored: against fp64 attention on their decoded values, and row by row bit for bit against 1-row launches.
+  `bench/attn_bench` tests the engine's prefill attention kernels (`prefill_attn.cuh`, `prefill_row.cuh`, on random
+  data in the engine's KV layouts, past the q8 window) against a host fp64 attention over the stored bytes, within a bound built from the
   kernel's fp16 / int8 arithmetic (3 rows of every 16-row query tile, every head), every output element written and none
   NaN, the instances it runs for q8_0, D and F bit for bit against its instances that read the formats at run time, and
   `MK_EXACT`'s form bit for bit whether split or not (the split items' partials in one buffer or two) and whether the

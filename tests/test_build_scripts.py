@@ -493,12 +493,16 @@ echo "IDS: 1 2 3"
         with open(os.path.join(ROOT, "Makefile")) as f:
             m = re.search(r"^check: (.*)\n((?:\t.*\n)+)", f.read(), re.M)
         self.assertIsNotNone(m)
-        self.assertEqual(m[1].split(), ["bench/wvgemm_bench", "bench/kvattn_tinv", "bench/mmq_bench", "bench/attn_bench"])
+        self.assertEqual(m[1].split(), ["bench/wvgemm_bench", "bench/kvattn_tinv", "bench/kvrow_bench", "bench/mmq_bench",
+                                        "bench/attn_bench"])
         self.assertEqual([ln.strip() for ln in m[2].splitlines()], [
             "bench/wvgemm_bench check", "bench/mmq_bench check", "bench/kvattn_tinv tinv",
-            "for f in F D q8 Vl any45; do bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done",
+            "bench/kvrow_bench check",
+            "for f in F D q8 Vl any45 RF RD R8; do bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done",
             "EXA=1 bench/attn_bench F 16384 0 1024:6000", "EXA=2 bench/attn_bench D 16384 0 1024:6000",
             "EXA=3 bench/attn_bench F 16384 0 1024:6000", "EXA=3 bench/attn_bench F 65536 0 1024:40000",
+            "EXA=1 bench/attn_bench RF 16384 0 1024:6000", "EXA=2 bench/attn_bench RD 16384 0 1024:6000",
+            "EXA=3 bench/attn_bench RF 65536 0 1024:40000",
             "for f in f16 q8 F; do A2=1 bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done"])
 
 
