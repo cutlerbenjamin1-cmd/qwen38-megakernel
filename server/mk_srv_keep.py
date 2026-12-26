@@ -99,10 +99,12 @@ def default_folder():
 
 
 def keep_folder(value):
-    """--keep-conversations / MK_KEEP_CONVERSATIONS: None (off: unset or 0), the default folder (no value or 1), a folder"""
-    if value in (None, "", "0"):
+    """--keep-conversations / MK_KEEP_CONVERSATIONS: None (off: unset, 0, off, no, false), the default folder (no value, 1,
+    on, yes, true), a folder (one of these names: with ./ before it)"""
+    value = (value or "").strip()
+    if value.lower() in ("", "0", "off", "no", "false"):
         return None
-    return default_folder() if value == "1" else os.path.abspath(os.path.expanduser(value))
+    return default_folder() if value.lower() in ("1", "on", "yes", "true") else os.path.abspath(os.path.expanduser(value))
 
 
 def synced_by(folder):
@@ -456,7 +458,7 @@ class Keeper:
         except (OSError, ValueError, RuntimeError, MemoryError) as e:
             eng.reset()
             log(f"#{self.srv.rid} the saved conversation of {len(s.ids):,} tok does not load: {e}: its prompt is read again")
-            if not isinstance(e, MemoryError):
+            if isinstance(e, (ValueError, FileNotFoundError)):  # (the files are wrong; any other error says nothing about them)
                 self.discard(conv)
             return False
         finally:
@@ -522,8 +524,9 @@ class Keeper:
             jobs = self.srv.keep_jobs()
         for i, job in enumerate(jobs):
             conv = job.conv
-            if job.pos < KEEP_MIN or conv is not None and (conv.saved and conv.hi >= job.pos or conv.left_at == job.pos):
-                continue
+            if job.pos < KEEP_MIN or conv is not None and (conv.left_at == job.pos or
+                                                                conv.saved and any(c.pos == job.pos for c in conv.cks)):
+                continue  # (its rows alone do not count: a save that stopped before its checkpoint wrote them for nothing yet)
             try:
                 if not self.save(job, epoch, [j.conv for j in jobs[:i]]):
                     return
@@ -599,6 +602,11 @@ class Keeper:
                 if not got:
                     return False
                 setattr(job.holder, job.attr, conv)
+        elif not all(os.path.exists(os.path.join(conv.path, s.file)) for s in conv.segs):  # (somebody deleted its folder)
+            with self.m:
+                self.convs.pop(conv.path, None)
+                conv.saved = None
+            conv.restart()
         need = self.row * (pos - conv.hi) + self.ck_max
         if not self.room(conv, need, newer):
             conv.left_at = pos

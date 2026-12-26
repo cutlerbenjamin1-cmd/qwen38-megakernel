@@ -1071,5 +1071,85 @@ class WalkTests(KeepCase):
         srv.keep.stop()
 
 
+class SavesThatStopTests(KeepCase):
+    """a save that ends between its row files and its manifest, files that go or cannot be read"""
+
+    def second_turn(self, **kw):
+        """(server, client, messages of the third turn): two turns, the first one saved"""
+        srv, http_ = self.server(**kw)
+        m = self.user(self.LONG)
+        m = self.follow_up(m, self.chat(http_, m), "x" * 90)
+        self.save(srv)
+        self.assertEqual(srv.keep.saves, 1)
+        return srv, http_, self.follow_up(m, self.chat(http_, m))
+
+    def test_a_save_a_request_ended_after_its_last_rows_is_finished_later(self) -> None:
+        srv, http_, m = self.second_turn(side_max=3000)
+        newest, put, n = max(srv.eng.checkpoints()), srv.keep.put_file, []
+
+        def put_file(path, data):
+            n.append(path)
+            if len(n) == 2:  # (the last new row file)
+                self.chat(http_, self.user("a title: " + "w" * 100), tools=None, max_tokens=4)
+            return put(path, data)
+        srv.keep.put_file = put_file
+        self.save(srv)
+        self.assertEqual(srv.keep.saves, 1)
+        srv.keep.put_file = put
+        self.save(srv)
+        self.save(srv)
+        self.assertEqual(max(c.pos for c in srv.live_kept.saved.cks), newest)
+        srv.keep.stop()
+        _, http2 = self.server()
+        self.assertEqual(self.cached(self.chat(http2, m)), newest)
+
+    def test_a_save_whose_checkpoint_found_no_room_is_finished_later(self) -> None:
+        srv, http_, _ = self.second_turn(side_max=3000)
+        newest, put = max(srv.eng.checkpoints()), srv.keep.put_file
+
+        def full(path, data):
+            if os.path.basename(path)[0] == "c":
+                raise OSError(28, "No space left on device")
+            return put(path, data)
+        srv.keep.put_file = full
+        self.save(srv)
+        srv.keep.put_file = put
+        self.chat(http_, self.user("a title: " + "w" * 100), tools=None, max_tokens=4)
+        self.save(srv)
+        self.save(srv)
+        self.assertEqual(max(c.pos for c in srv.live_kept.saved.cks), newest)
+
+    def test_a_folder_deleted_while_the_server_runs_is_written_again(self) -> None:
+        srv, http_, m = self.second_turn()
+        shutil.rmtree(self.folders()[0])
+        self.save(srv)
+        srv.keep.stop()
+        _, http2 = self.server()
+        self.assertGreater(self.cached(self.chat(http2, m)), 0)
+
+    def test_a_file_that_cannot_be_read_now_is_not_deleted(self) -> None:
+        msgs, _ = self.saved_once()
+        srv, http_ = self.server()
+        real = open
+
+        def locked(path, *a, **k):
+            if str(path).endswith(".bin"):
+                raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+            return real(path, *a, **k)
+        with mock.patch("builtins.open", locked):
+            self.chat(http_, msgs)
+        self.assertEqual((srv.keep.trash, len(self.folders())), ([], 1))
+
+
+class FolderOptionTests(unittest.TestCase):
+    def test_words_for_on_and_off_are_no_folders(self) -> None:
+        keep = sys.modules["mk_srv_keep"]
+        for v in (None, "", "0", "off", "no", "false", "OFF", " off", "0 "):
+            self.assertIsNone(keep.keep_folder(v), repr(v))
+        for v in ("1", "on", "yes", "true", "On ", "1 "):
+            self.assertEqual(keep.keep_folder(v), keep.default_folder(), repr(v))
+        self.assertEqual(keep.keep_folder(os.path.join(".", "off")), os.path.abspath("off"))
+
+
 if __name__ == "__main__":
     unittest.main()

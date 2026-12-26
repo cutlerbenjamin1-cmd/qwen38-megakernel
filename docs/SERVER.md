@@ -421,8 +421,8 @@ was stopped would have resumed it, reads only what comes after it, and with exac
   and state computed from them. They are not encrypted. On Linux the folder and its files are readable by you only; on
   Windows a folder the server makes is yours and the administrators' (Python 3.12.4 or newer) or has its parent folder's
   rights, and the default one is in `%LOCALAPPDATA%`, which other users cannot read and OneDrive does not sync. The server
-  warns about a folder inside OneDrive, Dropbox and the like. To delete everything, stop the server and delete the folder; to
-  delete one conversation, delete its `mk-...` folder in it.
+  warns about a folder inside OneDrive, Dropbox and the like. To delete them, stop the server and
+  delete the folder, or one conversation's `mk-...` folder in it.
 - **Without exact reuse** a follow-up after a restart resumes at the last checkpoint and reads the last reply again, where a
   running server may append to it: the same conversation, with replies that can differ in the way they do between any two
   ways of reuse.
@@ -658,7 +658,8 @@ them; the request is translated to a chat request, as llama-server does.
 - **Thinking:** `thinking` `enabled` or `adaptive` turns it on; `disabled`, `between_tools` or absent turns it off
   (absent: as Claude 4.8 and earlier; later Claude models think by default); `chat_template_kwargs` win. So
   `--chat-template-kwargs '{"enable_thinking": ...}'` and Qwen's soft switches do not reach `/v1/messages`
-  ([Thinking](#thinking)). `budget_tokens` lowers [the thinking cap](#the-thinking-cap) for the request; with
+  ([Thinking](#thinking)). `budget_tokens`, a whole number above 0 (else a 400), lowers
+  [the thinking cap](#the-thinking-cap) for the request; with
   `--think-cap off` it is not enforced (the console warns once). The thinking's text is always sent, also with `display` `omitted`
   (Claude Code asks for that). Earlier turns' thinking blocks that a client sends back (Claude Code does) stay in the
   prompt: Qwen3.8's template keeps them unless `preserve_thinking` is false (`--chat-template-kwargs
