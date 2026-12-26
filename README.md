@@ -36,8 +36,8 @@ fans at 100%; each rate is the mean of its requests' rates.
 |---|---|---|---|
 | greedy decode, short prompts | 94.6 tok/s | **171.5 tok/s** (1.8x) | **165.7 tok/s** (1.8x) |
 | sampled decode, thinking on | 83.0 tok/s | **142.0 tok/s** (1.7x) | **147.2 tok/s** (1.8x) |
-| decode at 38k context | 74.5 tok/s | **132.4 tok/s** (1.8x) | **117.8 tok/s** (1.6x) |
-| decode at 101.6k context | 53.8 tok/s | **119.8 tok/s** (2.2x) | **124.8 tok/s** (2.3x) |
+| decode at 38k code context | 74.5 tok/s | **132.4 tok/s** (1.8x) | **117.8 tok/s** (1.6x) |
+| decode at 101.6k code context | 53.8 tok/s | **119.8 tok/s** (2.2x) | **124.8 tok/s** (2.3x) |
 | read a 101.6k-token prompt | 99.0 s | **68.3 s** (1.5x) | **69.4 s** (1.4x) |
 | first token, short prompt (the server's `prompt_ms`) | 113 ms | **61 ms** (1.9x) | **62 ms** (1.8x) |
 | edit an earlier message in an 11.7k-token chat | 275 ms | **69 ms** (4.0x) | **72 ms** (3.8x) |

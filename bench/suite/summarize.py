@@ -9,9 +9,12 @@ usage: python bench/suite/summarize.py FILE [FILE ...] [--scores scores.json ...
           qa (all question sets) or qa.SET (one set: its answers and its time)
 The from-scratch prefill row prefers scratch_client.py's record of the label (any file), then the speed client's own
 "fresh" request when the server reports no cached tokens for it, then a long_pf101k request without cached tokens.
-Row keys: greedy greedy_tw sampled sampled_tw dec11k dec38k dec101k ttft turn2 pf11k pf38k pf101k edit_msg edit_sys
-vram_idle vram_101k. parallel_client.py's records make a table of their own (per label and request count, the best
-session). Prints markdown tables; --out writes them as JSON."""
+Row keys: greedy greedy_tw sampled sampled_tw dec11k dec38k dec101k code11k prose11k code38k prose38k code101k prose101k
+code38k_s prose38k_s code101k_s prose101k_s ttft turn2 pf11k pf38k pf101k edit_msg edit_sys vram_idle vram_101k. The code
+and prose rows (_s: sampled) appear when a file has the speed client's line_ requests, with a table of what
+they rest on: tokens per cycle, accepted drafts, and how much of the replies is code. dec11k / dec38k / dec101k
+are one short reply each that explains code. parallel_client.py's records make a table of their own (per label and
+request count, the best session). Prints markdown tables; --out writes them as JSON."""
 import argparse
 import json
 import statistics as st
@@ -52,14 +55,51 @@ def gb(src, lb, test):
     return round(rs[0]["mib"] / 1024, 2) if rs and rs[0].get("mib") is not None else None
 
 
+LINES = [(kind, depth, mode) for mode in ("greedy", "sampled") for depth in ("11k", "38k", "101k") for kind in ("code", "prose")
+         if (depth, mode) != ("11k", "sampled")]
+DEPTHS = {"11k": "11.6k", "38k": "38k", "101k": "101.6k"}
+
+
+def line_key(kind, depth, mode):
+    return f"{kind}{depth}" + ("_s" if mode == "sampled" else "")
+
+
+def line_name(kind, depth, mode):
+    return f"decode at {DEPTHS[depth]} context, {kind}" + (", sampled" if mode == "sampled" else ", greedy")
+
+
+def line_tps(kind, depth, mode):
+    return lambda s, l: mean(s, l, f"line_{kind}_{depth}_{mode}_", "decode_tps")
+
+
+LINE_METRICS = [(line_key(*x), line_name(*x), "tok/s", "up", line_tps(*x)) for x in LINES]
+
+
+def line_facts(src, lb, kind, depth, mode):
+    """What a line's rate rests on, over its requests: tokens per cycle, the share of accepted drafts, how much of the replies
+    is code and how much thinking (by characters: none, as the client turns it off, unless a server ignores that); None
+    without its records."""
+    rs = [r for r in recs(src, lb, f"line_{kind}_{depth}_{mode}_", False) if (r.get("pred_n") or 0) > 1]
+    if not rs:
+        return None
+    dr = [r for r in rs if r.get("draft_n")]
+    n, acc = sum(r["pred_n"] - 1 for r in dr), sum(r["draft_acc"] for r in dr)
+    return {"requests": len(rs), "tokens": sum(r["pred_n"] for r in rs),
+            "tok_per_cycle": round(n / max(1, n - acc), 2) if dr else None,
+            "accepted_pct": round(100 * acc / sum(r["draft_n"] for r in dr), 1) if dr else None,
+            "code_pct": round(100 * st.mean(r.get("code_share") or 0 for r in rs)),
+            "think_pct": round(100 * st.mean(r.get("think_share") or 0 for r in rs))}
+
+
 METRICS = [
     ("greedy", "greedy decode, short prompts (mean of 4)", "tok/s", "up", lambda s, l: mean(s, l, "greedy_nothink", "decode_tps")),
     ("greedy_tw", "greedy decode, short prompts, token-weighted", "tok/s", "up", lambda s, l: tokw(s, l, "greedy_nothink")),
     ("sampled", "sampled decode, thinking on (mean of 8)", "tok/s", "up", lambda s, l: mean(s, l, "sampled_think", "decode_tps")),
     ("sampled_tw", "sampled decode, thinking on, token-weighted", "tok/s", "up", lambda s, l: tokw(s, l, "sampled_think")),
-    ("dec11k", "decode at 11.6k context", "tok/s", "up", lambda s, l: mean(s, l, "followup_turn1", "decode_tps")),
-    ("dec38k", "decode at 38k context", "tok/s", "up", lambda s, l: mean(s, l, "long_pf38k", "decode_tps")),
-    ("dec101k", "decode at 101.6k context", "tok/s", "up", lambda s, l: mean(s, l, "long_pf101k", "decode_tps")),
+    ("dec11k", "decode at 11.6k context, one reply about code", "tok/s", "up", lambda s, l: mean(s, l, "followup_turn1", "decode_tps")),
+    ("dec38k", "decode at 38k context, one reply about code", "tok/s", "up", lambda s, l: mean(s, l, "long_pf38k", "decode_tps")),
+    ("dec101k", "decode at 101.6k context, one reply about code", "tok/s", "up", lambda s, l: mean(s, l, "long_pf101k", "decode_tps")),
+    *LINE_METRICS,
     ("ttft", "time to first token, short prompt", "ms", "down", lambda s, l: mean(s, l, "ttft_short", "prompt_ms")),
     ("turn2", "follow-up turn, prompt time (11.8k chat)", "ms", "down", lambda s, l: one(s, l, "followup_turn2", "prompt_ms")),
     ("pf11k", "prefill 11.6k tokens", "s", "down", lambda s, l: one(s, l, "followup_turn1", "prompt_ms", 1e-3)),
@@ -77,12 +117,22 @@ def best(vals, better):
     return (max(v) if better == "up" else min(v)) if v else None
 
 
+def best_session(sessions, lb, line):
+    """the session whose rate the line's row shows"""
+    v = [(line_tps(*line)(s, lb), i) for i, s in enumerate(sessions)]
+    v = [x for x in v if x[0] is not None]
+    return sessions[max(v)[1]] if v else []
+
+
 PARALLEL = [  # (key, metric, unit, better, test, field)
     ("short", "short prompts, total decode", "tok/s", "up", "short_total", "tps"),
     ("short_span", "short prompts, tokens over the concurrent span", "tok/s", "up", "short_total", "span_tps"),
     ("ctx", "23k-token contexts, total decode", "tok/s", "up", "ctx_total", "tps"),
     ("ctx_span", "23k-token contexts, tokens over the concurrent span", "tok/s", "up", "ctx_total", "span_tps"),
     ("ctx_ttft", "23k-token contexts, slowest first token", "s", "down", "ctx_total", "ttft_max_s"),
+    ("prose", "23k-token contexts, prose, total decode", "tok/s", "up", "prose_total", "tps"),
+    ("prose_span", "23k-token contexts, prose, tokens over the concurrent span", "tok/s", "up", "prose_total", "span_tps"),
+    ("prose_ttft", "23k-token contexts, prose, slowest first token", "s", "down", "prose_total", "ttft_max_s"),
     ("stagger_ttft", "stagger: the 20k-token prompt's first token", "s", "down", "stagger", "ttft_s"),
     ("stagger_other", "stagger: the other request meanwhile", "tok/s", "up", "stagger", "other_tps"),
 ]
@@ -146,7 +196,7 @@ def main():
     par_labels = []
     for s in sessions:
         for r in s:
-            if r.get("test") in ("short_total", "ctx_total", "stagger") and r.get("label") not in par_labels:
+            if r.get("test") in ("short_total", "ctx_total", "prose_total", "stagger") and r.get("label") not in par_labels:
                 par_labels.append(r["label"])
     par_cols = [(lb, t) for lb, t in cols if lb in par_labels] if cols else [(lb, lb) for lb in par_labels]
     if not cols:
@@ -173,12 +223,19 @@ def main():
             for s, v in sc.get(part, {}).items():
                 scores[part].setdefault(s, {}).update(v)
 
-    rows = []
+    rows, line_keys = [], {line_key(*x) for x in LINES}
     for key, label, unit, better, fn in METRICS:
         row = {"key": key, "metric": label, "unit": unit}
         for lb, _ in cols:
             row[lb] = metric(sessions, subs.get(lb, {}).get(key, lb), key, fn, better)
-        rows.append(row)
+        if key not in line_keys or any(row[lb] is not None for lb, _ in cols):  # (files from before the lines have none)
+            rows.append(row)
+    lines = []
+    for x in LINES:
+        src = {lb: subs.get(lb, {}).get(line_key(*x), lb) for lb, _ in cols}
+        facts = {lb: line_facts(best_session(sessions, src[lb], x), src[lb], *x) for lb, _ in cols}
+        if any(facts.values()):
+            lines.append({"key": line_key(*x), "metric": line_name(*x), **facts})
     qa = {lb: qa_total(scores, lb, subs.get(lb, {})) for lb, _ in cols}
 
     maxctx = {}
@@ -205,7 +262,7 @@ def main():
                 name = label if key.startswith("stagger") else f"{label}, {n} at once"
                 par_rows.append({"key": key, "n": n, "metric": name, "unit": unit,
                                  **{lb: par[(key, n)].get(lb) for lb, _ in par_cols}})
-    res = {"columns": [{"label": lb, "title": t} for lb, t in cols], "subs": subs, "rows": rows, "qa": qa,
+    res = {"columns": [{"label": lb, "title": t} for lb, t in cols], "subs": subs, "rows": rows, "lines": lines, "qa": qa,
            "maxctx": maxctx, "gpu": gpu,
            "parallel": {"columns": [{"label": lb, "title": t} for lb, t in par_cols], "rows": par_rows}}
     if a.out:
@@ -222,6 +279,14 @@ def main():
             print(f"| {r['metric']} ({r['unit']}) | " + " | ".join(fmt(r[lb]) for lb, _ in cols) + " |")
         print("| questions: right / scored, total time (s) | " +
               " | ".join(f"{q['right']} / {q['n']}, {q['wall_s']}" if q else "-" for q in (qa[lb] for lb, _ in cols)) + " |")
+    if lines:
+        print("")
+        print("| tokens per cycle, accepted drafts; code in the replies | " + " | ".join(t for _, t in cols) + " |")
+        print("|---|" + "---|" * len(cols))
+        for r in lines:
+            cells = [f"{fmt(f['tok_per_cycle'])}, {fmt(f['accepted_pct'])}%; {f['code_pct']}%" + (f", thinking {f['think_pct']}%" if f['think_pct'] else "") if f else "-"
+                     for f in (r[lb] for lb, _ in cols)]
+            print(f"| {r['metric']} | " + " | ".join(cells) + " |")
     if par_rows:
         print("")
         print("| parallel agents | " + " | ".join(t for _, t in par_cols) + " |")
