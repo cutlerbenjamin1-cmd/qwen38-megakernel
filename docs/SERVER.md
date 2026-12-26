@@ -1190,7 +1190,7 @@ Two things make replies slow without any error: another program that keeps the G
 beside the model. On Windows and WSL2 the driver then moves part of the engine's memory to system RAM, and decoding
 drops to a fraction of its speed for as long as that lasts. The console warns of both, once until it is over:
 
-- **Little free VRAM** (Windows, WSL2): under 256 MiB at the start or after a request. Close programs that use the card
+- **Little free VRAM** (Windows, WSL2): under 256 MiB, as `nvidia-smi` shows it, at the start or after a request. Close programs that use the card
   (browsers, game launchers, games), or start with a smaller context.
 - **Slow replies:** two long replies in a row (100 engine cycles or more each) that took over 10% more time per engine
   cycle than the card needs for their context and drafts. `MK_SLOW_PCT` sets the limit, 0 turns it off. The expected

@@ -19,23 +19,29 @@ namespace mkmem {
 // memory (a partition of a GPU, a container without the library), and CUDA's number is all there is
 inline bool card_free(const char * pci, size_t & free_b) {
     struct Memory { unsigned long long total, free, used; } m{}; // (nvmlMemory_t)
+    struct Nvml { // (opened once and kept: opening it takes as long as asking)
+        int (*find)(const char *, void **) = nullptr;
+        int (*info)(void *, Memory *) = nullptr;
+        bool on = false;
+        Nvml() {
 #ifdef _WIN32
-    const auto fn = [](const char * name) { return mk_win_driver_fn("nvml.dll", name); };
+            const auto fn = [](const char * name) { return mk_win_driver_fn("nvml.dll", name); };
 #else
-    static void * const lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL); // (kept for the process's life)
-    if (!lib) return false;
-    const auto fn = [](const char * name) { return dlsym(lib, name); };
+            void * const lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+            if (!lib) return;
+            const auto fn = [lib](const char * name) { return dlsym(lib, name); };
 #endif
-    const auto init = reinterpret_cast<int (*)()>(fn("nvmlInit_v2"));
-    const auto done = reinterpret_cast<int (*)()>(fn("nvmlShutdown"));
-    const auto find = reinterpret_cast<int (*)(const char *, void **)>(fn("nvmlDeviceGetHandleByPciBusId_v2"));
-    const auto info = reinterpret_cast<int (*)(void *, Memory *)>(fn("nvmlDeviceGetMemoryInfo"));
-    if (!init || !done || !find || !info || init() != 0) return false;
+            const auto init = reinterpret_cast<int (*)()>(fn("nvmlInit_v2"));
+            find = reinterpret_cast<int (*)(const char *, void **)>(fn("nvmlDeviceGetHandleByPciBusId_v2"));
+            info = reinterpret_cast<int (*)(void *, Memory *)>(fn("nvmlDeviceGetMemoryInfo"));
+            on = init && find && info && init() == 0;
+        }
+    };
+    static const Nvml nv;
     void * dev = nullptr;
-    const bool ok = find(pci, &dev) == 0 && info(dev, &m) == 0 && m.total > 0 && m.free <= m.total;
-    done(); // (counted: another user of NVML in this process keeps it open)
-    if (ok) free_b = (size_t) m.free;
-    return ok;
+    if (!nv.on || nv.find(pci, &dev) != 0 || nv.info(dev, &m) != 0 || m.total == 0 || m.free > m.total) return false;
+    free_b = (size_t) m.free;
+    return true;
 }
 
 #ifdef __CUDA_RUNTIME_H__ // (its includer has the runtime's header)

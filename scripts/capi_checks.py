@@ -1183,7 +1183,7 @@ def shared_edges(L, env):
     talk = o.tok(b"<|im_start|>system\nIt goes on.\n") + text[:1500] + turn[0]
     L.mk_committed.argtypes = [vp]
     o.reset()
-    o.feed(talk)
+    o.feed(talk, [1024])
     for _ in range(600):
         assert main_steps(L, h, 1), err(L)
         c = L.mk_committed(h)
@@ -1192,7 +1192,16 @@ def shared_edges(L, env):
     at, n = c + 576, len(o.seq()) + 700
     o.feed(text[200:900], [at])
     ok &= check(c % 32 == 0 and at in o.cks(), f"the own sequence goes on from {c}, behind its prompt's end at {len(talk)}, with a checkpoint at {at}")
-    ok &= check(start(1, o.seq()[:n] + turn[6]) < 32, "slot 1 reads that text from its first token")
+    llp = ctypes.POINTER(ctypes.c_longlong)
+    L.mk_kv_sizes.argtypes = [vp, llp, llp, llp, llp]
+    L.mk_keep_ck.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ip]
+    sizes = [ctypes.c_longlong() for _ in range(4)]
+    L.mk_kv_sizes(h, *[ctypes.byref(x) for x in sizes])
+    buf = ctypes.create_string_buffer(sizes[3].value)
+    for pid, what in ((0, "live"), (L.mk_park(h, 8), "parked")):
+        ok &= check(pid >= 0 and L.mk_keep_ck(h, pid, 1024, buf, len(buf), None) == len(buf), f"{what}: the checkpoint inside its prompt can be saved", L)
+        ok &= check(L.mk_keep_ck(h, pid, at, buf, len(buf), None) < 0 and "a reply's" in err(L), f"{what}: the one behind the reply is refused ({err(L)})")
+    ok &= check(start(1, o.seq()[:n] + turn[6]) == 1024, "slot 1 starts at the checkpoint inside the prompt, not at the later one")
     ok &= verify()
     L.mk_free(h)
     return ok

@@ -22,7 +22,6 @@ NVML = r'''
 static int opened = 0;
 static int what() { const char * e = getenv("MKT_NVML"); return e ? atoi(e) : 0; } // 1 .. 4: that call fails, 5: no such function, 6: odd numbers
 FN int nvmlInit_v2() { return what() == 1 ? 9 : (opened++, 0); }
-FN int nvmlShutdown() { return opened--, 0; }
 FN int nvmlDeviceGetHandleByPciBusId_v2(const char * pci, void ** dev) {
     if (what() == 2 || strcmp(pci, "0000:2B:00.0")) return 6;
     return *dev = &opened, 0;
@@ -34,7 +33,6 @@ FN int nvmlDeviceGetMemoryInfo(void * dev, unsigned long long * m) {
     return 0;
 }
 #endif
-FN int mkt_opened() { return opened; }
 '''
 PROBE = EXPORT + r'''
 @NVML@
@@ -53,7 +51,6 @@ static cudaError_t cudaGetLastError() { const int e = last_error; return last_er
 void * mk_win_driver_fn(const char * dll, const char * name) {
     if (what() == 5 || strcmp(dll, "nvml.dll")) return nullptr;
     if (!strcmp(name, "nvmlInit_v2")) return (void *) nvmlInit_v2;
-    if (!strcmp(name, "nvmlShutdown")) return (void *) nvmlShutdown;
     if (!strcmp(name, "nvmlDeviceGetHandleByPciBusId_v2")) return (void *) nvmlDeviceGetHandleByPciBusId_v2;
     return !strcmp(name, "nvmlDeviceGetMemoryInfo") ? (void *) nvmlDeviceGetMemoryInfo : nullptr;
 }

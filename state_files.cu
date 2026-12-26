@@ -387,6 +387,8 @@ int MKEngine::keep_ck(int id, int pos, char * buf, int cap, int * mtp_valid) {
             if (k.pos == pos) c = &k;
     const int si = pk ? -1 : I.ck_find(pos);
     if (pos <= 0 || (pk ? !c : si < 0)) throw std::runtime_error("keep: no checkpoint at " + std::to_string(pos));
+    if (I.exact && pos >= (pk ? pk->book.lend_end : I.lend_end)) // (keep_put takes every row before it for a prompt's)
+        throw std::runtime_error("keep: rows before position " + std::to_string(pos) + " are a reply's, which exact reuse does not take over");
     const bool rings = pk ? c->ring_ok : I.ck[si].ring_ok;
     const size_t nb = I.ck_block_bytes(), n = I.ck_item_bytes(rings);
     if (!buf || cap < 0 || n > (size_t) cap) throw std::runtime_error("keep: the checkpoint takes " + std::to_string(n) + " bytes");

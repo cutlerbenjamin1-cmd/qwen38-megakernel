@@ -194,7 +194,8 @@ long long mk_park_need(void * hp, int max_checkpoints);
 int mk_keep_desc(void * hp, char * buf, int cap);
 /* KV rows a .. b - 1 into buf: the bytes written ((b - a) x mk_kv_sizes' per_token), or -1 */
 int mk_keep_rows(void * hp, int id, int a, int b, char * buf, int cap);
-/* the checkpoint at pos (at most mk_kv_sizes' checkpoint bytes): the bytes written, or -1; *mtp_valid belongs to it */
+/* the checkpoint at pos (at most mk_kv_sizes' checkpoint bytes): the bytes written, or -1; *mtp_valid belongs to it. With
+ * exact reuse (MK_EXACT) one behind a reply's rows is refused: a prompt's rows are not the ones that decode writes */
 int mk_keep_ck(void * hp, int id, int pos, char * buf, int cap, int * mtp_valid);
 /* the images as (position, nx, ny), up to cap ints: the ints there are (-1: error) */
 int mk_keep_spans(void * hp, int id, int * out, int cap);
