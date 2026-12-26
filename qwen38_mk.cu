@@ -5427,6 +5427,8 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
     return true;
 }
 
+#include "sketch.cuh"
+
 // ---- sampling (single thread) ----
 // counter-based uniform random number in [0, 1)
 __device__ __forceinline__ float urand(unsigned long long seed, unsigned long long ctr) {

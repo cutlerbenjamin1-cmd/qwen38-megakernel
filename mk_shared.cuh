@@ -364,6 +364,11 @@ struct ModelW {
     // draft head reads instead; 0 rows: off. Rows past it (tokens dv_add appended) come from lm_head.
     const uint8_t * dq4;
     int dq4_n;
+    // the 1-bit sketch of output.weight (sketch.cuh): its tiles (row r = lm_head row draft_ids[r] while it holds the draft
+    // vocabulary alone), the rotation tables, the rows the draft head screens with it (0: off), rows of the table
+    const uint8_t * sk;
+    const __half * sk_rot;
+    int sk_draft, sk_n;
     int embd_t; // token_embd's type: T_Q4K, T_Q6K or T_Q8_0 (ggml rows, embd_rb<type>() bytes)
     int tune;   // TUNE_* bits: forms of a phase with the same bits, switched at run time (policy tune=)
     int mix8, mix5; // all-q8 slots at contexts past this many positions run the low-bit slots' decode attention (the same
@@ -440,6 +445,7 @@ struct Bufs {
     float2 * aml;
     float *h_hist, *hm;
     const float2 * rope; // [ctx][32] (cos, sin) of pos * base^(-2i/64)
+    uint8_t * skact;   // [RMAX][SK_ACT] the final rows turned for the sketch of output.weight (sk_rotate)
     float2 * blk_best; // per block: best (logit, id) per row, or the TOPK_MAX best when sampling
     float * lmscr;     // lm_head<16, true>: the rows' true logits, one 128 B line per (row pair, warp) [VOCAB / 2 + nwarps][32]
     float2 * blk_lse;  // per block: (max, sum of exp) of the draft logits (draft confidence); [NSEQ][grid]: row t is lane
@@ -530,7 +536,7 @@ static_assert(MAXD <= LM_RB && MAXT <= LM_RB, "blk_best rows");
 enum {
     PH_EMBED, PH_ATTN_PROJ, PH_ATTN_CORE, PH_ATTN_COMB, PH_RESID_O, PH_DN_PROJ, PH_DN_CORE, PH_RESID_SOUT, PH_FFN_GU,
     PH_FFN_DOWN, PH_LMHEAD, PH_MTP_M0, PH_MTP_EH, PH_MTP_ATTN_PROJ, PH_MTP_ATTN_CORE, PH_MTP_ATTN_COMB, PH_MTP_RESID_O,
-    PH_MTP_FFN_GU, PH_MTP_FFN_DOWN, PH_MTP_LMHEAD, PH_MTP_KV_M0, PH_MTP_KV_EH, PH_MTP_KV_PROJ, PH_COUNT
+    PH_MTP_FFN_GU, PH_MTP_FFN_DOWN, PH_MTP_LMHEAD, PH_MTP_KV_M0, PH_MTP_KV_EH, PH_MTP_KV_PROJ, PH_MTP_ROT, PH_COUNT
 };
 // the grid barrier's go word, cB.bar + GS_GO (gs_arrive_wait)
 constexpr int GS_GO = 32;
@@ -551,6 +557,24 @@ constexpr int mk_min_grid(int rows) {
 }
 static_assert(mk_min_grid(MAXT) <= MK_MAX_GRID, "grid size");
 constexpr int DQ4_RB = D / 256 * 144; // MK_DRAFT_Q4: bytes of one Q4_K lm_head row (ModelW::dq4)
+
+// The 1-bit sketch of output.weight (built by sketch.cu, read by sketch.cuh). A row less the mean row c and its parts along SK_J
+// fixed directions u_j is turned by one random rotation per 256 values; the table keeps the signs and, per 256 values, the factor
+// that makes the estimate unbiased. Tiles of 16 rows: SK_NB x 512 B of signs in the 1-bit MMA's fragment order, then at
+//   SK_G: half2 [8 row pairs (r, r + 8)][SK_NB], the factors g
+//   SK_C: int8 [16][SK_J], the rows' coefficients of the activation's parts along the directions, times SK_S's step
+//   SK_S: fp16 [4][16]: the coefficients' step, the error bound's row number (rounded up), the largest g, 0
+// Rotation table: per 256-block SK_ROT outputs of 256 fp16 each: the 256 rotated values, then c and the directions; the inputs
+// in the activation buffers' order (QBuf: the A bytes of the block's 8 units, then the B bytes).
+constexpr int SK_NB = D / 256, SK_J = 8, SK_ROT = 256 + 1 + SK_J;
+constexpr int SK_G = SK_NB * 512, SK_C = SK_G + 16 * SK_NB * 2, SK_S = SK_C + 16 * SK_J, SK_TILE = SK_S + 4 * 16 * 2;
+static_assert(SK_TILE % 128 == 0, "sketch tiles: whole lines");
+// a rotated activation row (Bufs::skact): SK_NB x 8 bit planes of 256 values (uint2 [SK_NB][32], the MMA's B fragments), then per
+// 256-block 32 floats: the int sums of its 8 32-groups, what clipping cut off in each, the step, |h_b|^2, h_b's products with c
+// and the directions
+enum { SKA_X = 0, SKA_CL = 8, SKA_D = 16, SKA_SS = 17, SKA_P = 18, SKA_N = 32 };
+static_assert(SKA_P + 1 + SK_J <= SKA_N, "sketch: a block's activation scalars");
+constexpr int SK_PLB = SK_NB * 256, SK_ACT = SK_PLB + SK_NB * SKA_N * 4;
 // the slot rows of a lane verifying T tokens in a batched pass: T <= 5 as they are, else an 8-row slot (padding rows, as a
 // solo MAXT-row pass: the host keeps the slot's rows in one attention partition)
 __host__ __device__ constexpr int lane_slot(int T) { return T <= 5 ? T : MAXT; }
