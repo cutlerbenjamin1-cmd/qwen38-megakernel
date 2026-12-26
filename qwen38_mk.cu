@@ -5788,11 +5788,90 @@ __device__ __forceinline__ float mlp_f(int k) { return __int_as_float(s_mlp[k]);
 // main_forward's sampling / pen from the copies
 __device__ __forceinline__ bool mlp_sampling() { return mlp_f(MLP_TEMP) > 0.0f && !s_mlp[MLP_SCORE]; }
 __device__ __forceinline__ bool mlp_pen() { return (mlp_f(MLP_PRES) != 0.f || mlp_f(MLP_FREQ) != 0.f) && !s_mlp[MLP_SCORE]; }
+// the output section of a decode launch on the sketch of output.weight (sketch.cuh): the T rows turned, the bounds, the exact rows
+// that can matter, the verify and control of the block that ends last. The rare launch the sketch cannot settle (no finite
+// logit, a list run full) takes lm_head's pass over every row instead
+__device__ __forceinline__ bool main_sk_takes(int mode, int score, float pres, float freq) {
+    return cW.sk_main && mode == MODE_DECODE && !score && pres >= 0.f && freq >= 0.f; // (a negative penalty raises logits)
+}
+// a checked launch (policy msk=2), one thread: the settled rows against the full pass's, by what the sampler keeps of them, ids and bits
+__device__ __noinline__ void sk_check(const Launch & P, int Tr, bool smp, const int * s_tok) {
+    unsigned * const sc = reinterpret_cast<unsigned *>(cB.skm + SKM_STAT);
+    const float2 * const a = reinterpret_cast<const float2 *>(smem + SM_CAND), * const b = reinterpret_cast<const float2 *>(cB.skm + SKM_CK);
+    float p[TOPK_MAX];
+    for (int t = 0; t < Tr; t++) {
+        bool bad = false;
+        if (smp) {
+            const int k = cand_probs(a + t * TOPK_MAX, P, p), l = cand_probs(b + t * TOPK_MAX, P, p);
+            bad = k != l;
+            for (int j = 0; j < k && !bad; j++) {
+                const float2 x = a[t * TOPK_MAX + j], y = b[t * TOPK_MAX + j];
+                bad = __float_as_int(x.x) != __float_as_int(y.x) || __float_as_int(x.y) != __float_as_int(y.y);
+            }
+        } else {
+            bad = s_tok[t] != __float_as_int(b[t * TOPK_MAX].y);
+        }
+        sc[SKMT_ROWS]++;
+        sc[SKMT_BAD] += bad;
+    }
+}
+template <int T>
+__device__ __noinline__ void main_lm_sk(const Launch & P, int Tr, bool smp, float pres, float freq, unsigned & epoch) {
+    uint8_t * const sm = smem;
+    const bool pen = pres != 0.f || freq != 0.f;
+    int * const s_tok = reinterpret_cast<int *>(misc(sm) + 400);
+    if (cW.sk_main == 2) { // the full pass first, into a buffer of its own: sk_check compares
+        float2 * const ck = reinterpret_cast<float2 *>(cB.skm + SKM_CK);
+        const bool last = smp ? lm_head<T, true>(0, false, sm, s_tok, ck, pen, pres, freq, 0) : lm_head<T>(0, false, sm, s_tok, nullptr, pen, pres, freq, 0);
+        if (last && !smp && threadIdx.x < T) ck[threadIdx.x * TOPK_MAX] = make_float2(0.f, __int_as_float(s_tok[threadIdx.x]));
+        gsync(epoch, PH_LMHEAD);
+    }
+    sk_pf(cW.sk_n);
+    sk_rotate<T>(cB.qn, 0, 1, ml_n());
+    gsync(epoch, PH_LM_ROT);
+    sk_head_open<T>(Tr, smp, P, pen, pres, freq);
+    gsync(epoch, PH_LM_SK);
+    int2 nx = sk_head_next();
+    do {
+        int st;
+        if (nx.y) st = smp ? lm_head<T, true>(0, false, sm, s_tok, nullptr, pen, pres, freq, 0) : lm_head<T>(0, false, sm, s_tok, nullptr, pen, pres, freq, 0);
+        else st = sk_head_round<T>(Tr, s_tok, smp, P, pen, pres, freq);
+        if (threadIdx.x == 0 && st) {
+            unsigned * const sc = reinterpret_cast<unsigned *>(cB.skm + SKM_STAT);
+            if (st == 2) sc[SKMT_ROUNDS]++;
+            else if (nx.y) sc[SKMT_FULL]++;
+            else if (cW.sk_main == 2) sk_check(P, Tr, smp, s_tok);
+        }
+        if (st == 1 && threadIdx.x == 0) {
+            int tg[MAXT];
+            for (int i = 0; i < Tr; i++) tg[i] = s_tok[i];
+            if (smp) // (the candidates at SM_CAND, the drafts' q' at SM_DQ)
+                sample_targets_ol(P.mode, P.top_k, P.temp, P.top_p, P.min_p, P.seed, Tr, Tr, tg, reinterpret_cast<const float2 *>(sm + SM_CAND),
+                                  reinterpret_cast<const float2 *>(sm + SM_DQ));
+#if MK_PROFILE
+            sub_stamp(2);
+#endif
+            for (int i = 0; i < Tr; i++) cB.ctl->tgt[i] = tg[i];
+            main_control(MODE_DECODE, 1, Tr, tg, pen, true);
+            if (nx.y) skm_reset(Tr);
+#if MK_PROFILE
+            sub_stamp(3);
+#endif
+        }
+        gsync(epoch, PH_LMHEAD);
+        nx = sk_head_next();
+    } while (nx.x);
+}
+
 // main_forward<MAXT>'s lm_head section with the launch fields from s_mlp (T = MAXT > 5: decode / scoring rows, no FULL
 // head; the T <= 5 passes, inlined into mk_cycle, read P as constant-bank operands)
 template <int T>
 __device__ __forceinline__ void main_lm_lp(const Launch & P, uint8_t * sm, unsigned & epoch) {
     static_assert(T == MAXT && T > 5, "run_wide's pass only");
+    if (main_sk_takes(s_mlp[MLP_MODE], s_mlp[MLP_SCORE], mlp_f(MLP_PRES), mlp_f(MLP_FREQ))) {
+        main_lm_sk<T>(P, s_mlp[MLP_T], mlp_sampling(), mlp_f(MLP_PRES), mlp_f(MLP_FREQ), epoch);
+        return;
+    }
     int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
     bool am_last;
     int tl = 0;
@@ -5933,6 +6012,10 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
     write_h_rows<T>(cB.x, cB.qn, cW.onorm, cB.h_hist, ml_n(), true, sm);
     if constexpr (T == MAXT && T > 5) { // (run_wide: the section below with the launch fields from s_mlp)
         main_lm_lp<T>(P, sm, epoch);
+        return;
+    }
+    if (main_sk_takes(P.mode, P.score, P.pres, P.freq)) {
+        main_lm_sk<T>(P, T == MAXT ? P.T : T, P.temp > 0.f, P.pres, P.freq, epoch);
         return;
     }
 
@@ -6289,15 +6372,21 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
     resid_any<R, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
     // (read before the barrier: without logits this barrier ends the pass, and the next pass's thread 0 rewrites MS_LG)
     const bool lgt = s_mtp[MS_LG];
-    if (lgt) mtp_pf_head();
+    if (lgt && !cW.sk_draft) mtp_pf_head();
     if (!lgt) { // (without logits the pass ends here: a return, so no test after the dry call keeps lgt live across it)
         gsync(epoch, PH_MTP_FFN_DOWN);
         return;
     }
-    gsync_dry(PH_MTP_FFN_DOWN, 4, [&] { mdry_head<R>(); });
+    if (cW.sk_draft) gsync(epoch, PH_MTP_FFN_DOWN);
+    else gsync_dry(PH_MTP_FFN_DOWN, 4, [&] { mdry_head<R>(); });
     // (it returns at once on every block but 0: the others skip the call into its cold entry)
     if (ctaid_x() == 0)
         write_h_rows<R>(cB.xm, cB.qn, cW.shnorm, cB.hm, 0, false, sm);
+    if (cW.sk_draft) { // the draft row turned for the sketch, on the blocks but 0
+        sk_pf(cW.sk_draft);
+        sk_rotate<1>(cB.qn, R - 1, 1, -1);
+        gsync(epoch, PH_MTP_ROT);
+    }
     int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
     bool lastb;
     { // (the call's arguments from shared memory; the tail below re-reads what it needs: nothing held across the call)
@@ -6306,14 +6395,17 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
 #if MK_SPEC_LOG
         float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
         const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]); // (the penalty as below)
-        lastb = lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pres != 0.f || freq != 0.f, pres, freq, k);
+        const bool pen = pres != 0.f || freq != 0.f;
+        lastb = cW.sk_draft ? sk_draft_head(R - 1, s_tok, tl, true, pen, pres, freq, k)
+                            : lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pen, pres, freq, k);
 #else
         float2 * const tl = cB.dq + k * TOPK_MAX;
         // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context (the
         // launch's pres / freq: lane_launch keeps them)
         const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]);
         const bool pen = pres != 0.f || freq != 0.f;
-        lastb = s_mtp[MS_SMP] ? lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pen, pres, freq, k)
+        lastb = cW.sk_draft ? sk_draft_head(R - 1, s_tok, tl, s_mtp[MS_SMP], pen, pres, freq, k)
+              : s_mtp[MS_SMP] ? lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pen, pres, freq, k)
                               : lm_head<1, false, false, true>(R - 1, true, sm, s_tok, nullptr, pen, pres, freq, k);
 #endif
     }

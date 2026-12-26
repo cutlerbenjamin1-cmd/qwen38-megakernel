@@ -1,6 +1,7 @@
 // Builds the 1-bit sketch of output.weight at load (layout: mk_shared.cuh; the kernels that read it: sketch.cuh): the rotations on
 // the host, the table on the device from the matrix already there. Its own device kernels, small ones: no part of the megakernel.
 #include "sketch.h"
+#include "sketch_dirs.h"
 
 namespace {
 using namespace mk;
@@ -113,18 +114,27 @@ __global__ void k_mean(const Mat m, int step, float * out) {
     }
 }
 
-// One tile per block, 512 threads. rot: SK_ROT rows of 256 per 256-block (mk_shared.cuh); ur: the directions turned, [SK_NB][SK_J][256]
+// One tile per block, 512 threads. rot: SK_ROT rows of 256 per 256-block (mk_shared.cuh); r64: the rotations unrounded, [SK_NB][output]
+// [input], inputs in unit order; ur: the directions turned, [SK_NB][SK_J][256]; gmax: the largest factor of the table.
+// A row's signs are those of its exact turned values: a value too close to 0 for the fp32 sum is taken again in fp64 (the bound's
+// proof needs signs that depend on the rotation only through the turned row).
 constexpr int BT = 512, BSM = 16 * 256 * 4 * 2 + 16 * (2 * SK_J + SK_NB * 2 + 4) * 4;
-__global__ void __launch_bounds__(BT) k_build(const Mat m, const int * ids, int n, int tile0, const __half * rot, const float * ur, uint8_t * out) {
+__global__ void __launch_bounds__(BT) k_build(const Mat m, const int * ids, int n, int tile0, const __half * rot, const double * r64, const float * ur,
+                                              uint8_t * out, float * gmax) {
     extern __shared__ float sm[];
     float * const W = sm, * const Y = sm + 16 * 256;              // [16][256] a 256-block's rows, before and after the rotation
     float * const cf = Y + 16 * 256, * const kp = cf + 16 * SK_J; // [16][SK_J] parts along the directions; the estimate's own parts
     float * const n2 = kp + 16 * SK_J, * const l1 = n2 + 16 * SK_NB; // [16][SK_NB]
+    int * const zero = reinterpret_cast<int *>(l1 + 16 * SK_NB);     // [16] a turned value is 0 to fp64
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     uint8_t * const to = out + (size_t) (tile0 + blockIdx.x) * SK_TILE;
     const auto row_of = [&](int r) {
         const int i = min(16 * (tile0 + (int) blockIdx.x) + r, n - 1); // (past the end: the last row again)
-        return ids ? ids[i] : i;
+        return !ids ? i : ids[i] < 0 ? ~ids[i] : ids[i];
+    };
+    const auto off = [&](int r) { // a row the main head must not see: a repeated id (kept as ~id), a tile's filling
+        const int i = 16 * (tile0 + (int) blockIdx.x) + r;
+        return i >= n || (ids && ids[i] < 0);
     };
     const auto warp_sum = [](float v) {
         for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -138,6 +148,7 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, const int * ids, int 
         }
     };
     for (int i = tid; i < 16 * SK_J; i += BT) cf[i] = kp[i] = 0.f;
+    if (tid < 16) zero[tid] = 0;
     for (int b = 0; b < SK_NB; b++) {
         load(b);
         __syncthreads();
@@ -164,7 +175,7 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, const int * ids, int 
         __syncthreads();
         for (int o = warp; o < 256; o += BT / 32) { // Y = W R_b
             float R[8];
-            for (int k = 0; k < 8; k++) R[k] = __half2float(rot[(size_t) (b * SK_ROT + o) * 256 + 8 * lane + k]);
+            for (int k = 0; k < 8; k++) R[k] = (float) r64[((size_t) b * 256 + o) * 256 + 8 * lane + k];
             for (int r = 0; r < 16; r++) {
                 float s = 0.f;
                 for (int k = 0; k < 8; k++) s += W[r * 256 + 8 * lane + k] * R[k];
@@ -181,10 +192,31 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, const int * ids, int 
                 const float y = Y[r * 256 + 32 * w + lane];
                 a2 += y * y;
                 a1 += fabsf(y);
-                bits[w] = __ballot_sync(0xffffffffu, y >= 0.f);
             }
             a2 = warp_sum(a2);
             a1 = warp_sum(a1);
+            const float lim = 1e-5f * sqrtf(a2); // (the fp32 value's error is below 3e-6 |w_b|)
+            for (int w = 0; w < 8; w++) {
+                const float y = Y[r * 256 + 32 * w + lane];
+                bool up = y >= 0.f;
+                if (fabsf(y) < lim) {
+                    double e = 0.0;
+                    const double * R = r64 + ((size_t) b * 256 + 32 * w + lane) * 256;
+                    for (int k = 0; k < 32; k++) {
+                        const Unit8 v = head8(m, row_of(r), b, k);
+                        for (int j = 0; j < 8; j++) {
+                            const int i = 8 * k + j;
+                            double x = (double) v.v[j] - (double) __half2float(rot[(size_t) (b * SK_ROT + 256) * 256 + i]);
+                            for (int d = 0; d < SK_J; d++)
+                                x -= (double) cf[r * SK_J + d] * (double) __half2float(rot[(size_t) (b * SK_ROT + 257 + d) * 256 + i]);
+                            e += x * R[i];
+                        }
+                    }
+                    up = e >= 0.0;
+                    if (fabs(e) < 1e-13 * (double) lim) zero[r] = 1;
+                }
+                bits[w] = __ballot_sync(0xffffffffu, up);
+            }
             const __half gh = __float2half_rn(a1 > 0.f ? a2 / a1 : 0.f); // (the kept factor is the fp16 one: the parts below use it)
             const float g = __half2float(gh);
             if (lane < 8) {
@@ -221,19 +253,25 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, const int * ids, int 
         const float st = __half2float(sh);
         for (int j = 0; j < SK_J; j++)
             reinterpret_cast<int8_t *>(to + SK_C)[r * SK_J + j] = (int8_t) (st > 0.f ? fminf(fmaxf(rintf(c[j] / st), -127.f), 127.f) : 0.f);
-        float A = 0.f, gm = 0.f;
+        // the bound's row number (docs/SKETCH.md): SK_Z standard deviations of the estimate's error for |h| norm 1, and the
+        // rounding of the factors, the rotation tables and the coefficients
+        float A = 0.f, N = 0.f, F = 0.f, gm = 0.f;
         for (int b = 0; b < SK_NB; b++) {
             const float a2 = n2[r * SK_NB + b], a1 = l1[r * SK_NB + b];
             if (!(a1 > 0.f)) continue;
-            const float e = a2 * (256.f * a2 / (a1 * a1) - 1.f); // |w_b|^2 (1 - a^2) / a^2, a = the cosine between the block and its signs
+            const float g = a2 / a1, e = a2 * (256.f * a2 / (a1 * a1) - 1.f) + SK_VDITH * g * g;
             A += e * e;
-            gm = fmaxf(gm, a2 / a1);
+            N += powf(a2, 2.f / 3.f); // |w_b|^(4/3)
+            F += powf(g, 4.f / 3.f);
+            gm = fmaxf(gm, g);
         }
+        const float rho = SK_Z * 1.0005f * sqrtf(sqrtf(A) / 255.f) + 6e-4f * powf(N, 0.75f) + 16.f * SK_RERR * powf(F, 0.75f) + 0.5f * SK_S1 * st;
         __half * const s = reinterpret_cast<__half *>(to + SK_S);
         s[r] = sh;
-        s[16 + r] = __float2half_ru(sqrtf(A) * 1.0001f);
-        s[32 + r] = __float2half_ru(gm * 1.0001f);
+        s[16 + r] = off(r) ? __float2half_rn(-INFINITY) : zero[r] ? __float2half_rn(INFINITY) : __float2half_ru(rho * 1.0001f);
+        s[32 + r] = __float2half_ru(gm);
         s[48 + r] = __float2half_rn(0.f);
+        atomicMax(reinterpret_cast<int *>(gmax), __float_as_int(gm * 1.001f)); // (positive floats compare as ints)
     }
 }
 } // namespace
@@ -248,10 +286,43 @@ std::vector<double> sk_rotations() {
     return q;
 }
 
+std::vector<float> sk_dirs() {
+    std::vector<uint8_t> raw;
+    raw.reserve((size_t) SK_J * D + 3);
+    unsigned acc = 0;
+    int nb = 0;
+    for (const char * line : SK_DIRS_B64)
+        for (const char * c = line; *c && *c != '='; c++) {
+            const int v = *c >= 'A' && *c <= 'Z' ? *c - 'A' : *c >= 'a' && *c <= 'z' ? *c - 'a' + 26 : *c >= '0' && *c <= '9' ? *c - '0' + 52 : *c == '+' ? 62 : 63;
+            acc = acc << 6 | (unsigned) v;
+            if ((nb += 6) >= 8) raw.push_back((uint8_t) (acc >> (nb -= 8)));
+        }
+    if (raw.size() != (size_t) SK_J * D) throw std::runtime_error("sketch_dirs.h: not " + std::to_string(SK_J * D) + " values");
+    std::vector<double> q(raw.size());
+    std::vector<float> f(raw.size());
+    for (int j = 0; j < SK_J; j++) { // (orthonormal again)
+        double * a = q.data() + (size_t) j * D;
+        for (int i = 0; i < D; i++) a[i] = (int8_t) raw[(size_t) j * D + i];
+        for (int k = 0; k <= j; k++) {
+            const double * b = q.data() + (size_t) k * D;
+            double s = 0.0;
+            for (int i = 0; i < D; i++) s += a[i] * b[i];
+            if (k < j)
+                for (int i = 0; i < D; i++) a[i] -= s * b[i];
+            else {
+                s = std::sqrt(s);
+                for (int i = 0; i < D; i++) a[i] /= s;
+            }
+        }
+        for (int i = 0; i < D; i++) f[(size_t) j * D + i] = (float) a[i];
+    }
+    return f;
+}
+
 void sk_tables(const std::vector<double> & rot, const float * mean, const float * dirs, std::vector<uint16_t> & tab, std::vector<float> & ur) {
     // R[i][o]: output o of input i (natural order); the tables hold each output's 256 inputs in unit order
     const auto h = [](double x) { return ggml_fp32_to_fp16((float) x); };
-    tab.assign((size_t) SK_NB * SK_ROT * 256, 0);
+    tab.assign(SK_ROTN, 0);
     ur.assign((size_t) SK_NB * SK_J * 256, 0.f);
     for (int b = 0; b < SK_NB; b++) {
         const double * R = rot.data() + (size_t) b * 65536;
@@ -269,6 +340,14 @@ void sk_tables(const std::vector<double> & rot, const float * mean, const float 
                     for (int i = 0; i < 256; i++) s += (double) ggml_fp16_to_fp32(t[(257 + j) * 256 + i]) * ggml_fp16_to_fp32(t[o * 256 + i]);
                     ur[((size_t) b * SK_J + j) * 256 + o] = (float) s;
                 }
+        float gram[SK_J * SK_J];
+        for (int j = 0; j < SK_J; j++)
+            for (int k = 0; k < SK_J; k++) {
+                double s = 0.0;
+                for (int i = 0; i < 256; i++) s += (double) ggml_fp16_to_fp32(t[(257 + j) * 256 + i]) * ggml_fp16_to_fp32(t[(257 + k) * 256 + i]);
+                gram[j * SK_J + k] = (float) s;
+            }
+        memcpy(reinterpret_cast<float *>(tab.data() + SK_GRAM) + (size_t) b * SK_J * SK_J, gram, sizeof gram);
     }
 }
 
@@ -292,17 +371,33 @@ std::vector<float> sk_mean(const void * head) {
     return c;
 }
 
-void sk_build(const void * head, const int * ids, int n, const void * rot, const std::vector<float> & ur, uint8_t * out) {
-    float * u = nullptr;
-    CK(cudaMalloc(&u, ur.size() * 4));
-    CK(cudaMemcpy(u, ur.data(), ur.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaFuncSetAttribute(k_build, cudaFuncAttributeMaxDynamicSharedMemorySize, BSM));
-    const int nt = (n + 15) / 16;
-    for (int t0 = 0; t0 < nt; t0 += 4096) // (short launches: the display driver shares the card on Windows)
-        k_build<<<std::min(4096, nt - t0), BT, BSM>>>(*static_cast<const Mat *>(head), ids, n, t0, static_cast<const __half *>(rot), u, out);
-    const cudaError_t e = cudaDeviceSynchronize();
-    cudaFree(u);
+float sk_build(const void * head, const int * ids, int n, const void * rot, const std::vector<double> & r, const std::vector<float> & ur, uint8_t * out) {
+    std::vector<double> t(r.size()); // (outputs first, inputs in unit order: as the fp16 tables)
+    for (size_t b = 0; b < SK_NB; b++)
+        for (int i = 0; i < 256; i++)
+            for (int o = 0; o < 256; o++) t[(b * 256 + o) * 256 + unit_pos(i)] = r[(b * 256 + i) * 256 + o];
+    uint8_t * tmp = nullptr;
+    const size_t n1 = t.size() * 8, n2 = ur.size() * 4;
+    CK(cudaMalloc(&tmp, n1 + n2 + 16));
+    float g = 0.f;
+    const auto run = [&]() -> cudaError_t {
+        cudaError_t e = cudaMemcpy(tmp, t.data(), n1, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemcpy(tmp + n1, ur.data(), n2, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemset(tmp + n1 + n2, 0, 16);
+        if (e == cudaSuccess) e = cudaFuncSetAttribute(k_build, cudaFuncAttributeMaxDynamicSharedMemorySize, BSM);
+        if (e != cudaSuccess) return e;
+        const int nt = (n + 15) / 16;
+        for (int t0 = 0; t0 < nt; t0 += 4096) // (short launches: the display driver shares the card on Windows)
+            k_build<<<std::min(4096, nt - t0), BT, BSM>>>(*static_cast<const Mat *>(head), ids, n, t0, static_cast<const __half *>(rot),
+                                                          reinterpret_cast<const double *>(tmp), reinterpret_cast<const float *>(tmp + n1), out,
+                                                          reinterpret_cast<float *>(tmp + n1 + n2));
+        e = cudaGetLastError();
+        return e == cudaSuccess ? cudaMemcpy(&g, tmp + n1 + n2, 4, cudaMemcpyDeviceToHost) : e;
+    };
+    const cudaError_t e = run();
+    cudaFree(tmp);
     CK(e);
+    return g;
 }
 
 } // namespace mk
