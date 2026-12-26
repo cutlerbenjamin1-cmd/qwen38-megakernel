@@ -1886,7 +1886,7 @@ def trunk(d, win=0):
 def feed_depths(L, env, win=0):
     """mk_feed into a greedy reply cut at one token, at 0, 4 and 7 drafts: the state behind the fed tokens and the ids after
     them are the same although each depth's last cycle committed and drafted something else; no checkpoint is saved; with
-    penalties too, whose counts leave out the tokens dropped; and a follow-up that resumes at a checkpoint is the fresh one"""
+    penalties too, whose counts leave out the tokens dropped and reach the first token behind the feed; and a follow-up that resumes at a checkpoint is the fresh one"""
     os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "4", **env})
     keep, got, ok = 50, {}, True
     for depth in (0, 4, 7):
@@ -1911,6 +1911,13 @@ def feed_depths(L, env, win=0):
             note(f"{depth} drafts, penalties {pen}: {dropped} tokens dropped, {len(line)} fed at {N + keep}")
             ok &= check(saved and seq == toks + ids, f"{depth} drafts, penalties {pen}: the sequence, and no checkpoint of the feed")
             got[depth, pen] = state, ids[:keep + len(line) + 60]
+        L.mk_reset(E.h)
+        L.mk_set_penalty(E.h, 1e6, 0.0)  # (no token of the reply can come again, the fed ones included)
+        ids = [E.prefill(toks, (1024, 2048))]
+        while len(ids) <= keep:
+            ids += E.step()
+        ids = ids[:keep] + line + [E.feed(N + keep, line)]
+        ok &= check(ids[-1] not in ids[:-1], f"{depth} drafts: the token behind the fed ones is penalised as the reply's others")
         L.mk_reset(E.h)
         L.mk_set_penalty(E.h, 0.0, 0.0)
         E.prefill(seq + toks[:300], (1024, 2048))

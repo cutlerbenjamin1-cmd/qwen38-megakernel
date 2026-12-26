@@ -5773,7 +5773,8 @@ __device__ __forceinline__ void main_lm_lp(const Launch & P, uint8_t * sm, unsig
         else am_last = lm_head<T>(0, false, sm, s_tok, nullptr, mlp_pen(), mlp_f(MLP_PRES), mlp_f(MLP_FREQ), 0);
         tl = s_mlp[MLP_T]; // (Tr)
     } else if (s_mlp[MLP_LAST]) {
-        am_last = mlp_sampling() ? lm_head<1, true>(T - 1, false, sm, s_tok) : lm_head<1>(T - 1, false, sm, s_tok);
+        am_last = mlp_sampling() ? lm_head<1, true>(T - 1, false, sm, s_tok, nullptr, mlp_pen(), mlp_f(MLP_PRES), mlp_f(MLP_FREQ), 0)
+                                 : lm_head<1>(T - 1, false, sm, s_tok, nullptr, mlp_pen(), mlp_f(MLP_PRES), mlp_f(MLP_FREQ), 0);
         tl = 1;
     } else {
         am_last = blockIdx.x == 0;
@@ -5909,7 +5910,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
     bool am_last;
     int tl = 0;
     const bool sampling = P.temp > 0.0f && !P.score;
-    const bool pen = (P.pres != 0.f || P.freq != 0.f) && !P.score; // (the first token of a response has nothing to penalise)
+    const bool pen = (P.pres != 0.f || P.freq != 0.f) && !P.score;
     // The wide pass (T = MAXT): decode launches of P.T = 6 .. MAXT rows run as one MAXT-row pass; the rows
     // P.T .. MAXT - 1 are padding (stale ctl tokens: their K / V, conv, delta-net ring and h rows land at future
     // positions, rewritten before any real row reads them; real rows never attend to them, and the host keeps
@@ -5924,7 +5925,9 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         } else am_last = lm_head<T>(0, false, sm, s_tok, nullptr, pen, P.pres, P.freq, 0);
         tl = Tr;
     } else if (P.last) {
-        am_last = sampling ? lm_head<1, true>(T - 1, false, sm, s_tok) : lm_head<1>(T - 1, false, sm, s_tok);
+        // (pen: the tokens fed into a running reply follow counted ones; a prompt's counts are zeros)
+        am_last = sampling ? lm_head<1, true>(T - 1, false, sm, s_tok, nullptr, pen, P.pres, P.freq, 0)
+                           : lm_head<1>(T - 1, false, sm, s_tok, nullptr, pen, P.pres, P.freq, 0);
         tl = 1;
     } else {
         am_last = blockIdx.x == 0;
