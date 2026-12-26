@@ -56,7 +56,8 @@ template <int T> __device__ __noinline__ void core_t(const LayerW & W, int slot,
 
 #define OLD_CASE(TT)                                                       \
     case TT:                                                               \
-        if (cB.kvrow[MA_SLOT]) attn_core_row<TT>(W, MA_SLOT, n, 0);        \
+        if (cB.kvrow[MA_SLOT] && q8) attn_core_row<TT, true>(W, MA_SLOT, n, 0); \
+        else if (cB.kvrow[MA_SLOT]) attn_core_row<TT, false>(W, MA_SLOT, n, 0); \
         else if (n + TT <= ATT_BUCKET) core_t<TT>(W, MA_SLOT, n);          \
         else if (q8) attn_core_q8<TT>(W, MA_SLOT, n, 0);                   \
         else attn_core_q8m<TT>(W, MA_SLOT, n, 0);                          \
@@ -542,7 +543,7 @@ int main(int argc, char ** argv) {
                 for (int R = 1; R <= 5; R++) bad += check_full(f, n, R);
             for (int pos : {1100, 1311, 5000, 9599, 9600, 12345, 20000}) bad += check_list_all(f, pos);
         }
-        for (Fmt f : {Q, F, D, Fmt{4, 7, 0, 0, "47"}, FR}) {
+        for (Fmt f : {Q, F, D, Fmt{4, 7, 0, 0, "47"}, FR, Fmt{8, 8, 1, 0, "QR", 1, 1}}) {
             f.win = 0;
             set_fmt_rows(f);
             for (int pos : {12000, 20001, 33333, 41983})

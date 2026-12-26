@@ -4,8 +4,7 @@
 // attn_core_row: split-K decode attention over (kv head, chunk) items on the row format, every row count and context. attn_core_t's
 // partition (attn_dims, attn_chunk), item prologue and results (partials, (m, l) in natural units), its own arithmetic: Q int8 with
 // one scale per row, a score = one int32 sum x Q's scale x K's scale + log2 of V's scale, P rounded to u8 against the row's largest
-// value in the tile (the first tile and the most recent positions', kvr_fine_from: to 16 bits, two
-// products), P V in int32 per tile. Each of a row's floats depends on its own position and the keys before it alone, never on T.
+// value in the tile (8 / 8 slots: to 16 bits, two products), P V in int32 per tile. Each of a row's floats depends on its own position and the keys before it alone, never on T.
 //
 // One block barrier per interval; tile t of the chunk goes through the intervals
 //   t - NSK        K(t) and V(t)'s 16 B per row are issued (t + 3 - NSV: V(t)'s codes)
@@ -16,15 +15,16 @@
 // Warps 0 - 3 and 12 - 15 are two groups (one warp of each per scheduler) that take turns: one multiplies S(t) while the other issues
 // the copies, runs softmax(t - 1), whose scores it computed itself, and converts K(t + 1). Warps 4 - 11 run P V, 32 dims each.
 constexpr int KVR_LDQ = HD + 16;   // int8 q row: 256 values, then {scale, -MAGIC scale, first accumulator value}
-constexpr int KVR_LDP = 2 * ATP + 16; // P row: 32 high bytes, {alpha, tile maximum / 255}, 32 low bytes (fine tiles): 8 rows of an ldmatrix hit distinct banks
+// P row: 32 high bytes, {alpha, tile maximum / 255}, with FINE 32 low bytes: 8 rows of an ldmatrix hit distinct banks
+__host__ __device__ constexpr int kvr_ldp(bool fine) { return (fine ? 2 : 1) * ATP + 16; }
 constexpr int KVR_NSK = 4, KVR_NVM = KVR_NSK + 3; // K stages; stages of V's 16 B per row (issued with K, read until t + 2)
 __host__ __device__ constexpr int kvr_rp(int T) { return T <= 5 ? 32 : 48; }  // query rows shared memory holds
 __host__ __device__ constexpr int kvr_nsv(int T) { return T <= 5 ? 4 : 3; }   // V stages
-__host__ __device__ constexpr int kvr_smem(int T) {
-    return kvr_rp(T) * KVR_LDQ + 2 * kvr_rp(T) * AQ_LDS * 4 + 2 * kvr_rp(T) * KVR_LDP + 3 * ATP * 4 + KVR_NVM * ATP * 16 +
+__host__ __device__ constexpr int kvr_smem(int T, bool fine) {
+    return kvr_rp(T) * KVR_LDQ + 2 * kvr_rp(T) * AQ_LDS * 4 + 2 * kvr_rp(T) * kvr_ldp(fine) + 3 * ATP * 4 + KVR_NVM * ATP * 16 +
            (KVR_NSK + kvr_nsv(T)) * AQ_STG;
 }
-static_assert(kvr_smem(5) <= SM_TOTAL && kvr_smem(MAXT) <= SM_TOTAL, "attn_core_row shared memory");
+static_assert(kvr_smem(5, true) <= SM_TOTAL && kvr_smem(MAXT, true) <= SM_TOTAL, "attn_core_row shared memory");
 
 __device__ __forceinline__ void kvr_imma_su(int (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) { // s8 x u8, onto d
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -49,12 +49,13 @@ __device__ __forceinline__ void kvr_cp_meta(int lane, const __half * s, unsigned
     cp_async16(d + lane * ld, s + (size_t) (row + lane) * (HD / 32));
 }
 
+// FINE: the 8 / 8 slots' instance, P in 16 bits (pk_attn9r's note)
 // The draft head's forms (T 1; mtp_attn.cuh has what they are for; DA 1: everything, np and t0 are 0; 2: a list, one row to store and
 // nothing to record): the query row at position n, the K / V rows of positions
 // n - r, r < R, stored from rows r of kbuf / vbuf; the np tiles of Bufs::da_ls, then those from tile t0 on; rec: the log of every
 // tile's softmax sum to Bufs::da_rec
 struct RowDA { int R, np, t0; bool rec; };
-template <int T, int DA = 0>
+template <int T, bool FINE, int DA = 0>
 __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, int b0, RowDA da = {1, 0, 0, false}) { // b0: att_rank
     static_assert(!DA || T == 1, "one query row");
     if constexpr (DA == 1) da.np = da.t0 = 0;
@@ -62,6 +63,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
     uint8_t * const sm = smem;
     constexpr int R = 6 * T, RP = kvr_rp(T);
     constexpr int MT = (R + 15) / 16, MTA = MT > 2 ? MT : 2; // 16-row MMA tiles of query rows
+    constexpr int KVR_LDP = kvr_ldp(FINE);
     constexpr int TP = ATP, NSK = KVR_NSK, NSV = kvr_nsv(T), LDS = AQ_LDS;
     static_assert(R <= RP && TP == 32, "32-position tiles");
     const int L_ctx = n + T;
@@ -77,7 +79,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
     uint8_t * const kring = vmr + KVR_NVM * TP * 16;                     // [NSK] stages
     uint8_t * const vring = kring + NSK * AQ_STG;                        // [NSV] stages
     int * const sT = reinterpret_cast<int *>(vring + NSV * AQ_STG);      // DA with a list: the positions of the chunk's tiles
-    static_assert(DA != 2 || kvr_smem(T) + MA_CHUNK * 4 <= SM_TOTAL, "attn_core_row shared memory");
+    static_assert(DA != 2 || kvr_smem(T, FINE) + MA_CHUNK * 4 <= SM_TOTAL, "attn_core_row shared memory");
     const int wsr = kv_ws(L_ctx), wsm = kv_wsm(wsr);
     const int kbm = cB.kvb[0][slot], vbm = cB.kvb[1][slot];
 
@@ -201,14 +203,12 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
         // ---- the tiles of this chunk: jt < jtr_* from the main buffers (kbm / vbm bits), the others from the 8-bit rings
         const int ntl = (c1 - c0 + TP - 1) / TP;
         int jtr_k = kv_ring_tile(cB.kvrp[0][slot] != nullptr, wsr, c0, TP), jtr_v = kv_ring_tile(cB.kvrp[1][slot] != nullptr, wsr, c0, TP);
-        int jtf = kv_ring_tile(1, kvr_fine_from(L_ctx), c0, TP); // first tile with P in 16 bits
         if constexpr (DA) {
             if (da.np && tid < ntl) sT[tid] = tl;
             const int old = __syncthreads_count(tid < ntl && tl < wsr);
             if (da.np) {
                 if (jtr_k != 0x7fffffff) jtr_k = old;
                 if (jtr_v != 0x7fffffff) jtr_v = old;
-                jtf = __syncthreads_count(tid < ntl && tl < kvr_fine_from(L_ctx));
             }
         } else {
         __syncthreads();
@@ -263,8 +263,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                 // ---- softmax of tile jt - 1. Lane l4 of a row's quad holds positions 8 k + 2 l4 + {0, 1} (k 0 .. 3), columns 8 l4 ..
                 if (jt >= 1 && jt <= ntl) {
                     const int jp = jt - 1, b = jp & 1, tb = tpos(jp), l4 = tig;
-                    const bool fine = jp >= jtf || tb == 0;
-                    const float pc = fine ? 49152.f : 49152.5f; // P x 255 in the second byte of e x 255 + 1.5 x 2^15: rounded, or cut with 8 more bits below
+                    constexpr float pc = FINE ? 49152.f : 49152.5f; // P x 255 in the second byte of e x 255 + 1.5 x 2^15: rounded, or cut with 8 more bits below
                     const float4 * const ivp = reinterpret_cast<const float4 *>(sI + (jp % 3) * TP + 8 * l4);
                     const float4 iv0 = ivp[0], iv1 = ivp[1];
                     const float iv[8] = {iv0.x, iv0.y, iv0.z, iv0.w, iv1.x, iv1.y, iv1.z, iv1.w};
@@ -303,7 +302,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                             uint8_t * const prow = sP + (b * RP + r) * KVR_LDP;
                             const unsigned p0 = __byte_perm(__byte_perm(w[0], w[1], 0x0051), __byte_perm(w[2], w[3], 0x0051), 0x5410);
                             const unsigned p1 = __byte_perm(__byte_perm(w[4], w[5], 0x0051), __byte_perm(w[6], w[7], 0x0051), 0x5410);
-                            if (fine) {
+                            if constexpr (FINE) {
                                 *reinterpret_cast<unsigned *>(prow + 48 + 4 * l4) = __byte_perm(__byte_perm(w[0], w[1], 0x0040), __byte_perm(w[2], w[3], 0x0040), 0x5410);
                                 *reinterpret_cast<unsigned *>(prow + 64 + 4 * l4) = __byte_perm(__byte_perm(w[4], w[5], 0x0040), __byte_perm(w[6], w[7], 0x0040), 0x5410);
                             }
@@ -382,8 +381,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                 else kvr_v_words<5>(vst, vm, wn, g8, tig, bf); // (V has 5 bits in every low-bit slot of the format, 8 or 5 / 6 on K's side)
                 const unsigned paddr = (unsigned) __cvta_generic_to_shared(sP + (b * RP + (lane & 15)) * KVR_LDP + (lane >> 4) * 16);
                 const int mg[4] = {KVR_MAGIC_I, KVR_MAGIC_I, KVR_MAGIC_I, KVR_MAGIC_I};
-                const bool fine = jp >= jtf || (DA == 2 ? tpos(jp) : c0 + jp) == 0;
-                const float mz = fine ? -KVR_MAGIC * (1.f + 1.f / 256.f) : -KVR_MAGIC; // (both passes')
+                constexpr float mz = FINE ? -KVR_MAGIC * (1.f + 1.f / 256.f) : -KVR_MAGIC; // (both passes')
 #pragma unroll
                 for (int i = 0; i < MT; i++) {
                     const float2 a0 = *reinterpret_cast<const float2 *>(sP + (b * RP + 16 * i + g8) * KVR_LDP + 32);
@@ -400,7 +398,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                         acc[i][j][2] = __fmaf_rn(__int_as_float(d[2]), a1.y, __fmaf_rn(acc[i][j][2], a1.x, n1));
                         acc[i][j][3] = __fmaf_rn(__int_as_float(d[3]), a1.y, __fmaf_rn(acc[i][j][3], a1.x, n1));
                     }
-                    if (fine) { // the low bytes' products
+                    if constexpr (FINE) { // the low bytes' products
                         const float g0 = __fmul_rn(a0.y, 1.f / 256.f), g1 = __fmul_rn(a1.y, 1.f / 256.f);
                         kvr_ldsm(a, paddr + 16 * i * KVR_LDP + 48);
 #pragma unroll

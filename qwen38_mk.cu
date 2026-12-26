@@ -4512,7 +4512,9 @@ __device__ __forceinline__ bool attn_idle(const LayerW & W, int slot, int n, int
 template <int T>
 __device__ __noinline__ void attn_core(const LayerW & W, int slot, int n, uint8_t * /*sm*/, int b0 = 0) { // b0: att_rank
     if (cB.kvrow[slot]) {
-        if (!attn_idle<T>(W, slot, n, b0)) attn_core_row<T>(W, slot, n, b0);
+        if (attn_idle<T>(W, slot, n, b0)) return;
+        if (cB.kvb[0][slot] == 8) attn_core_row<T, true>(W, slot, n, b0);
+        else attn_core_row<T, false>(W, slot, n, b0);
         return;
     }
     if constexpr (T > 5) { // q8 cache (checked by the host): the pipelined kernel at every context, one pass over all

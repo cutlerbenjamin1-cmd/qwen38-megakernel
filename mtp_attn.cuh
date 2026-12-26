@@ -3,7 +3,7 @@
 // One row, because every pass of the draft head needs one row's output: a draft step has one, and of a cycle's catch-up rows
 // only the last one's output is read, the others are there for their K / V (mtp_pass<R, 1>).
 // - Full scan: attn_core_q8_t<1>'s partition and per-row arithmetic, bit for bit (bench/mtp_attn_bench check).
-// Two kernels: mtp_attn for the q8 / q4 .. q7 formats, attn_core_row<1, 1 | 2> (attn_row.cuh) for a slot in the row format.
+// Two kernels: mtp_attn for the q8 / q4 .. q7 formats, attn_core_row<1, FINE, 1 | 2> (attn_row.cuh) for a slot in the row format.
 // - List: the tiles (ATP positions each) named by Bufs::da_ls and every tile from MA_NEW positions back on. The first draft pass
 //   of a launch reads everything and records what each tile weighed, the later ones read the tiles that weighed most: the draft
 //   head looks far back (a plain window of 4,096 positions loses 3.7% of the accepted tokens), but where it looks hardly
@@ -339,7 +339,8 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
 __device__ __forceinline__ void mtp_attn_pass(const LayerW & W, int pos, int R, int np, int t0, bool rec) {
     if (cB.kvrow[MA_SLOT]) {
         const RowDA da{R, np, t0, rec};
-        np ? attn_core_row<1, 2>(W, MA_SLOT, pos, 0, da) : attn_core_row<1, 1>(W, MA_SLOT, pos, 0, da);
+        if (cB.kvb[0][MA_SLOT] == 8) np ? attn_core_row<1, true, 2>(W, MA_SLOT, pos, 0, da) : attn_core_row<1, true, 1>(W, MA_SLOT, pos, 0, da);
+        else np ? attn_core_row<1, false, 2>(W, MA_SLOT, pos, 0, da) : attn_core_row<1, false, 1>(W, MA_SLOT, pos, 0, da);
     } else {
         np ? mtp_attn<true>(W, pos, R, np, t0, rec) : mtp_attn<false>(W, pos, R, np, t0, rec);
     }

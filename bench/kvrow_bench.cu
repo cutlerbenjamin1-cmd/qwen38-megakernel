@@ -69,7 +69,7 @@ __global__ void __launch_bounds__(NT, 1) k_new(int T, int slot_, int n_, int b0_
     __syncthreads();
     for (int rep = 0; rep < reps; rep++) {
         const int slot = s_args[0], n = s_args[1], b0 = s_args[2];
-#define X(t) if (T == t) knew::attn_core_row<t>(W, slot, n, b0);
+#define X(t) if (T == t) cB.kvb[0][slot] == 8 ? knew::attn_core_row<t, true>(W, slot, n, b0) : knew::attn_core_row<t, false>(W, slot, n, b0);
         KVB_TS
 #undef X
         __syncthreads();
