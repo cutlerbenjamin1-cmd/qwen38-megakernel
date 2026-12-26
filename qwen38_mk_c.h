@@ -146,6 +146,9 @@ int mk_ck_pinned(void * hp, int * out, int cap);
 int mk_state_digest(void * hp, unsigned long long * out, int cap);
 /* test helper: the draft vocabulary's token ids as the device holds them (up to cap): their count */
 int mk_draft_vocab(void * hp, int * out, int cap);
+/* test helper: the rows the last mk_step verified and the drafts it made for the next one (MKEngine::last_cycle: info 37
+ * ints; conf 16, rows [T][32][2], props [drafts][32][2] floats, each may be null) */
+int mk_last_cycle(void * hp, int * info, float * conf, float * rows, float * props);
 
 /* ---- conversation state in host memory: side requests, parked conversations ----
  * A conversation comes back (mk_unpark, mk_side_unpark, mk_side_end) as it was, so a prefill goes on from its end. An

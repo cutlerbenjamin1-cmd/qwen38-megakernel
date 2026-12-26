@@ -48,7 +48,7 @@ using std::min;
 @CONST@
 enum { MS_LI, MS_ND, MS_P, MS_N };
 static int s_mtp[MS_N];
-struct ModelW { const void * w; int tune, mix8, mix5, mtp1, dl_n, dl_from; };
+struct ModelW { const void * w; int tune, mix8, mix5, mtp1, dl_n, dl_from, sk_draft, sk_main; };
 struct Bufs { int kvq8, att_i8, mtp_win, ctx; };
 static ModelW cW;
 static int ups;
@@ -57,6 +57,9 @@ struct MKEngine { struct Impl {
     struct Policy { int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX, mtp1 = 0, dlist = 0, dlfrom = 12288; };
     ModelW hw{};
     Bufs hb{1, 0, 0, 0};
+    int sk_on(const Policy &) const { return 0; } // (the sketches: none here)
+    int sk_main_on(const Policy &) const { return 0; }
+    void sk_report() {}
     void set_tune(const Policy & p);
 }; };
 @CUT@

@@ -31,7 +31,7 @@ TU = EXPORT + r"""
 #include <vector>
 #define __device__
 #define __forceinline__ inline
-constexpr int HD = 256, KVQ_ROW = 256 + 16;
+constexpr int HD = 256, KVQ_ROW = 256 + 16, ATT_BUCKET = 640;
 struct uint2 { unsigned x, y; };
 struct uint4 { unsigned x, y, z, w; };
 struct float4 { float x, y, z, w; };

@@ -147,6 +147,12 @@ class MKEngine {
     // Test helper: the draft vocabulary's rows (token ids) as the device holds them, checked against the host's list
     // (throws if they differ); empty without a draft vocabulary.
     std::vector<int> draft_vocab();
+    // Test helper: what the last step() verified and drafted, for a CPU copy of the verify rules (scripts/spec_cycles.py).
+    // info[37]: its rows T (0: no step since the prefill), accepted drafts, drafts made for the next step, the next step's
+    // position, how those were drawn (Ctl::dsmp), then tok[16] (the last token and those drafts) and tgt[16] (the last
+    // step's targets). Optional, for sampled replies: conf[16], the drafts' confidences; rows [T][32][2], the step's
+    // candidate lists (logit, token id's bits); props [drafts][32][2], the drafts' proposals (probability, id's bits)
+    void last_cycle(int * info, float * conf, float * rows, float * props);
     // MK_EXACT=1 at construction: prefill results independent of the chunking (see engine_impl.h `exact`).
     bool exact() const;
     // false: no MTP layer (see the constructor's mtp): depth 0 only
