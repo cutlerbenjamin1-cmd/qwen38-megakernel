@@ -1144,6 +1144,19 @@ def shared_edges(L, env):
         at = max([own] + [p for p in [(len(fork) - 1) // 32 * 32] if p <= same])
         ok &= check(start(0, on) == at, f"slot 0, its next turn: at {at}, parting from slot 1's at {same}")
         ok &= check(start(2, base + turn[5]) == len(base) // 32 * 32, "slot 2, back to the shared beginning")
+    # the own sequence comes back from the host's memory after a longer prompt: the rows of its reply are decode's, and no slot takes them
+    talk = o.tok(b"<|im_start|>system\nTold twice.\n") + text[:2200] + turn[0]
+    o.reset()
+    talk += o.decode(o.feed(talk), 1300)[:-20]
+    pid = L.mk_park(h, 0)
+    o.reset()
+    o.feed((o.tok(b"<|im_start|>system\nA longer one.\n") + text * 3)[:6000])
+    ok &= check(pid >= 0 and L.mk_unpark(h, pid) == 0, "the own sequence: a reply of 1,300 tokens, parked, a longer prompt, back", L)
+    fork, on = talk + turn[4], talk + turn[5]
+    same = next(i for i, (a, b) in enumerate(zip(fork, on)) if a != b)
+    at = max(p for p in (len(talk) // 32 * 32, (len(fork) - 1) // 32 * 32) if p <= same)  # (where it leaves the own sequence, or its own)
+    ok &= check(start(1, fork) < at - 1024, "slot 1 reads the reply as a prompt")
+    ok &= check(start(2, on) == at, f"slot 2 starts behind it, at {at}")
     ok &= verify()
     L.mk_free(h)
     return ok

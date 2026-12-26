@@ -322,7 +322,9 @@ std::string MKEngine::keep_desc() const {
     for (int w = 0; w < 2; w++)
         for (int s = 0; s < N_ATT_SLOTS; s++) k << " " << I.hb.kvb[w][s] << (w ? I.hb.kvrv[s] : I.hb.kvr[s]) << (I.hb.kvrow[s] ? "w" : "");
     k << " win " << I.hb.kvwin << " " << I.hb.kvrc << " exact " << I.exact << " slots " << I.kv_slots << " nkv " << NKV << " hring "
-      << H_RING << " conv " << CONV_RING << " row " << I.kv_token_bytes() << " ck " << I.ck_block_bytes() << " " << I.ring_bytes_ck;
+      << H_RING << " conv " << CONV_RING << " row " << I.kv_token_bytes() << " ck " << I.ck_block_bytes() << " " << I.ring_bytes_ck
+      << " rules " << Impl::ROW_RULES;
+    if (!I.exact) k << " loud " << (I.pol.loud && I.hw.hc >= 0); // (decode's rows, which only then are saved)
     return k.str();
 }
 
@@ -480,6 +482,7 @@ void MKEngine::keep_put(const std::vector<int> & toks, const std::vector<int> & 
         s.pin = s.pending = false;
         s.pos = P;
         I.seq = toks;
+        I.resp0 = P + 1; // (with exact reuse only a prompt's rows are saved)
         I.spans = sp;
         I.rope_sync();
         // (a window without its rings in the checkpoint: ck_restore makes all of it again from the main rows)

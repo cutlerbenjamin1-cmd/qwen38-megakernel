@@ -619,7 +619,7 @@ struct MKEngine::Impl {
     void dq4_place(const std::vector<int> & ids, std::vector<uint8_t> q); // the copy (empty: made here) on the device, hw's
 
     // MK_DRAFT_SK (default 1): the draft head of one sequence screens the draft vocabulary with a 1-bit sketch of its rows
-    // (sketch.cu, sketch.cuh; 23 MiB) and scores the best 8 rows of each block with lm_head's own, a quarter of the Q4_K
+    // (sketch.cu, sketch.cuh; 11 MiB) and scores the best 8 rows of each block with lm_head's own, an eighth of the Q4_K
     // copy's bytes per draft. Only the drafts can change. The batched launches' draft heads read the Q4_K copy: with the
     // sketch, slots_open makes it (or policy dq4=1). Policy key dsk=0|1 switches it.
     // the loud channel (LayerW::hmix, hffn; MK_LOUD): the residual channel that the file's norms name, -1: none; per layer the split's
@@ -640,7 +640,7 @@ struct MKEngine::Impl {
     static constexpr size_t SK_MAIN_B = (size_t) SK_NT * SK_TILE + SKM_BYTES + (size_t) SK_ROTN * 2;
     static bool sk_fits(long long left, long long margin) { return left - (long long) SK_MAIN_B >= margin; }
     uint8_t * sk_mem = nullptr; // its table, hand-over buffer and rotations: one allocation, outside the pool
-    void sk_main_alloc();
+    bool sk_main_alloc(bool must); // false (not must): no memory for it, nothing changed
     void sk_main_drop(); // (no kernel may be running)
     std::future<SketchHost> sk_bg; // (the load's: the host's part of the tables, beside the uploads)
     const gguf::Tensor * head_src() const;
@@ -934,6 +934,10 @@ struct MKEngine::Impl {
     // MK_EXACT: key tiles per absolute attention segment (pk_attn9 EXA). 4096 positions (long-context prefills, fresh or
     // after a restore, are faster than with 8192 or 16384)
     int ex_segt = 128;
+    // The number of the host's rules for a prompt row's bits: raise it when a change here gives the same prompt other rows (ex_segt,
+    // the pieces of a chunk, the ring's length). Saved conversations of another number are not used (keep_desc); the kernels' own
+    // changes are in the key by the device code's digest
+    static constexpr int ROW_RULES = 1;
     // EXA partials: two buffers that hold nothing while an attention layer's queries run. First xh2 (the ffn_down input),
     // xh (dead after the q / k / v GEMMs until pk_attn_out) and dq (delta-net layers only), one block (pf_init); then y1,
     // whose k / v are dead after pk_attn_prep. A slot with a KV window ring runs its chunk in pieces (pf_run), and the next
@@ -1248,6 +1252,7 @@ struct MKEngine::Impl {
         Ctl ctl{};
         std::vector<Span> spans;
         int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0;
+        int resp0 = 0; // (the rows from there on are decode's: seq_ref lends slots none of them)
         bool all_acc = true;
     };
     Book book_get() const;

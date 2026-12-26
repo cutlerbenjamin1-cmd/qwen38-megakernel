@@ -35,10 +35,10 @@ FOLDER, FILE = re.compile(r"mk-[0-9a-f]{16}"), re.compile(r"[rc]\d{6}\.bin")
 HEAD_MAX, FILE_MAX = 16 << 20, 64 << 20  # bytes of a manifest's JSON, of a manifest
 NEVER = 1 << 62
 
-# The engine variables that can change a prefilled row or a checkpoint, by themselves (MK_KV, MK_KV_WIN and MK_EXACT are in
+# The engine variables that can change a prefilled row or a checkpoint, by themselves (MK_KV, MK_KV_WIN, MK_EXACT and MK_LOUD are in
 # mk_keep_desc as the engine resolved them). Not MK_PF_CAP: a row does not depend on the prefill chunk with exact reuse, and
 # the engine picks the chunk by the memory free at the start. tests/test_keep_conversations.py: every other one is listed there
-KEY_ENV = tuple("MK_ATTN_S8 MK_ATT_I8 MK_EXACT_SEG MK_EXACT_SPLIT MK_KV_EMU_SPEC MK_KV_WIN_ALL MK_LOUD MK_MTP_KVC "
+KEY_ENV = tuple("MK_ATTN_S8 MK_ATT_I8 MK_EXACT_SEG MK_EXACT_SPLIT MK_KV_EMU_SPEC MK_KV_WIN_ALL MK_MTP_KVC "
                 "MK_MTP_Q4 MK_MTP_WIN MK_PFX MK_PF_BN MK_PF_Y1 MK_PREFILL MK_TEST_NAN_AT".split())
 KEY_NAMES = {"code": "build", "engine": "GPU, cache format or exact-reuse setting", "model": "model", "mtp": "MTP file",
              "env": "engine setting"}
