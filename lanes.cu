@@ -438,6 +438,15 @@ size_t MKEngine::Impl::lane_bytes(int lctx) const { // (slots_open's device buff
            (size_t) H_RING * D + D) + sizeof(float2) * (size_t) MAXD * (2 * TOPK_MAX + 1) + lane_ctl_bytes() + 10 * 16;
 }
 
+size_t MKEngine::Impl::slot_reserve() {
+#ifdef _WIN32
+    const bool desktop = true;
+#else
+    const bool desktop = access("/dev/dxg", F_OK) == 0; // (WSL2's GPU device)
+#endif
+    return (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", desktop ? 1024 : 768, 0, 1 << 24) << 20; // (2^24 MiB: past any device)
+}
+
 int MKEngine::Impl::slots_open(int n, int lctx) {
     if (!lanes.empty()) throw std::runtime_error("slots are open already");
     if (sw_on) throw std::runtime_error("slots: a side request is running"); // (side_begin refuses open slots likewise)
@@ -506,7 +515,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     if (head_auto && sk_mem) { // (the slots come first: the main head keeps its table only where the largest of them fit beside it)
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        const size_t need = slots_need(lctx > 0 ? lctx : lmax), slack = (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536, 0, 1 << 24) << 20;
+        const size_t need = slots_need(lctx > 0 ? lctx : lmax), slack = slot_reserve();
         if (need + slack > free_b && (lctx <= 0 || need <= free_b + SK_MAIN_B)) { // (slots that do not fit either way leave it)
             sk_main_drop();
             fprintf(stderr, "[mk] parallel slots: they take the memory of the output layer's sketch (MK_HEAD_SK=1 keeps it)\n");
@@ -515,8 +524,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     if (lctx <= 0) {
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        const size_t reserve = (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536, 0, 1 << 24) << 20; // (2^24 MiB: past any device)
-        const size_t avail = free_b > reserve ? free_b - reserve : 0;
+        const size_t reserve = slot_reserve(), avail = free_b > reserve ? free_b - reserve : 0;
         int lo = 0, hi = lmax;
         while (lo < hi) {
             const int mid = (lo + hi + 1) / 2;
@@ -526,13 +534,13 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         lctx = lo / ATT_BUCKET * ATT_BUCKET;
         if (lctx < 2 * ATT_BUCKET) throw std::runtime_error("parallel slots: not enough free device memory");
     }
-    // the slots' device memory against the device's free memory (+ what the allocation pool holds unused), before any of
-    // it is allocated: past it a driver with the CUDA sysmem fallback (Windows and WSL2, on by default) does not fail but
-    // puts the rest in system memory, charged to Windows commit, and the KV cache is then read over PCIe (4 x 200000
+    // the slots' device memory and the reserve against the device's free memory (+ what the allocation pool holds unused),
+    // before any of it is allocated: past it a driver with the CUDA sysmem fallback (Windows and WSL2, on by default) does
+    // not fail but puts the rest in system memory, charged to Windows commit, and the KV cache is then read over PCIe (4 x 200000
     // positions beside a ctx 8192 engine on a 24 GB GPU: ~26 GB of it, Windows commit down to 0 free).
     // MK_SLOT_SPILL=1: no check (the driver decides).
     if (mkenv::env_int("MK_SLOT_SPILL", 0) == 0) {
-        const size_t need = slots_need(lctx);
+        const size_t need = slots_need(lctx), reserve = slot_reserve();
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
         if (use_pool) {
@@ -544,12 +552,13 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
                 free_b += res - used;
             cudaGetLastError();
         }
-        if (need > free_b) {
-            char msg[384];
+        if (need + reserve > free_b) {
+            char msg[512];
             snprintf(msg, sizeof msg,
-                     "parallel slots: %d x %d positions need %.2f GB of device memory, %.2f GB is free (fewer or shorter slots, or "
-                     "0 positions: the most that fit; MK_SLOT_SPILL=1 lets a driver's system-memory fallback take the rest)",
-                     n, lctx, need / 1e9, free_b / 1e9);
+                     "parallel slots: %d x %d positions need %.2f GB of device memory and %.2f GB kept free beside them "
+                     "(MK_SLOT_RESERVE_MIB), %.2f GB is free (fewer or shorter slots, or 0 positions: the most that fit; "
+                     "MK_SLOT_SPILL=1 lets a driver's system-memory fallback take the rest)",
+                     n, lctx, need / 1e9, reserve / 1e9, free_b / 1e9);
             throw std::runtime_error(msg);
         }
     }
