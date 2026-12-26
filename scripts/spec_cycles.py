@@ -173,6 +173,33 @@ def check(prev, cur, seed, smp):
     return None
 
 
+def play(L, h, tap, seed, smp, tokens):
+    """decodes a reply behind the prefill the caller has done, every cycle checked: (its cycles as (made by, verified in) pairs of
+    Tap.read, what differs [(position, text)], cycles too close to call)"""
+    out = (ctypes.c_int * (MAXD + 1))()
+    prev, got, cycles, wrong, close = tap.read(), 1, [], [], 0
+    while got < tokens:
+        n = L.mk_step(h, out, len(out))
+        if n < 0:
+            raise RuntimeError(L.mk_last_error().decode(errors="replace"))
+        cur = tap.read()
+        try:
+            err = check(prev, cur, seed, smp)
+            if err:
+                wrong.append((prev["n"], err))
+        except Close:
+            close += 1
+        cycles.append((prev, cur))
+        got, prev = got + n, cur
+    return cycles, wrong, close
+
+
+def sampler(temp, top_k, top_p, min_p):
+    """the request's values as the device holds them"""
+    f32 = lambda x: struct.unpack("f", struct.pack("f", x))[0]  # noqa: E731
+    return dict(top_k=top_k, temp=f32(temp), top_p=f32(top_p), min_p=f32(min_p))
+
+
 def main():
     ap = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter, description=__doc__)
     ap.add_argument("lib")
@@ -195,8 +222,7 @@ def main():
     a = ap.parse_args()
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server"))
     import mk_engine
-    f32 = lambda x: struct.unpack("f", struct.pack("f", x))[0]  # noqa: E731 (the device's values)
-    smp = dict(top_k=a.top_k, temp=f32(a.temp), top_p=f32(a.top_p), min_p=f32(a.min_p))
+    smp = sampler(a.temp, a.top_k, a.top_p, a.min_p)
     ids = [int(x) for x in open(a.ids).read().split()] if a.ids else None
     ctx = a.ctx or ((len(ids) if ids else 64) + a.tokens + 1024 + 1023) // 1024 * 1024
     eng = mk_engine.Engine(a.lib, a.model, ctx, a.drafts, a.draft_vocab, -1)
@@ -206,7 +232,7 @@ def main():
     if a.prefix:
         ids = ids[:a.prefix]
     L.mk_set_policy.restype, L.mk_set_policy.argtypes = ctypes.c_int, [ctypes.c_void_p, ctypes.c_char_p]
-    tap, out = Tap(L, h), (ctypes.c_int * (MAXD + 1))()
+    tap = Tap(L, h)
 
     def ok(r):
         if r < 0:
@@ -225,29 +251,22 @@ def main():
     saved = []
     for pol in a.policy or ["blk=0", "blk=1"]:
         ok(L.mk_set_policy(h, pol.encode()))
-        cyc = tok = close = wrong = made = 0
+        cyc = tok = made = near = differ = 0
         for seed in range(a.first_seed, a.first_seed + a.seeds):
             ok(L.mk_set_sampling(h, a.temp, a.top_p, a.top_k, a.min_p, seed))
             if a.presence:
                 ok(L.mk_set_penalty(h, a.presence, 0.0))
             prompt(again=runs > 0)
-            prev, got, runs = tap.read(), 1, runs + 1
-            while got < a.tokens:
-                n = ok(L.mk_step(h, out, len(out)))
-                cur = tap.read()
-                try:
-                    err = check(prev, cur, seed, smp)
-                except Close:
-                    err, close = None, close + 1
-                if err:
-                    wrong += 1
-                    if wrong <= 5:
-                        print(f"  DIFFERS policy {pol!r} seed {seed} position {prev['n']}: {err}", flush=True)
-                if a.save:
-                    saved.append((pol, seed, prev, cur))
-                cyc, tok, got, made, prev = cyc + 1, tok + n, got + n, made + prev["nd"], cur
-        bad += wrong
-        print(f"{'FAIL' if wrong else 'PASS'} policy {pol!r}: {cyc} cycles, {wrong} differ, {close} too close to call; "
+            runs += 1
+            cycles, wrong, close = play(L, h, tap, seed, smp, a.tokens)
+            for at, err in wrong[:max(0, 5 - differ)]:
+                print(f"  DIFFERS policy {pol!r} seed {seed} position {at}: {err}", flush=True)
+            if a.save:
+                saved += [(pol, seed, u, c) for u, c in cycles]
+            cyc, near, differ = cyc + len(cycles), near + close, differ + len(wrong)
+            tok, made = tok + sum(c["acc"] + 1 for _, c in cycles), made + sum(u["nd"] for u, _ in cycles)
+        bad += differ
+        print(f"{'FAIL' if differ else 'PASS'} policy {pol!r}: {cyc} cycles, {differ} differ, {near} too close to call; "
               f"{tok / max(cyc, 1):.3f} tokens and {made / max(cyc, 1):.2f} drafts per cycle", flush=True)
     if a.save:
         save(a.save, saved, len(ids))

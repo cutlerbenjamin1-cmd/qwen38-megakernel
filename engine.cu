@@ -514,7 +514,7 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
     L.reuse = L.blk && pol.reuse;
     if (L.blk && pol.g7) {
         for (int k = 0; k < MAXD - 1; k++) L.gate_drop[k] = L.gate_stop[k] = 0.f;
-        L.gate_stop[3] = pol.bstop;
+        L.gate_stop[3] = pol.bstop >= 0.f ? pol.bstop : Policy::bstop_at(hctl.n);
 #if MK_MAXD > 8
         for (int k = MAXT - 1; k < MAXD - 1; k++) L.gate_stop[k] = pol.dstop;
 #endif

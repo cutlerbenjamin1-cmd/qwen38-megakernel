@@ -517,8 +517,8 @@ struct Launch {
         float temp, top_p, min_p;
         unsigned long long seed;
     } ln[NSEQ];
-    // sampled drafts of a solo launch: 1: the verify rows judge them as one block (sample_block), and the random numbers of
-    // the drafts and of that test carry the launch's start position (launch_salt); 0: the per-token rule, numbers by position
+    // the sampled drafts a solo launch makes: 1: the next launch judges them as one block (sample_block), and the random numbers
+    // of the drafts and of that test carry its start position (launch_salt); 0: the per-token rule, numbers by position
     int blk;
     // with blk: a draft step whose context ends like that of a row behind the last rejection mixes this row's distribution
     // into its own (draft_reuse)

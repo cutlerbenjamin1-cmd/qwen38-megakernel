@@ -33,7 +33,7 @@ CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
          "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
-         "draft_list",
+         "draft_list", "block_rule",
          "rows_q8", "rows_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
@@ -1912,6 +1912,59 @@ def case_draft_list(L):
     ok &= check(L.mk_set_policy(h, b"feed=0") == 0, "feed=0", L)
     got0, listed0 = sampled(P)
     ok &= check(not set(listed0) - set(want) - set(got0), "feed=0: no word but the text's and the reply's", L)
+    L.mk_free(h)
+    return ok
+
+
+def case_block_rule(L):
+    """The two verify rules of sampled drafts: every cycle's drafts, accepted count and next token are what a second copy of
+    the rules (spec_cycles.py) gets from the lists the device drew from. Block verification accepts more of the same chains; a
+    policy switched inside a reply and a greedy request change nothing of that."""
+    import spec_cycles as sc
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+    L.mk_reset.argtypes = [vp]
+    h = new(L)
+    if not check(bool(h), "the engine starts", L):
+        return False
+    tap, prompt = sc.Tap(L, h), ids(L, h)
+    ok, greedy = True, []
+
+    def begin(policy, seed, smp=(1.0, 0.95, 20, 0.0), presence=0.0):
+        L.mk_reset(h)
+        assert L.mk_set_policy(h, policy) == 0 and L.mk_set_sampling(h, *smp, seed) == 0, err(L)
+        assert L.mk_set_penalty(h, presence, 0.0) == 0 and L.mk_prefill(h, *prompt) >= 0, err(L)
+
+    for policy, smp, presence in ((b"", (1.0, 0.95, 20, 0.0), 0.0), (b"blk=1", (1.0, 0.95, 20, 0.0), 0.0),
+                                  (b"blk=1", (0.7, 1.0, 0, 0.05), 0.6), (b"blk=1,reuse=1", (1.0, 0.95, 20, 0.0), 0.0)):
+        cycles, wrong, near = [], [], 0
+        for seed in range(1, 5):
+            begin(policy, seed, smp, presence)
+            c, w, k = sc.play(L, h, tap, seed, sc.sampler(smp[0], smp[2], smp[1], smp[3]), 200)
+            cycles, wrong, near = cycles + c, wrong + w, near + k
+        block = sum(u["drawn"] == 2 for u, _ in cycles)
+        ok &= check(not wrong and near <= 5 and block == (len(cycles) if policy else 0),
+                    f"policy {policy.decode() or 'default'!r}, temperature {smp[0]}: {len(cycles)} cycles, {len(wrong)} differ, {near} too "
+                    f"close to call, {sum(c['acc'] for _, c in cycles)} of {sum(u['nd'] for u, _ in cycles)} drafts accepted")
+        for w in wrong[:3]:
+            note(f"position {w[0]}: {w[1]}")
+    begin(b"blk=1", 9)
+    wrong, drawn = [], set()
+    for i in range(24):
+        c, w, _ = sc.play(L, h, tap, 9, sc.sampler(1.0, 20, 0.95, 0.0), 2)
+        wrong += w
+        drawn |= {(u["drawn"], v["T"] > 1) for u, v in c}
+        assert L.mk_set_policy(h, (b"blk=0", b"blk=1,reuse=1")[i % 2]) == 0, err(L)
+    ok &= check(not wrong and {(1, True), (2, True)} <= drawn, "the rule switched after every cycle: each launch verifies by the rule its drafts were drawn for")
+    for policy in (b"", b"blk=1,reuse=1"):
+        begin(policy, 1, (0.0, 1.0, 0, 0.0))
+        out, got = (ctypes.c_int * 16)(), []
+        while len(got) < 200:
+            k = L.mk_step(h, out, 16)
+            assert k > 0, err(L)
+            got += [(k, *out[:k])]
+        greedy.append(got)
+    ok &= check(greedy[0] == greedy[1], "a greedy request: the same ids in the same cycles")
     L.mk_free(h)
     return ok
 

@@ -5534,7 +5534,7 @@ __device__ __noinline__ int draft_sample_ol(int top_k, float temp, float top_p, 
 // draft k + 1, at least its last token and up to 3 tokens: a row for the same position or the one before or after (the old
 // draft had one token less or more); w: its weight by that length and the draft head's confidence (fitted on logged
 // replies). a: accepted drafts, T: the launch's rows, t: the new tokens [MAXD], then the launch's own
-constexpr unsigned long long REUSE_W = 0x999678047ull; // (tenths, 4 bits each from the lowest: length 1 at confidence < .5, < .85, more; 2; 3)
+constexpr unsigned long long REUSE_W = 0x9aaa19aa068aull; // (tenths, 4 bits each from the lowest: length 1 at confidence < .35, < .65, < .9, more; 2; 3)
 __device__ __forceinline__ int draft_reuse_row(int k, int a, int T, const volatile int * t, float conf, float & w) {
     int best = -1, len = 0;
     for (int s = 0; s < 3; s++) {
@@ -5548,7 +5548,7 @@ __device__ __forceinline__ int draft_reuse_row(int k, int a, int T, const volati
             best = j;
         }
     }
-    w = best < 0 ? 0.f : (float) ((REUSE_W >> (4 * ((len - 1) * 3 + (conf >= .5f) + (conf >= .85f)))) & 15) * .1f;
+    w = best < 0 ? 0.f : (float) ((REUSE_W >> (4 * ((len - 1) * 4 + (conf >= .35f) + (conf >= .65f) + (conf >= .9f)))) & 15) * .1f;
     return best;
 }
 // the draft drawn from the mix, as draft_sample from q'; -1: one of the two has no finite best logit, nothing is written.
@@ -5750,8 +5750,8 @@ __device__ __forceinline__ void sample_block(const Launch & P, int T, int tl, in
 
 // sample_targets / sample_block out of line, the launch's sampling fields as values: the p / r arrays (dynamically indexed,
 // 256 B of local memory) get a frame of their own beside the main pass's call chain, and a caller's Launch copy (a lane's)
-// none. blk: Launch::blk; drafts made without the salt (a policy switched inside a reply) keep the per-token rule
-__device__ __noinline__ void sample_targets_ol(int mode, int blk, int top_k, float temp, float top_p, float min_p,
+// none. Drafts are verified by the rule they were drawn for (Ctl::dsmp), also when the policy changes in between
+__device__ __noinline__ void sample_targets_ol(int mode, int top_k, float temp, float top_p, float min_p,
                                                unsigned long long seed, int T, int tl, int * tg, const float2 * cand,
                                                const float2 * dq) {
     Launch S{}; // (the fields the two rules and cand_probs read)
@@ -5762,7 +5762,7 @@ __device__ __noinline__ void sample_targets_ol(int mode, int blk, int top_k, flo
     S.min_p = min_p;
     S.seed = seed;
     float p[TOPK_MAX];
-    if (blk && mode == MODE_DECODE && T > 1 && cB.ctl->dsmp == 2) sample_block(S, T, tl, tg, cand, dq, p);
+    if (mode == MODE_DECODE && T > 1 && cB.ctl->dsmp == 2) sample_block(S, T, tl, tg, cand, dq, p);
     else sample_targets(S, T, tl, tg, cand, dq, p);
 }
 
@@ -5963,7 +5963,7 @@ __device__ __forceinline__ void main_lm_lp(const Launch & P, uint8_t * sm, unsig
         int tg[MAXT];
         for (int i = 0; i < tl; i++) tg[i] = s_tok[i];
         if (sampling) // lm_head left the candidates at SM_CAND and the drafts' q' at SM_DQ
-            sample_targets_ol(mode, P.blk, P.top_k, mlp_f(MLP_TEMP), P.top_p, P.min_p, P.seed, Tr, tl, tg,
+            sample_targets_ol(mode, P.top_k, mlp_f(MLP_TEMP), P.top_p, P.min_p, P.seed, Tr, tl, tg,
                               reinterpret_cast<const float2 *>(sm + SM_CAND), reinterpret_cast<const float2 *>(sm + SM_DQ));
 #if MK_PROFILE
         sub_stamp(2);
@@ -6114,7 +6114,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         int tg[MAXT];
         for (int i = 0; i < tl; i++) tg[i] = s_tok[i];
         if (sampling) // lm_head left the candidates at SM_CAND and the drafts' q' at SM_DQ
-            sample_targets_ol(P.mode, P.blk, P.top_k, P.temp, P.top_p, P.min_p, P.seed, Tr, tl, tg,
+            sample_targets_ol(P.mode, P.top_k, P.temp, P.top_p, P.min_p, P.seed, Tr, tl, tg,
                               reinterpret_cast<const float2 *>(sm + SM_CAND), reinterpret_cast<const float2 *>(sm + SM_DQ));
 #if MK_PROFILE
         sub_stamp(2);
@@ -6895,7 +6895,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
                 s_view = view_main(P.ln[i].lane);
                 int tg[MAXT];
                 if (Q.temp > 0.f)
-                    sample_targets_ol(Q.mode, 0, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
+                    sample_targets_ol(Q.mode, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
                 else if (smp)
                     for (int t = 0; t < T; t++) tg[t] = cand_argmax(cand + (r0 + t) * TOPK_MAX);
                 else
@@ -6918,7 +6918,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             s_view = view_main(P.ln[i].lane);
             int tg[MAXT];
             if (Q.temp > 0.f)
-                sample_targets_ol(Q.mode, 0, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
+                sample_targets_ol(Q.mode, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
             else if (smp)
                 for (int t = 0; t < T; t++) tg[t] = cand_argmax(cand + (r0 + t) * TOPK_MAX);
             else
@@ -7005,7 +7005,7 @@ __device__ __noinline__ void main_forward_d(const Launch & P, unsigned & epoch) 
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const int Tr = P.T;
         int tg[MAXD];
-        if (smp) sample_targets_ol(P.mode, P.blk, P.top_k, P.temp, P.top_p, P.min_p, P.seed, Tr, Tr, tg, cB.cand, cB.dq);
+        if (smp) sample_targets_ol(P.mode, P.top_k, P.temp, P.top_p, P.min_p, P.seed, Tr, Tr, tg, cB.cand, cB.dq);
         else
             for (int t = 0; t < Tr; t++) tg[t] = __float_as_int(cB.cand[t * TOPK_MAX].y);
         for (int t = 0; t < Tr; t++) cB.ctl->tgt[t] = tg[t];

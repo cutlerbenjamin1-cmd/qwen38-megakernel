@@ -72,7 +72,7 @@ EXPORT int mkt_rule(int blk, int top_k, float temp, float top_p, float min_p, un
     cB.err[0] = 0;
     C.n = n, C.dsmp = 1 + blk;
     for (int i = 0; i < T; i++) C.tok[i] = tok[i], tg[i] = -7;
-    sample_targets_ol(MODE_DECODE, blk, top_k, temp, top_p, min_p, seed, T, T, tg, cand, dq);
+    sample_targets_ol(MODE_DECODE, top_k, temp, top_p, min_p, seed, T, T, tg, cand, dq);
     return cB.err[0];
 }
 // `replies` replies of 3 tokens and more after the prompt (0, 1), K drafts a launch. pt / qt: target and drafter [a][b][x]
@@ -131,7 +131,7 @@ EXPORT long long mkt_run(const double * pt, const double * qt, long long replies
                 if (i + 1 < T) a = b, b = C.tok[i + 1];
             }
             int tg[MAXD];
-            sample_targets_ol(MODE_DECODE, C.dsmp == 2, 0, 1.f, 1.f, 0.f, seed, T, T, tg, CAND, DQ);
+            sample_targets_ol(MODE_DECODE, 0, 1.f, 1.f, 0.f, seed, T, T, tg, CAND, DQ);
             acc = 0;
             while (acc < T - 1 && tg[acc] == C.tok[acc + 1]) acc++;
             for (int i = 0; i <= acc; i++) seq[len++] = tg[i];
@@ -222,7 +222,7 @@ def z_of(cnt, probs, replies):
 
 REPLIES = 400000
 # (drafts, gate, chain2, edge, reuse)
-SHAPES = ((4, 0.0, 0, 0, 0), (7, 0.4, 0, 0, 0), (7, 0.25, 1, 0, 0), (5, 0.0, 0, 4, 0), (4, 0.0, 0, 0, 1), (7, 0.35, 0, 5, 1))
+SHAPES = ((4, 0.0, 0, 0, 0), (7, 0.4, 0, 0, 0), (7, 0.25, 1, 0, 0), (5, 0.0, 0, 4, 0), (4, 0.0, 0, 0, 1), (7, 0.4, 0, 5, 1))
 
 
 class SpecBlock(unittest.TestCase):
