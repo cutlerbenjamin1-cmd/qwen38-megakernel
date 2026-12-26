@@ -20,14 +20,27 @@
 
 namespace {
 __constant__ ModelW cW;
+#if MK_SOLO_TU || MK_DEV
+// one buffer set, at constant addresses: a field is an operand of the instruction that uses it
+#define MK_ONE_VIEW 1
+__constant__ Bufs cBs[1];
+#else
+#define MK_ONE_VIEW 0
 __constant__ Bufs cBs[NVIEW];
 __constant__ int cView;
+#endif
 #if MK_L2_TUNE
 __constant__ L2Tune cL2; // (its own symbol: cB's fields are an LDS of s_view plus an indexed LDC)
 #define MK_ATT_PF_CTX cL2.attn_ctx
 #else
 #define MK_ATT_PF_CTX (2 * ATT_BUCKET)
 #endif
+#if MK_ONE_VIEW
+#define cB cBs[0]
+#define MK_VIEW_INIT() \
+    do {               \
+    } while (0)
+#else
 __shared__ int s_view;
 #define cB cBs[s_view]
 #define MK_VIEW_INIT()                          \
@@ -35,6 +48,7 @@ __shared__ int s_view;
         if (threadIdx.x == 0) s_view = cView;   \
         __syncthreads();                        \
     } while (0)
+#endif
 
 // the rows of a batched launch's lanes (Launch::ln without the sampling): row t belongs to lane i when
 // r0[i] <= t < r0[i] + T[i]; rows past the lanes (padding of the pass) belong to none
@@ -1078,7 +1092,8 @@ __device__ __noinline__ void gemv_pairs(const Mat m, int lo, int hi, Out out) {
 // types raises it, 816 -> 1232 B.)
 template <int T, int IT, class Out>
 __device__ __forceinline__ void gemv_pairs_any(const Mat & m, int lo, int hi, Out out) {
-    switch (m.type) {
+    if constexpr (MK_DEV) gemv_pairs<T, IT, T_Q4K>(m, lo, hi, out); // (mk_dev_types: DEV_MTP)
+    else switch (m.type) {
         case T_Q4K: gemv_pairs<T, IT, T_Q4K>(m, lo, hi, out); break;
         case T_Q3K: gemv_pairs<T, IT, T_Q3K>(m, lo, hi, out); break;
         case T_IQ3S: gemv_pairs<T, IT, T_IQ3S>(m, lo, hi, out); break;
@@ -1223,7 +1238,7 @@ __device__ __noinline__ void embed_prologue(RowTab rt = RowTab{}) {
             }
             const int j = EMB_UB * s + warp, e = 32 * j + lane;
             float v;
-            if (cW.embd_t == T_Q4K) {
+            if (MK_DEV || cW.embd_t == T_Q4K) {
                 stage_embd_part(tok, 2 * s * 144, 2 * 144, smem);
                 v = dequant_q4k(smem, e - 512 * s);
             } else {
@@ -1249,7 +1264,7 @@ __device__ __noinline__ void embed_prologue(RowTab rt = RowTab{}) {
     const float * w0 = cW.L[0].attn_norm;
     const int j = EMB_UB * s + warp, e = 32 * j + lane;
     float v;
-    if (cW.embd_t == T_Q4K) {
+    if (MK_DEV || cW.embd_t == T_Q4K) {
         // units 16 s .. 16 s + 15 = elements [512 s, 512 s + 512) = Q4_K super-blocks 2 s, 2 s + 1 (288 bytes)
         stage_embd_part(tok, 2 * s * 144, 2 * 144, smem);
         v = dequant_q4k(smem, e - 512 * s);
@@ -1370,7 +1385,8 @@ __device__ __noinline__ void resid32(const Mat W, const QBuf in, float * x, bool
 
 template <int T, int IT>
 __device__ __forceinline__ void resid_any(const Mat & W, const QBuf & in, float * x, bool add, const float * wnext, uint8_t * sm) {
-    switch (W.type) {
+    if constexpr (MK_DEV) resid32<T, IT, T_Q4K>(W, in, x, add, wnext, sm);
+    else switch (W.type) {
         case T_Q4K: resid32<T, IT, T_Q4K>(W, in, x, add, wnext, sm); break;
         case T_Q3K: resid32<T, IT, T_Q3K>(W, in, x, add, wnext, sm); break;
         case T_IQ3S: resid32<T, IT, T_IQ3S>(W, in, x, add, wnext, sm); break;
@@ -1489,7 +1505,8 @@ __device__ __noinline__ void ffn_gu_any(const LayerW & W, uint8_t * /*sm*/) {
 
 template <int T>
 __device__ __forceinline__ void ffn_gu(const LayerW & W, uint8_t * sm) {
-    if (W.fg.type == T_Q4K && W.fu.type == T_Q4K) ffn_gu_q4k<T>(W, sm);
+    if constexpr (MK_DEV) ffn_gu_q4k<T>(W, sm);
+    else if (W.fg.type == T_Q4K && W.fu.type == T_Q4K) ffn_gu_q4k<T>(W, sm);
     else ffn_gu_any<T>(W, sm);
 }
 
@@ -2364,6 +2381,7 @@ __device__ __noinline__ void kv_store_emu(int8_t * q, __half * sc, const float (
 // Recent-window emulation ("win=N"): rows are stored as plain q8 and demoted to their slot's mode once they are older
 // than N positions. Re-quantises rows of positions p0 .. p1 - 1 of every emulated K / V slot (one warp per row; q8
 // in, kv_store_emu with the force bit out; sink rows are re-stored as q8, which is idempotent).
+#if !MK_SOLO_TU
 __global__ void __launch_bounds__(256) k_kv_demote(int p0, int p1) { MK_VIEW_INIT();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int n = p1 - p0;
@@ -2384,6 +2402,7 @@ __global__ void __launch_bounds__(256) k_kv_demote(int p0, int p1) { MK_VIEW_INI
         kv_store_emu(q, sc, v, mode | 1024, p);
     }
 }
+#endif
 #endif
 
 // fp16 store of one KV row (same lane layout)
@@ -2547,6 +2566,7 @@ __device__ __forceinline__ void kv_tile_to_f16(const uint8_t * src, __half * dK,
 // MK_KV_WIN after a checkpoint restore to position p1: the ring rows of positions p0 .. p1 - 1 may have been overwritten by
 // the abandoned continuation, so they are refilled from the main buffer (its low-bit values, re-stored as q8: the window
 // is at the main format's precision until those rows age out). One warp per row.
+#if !MK_SOLO_TU
 __global__ void __launch_bounds__(256) k_ring_refill(int p0, int p1) { MK_VIEW_INIT();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int n = p1 - p0;
@@ -2578,6 +2598,7 @@ __global__ void __launch_bounds__(256) k_ring_refill(int p0, int p1) { MK_VIEW_I
         kv_store_q8(cB.kvrp[w][slot] + rr * HD, cB.kvrs[w][slot] + rr * (HD / 32), v);
     }
 }
+#endif
 
 // async copy of q8 / q4..q7 K/V rows r < np of one tile (Kq / Ks, Vq / Vs: the tile's first row, kv_src) into the staging
 // layout (rows >= np: zero scales). Chunk order: the value chunks of K then V, then the rows' scale chunks (aq_issue's)
@@ -4877,7 +4898,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
     if constexpr (H16 && TOPK) scr = cB.lmscr + (size_t) gwarp() * 32 + lane;
     float lm_m = -INFINITY, lm_s = 0.f; // LSE: running max / sum of exp (warp-uniform)
     const Mat head = draft ? cW.head_d : cW.head;
-    const bool q8 = cW.head.type == T_Q8_0; // (head_d: a row subset of head, the same type)
+    const bool q8 = !MK_DEV && cW.head.type == T_Q8_0; // (head_d: a row subset of head, the same type)
     // MK_DRAFT_Q4 (draft head only: its calls are the LSE ones): rows [0, nq4) from the Q4_K copy cW.dq4
     int nq4 = 0;
     if constexpr (LSE) nq4 = draft ? cW.dq4_n : 0;
@@ -5683,7 +5704,9 @@ __device__ __forceinline__ void ml_begin(int n_commit) {
         s_mlb[0] = vc->n;
         s_mlb[1] = vc->dn_c;
         s_mlb[2] = n_commit;
+#if !MK_ONE_VIEW
         s_mlb[3] = s_view;
+#endif
     }
     s_mlw[threadIdx.x >> 5][0] = 0;
     s_mlw[threadIdx.x >> 5][1] = 0;
@@ -5806,7 +5829,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         // T >= 6: always the wv phase functions (their dp4a part runs the hybrid types, the only ones not in
         // the wv layout there), and every main-layer ffn_down is in the wv layout (the loader checks it).
         // (W = ml_W() is bound anew after every call: nothing of the layer is held across one.)
-        constexpr bool WIDE = T > 5;
+        constexpr bool WIDE = T > 5 || MK_DEV; // (mk_dev_types: no layer has a phase wholly outside the wv layout)
         if (ml_W().attn) {
             {
                 const LayerW & W = ml_W();
@@ -5825,7 +5848,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
             {
                 const LayerW & W = ml_W();
                 if (W.o.fm) resid_out_wv<T>(W.o, W.post_norm);
-                else resid_dp<T, 6>(W.o, cB.qo, cB.x, true, W.post_norm, sm);
+                else if constexpr (!MK_DEV) resid_dp<T, 6>(W.o, cB.qo, cB.x, true, W.post_norm, sm);
             }
             gsync_dry(PH_RESID_O, 16, [&] { dry_ffn_top<T>(); });
         } else {
@@ -5844,7 +5867,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
             {
                 const LayerW & W = ml_W();
                 if (W.sout.fm) resid_out_wv<T>(W.sout, W.post_norm);
-                else resid_dp<T, 6>(W.sout, cB.qo, cB.x, true, W.post_norm, sm);
+                else if constexpr (!MK_DEV) resid_dp<T, 6>(W.sout, cB.qo, cB.x, true, W.post_norm, sm);
             }
             gsync_dry(PH_RESID_SOUT, 16, [&] { dry_ffn_top<T>(); });
             ml_next_dl();
@@ -6052,7 +6075,7 @@ __device__ __forceinline__ void mtp_pf_head() {
 // the next draft's token_embd row (its M0's PCIe read of the mapped table; Q4_K rows), one line per lane of a warp
 __device__ __forceinline__ void mtp_pf_embd(int tok) {
     const int lane = threadIdx.x & 31;
-    if (cW.embd_t == T_Q4K && 128 * lane < EMBD_RB) pf_l2s(cW.embd + (size_t) tok * EMBD_RB + 128 * lane);
+    if ((MK_DEV || cW.embd_t == T_Q4K) && 128 * lane < EMBD_RB) pf_l2s(cW.embd + (size_t) tok * EMBD_RB + 128 * lane);
 }
 
 // M0 of the MTP block for row r, block s of its MTP_M0_NB: concat(enorm(embed(tok)), hnorm(h)) -> qe row r (mtp_pass,
@@ -6070,7 +6093,7 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
     float * se = reinterpret_cast<float *>(sm);
     float * sh = se + D;
     float * red = sh + D;
-    const bool eq4 = cW.embd_t == T_Q4K; // (Q6_K / Q8_0 tables: embed_row_other leaves the row's values in se)
+    const bool eq4 = MK_DEV || cW.embd_t == T_Q4K; // (Q6_K / Q8_0 tables: embed_row_other leaves the row's values in se)
     uint8_t * const erow = reinterpret_cast<uint8_t *>(red + 32);
     float hp[D / NT];
 #pragma unroll
@@ -6475,6 +6498,7 @@ __device__ __noinline__ void mtp_tail(const Launch & PL, int li, unsigned & epoc
     }
 }
 
+#if !MK_ONE_VIEW
 // ---- batched launches (MKEngine::slots_step): the rows of several lanes in one pass ----
 // The weight phases run once over all rows (view 0's row buffers). The per-sequence phases run per lane in its main view
 // (its rows from row 0): attention, its combine and the delta-net core as the lanes' items back to back (no grid barrier
@@ -6702,6 +6726,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
     gsync(epoch, PH_LMHEAD);
     }
 }
+#endif // !MK_ONE_VIEW
 
 #if MK_MAXD > 8
 // deep decode pass, T = MAXT + 1 .. MAXD as one MAXD-row pass (padding rows as main_forward's wide pass; bit-identical rows)
@@ -6785,6 +6810,7 @@ __device__ __noinline__ void main_forward_d(const Launch & P, unsigned & epoch) 
 }
 #endif
 
+#if !MK_ONE_VIEW
 template <int T>
 __device__ void bench_phase(int which, int layer, uint8_t * /*sm*/, unsigned & epoch) {
     uint8_t * const sm = smem;
@@ -7096,6 +7122,7 @@ __device__ __noinline__ void mtp_batch(const Launch & P, unsigned & epoch) {
     }
 }
 #endif
+#endif // !MK_ONE_VIEW
 
 // Egress: block 0 copies the launch's Ctl to a mapped host mirror after the launch's last grid barrier (step() reads the
 // mirror instead of a device-to-host copy), the barrier counts run on across launches (each launch starts from the counts
@@ -7117,6 +7144,7 @@ __device__ __forceinline__ void mk_egress() {
     }
 }
 
+#if !MK_ONE_VIEW
 // a batched launch: the main pass, each lane's MTP passes (its full view: rows from 0), then mk_egress per lane
 __device__ __noinline__ void run_batch(const Launch & P, unsigned & epoch) {
     switch (P.T) {
@@ -7152,12 +7180,15 @@ __device__ __noinline__ void run_batch(const Launch & P, unsigned & epoch) {
         }
     }
 }
+#endif
 
 // P is __grid_constant__: the out-of-line callees take it by reference, and a plain parameter whose address is taken is
 // copied to local memory (320 B of the stack frame, which the driver reserves for every thread slot of the GPU)
 __global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch P) {
+#if !MK_ONE_VIEW
     if (threadIdx.x == 0) s_view = P.view; // (MK_VIEW_INIT's, from the launch: a slot's lone step sets no cView)
     __syncthreads();
+#endif
     uint8_t * const sm = smem;
     unsigned epoch = 0; // (unused: the barrier count is s_bar_k)
     if (threadIdx.x == 0) { // (0 after the host's memset: the first launch, bench launches)
@@ -7165,6 +7196,7 @@ __global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch
         s_c1b = __ldcg(cB.bar + C1_BASE);
         s_bar_k = 0;
     }
+#if !MK_ONE_VIEW
     if (P.mode == MODE_BENCH) {
         if (P.last == 3) { // gsync bench: P.ndraft barriers of form P.score
             switch (P.score) {
@@ -7181,12 +7213,15 @@ __global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch
         }
         return;
     }
+#endif
     if (cB.prof && blockIdx.x == 0 && threadIdx.x == 0) cB.prof[0] = gtimer() << 8;
     if (threadIdx.x == 0) s_c1n = 0; // (C1 split edges passed: c1_wait's target)
+#if !MK_ONE_VIEW
     if (P.nl > 0) {
         run_batch(P, epoch);
         return;
     }
+#endif
     switch (P.T) {
         case 1: run_main<1>(P, sm, epoch); break;
         case 2: run_main<2>(P, sm, epoch); break;
@@ -7212,6 +7247,7 @@ __global__ void __launch_bounds__(NT, 1) mk_cycle(const __grid_constant__ Launch
     mk_egress();
 }
 
+#if !MK_SOLO_TU
 #include "prefill.cuh"
 
 // MK_FAULT (tests of the error path only, see Impl::fault_*): a kernel that traps, i.e. a sticky error
@@ -7278,13 +7314,18 @@ __global__ void kw_warm(const unsigned * stop, unsigned long long ns, int spin) 
 }
 
 #include "wv_dev.cuh"
+#endif // !MK_SOLO_TU
 
 } // namespace
 
 // mk_launch.h's definitions (the kernels and symbols above are in the anonymous namespace: the host TU reaches them here)
+#if MK_SOLO_TU
+namespace mks {
+#else
 namespace mkl {
+#endif
 
-unsigned long long abi_sig() { return mk_abi_sig(); }
+unsigned long long abi_sig() { return mk_abi_sig(MK_SOLO_TU); }
 extern const void * const k_mk_cycle = (const void *) ::mk_cycle;
 
 cudaError_t set_cW(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cW, src, count, offset); }
@@ -7296,7 +7337,6 @@ cudaError_t set_cBs(const void * src, size_t count, size_t offset) { return cuda
 cudaError_t set_cBs_async(const void * src, size_t count, size_t offset, cudaMemcpyKind kind, cudaStream_t st) {
     return cudaMemcpyToSymbolAsync(::cBs, src, count, offset, kind, st);
 }
-cudaError_t set_cView(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cView, src, count, offset); }
 #if MK_L2_TUNE
 cudaError_t set_cL2(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cL2, src, count, offset); }
 #endif
@@ -7335,10 +7375,16 @@ cudaError_t wv_deal_init(int nsm) {
     if (mk_verbose()) fprintf(stderr, "[mk] wv phase-top dealing table, %d blocks (checked)\n", nsm);
     return cudaSuccess;
 }
-cudaError_t set_cP(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cP, src, count, offset); }
 cudaError_t set_g_iq3s_grid(const void * src, size_t count, size_t offset) {
     return cudaMemcpyToSymbol(::g_iq3s_grid, src, count, offset);
 }
+#if !MK_SOLO_TU
+#if MK_DEV
+cudaError_t set_cView(const void *, size_t, size_t) { return cudaErrorNotSupported; }
+#else
+cudaError_t set_cView(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cView, src, count, offset); }
+#endif
+cudaError_t set_cP(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cP, src, count, offset); }
 #if MK_PF_INFCHK
 cudaError_t set_chk_layer_async(const void * src, size_t count, size_t offset, cudaMemcpyKind kind, cudaStream_t st) {
     return cudaMemcpyToSymbolAsync(::pf::chk_layer, src, count, offset, kind, st);
@@ -7540,5 +7586,6 @@ MKL_MMH(pf::TQ4K, true, 1) MKL_MMH(pf::TQ5K, true, 1) MKL_MMH(pf::TIQ4, true, 1)
     template void pf_mmh_mix_attr<TG, LG, TU, LU>();
 MK_GLU_MIX_PAIRS(MKL_MIX)
 #undef MKL_MIX
+#endif // !MK_SOLO_TU
 
-} // namespace mkl
+} // namespace mkl, mks

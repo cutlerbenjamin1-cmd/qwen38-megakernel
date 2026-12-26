@@ -535,6 +535,9 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
 - `qwen38_mk.h` - the `MKEngine` API
 - `qwen38_mk.cu` - the device code (the megakernel, its phases and the other kernels) and, at its end, the launchers
   and symbol copies the host side calls through `mk_launch.h`
+- `qwen38_solo.cu` - `qwen38_mk.cu` compiled a second time as the decode kernel for launches of one sequence: without the
+  parallel slots' passes, and with its buffers at fixed constant addresses where the other finds them through its launch's
+  view index. The engine picks the module per launch (`MK_SOLO=0`: always the first)
 - `mk_shared.cuh` - the structs, constants and build settings both sides use; the engine refuses a device object built
   with other settings, or for other GPU architectures, than its host files
 - `engine_impl.h` - `MKEngine::Impl`, the engine's host-side state and methods, defined in `engine.cu` (launches,

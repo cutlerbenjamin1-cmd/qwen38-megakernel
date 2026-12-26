@@ -805,6 +805,15 @@ __device__ __forceinline__ WvAcc<WvCfg<T, X16>::NG> wv_tile_any(const Mat & m, i
     const int ldu = xs.ld / 16;
     if constexpr (!X16) // FM Q6_K in the q32 phases (m16n8k16 form; the phase's fill was q6)
         if (m.type == T_Q6K) return wv_tile<T_Q6K, T, false>(m, tile, sb0, nsb, ldu);
+    if constexpr (X16 && MK_DEV) { // (mk_dev_types: DEV_FD)
+        switch (m.type) {
+            case T_Q6K: return wv_tile<T_Q6K, T, X16>(m, tile, sb0, nsb, ldu);
+            case T_Q4K: return wv_tile<T_Q4K, T, X16>(m, tile, sb0, nsb, ldu);
+            case T_Q5K: return wv_tile<T_Q5K, T, X16>(m, tile, sb0, nsb, ldu);
+            case T_IQ4NL: return wv_tile<T_IQ4NL, T, X16>(m, tile, sb0, nsb, ldu);
+            default: return wv_tile<T_IQ4X, T, X16>(m, tile, sb0, nsb, ldu);
+        }
+    } else {
     if constexpr (X16) { // ffn_down: the offset types too
         switch (m.type) {
             case T_Q6K: return wv_tile<T_Q6K, T, X16>(m, tile, sb0, nsb, ldu);
@@ -819,6 +828,7 @@ __device__ __forceinline__ WvAcc<WvCfg<T, X16>::NG> wv_tile_any(const Mat & m, i
         case T_IQ4NL: return wv_tile<T_IQ4NL, T, X16>(m, tile, sb0, nsb, ldu);
         case T_Q8_0: return wv_tile<T_Q8_0, T, X16>(m, tile, sb0, nsb, ldu);
         default: return wv_tile<T_IQ4X, T, X16>(m, tile, sb0, nsb, ldu);
+    }
     }
 }
 
@@ -870,14 +880,15 @@ __device__ __forceinline__ void wv_pf_unit(const Mat & m, int tile, int sb, int 
 // (every main-layer Q6_K is FM: the loader places it and refuses anything else outside the wv layout)
 template <int T, int IT, class Out>
 __device__ __forceinline__ void gemv_pairs_dp(const Mat & m, int lo, int hi, Out out) {
-    switch (m.type) {
+    if constexpr (!MK_DEV) switch (m.type) { // (mk_dev_types: DEV_DP none, DEV_DP_GU Q3_K)
         case T_Q3K: gemv_pairs<T, IT, T_Q3K, 2>(m, lo, hi, out); break;
         default: gemv_pairs<T, IT, T_IQ3S, 2>(m, lo, hi, out); break;
     }
 }
 template <int T>
 __device__ __forceinline__ LaneT<T> rows16_dp(const Mat & m, int j) {
-    switch (m.type) {
+    if constexpr (MK_DEV) return rows16<T, T_Q3K, 2>(m, j);
+    else switch (m.type) {
         case T_Q3K: return rows16<T, T_Q3K, 2>(m, j);
         default: return rows16<T, T_IQ3S, 2>(m, j);
     }

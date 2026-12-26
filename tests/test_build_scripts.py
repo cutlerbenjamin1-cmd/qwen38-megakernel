@@ -25,7 +25,7 @@ MAKE = shutil.which("make") if POSIX else None
 
 
 def clean_env(**kw):
-    env = {k: v for k, v in os.environ.items() if k not in ("ARCH", "RELEASE", "MKFLAGS", "NVCC", "LLAMA") and not k.startswith("MK_")}
+    env = {k: v for k, v in os.environ.items() if k not in ("ARCH", "RELEASE", "DEV", "MKFLAGS", "NVCC", "LLAMA") and not k.startswith("MK_")}
     env.update(kw)
     return env
 
@@ -72,6 +72,29 @@ class MakefileFlags(unittest.TestCase):
                                                 "with the NVIDIA driver.\"\nexit 9\n")
             for l in self.make_n(path=d + os.pathsep + os.environ.get("PATH", "")):
                 self.assertIn(" -arch=sm_86 ", l)
+
+    def test_the_second_module_is_compiled_after_the_first_and_linked(self):
+        # (-j: two ptxas runs at once would take twice the RAM the README asks for)
+        out = self.make_all("-j8")
+        objs = re.findall(r"nvcc .* -c (qwen38_\w+)\.cu ", out)
+        self.assertEqual(objs, ["qwen38_mk", "qwen38_solo"], out)
+        for src in ("main.cu", "capi.cpp"):
+            self.assertRegex(out, r"nvcc .*" + re.escape(src) + r" qwen38_mk\.o qwen38_solo\.o ")
+
+    def test_a_developer_build_is_one_module_and_says_so(self):
+        for args in (("dev",), ("DEV=1", "qwen38_mk", "libqwen38mk.so"), ("dev", "MKFLAGS=-DMK_SPEC_LOG=1")):
+            out = self.make_all(*args, targets=())
+            self.assertNotIn("qwen38_solo", out)
+            for src in ("-c qwen38_mk.cu", "-c engine.cu", "-c loader.cu"):  # (both sides: mk_abi_sig compares them)
+                self.assertRegex(out, r"nvcc .* -DMK_DEV=1 .*" + re.escape(src))
+            self.assertEqual("-DMK_SPEC_LOG=1 -DMK_DEV=1" in out, len(args) > 1 and args[0] == "dev", args)
+            self.assertRegex(out, r'MK_BUILD_FLAGS[^\n]*\n[^\n]*\n\s*"[^"]*-DMK_DEV=1"')  # (what the package scripts read)
+
+    def make_all(self, *args, targets=("qwen38_mk", "libqwen38mk.so")):
+        r = subprocess.run([MAKE, "-n", "-B", "ARCH=sm_86", *args, *targets], cwd=ROOT, env=clean_env(), capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.replace("\\\n", "\n")
 
     def test_the_vision_library_test_has_a_target(self):
         # (vision/mkv_test.cpp, which the gate's benches leg runs: built against the tree's library, not a stale copy)
@@ -552,6 +575,12 @@ class PackageScript(unittest.TestCase):
         r = self.run_package()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("holds PTX (a default build): package a make RELEASE=1 build", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.out, self.NAME + ".tar.gz")))
+
+    def test_a_developer_build_is_refused(self):
+        r = self.run_package("-DMK_SPEC_LOG=1 -DMK_DEV=1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("a developer build (make dev) is never packaged", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.out, self.NAME + ".tar.gz")))
 
     def test_a_cli_built_for_another_gpu_is_refused(self):

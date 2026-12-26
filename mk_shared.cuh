@@ -85,6 +85,17 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_L2_TUNE
 #define MK_L2_TUNE 0
 #endif
+// MK_DEV=1 (make dev, build.ps1 -Dev): the developer build, for a kernel change's first tests: one device module (the
+// one-sequence decode kernel and the prefill kernels; no parallel slots) with the kernels of one model file's weight types
+// only (mk_dev_types). It compiles in about a third of the time and is never packaged.
+#ifndef MK_DEV
+#define MK_DEV 0
+#endif
+// MK_SOLO_TU=1 (set by qwen38_solo.cu alone): this device module is the second one, the decode kernel for launches of one
+// sequence. Its buffers sit at fixed constant addresses; qwen38_mk.cu's kernel finds them through its launch's view index
+#ifndef MK_SOLO_TU
+#define MK_SOLO_TU 0
+#endif
 // Not compile-time switches (the served behaviour is built in): a -D for one of these names stops the build.
 #if defined(MK_WV)
 #error "MK_WV is built in (its served value): drop -DMK_WV"
@@ -212,6 +223,11 @@ constexpr int MAXT = 8;
 #define MK_MAXD 8 // 16: the deep build (T 9 .. 16 run as one 16-row pass, main_forward_d)
 #endif
 constexpr int MAXD = MK_MAXD; // the most tokens of one decode verify pass
+// the build has qwen38_solo.cu's module (the deep pass switches views within a launch of one sequence: none there)
+#define MK_SOLO_MOD (!MK_DEV && MK_MAXD <= 8)
+#if MK_DEV && MK_MAXD > 8
+#error "MK_DEV=1 has no deep pass (MK_MAXD=16)"
+#endif
 static_assert(MAXD == MAXT || MAXD == 2 * MAXT, "MK_MAXD: 8 or 16 (the deep pass: two 8-row attention calls)");
 // batched launches (parallel slots) wider than a solo pass: RMAX rows over the lanes, the wv phases in K sub-chunk fills
 // (wv.cuh "batched passes wider than MAXT rows"); the row buffers hold RMAX rows
@@ -296,6 +312,16 @@ constexpr int SM_TOTAL = (SM_MISC + 2048 > SM_ATTN_MAX ? SM_MISC + 2048 : SM_ATT
 static_assert(SM_TOTAL <= 99 * 1024, "shared memory budget");
 
 enum { T_F32 = 0, T_Q8_0 = 8, T_Q3K = 11, T_Q4K = 12, T_Q5K = 13, T_Q6K = 14, T_IQ4NL = 20, T_IQ3S = 21, T_IQ4X = 23 };
+// The weight types an MK_DEV build has kernels for, those of Qwen3.8-27B-UD-Q4_K_XL v3.1 as loaded: a matrix in the wv
+// layout (fd: ffn_down), one outside it (gu: ffn_gate / ffn_up), one of the MTP block, output.weight, token_embd.
+enum { DEV_WV, DEV_FD, DEV_DP_GU, DEV_DP, DEV_MTP, DEV_HEAD, DEV_EMBD };
+constexpr bool mk_dev_types(int role, int t) {
+    return role == DEV_WV      ? t == T_Q4K || t == T_Q5K || t == T_Q6K || t == T_Q8_0 || t == T_IQ4NL || t == T_IQ4X
+           : role == DEV_FD    ? t == T_Q4K || t == T_Q5K || t == T_Q6K || t == T_IQ4NL || t == T_IQ4X
+           : role == DEV_DP_GU ? t == T_Q3K
+           : role == DEV_HEAD  ? t == T_Q6K
+                               : role != DEV_DP && t == T_Q4K;
+}
 enum { MODE_PREFILL = 0, MODE_DECODE = 1, MODE_BENCH = 2 };
 
 struct Mat {
@@ -571,10 +597,11 @@ struct Out {
 
 // What the two sides exchange as bytes or must agree on (struct sizes, build settings, GPU architectures): the host
 // refuses a device object built with other settings (mkl::abi_sig) instead of reading garbage.
-constexpr unsigned long long mk_abi_sig() {
+// solo: qwen38_solo.cu's module (mks::abi_sig), else qwen38_mk.cu's
+constexpr unsigned long long mk_abi_sig(bool solo) {
     const unsigned long long v[] = {sizeof(ModelW), sizeof(Bufs), sizeof(PBufs), sizeof(Launch), sizeof(Ctl), sizeof(pf::WMat),
                                     sizeof(pf::Out), NVIEW, MAXT, MAXD, RMAX, NSEQ, MK_SPEC_LOG, MK_TEST_NAN, MK_TEST_SLOTS_FAIL, MK_KV_EMU,
-                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE, offsetof(Launch, view),
+                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE, MK_DEV, solo, offsetof(Launch, view),
 #ifdef __CUDA_ARCH_LIST__
                                     __CUDA_ARCH_LIST__, // (nvcc: the -arch list, e.g. 860)
 #endif

@@ -34,6 +34,7 @@ $commit = ($info | Select-String '^#define MK_BUILD_COMMIT "(.*)"').Matches[0].G
 $flags = ($info | Select-String '^#define MK_BUILD_FLAGS "(.*)"').Matches[0].Groups[1].Value
 $head = (git rev-parse --short=12 HEAD).Trim()
 if ($commit -ne $head) { throw "the build is of '$commit', HEAD is ${head}: run build.ps1 again" }
+if (@(-split $flags) -contains "-DMK_DEV=1") { throw "a developer build (build.ps1 -Dev) is never packaged: it has one model file's weight types and no parallel slots" }
 # scripts\l2_sweep.py times the L2 prefetch budgets, which only a -DMK_L2_TUNE=1 build reads: in that build's package only
 $l2 = @(if (@(-split $flags) -contains "-DMK_L2_TUNE=1") { "scripts/l2_sweep.py" })
 # the text files below are copied from the working tree: each must be the commit's (not edited since, and no untracked

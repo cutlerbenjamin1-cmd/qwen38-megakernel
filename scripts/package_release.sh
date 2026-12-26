@@ -28,6 +28,7 @@ for f in "${ELF_ROOT[@]}" "${ELF_TOOLS[@]}"; do [ -f "$f" ] || { echo "missing $
 COMMIT="$(sed -n 's/^#define MK_BUILD_COMMIT "\(.*\)"/\1/p' build/mk_build_info.h)"
 FLAGS="$(sed -n 's/^#define MK_BUILD_FLAGS "\(.*\)"/\1/p' build/mk_build_info.h)"
 [ "$COMMIT" = "$(git rev-parse --short=12 HEAD)" ] || { echo "the build is of '$COMMIT', HEAD is $(git rev-parse --short=12 HEAD): run make again" >&2; exit 1; }
+case " $FLAGS " in *" -DMK_DEV=1 "*) echo "a developer build (make dev) is never packaged: it has one model file's weight types and no parallel slots" >&2; exit 1 ;; esac
 # scripts/l2_sweep.py times the L2 prefetch budgets, which only a -DMK_L2_TUNE=1 build reads: in that build's package only
 L2=()
 case " $FLAGS " in *" -DMK_L2_TUNE=1 "*) L2=(scripts/l2_sweep.py) ;; esac

@@ -3,6 +3,8 @@
 #   .\build.ps1                         everything, the served configuration
 #   .\build.ps1 -Targets vision         only the vision library + its tools (no CUDA compile)
 #   .\build.ps1 -Release                the packages' build (scripts\package_release.ps1 refuses any other)
+#   .\build.ps1 -Dev -Targets engine    the developer build, the Makefile's `make dev`: decode for one sequence and prefill, the
+#                                       weight types of UD-Q4_K_XL v3.1 only; never packaged
 # -Llama: llama.cpp built with CMake (BUILD_SHARED_LIBS=ON; default ..\llama.cpp). -Cuda: the CUDA toolkit (default
 # $env:CUDA_PATH). -Arch: e.g. sm_86 (default: the first GPU's compute capability). -Release: the engine's machine code
 # only, as the Makefile's RELEASE=1 (no PTX copy of the device code, no -lineinfo line tables: both name this folder's
@@ -13,8 +15,10 @@ param(
     [string] $Arch = "",
     [string] $MkFlags = "",
     [ValidateSet("all", "engine", "vision", "tools")] [string[]] $Targets = @("all"),
-    [switch] $Release
+    [switch] $Release,
+    [switch] $Dev
 )
+if ($Dev) { $MkFlags = "$MkFlags -DMK_DEV=1".Trim() }
 $ErrorActionPreference = "Stop"
 # (the caller's folder comes back at the end, also after an error)
 Push-Location $PSScriptRoot
@@ -139,14 +143,21 @@ if (& $want "engine") {
         Write-Host ("$src compiled in {0:n0} s" -f ((Get-Date) - $t0).TotalSeconds)
     }
     # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log (as with make)
-    Build-Cu "qwen38_mk.cu" @("mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "compat_win32.h", "prefill.cuh",
-                              "prefill_gemm.cuh", "prefill_attn.cuh", "wv.cuh", "wv_dev.cuh") "ptxas.log"
+    $gpuHdr = @("mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "compat_win32.h", "wv.cuh")
+    Build-Cu "qwen38_mk.cu" ($gpuHdr + @("prefill.cuh", "prefill_gemm.cuh", "prefill_attn.cuh", "wv_dev.cuh")) "ptxas.log"
+    # its second module, the decode kernel for launches of one sequence, after it (two ptxas runs at once would take twice
+    # the RAM); a developer build has no second module, its one is this kernel
+    $gpuObj = @("build_win\qwen38_mk.obj")
+    if (@(-split $MkFlags) -notcontains "-DMK_DEV=1") {
+        Build-Cu "qwen38_solo.cu" (@("qwen38_mk.cu") + $gpuHdr) "ptxas_solo.log"
+        $gpuObj += "build_win\qwen38_solo.obj"
+    }
     # the host side, same flags (the shared definitions must agree)
     $hostSrc = @("engine.cu", "ck_pool.cu", "loader.cu", "prefill_host.cu", "state_files.cu", "host_store.cu", "lanes.cu")
     $hostHdr = @("engine_impl.h", "env_num.h", "mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "load_checks.h", "compat_win32.h", "loader.cuh", "wv_host.cuh", "host_pin.h",
                  "copy_index.h", "watchdog.h")
     foreach ($s in $hostSrc) { Build-Cu $s $hostHdr "" }
-    $engineObj = @("build_win\qwen38_mk.obj") + ($hostSrc | ForEach-Object { "build_win\" + [IO.Path]::GetFileNameWithoutExtension($_) + ".obj" })
+    $engineObj = $gpuObj + ($hostSrc | ForEach-Object { "build_win\" + [IO.Path]::GetFileNameWithoutExtension($_) + ".obj" })
     Write-Def "capi.cpp" "mk_" "qwen38mk.dll" "build_win\qwen38mk.def"
     # the build's commit and engine flags for capi.cpp's mk_build_info (the server's /props)
     $commit = "unknown"
