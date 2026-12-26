@@ -5,12 +5,13 @@ and the positions alone, token_ref (the per-token rule) and block_ref (block ver
 are accepted and which token follows; draft_ref says which drafts the proposals give. All have to be what the device did.
 
 usage: spec_cycles.py LIB MODEL DRAFT_VOCAB [--ctx N] [--drafts N] [--ids FILE] [--prefix N] [--tokens N] [--seeds N]
-                      [--policy SPEC]... [--temp F] [--top-k N] [--top-p F] [--min-p F] [--presence F] [--save FILE.npz]
+                      [--policy SPEC]... [--temp F] [--top-k N] [--top-p F] [--min-p F] [--presence F] [--save FILE]
 --ids: a prompt as token ids in a text file; without it, a short built-in one. Each --policy (default: blk=0 and blk=1)
 runs the same seeds from the same prompt. --save keeps the cycles (token ids and numbers) for a replay.
 Exit code 1: a cycle differs. Lists are compared in double precision: a number within 1e-6 of its threshold is counted apart."""
 import argparse
 import ctypes
+import json
 import math
 import os
 import struct
@@ -254,17 +255,21 @@ def main():
 
 
 def save(path, cycles, prompt):
-    """the cycles as arrays: per cycle its policy (index), seed, start n, rows T, drafts made, accepted, drawn; tok and tgt
-    [MAXD], conf [MAXD]; rows and props (value, id) lists of all cycles one after the other"""
-    import numpy as np
+    """a JSON line (policies, prompt length, counts), then little-endian arrays: per cycle 7 int64 (its policy's index, seed, start
+    n, rows T, drafts made, accepted, how they were drawn), tok and tgt 16 int32 each, conf 16 floats; then the rows' and the
+    proposals' lists of all cycles, 32 (float value, int32 id) each"""
     pols = sorted({c[0] for c in cycles})
-    head = np.array([[pols.index(p), s, u["n"], c["T"], u["nd"], c["acc"], u["drawn"]] for p, s, u, c in cycles], np.int64)
-    pair = np.dtype([("v", "f4"), ("id", "i4")])
-    lists = lambda k, w: np.frombuffer(b"".join(b"".join(c[w][k]) for c in cycles), pair).reshape(-1, TOPK_MAX)  # noqa: E731
-    np.savez_compressed(path, policies=np.array(pols), head=head, tok=np.array([u["tok"] for _, _, u, _ in cycles], np.int32),
-                        tgt=np.array([c["tgt"] for _, _, _, c in cycles], np.int32),
-                        conf=np.array([u["conf"] for _, _, u, _ in cycles], np.float32), rows=lists("rows", 3), props=lists("props", 2),
-                        prompt=prompt)
+    with open(path, "wb") as f:
+        f.write(json.dumps(dict(policies=pols, prompt=prompt, cycles=len(cycles), rows=sum(len(c["rows"]) for _, _, _, c in cycles),
+                                props=sum(len(u["props"]) for _, _, u, _ in cycles))).encode() + b"\n")
+        for p, s, u, c in cycles:
+            f.write(struct.pack("<7q", pols.index(p), s, u["n"], c["T"], u["nd"], c["acc"], u["drawn"]))
+        for w, k, fmt in ((2, "tok", "<16i"), (3, "tgt", "<16i"), (2, "conf", "<16f")):
+            for c in cycles:
+                f.write(struct.pack(fmt, *c[w][k]))
+        for w, k in ((3, "rows"), (2, "props")):
+            for c in cycles:
+                f.write(b"".join(c[w][k]))
 
 
 if __name__ == "__main__":
