@@ -88,6 +88,7 @@ Bytes build(const Spec & s) {
         put_str(b, "test.small");
         put<uint32_t>(b, (uint32_t) s.small_kv);
         if (s.small_kv == 1) put<int8_t>(b, -1);
+        else if (s.small_kv == 12) put<double>(b, 1e-6);
         else put<uint16_t>(b, 0xffff);
     }
     // tensor infos
@@ -451,11 +452,12 @@ int main(int argc, char ** argv) {
     };
     expect_load("float key: 2.5, built for 2.5", good, float_key("test.float", 2.5f, true), 1);
     expect_load("float key: 2.5, built for 3", good, float_key("test.float", 3.f, true), 0, "is 2.5, this kernel is built for 3");
+    expect_load("float key: an f64 of 1e-6, built for 1e-6f", with([](Spec & s) { s.small_kv = 12; s.n_kv_hdr = 6; }), float_key("test.small", 1e-6f, true), 1);
     expect_load("float key: none", good, float_key("test.none", 2.5f, false), 1);
-    expect_load("float key: an integer", good, float_key("general.alignment", 32.f, true), 0, "is not a 32-bit float");
-    expect_load("float key: a string", good, float_key("general.architecture", 1.f, true), 0, "is not a 32-bit float");
-    expect_load("float key: an array of integers", good, float_key("test.array", 7.f, true), 0, "is not a 32-bit float");
-    expect_load("float key: an array of strings", good, float_key("test.strings", 7.f, true), 0, "is not a 32-bit float");
+    expect_load("float key: an integer", good, float_key("general.alignment", 32.f, true), 0, "is not a float");
+    expect_load("float key: a string", good, float_key("general.architecture", 1.f, true), 0, "is not a float");
+    expect_load("float key: an array of integers", good, float_key("test.array", 7.f, true), 0, "is not a float");
+    expect_load("float key: an array of strings", good, float_key("test.strings", 7.f, true), 0, "is not a float");
     expect_load("f32: a as 8 values", good, [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 8); }, 1);
     expect_load("f32: a as 7 values", good, [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 7); }, 0);
     expect_load("f32: a as 9 values", good, [](const gguf::File & g) { mkload::f32_count(g.get("a"), "a", 9); }, 0);

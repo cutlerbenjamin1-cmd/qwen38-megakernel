@@ -92,7 +92,7 @@ struct File {
     std::map<std::string, Tensor> tensors;
     std::map<std::string, uint64_t> ints;
     std::map<std::string, std::string> strs;
-    std::map<std::string, float> floats; // float32 kvs (rope.freq_base, layer_norm_rms_epsilon)
+    std::map<std::string, float> floats; // f32 kvs (rope.freq_base, layer_norm_rms_epsilon), f64 ones rounded
     std::map<std::string, uint64_t> arrs; // element count of each array kv (e.g. tokenizer.ggml.tokens: the vocabulary)
     std::map<std::string, std::vector<int64_t>> iarrs; // integer arrays of up to 16 elements (rope.dimension_sections)
 
@@ -213,7 +213,7 @@ struct File {
             }
             case 10: ints[key] = rd<uint64_t>(); break;
             case 11: ints[key] = (uint64_t) rd<int64_t>(); break;
-            case 12: skip(8); break;
+            case 12: floats[key] = (float) rd<double>(); break; // (f64: what converters write for some keys)
             default: fail("kv " + key + " of type " + std::to_string(t));
         }
     }

@@ -28,7 +28,7 @@ inline bool float_is(const gguf::File & f, const std::string & key, float want) 
     const auto it = f.floats.find(key);
     if (it == f.floats.end()) {
         if (!f.ints.count(key) && !f.strs.count(key) && !f.arrs.count(key)) return false;
-        throw std::runtime_error("the model's " + key + " is not a 32-bit float, this kernel is built for " + w);
+        throw std::runtime_error("the model's " + key + " is not a float, this kernel is built for " + w);
     }
     if (it->second == want) return true;
     snprintf(v, sizeof v, "%g", it->second);
