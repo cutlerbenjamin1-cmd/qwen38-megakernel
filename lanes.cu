@@ -920,6 +920,8 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     L.ndraft = top;
     lanes_gates(L, nl, top);
     L.gate_chain = pol.gate_chain;
+    // (lanes_T's rule for the next launch, on the device once three drafts are made: those behind them would be made for nothing)
+    L.wide_min = nl == 2 && top >= MAXT / 2 && pol.lwide == 1 && L.gate_chain == 1 ? pol.lwmin : 0.f;
     L.spec_smp = 0;
     for (int i = 0; i < L.nl; i++) L.spec_smp |= L.ln[i].spec_smp;
     if (L.gate_chain == 2 && L.spec_smp)
