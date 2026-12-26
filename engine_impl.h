@@ -5,9 +5,11 @@
 #include <array>
 #include <deque>
 #include <exception>
+#include <future>
 #include "env_num.h"
 #include "mk_shared.cuh"
 #include "mk_launch.h"
+#include "sketch.h"
 #include "host_pin.h" // (every pinned host allocation: mk_host_alloc / mk_host_free)
 #include "copy_index.h"
 #include "watchdog.h" // (before loader.cuh, which uses it inside namespace mk)
@@ -109,10 +111,15 @@ struct MKEngine::Impl {
         // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5). mix8: 8-row launches gain
         // from about 27k positions on (attn_core -3% at 45k, -5.8% at 109k), launches of up to 5 rows at no context
         int tune = TUNE_FDISC | TUNE_ADISC, mix8 = 28672, mix5 = INT_MAX;
+        int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
+        int msk = 1; // the main head on it (MK_HEAD_SK=1); 2: beside the full pass, every row compared
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);
-    void set_tune(const Policy & p); // p's tune, mix8 and mix5 to the kernels, from the next launch on
+    int sk_on(const Policy & p) const { return p.dsk && sk_rows ? sk_rows : 0; } // ModelW::sk_draft
+    int sk_main_on(const Policy & p) const { return head_sk ? p.msk : 0; }       // ModelW::sk_main
+    void sk_report();                                                            // the counters of cB.skm, to stderr (msk=2, MK_VERBOSE)
+    void set_tune(const Policy & p); // p's tune, mix8, mix5 and dsk to the kernels, from the next launch on
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
 #if MK_SPEC_LOG
@@ -574,6 +581,23 @@ struct MKEngine::Impl {
     bool draft_q4_env = false; // MK_DRAFT_Q4 given explicitly (only then is a missing draft vocabulary worth a note)
     int dq4_rows = 0; // rows of the copy (0: none)
     void set_draft_q4(int on);
+    bool dq4_slots = false; // slots_open made the copy: it goes with the slots
+    void dq4_place(const std::vector<int> & ids, std::vector<uint8_t> q); // the copy (empty: made here) on the device, hw's
+
+    // MK_DRAFT_SK (default 1): the draft head of one sequence screens the draft vocabulary with a 1-bit sketch of its rows
+    // (sketch.cu, sketch.cuh; 23 MiB) and scores the best 8 rows of each block with lm_head's own, a quarter of the Q4_K
+    // copy's bytes per draft. Only the drafts can change. The batched launches' draft heads read the Q4_K copy: with the
+    // sketch, slots_open makes it (or the load, with MK_DRAFT_Q4=1). Policy key dsk=0|1 switches it.
+    bool draft_sk = true;
+    int sk_rows = 0; // rows of the table the draft head screens (0: none)
+    // MK_HEAD_SK (default 0): the main head of decode launches reads the sketch of the whole output layer (165 MiB; the draft
+    // vocabulary's rows come first in it) and scores exactly only the words that can still matter: the same tokens but for a
+    // proven chance below 1e-12 per row (docs/SKETCH.md). Policy key msk=0|1 switches it.
+    bool head_sk = false;
+    std::future<SketchHost> sk_bg; // (the load's: the host's part of the tables, beside the uploads)
+    const gguf::Tensor * head_src() const;
+    void sk_alloc();
+    void sk_make();
 
     int n_nat = 0; // Q3_K / IQ3_S tensors repacked to their native layouts
     double nat_s = 0;

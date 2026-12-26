@@ -18,7 +18,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN = os.name == "nt"
-LEGS = ("depth", "mtp", "long", "policy", "chunks", "window", "server", "park", "resume", "deep", "full", "agents", "agents2",
+LEGS = ("depth", "mtp", "sketch", "long", "policy", "chunks", "window", "server", "park", "resume", "deep", "full", "agents", "agents2",
         "agents3", "thinking", "image")
 # the KV caches the launchers offer (scripts/serve.sh and serve.bat use F above 176k); a prompt inside the 8-bit window
 # never reads a low-bit row.
@@ -33,7 +33,7 @@ PRESETS_RUN = ("q8", "D", "F")  # (--presets' default)
 ENV_RESET = tuple(sorted("""
 MK_ATTN_S8 MK_ATT_I8 MK_EMBD_DEVICE MK_EXACT MK_EXACT_SEG MK_EXACT_SPLIT MK_K8 MK_KV_EMU_SPEC MK_KV_WIN_ALL MK_PFX MK_PF_BN
 MK_PF_CAP MK_PF_PARTS MK_PF_SLOTS MK_PF_SYNC MK_PF_Y1 MK_PREFILL
-MK_COPY_ORACLE MK_DRAFT MK_DRAFT_Q4 MK_LOOKUP MK_MTP MK_MTP_KVC MK_MTP_Q4 MK_MTP_WIN MK_NO_MTP MK_POLICY
+MK_COPY_ORACLE MK_DRAFT MK_DRAFT_Q4 MK_DRAFT_SK MK_HEAD_SK MK_LOOKUP MK_MTP MK_MTP_KVC MK_MTP_Q4 MK_MTP_WIN MK_NO_MTP MK_POLICY
 MK_AGENTS MK_CK_DEVICE MK_CK_EVERY MK_CK_SLOTS MK_PARK_MIB MK_PAR_RMAX MK_PF_CHUNK MK_PF_MIX MK_PF_SOLO MK_SIDE_MAX
 MK_KEEP_CONVERSATIONS MK_KEEP_IDLE_S MK_KEEP_MIB MK_SLOT_CK MK_SLOT_SPILL MK_STORE_LIVE
 MK_CHAT_TEMPLATE_KWARGS MK_CONTENT_SPECIALS MK_IMAGE_ALPHA MK_REASONING_FORMAT MK_STEP_AHEAD MK_THINK_CAP
@@ -47,7 +47,8 @@ POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"),
             ("no depth > 5 gates, deepest dropped below 0.9", "g7=0,droplast=0.9"), ("per-draft gates", "stop2=0.6,drop4=0.5"),
             ("own top-1 gates", "chain=0"), ("lookup drafts", "copy=1,cmin=4"),
             ("lookup drafts at 8 rows, 2 MTP drafts after them", "copy=1,cmin=4,cwide=0,ctail=2"),
-            ("the kernel's other forms", "tune=0,mix8=0,mix5=0"), ("lm_head drafts", "dq4=0"))
+            ("the kernel's other forms", "tune=0,mix8=0,mix5=0"), ("draft head on its rows, not their sketch", "dsk=0,dq4=1"),
+            ("lm_head drafts", "dsk=0,dq4=0"))
 # the deep pass's keys (a -DMK_MAXD=16 build at --depths above 7), placed before dq4
 DEEP_POLICIES = (("16-row pass every cycle", "stop=0,drop=0,droplast=0,tier=0"), ("16-row pass from a chain sum of 1", "tier=1"),
                  ("stop after draft 7 below 0.3", "dstop=0.3"))
@@ -670,6 +671,27 @@ class Check:
             else:
                 self.same(what, got)
 
+    def sketch(self):
+        """the main head on the sketch of the output layer (MK_HEAD_SK=1), every row beside the full pass (policy msk=2)"""
+        top = f"d{max(self.a.depths)}"
+        jobs = [(f"sketch_{p}", ["-p", t, "-d", top[1:]]) for p, t in PROMPTS.items()]
+        jobs += [("sketch_sampled", ["-p", PROMPTS["story"], "-d", top[1:]] + SAMPLED),
+                 ("sketch_top_p", ["-p", PROMPTS["story"], "-d", top[1:], "--temp", "1", "--top-p", "0.95", "--top-k", "32", "--seed", "7"]),
+                 ("sketch_top_k", ["-p", PROMPTS["story"], "-d", top[1:], "--temp", "1", "--top-p", "1", "--top-k", "20", "--seed", "7"]),
+                 ("sketch_penalty", ["-p", PROMPTS["story"], "-d", top[1:], "--presence-penalty", "0.5", "--frequency-penalty", "0.3"] + SAMPLED)]
+        self.batch("sketch", jobs, env={"MK_HEAD_SK": "1", "MK_POLICY": "msk=2"})
+        if self.err_has("sketch", r"MK_HEAD_SK ignored"):
+            print("     (this GPU is too small for MK_HEAD_SK=1: not compared)", flush=True)
+            return
+        for p in PROMPTS:
+            self.same(f"sketch, {p} prompt: greedy ids of the main head on the sketch (MK_HEAD_SK=1) equal those of the full pass",
+                      {top: self.rec.get(f"cli/{p}/{top}"), "sketch": self.ran(f"cli/{p}/sketch", f"sketch_{p}")})
+        self.same("sketch, sampled: the reply on the sketch equals the full pass's of the same seed",
+                  {top: self.rec.get("cli/story/sampled"), "sketch": self.ran("cli/story/sketch_sampled", "sketch_sampled")})
+        what = "sketch: every decoded row keeps the candidates of the full pass, bit for bit (greedy, sampled, top_k 32, top_p off, penalties)"
+        m = re.search(r"output sketch: (\d+) rows compared with the full pass, (\d+) differ", tail(self.path("sketch", "err"), 200))
+        self.verdict(m is not None and int(m[1]) > 0 and int(m[2]) == 0, what, m[0] if m else "the run did not report its comparison")
+
     def long(self):
         # ("code": past a preset's window, and with an essay to write: asked about the functions, the model stops near 600 tokens)
         top, sources = max(self.a.depths), {"code": ["-f", self.long_file(ESSAY)], "essay": ["-p", ESSAY]}
@@ -1140,6 +1162,8 @@ def main():
         ap.error(f"--legs: some of {', '.join(LEGS)}")
     if "depth" in a.legs and len(a.depths) < 2:
         ap.error("--depths: the depth check compares two depths or more")
+    if "sketch" in a.legs and "depth" not in a.legs:
+        ap.error("--legs: sketch compares with the depth check's runs")
     if "mtp" in a.legs and "depth" not in a.legs:
         ap.error("--legs: mtp compares against the depth check's ids, so it needs depth too")
     if "policy" in a.legs and "long" not in a.legs:
