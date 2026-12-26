@@ -1446,8 +1446,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         if (!want_kv && mkenv::env_ll("MK_KV_WIN", 0) > 0)
             fprintf(stderr, "[mk] MK_KV_WIN ignored: the window is for MK_KV's low-bit sides (MK_KV is empty)\n");
         kv_ringed = q8 && kv_win > 0 && !MK_KV_EMU;
-        for (int s = 0; s < kv_slots; s++)
-            if ((hb.kvb[0][s] == 8 || hb.kvb[1][s] == 8) && !mkenv::env_int("MK_KV_WIN_ALL", 0)) kv_ringed = false;
+        for (int s = 0; s < kv_slots; s++) // (an 8 / 8 slot's decode kernels read its main buffers only, also with MK_KV_WIN_ALL's rings)
+            if (hb.kvb[0][s] == 8 || hb.kvb[1][s] == 8) kv_ringed = false;
         hb.kvn = kv_ringed ? kv_main_rows(hb.ctx, kv_win) : hb.ctx;
         const size_t srows = (size_t) NKV * hb.kvn; // rows of one slot (q8 cache)
         size_t vbytes[2] = {0, 0};
