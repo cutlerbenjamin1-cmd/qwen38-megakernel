@@ -243,6 +243,7 @@ auto MKEngine::Impl::book_get() const -> Book {
     k.last_acc = last_acc;
     k.demoted = demoted;
     k.resp0 = resp0;
+    k.lend_end = lend_end;
     k.all_acc = all_acc;
     return k;
 }
@@ -261,6 +262,7 @@ void MKEngine::Impl::book_set(const Book & k) {
     last_acc = k.last_acc;
     demoted = k.demoted;
     resp0 = k.resp0;
+    lend_end = k.lend_end;
     all_acc = k.all_acc;
     stale_replay = stale_pcnt = true; // (kvgb, dq, pcnt are not part of a Book: the next prefill rebuilds them)
     live_void = !keep_live;           // (nor, then, of the copy: the state and the rings)

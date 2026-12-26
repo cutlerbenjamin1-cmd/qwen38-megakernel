@@ -482,7 +482,7 @@ void MKEngine::keep_put(const std::vector<int> & toks, const std::vector<int> & 
         s.pin = s.pending = false;
         s.pos = P;
         I.seq = toks;
-        I.resp0 = P + 1; // (with exact reuse only a prompt's rows are saved)
+        I.resp0 = I.lend_end = P + 1; // (with exact reuse only a prompt's rows are saved)
         I.spans = sp;
         I.rope_sync();
         // (a window without its rings in the checkpoint: ck_restore makes all of it again from the main rows)

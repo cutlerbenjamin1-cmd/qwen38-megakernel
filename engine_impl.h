@@ -1248,7 +1248,7 @@ struct MKEngine::Impl {
         Ctl ctl{};
         std::vector<Span> spans;
         int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0;
-        int resp0 = 0; // (the rows from there on are decode's: seq_ref lends slots none of them)
+        int resp0 = 0, lend_end = 0;
         bool all_acc = true;
     };
     Book book_get() const;
