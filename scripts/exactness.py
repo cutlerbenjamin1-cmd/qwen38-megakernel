@@ -39,14 +39,15 @@ MK_KEEP_CONVERSATIONS MK_KEEP_IDLE_S MK_KEEP_MIB MK_SLOT_CK MK_SLOT_SPILL MK_SOL
 MK_CHAT_TEMPLATE_KWARGS MK_CONTENT_SPECIALS MK_IMAGE_ALPHA MK_REASONING_FORMAT MK_STEP_AHEAD MK_THINK_CAP
 MK_FAULT MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT
 """.split()))
-# every MK_POLICY key only chooses drafts (docs/CONFIGURATION.md): the first is the defaults, so it comes first in a --batch;
+# every MK_POLICY key only chooses drafts, or a form of the kernel with the same bits (docs/CONFIGURATION.md): the first is the defaults, so it comes first in a --batch;
 # dq4 last (it sets the draft head for the launches after it, not only its own job)
 POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"), ("adaptive depth", "depth=2"),
             ("tight gates", "stop=0.9,drop=0.9"), ("loose gates", "stop=0.05,drop=0.05"),
             ("adaptive depth from 3", "depth=2,dmin=3"), ("4 drafts from position 600", "dctx=600"),
             ("no depth > 5 gates, deepest dropped below 0.9", "g7=0,droplast=0.9"), ("per-draft gates", "stop2=0.6,drop4=0.5"),
             ("own top-1 gates", "chain=0"), ("lookup drafts", "copy=1,cmin=4"),
-            ("lookup drafts at 8 rows, 2 MTP drafts after them", "copy=1,cmin=4,cwide=0,ctail=2"), ("draft head on its rows, not their sketch", "dsk=0,dq4=1"), ("lm_head drafts", "dsk=0,dq4=0"))
+            ("lookup drafts at 8 rows, 2 MTP drafts after them", "copy=1,cmin=4,cwide=0,ctail=2"),
+            ("partial sums kept in L2", "tune=0"), ("draft head on its rows, not their sketch", "dsk=0,dq4=1"), ("lm_head drafts", "dsk=0,dq4=0"))
 # the deep pass's keys (a -DMK_MAXD=16 build at --depths above 7), placed before dq4
 DEEP_POLICIES = (("16-row pass every cycle", "stop=0,drop=0,droplast=0,tier=0"), ("16-row pass from a chain sum of 1", "tier=1"),
                  ("stop after draft 7 below 0.3", "dstop=0.3"))

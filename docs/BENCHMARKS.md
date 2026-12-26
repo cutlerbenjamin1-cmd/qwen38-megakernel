@@ -682,7 +682,7 @@ either.
     window: identical
     (`scripts/exactness.py`, the long check);
   - the same essay under five draft policies, from no gates to tight gates: identical to no drafts (the policy check of
-    that release; the script's has fourteen: [BUILDING.md](BUILDING.md#checking-a-build)).
+    that release; the script's has fifteen: [BUILDING.md](BUILDING.md#checking-a-build)).
 - **llama.cpp's greedy output depends on drafting.** Its greedy answers to the 282 questions (b12024, 2026-11-06) differ
   from its own at no drafts on 113 at 4 drafts and 113 at 7; 72 of the 113 at 4 drafts are under 1,000 tokens. It repeats
   itself: a fresh no-draft server gave the first 120 questions' answers back byte for byte, the 73 of them that differ from

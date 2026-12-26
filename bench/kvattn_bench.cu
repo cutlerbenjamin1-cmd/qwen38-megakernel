@@ -10,7 +10,6 @@
 //   ./kvattn_bench stress <F|D|q8> <n> <T> <runs>              new many times against one run of old: races one-shot check cannot see
 //   ./kvattn_bench tinv                                         the working tree's kernels T-invariant (formats x n x T 2..8), exit 1
 //                                                               on a difference (`make check`: both cuts of the working tree)
-// KVB_TUNE=N (every mode): the TUNE_* bits the kernels run with (mk_shared.cuh; TUNE_KVX = 1 is the attention's)
 // The kernels are dispatched as the engine's attn_core: attn_core_t at T <= 5 for one-tile chunks (n + T <= ATT_BUCKET) and on
 // the fp16 cache (T <= 5 there), the pipelined q8 / MIX kernels above, and T 6 .. 8 in the 8-row wide kernel (main_forward<MAXT>,
 // lane_slot: T 6 / 7 with padding rows).
@@ -43,8 +42,6 @@ namespace {
 __constant__ Bufs cBs[NVIEW];
 __constant__ int cView;
 __constant__ LayerW cL;
-struct BenchW { int tune; }; // (the engine's cW: ModelW::tune is all the attention cores read of it)
-__constant__ BenchW cW;      // KVB_TUNE's TUNE_* bits (new kernels; an old cut from before them has none)
 #define MK_ATT_PF_CTX (2 * ATT_BUCKET)
 __shared__ int s_view;
 #define cB cBs[s_view]
@@ -458,8 +455,6 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: kvattn_bench check [smoke] | time <F|D|q8> <n> <T> <rounds> <reps>\n");
         return 2;
     }
-    const BenchW bw{getenv("KVB_TUNE") ? atoi(getenv("KVB_TUNE")) : 0};
-    CK(cudaMemcpyToSymbol(cW, &bw, sizeof bw));
     const Fmt F{5, 5, 1, 2048, "F"}, D{6, 5, 0, 2048, "D"}, Q{8, 8, 0, 0, "q8"};
     if (!strcmp(argv[1], "time")) {
         const char * p = argv[2];

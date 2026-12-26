@@ -3648,20 +3648,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             }
             __syncthreads();
         }
-        // MIX, the P V warps: K(jt + 2) and V(jt - 1) -> bytes (both landed by the end of jt - 1 and are read from jt + 1 on;
-        // all TP rows: stale ones past np stay finite under zero scales)
-        auto kv_bytes = [&](int jt) {
-            if (jt + 2 < ntl) {
-                const int kbx = kbt(jt + 2);
-                if (kbx != 8) kvx_tile<4>(kring + ((jt + 2) % NSK) * AQ_STG, kbx, 4 * (warp - 4));
-            }
-            if constexpr (T > AQX_VH) {
-                if (jt >= 1 && jt - 1 < ntl) {
-                    const int vbx = vbt(jt - 1);
-                    if (vbx != 8) kvx_tile<4>(vring + ((jt - 1) % NSV) * AQ_STG, vbx, 4 * (warp - 4));
-                }
-            }
-        };
         for (int jt = 0; jt < ntl + 2; jt++) {
             // MIX: the two warp groups (one warp of each per SMSP), rC: this interval's converting group
             const int sg = warp < 4 ? 0 : warp >= 12 ? 1 : -1;
@@ -3755,9 +3741,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                     }
                 }
             } else if (warp >= 4 && warp < 12) {
-                // (TUNE_KVX: the expansions first, as attn_core_w48 has them: the S warps get the tensor pipe first)
-                if constexpr (MIX && T > AQX_CP)
-                    if (cW.tune & TUNE_KVX) kv_bytes(jt);
                 // ---- O = O * alpha + P(jt - 2) V(jt - 2): B = dims 32 wn + 4 g8 + jj of n8 tile jj, all row tiles
                 if (jt >= 2) {
                     const int wn = warp - 4, jp = jt - 2, b = jp & 1;
@@ -3864,7 +3847,19 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             if (warp >= 4) {
                 if constexpr (MIX) {
                     if (warp < 12) {
-                        if (T <= AQX_CP || !(cW.tune & TUNE_KVX)) kv_bytes(jt);
+                        // K(jt + 2) and V(jt - 1) -> bytes (both landed by the end of jt - 1; all TP rows: stale ones past np stay finite
+                        // under zero scales). After the P V products also at 3 to 5 rows, unlike attn_core_w48: in front of them
+                        // attn_core takes 5% longer there
+                        if (jt + 2 < ntl) {
+                            const int kbx = kbt(jt + 2);
+                            if (kbx != 8) kvx_tile<4>(kring + ((jt + 2) % NSK) * AQ_STG, kbx, 4 * (warp - 4));
+                        }
+                        if constexpr (T > AQX_VH) {
+                            if (jt >= 1 && jt - 1 < ntl) {
+                                const int vbx = vbt(jt - 1);
+                                if (vbx != 8) kvx_tile<4>(vring + ((jt - 1) % NSV) * AQ_STG, vbx, 4 * (warp - 4));
+                            }
+                        }
                         if constexpr (T <= AQX_CP) { // the copies of interval jt - 1 landed; the next ones
                             asm volatile("cp.async.wait_group 0;" ::: "memory");
                             if (jt + 4 < ntl) issue_kp(jt + 4, kring + ((jt + 4) % NSK) * AQ_STG);
