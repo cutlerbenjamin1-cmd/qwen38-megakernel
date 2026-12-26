@@ -990,6 +990,14 @@ int mk_draft_vocab(void * hp, int * out, int cap) {
     });
 }
 
+// test helper: MKEngine::last_cycle (info: 37 words; conf, rows, props may be null); returns 0
+int mk_last_cycle(void * hp, int * info, float * conf, float * rows, float * props) {
+    return guarded(hp, [&](MKEngine * e) {
+        e->last_cycle(info, conf, rows, props);
+        return 0;
+    });
+}
+
 // ---- conversation state in host memory (MKEngine::store_budget, side_begin, park; see qwen38_mk.h) ----
 // host store budget in bytes (0: off; the default); returns 0
 int mk_store_budget(void * hp, long long bytes) {

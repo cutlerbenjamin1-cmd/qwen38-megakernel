@@ -510,6 +510,15 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
 #endif
     L.gate_chain = pol.gate_chain;
     L.spec_smp = smp_temp > 0.f && pol.h1;
+    L.blk = L.spec_smp && pol.blk && live < 0;
+    L.reuse = L.blk && pol.reuse;
+    if (L.blk && pol.g7) {
+        for (int k = 0; k < MAXD - 1; k++) L.gate_drop[k] = L.gate_stop[k] = 0.f;
+        L.gate_stop[3] = pol.bstop >= 0.f ? pol.bstop : Policy::bstop_at(hctl.n);
+#if MK_MAXD > 8
+        for (int k = MAXT - 1; k < MAXD - 1; k++) L.gate_stop[k] = pol.dstop;
+#endif
+    }
     // chain=2 with sampled drafts: the chain holds the drafted token's own q' probability, so a drop gate on it would
     // pick which drafts get verified by their value (biased output: tests/spec_rng_sim.py); stop gates only
     if (L.gate_chain == 2 && L.spec_smp)
@@ -1179,7 +1188,8 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // sampling); dq4=0|1 (MK_DRAFT_Q4=1 only: the draft head reads lm_head / its Q4_K copy; kept until changed);
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
-// g7=0|1 (the depth > 5 gates, Impl::Policy); dstop=F, tier=F (the deep chain's, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
+// g7=0|1 (the depth > 5 gates, Impl::Policy); dstop=F, tier=F (the deep chain's, Impl::Policy);
+// blk=0|1, bstop=F, reuse=0|1 (block verification of sampled drafts, its one gate, its rejected rows, Impl::Policy);
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
 // forms of the decode kernel with the same bits: tune=N (the sum of TUNE_* bits), mix8=N, mix5=N (all-q8 K / V layers past
@@ -1246,10 +1256,9 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "dctx") pol.dctx = pol_int(k, v, 0, INT_MAX, "a position >= 0"); // from position dctx on: at most 4 drafts
         else if (k == "chain") pol.gate_chain = pol_int(k, v, 0, 2, "0, 1 or 2");
         else if (k == "h1") pol.h1 = pol_int(k, v, 0, 1, "0 or 1");
-        else if (k == "blk") {
-            if (pol_int(k, v, INT_MIN, INT_MAX, "an integer"))
-                throw std::runtime_error("policy blk=" + v + " was removed (block verification of sampled drafts; blk=0 is the only value)");
-        }
+        else if (k == "blk") pol.blk = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "bstop") pol.bstop = gate(k, v);
+        else if (k == "reuse") pol.reuse = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "mtpq") throw std::runtime_error("policy mtpq was removed: the MTP block is always re-quantised to Q4_K");
         else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // MK_DRAFT_Q4=1 only; from the next launch
         else if (k == "copy") pol.copy = pol_int(k, v, 0, 1, "0 or 1");
@@ -2081,6 +2090,21 @@ std::vector<int> MKEngine::draft_vocab() {
     if (n > 0) CK(cudaMemcpy(v.data(), I.hw.draft_ids, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost));
     if (v != I.dv_ids || I.hw.head_d.N != n) throw std::runtime_error("draft vocabulary: the device's rows differ from the host's list");
     return v;
+}
+
+void MKEngine::last_cycle(int * info, float * conf, float * rows, float * props) {
+    p_->own_live();
+    p_->live_ok("last_cycle");
+    const Ctl & c = p_->hctl;
+    static_assert(MAXD <= 16, "info's and conf's room");
+    const int T = c.n_out > 0 && p_->wd_mode == MODE_DECODE ? p_->run.T : 0, nd = p_->nd_avail;
+    std::fill(info, info + 37, 0);
+    info[0] = T, info[1] = c.n_acc, info[2] = nd, info[3] = c.n, info[4] = c.dsmp;
+    std::copy(c.tok, c.tok + MAXD, info + 5);
+    std::copy(c.tgt, c.tgt + MAXD, info + 21);
+    if (conf) std::copy(c.dconf, c.dconf + MAXD, conf);
+    if (rows && T > 0) CK(cudaMemcpy(rows, p_->hb.cand, (size_t) T * TOPK_MAX * sizeof(float2), cudaMemcpyDeviceToHost));
+    if (props && nd > 0) CK(cudaMemcpy(props, p_->hb.dq, (size_t) nd * TOPK_MAX * sizeof(float2), cudaMemcpyDeviceToHost));
 }
 
 bool MKEngine::has_mtp() const { return p_->has_mtp; }
