@@ -4,11 +4,18 @@
 #include "mk_shared.cuh"
 
 namespace mk {
-// the head's mean row (over every 16th row), in the activation buffers' order; head: a Mat in device memory
-std::vector<float> sk_mean(const void * head);
-// the main head's sketch of every row into device memory: rot (SK_ROTN fp16 words), out (SK_NT x SK_TILE bytes). Returns the largest
-// factor g of the table, a little rounded up
-float sk_build(const void * head, const float * mean, void * rot, uint8_t * out);
-// the draft head's sketch of rows ids[..] into device memory: tab (SD_TAB bytes), out ((ids.size() + 15) / 16 x SD_TILE bytes)
-void sd_build(const void * head, const std::vector<int> & ids, const float * mean, uint8_t * tab, uint8_t * out);
+// what the host computes for the tables, from the GGUF's rows alone: the load does it beside the uploads
+struct SketchHost {
+    std::vector<uint8_t> sd_tab;  // the draft head's: ModelW::sd_rot's bytes
+    std::vector<double> rot;      // the main head's: the SK_NB rotations, R[input][output],
+    std::vector<uint16_t> sk_tab; // ModelW::sk_rot's words,
+    std::vector<float> sk_ur;     // and its directions turned
+};
+// rows, type: output.weight in the GGUF; ids: the draft vocabulary (empty: no draft head's table); all: the main head's too
+SketchHost sk_host(const uint8_t * rows, int type, const std::vector<int> & ids, bool all);
+// head: a Mat in device memory. The main head's sketch of every row: rot (SK_ROTN fp16 words) and out (SK_NT x SK_TILE bytes) in device
+// memory. Returns the largest factor g of the table, a little rounded up
+float sk_build(const void * head, const SketchHost & h, void * rot, uint8_t * out);
+// the draft head's sketch of rows ids[..]: tab (SD_TAB bytes), out ((ids.size() + 15) / 16 x SD_TILE bytes) in device memory
+void sd_build(const void * head, const SketchHost & h, const std::vector<int> & ids, uint8_t * tab, uint8_t * out);
 } // namespace mk

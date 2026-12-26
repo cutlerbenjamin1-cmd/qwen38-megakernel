@@ -168,33 +168,10 @@ __device__ __forceinline__ Unit8 head8(const Mat & m, int row, int b, int k) { /
     return r;
 }
 
-// out[blockIdx][D] = row ids[blockIdx * step] less c (unit order)
-__global__ void k_rows(const Mat m, const int * ids, int step, const float * c, float * out) {
-    for (int k = threadIdx.x; k < D / 8; k += blockDim.x) {
-        const Unit8 v = head8(m, ids[blockIdx.x * step], k >> 5, k & 31);
-        for (int j = 0; j < 8; j++) out[(size_t) blockIdx.x * D + 8 * k + j] = v.v[j] - c[8 * k + j];
-    }
-}
-
-// out[blockIdx][D] = the sums of its share of the rows 0, step, 2 step, .. (unit order)
-__global__ void k_mean(const Mat m, int step, float * out) {
-    const int per = 256;
-    for (int c = threadIdx.x; c < D / 8; c += blockDim.x) {
-        float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        for (int i = 0; i < per; i++) {
-            const int row = (blockIdx.x * per + i) * step;
-            if (row >= m.N) break;
-            const Unit8 v = head8(m, row, c >> 5, c & 31);
-            for (int k = 0; k < 8; k++) s[k] += v.v[k];
-        }
-        for (int k = 0; k < 8; k++) out[(size_t) blockIdx.x * D + 8 * c + k] = s[k];
-    }
-}
-
 // The draft head's sketch, one tile per block, 512 threads: rows ids[..], tab: mk_shared.cuh SD_TAB
 constexpr int BT = 512, DSM = 16 * SD_K * 4 + 16 * 256 * 4;
 __global__ void __launch_bounds__(BT) kd_build(const Mat m, const int * ids, int n, const uint8_t * tab, uint8_t * out) {
-    extern __shared__ float sm[];
+    extern __shared__ __align__(16) float sm[];
     float * const W = sm, * const Y = sm + 16 * SD_K; // [16][SD_K] a block's rows less c; [16][256] their parts along the directions
     const int tid = threadIdx.x, lane = tid & 31, r = tid >> 5;
     const float * const st = reinterpret_cast<const float *>(tab + SD_STEP);
@@ -207,16 +184,21 @@ __global__ void __launch_bounds__(BT) kd_build(const Mat m, const int * ids, int
             for (int j = 0; j < 8; j++) W[q * SD_K + 8 * k + j] = v.v[j] - st[b * SD_ROT + 256] * (float) c[j];
         }
         __syncthreads();
-        for (int i = tid; i < 16 * 256; i += BT) {
-            const int o = b * SD_ROT + (i & 255);
-            const float * const w = W + (i >> 8) * SD_K;
+        { // a thread takes one direction for 8 rows
+            const int o = b * SD_ROT + (tid & 255), r0 = tid >> 8;
+            const float4 * const w = reinterpret_cast<const float4 *>(W) + r0 * (SD_K / 4);
             const char4 * const p = reinterpret_cast<const char4 *>(tab + (size_t) o * SD_K);
-            float s = 0.f;
+            float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             for (int k = 0; k < SD_K / 4; k++) {
                 const char4 x = p[k];
-                s += w[4 * k] * (float) x.x + w[4 * k + 1] * (float) x.y + w[4 * k + 2] * (float) x.z + w[4 * k + 3] * (float) x.w;
+                const float4 e = make_float4((float) x.x, (float) x.y, (float) x.z, (float) x.w);
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const float4 v = w[2 * j * (SD_K / 4) + k];
+                    s[j] += v.x * e.x + v.y * e.y + v.z * e.z + v.w * e.w;
+                }
             }
-            Y[i] = s * st[o];
+            for (int j = 0; j < 8; j++) Y[(r0 + 2 * j) * 256 + (tid & 255)] = s[j] * st[o];
         }
         __syncthreads();
         float a2 = 0.f, a1 = 0.f;
@@ -477,45 +459,81 @@ void sk_tables(const std::vector<double> & rot, const float * mean, const float 
 
 namespace mk {
 
-std::vector<float> sk_mean(const void * head) {
-    const Mat m = *static_cast<const Mat *>(head);
-    constexpr int STEP = 16;
-    const int nb = (m.N / STEP + 255) / 256;
-    float * d = nullptr;
-    CK(cudaMalloc(&d, (size_t) nb * D * 4));
-    k_mean<<<nb, 128>>>(m, STEP, d);
-    std::vector<float> h((size_t) nb * D), c(D);
-    const cudaError_t e = cudaMemcpy(h.data(), d, h.size() * 4, cudaMemcpyDeviceToHost);
-    cudaFree(d);
-    CK(e);
-    const int rows = (m.N + STEP - 1) / STEP;
+SketchHost sk_host(const uint8_t * rows, int type, const std::vector<int> & ids, bool all) {
+    const auto to_float = ggml_get_type_traits((ggml_type) type)->to_float;
+    const size_t rb = ggml_row_size((ggml_type) type, D);
+    const auto pos = [](int i) { return (i & ~255) + unit_pos(i & 255); };
+    // the mean row, over every 16th
+    constexpr int STEP = 16, TH = 8;
+    std::vector<double> part((size_t) TH * D, 0.0);
+    std::vector<std::thread> th;
+    for (int w = 0; w < TH; w++)
+        th.emplace_back([&, w] {
+            std::vector<float> f(D);
+            double * const p = part.data() + (size_t) w * D;
+            for (int r = w * STEP; r < VOCAB; r += TH * STEP) {
+                to_float(rows + (size_t) r * rb, f.data(), D);
+                for (int i = 0; i < D; i++) p[i] += f[i];
+            }
+        });
+    for (auto & t : th) t.join();
+    std::vector<float> mean(D);
     for (int i = 0; i < D; i++) {
-        double s = 0.0;
-        for (int b = 0; b < nb; b++) s += h[(size_t) b * D + i];
-        c[i] = (float) (s / rows);
+        double e = 0.0;
+        for (int w = 0; w < TH; w++) e += part[(size_t) w * D + i];
+        mean[pos(i)] = (float) (e / (VOCAB / STEP));
     }
-    return c;
+    SketchHost h;
+    if (!ids.empty()) { // the draft head's directions, from rows of its list
+        const int nr = std::min(1024, (int) ids.size()), step = (int) ids.size() / nr;
+        std::vector<float> x((size_t) nr * D), f(D);
+        for (int r = 0; r < nr; r++) {
+            to_float(rows + (size_t) ids[r * step] * rb, f.data(), D);
+            for (int i = 0; i < D; i++) x[(size_t) r * D + pos(i)] = f[i] - mean[pos(i)];
+        }
+        h.sd_tab.resize(SD_TAB);
+        th.clear();
+        for (int b = 0; b < SD_NB; b++)
+            th.emplace_back([&, b] {
+                std::vector<float> xb((size_t) nr * SD_K);
+                for (int r = 0; r < nr; r++) memcpy(xb.data() + (size_t) r * SD_K, x.data() + (size_t) r * D + b * SD_K, SD_K * 4);
+                std::vector<double> p;
+                subspace256(xb.data(), nr, SD_K, 20261226ull * 1000003ull + 2ull * (uint64_t) b, p);
+                for (int o = 0; o < SD_ROT; o++) { // each output's inputs as int8 times a step
+                    const auto at = [&](int i) { return o < 256 ? p[(size_t) i * 256 + o] : (double) mean[b * SD_K + i]; };
+                    double mx = 0.0;
+                    for (int i = 0; i < SD_K; i++) mx = std::max(mx, std::fabs(at(i)));
+                    const double st = mx > 0.0 ? mx / 127.0 : 1.0;
+                    for (int i = 0; i < SD_K; i++)
+                        reinterpret_cast<int8_t *>(h.sd_tab.data())[((size_t) b * SD_ROT + o) * SD_K + i] = (int8_t) std::floor(at(i) / st + 0.5);
+                    reinterpret_cast<float *>(h.sd_tab.data() + SD_STEP)[b * SD_ROT + o] = (float) st;
+                }
+            });
+        for (auto & t : th) t.join();
+    }
+    if (all) {
+        h.rot = sk_rotations();
+        sk_tables(h.rot, mean.data(), sk_dirs().data(), h.sk_tab, h.sk_ur);
+    }
+    return h;
 }
 
-float sk_build(const void * head, const float * mean, void * rot, uint8_t * out) {
-    const std::vector<double> r = sk_rotations();
-    std::vector<uint16_t> tab;
-    std::vector<float> ur;
-    sk_tables(r, mean, sk_dirs().data(), tab, ur);
-    CK(cudaMemcpy(rot, tab.data(), tab.size() * 2, cudaMemcpyHostToDevice));
+float sk_build(const void * head, const SketchHost & h, void * rot, uint8_t * out) {
+    const std::vector<double> & r = h.rot;
+    CK(cudaMemcpy(rot, h.sk_tab.data(), h.sk_tab.size() * 2, cudaMemcpyHostToDevice));
     std::vector<double> t(r.size()); // (outputs first, inputs in unit order: as the fp16 tables)
     std::vector<float> f(r.size());
     for (size_t b = 0; b < SK_NB; b++)
         for (int i = 0; i < 256; i++)
             for (int o = 0; o < 256; o++) f[(b * 256 + o) * 256 + unit_pos(i)] = (float) (t[(b * 256 + o) * 256 + unit_pos(i)] = r[(b * 256 + i) * 256 + o]);
     uint8_t * tmp = nullptr;
-    const size_t n1 = t.size() * 8, n2 = f.size() * 4, n3 = ur.size() * 4;
+    const size_t n1 = t.size() * 8, n2 = f.size() * 4, n3 = h.sk_ur.size() * 4;
     CK(cudaMalloc(&tmp, n1 + n2 + n3 + 16));
     float g = 0.f;
     const auto run = [&]() -> cudaError_t {
         cudaError_t e = cudaMemcpy(tmp, t.data(), n1, cudaMemcpyHostToDevice);
         if (e == cudaSuccess) e = cudaMemcpy(tmp + n1, f.data(), n2, cudaMemcpyHostToDevice);
-        if (e == cudaSuccess) e = cudaMemcpy(tmp + n1 + n2, ur.data(), n3, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemcpy(tmp + n1 + n2, h.sk_ur.data(), n3, cudaMemcpyHostToDevice);
         if (e == cudaSuccess) e = cudaMemset(tmp + n1 + n2 + n3, 0, 16);
         if (e == cudaSuccess) e = cudaFuncSetAttribute(k_build, cudaFuncAttributeMaxDynamicSharedMemorySize, BSM);
         if (e != cudaSuccess) return e;
@@ -532,53 +550,20 @@ float sk_build(const void * head, const float * mean, void * rot, uint8_t * out)
     return g;
 }
 
-void sd_build(const void * head, const std::vector<int> & ids, const float * mean, uint8_t * tab, uint8_t * out) {
-    const Mat m = *static_cast<const Mat *>(head);
-    constexpr int NR = 1024, CH = 256; // rows of the list the subspaces come from; per copy
-    const int step = std::max(1, (int) ids.size() / NR), nr = std::min(NR, (int) ids.size());
-    std::vector<float> x((size_t) nr * D);
-    uint8_t * tmp = nullptr;
-    const size_t n0 = (size_t) CH * D * 4, n1 = (size_t) D * 4, n2 = ids.size() * 4;
-    CK(cudaMalloc(&tmp, n0 + n1 + n2));
-    const int * const di = reinterpret_cast<const int *>(tmp + n0 + n1);
+void sd_build(const void * head, const SketchHost & h, const std::vector<int> & ids, uint8_t * tab, uint8_t * out) {
+    int * di = nullptr;
+    CK(cudaMalloc(&di, ids.size() * 4));
     const auto run = [&]() -> cudaError_t {
-        cudaError_t e = cudaMemcpy(tmp + n0, mean, n1, cudaMemcpyHostToDevice);
-        if (e == cudaSuccess) e = cudaMemcpy(tmp + n0 + n1, ids.data(), n2, cudaMemcpyHostToDevice);
-        for (int r = 0; r < nr && e == cudaSuccess; r += CH) {
-            const int n = std::min(CH, nr - r);
-            k_rows<<<n, 128>>>(m, di + r * step, step, reinterpret_cast<const float *>(tmp + n0), reinterpret_cast<float *>(tmp));
-            e = cudaGetLastError();
-            if (e == cudaSuccess) e = cudaMemcpy(x.data() + (size_t) r * D, tmp, (size_t) n * D * 4, cudaMemcpyDeviceToHost);
-        }
-        if (e != cudaSuccess) return e;
-        std::vector<uint8_t> t(SD_TAB);
-        std::vector<std::thread> th;
-        for (int b = 0; b < SD_NB; b++)
-            th.emplace_back([&, b] {
-                std::vector<float> xb((size_t) nr * SD_K);
-                for (int r = 0; r < nr; r++) memcpy(xb.data() + (size_t) r * SD_K, x.data() + (size_t) r * D + b * SD_K, SD_K * 4);
-                std::vector<double> p;
-                subspace256(xb.data(), nr, SD_K, 20261226ull * 1000003ull + 2ull * (uint64_t) b, p);
-                for (int o = 0; o < SD_ROT; o++) { // each output's inputs as int8 times a step
-                    const auto at = [&](int i) { return o < 256 ? p[(size_t) i * 256 + o] : (double) mean[b * SD_K + i]; };
-                    double mx = 0.0;
-                    for (int i = 0; i < SD_K; i++) mx = std::max(mx, std::fabs(at(i)));
-                    const double st = mx > 0.0 ? mx / 127.0 : 1.0;
-                    for (int i = 0; i < SD_K; i++)
-                        reinterpret_cast<int8_t *>(t.data())[((size_t) b * SD_ROT + o) * SD_K + i] = (int8_t) std::floor(at(i) / st + 0.5);
-                    reinterpret_cast<float *>(t.data() + SD_STEP)[b * SD_ROT + o] = (float) st;
-                }
-            });
-        for (auto & q : th) q.join();
-        e = cudaMemcpy(tab, t.data(), t.size(), cudaMemcpyHostToDevice);
+        cudaError_t e = cudaMemcpy(tab, h.sd_tab.data(), h.sd_tab.size(), cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemcpy(di, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
         if (e == cudaSuccess) e = cudaFuncSetAttribute(kd_build, cudaFuncAttributeMaxDynamicSharedMemorySize, DSM);
         if (e != cudaSuccess) return e;
-        kd_build<<<((int) ids.size() + 15) / 16, BT, DSM>>>(m, di, (int) ids.size(), tab, out);
+        kd_build<<<((int) ids.size() + 15) / 16, BT, DSM>>>(*static_cast<const Mat *>(head), di, (int) ids.size(), tab, out);
         e = cudaGetLastError();
         return e == cudaSuccess ? cudaDeviceSynchronize() : e;
     };
     const cudaError_t e = run();
-    cudaFree(tmp);
+    cudaFree(di);
     CK(e);
 }
 

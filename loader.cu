@@ -3,7 +3,6 @@
 
 #include "engine_impl.h"
 #include "load_checks.h"
-#include "sketch.h"
 
 #ifdef _WIN32
 void mk_win_release_pages(const void * p, size_t n); // compat_win32.cpp (compat_win32.h is part of the kernel object)
@@ -263,20 +262,18 @@ void MKEngine::Impl::sk_make() {
     if (!hw.sd && !hw.sk) return;
     auto _ = lc.scope("output sketch");
     const auto t0 = lclk::now();
-    const std::vector<float> mean = sk_mean(&hw.head);
-    if (hw.sd)
-        sd_build(&hw.head, std::vector<int>(dv_ids.begin(), dv_ids.begin() + sk_rows), mean.data(), const_cast<uint8_t *>(hw.sd_rot),
-                 const_cast<uint8_t *>(hw.sd));
+    const SketchHost h = sk_bg.get();
     const double t1 = lsec(t0);
+    if (hw.sd)
+        sd_build(&hw.head, h, std::vector<int>(dv_ids.begin(), dv_ids.begin() + sk_rows), const_cast<uint8_t *>(hw.sd_rot), const_cast<uint8_t *>(hw.sd));
     if (hw.sk) {
-        hw.sk_gmax = sk_build(&hw.head, mean.data(), const_cast<__half *>(hw.sk_rot), const_cast<uint8_t *>(hw.sk));
+        hw.sk_gmax = sk_build(&hw.head, h, const_cast<__half *>(hw.sk_rot), const_cast<uint8_t *>(hw.sk));
         CK(mkl::set_cW(&hw.sk_gmax, sizeof(float), offsetof(ModelW, sk_gmax)));
     }
-    if (hw.sd && mk_verbose())
-        fprintf(stderr, "[mk] output layer: a 1-bit sketch of the draft vocabulary's %d rows (%.1f MiB) in %.2f s\n", sk_rows,
-                (double) ((sk_rows + 15) / 16) * SD_TILE / 1048576.0, t1);
-    if (hw.sk && mk_verbose())
-        fprintf(stderr, "[mk] output layer: a 1-bit sketch of every row (%.1f MiB) in %.2f s\n", (double) SK_NT * SK_TILE / 1048576.0, lsec(t0) - t1);
+    if (mk_verbose())
+        fprintf(stderr, "[mk] output layer: 1-bit sketches of %d draft words (%.1f MiB) and %d of all words (%.1f MiB) in %.2f s, %.2f s of it waiting for the host's part\n",
+                hw.sd ? sk_rows : 0, hw.sd ? (double) ((sk_rows + 15) / 16) * SD_TILE / 1048576.0 : 0.0, hw.sk ? VOCAB : 0,
+                hw.sk ? (double) SK_NT * SK_TILE / 1048576.0 : 0.0, lsec(t0), t1);
 }
 
 void MKEngine::Impl::sk_report() {
@@ -298,6 +295,13 @@ void MKEngine::Impl::dq4_make(const gguf::Tensor & t, const std::vector<int> & i
     });
 }
 
+// the model file's lm_head for what the load computes from it on the host beside the uploads; null: another shape, or a type without a
+// dequantisation (the load refuses it at the head, which up_mat checks)
+const gguf::Tensor * MKEngine::Impl::head_src() const {
+    const auto t = file.tensors.find("output.weight");
+    return t != file.tensors.end() && shape2(t->second.ne, D, VOCAB) && ggml_get_type_traits((ggml_type) t->second.type)->to_float ? &t->second : nullptr;
+}
+
 void MKEngine::Impl::rq_start(const std::vector<int> & dq4_ids) {
     rq_bg = has_mtp;
     if (!rq_bg) return;
@@ -308,12 +312,7 @@ void MKEngine::Impl::rq_start(const std::vector<int> & dq4_ids) {
         const auto it = mf.tensors.find("blk." + std::to_string(NL) + "." + r);
         if (it != mf.tensors.end() && requant_type(it->second.type)) ts.push_back(&it->second);
     }
-    // the draft head's copy reads the model file's lm_head (another shape, or a type without a dequantisation: the load
-    // refuses it at the head, which up_mat checks)
-    const auto ht = file.tensors.find("output.weight");
-    const gguf::Tensor * head = ht != file.tensors.end() && shape2(ht->second.ne, D, VOCAB) &&
-                                        ggml_get_type_traits((ggml_type) ht->second.type)->to_float
-                                    ? &ht->second : nullptr;
+    const gguf::Tensor * head = head_src();
     rq_dq4_ids = head ? dq4_ids : std::vector<int>();
     rq_th.t = std::thread([this, ts, head] {
         auto t0 = lclk::now();
@@ -1041,6 +1040,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         }
         rq_start(dq4_ids);
     }
+    if (const gguf::Tensor * t = draft_sk || head_sk ? head_src() : nullptr)
+        sk_bg = std::async(std::launch::async, [t, ids = draft_sk ? dv_file : std::vector<int>(), all = head_sk] {
+            return sk_host(t->data, (int) t->type, ids, all);
+        });
     wrec_on = true; // (MK_WDIGEST: the weight allocations from here to token_embd, without the draft ids)
     for (int i = 0; i < (has_mtp ? NLA : NL); i++) { // (no MTP block: hw.L[NL] stays empty)
         LayerW & L = hw.L[i];

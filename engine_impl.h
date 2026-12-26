@@ -5,9 +5,11 @@
 #include <array>
 #include <deque>
 #include <exception>
+#include <future>
 #include "env_num.h"
 #include "mk_shared.cuh"
 #include "mk_launch.h"
+#include "sketch.h"
 #include "host_pin.h" // (every pinned host allocation: mk_host_alloc / mk_host_free)
 #include "copy_index.h"
 #include "watchdog.h" // (before loader.cuh, which uses it inside namespace mk)
@@ -584,6 +586,8 @@ struct MKEngine::Impl {
     // vocabulary's rows come first in it) and scores exactly only the words that can still matter: the same tokens but for a
     // proven chance below 1e-12 per row (docs/SKETCH.md). Policy key msk=0|1 switches it.
     bool head_sk = false;
+    std::future<SketchHost> sk_bg; // (the load's: the host's part of the tables, beside the uploads)
+    const gguf::Tensor * head_src() const;
     void sk_alloc();
     void sk_make();
 
