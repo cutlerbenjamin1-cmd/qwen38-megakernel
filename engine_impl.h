@@ -99,7 +99,7 @@ struct MKEngine::Impl {
         // sampled reply also the best `feed` words of each verified row (0: none)
         int newest = 1, feed = 8;
         // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5)
-        int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX;
+        int tune = TUNE_FDISC | TUNE_ADISC, mix8 = INT_MAX, mix5 = INT_MAX;
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);
