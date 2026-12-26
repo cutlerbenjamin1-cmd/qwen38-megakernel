@@ -3,9 +3,9 @@
 //
 // attn_core_row: split-K decode attention over (kv head, chunk) items on the row format, every row count and context. attn_core_t's
 // partition (attn_dims, attn_chunk), item prologue and results (partials, (m, l) in natural units), its own arithmetic: Q int8 with
-// one scale per row, a score = one int32 sum x Q's scale x K's scale + log2 of V's scale, P rounded to u8 against the row's largest
-// value in the tile (8 / 8 slots: to 16 bits, two products), P V in int32 per tile. Each of a row's floats
-// depends on its own position and the keys before it alone, never on T.
+// one scale per row, a score = one int32 sum x Q's scale x K's scale + log2 of V's scale, P cut to u8 against the row's largest
+// value in the tile, the rest carried to the lane's next position (8 / 8 slots: 16 bits, two products), P V in int32 per tile. Each of a
+// row's floats depends on its own position and the keys before it alone, never on T.
 //
 // One block barrier per interval; tile t of the chunk goes through the intervals
 //   t - NSK        K(t) and V(t)'s 16 B per row are issued (t + 3 - NSV: V(t)'s codes)
@@ -263,7 +263,6 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                 // ---- softmax of tile jt - 1. Lane l4 of a row's quad holds positions 8 k + 2 l4 + {0, 1} (k 0 .. 3), columns 8 l4 ..
                 if (jt >= 1 && jt <= ntl) {
                     const int jp = jt - 1, b = jp & 1, tb = tpos(jp), l4 = tig;
-                    constexpr float pc = FINE ? 49152.f : 49152.5f; // P x 255 in the second byte of e x 255 + 1.5 x 2^15: rounded, or cut with 8 more bits below
                     const float4 * const ivp = reinterpret_cast<const float4 *>(sI + (jp % 3) * TP + 8 * l4);
                     const float4 iv0 = ivp[0], iv1 = ivp[1];
                     const float iv[8] = {iv0.x, iv0.y, iv0.z, iv0.w, iv1.x, iv1.y, iv1.z, iv1.w};
@@ -288,12 +287,15 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                         const float2 ml = *reinterpret_cast<const float2 *>(st);
                         const float mn = fmaxf(ml.x, mt), al = kvr_ex2(__fsub_rn(ml.x, mn)), pm = kvr_ex2(__fsub_rn(mt, mn));
                         float ps = 0.f;
-                        unsigned w[8];
+                        // P x 255 in the second byte of e x 255 + 1.5 x 2^15 (0x47400000), cut, with 8 more bits in the first: FINE uses both,
+                        // else the first byte is added to the lane's next position (0.5 to its first): their sum is right to half a step
+                        unsigned w[8], rest = 128u;
 #pragma unroll
                         for (int k = 0; k < 8; k++) {
                             const float e = kvr_ex2(__fsub_rn(s[k], mt));
                             ps = __fmaf_rn(e, iv[k], ps);
-                            w[k] = __float_as_uint(__fmaf_rn(e, 255.f, pc));
+                            w[k] = __float_as_uint(__fmaf_rn(e, 255.f, __uint_as_float(0x47400000u | (FINE ? 0u : rest))));
+                            rest = w[k] & 0xffu;
                         }
                         ps = __fadd_rn(ps, __shfl_xor_sync(0xffffffffu, ps, 2));
                         ps = __fadd_rn(ps, __shfl_xor_sync(0xffffffffu, ps, 1));

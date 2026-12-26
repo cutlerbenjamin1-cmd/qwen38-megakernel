@@ -6,11 +6,11 @@
 // - Scores: warp half hf takes positions 32 hf .. + 31. One int32 sum over the 256 dims (8 chained m16n8k32 MMAs, s8 Q x u8 K; the first
 //   accumulator takes 128 sum(Q) off), one multiply-add by Q's scale and one by K's, which adds log2 of V's scale S_v.
 // - So the online softmax runs on P S_v, which is what multiplies V's integers: P S_v against the row's largest value in the step is
-//   rounded to u8, the row sum takes P S_v / S_v before rounding, and outputs are o / l as ever.
+//   cut to u8, the rest carried to the lane's next position, the row sum takes P S_v / S_v before the cut, and outputs are o / l as ever.
 // - P V: half hf takes dims 128 hf .. + 127. Two chained m16n8k32 MMAs over the 64 positions, one int32 result scaled into the fp32 sums:
 //   the kernel is bound by its instruction count, and these two multiply-adds per output and step are its largest part.
-// - 8 / 8 slots take P in 16 bits, the low 8 in products of their own: its rounding to 8 is the largest error of this arithmetic,
-//   more than K, V and Q in 8 bits together. Low-bit rows' own rounding is larger.
+// - 8 / 8 slots take P in 16 bits, the low 8 in products of their own: rounded to 8 its error would be larger than
+//   that of K, V and Q in 8 bits together. Low-bit rows' own rounding is larger still.
 // Steps are absolute (positions 64 i ..), so a row's result does not depend on its chunk or on how the work is split.
 // A step's life: copied during the P V products of step i - 2, converted (K's bytes in place, V to words of four positions) beside the
 // score products of step i - 1, whose tensor cores leave the other units idle, read in step i. Two block barriers per step: at its start
@@ -537,10 +537,10 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
             const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
             const float al0 = a9_ex2(m0 - mn0), al1 = a9_ex2(m1 - mn1), pm0 = a9_ex2(mx0 - mn0), pm1 = a9_ex2(mx1 - mn1);
             float ps0 = 0.f, ps1 = 0.f; // this warp's part of the row sums, in units of pm
-            // P x 255 in the second byte of e x 255 + 1.5 x 2^15: rounded, or (fine) cut, with 8 more bits in the first byte
+            // P x 255 in the second byte of e x 255 + 1.5 x 2^15 (0x47400000), cut, with 8 more bits in the first: fine uses both,
+            // else the first byte is added to the lane's next position of the row (0.5 to its first): their sum is right to half a step
             constexpr bool fine = KB == 8 && VB == 8;
-            constexpr float pc = fine ? 49152.f : 49152.5f;
-            unsigned pw[4], pl[4];
+            unsigned pw[4], pl[4], rest[2] = {128u, 128u};
 #pragma unroll
             for (int h = 0; h < 2; h++) { // P words: rows g8, g8 + 8 x positions 32 hf + 16 h + 2 t4 + {0, 1, 8, 9}
                 unsigned w[2][4];
@@ -551,7 +551,8 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
                         const float e = a9_ex2(s[2 * h + ni][j] - (j < 2 ? mx0 : mx1));
                         float & ps = j < 2 ? ps0 : ps1;
                         ps = fmaf(e, iv[2 * h + ni][j & 1], ps);
-                        w[ni][j] = __float_as_uint(fmaf(e, 255.f, pc));
+                        w[ni][j] = __float_as_uint(fmaf(e, 255.f, __uint_as_float(0x47400000u | (fine ? 0u : rest[j >> 1]))));
+                        rest[j >> 1] = w[ni][j] & 0xffu;
                     }
                 pw[2 * h] = __byte_perm(__byte_perm(w[0][0], w[0][1], 0x0051), __byte_perm(w[1][0], w[1][1], 0x0051), 0x5410);
                 pw[2 * h + 1] = __byte_perm(__byte_perm(w[0][2], w[0][3], 0x0051), __byte_perm(w[1][2], w[1][3], 0x0051), 0x5410);

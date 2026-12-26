@@ -527,7 +527,7 @@ struct RefIn {
     int kvrc, win;
     const __half * q; // [rows][NH][HD]
     bool exa;
-    bool rf;       // the row format: Q with one scale per row, P rounded to u8 per step of A9R_P positions
+    bool rf;       // the row format: Q with one scale per row, P in u8 per step of A9R_P positions
     bool a2, kf16; // pk_attn2: Q K^T in fp16 (Q as stored); kf16: the K tiles converted to fp16 (the q8 cache's formats)
 };
 struct RefStat {
@@ -585,7 +585,7 @@ void ref_row(const RefIn & c, int T, int n0, int t, int h, const float * y, std:
         s[p] = std::exp(s[p] - M);
         l += s[p];
     }
-    double yr[HD] = {}, aw[HD] = {}, av[HD] = {}, pq[HD] = {}, tv[HD] = {}, tm = 0; // pq: P's rounding to u8 against the step's largest P S_v
+    double yr[HD] = {}, aw[HD] = {}, av[HD] = {}, pq[HD] = {}, tv[HD] = {}, tm = 0; // pq: P in u8 against the step's largest P S_v, less than a step off (cut, with the rest of the position before)
     for (int p = 0; p <= P; p++) {
         const float * v = c.vr && p >= ws ? c.vr->row(g, p % c.kvrc) : c.vm->row(g, p);
         const double w = s[p];
@@ -599,7 +599,7 @@ void ref_row(const RefIn & c, int T, int n0, int t, int h, const float * y, std:
             tm = std::max(tm, w * Sv);
             for (int d = 0; d < HD; d++) tv[d] += std::fabs(v[d]) / Sv;
             if (p % A9R_P == A9R_P - 1 || p == P) {
-                for (int d = 0; d < HD; d++) pq[d] += tm / 255 * (0.501 * tv[d] + 3.0), tv[d] = 0;
+                for (int d = 0; d < HD; d++) pq[d] += tm / 255 * (1.001 * tv[d] + 3.0), tv[d] = 0;
                 tm = 0;
             }
         }
