@@ -19,22 +19,23 @@ MK_COPY_ORACLE
 MK_CORS_ORIGINS MK_CUDAMALLOC MK_DATTN MK_DRAFT MK_DRAFT_Q4 MK_EMBD_DEVICE MK_EXACT MK_EXACT_REUSE MK_EXACT_SEG
 MK_EXACT_SPLIT MK_FAULT MK_FFMPEG MK_GSB MK_GSB_REPS MK_HOST MK_IMAGE_ALPHA MK_IMAGE_CACHE_MB MK_IMAGE_MAX_PIXELS
 MK_IMAGE_MAX_TOKENS MK_IMAGE_WEBP MK_IQ4NL_Q8 MK_K1
-MK_K2 MK_K6 MK_K8 MK_K8_NT MK_KEEP_WARM_LOAD MK_KEEP_WARM_S MK_KV MK_KV_EMU_SPEC MK_KV_WIN MK_KV_WIN_ALL MK_L2_ATTN
+MK_K2 MK_K6 MK_K8 MK_K8_NT MK_KEEP_CONVERSATIONS MK_KEEP_IDLE_S MK_KEEP_MIB
+MK_KEEP_WARM_LOAD MK_KEEP_WARM_S MK_KV MK_KV_EMU_SPEC MK_KV_WIN MK_KV_WIN_ALL MK_L2_ATTN
 MK_L2_ATTN_CTX MK_L2_CK MK_L2_DN MK_L2_MTP MK_L2_MTP_KEEP MK_L2_MTP_R MK_L2_TOP MK_LOADLOG MK_LOAD_ASYNC MK_LOAD_GPURL
 MK_LOAD_IO MK_LOAD_PINBG MK_LOAD_POOL MK_LOAD_RQBG MK_LOOKUP MK_MAX_BODY_MB MK_MAX_CONNECTIONS MK_MAX_IMAGES
 MK_MAX_INFLIGHT_MB
 MK_MAX_VIDEO_FRAMES MK_MEMLOG MK_MIN_P MK_MMPROJ MK_MODEL MK_MTP MK_MTP_KVC MK_MTP_Q4 MK_MTP_WIN MK_NO_MTP MK_PARK_MIB
 MK_PAR_RMAX MK_PFX MK_PF_BN MK_PF_CAP MK_PF_CHUNK MK_PF_GAPS MK_PF_GLU_MIX MK_PF_MIX MK_PF_PARTS MK_PF_PROFILE
 MK_PF_SLOTS MK_PF_SOLO MK_PF_SYNC
-MK_PF_Y1 MK_PLAIN MK_POISON MK_POISON_LOG MK_POISON_SKIP MK_POLICY MK_PREFILL MK_PROFILE MK_PROFILE_SEQ MK_PROF_DUMP
-MK_PROF_DUMP_FILE MK_PROF_DUMP_N MK_PYTHON MK_RC MK_REASONING_FORMAT MK_REENC3 MK_REQUEST_TIMEOUT_S MK_RESERVE_EARLY
-MK_SIDE_MAX MK_SLOW_PCT MK_SLOT_CK MK_SLOT_RESERVE_MIB MK_SLOT_SPILL MK_SPEC_LOG_FILE MK_STACK_LIMIT MK_STATE MK_STATE_WARM_MS MK_STEP_AHEAD
-MK_STORE_CHUNK_MIB MK_STORE_LIVE MK_TEMP MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT MK_THINK_CAP MK_TIMEOUT_S MK_TOP_K MK_TOP_P MK_VERBOSE
+MK_PF_Y1 MK_PLAIN MK_POISON MK_POISON_LOG MK_POISON_SKIP MK_POLICY MK_PREFILL MK_PROFILE MK_PROFILE_ALT MK_PROFILE_ALT_FILE MK_PROFILE_SEQ
+MK_PROF_DUMP MK_PROF_DUMP_FILE MK_PROF_DUMP_N MK_PYTHON MK_RC MK_REASONING_FORMAT MK_REENC3 MK_REQUEST_TIMEOUT_S MK_RESERVE_EARLY
+MK_SIDE_MAX MK_SLOW_PCT MK_SLOT_CK MK_SLOT_RESERVE_MIB MK_SLOT_SPILL MK_SOLO MK_SPEC_LOG_FILE MK_STACK_LIMIT MK_STATE
+MK_STATE_WARM_MS MK_STEP_AHEAD MK_STORE_CHUNK_MIB MK_STORE_LIVE MK_TEMP MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT MK_THINK_CAP MK_TIMEOUT_S MK_TOP_K MK_TOP_P MK_VERBOSE
 MK_VIDEO_CACHE_MB MK_VIDEO_CODECS MK_VIDEO_FPS
 MK_VIDEO_MAX_TOKENS MK_VOCAB_SERIAL MK_VRAM_MARGIN MK_VRAM_OVERCOMMIT MK_WATCHDOG MK_WATCHDOG_SPIN MK_WDIGEST
 """.split())
 ENV_PATHS = frozenset("MK_MODEL MK_MMPROJ MK_MTP MK_CHAT_TEMPLATE_FILE MK_FFMPEG MK_CONSOLE_LOG MK_SPEC_LOG_FILE "
-                      "MK_PROF_DUMP_FILE MK_PYTHON MK_COPY_ORACLE".split())
+                      "MK_PROF_DUMP_FILE MK_PYTHON MK_COPY_ORACLE MK_KEEP_CONVERSATIONS".split())
 # shown as (set): the key, and the names of the user's machines and the origins of their web UIs (MK_HOST, the bind
 # address, stays: it tells why a LAN client cannot connect)
 ENV_SET = frozenset("MK_API_KEY MK_ALLOW_HOSTS MK_CORS_ORIGINS".split())
@@ -65,7 +66,7 @@ class InfoMixin:
     METRICS = ("requests", "requests_bad", "requests_failed", "requests_cancelled", "deferred", "prompt_tokens",
                "prompt_tokens_reused", "prompt_seconds", "tokens_predicted", "predicted_seconds", "decode_cycles",
                "draft_tokens", "draft_tokens_accepted", "side_requests", "side_dropped", "side_kept", "side_resumed", "parks",
-               "park_restores", "park_evictions", "thinking_cut")
+               "park_restores", "park_evictions", "keep_saves", "keep_loads", "thinking_cut")
     _mlock = threading.Lock()
     t_start = 0.0
     warm_s = 0.0
@@ -131,6 +132,7 @@ class InfoMixin:
                 "parked_low": self.store_gauge[5],
                 "side_conversations": bool(self.side_keep()), "used_mib": round(self.store_gauge[1] / 2**20, 1),
                 "allocated_mib": round(self.store_gauge[2] / 2**20, 1)},
+            "saved_conversations": None if self.keep is None else self.keep.info(),
             "vision": None if v is None else {
                 "mmproj": os.path.basename(str(g(a, "mmproj", ""))), "backend": g(v, "backend"),
                 "threads": g(v, "n_threads"), "image_min_tokens": g(a, "image_min_tokens"),
@@ -227,6 +229,10 @@ class InfoMixin:
              m["park_evictions"]),
             ("megakernel:parked_conversations", "gauge", "Conversations parked in host memory now.", self.store_gauge[0]),
             ("megakernel:host_cache_bytes", "gauge", "Host memory in use by parked conversations.", self.store_gauge[1]),
+            ("megakernel:saves_total", "counter", "Conversations saved to disk.", m["keep_saves"]),
+            ("megakernel:save_loads_total", "counter", "Saved conversations loaded from disk.", m["keep_loads"]),
+            ("megakernel:save_bytes_written_total", "counter", "Bytes written to disk for saved conversations.",
+             self.keep.written if self.keep is not None else 0),
         ]
         return "".join(f"# HELP {n} {h}\n# TYPE {n} {t}\n{n} {v:g}\n" if isinstance(v, float) else
                        f"# HELP {n} {h}\n# TYPE {n} {t}\n{n} {v}\n" for n, t, h, v in rows)

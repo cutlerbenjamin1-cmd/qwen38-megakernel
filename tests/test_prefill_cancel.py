@@ -452,8 +452,8 @@ EXPORT int mkt_feed(int len, const int * t, int n) {
     const std::vector<int> v(t, t + n);
     int r;
     try {
+        mkfeed::toks() = &v; // (as mk_feed does it: set for both calls)
         E.truncate(len);
-        mkfeed::toks() = &v;
         r = E.prefill(v, {}, -1, {});
     } catch (const std::exception & e) {
         msg = e.what(), r = -3;
@@ -753,6 +753,20 @@ class PrefillCancel(unittest.TestCase):
                 counted = reply[:5] + line + [r]
                 self.assertEqual(got[2], [counted.count(t) for t in range(VOCAB)])
             self.assertEqual(self.L.mkt_feed(703, _ints(line), 1), ERROR)  # (behind the committed position)
+
+    def test_a_refused_feed_leaves_the_reply_as_it_is(self):
+        """an id outside the vocabulary, or no room in the context: the tokens behind the cut are still there"""
+        p = Prompt.make(random.Random(22), CTX - 15)
+        self.open()
+        self.assertGreaterEqual(self.feed(p), 0, self.L.mkt_msg())
+        self.L.mkt_emit(_ints([11, 12, 13, 14]), 4)
+        seq, state, at = self.seq(), self.state(), CTX - 12  # (two of the five emitted tokens stay)
+        for line, why in (([1, VOCAB, 2], b"out of range"), ([1, -1], b"out of range"), ([1, 2, 3, 4, 5], b"exceed the context")):
+            self.assertEqual(self.L.mkt_feed(at, _ints(line), len(line)), ERROR)
+            self.assertIn(why, self.L.mkt_msg())
+            self.assertEqual((self.seq(), self.state()), (seq, state), line)
+        r = self.L.mkt_feed(at, _ints([1, 2, 3, 4]), 4)
+        self.assertEqual(self.seq(), seq[:at] + [1, 2, 3, 4, r], self.L.mkt_msg())
 
     # ---- the decode counters ----
     def test_a_slots_reset_leaves_the_own_sequences_counters(self):

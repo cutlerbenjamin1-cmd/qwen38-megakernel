@@ -49,6 +49,15 @@ const std::vector<int> *& toks();
 int & len();
 }
 
+namespace mkkeep { // (state_files.cu)
+std::string desc(MKEngine & e);
+int rows(MKEngine & e, int id, int a, int b, char * buf, int cap);
+int ck(MKEngine & e, int id, int pos, char * buf, int cap, int * mtp_valid);
+std::vector<int> spans(MKEngine & e, int id);
+void put_rows(MKEngine & e, int a, int b, int upto, const char * buf, int n);
+void put(MKEngine & e, const std::vector<int> & toks, const std::vector<int> & grids, int mtp_valid, const char * block, int n);
+}
+
 namespace {
 thread_local std::string g_err; // mk_last_error's text
 
@@ -399,6 +408,16 @@ template <class F> int guarded_prefill(void * hp, F f) {
 // any, ends. False: it failed and the sequence is reset (mk_last_error)
 bool settled(void * hp) {
     return !static_cast<Handle *>(hp)->ahead || guarded(hp, [](MKEngine *) { return 0; }) == 0;
+}
+
+// guarded for a call that only copies: the keep-warm load goes on beside it (a cycle that runs ahead ends first)
+template <class F> int beside_warm(void * hp, F f) {
+    if (!settled(hp)) return -1;
+    try {
+        return f(static_cast<Handle *>(hp)->eng);
+    } catch (...) {
+        return guarded(hp, [](MKEngine *) -> int { throw; });
+    }
 }
 
 // a caller's array of n ints (n <= 0: none; a null array of n > 0 is refused)
@@ -1077,6 +1096,42 @@ int mk_park_drop(void * hp, int id) {
 long long mk_park_need(void * hp, int max_checkpoints) {
     if (!settled(hp)) return -1;
     return caught(-1LL, [&] { return (long long) static_cast<Handle *>(hp)->eng->park_need(max_checkpoints); });
+}
+
+// ---- a conversation's state in the caller's buffers (qwen38_mk_c.h; MKEngine::Impl::keep_*) ----
+int mk_keep_desc(void * hp, char * buf, int cap) {
+    return beside_warm(hp, [&](MKEngine * e) {
+        const std::string s = mkkeep::desc(*e);
+        if (buf && cap > 0) memcpy(buf, s.data(), std::min(s.size(), (size_t) cap));
+        return (int) s.size();
+    });
+}
+int mk_keep_rows(void * hp, int id, int a, int b, char * buf, int cap) {
+    return beside_warm(hp, [&](MKEngine * e) { return mkkeep::rows(*e, id, a, b, buf, cap); });
+}
+int mk_keep_ck(void * hp, int id, int pos, char * buf, int cap, int * mtp_valid) {
+    return beside_warm(hp, [&](MKEngine * e) { return mkkeep::ck(*e, id, pos, buf, cap, mtp_valid); });
+}
+int mk_keep_spans(void * hp, int id, int * out, int cap) {
+    return beside_warm(hp, [&](MKEngine * e) {
+        const auto v = mkkeep::spans(*e, id);
+        if (out)
+            for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
+        return (int) v.size();
+    });
+}
+int mk_keep_put_rows(void * hp, int a, int b, int upto, const char * buf, int n) {
+    return guarded(hp, [&](MKEngine * e) {
+        mkkeep::put_rows(*e, a, b, upto, buf, n);
+        return 0;
+    });
+}
+int mk_keep_put(void * hp, const int * toks, int n, const int * spans, int nspans, int mtp_valid, const char * ck, int nck) {
+    return guarded(hp, [&](MKEngine * e) {
+        if (nspans < 0 || nspans > INT_MAX / 3) throw std::runtime_error("mk_keep_put: the number of images");
+        mkkeep::put(*e, vec(toks, n), vec(spans, 3 * nspans), mtp_valid, ck, nck);
+        return 0;
+    });
 }
 
 // the GPU's memory as the driver reports it, every program's use counted: 0, or -1

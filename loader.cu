@@ -739,6 +739,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (MK_DEV)
         fprintf(stderr, "[mk] developer build%s: one model file's weight types, no parallel slots\n",
                 MK_DEV_BITS ? " for bits only (its speed means nothing)" : "");
+    if (MK_SOLO_MOD && !solo) fprintf(stderr, "[mk] MK_SOLO=0: every decode launch runs the parallel slots' kernel\n");
     if (file.strs["general.architecture"] != "qwen35") throw std::runtime_error("expected qwen35 architecture");
     // block_count NLA: the 64 layers + the MTP layer; NL: a conversion without the MTP layer
     if ((file.ints["qwen35.block_count"] != NLA && file.ints["qwen35.block_count"] != NL) || file.ints["qwen35.embedding_length"] != D)
@@ -822,7 +823,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         }
     };
     // refused before the read-ahead, the CUDA context and the weights (the metadata and the draft vocabulary file only): the
-    // KV cache's settings and the prefill chunk (the engine reads the chunk again where it needs it), the draft vocabulary,
+    // KV cache's settings, the prefill chunk and pf_switches' (the engine reads them again where it needs them), the draft vocabulary,
     // token_embd's type, and an lm_head type no re-encode of want()'s makes Q6_K or Q8_0 (the head check after its upload
     // decides the others)
     const char * kv_env = getenv("MK_KV");
@@ -831,6 +832,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     const mkload::KvSpec kv_spec = mkload::parse_kv(want_kv ? kv_env : "", N_ATT_SLOTS);
     const int kv_win = mkload::parse_kv_win(getenv("MK_KV_WIN"), want_kv);
     mkenv::opt_int("MK_PF_CAP");
+    pf_switches();
     std::vector<int> dv_file; // (the draft vocabulary's ids: 2 .. VOCAB)
     if (!draft_vocab.empty() && has_mtp) { // (no MTP block: no draft head)
         std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(draft_vocab.c_str(), "rb"), fclose); // (a UTF-8 path on Windows too)

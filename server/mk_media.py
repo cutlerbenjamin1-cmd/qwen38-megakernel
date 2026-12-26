@@ -245,12 +245,12 @@ def webp_size(data):
         if at + 8 > len(data):
             break
         kind, n, p = data[at:at + 4], u(at + 4, 4), at + 8
-        if kind == b"VP8X" and n >= 10:
+        if kind == b"VP8X" and n >= 10 and p < len(data):
             if data[p] & 2:
                 raise ValueError("an animated WebP is not supported: send one frame of it as PNG or JPEG, or all of it as a GIF "
                                  "or MP4 video")
             canvas = u(p + 4, 3) + 1, u(p + 7, 3) + 1
-        elif kind == b"VP8 " and n >= 10 and data[p + 3:p + 6] == b"\x9d\x01\x2a" or kind == b"VP8L" and n >= 5 and data[p] == 0x2f:
+        elif kind == b"VP8 " and n >= 10 and data[p + 3:p + 6] == b"\x9d\x01\x2a" or kind == b"VP8L" and n >= 5 and data[p:p + 1] == b"\x2f":
             size = (u(p + 6, 2) & 0x3fff, u(p + 8, 2) & 0x3fff) if kind == b"VP8 " else (
                 (u(p + 1, 4) & 0x3fff) + 1, (u(p + 1, 4) >> 14 & 0x3fff) + 1)
             if canvas not in (None, size) or not min(size):
