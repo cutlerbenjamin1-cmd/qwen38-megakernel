@@ -1508,15 +1508,16 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         // (kv_store_qn), e.g. "V*=6r,K16=4r": comma-separated <K|V|*><slot>=<4..8>[r], slot 0..15 = attention layer
         // 4 slot + 3, 16 = MTP block, * or empty = all slots; r: stored Hadamard-rotated (K: the queries get the same
         // rotation; V: the head's attention output is rotated back)
-        const int kv_row = MK_KV_EMU ? 0 : mkenv::env_int("MK_KV_ROW", 1);
+        // (2: neither the deep pass nor MK_ATT_I8's kernels read 8 / 8 layers in it)
+        const int kv_row = MK_KV_EMU ? 0 : std::min(mkenv::env_int("MK_KV_ROW", 2), MAXD > 8 || hb.att_i8 ? 1 : 2);
         for (int s = 0; s < N_ATT_SLOTS; s++) {
             const bool on = s < kv_slots; // (no MTP block: its slot is not allocated)
             hb.kvb[0][s] = on ? kv_spec.bits[0][s] : 8;
             hb.kvb[1][s] = on ? kv_spec.bits[1][s] : 8;
             hb.kvr[s] = on && kv_spec.rot[0][s];
             hb.kvrv[s] = on && kv_spec.rot[1][s];
-            // MK_KV_ROW: the row format (kvrow.cuh) for slots with K at 5 or 6 bits and V at 5, in place of a scale per 32 values;
-            // 2 (a measurement knob): for slots at 8 / 8 bits as well. It always stores both sides rotated
+            // MK_KV_ROW: the row format (kvrow.cuh) for slots with K at 5 or 6 bits and V at 5 and, from 2 on, those at 8 / 8 bits, in
+            // place of a scale per 32 values. It always stores both sides rotated
             const int kb = hb.kvb[0][s], vb = hb.kvb[1][s];
             hb.kvrow[s] = on && q8 && ((kv_row >= 1 && (kb == 5 || kb == 6) && vb == 5) || (kv_row == 2 && kb == 8 && vb == 8));
             if (hb.kvrow[s]) hb.kvr[s] = hb.kvrv[s] = 1;
@@ -1813,7 +1814,8 @@ std::string MKEngine::Impl::kv_label() const {
         ring |= hb.kvrp[0][sl] != nullptr || hb.kvrp[1][sl] != nullptr;
     }
     if (!low) return "q8_0";
-    return "MK_KV K " + k + " V " + v + (hb.kvwin > 0 && ring ? " + q8_0 window" : "");
+    if (k == "8r" && v == "8r" && hb.kvrow[0]) return "q8"; // (the 8-bit cache in the row format, MK_KV_ROW=2)
+    return "MK_KV K " + k + " V " + v + (hb.kvwin > 0 && ring ? hb.kvrow[0] ? " + 8-bit window" : " + q8_0 window" : "");
 }
 
 void MKEngine::Impl::load_report(double pf_wait, size_t pf_bytes) {
