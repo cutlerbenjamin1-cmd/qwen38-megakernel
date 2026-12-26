@@ -109,7 +109,7 @@ struct MKEngine::Impl {
         // sampled reply also the best `feed` words of each verified row (0: none)
         int newest = 1, feed = 8;
         // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5). mix8: 8-row launches gain
-        // from about 26k positions on (attn_core -2.5% at 45k, -5.8% at 109k), launches of up to 5 rows at no context
+        // from about 27k positions on (attn_core -3% at 45k, -5.8% at 109k), launches of up to 5 rows at no context
         int tune = TUNE_FDISC | TUNE_ADISC, mix8 = 28672, mix5 = INT_MAX;
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
         int msk = 1; // the main head on it (MK_HEAD_SK=1); 2: beside the full pass, every row compared
