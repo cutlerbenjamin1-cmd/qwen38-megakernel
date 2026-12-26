@@ -272,8 +272,8 @@ class MKEngine {
     // one of MK_SLOT_SHARE shared ones. A prompt saves these where the caller says its shared beginning ends (share_len: a
     // system prompt with tools; 0: not known) and where it leaves the prompts of the other slots, each 1,024 tokens or more
     // past what the slot reuses. pin is ignored.
-    // slots_step: one step of the given slots (two or more: one batched
-    // launch, each slot up to 1 + MAXT / n - 1 tokens), the tokens each emitted (a slot's first call after its prefill:
+    // slots_step: one step of the given slots, two or more in one batched launch (two: up to 4 tokens each, 8 with policy
+    // lwide; three and four: up to 5), the tokens each emitted (a slot's first call after its prefill:
     // the prefill's token only; empty: its context is full); a listed slot whose prompt is not fully fed (slot_prefill has
     // not returned 0) fails the call (std::runtime_error) before anything runs.
     // slots_step_mixed: pslot's next prompt chunk, then slots_step (a failed chunk steps nothing: no token is lost). pslot

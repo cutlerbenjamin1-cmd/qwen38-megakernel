@@ -506,8 +506,8 @@ struct Bufs {
     int * da_ls;            // [MA_PICK] the tiles its later passes read, ascending (mtp_pick)
     float * wvpart;  // wv split-K partial sums [WV_S][RMAX][D] (resid_wv)
     unsigned * wvcnt; // [2][D / 32] arrivals per 32-row group (out, ffn_down); the last arrival resets it to 0
-    int * err; // mapped host words, set only on failure: [0] no finite main logit (tested on the best logit; greedy without
-               // penalties: the best row sum before the norm scale) / invalid token, [1] MTP catch-up out of range
+    int * err; // mapped host words, set only on failure: [0] no finite main logit (tested on the best one) / invalid token,
+               // [1] MTP catch-up out of range
     Ctl * ctl_eg; // mapped host copy of ctl, written by block 0 at the end of every launch (mk_egress)
 };
 

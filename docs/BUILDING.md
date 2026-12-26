@@ -143,7 +143,8 @@ Build settings:
   scripts refuse it. On a quiet machine ptxas takes 3.5 minutes and 8 GiB for it.
 - **Developer build for bits only:** `make dev-bits` (Linux / WSL2) compiles the same source as relocatable device code:
   40 s of ptxas in under 1 GiB. It gives the same tokens, but every call in the kernel saves registers in memory, so its
-  speed says nothing.
+  speed says nothing. `make MK_RDC=-rdc=true` does the same with the whole source, parallel slots and all weight types
+  included: 3.5 minutes for the build with its host files, 1.5 GiB. Never time or package either.
 - **In active development, opt-in:** the deep pass (`-DMK_MAXD=16`) and int8 decode attention
   (`-DMK_ATT_I8=1`), alone or together: [EXPERIMENTAL.md](EXPERIMENTAL.md).
 - **Architecture:** `make` asks `nvidia-smi` for the first GPU's compute capability (sm_86 if it is missing); override

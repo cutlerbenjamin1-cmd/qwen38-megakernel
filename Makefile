@@ -14,6 +14,7 @@ MKFLAGS ?=
 # refused at load, scripts/package_release.sh refuses it.
 # DEV=bits (make dev-bits): the same source as relocatable device code: ptxas compiles each function alone, in 40 s and 0.8 GB
 # instead of 3.5 minutes and 8 GB. The same bits, but calls save registers in memory: never time it.
+# MK_RDC=-rdc=true without DEV: the whole source that way, parallel slots and every weight type, for bits only too.
 ifneq ($(filter 1 bits,$(DEV)),)
 override MKFLAGS := $(strip $(MKFLAGS) -DMK_DEV=1 $(if $(filter bits,$(DEV)),-DMK_DEV_BITS=1))
 MK_RDC = $(if $(filter bits,$(DEV)),-rdc=true)
@@ -96,7 +97,7 @@ build/nvflags: FORCE
 	@v=$$($(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\),.*/\1 \2/p'); set -- $$v; \
 		[ $$# != 2 ] || [ $$1 -gt 13 ] || { [ $$1 = 13 ] && [ $$2 -ge 2 ]; } || \
 		echo "warning: $(NVCC) is CUDA $$1.$$2; the engine is built and tested with CUDA 13.2 (docs/BUILDING.md)" >&2
-	@{ echo '$(NVCC) $(NVFLAGS)'; $(NVCC) --version 2>/dev/null | tail -n1; } > $@.tmp
+	@{ echo '$(NVCC) $(NVFLAGS)$(if $(MK_RDC), $(MK_RDC))'; $(NVCC) --version 2>/dev/null | tail -n1; } > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log

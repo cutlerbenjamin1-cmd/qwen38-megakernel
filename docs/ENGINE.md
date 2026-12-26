@@ -117,9 +117,9 @@ DeltaNet's input projections and the FFN's gate and up: the writers see its norm
 made at load (12 MiB). The file names the channel itself: training gives it the smallest weight in nearly every FFN
 norm, 7.7 times below the layer's median, where the next channel is 2.4 times below; the load takes the smallest one if
 it is at least 4 times below, and a model without such a channel keeps the plain rounding. Against the engine's exact path the
-KL of decoded rows falls by 30% (q8 cache, behind 4k to 38k tokens) and 32% (short prompts), at no measurable cost with
-four parallel slots. A layer whose gate, up or projection is not in the tensor-core layout keeps the plain rounding
-(Q3_K: one FFN of UD-Q4_K_XL). `MK_LOUD=0` or the policy key `loud=0` switch it off.
+KL of decoded rows falls by 30% (q8 cache, behind 4k to 38k tokens) and 32% (short prompts). It costs one
+conversation 0.07 ms a cycle (0.3%), four parallel slots nothing measurable. A layer whose gate, up or projection is not
+in the tensor-core layout keeps the plain rounding (Q3_K: one FFN of UD-Q4_K_XL). `MK_LOUD=0` or the policy key `loud=0` switch it off.
 
 Speculative verification is exact: greedy output is the main model's greedy choice at every draft depth. With
 sampling each draft is drawn from the MTP's own sampling distribution q' (the request's sampling settings on the MTP's
