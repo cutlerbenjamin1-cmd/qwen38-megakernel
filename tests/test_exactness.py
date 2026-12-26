@@ -22,8 +22,9 @@ SCRIPT = os.path.join(ROOT, "scripts", "exactness.py")
 # depth / chunk / draft policy (a job's --policy, else MK_POLICY, as the engine takes it; at depths above 0), win/d<n> at that
 # depth with MK_KV_WIN_ALL; every prompt has STUB_PROMPT tokens (1275: the 12 ids pass position 1280); depths above
 # 0 report drafts unless STUB_NO_DRAFTS=1; with MK_VERBOSE the prefill chunk line (STUB_BREAK=pfcap: 2048 whatever
-# MK_PF_CAP asks; nopfline: none); with MK_HEAD_SK=1 the line of the compared rows (sketchrows: one differs; nosketchline: none;
-# smallgpu: the refusal instead), sketchids changes the ids. Both stubs append the MK_* environment they were started with to STUB_ENV_LOG
+# MK_PF_CAP asks; nopfline: none); with MK_HEAD_SK=1 the line of the compared rows (sketchrows: one differs;
+# nosketchline: none; smallgpu: the refusal instead), sketchids changes the ids. Both stubs append the MK_* environment
+# they were started with to STUB_ENV_LOG
 STUB_ENV = r'''
 import os
 if os.environ.get("STUB_ENV_LOG"):
@@ -226,9 +227,9 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         passes = [ln for ln in out.splitlines() if ln.startswith("PASS ")]
         self.assertEqual(len(passes), len(set(passes)), out)  # (no check twice)
-        # depth 2 + D, F; mtp 2 + D, F; sketch 2 greedy, sampled, the rows; long q8 2 + D, F; policy 1 + F; chunks 2 per cache; window 1 + 3; server 3 per cache;
-        # per cache: park 3 + side 2, resume 3, deep 5; full 1; agents 1 + F; agents2 2 + F; agents3 3 + F; thinking 2
-        # (image: skipped, no --mmproj)
+        # depth 2 + D, F; mtp 2 + D, F; sketch 2 greedy, sampled, the rows; long q8 2 + D, F; policy 1 + F; chunks 2 per
+        # cache; window 1 + 3; server 3 per cache; per cache: park 3 + side 2, resume 3, deep 5; full 1; agents 1 + F;
+        # agents2 2 + F; agents3 3 + F; thinking 2 (image: skipped, no --mmproj)
         self.assertEqual(collections.Counter(re.match(r"PASS (\w+)", ln)[1] for ln in passes),
                          {"depth": 4, "mtp": 4, "sketch": 4, "long": 4, "policy": 2, "chunks": 6, "window": 4, "server": 9, "park": 15,
                           "resume": 9, "deep": 15, "full": 1, "agents": 2, "agents2": 4, "agents3": 6, "thinking": 2}, out)

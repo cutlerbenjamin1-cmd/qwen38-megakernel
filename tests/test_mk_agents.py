@@ -614,7 +614,8 @@ class AgentsTests(unittest.TestCase):
 
     def test_prompt_feeding_settings(self) -> None:
         """by default 256 rows per mixed cycle, 512 tokens between cycles, 4,096 per call while none decodes (one slot: the
-        whole prompt, as nobody could get in between); MK_PF_MIX=0 MK_PF_CHUNK=0: a prompt arriving while another request decodes goes in one engine call"""
+        whole prompt, as nobody could get in between); MK_PF_MIX=0 MK_PF_CHUNK=0: a prompt
+        arriving while another request decodes goes in one engine call"""
         with unittest.mock.patch.dict("os.environ", {"MK_PF_MIX": "", "MK_PF_CHUNK": "", "MK_PF_SOLO": ""}):
             s, one = (self.mk.SlotScheduler(_SlotEngine(), n, 4096) for n in (2, 1))
         self.assertEqual((s.mix, s.chunk, s.solo, one.solo), (256, 512, 4096, 0))

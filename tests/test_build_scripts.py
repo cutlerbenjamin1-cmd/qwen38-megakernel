@@ -355,7 +355,7 @@ print("PASS one check")
             rc, text, _ = self.gate_with_files(out, "--ref", ref, "--out", out, "--model2", "SECOND", **change)
             self.assertEqual(rc, 2, text)
             self.assertIn(f"the reference was recorded with another {what} (", text)
-        # (a reference from before the word list was written down: said, not refused)
+        # (a reference whose MANIFEST names no word list: said, not refused)
         with open(os.path.join(ref, "MANIFEST")) as f:
             lines = [ln for ln in f if not ln.startswith("draft_vocab:")]
         with open(os.path.join(ref, "MANIFEST"), "w") as f:
