@@ -929,7 +929,8 @@ the history, as a client got them back) and for one the model writes as an escap
 Handled by the server: llama-server's `return_progress` (a stream gets `prompt_progress` chunks while the prompt is
 processed: `{"total", "cache", "processed", "time_ms"}` with a `{"role": "assistant", "content": null}` delta, at the
 start, about every 0.5 s and at the end, as llama-server's web UI shows them), `timings_per_token` (a stream's chunks
-carry the `timings` so far), `t_max_predict_ms` (past it, the reply ends at the next token with a newline,
+carry the `timings` so far; a finished reply's `timings` also have `draft_n` and `draft_n_accepted`, its drafts and the
+accepted ones, when it had any), `t_max_predict_ms` (past it, the reply ends at the next token with a newline,
 `finish_reason` "length", as in llama-server) and `stream_options.include_usage` (a stream's last chunk carries the
 `usage`, as OpenAI's). Accepted without effect on the output: `user`, `metadata`, `store`,
 `cache_prompt` (the cache is always used), llama-server's `n_keep` / `n_discard` (there is no context

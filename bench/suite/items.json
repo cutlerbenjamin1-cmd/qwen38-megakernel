@@ -123,6 +123,30 @@
    "sha256": "b5500e3e2d08788294aad456f60cd02c4db9d3a798521ec8c46cec6da730fd54",
    "parts": ["open-jet:src/__init__.py", "open-jet:src/agent.py", "open-jet:src/agent_setup.py", "open-jet:src/airgap.py", "open-jet:src/api_auth.py", "open-jet:src/app.py"],
    "note": "open-jet f246ff0's src/**/*.py concatenated in sorted order (as its parallel_bench.py reads them), cut to 100,000 characters: parallel_client.py's ctx test, ~23k tokens; its stagger test sends the first 88,000 characters, ~20k tokens"
+  },
+  "prose11k": {
+   "where": "repo",
+   "file": "prompts/a_tolerable_winter.txt",
+   "cut": 48713,
+   "tokens": 11532,
+   "sha256": "67bd2a388ab07dc56286d18655997cca0f21036698ff6e37c52ba4758d29d9a6",
+   "note": "the beginning of A Tolerable Winter, a story written for this benchmark: 11,532 tokens"
+  },
+  "prose38k": {
+   "where": "repo",
+   "file": "prompts/a_tolerable_winter.txt",
+   "cut": 159788,
+   "tokens": 38054,
+   "sha256": "89c04d7beda874468df0b91aee400a63c16c37fc3a4f0c006b87379aa48bc7e5",
+   "note": "the beginning of A Tolerable Winter, a story written for this benchmark: 38,054 tokens"
+  },
+  "prose101k": {
+   "where": "repo",
+   "file": "prompts/a_tolerable_winter.txt",
+   "cut": 419707,
+   "tokens": 102194,
+   "sha256": "25f84de7e751e250b8b9ad72dfb76c79199a16f5281ec5297f6875658b21b6b6",
+   "note": "A Tolerable Winter, a story written for this benchmark: 102,194 tokens"
   }
  },
  "sets": {

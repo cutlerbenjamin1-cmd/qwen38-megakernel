@@ -2733,7 +2733,10 @@ class ConsoleHttpTests(_HttpCase):
 
         def run():
             for content in ("hi", "other"):  # (the second prompt diverges early: no checkpoint, the engine is reset)
-                self.assertEqual(http_.post({"messages": [{"role": "user", "content": content}]})[0], 200)
+                code, reply = http_.post({"messages": [{"role": "user", "content": content}]})
+                self.assertEqual(code, 200)
+                timings = json.loads(reply)["timings"]
+                self.assertEqual([timings[k] for k in ("draft_n", "draft_n_accepted")], [9, 3])  # (llama-server's fields)
         out = self._log(run)
         replies = [ln for ln in out.splitlines() if " reply: " in ln]
         self.assertEqual(len(replies), 2, out)

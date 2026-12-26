@@ -15,7 +15,7 @@ No dataset is part of this repository. `fetch.py` downloads them on your machine
 |---|---|
 | `items.json` | the manifest: the source of each dataset (pinned where the host allows it), per set the id and upstream row of every item and the sha256 of its content; for the built items (needle-in-a-haystack prompts, `pf101k.txt`) the construction parameters and the hash of the finished prompt |
 | `fetch.py` | downloads, selects, builds and checks the items |
-| `speed_client.py` | decode, prefill, first token, follow-up turns, prompt edits, VRAM |
+| `speed_client.py` | decode (short prompts, and [a code line and a prose line](#the-code-line-and-the-prose-line) at every context depth), prefill, first token, follow-up turns, prompt edits, VRAM |
 | `qa_client.py` | the 282 questions |
 | `scratch_client.py` | the ~101.6k-token prompt read from scratch |
 | `maxctx_client.py` | speed and accuracy at the largest context (262,144 tokens with preset D or F) |
@@ -24,6 +24,7 @@ No dataset is part of this repository. `fetch.py` downloads them on your machine
 | `score.py` | scores the answers offline (HumanEval only with `--exec-humaneval`) |
 | `summarize.py` | the tables |
 | `prompts/pf38k.txt` | the 38k-token prompt: the first 100,000 bytes of an earlier version of this engine's `qwen38_mk.cu` |
+| `prompts/a_tolerable_winter.txt` | the prose context: an original comic story, written for this benchmark (it is worth reading). The ~11.6k and ~38k contexts are its beginning |
 | `common.py` | shared code |
 
 Python 3.10 or later, standard library only, Linux or Windows. Every path is an argument; the defaults are relative to
@@ -114,11 +115,11 @@ record) and `--out` (a JSON-lines file; records are appended). Times are for an 
 
 | Step | Server | Command | Time |
 |---|---|---|---|
-| speed | 120k (q8_0 or preset D) | `python -I bench/suite/speed_client.py --label q8 --out speed.jsonl` | ~3 min |
+| speed | 120k (q8_0 or preset D) | `python -I bench/suite/speed_client.py --label q8 --out speed.jsonl` | ~7 min (llama-server ~12) |
 | questions | the same server, after the speed step | `python -I bench/suite/qa_client.py --label q8 --out qa.jsonl` | ~28 min |
 | from-scratch prefill | 120k, side requests and parking off | `python -I bench/suite/scratch_client.py --label q8 --out scratch.jsonl` | ~2 min |
 | full context | preset F at 262,144 | `python -I bench/suite/maxctx_client.py --label max_f --ctx 262144 --out max.jsonl` | ~37 min |
-| parallel agents | `--agents 4`, Q4_K_M | `python -I bench/suite/parallel_client.py --label agents --n 4 --out parallel.jsonl`, then the same with `--n 1 --tests short,ctx` | ~2 min |
+| parallel agents | `--agents 4`, Q4_K_M | `python -I bench/suite/parallel_client.py --label agents --n 4 --out parallel.jsonl`, then the same with `--n 1 --tests short,ctx,prose` | ~3 min |
 | scores | none | `python -I bench/suite/score.py qa.jsonl max.jsonl --exec-humaneval --out scores.json` | seconds |
 | tables | none | `python bench/suite/summarize.py speed.jsonl scratch.jsonl max.jsonl parallel.jsonl --scores scores.json` | seconds |
 
@@ -127,12 +128,49 @@ preset D and preset F). Use the same label for a configuration's speed and from-
 from-scratch row from `scratch_client.py`'s record of that label. `qa_client.py` resumes an interrupted run (it skips
 items already answered under the label), and takes set names to run only some sets. `--limit N` on `qa_client.py` and
 `maxctx_client.py` asks only the first N items of each set: a quick check of a setup, not comparable with the published
-totals. `speed_client.py --mode edit` repeats only the warm-up and the prompt-edit requests, for re-running those rows.
+totals. `speed_client.py --mode edit` repeats only the warm-up and the prompt-edit requests, and `--mode lines` only the
+warm-up and the code and prose lines, for re-running those rows.
 
 Each 120k server needs a 24 GB card (whole-card VRAM at idle on the reference machine on 2026-11-06: 21.2 GB with q8_0,
 20.1 GB with preset D, 19.8 GB with preset F, 0.6 GB of it the desktop's); preset F's 262,144-token server reached 23.3 GB.
 `maxctx_client.py --ctx` must be the server's context: it decides which items fit (the smallest needle item needs
 190,191 tokens).
+
+### The code line and the prose line
+
+With drafts, decode speed hangs on the text that is written (how many drafts hold) and, at depth, on the length of the
+context. So each depth has two lines, and the kind of text is the same in the context and in the replies:
+
+| Line | Context | Replies |
+|---|---|---|
+| code | the code of `pf38k.txt` / `pf101k.txt`: its first 30,000 characters (~11.6k tokens), 38k and 101.6k tokens | three coding tasks (a port to C, a port to Python with tests, a C++ header), one code block each |
+| prose | `prompts/a_tolerable_winter.txt`, cut to the same number of tokens within 1% | three writing tasks about the story (a scene, two letters, a eulogy), continuous prose |
+
+Each task gets 512 tokens: greedy at all three depths, and sampled (temperature 1.0, top_p 0.95, top_k 20, seed 11) at 38k
+and 101.6k. Thinking is off in both, because thinking text is prose about the task whatever the task is, so the code line
+would not write code; decode with thinking is timed on the short prompts. A row is the mean of its three requests' rates.
+The tasks ask for the same thing at every depth, and those of a line share their context, which is read once (this engine
+reads again from its last checkpoint, at most ~4,000 tokens, so that a cached request gives the bits of a fresh one).
+
+**Which line is yours?** On this engine the greedy code line runs about @RATIO@ times as fast as the prose line at the same
+depth, because @ACC_CODE@ of the drafts hold in code and @ACC_PROSE@ in prose. An agent that edits files is near the code line, a
+chat, a summary or a story near the prose line, and the older "one reply about code" rows below lie between the two. Quote
+both lines together.
+
+Every record has the drafts made and accepted (`draft_n`, `draft_acc`, from the server's `timings`), the tokens per decode
+cycle that follow from them (`tok_per_cycle`: a reply of n tokens takes n - 1 - accepted cycles after its first), and what was
+written: `code_share`, the part of the reply inside code blocks, and `think_share`, the part that is thinking (both by
+characters). `summarize.py` prints them in a table of their own, so that a difference between the lines explains itself.
+
+The story is original: it was written for this benchmark, by an AI model, so the model under test cannot recite it, which a
+famous novel would invite and which would make the drafts look too good. It is as hard as ordinary prose: behind the
+first 11.6k tokens of the story and behind the same length of the Federal Reserve's Beige Books of September to November
+2026, which are newer than the model, three writing tasks each gave 2.45 and 2.48 tokens per cycle, with 38% and 36% of
+the drafts accepted (q8_0, 7 drafts, greedy, 2026-12-26).
+
+The rows "one reply about code" (`dec11k`, `dec38k`, `dec101k`; the "code context" rows of the published tables up to
+2026-12-15) come from older requests that stay as they were: one greedy reply of 200 to 256 tokens that explains the code in
+the context. They compare with earlier runs, not with the two lines.
 
 ### HumanEval executes model-written code
 
@@ -160,7 +198,8 @@ the question totals and the full-context table, and writes them as JSON with `--
   conversation of the speed step.
 - **Preset D's long-context decode rows** are not like-for-like with q8_0's: the replies differ from 2,048 tokens on,
   and with them the share of accepted drafts (see BENCHMARKS.md).
-- **Parallel agents.** Totals are the sums of the per-request decode rates (open-jet's metric); beside them, the
+- **Parallel agents.** The `short` and `ctx` tests write code, as open-jet's do; `prose` is `ctx` with the story's first
+  100,000 characters as the context and writing tasks. Totals are the sums of the per-request decode rates (open-jet's metric); beside them, the
   requests' tokens over the concurrent span (the first request's first content chunk to the last request's end), which
   also counts the time a request waits for the others to start or finish. The short test runs twice and the table
   shows the better pass. The ctx test's first tokens show whether the server kept each conversation (a server that keeps

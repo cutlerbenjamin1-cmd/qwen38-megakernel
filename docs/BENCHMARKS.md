@@ -18,6 +18,11 @@ How to read them:
 - **Rates.** Decode "tok/s" is generated tokens over decode time, as the server reports it (`timings`). The
   short-prompt rows are means of the per-request rates, as the client reports them; token-weighted rates (total tokens
   over total time) are given next to them.
+- **Code and prose.** With drafts, decode speed hangs on the text that is written: code drafts best and prose worst. The
+  "code context" rows (every full run up to 2026-12-15) have source code in the context and one greedy reply of 200 to
+  256 tokens that explains it, so what they time is prose about code. The "code" and "prose" rows are two lines per depth:
+  code behind code, and prose behind a story of the same number of tokens, three tasks of 512 tokens each
+  ([how the run was measured](#how-the-run-was-measured)). The two kinds of rows do not compare with each other.
 - **VRAM** is `nvidia-smi`'s memory used on the whole card, other processes included, unless a row says otherwise.
   GiB = MiB / 1,024.
 - **Other engines** are only compared where they ran on this machine: llama.cpp b13360 (master of 2026-12-15, tuned)
@@ -44,7 +49,7 @@ the q8_0 KV cache and with preset F. llama.cpp: master b13360's `llama-server`, 
 |---|---|---|---|
 | greedy decode, short prompts (4 x 512 tokens) | 94.6 tok/s | 171.5 tok/s | 165.7 tok/s |
 | sampled decode, thinking on (8 runs) | 83.0 tok/s | 142.0 tok/s | 147.2 tok/s |
-| decode at 38k / 101.6k context | 74.5 / 53.8 tok/s | 132.4 / 119.8 tok/s | 117.8 / 124.8 tok/s |
+| decode at 38k / 101.6k code context | 74.5 / 53.8 tok/s | 132.4 / 119.8 tok/s | 117.8 / 124.8 tok/s |
 | read a 101.6k-token prompt from scratch | 99.0 s | 68.3 s | 69.4 s |
 | first token, short prompt (the server's `prompt_ms`) | 113 ms | 61 ms | 62 ms |
 | follow-up turn in an 11.8k-token chat, prompt time | 224 ms | 169 ms | 177 ms |
@@ -56,14 +61,14 @@ like-for-like with the q8_0 column ([full run](#full-run-2026-12-15)). With this
 seed draws other tokens, so the sampled rows time other replies than the 2026-11-29 run's and do not compare with it.
 
 Without drafts on either side (q8_0): llama.cpp 45.8 against 49.1 tok/s on the short prompts, 37.4 against 45.7 at 38k
-and 28.4 against 41.0 at 101.6k context ([without drafts](#without-drafts)).
+and 28.4 against 41.0 at 101.6k code context ([without drafts](#without-drafts)).
 
 **Everything else:**
 
 | | result | measured | details |
 |---|---|---|---|
 | 4 parallel agents (`--agents 4`, Q4_K_M, q8_0 KV, sampled) | 457.5 tok/s in total on short prompts, 384.5 with a ~23k-token context each; llama.cpp b13360's `llama-server --parallel 4` in the same session: 308.1 and 215.8 | 2026-12-15 | [parallel agents](#parallel-agents) |
-| q8_0 at a 250 W limit | greedy 130.3 tok/s on short prompts, decode at 38k 94.5, the 282 questions 230 right in 2,237 s; 2.33 J per token on short prompts against 3.47 at 480 W and llama.cpp's 6.96 | 2026-11-06 | [at a 250 W limit](#at-a-250-w-limit) |
+| q8_0 at a 250 W limit | greedy 130.3 tok/s on short prompts, decode at 38k of code 94.5, the 282 questions 230 right in 2,237 s; 2.33 J per token on short prompts against 3.47 at 480 W and llama.cpp's 6.96 | 2026-11-06 | [at a 250 W limit](#at-a-250-w-limit) |
 | upstream open-jet 72ba4a7, its own scripts (Q4_K_M, 4 drafts each) | writing code 163.8 against 132.6 tok/s; with 30k tokens of code in context 118.1 against 86.9; prefill 1,878 against 1,528 tok/s | 2026-10-25 | [Q4_K_M and upstream's scripts](#q4_k_m-and-upstreams-scripts) |
 | accuracy against llama.cpp generating token by token | top token agrees on 98.737% of positions, mean KL 0.00119 nats (llama.cpp's own batched run: 98.489%, 0.00166) | 2026-10-17, unchanged through v2026.12.14 | [against llama.cpp](#against-llamacpp) |
 | KV presets D / F: KL at 100k context | 0.00226 / 0.00218, against q8_0's 0.00217 | 2026-10-25 | [KV cache presets](#kv-cache-presets) |
@@ -92,9 +97,9 @@ same prompts and model file; llama.cpp with a q8_0 KV cache and the tuned comman
 | the same, token-weighted | 87.2 | 147.4 | 141.2 |
 | sampled decode, thinking on (8 runs), mean of request rates | 83.0 tok/s | 142.0 | 147.2 |
 | the same, token-weighted | 80.7 | 136.4 | 142.7 |
-| decode at 11.6k context (200 tokens) | 85.5 tok/s | 157.1 | 141.7 |
-| decode at 38k context (256 tokens) | 74.5 tok/s | 132.4 | 117.8 |
-| decode at 101.6k context (256 tokens) | 53.8 tok/s | 119.8 | 124.8 |
+| decode at 11.6k code context (200 tokens) | 85.5 tok/s | 157.1 | 141.7 |
+| decode at 38k code context (256 tokens) | 74.5 tok/s | 132.4 | 117.8 |
+| decode at 101.6k code context (256 tokens) | 53.8 tok/s | 119.8 | 124.8 |
 | read an 11.6k-token prompt | 7.66 s | 5.81 s | 5.90 s |
 | read a 38k-token prompt | 28.3 s | 22.1 s | 22.7 s |
 | read a 101.6k-token prompt from scratch | 99.0 s | 68.3 s | 69.4 s |
@@ -127,7 +132,7 @@ on q8_0):
 |---|---|---|---|
 | greedy decode, short prompts, mean of request rates | 45.8 tok/s | 49.1 | 7.2% |
 | sampled decode, thinking on, mean of request rates | 45.6 tok/s | 48.9 | 7.3% |
-| decode at 11.6k / 38k / 101.6k context | 42.7 / 37.4 / 28.4 tok/s | 48.0 / 45.7 / 41.0 | 12% / 22% / 45% |
+| decode at 11.6k / 38k / 101.6k code context | 42.7 / 37.4 / 28.4 tok/s | 48.0 / 45.7 / 41.0 | 12% / 22% / 45% |
 | VRAM, whole card, server idle | 21.5 GiB | 21.5 GiB | |
 
 Per prompt, greedy: llama.cpp 45.6 to 46.0 tok/s, this engine 49.1 to 49.2 (6.6% to 7.7% ahead). llama.cpp's greedy
@@ -182,9 +187,9 @@ chunk 1,024 on q8_0, and 1,280 on preset F, which the engine takes above 96k con
 | the same, token-weighted | 147.4 | 141.2 |
 | sampled decode, thinking on (8 runs), mean of request rates | 142.0 tok/s | 147.2 |
 | the same, token-weighted | 136.4 | 142.7 |
-| decode at 11.6k context (200 tokens) | 157.1 tok/s | 141.7 |
-| decode at 38k context (256 tokens) | 132.4 tok/s | 117.8 |
-| decode at 101.6k context (256 tokens) | 119.8 tok/s | 124.8 |
+| decode at 11.6k code context (200 tokens) | 157.1 tok/s | 141.7 |
+| decode at 38k code context (256 tokens) | 132.4 tok/s | 117.8 |
+| decode at 101.6k code context (256 tokens) | 119.8 tok/s | 124.8 |
 | read an 11.6k-token prompt | 5.81 s | 5.90 s |
 | read a 38k-token prompt | 22.1 s | 22.7 s |
 | read a 101.6k-token prompt from scratch | 68.3 s | 69.4 s |
@@ -250,7 +255,19 @@ Notes:
 - **Long context:** an 11.6k-token excerpt of a 38k-token document with a summary request (greedy, thinking on, 200
   tokens) and a follow-up question; the whole 38k-token document, then a 101.6k-token one, each with a 256-token answer
   (greedy, no thinking). In the main pass the 101.6k prompt reuses the 38k one's prefix; the from-scratch row is the
-  separate server described above.
+  separate server described above. These are the "code context" rows: each is one reply, and it explains the code.
+- **The code line and the prose line** (in the client since the 2026-12-15 run, whose tables have no such rows): at
+  11.6k, 38k and 101.6k tokens, three coding tasks behind the same code (the replies are one code block each) and three
+  writing tasks behind a story cut to the same number of tokens within 1% (the replies are continuous prose), 512 tokens
+  each, greedy, and at 38k and 101.6k also sampled (temperature 1.0, top_p 0.95, top_k 20, seed 11). Thinking is off,
+  because thinking text is prose about the task whatever the task is; the rows with thinking are those of the short
+  prompts. A row is the mean of its three requests' rates, and the tasks of a line share their context, so it is read
+  once. On this engine the greedy code line runs about @RATIO@ times as fast as the prose line at the same depth, because
+  @ACC_CODE@ of the drafts hold in code and @ACC_PROSE@ in prose; the "code context" rows (one reply that explains code) lie between
+  the two. The story, "A Tolerable Winter"
+  ([bench/suite/prompts/a_tolerable_winter.txt](../bench/suite/prompts/a_tolerable_winter.txt)), was written for this
+  benchmark, so the model cannot recite it: its drafts hold as often as on a public report from after the model's
+  release ([bench/suite](../bench/suite/README.md#the-code-line-and-the-prose-line)).
 - **Edits:** a three-turn chat over 30k characters of the document, then turn 2's user message edited; a 9.1k-token
   system prompt, then its last word changed. The row is the prompt time of the edited request.
 - **Questions:** 282 items, greedy, zero-shot, the same prompts for both engines, thinking off except for the 10
@@ -287,9 +304,9 @@ the session rather than the code. In brackets: the change against 2026-11-29 (fo
 |---|---|---|---|
 | greedy decode, short prompts (4 x 512 tokens), mean of request rates | 171.2 tok/s (+2.6%) | 49.0 tok/s (+0.5%) | 163.8 tok/s (+1.6%) |
 | sampled decode, thinking on (8 runs), mean of request rates | 149.8 tok/s (+1.8%) | 48.8 tok/s (+0.6%) | 151.2 tok/s (+2.4%) |
-| decode at 11.6k context (200 tokens) | 151.4 tok/s (+1.8%) | 48.1 tok/s (+1.2%) | 137.2 tok/s (+2.4%) |
-| decode at 38k context (256 tokens) | 128.9 tok/s (+0.8%) | 45.8 tok/s (+1.3%) | 114.2 tok/s (+2.2%) |
-| decode at 101.6k context (256 tokens) | 118.5 tok/s (+1.2%) | 41.1 tok/s (+1.1%) | 126.2 tok/s (+1.3%) |
+| decode at 11.6k code context (200 tokens) | 151.4 tok/s (+1.8%) | 48.1 tok/s (+1.2%) | 137.2 tok/s (+2.4%) |
+| decode at 38k code context (256 tokens) | 128.9 tok/s (+0.8%) | 45.8 tok/s (+1.3%) | 114.2 tok/s (+2.2%) |
+| decode at 101.6k code context (256 tokens) | 118.5 tok/s (+1.2%) | 41.1 tok/s (+1.1%) | 126.2 tok/s (+1.3%) |
 | read an 11.6k-token prompt | 5.80 s (+0.5%) | 5.78 s (+0.2%) | 5.86 s (-0.3%) |
 | read a 38k-token prompt | 22.1 s (+0.8%) | 22.1 s (+0.3%) | 22.5 s (-0.8%) |
 | read a 101.6k-token prompt from scratch | 68.3 s (+1.4%) | - | 69.1 s (-1.2%) |
@@ -328,9 +345,9 @@ ran in the same session at 480 W only.
 | the same, token-weighted | 110.8 | 140.9 | -21% | 78.5 |
 | sampled decode, thinking on (8 runs), mean of request rates | 113.7 tok/s | 146.4 | -22% | 71.4 |
 | the same, token-weighted | 108.7 | 139.8 | -22% | 66.7 |
-| decode at 11.6k context (200 tokens) | 113.1 tok/s | 148.2 | -24% | 71.3 |
-| decode at 38k context (256 tokens) | 94.5 tok/s | 127.6 | -26% | 65.3 |
-| decode at 101.6k context (256 tokens) | 81.9 tok/s | 115.7 | -29% | 54.2 |
+| decode at 11.6k code context (200 tokens) | 113.1 tok/s | 148.2 | -24% | 71.3 |
+| decode at 38k code context (256 tokens) | 94.5 tok/s | 127.6 | -26% | 65.3 |
+| decode at 101.6k code context (256 tokens) | 81.9 tok/s | 115.7 | -29% | 54.2 |
 | read an 11.6k-token prompt | 9.04 s | 5.77 s | +57% | 7.99 s |
 | read a 38k-token prompt | 33.8 s | 22.1 s | +52% | 27.9 s |
 | read a 101.6k-token prompt from scratch | 105.8 s | 68.6 s | +54% | 96.6 s |
@@ -657,7 +674,7 @@ session with UD-Q4_K_XL (q8_0 KV, 7 drafts, 120k context, WSL2):
 | | UD-Q4_K_XL | Q4_K_M |
 |---|---|---|
 | greedy decode, short prompts | 144.7 tok/s | 148.1 tok/s |
-| decode at 11.6k / 38k / 101.6k context | 128.6 / 109.9 / 102.0 | 145.7 / 109.4 / 106.0 |
+| decode at 11.6k / 38k / 101.6k code context | 128.6 / 109.9 / 102.0 | 145.7 / 109.4 / 106.0 |
 | read a 101.6k-token prompt from scratch | 79.0 s | 77.6 s |
 | VRAM, whole card | 21.1 GB | 20.7 GB |
 | 282 questions right | 230 | 231 |
@@ -987,7 +1004,7 @@ session, fans pinned at 100%, 760 MiB of the card the desktop's.
 |---|---|---|---|
 | greedy decode, short prompts (mean / token-weighted) | 96.8 / 89.3 tok/s | 167.0 / 141.7 | 161.1 / 136.0 |
 | sampled decode, thinking on (mean / token-weighted) | 81.6 / 79.3 tok/s | 147.1 / 140.4 | 147.5 / 139.2 |
-| decode at 11.6k / 38k / 101.6k context | 83.4 / 73.5 / 53.7 tok/s | 148.7 / 127.9 / 117.2 | 134.0 / 111.7 / 124.6 |
+| decode at 11.6k / 38k / 101.6k code context | 83.4 / 73.5 / 53.7 tok/s | 148.7 / 127.9 / 117.2 | 134.0 / 111.7 / 124.6 |
 | read an 11.6k / 38k / 101.6k-token prompt | 7.50 / 27.9 / 98.2 s | 5.78 / 22.0 / 67.4 s | 5.88 / 22.7 / 69.9 s |
 | first token, short prompt (the server's `prompt_ms`) | 106 ms | 61 ms | 62 ms |
 | follow-up turn (11.8k chat) / edit a message / edit the system prompt, prompt time | 209 / 268 / 891 ms | 169 / 70 / 82 ms | 177 / 69 / 93 ms |
@@ -1009,7 +1026,7 @@ MMLU-Pro's answer cap (1,024 tokens), one session, fans pinned at 100%, 886 MiB 
 |---|---|---|---|
 | greedy decode, short prompts (mean / token-weighted) | 87.2 / 80.7 tok/s | 168.7 / 143.2 | 162.9 / 137.3 |
 | sampled decode, thinking on (mean / token-weighted) | 73.2 / 68.1 tok/s | 148.8 / 142.0 | 149.1 / 140.7 |
-| decode at 11.6k / 38k / 101.6k context | 73.2 / 66.1 / 55.2 tok/s | 150.6 / 129.3 / 117.5 | 135.4 / 112.8 / 124.8 |
+| decode at 11.6k / 38k / 101.6k code context | 73.2 / 66.1 / 55.2 tok/s | 150.6 / 129.3 / 117.5 | 135.4 / 112.8 / 124.8 |
 | read an 11.6k / 38k / 101.6k-token prompt | 7.66 / 27.6 / 95.6 s | 5.74 / 21.9 / 67.4 s | 5.84 / 22.6 / 69.8 s |
 | first token, short prompt (the server's `prompt_ms`) | 140 ms | 61 ms | 61 ms |
 | follow-up turn (11.8k chat) / edit a message / edit the system prompt, prompt time | 258 / 303 / 879 ms | 170 / 69 / 82 ms | 177 / 72 / 92 ms |
@@ -1030,7 +1047,7 @@ The release v2026.11.05, with the same client and settings as the 2026-11-12 run
 |---|---|---|---|---|
 | greedy decode, short prompts (mean / token-weighted) | 87.7 / 81.1 tok/s | 166.5 / 141.4 | 165.9 / 141.1 | 160.7 / 135.6 |
 | sampled decode, thinking on (mean / token-weighted) | 73.2 / 68.2 tok/s | 146.9 / 140.2 | 146.4 / 139.8 | 147.4 / 139.1 |
-| decode at 11.6k / 38k / 101.6k context | 73.3 / 66.2 / 55.2 tok/s | 148.6 / 127.8 / 116.4 | 147.5 / 111.6 / 110.6 | 133.9 / 111.3 / 123.2 |
+| decode at 11.6k / 38k / 101.6k code context | 73.3 / 66.2 / 55.2 tok/s | 148.6 / 127.8 / 116.4 | 147.5 / 111.6 / 110.6 | 133.9 / 111.3 / 123.2 |
 | read an 11.6k / 38k / 101.6k-token prompt | 7.61 / 27.6 / 95.6 s | 5.77 / 22.0 / 68.5 s | 5.86 / 22.8 / 71.1 s | 5.85 / 22.7 / 70.7 s |
 | first token, short prompt (the server's `prompt_ms`) | 117 ms | 61 ms | 62 ms | 61 ms |
 | follow-up turn (11.8k chat) / edit a message / edit the system prompt, prompt time | 248 / 302 / 882 ms | 169 / 69 / 82 ms | 177 / 70 / 93 ms | 178 / 71 / 93 ms |
