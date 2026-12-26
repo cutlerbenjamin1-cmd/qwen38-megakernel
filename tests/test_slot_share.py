@@ -338,6 +338,17 @@ class SlotShare(unittest.TestCase):
                 self.L.mkt_live(live)
                 self.assertEqual(self.pick(1, prompt)[0], want, (flags, live))
 
+    def test_a_conversation_that_comes_back_brings_its_prompts_end(self):
+        # (seq_ref lends the own sequence's rows up to resp0 - 1: another conversation's would lend rows that decode wrote)
+        impl, store = ((ROOT / f).read_text(encoding="utf-8") for f in ("engine_impl.h", "host_store.cu"))
+        fields = re.findall(r"(\w+)(?: = [^,;]+|\{\})?[,;]", re.sub(r"//.*|std::vector<\w+>|^.*\{\n", "", _cut(impl, "    struct Book {"), flags=re.M))
+        self.assertIn("resp0", fields)
+        self.assertEqual(len(fields), 11, fields)
+        for head, form in (("auto MKEngine::Impl::book_get() const -> Book {", r"k\.%s = "), ("void MKEngine::Impl::book_set(const Book & k) {", r"k\.%s\b")):
+            body = _cut(store, head)
+            self.assertEqual([f for f in fields if not re.search(form % f, body)], [], head)
+        self.assertIn("I.resp0 = P + 1;", _cut((ROOT / "state_files.cu").read_text(encoding="utf-8"), "void MKEngine::keep_put("))
+
     def test_a_checkpoint_without_its_window_rings_is_not_taken(self):
         self.open(rings=1)
         self.holds(0, SYS + [5] * 80, cks=[S])

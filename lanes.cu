@@ -1120,13 +1120,14 @@ int MKEngine::slot_prefill(int slot, int budget) {
         }
         if (L.pend.empty()) return;
         const size_t n = I.slot_chunk(slot, budget);
+        // (it stays queued until it is read: an error that changed nothing, such as std::bad_alloc before the prefill began, loses no token)
         const std::vector<int> chunk(L.pend.begin(), L.pend.begin() + n);
-        L.pend.erase(L.pend.begin(), L.pend.begin() + n);
+        const bool last = n == L.pend.size();
         const int from = (int) I.seq.size(), end = from + (int) chunk.size();
-        Impl::ShareLend lend(I, L.prompt, L.save, from, L.pend.empty() ? end - 1 : end);
+        Impl::ShareLend lend(I, L.prompt, L.save, from, last ? end - 1 : end);
         std::vector<int> cks = lend.at;
         try {
-            if (L.pend.empty()) { // the prompt's last chunk: its first token, a checkpoint before the prompt's last token
+            if (last) { // the prompt's last chunk: its first token, a checkpoint before the prompt's last token
                 cks.push_back(end - 1);
                 L.first = prefill(chunk, cks, end - 1);
             } else { // a chunk before the last: batched rows only (with MK_PREFILL=mk its last row samples a token: dropped)
@@ -1147,6 +1148,7 @@ int MKEngine::slot_prefill(int slot, int budget) {
                 L.pend.clear(); // (not a prefix: nothing queued, the next slot_begin matches again)
             throw;
         }
+        L.pend.erase(L.pend.begin(), L.pend.begin() + n);
         left = (int) L.pend.size();
     });
     return left;

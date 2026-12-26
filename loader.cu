@@ -250,15 +250,22 @@ void MKEngine::Impl::sk_alloc() {
         hw.sd = dalloc<uint8_t>((size_t) ((sk_rows + 15) / 16) * SD_TILE, false);
         hw.sd_rot = dalloc<uint8_t>(SD_TAB, false);
     }
-    if (head_sk) sk_main_alloc();
+    if (head_sk) sk_main_alloc(true);
     hb.skact = dalloc<uint8_t>((size_t) RMAX * SK_ACT);
 }
-void MKEngine::Impl::sk_main_alloc() {
-    CK(cudaMalloc(&sk_mem, SK_MAIN_B));
+bool MKEngine::Impl::sk_main_alloc(bool must) {
+    if (must) {
+        CK(cudaMalloc(&sk_mem, SK_MAIN_B));
+    } else if (cudaMalloc(&sk_mem, SK_MAIN_B) != cudaSuccess) { // (another program took the memory since it was counted)
+        cudaGetLastError();
+        sk_mem = nullptr;
+        return false;
+    }
     CK(cudaMemset(sk_mem, 0, SK_MAIN_B));
     hw.sk = sk_mem;
     hb.skm = sk_mem + (size_t) SK_NT * SK_TILE;
     hw.sk_rot = reinterpret_cast<const __half *>(hb.skm + SKM_BYTES);
+    return true;
 }
 void MKEngine::Impl::sk_main_drop() {
     head_sk = false;
@@ -1750,11 +1757,13 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 if (mkenv::env_int("MK_VRAM_OVERCOMMIT", 0) == 0) throw std::runtime_error(msg);
                 fprintf(stderr, "[mk] warning: %s\n", msg);
             }
-            if (head_auto && sk_fits(left, margin)) {
+            const bool sk_room = head_auto && sk_fits(left, margin);
+            if (sk_room && sk_main_alloc(false)) {
                 head_sk = true;
-                sk_main_alloc();
                 hw.sk_main = sk_main_on(pol);
                 CK(mkl::set_cW(&hw, sizeof(ModelW)));
+            } else if (sk_room) {
+                fprintf(stderr, "[mk] output layer: without its sketch (decode 3%% to 4%% slower): the driver has no room for its %zu MiB any more\n", SK_MAIN_B >> 20);
             } else if (head_auto) {
                 fprintf(stderr, "[mk] output layer: without its sketch (decode 3%% to 4%% slower), whose %zu MiB would leave %.0f MiB free of the %.0f MiB margin. "
                                 "MK_HEAD_SK=1 takes them anyway; a smaller -c makes room\n", SK_MAIN_B >> 20, (left - (double) SK_MAIN_B) / MiB, margin / MiB);

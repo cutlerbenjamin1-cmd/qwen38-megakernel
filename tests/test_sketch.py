@@ -163,6 +163,40 @@ struct Fit {
 };
 EXPORT int mkt_fits(long long left, long long margin) { return Fit::sk_fits(left, margin); }
 EXPORT long long mkt_main_bytes() { return (long long) Fit::SK_MAIN_B; }
+typedef unsigned short __half;
+enum { cudaSuccess, cudaErrorMemoryAllocation = 2 };
+struct NoMemory {};
+static int no_mem = 0, held = 0, last_err = 0; // (the next allocation fails; buffers held; the runtime's last error)
+static int cudaMalloc(uint8_t ** p, size_t n) {
+    if (no_mem) return *p = nullptr, last_err = cudaErrorMemoryAllocation;
+    return *p = new uint8_t[n], held++, cudaSuccess;
+}
+static int cudaMemset(void *, int, size_t) { return cudaSuccess; }
+static int cudaGetLastError() { const int e = last_err; return last_err = 0, e; }
+#define CK(x) do { if ((x) != 0) throw NoMemory(); } while (0)
+struct MKEngine { struct Impl {
+    static constexpr size_t SK_MAIN_B = Fit::SK_MAIN_B;
+    uint8_t * sk_mem = nullptr;
+    struct { uint8_t * sk = nullptr; const __half * sk_rot = nullptr; } hw;
+    struct { uint8_t * skm = nullptr; } hb;
+    bool sk_main_alloc(bool must);
+}; };
+@ALLOC@
+#undef CK
+// the table's allocation, with memory for it or without: 0 made, 1 gone without it, 2 threw; + 10 for a pointer or an error left behind by a failure
+EXPORT int mkt_alloc(int must, int fail) {
+    MKEngine::Impl I;
+    no_mem = fail, held = last_err = 0;
+    int r = 2;
+    try {
+        r = I.sk_main_alloc(must) ? 0 : 1;
+    } catch (const NoMemory &) {
+    }
+    if (r == 1 && (I.sk_mem || I.hw.sk || I.hw.sk_rot || I.hb.skm || last_err || held)) r += 10;
+    if (r == 0 && !(I.sk_mem && I.hw.sk == I.sk_mem && I.hb.skm > I.hw.sk && held == 1)) r += 10;
+    delete[] I.sk_mem;
+    return r;
+}
 
 // the thresholds against the sampler's own rule
 #define __device__
@@ -257,7 +291,7 @@ class Sketch(unittest.TestCase):
             for name, head, path in (("@RNG@", "struct Rng {", "sketch.cu"), ("@HAAR@", "void haar256(uint64_t seed, double * q) {", "sketch.cu"),
                                      ("@ORTHO@", "void ortho256(", "sketch.cu"),
                                      ("@MATMUL@", "void matmul256(", "sketch.cu"), ("@SUB@", "void subspace256(", "sketch.cu"),
-                                     ("@POS@", "int unit_pos(int j) {", "sketch.cu"),
+                                     ("@POS@", "int unit_pos(int j) {", "sketch.cu"), ("@ALLOC@", "bool MKEngine::Impl::sk_main_alloc(bool must) {", "loader.cu"),
                                      ("@THETA@", "__device__ __noinline__ float skm_theta(", "sketch.cuh"),
                                      ("@CLOSED@", "__device__ __noinline__ bool skm_closed(", "sketch.cuh"),
                                      ("@PROBS@", "__device__ int cand_probs(const float2 * c, const Launch & P, float (&p)[TOPK_MAX]) {", "qwen38_mk.cu")):
@@ -362,11 +396,13 @@ class Sketch(unittest.TestCase):
         # the check picks the chunk and refuses a cache that does not fit before it looks at the table; nothing of the table is
         # allocated before that unless MK_HEAD_SK=1
         src = (ROOT / "loader.cu").read_text(encoding="utf-8")
-        at = [src.find(x) for x in ("head_auto = !want_sk && nsm >= SKM_GRID;", "if (head_sk) sk_main_alloc();", "pf_cap_def = pf_cap_fit(", "if (left < margin) {",
-                                    "if (head_auto && sk_fits(left, margin)) {", "const size_t ab0 = alloc_bytes;", "mkl::set_cBs(&hb, sizeof")]
+        at = [src.find(x) for x in ("head_auto = !want_sk && nsm >= SKM_GRID;", "if (head_sk) sk_main_alloc(true);", "pf_cap_def = pf_cap_fit(", "if (left < margin) {",
+                                    "const bool sk_room = head_auto && sk_fits(left, margin);", "if (sk_room && sk_main_alloc(false)) {", "const size_t ab0 = alloc_bytes;", "mkl::set_cBs(&hb, sizeof")]
         self.assertGreaterEqual(min(at[2:]), 0, at)
         self.assertEqual(at[2:], sorted(at[2:]), at)
         self.assertGreaterEqual(min(at), 0, at)
+        # asked for it is an error without memory, else the load goes on without the table
+        self.assertEqual([self.lib.mkt_alloc(must, fail) for must, fail in ((0, 0), (1, 0), (0, 1), (1, 1))], [0, 0, 1, 2])
         # slots: the table goes before the slots' own checks read the free memory
         src = (ROOT / "lanes.cu").read_text(encoding="utf-8")
         at = [src.find(x) for x in ("auto slots_need = [&](int c) {", "if (head_auto && sk_mem && lctx > 0) {", "sk_main_drop();", "if (lctx <= 0) {\n        size_t free_b",

@@ -92,7 +92,8 @@ struct MKEngine {
         bool exact = true, all_acc = false, stale_replay = false, err_mtp_warned = false;
         float temp = 0.f;
         int err_host[2] = {0, 0};
-        struct { struct { uint2 * meta; int U; } qo; } hb{};
+        struct QBuf { uint2 * meta; int U; };
+        struct { QBuf qo, qn; } hb{};
         struct { int cmin = 0, cmiss = 0, cmax = 0; } pol;
         struct { void backoff(int, int, int, int, int) {} } cix;
         float2 * cand_pin = nullptr;
@@ -113,6 +114,7 @@ struct MKEngine {
         }
         struct { int v = 0; void store(int x) { v = x; } } pf_cancel; // (no atomic: mkt_open assigns the Impl)
         bool pf_mid = false;
+        int fill_fail = 0; // (a chunk's prefill: 1 no memory before it, 2 no memory before it changed anything, 3 it fails on the device)
         int live = -1; // (every slot's state is in its Lane here)
         size_t slot_chunk(int k, int budget) const;
         int slot_resume(int k, const std::vector<int> & toks) const;
@@ -122,7 +124,9 @@ struct MKEngine {
         void share_plan(int, int, int, int) {}
         struct ShareLend {
             std::vector<int> at;
-            ShareLend(Impl &, const std::vector<int> &, const int (&)[2], int, int) {}
+            ShareLend(Impl & I, const std::vector<int> &, const int (&)[2], int, int) {
+                if (I.fill_fail == 1) throw std::bad_alloc();
+            }
         };
         void lane_fed(int k) const {
             if (!lanes[k].pend.empty()) throw std::runtime_error("its prompt is not fully prefilled");
@@ -166,7 +170,11 @@ struct MKEngine {
                    int share_len, bool pin);
     int slot_prefill(int slot, int budget);
     int prefill(const std::vector<int> & toks, int = -1) { return p_->seq.insert(p_->seq.end(), toks.begin(), toks.end()), 5; }
-    int prefill(const std::vector<int> & toks, const std::vector<int> &, int ck_exact) { return prefill(toks, ck_exact); }
+    int prefill(const std::vector<int> & toks, const std::vector<int> &, int ck_exact) {
+        if (p_->fill_fail == 2) throw std::bad_alloc();
+        if (p_->fill_fail == 3) throw MKCudaError("the prefill");
+        return prefill(toks, ck_exact);
+    }
     void set_sampling(float temp, float, int top_k, float, unsigned long long) {
         if (temp > 0.f && top_k <= 0) throw std::runtime_error("sampling needs 1 <= top_k");
         p_->temp = temp;
@@ -260,6 +268,13 @@ EXPORT int mkt_fill(int slot, int budget) {
     const int r = run([&] { E.slot_prefill(slot, budget); });
     return I.pf_cancel.v ? -1 : r;
 }
+// a chunk of slot 0's prompt whose prefill fails (Impl::fill_fail)
+EXPORT int mkt_chunk(int budget, int fail) {
+    I.fill_fail = fail;
+    const int r = run([&] { E.slot_prefill(0, budget); });
+    I.fill_fail = 0;
+    return r;
+}
 // mk_slot_feed's slot_prefill: two tokens from position len on, once the prompt is fed and its first token handed out
 EXPORT int mkt_feed(int slot, int len, int fed, int first) {
     auto & l = I.lanes[slot];
@@ -278,10 +293,10 @@ EXPORT int mkt_lane(int k, int what) {
     const int v[] = {l.dead, l.first, (int) l.pend.size(), (int) l.seq.size(), l.hctl.n, (int) (I.temp * 100)};
     return v[what];
 }
-// a launch's flags (err_host) with qo's scales all ones: launch_failed's end; *left: the scales that are not zero
+// a launch's flags (err_host) with qo's and qn's scales all ones: launch_failed's end; *left: the scales that are not zero
 EXPORT int mkt_failed(int bad, int mtp, int * left) {
-    META.assign((size_t) RMAX * 12, uint2{~0u, ~0u});
-    I.hb.qo = {META.data(), 12};
+    META.assign((size_t) RMAX * (12 + 5), uint2{~0u, ~0u});
+    I.hb.qo = {META.data(), 12}, I.hb.qn = {META.data() + (size_t) RMAX * 12, 5};
     I.err_mtp_warned = true;
     I.err_host[0] = bad, I.err_host[1] = mtp;
     const int r = run([&] { I.launch_failed(); });
@@ -425,6 +440,19 @@ class StepErrors(unittest.TestCase):
         self.assertEqual((self.lane(1)["pend"], self.L.mkt_fill(1, 0), self.lane(1)["pend"]), (3, 0, 0))  # (abandoned)
         self.assertEqual(self.L.mkt_fill(1, 5), 0)  # (nothing queued)
 
+    def test_a_chunk_that_was_not_read_stays_queued(self):
+        self.L.mkt_open(1)
+        self.assertEqual(self.L.mkt_begin(0, 90, 0.0, 0), 0)
+        n = self.lane(0)["pend"]
+        for fail in (1, 2):
+            self.assertEqual((self.L.mkt_chunk(32, fail), self.lane(0)["pend"], self.lane(0)["dead"]), (BAD_ALLOC, n, 0))
+        self.assertEqual((self.L.mkt_chunk(32, 0), self.lane(0)["pend"] < n), (0, True))
+        n = self.lane(0)["pend"]
+        self.assertEqual((self.L.mkt_chunk(90, 2), self.lane(0)["pend"], self.lane(0)["first"]), (BAD_ALLOC, n, -1))  # (the last one)
+        self.assertEqual((self.L.mkt_chunk(90, 0), self.lane(0)["pend"], self.lane(0)["first"]), (0, 0, 5))
+        self.assertEqual(self.L.mkt_begin(0, 90, 0.0, 0), 0)
+        self.assertEqual((self.L.mkt_chunk(32, 3), self.lane(0)["dead"]), (CUDA, 1))  # (the slot failed: its next prompt starts over)
+
     # ---- a feed into a slot's reply ----
     def test_a_feed_waits_for_the_prompt_and_its_first_token(self):
         self.L.mkt_open(1)
@@ -442,7 +470,7 @@ class StepErrors(unittest.TestCase):
         self.assertEqual(self.L.mkt_failed(1, 1, ctypes.byref(left)), CUDA)
         self.assertEqual(left.value, 0)
         self.assertEqual(self.L.mkt_failed(0, 1, ctypes.byref(left)), 0)  # (the MTP's flag alone: a warning)
-        self.assertEqual(left.value, 16 * 12)
+        self.assertEqual(left.value, 16 * (12 + 5))
 
     def test_the_scales_start_at_zero(self):
         # (MK_POISON fills every buffer with NaNs but those whose zeros are their initial value)
