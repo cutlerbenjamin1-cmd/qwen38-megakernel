@@ -4219,6 +4219,12 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
             }
             __syncthreads();
         }
+        // all-q8 slots: acc belongs to the P V warps alone. The others zero it again at the end of their branches: the values are
+        // the same (0 since the item start), and its 48 registers are dead inside the branches, where the S warps need them
+        auto acc_rest = [&]() {
+#pragma unroll
+            for (int i = 0; i < MT; i++) aqx_zero(acc[i]);
+        };
         for (int jt = 0; jt < ntl + 2; jt++) {
             // MIX: the two warp groups of attn_core_q8_t, rC: this interval's converting group
             const int sg = warp < 4 ? 0 : warp >= 12 ? 1 : -1;
@@ -4314,6 +4320,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                     }
                     }
                 }
+                acc_rest();
             } else if (warp >= 4 && warp < 12) {
                 // ---- O = O * alpha + P(jt - 2) V(jt - 2): B = dims 32 wn + 4 g8 + jj of n8 tile jj, all row tiles
                 if (jt >= 2) {
@@ -4421,6 +4428,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                     }
                 }
                 if constexpr (MIX) aqx_zero(acc[2]);
+                else acc_rest();
             }
             // ---- copies: K(jt + 2) into the stage of K(jt - 1), V(jt) into the stage of V(jt - 3) (both read in interval
             // jt - 1), issued by warps 4-15; then wait for K(jt + 1) and V(jt - 1)
