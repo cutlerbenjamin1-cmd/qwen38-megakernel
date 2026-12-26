@@ -32,7 +32,7 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
-         "slots_deep", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
+         "slots_deep", "slots_share_q8", "slots_share_D", "slots_share_F", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list", "block_rule",
          "rows_q8", "rows_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -1016,6 +1016,94 @@ def case_slots_deep(L):
     ok &= check(got[0][:48] == alone and got[1][:48] == alone, f"both slots in batched launches: the 48 greedy ids of slot 0 alone ({(alone or [])[:6]}...)", L)
     L.mk_free(h)
     return ok
+
+def shared_beginning(L, env):
+    """MK_EXACT: a slot whose prompt begins as another slot's did copies those rows on the device and goes on from a shared
+    checkpoint: every K / V row, window-ring row and DeltaNet / conv / h state bitwise the ones the engine's own sequence
+    computes for the same prompt from its first token on, and the same 48 greedy ids (so the same next-token logits: the h
+    ring's last row makes them)."""
+    os.environ.update({"MK_EXACT": "1", "MK_SLOT_SHARE": "2", **env})
+    L.mk_slot_match.argtypes = [vp, ctypes.c_int, ip, ctypes.c_int]
+    L.mk_slot_digest.argtypes = [vp, ctypes.c_int, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    h = new(L, 16384)
+    if not check(bool(h), "engine", L):
+        return False
+    o = own_sequence(L, h)
+    if not check(L.mk_slots_open2(h, 3, 16384, 0) > 0, "slots_open 3 x 16384", L):
+        return False
+    system = o.tok(b"<|im_start|>system\n" + reuse_text(130))
+    turn = [o.tok(b"<|im_end|>\n<|im_start|>user\nWhat does step_%d(3, 4) return?<|im_end|>\n<|im_start|>assistant\n<think>\n\n"
+                  b"</think>\n\n" % k) for k in range(1, 9)]
+    S = len(system) // 32 * 32
+    seen = []  # (prompt, digest, ids) of each slot's start, compared at the end with the own sequence's
+    arr = lambda t: (ctypes.c_int * len(t))(*t)
+
+    def start(slot, toks, share=0, budget=1 << 30, beside=()):
+        """the tokens the slot reuses, after mk_slot_match said the same; its state and ids go to `seen`"""
+        a, n = arr(toks), len(toks)
+        m = L.mk_slot_match(h, slot, a, n)
+        got = L.mk_slot_begin2(h, slot, a, n, 0.0, 1.0, 20, 0.0, 1, share, 0)
+        if not check(m == got >= 0, f"slot {slot}: mk_slot_match and mk_slot_begin2 agree on {got} of {n} tokens", L):
+            return -1
+        left = n - got
+        while left > 0:
+            left = L.mk_slot_prefill(h, slot, budget)
+            assert left >= 0, err(L)
+            assert not beside or slot_steps(L, h, list(beside), 1), err(L)
+        k = L.mk_slot_digest(h, slot, None, 0)
+        assert k > 0, err(L)
+        d = (ctypes.c_ulonglong * k)()
+        L.mk_slot_digest(h, slot, d, k)
+        seen.append((f"slot {slot}, {got} of {n} tokens reused", toks, list(d), slot_ids(L, h, slot, 48)))
+        return got
+
+    note(f"a shared beginning of {len(system)} tokens")
+    ok = check(S > 3000 and start(0, system + turn[0], len(system)) == 0, "slot 0 reads its whole prompt")
+    ok &= check(start(1, system + turn[1], len(system)) == S, f"slot 1 starts at {S}")
+    ok &= check(start(2, system + turn[2], len(system), 256, (0, 1)) == S, f"slot 2 starts at {S}, fed in chunks while the others decode")
+    # a prompt that leaves the beginning before the checkpoint shares nothing yet; the point where it does is kept for the next
+    cut = S - 700
+    ok &= check(start(0, system[:cut] + turn[3], 0) == 0, f"slot 0, a prompt that leaves the beginning at {cut}: from its first token")
+    ok &= check(start(1, system[:cut] + turn[4], 0) == cut // 32 * 32, f"slot 1, another one: at {cut // 32 * 32}, found by comparing the prompts")
+    ok &= check(start(1, system[:S - 1] + turn[5], 0) == cut // 32 * 32, "slot 1, one that leaves the beginning a token before the checkpoint: there too")
+    ok &= check(start(0, system[:S + 1] + turn[6], 0) == S, "slot 0, one that leaves it a token behind: at the checkpoint, rows from slot 2")
+    # a fork: another slot's own checkpoint at the end of its prompt
+    fork = seen[2][1] + seen[2][3] + turn[7]
+    ok &= check(start(1, fork, 0) == (len(seen[2][1]) - 1) // 32 * 32, "slot 1, the conversation of slot 2 and more: at slot 2's own checkpoint")
+    # a slot's older checkpoints are its last conversation's: a prompt back into the shared beginning does not find them
+    old = o.tok(b"<|im_start|>user\n" + reuse_text(60)[:4000]) + turn[0]
+    ok &= check(start(0, system[:20] + old, 0) == 0 and start(0, system + turn[4], 0) == S, "slot 0, another conversation, then the beginning again")
+    ok &= check(start(0, system[:2000] + turn[5], 0) == 0, "slot 0, back to position 2000 of it: from its first token")
+    # the rows are gone once no sequence holds them; the engine's own sequence holds them as well as a slot
+    for s in range(3):
+        ok &= check(start(s, old + turn[s], 0) >= 0, f"slot {s}: another conversation")
+    a = arr(system + turn[1])
+    ok &= check(L.mk_slot_match(h, 0, a, len(a)) < 32, "no sequence holds the beginning: nothing to reuse")
+    o.feed(system + turn[0], [S])
+    ok &= check(start(0, system + turn[1], 0) == S, f"after the own sequence read it: slot 0 at {S}")
+    cks = o.cks()
+    ok &= check(cks == [S], f"the own sequence keeps its checkpoint ({cks})")
+    for what, toks, dig, got in seen:
+        o.reset()
+        first = o.feed(toks)
+        ref = o.digest()
+        diff = sum(x != y for x, y in zip(dig, ref)) + abs(len(dig) - len(ref))
+        ids_ = o.decode(first, 48)
+        ok &= check(diff == 0 and got == ids_, f"{what}: state ({diff} of {len(ref):,} words differ) and 48 greedy ids as from its first token on")
+    L.mk_free(h)
+    return ok
+
+
+def case_slots_share_q8(L):
+    return shared_beginning(L, {})
+
+
+def case_slots_share_D(L):
+    return shared_beginning(L, {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"})
+
+
+def case_slots_share_F(L):
+    return shared_beginning(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
 def case_api_guards(L):

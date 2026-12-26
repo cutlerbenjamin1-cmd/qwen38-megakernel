@@ -343,6 +343,15 @@ class PromptMixin:
             cks.update(k for k in range(start + 1, len(toks) - 1) if toks[k] == self.im_start)
         return sorted(cks)
 
+    def system_end(self, toks):
+        """where the prompt's system block ends, tools included (the start of the first message after it); 0: it has none,
+        or one of under PIN_MIN tokens"""
+        role = getattr(self, "sys_role", None)
+        if self.im_start is None or not role or toks[:1 + len(role)] != [self.im_start] + role:
+            return 0
+        end = next((k for k in range(1 + len(role), len(toks) - 1) if toks[k] == self.im_start), 0)
+        return end if end >= PIN_MIN else 0
+
     def ck_pins(self, toks, lcp, spans):
         """checkpoints the engine pins for this prompt (--ck-pin; Engine.ck_pin: never evicted from the pool, parked with
         the conversation): the end of its system block (the start of the first message after it), which every session
@@ -350,12 +359,8 @@ class PromptMixin:
         one inside that block, the point where it does: a client whose system prompt ends with per-session text (a date,
         a directory, a session id) shares up to there with its other sessions. That one comes first (it serves every
         session of the client). A prompt without a system message, or a prefix under PIN_MIN tokens: none."""
-        role = getattr(self, "sys_role", None)
-        if (not getattr(self.args, "ck_pin", 0) or not getattr(self.eng, "ck_pins", False) or self.im_start is None
-                or not role or toks[:1 + len(role)] != [self.im_start] + role):
-            return []
-        end = next((k for k in range(1 + len(role), len(toks) - 1) if toks[k] == self.im_start), 0)
-        if end < PIN_MIN:
+        end = self.system_end(toks) if getattr(self.args, "ck_pin", 0) and getattr(self.eng, "ck_pins", False) else 0
+        if not end:
             return []
         left = [lcp]
         if lcp < end:

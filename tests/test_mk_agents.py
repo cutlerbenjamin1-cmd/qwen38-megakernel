@@ -236,6 +236,55 @@ class _CkSlotEngine(_SlotEngine):
         return left
 
 
+class _ShareSlotEngine(_CkSlotEngine):
+    """_CkSlotEngine that starts a prompt from what it shares with another slot, as MKEngine does under MK_EXACT: a
+    checkpoint where `share` ends, saved once the feed passes it, and each slot's own ones serve every slot while some
+    slot's prompt rows begin the same"""
+    slot_share = True
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.shared, self.share, self.full = [], {}, {}  # (tokens before each shared checkpoint)
+
+    def _rows(self, slot):  # (its prompt's rows: never decoded ones)
+        return self.seqs.get(slot, [])[:len(self.full.get(slot, [1])) - 1]
+
+    def slot_match(self, slot, toks):
+        toks = list(toks)
+        cands = self.shared + [self._rows(s)[:p] for s in self.cks if s != slot for p in self.cks[s]]
+        have = [self._rows(s) for s in self.seqs]
+        there = [len(c) for c in cands if len(c) < len(toks) and toks[:len(c)] == c and any(r[:len(c)] == c for r in have)]
+        return max(there + [self.resume(slot, toks)])
+
+    def resume(self, slot, toks):
+        keep = self.seqs, self.cks, self.pend, self.first, self.done, self.start, self.sp, self.calls
+        self.seqs, self.cks, self.pend, self.first, self.done, self.start, self.sp = (dict(x) for x in keep[:7])
+        self.calls = []
+        try:
+            return super().slot_begin(slot, toks, 0.0, 1.0, 32, 0.0, 0)
+        finally:
+            self.seqs, self.cks, self.pend, self.first, self.done, self.start, self.sp, self.calls = keep
+
+    def slot_begin(self, slot, toks, temp, top_p, top_k, min_p, seed, share=0):
+        at = self.slot_match(slot, toks)
+        if at > self.resume(slot, toks):
+            same = 0
+            while same < at and self._rows(slot)[same:same + 1] == [toks[same]]:
+                same += 1
+            self.seqs[slot], self.cks[slot] = list(toks[:at]), [p for p in self.cks.get(slot, []) if p <= same]
+            self.done.pop(slot, None)
+        self.share[slot], self.full[slot] = share // 32 * 32, list(toks)
+        return super().slot_begin(slot, toks, temp, top_p, top_k, min_p, seed)
+
+    def _feed(self, slot, budget):
+        a = len(self.seqs[slot])
+        left = super()._feed(slot, budget)
+        p = self.share[slot]
+        if p - self.start[slot] >= 1024 and a < p <= len(self._rows(slot)) and self.full[slot][:p] not in self.shared:
+            self.shared.append(self.full[slot][:p])
+        return left
+
+
 class _StatsSlotEngine(_SlotEngine):
     """with mk_slot_stats: each slot's decode cycles, drafted tokens (3 per cycle) and accepted ones (its tokens but one)"""
     slot_stats_ok = True
@@ -1205,6 +1254,134 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual((b.slot, reused), (a.slot, 299))
         self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", a.slot, 299)])
         self.idle(srv)
+
+    def shared_system(self, eng, n, solo=0, busy=False):
+        """n + busy slots of an engine that shares beginnings, and n prompts sent together: one system block of 3,000 tokens,
+        then 200 to 260 of their own. (their jobs, (slot, tokens) of each prefill call, the scheduler)"""
+        srv = _slot_server(self.mk, eng, n=n + busy, ctx=8192)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        sched.solo = solo
+        other = None
+        if busy:
+            other = sched.submit([ord(c) for c in "a long story"], sp, 4000, 9)
+            other.prompt(lambda: False)
+        calls = len(eng.calls)
+        prompts = [list(range(1000, 4000)) + list(range(10000 * k, 10000 * k + 200 + 20 * k)) for k in range(1, n + 1)]
+        with sched.cv:
+            jobs = [sched.submit(p, sp, 4, k, None, 3000) for k, p in enumerate(prompts)]
+        for job in jobs:
+            job.prompt(lambda: False)
+        fed = [c[1:] for c in eng.calls[calls:] if c[0] == "prefill"]
+        for job in jobs + [other] * busy:
+            job.close()
+        self.idle(srv)
+        return jobs, fed, sched
+
+    def test_agents_started_together_read_their_system_prompt_once(self) -> None:
+        """four prompts with one system block sent at once: the first one is read up to its end, the others start there, with
+        no slot decoding (one call, or MK_PF_SOLO pieces) and beside one that decodes"""
+        S = 3000 // 32 * 32
+        for solo, busy in ((0, False), (512, False), (0, True)):
+            eng = _ShareSlotEngine(ctx=8192, delay=0.0005)
+            jobs, fed, _ = self.shared_system(eng, 4, solo, busy)
+            self.assertEqual([j.reused for j in jobs], [0, S, S, S], (solo, busy))
+            self.assertEqual(sum(k for _, k in fed), sum(len(j.toks) - j.reused for j in jobs), (solo, busy))
+            read = 0  # (nobody else is fed before the first one's feed reaches the checkpoint, where it stops once)
+            for s, k in fed:
+                if read < S:
+                    self.assertEqual(s, jobs[0].slot, (solo, busy))
+                    read += k
+            self.assertEqual(read, S, (solo, busy))
+            replies = [eng.script[j.slot] for j in jobs]
+            alone = _ShareSlotEngine(ctx=8192, delay=0.0)
+            for j, r in zip(jobs, replies):
+                alone.slot_begin(0, j.toks, 0.0, 1.0, 32, 0.0, 1)
+                alone.slot_prefill(0, 1 << 30)
+                self.assertEqual(alone.script[0], r)
+
+    def test_no_prompt_waits_for_a_beginning_that_is_not_kept(self) -> None:
+        """MK_SLOT_SHARE=0, an engine without mk_slot_match, reuse that is not exact: every prompt is read on its own"""
+        class Old(_ShareSlotEngine):
+            slot_share = False
+        with unittest.mock.patch.dict("os.environ", {"MK_SLOT_SHARE": "0"}):
+            sched = self.shared_system(_ShareSlotEngine(ctx=8192, delay=0.0), 2)[2]
+            self.assertFalse(sched.shares)
+        for eng in (Old(ctx=8192, delay=0.0), _ShareSlotEngine(ctx=8192, delay=0.0, exact=False)):
+            jobs, fed, sched = self.shared_system(eng, 2)
+            self.assertFalse(sched.shares)
+            self.assertEqual(fed[0], (jobs[0].slot, len(jobs[0].toks)))  # (whole: it does not stop for the other one)
+
+    def test_the_prompt_the_others_wait_for_is_closed(self) -> None:
+        """its client leaves before the end of the system block: the next one reads it, the third starts there"""
+        eng = _ShareSlotEngine(ctx=8192, prefill_delay=0.002)
+        srv = _slot_server(self.mk, eng, n=3, ctx=8192)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        sched.solo = 64
+        system = list(range(1000, 4000))
+        with sched.cv:
+            a, b, c = (sched.submit(system + [9000 + k] * 100, sp, 4, k, None, 3000) for k in range(3))
+        t0 = time.time()
+        while a.left > 2500 or a.state != "prefill":
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.001)
+        self.assertEqual((b.left, c.left), (3100, 3100))
+        a.close()
+        got = [j.prompt(lambda: False)[1] for j in (b, c)]
+        self.assertEqual(got, [0, 3000 // 32 * 32])
+        for job in (b, c):
+            job.close()
+        self.idle(srv)
+
+    def test_a_prompt_waits_no_longer_than_its_own_feed_takes(self) -> None:
+        """a prompt that shares only the first 1,100 of 7,000 tokens with the one being read starts there, not at that one's end;
+        and one passed over for as many tokens as it has left goes on by itself"""
+        eng = _ShareSlotEngine(ctx=8192, delay=0.0)
+        srv = _slot_server(self.mk, eng, n=2, ctx=8192)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        long, short = list(range(1000, 8000)), list(range(1000, 2100)) + [5] * 100
+        with sched.cv:
+            a, b = sched.submit(long, sp, 4, 1, None, 1100), sched.submit(short, sp, 4, 2, None, 1100)
+        self.assertEqual([j.prompt(lambda: False)[1] for j in (b, a)], [1088, 0])
+        fed = [c[1:] for c in eng.calls if c[0] == "prefill"]
+        self.assertEqual(fed[:2], [(a.slot, 1088), (b.slot, 112)])
+        for job in (a, b):
+            job.close()
+        self.idle(srv)
+        self.assertIsNone(sched._awaits(0) if sched.filling else None)
+
+    def test_a_beginning_held_by_another_slot_does_not_move_a_conversation(self) -> None:
+        """the slot choice with copies: a new agent takes the empty slot and starts from the finished one's system block, and each
+        conversation goes on in its own slot, although every slot could start its next turn from a copy"""
+        eng = _ShareSlotEngine(ctx=8192, delay=0.0)
+        with unittest.mock.patch.object(self.mk.SlotServer, "asst_marker", (IM, ASSISTANT)):
+            srv = _slot_server(self.mk, eng, n=4, ctx=8192)
+        sp, S = (0.0, 1.0, 32, 0.0, 1), 0
+
+        def turn(msgs):
+            toks = _prompt(*msgs)
+            job = srv.sched.submit(toks, sp, 4, 0, None, S)
+            try:
+                reused = job.prompt(lambda: False)[1]
+                while job.step():
+                    pass
+                return job.slot, reused
+            finally:
+                job.close()
+                self.idle(srv)
+        system = (SYSTEM, list(range(1000, 4000)))
+        S = len(_prompt(system)) - 2  # (_prompt ends with the generation prompt)
+        convs = [[system, (USER, list(range(9000 * k, 9000 * k + 300)))] for k in (1, 2, 3)]
+        slots = []
+        for k, c in enumerate(convs):
+            slot, reused = turn(c)
+            self.assertEqual(reused, S // 32 * 32 if k else 0)
+            slots.append(slot)
+        self.assertEqual(len(set(slots)), 3)
+        for r in range(3):
+            for k, c in enumerate(convs):
+                last = len(_prompt(*c)) - 1
+                c += [(ASSISTANT, [7 + k] * 40), (USER, [8 + r] * 40)]
+                self.assertEqual(turn(c), (slots[k], last // 32 * 32), (r, k))
 
     def test_a_failed_read_of_the_draft_counters_fails_no_request(self) -> None:
         """the draft counters (mk_slot_stats) are the reply line's only: a read of them that fails, after a cycle or when a

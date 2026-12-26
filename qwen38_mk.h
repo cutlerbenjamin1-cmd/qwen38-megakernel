@@ -266,7 +266,13 @@ class MKEngine {
     // or that prompt again) reuses none of the rows from there on (the megakernel's, whose bits depend on the draft
     // schedule): the slot goes back to its newest checkpoint inside the last prompt (else empties it) and prefills the
     // rest, so the reply is the one a fresh slot gives (calling slot_begin(slot, that last prompt) first, as mk_server's
-    // --agents scheduler does, changes nothing). slots_step: one step of the given slots (two or more: one batched
+    // --agents scheduler does, changes nothing).
+    // MK_EXACT, a beginning shared with another slot (or the engine's own sequence): the slot copies its rows on the device and
+    // goes on from a checkpoint at its end, when that is further than what the slot has itself: another slot's checkpoint, or
+    // one of MK_SLOT_SHARE shared ones. A prompt saves these where the caller says its shared beginning ends (share_len: a
+    // system prompt with tools; 0: not known) and where it leaves the prompts of the other slots, each 1,024 tokens or more
+    // past what the slot reuses. pin is ignored.
+    // slots_step: one step of the given slots (two or more: one batched
     // launch, each slot up to 1 + MAXT / n - 1 tokens), the tokens each emitted (a slot's first call after its prefill:
     // the prefill's token only; empty: its context is full); a listed slot whose prompt is not fully fed (slot_prefill has
     // not returned 0) fails the call (std::runtime_error) before anything runs.
@@ -282,6 +288,8 @@ class MKEngine {
     int slots_open(int n, int ctx, int seg_tokens = 0);
     int slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p, unsigned long long seed,
                    int share_len = 0, bool pin = false);
+    // the tokens of the prompt that slot_begin(slot, toks) would reuse at this moment (nothing changes)
+    int slot_match(int slot, const std::vector<int> & toks) const;
     int slot_prefill(int slot, int budget);
     // per (both): the tokens per slot the caller's buffer takes. A step that could emit more is refused (std::runtime_error)
     // before anything runs; 1 + the drafts per slot are always enough
@@ -289,6 +297,7 @@ class MKEngine {
     std::vector<std::vector<int>> slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain, int per = INT_MAX);
     int slot_segment(int) const { return 0; } // (no shared segments)
     std::vector<int> slot_sequence(int slot);
+    std::vector<unsigned long long> slot_digest(int slot); // (test helper: state_digest of the slot's sequence)
     MKStats slot_stats(int slot) const; // the slot's decode cycles, drafted and accepted tokens since slots_open
     // Teacher-forced greedy predictions: pred[i] = argmax of the next-token distribution after
     // tokens[0..i] (resets the sequence).

@@ -548,7 +548,8 @@ int mk_slots_open2(void * hp, int n, int ctx, int seg_tokens) {
 }
 int mk_slots_open(void * hp, int n, int ctx) { return mk_slots_open2(hp, n, ctx, 0); }
 
-// slot <- the prompt (temp 0: greedy), reusing what it can: returns the reused count (or -1); mk_slot_prefill feeds the rest
+// slot <- the prompt (temp 0: greedy), reusing what it can: returns the reused count (or -1); mk_slot_prefill feeds the rest.
+// share_len: how many of its tokens other prompts begin with too (0: not known), pin: ignored
 // (MK_EXACT: a bit-exact follow-up needs two calls, see MKEngine::slot_begin in qwen38_mk.h)
 int mk_slot_begin2(void * hp, int slot, const int * toks, int n, float temp, float top_p, int top_k, float min_p, unsigned long long seed,
                    int share_len, int pin) {
@@ -561,6 +562,16 @@ int mk_slot_begin2(void * hp, int slot, const int * toks, int n, float temp, flo
 }
 int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, float top_p, int top_k, float min_p, unsigned long long seed) {
     return mk_slot_begin2(hp, slot, toks, n, temp, top_p, top_k, min_p, seed, 0, 0);
+}
+
+// what mk_slot_begin2 would reuse of this prompt in the slot (or -1): host state only, no device work
+int mk_slot_match(void * hp, int slot, const int * toks, int n) {
+    try {
+        return static_cast<Handle *>(hp)->eng->slot_match(slot, vec(toks, n));
+    } catch (...) {
+        set_err();
+        return -1;
+    }
 }
 
 // feeds up to budget prompt tokens: returns how many remain (0: ready to step; -1: error; -2: mk_cancel stopped it, the
@@ -964,6 +975,16 @@ int mk_exact(void * hp) {
 int mk_state_digest(void * hp, unsigned long long * out, int cap) {
     return guarded(hp, [&](MKEngine * e) {
         const auto v = e->state_digest();
+        if (out)
+            for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
+        return (int) v.size();
+    });
+}
+
+// test helper: mk_state_digest of a parallel slot's sequence
+int mk_slot_digest(void * hp, int slot, unsigned long long * out, int cap) {
+    return guarded(hp, [&](MKEngine * e) {
+        const auto v = e->slot_digest(slot);
         if (out)
             for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
         return (int) v.size();

@@ -445,7 +445,7 @@ class SlotServer(Server):
         return desc
 
     def start_reply(self, toks, max_new, images, gone, first_turn, asked, tools):
-        job = self.job = self.sched.submit(toks, self.slot_sp, max_new, self.rid, self.think)
+        job = self.job = self.sched.submit(toks, self.slot_sp, max_new, self.rid, self.think, self.system_end(toks))
         progress = self.on_progress
         if CON.view is not None:  # (a full-screen console: the prefill's progress on its screen too)
             rid, client = self.rid, progress
@@ -460,7 +460,9 @@ class SlotServer(Server):
         # (Server.load_prompt's note, in the slot the scheduler chose: the engine's slot_begin truncates to the common
         # prefix when it can, else goes back to a checkpoint before it, else starts over)
         had = f"the prompt matches {job.match:,} of the {job.held:,} cached tok in slot {job.slot}"
-        if not job.held:
+        if reused > job.match:
+            note = f"the first {reused:,} tok copied from another slot"
+        elif not job.held:
             note = f"nothing cached in slot {job.slot}"
         elif not reused:
             note = f"CACHE MISS: {had}, no checkpoint before that" if job.match >= MISS_MIN else f"nothing reused: {had}"

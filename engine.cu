@@ -457,6 +457,7 @@ void MKEngine::Impl::release() noexcept {
         if (l.ctl_eg_host) mk_host_free(const_cast<Ctl *>(l.ctl_eg_host));
         if (l.dv_pin) mk_host_free(l.dv_pin);
     }
+    shares_free();
     for (auto & p : parked)
         for (char * c : p.second.blob.chunks) mk_host_free(c);
     for (char * c : shadow.blob.chunks) mk_host_free(c);
@@ -2207,8 +2208,11 @@ static unsigned long long dg_hash(const void * p, size_t nb, unsigned long long 
 }
 std::vector<unsigned long long> MKEngine::state_digest() {
     p_->own_live();
-    Impl & I = *p_;
-    I.live_ok("state_digest");
+    p_->live_ok("state_digest");
+    return p_->digest();
+}
+std::vector<unsigned long long> MKEngine::Impl::digest() {
+    Impl & I = *this;
     I.ck_wait_restore();
     I.ring_snap_guard();
     CK(cudaDeviceSynchronize());
