@@ -1936,7 +1936,7 @@ def case_block_rule(L):
         assert L.mk_set_penalty(h, presence, 0.0) == 0 and L.mk_prefill(h, *prompt) >= 0, err(L)
 
     for policy, smp, presence in ((b"", (1.0, 0.95, 20, 0.0), 0.0), (b"blk=1", (1.0, 0.95, 20, 0.0), 0.0),
-                                  (b"blk=1", (0.7, 1.0, 0, 0.05), 0.6), (b"blk=1,reuse=1", (1.0, 0.95, 20, 0.0), 0.0)):
+                                  (b"blk=1", (0.7, 1.0, 32, 0.05), 0.6), (b"blk=1,reuse=1", (1.0, 0.95, 20, 0.0), 0.0)):
         cycles, wrong, near = [], [], 0
         for seed in range(1, 5):
             begin(policy, seed, smp, presence)
