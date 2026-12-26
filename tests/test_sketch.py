@@ -114,7 +114,7 @@ EXPORT void mkt_errors(int draws, int nw, double * out) {
 struct float2 { float x, y; };
 struct Launch { int top_k; float temp, top_p, min_p; };
 constexpr int TOPK_MAX = 32;
-constexpr float SKM_SL = @SL@f;
+constexpr float SKM_SL = @SL@f, SKM_SLACK = 0.3f;
 using std::min;
 #define __expf mkt_expf // (glibc has the names)
 #define __logf mkt_logf
@@ -159,7 +159,7 @@ EXPORT int mkt_rounds(unsigned seed, int n, int shape, int kn, int top_k, float 
         list();
         if (skm_closed(v, e, th, K, top_p, min_p)) break;
         if (rounds == 40) return -2;
-        th = min(skm_theta(v, e, K, top_p, min_p), th) - 0.3f;
+        th = min(skm_theta(v, e, K, top_p, min_p), th - 0.05f);
     }
     *scored = 0;
     for (uint8_t x : known) *scored += x;
@@ -205,7 +205,7 @@ class Sketch(unittest.TestCase):
                 tu = tu.replace(name, _cut(head, path))
             cuh = (ROOT / "sketch.cuh").read_text(encoding="utf-8")
             tu = tu.replace("@SL@", re.search(r"SKM_SL = ([0-9.e-]+)f;", cuh).group(1))
-            if "fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t]) - 0.3f" not in cuh:
+            if "fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t] - 0.05f)" not in cuh:
                 raise LookupError("sketch.cuh: the next round's threshold changed: update mkt_rounds")
             src.write_text(tu, encoding="utf-8")
             lib = Path(cls.dir, "sketch.dll" if os.name == "nt" else "sketch.so")

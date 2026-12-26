@@ -143,10 +143,10 @@ __device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, int pos
 
 // the first lines of the tiles this block's warps read first (rows: the table's, for this head), to L2 while the rows are turned
 constexpr int SK_PFL = 16;
-__device__ __forceinline__ void sk_pf(int rows) {
-    for (int i = tid_x(); i < NW * SK_PFL; i += NT) {
-        const int w = i / SK_PFL, s = w * (int) gridDim.x + (int) ctaid_x();
-        if (16 * s < rows) pf_l2s(cW.sk + (size_t) s * SK_TILE + 128 * (i - w * SK_PFL));
+__device__ __forceinline__ void sk_pf(int rows, int lines = SK_PFL) {
+    for (int i = tid_x(); i < NW * lines; i += NT) {
+        const int w = i / lines, s = w * (int) gridDim.x + (int) ctaid_x();
+        if (16 * s < rows) pf_l2s(cW.sk + (size_t) s * SK_TILE + 128 * (i - w * lines));
     }
 }
 
@@ -635,6 +635,9 @@ __device__ __forceinline__ void skm_score(const int (&id)[2], float (&a)[2][T], 
 // skm_theta: a threshold th such that the logits at or above it and "the rest is below th" fix K' if v is complete.
 // skm_closed: they do, with v complete down to th.
 constexpr float SKM_SL = 1e-4f;
+#ifndef SKM_SLACK
+#define SKM_SLACK 0.3f // skm_theta's distance below the highest threshold that would do: a word still unknown shifts it
+#endif
 __device__ __forceinline__ int skm_K(const Launch & P) { return P.top_k > 0 ? min(P.top_k, TOPK_MAX) : TOPK_MAX; }
 // H's factor for a row whose result hangs on K values: rho holds SK_Z standard deviations, sqrt(2 ln(K 1e12)) are enough for a chance of
 // 1e-12 that one of the K breaks its bound (K = 32: 7.893); rho's other part, at most SK_DET of it, stays whole
@@ -656,7 +659,7 @@ __device__ __noinline__ float skm_theta(const float * v, float * e, int K, float
         if (m == K) break;
         const float room = e[k - 1] / (top_p * (1.f + SKM_SL)) - e[m - 1];
         if (!(room > 0.f)) continue;
-        const float th = v0 + __logf(room / (float) (K - m)) - 0.3f; // (a little lower: a value still unknown may shift it)
+        const float th = v0 + __logf(room / (float) (K - m)) - SKM_SLACK;
         if (m == n || th > v[m]) return fminf(th, v[m - 1]);
     }
     return v[n - 1];
@@ -1024,7 +1027,7 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
             if (lane == 0) {
                 h->cnt[t] = 0;
                 h->prev[t] = ms[SKMS_TH + t];
-                h->th[t] = mi[SKMS_OK + t] == 1 ? INFINITY : fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t]) - 0.3f;
+                h->th[t] = mi[SKMS_OK + t] == 1 ? INFINITY : fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t] - 0.05f);
             }
         }
         if (tid == 0) {
