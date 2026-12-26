@@ -117,7 +117,7 @@ MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options o
 git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout v1.0.0
 cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF
 cmake --build ../llama.cpp/build --target llama mtmd -j4
-make -j2        # qwen38_mk (CLI), libqwen38mk.so (server), tools/, libqwen38vision.so
+make            # (-j2: faster, more RAM) qwen38_mk (CLI), libqwen38mk.so (server), tools/, libqwen38vision.so
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_hub
 ```
 

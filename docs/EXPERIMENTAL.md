@@ -21,7 +21,7 @@ development: the served configuration and the release packages are the default b
 build, and its support for the low-bit KV presets is on the list.
 
 - **Build:** `make -j2 MKFLAGS=-DMK_MAXD=16` (Linux / WSL2) or `.\build.ps1 -MkFlags "-DMK_MAXD=16"` (Windows). Both
-  give the flag to the device object and the seven host objects alike, as the engine requires (it refuses at load a
+  give the flag to the device objects and the host objects alike, as the engine requires (it refuses at load a
   device object built with other settings than its host files), and a change of flags recompiles all of them, ptxas
   included ([its RAM and time](BUILDING.md#requirements)). `-DMK_PAR_RMAX` must stay at 16, its default.
   A server reports the build in `/props` (`build_info`: `-DMK_MAXD=16`; `engine.build.maxd`: 16, the library's own

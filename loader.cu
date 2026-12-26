@@ -1049,9 +1049,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     }
 #endif
     // The driver reserves local memory for every thread slot by the stack limit (its default 1 KB per thread: 123 MiB) and
-    // grows it at the first launch whose frame needs more; set to mk_cycle's frame (the largest; prefill kernels' <= 40 B)
-    // here, before the weights, and kept (the kernels' code loads before the KV cache too), it does not come last, where a
-    // full device leaves it to system memory (Windows / WSL2 sysmem fallback)
+    // grows it at the first launch whose frame needs more; set to mk_cycle's frame (the largest of its module; prefill
+    // kernels' <= 40 B; slots_load raises it where the slots' kernel needs more) here, before the weights, and kept (the
+    // kernels' code loads before the KV cache too), it does not come last, where a full device leaves it to system memory
+    // (Windows / WSL2 sysmem fallback)
     {
         cudaFuncAttributes fa{};
         CK(cudaFuncGetAttributes(&fa, mkl::k_mk_cycle));

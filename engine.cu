@@ -455,6 +455,7 @@ MKEngine::Impl::~Impl() {
 
 void MKEngine::Impl::release() noexcept {
     if (!allocs.empty()) cudaDeviceSynchronize(); // (a non-blocking stream's work may still use them)
+    mkl::slots_unload();
     ck_free(); // (checkpoint copies may still read or write device buffers)
     if (ck_first) mk_host_free(ck_first); // (a load that stopped before ck_alloc)
     for (auto & l : lanes) { // (a live lane's resources are in Impl's members, the engine's own ones in its Lane)

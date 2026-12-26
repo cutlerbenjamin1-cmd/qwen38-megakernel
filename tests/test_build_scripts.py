@@ -442,7 +442,7 @@ print("PASS one check")
         elf = 'echo "ELF file    1: libqwen38mk.1.sm_86.cubin"\n'
         for n, script, kind in (("release", "#!/bin/sh\n" + elf, "release (machine code only)"),
                                 ("default", "#!/bin/sh\n" + elf + 'echo "PTX file    1: qwen38_mk.sm_86.ptx"\n',
-                                 "default (PTX + line tables)"),
+                                 "default (with PTX)"),
                                 ("unreadable", "#!/bin/sh\necho 'cuobjdump fatal' >&2\nexit 1\n",
                                  "unknown (cuobjdump could not read libqwen38mk.so)")):
             out = os.path.join(self.tmp, "out_" + n)

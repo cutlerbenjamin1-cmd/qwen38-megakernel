@@ -514,7 +514,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     }
 #endif
     wait_all("the work before the slots open", wd_long());
-    CK(mkl::slots_load(stack_res)); // (its code and stack are taken before the free memory is counted)
+    if (n > 1) CK(mkl::slots_load(stack_res)); // (before the free memory is counted; one slot runs on the other kernel)
     if (n > 1 && hb.mtp_win > 0) fprintf(stderr, "[mk] parallel slots draft over the whole MTP cache: MK_MTP_WIN is for the engine's own sequence\n");
     // lm_head<16, true>'s logit lines: the passes of more than MAXT rows (two slots' too: the policy can change later)
     const bool scr = par_wide && !hb.lmscr && n >= 2;
@@ -959,7 +959,9 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         bar_live = true;
     }
     if (profiling) CK(cudaMemsetAsync(hb.prof, 0, (4096 + 1024 * 128) * 8));
-    CK(cudaLaunchCooperativeKernel(mkl::k_mk_slots, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
+#if !MK_DEV // (slots_open refuses such a build, which has no second module)
+    CK(cudaLaunchCooperativeKernel(mks::k_mk_cycle, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
+#endif
     cand_rows = 0;
     if (std::any_of(L.ln, L.ln + L.nl, [](const Launch::Lane & q) { return q.temp > 0.f; })) cand_fetch(rows);
     wd_T = L.T;

@@ -1,5 +1,5 @@
 // MKEngine::Impl: the engine's host-side state and its members' declarations (definitions: engine.cu and the group
-// files it lists). Host files only: the device TU (qwen38_mk.cu) is reached through mk_launch.h.
+// files it lists). Host files only: the device TUs are reached through mk_launch.h.
 #pragma once
 
 #include <array>

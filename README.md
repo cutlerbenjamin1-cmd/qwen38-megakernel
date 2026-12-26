@@ -88,7 +88,7 @@ model as below (the `.venv` and `hf download` lines) and run `scripts/serve.sh` 
 git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout v1.0.0
 cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF
 cmake --build ../llama.cpp/build --target llama mtmd -j4
-make -j2                          # the served configuration: about 11 minutes and 30 GiB of RAM (plain make: 19 minutes, 19 GiB)
+make                              # the served configuration: about 19 minutes and 19 GiB of RAM (make -j2: 11 minutes, 30 GiB)
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_hub
 .venv/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
 scripts/serve.sh                  # http://127.0.0.1:8080: 120k context, 7 drafts, exact reuse, images on
@@ -271,7 +271,7 @@ The full tour: [docs/ENGINE.md](docs/ENGINE.md).
   SMs at any draft count. Making its batched passes work on 50-79 SMs (A10, L4, RTX A5000) is open, and a pull request
   is welcome.
 - **CUDA 13.2** (older 12.x versions are untested), Linux, WSL2 or Windows 10 / 11 x64.
-- **RAM:** ~30 GiB free to compile the served configuration (~19 GiB without `-j2`). At run time, page-locked host memory for parked
+- **RAM:** ~19 GiB free to compile the served configuration (~30 GiB with `make -j2`). At run time, page-locked host memory for parked
   conversations up to `MK_PARK_MIB` (8 GiB by default, allocated as needed).
 - **llama.cpp v1.0.0** (b12359) next to this repository, **Python 3.10+** with jinja2 3.1.6+, an x86-64 CPU with AVX2 + FMA for the
   fast image encoder, and ffmpeg for video (optional).

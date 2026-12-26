@@ -216,6 +216,13 @@ class SlotsModule(unittest.TestCase):
         body = between("__global__ void __launch_bounds__(NT, 1) mk_cycle(", "\n}\n")
         self.assertLess(body.index("ERR_KERNEL"), body.index("cB.bar"))  # (before the first barrier word is read)
 
+    def test_the_module_is_loaded_for_two_and_more_slots_and_dropped_with_the_engine(self):
+        lanes = (ROOT / "lanes.cu").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^.*slots_load\(.*?;", lanes, re.M), ["    if (n > 1) CK(mkl::slots_load(stack_res));"])
+        s = (ROOT / "engine.cu").read_text(encoding="utf-8")
+        a = s.index("void MKEngine::Impl::release() noexcept {")
+        self.assertIn("mkl::slots_unload();", s[a:s.index("\n}\n", a)])
+
     def test_two_slots_have_no_mtp_window(self):
         # (their kernel has the shared MTP passes alone, whose rows start at each slot's own position)
         s = (ROOT / "lanes.cu").read_text(encoding="utf-8")
@@ -236,15 +243,15 @@ class SlotsModule(unittest.TestCase):
         got = {}
         for name in ("engine.cu", "lanes.cu"):
             s = (ROOT / name).read_text(encoding="utf-8")
-            for m in re.finditer(r"cudaLaunchCooperativeKernel\(mkl::(k_mk_\w+)", s):
+            for m in re.finditer(r"cudaLaunchCooperativeKernel\((\w+::\w+)", s):
                 fn = list(re.finditer(r"^[^\s#/}].*?\bMKEngine::(?:Impl::)?(~?\w+)\(", s[:m.start()], re.M))[-1]
                 got.setdefault(fn[1], set()).add(m[1])
-        self.assertEqual(got, {"launch_start": {"k_mk_cycle"}, "bench": {"k_mk_cycle"}, "gsync_bench_host": {"k_mk_cycle"}, "lanes_step": {"k_mk_slots"}})
+        self.assertEqual(got, {f: {"mkl::k_mk_cycle"} for f in ("launch_start", "bench", "gsync_bench_host")} | {"lanes_step": {"mks::k_mk_cycle"}})
         s = (ROOT / "engine.cu").read_text(encoding="utf-8")
         self.assertNotIn("L.nl", s)  # (launch_start and the benches leave it 0)
         step = (ROOT / "lanes.cu").read_text(encoding="utf-8")
         step = step[step.index("MKEngine::Impl::lanes_step("):]
-        a, b, c = (step.index(t) for t in ("if (L.nl == 0) return out;", "if (L.nl == 1) {", "k_mk_slots"))
+        a, b, c = (step.index(t) for t in ("if (L.nl == 0) return out;", "if (L.nl == 1) {", "mks::k_mk_cycle"))
         self.assertTrue(a < b < c)  # (one slot steps as one sequence)
 
 

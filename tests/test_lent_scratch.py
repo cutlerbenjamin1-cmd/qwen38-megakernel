@@ -780,7 +780,7 @@ class LentScratch(unittest.TestCase):
         ready, bare = [], []
         for p in sorted(ROOT.glob("*.cu")):
             s = _src(p.name)
-            for m in re.finditer(r"cudaLaunchCooperativeKernel\(mkl::k_mk_(?:cycle|slots)", s):
+            for m in re.finditer(r"cudaLaunchCooperativeKernel\(mk[ls]::k_mk_cycle", s):
                 fn = list(re.finditer(r"^[^\s#/}].*?\bMKEngine::(?:Impl::)?(~?\w+)\(", s[:m.start()], re.M))[-1]
                 (ready if "lent_ready();" in s[fn.start():m.start()] else bare).append(fn[1])
         self.assertEqual(set(ready), {"launch_start", "bench", "lanes_step"})
