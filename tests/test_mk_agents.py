@@ -613,15 +613,15 @@ class AgentsTests(unittest.TestCase):
         self.idle(srv)
 
     def test_prompt_feeding_settings(self) -> None:
-        """open-jet's feeding by default (256 rows per mixed cycle, 512 tokens between cycles, the whole prompt while none
-        decodes); MK_PF_MIX=0 MK_PF_CHUNK=0: a prompt arriving while another request decodes goes in one engine call"""
+        """by default 256 rows per mixed cycle, 512 tokens between cycles, 4,096 per call while none decodes (one slot: the
+        whole prompt, as nobody could get in between); MK_PF_MIX=0 MK_PF_CHUNK=0: a prompt arriving while another request decodes goes in one engine call"""
         with unittest.mock.patch.dict("os.environ", {"MK_PF_MIX": "", "MK_PF_CHUNK": "", "MK_PF_SOLO": ""}):
-            s = self.mk.SlotScheduler(_SlotEngine(), 2, 4096)
-        self.assertEqual((s.mix, s.chunk, s.solo), (256, 512, 0))
+            s, one = (self.mk.SlotScheduler(_SlotEngine(), n, 4096) for n in (2, 1))
+        self.assertEqual((s.mix, s.chunk, s.solo, one.solo), (256, 512, 4096, 0))
         eng = _SlotEngine(delay=0.003)
         with unittest.mock.patch.dict("os.environ", {"MK_PF_MIX": "0", "MK_PF_CHUNK": "0"}):
             srv, http_ = self.serve(eng)
-        self.assertEqual((srv.sched.mix, srv.sched.chunk, srv.sched.solo), (0, 0, 0))
+        self.assertEqual((srv.sched.mix, srv.sched.chunk), (0, 0))
         a = ("/v1/chat/completions", _chat("a long story", stream=True))
         b = _chat("summarise: " + "lorem ipsum " * 200)
         ta = threading.Thread(target=http_.post, args=(a[1],))
@@ -1127,6 +1127,27 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual(feeds, [c.slot] * 5 + [b.slot])
         self.assertEqual((b.passed, b.left, c.left), (40, 0, 0))
         for job in (b, c):
+            job.close()
+        self.idle(srv)
+
+    def test_a_short_request_gets_in_between_a_long_prompts_pieces(self) -> None:
+        """no slot decodes and a long prompt is read: a short one that arrives gets its first token after the call in progress,
+        and the long one is read to its end with every token fed once"""
+        eng = _SlotEngine(ctx=40000, delay=0.0005, prefill_delay=0.05)
+        srv = _slot_server(self.mk, eng, n=2, ctx=40000)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        long = sched.submit(list(range(100, 20100)), sp, 4, 1)
+        t0 = time.time()
+        while long.left != 20000 - 4096:
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.001)
+        short = sched.submit(list(range(30000, 30040)), sp, 4, 2)
+        self.assertIsNotNone(short.prompt(lambda: False))
+        self.assertGreater(long.left, 4096)
+        self.assertIsNotNone(long.prompt(lambda: False))
+        fed = [c[2] for c in eng.calls if c[0] == "prefill" and c[1] == long.slot]
+        self.assertEqual((fed[:2], sum(fed), max(fed)), ([4096, 4096], 20000, 4096))
+        for job in (short, long):
             job.close()
         self.idle(srv)
 

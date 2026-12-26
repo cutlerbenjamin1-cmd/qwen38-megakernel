@@ -504,7 +504,8 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 `-c 131072 -np 4` is `-c 32768 -np 4` here.
 
 - **Context:** with `--agents`, `-c` is each slot's context, and its default is 0: the most that fits next to
-  `MK_SLOT_RESERVE_MIB` [1536] of working memory. On an RTX 3090 (24 GB), 2026-10-28:
+  `MK_SLOT_RESERVE_MIB` of free memory (1,024 on Windows and WSL2, where the desktop shares the card, else 768). On an
+  RTX 3090 (24 GB) with 1,536 kept free, 2026-10-28:
 
   | model | KV cache | `--agents 2` | `--agents 4` |
   |---|---|---|---|
@@ -513,7 +514,7 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   | UD-Q4_K_XL | q8_0 | 2 x 65,280 | 4 x 29,440 |
   | UD-Q4_K_XL | preset D' | 2 x 83,840 | 4 x 35,840 |
 
-  Slots that need more device memory than is free are refused at startup (the error names both; `MK_SLOT_SPILL=1`
+  A `-c` that would leave less than `MK_SLOT_RESERVE_MIB` free is refused at startup (the error names the numbers; `MK_SLOT_SPILL=1`
   skips the check, and a Windows / WSL2 driver's sysmem fallback then puts the rest in system memory). A prompt that
   does not fit its slot gets the usual 400. The KV cache is q8_0 (`--kv f16` is refused at startup); the presets
   (`MK_KV`, `MK_KV_WIN`) apply to every slot.
@@ -558,15 +559,15 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   for clients' short requests (titles).
   While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
   (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
-  while a long prompt is read; with no slot decoding, a prompt is fed whole (`MK_PF_SOLO`: tokens per call). When
+  while a long prompt is read; with no slot decoding, a prompt is fed 4,096 tokens per call (`MK_PF_SOLO`; one slot: whole). When
   several wait, the one with the fewest tokens left goes first (a short request does not wait for a long prompt's whole
   feed), unless one was passed over for as many tokens as it has left: that one goes on to its end, so no prompt waits
   longer than its own feed takes. The order changes no output (each slot's rows do not depend on what runs beside it).
   A stop string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of the next cycle; a
   client that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed stops it at the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot
   decoding), the engine's next 1,024-token chunk inside the call (`mk_cancel`). The slot keeps what was fed, so the same
-  prompt sent again goes on from there. A prompt fed whole holds the scheduler until it is read: requests that arrive
-  meanwhile wait for it.
+  prompt sent again goes on from there. A request that arrives while a long prompt is read alone waits for the call in
+  progress, about 2 s, not for the prompt's end.
 - **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
   (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
   The single-conversation cache features are off: side requests, parked and saved conversations, pinned checkpoints and the
@@ -1496,7 +1497,7 @@ reading the code:
 | the thinking cap | `mk_feed`, `mk_slot_feed` | `MKEngine::truncate` and `prefill` through the decode kernel, without a checkpoint |
 | keep-warm | `mk_keep_warm` | `capi.cpp` |
 | free VRAM, the card's name | `mk_device_mem`, `mk_device_name` | - |
-| `--agents` | `mk_slots_open2`, `mk_slot_begin2`, `mk_slot_prefill`, `mk_slots_step`, `mk_slot_sequence`, `mk_slot_stats` (open-jet's slot API, which also has `mk_slots_step_mixed`) | `MKEngine::slots_open`, the lanes and their batched launch |
+| `--agents` | `mk_slots_open2`, `mk_slot_begin2`, `mk_slot_match`, `mk_slot_prefill`, `mk_slots_step`, `mk_slot_sequence`, `mk_slot_stats` (open-jet's slot API, which also has `mk_slots_step_mixed`) | `MKEngine::slots_open`, the lanes and their batched launch |
 | `/props` `build_info` | `mk_build_info` (from `mk_build_info.h`, which the Makefile and `build.ps1` write) | - |
 | decode counters, `/props` `pinned_host_mib` | `mk_stats2` (a library before it: `mk_stats`, no pinned total) | `MKEngine::stats`, `host_pin.h` |
 | the C API's version | `mk_api_version` (another version: the server refuses the library at startup) | - |

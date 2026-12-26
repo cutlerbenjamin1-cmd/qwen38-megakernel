@@ -1546,9 +1546,12 @@ struct MKEngine::Impl {
     size_t lane_ctl_bytes() const {
         return dv_in.empty() ? sizeof(Ctl) : LANE_DV_OFF + ((size_t) dv_base + DV_EXTRA + 1) * sizeof(int);
     }
-    // MKEngine::slots_open: n lanes of lctx positions each (0: the most that fit, leaving MK_SLOT_RESERVE_MIB, default
-    // 1536, for the prefill and the runtime); returns lctx
+    // MKEngine::slots_open: n lanes of lctx positions each (0: the most that fit beside slot_reserve()); returns lctx
     int slots_open(int n, int lctx);
+    // the device memory that slots leave free, in bytes: MK_SLOT_RESERVE_MIB, else 768 MiB, of which the engine takes about 260
+    // later (kernels, the runtime), and 1,024 where a Windows desktop shares the card (WSL2 too): it takes and gives back
+    // 500 MiB within an hour, and a card that runs over into system memory decodes many times slower
+    static size_t slot_reserve();
     // the main view of lane k for a batched launch: its rows start at row r0 of the pass
     Bufs lane_main_view(const Lane & l, int r0) const;
     static Bufs rows_view(const Bufs & b, int r0); // b with its row buffers from row r0

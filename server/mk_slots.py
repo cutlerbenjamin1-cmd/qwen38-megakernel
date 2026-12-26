@@ -120,6 +120,7 @@ def common_prefix(a, b):
 
 
 EDIT_TAIL = 32  # tokens right before a reply that tell which message it answers (SlotScheduler.answered)
+SOLO_PIECE = 4096  # MK_PF_SOLO's default with two or more slots: a request that arrives meanwhile waits about 2 s
 SHARE_COPY = 64  # what a copy from another slot costs, in tokens read: a slot that holds the prompt's rows itself goes first
 SHARE_MIN = 1024  # MKEngine's: a shared checkpoint lies at least this many tokens past what the slot reuses
 IDLE_HALF_S = 300  # when a slot is needed, a conversation idle this long counts half: an agent's waits minutes for its tools
@@ -243,10 +244,10 @@ class SlotScheduler:
     While slots decode, a waiting prompt is fed in chunks, one per cycle right before their step (a failed chunk fails
     only its own request: the step is a call of its own; MK_PF_MIX rows, default 256; MK_PF_MIX=0: MK_PF_CHUNK tokens
     between the cycles, default 512, 0: the whole prompt), so they keep decoding while a long prompt is read; while none decodes,
-    MK_PF_SOLO tokens per call (default 0: the whole prompt). Of several waiting prompts the one with the fewest tokens left
-    is fed first, unless another was passed over for as many tokens as it has left: that one goes on to its end, so none
-    waits longer than its own feed takes. With MK_EXACT the chunks change no row (the engine feeds
-    every chunk but a prompt's last as batched rows, each ending on the 32-token scan grid: up to 31 tokens off the
+    MK_PF_SOLO tokens per call (default 4,096, so that others get in between; one slot: 0, the whole prompt). Of several
+    waiting prompts the one with the fewest tokens left is fed first, unless another was passed over for as many tokens as
+    it has left: that one goes on to its end, so none waits longer than its own feed takes. With MK_EXACT the chunks change
+    no row (the engine feeds every chunk but a prompt's last as batched rows, each ending on the 32-token scan grid: up to 31 tokens off the
     budget; a last chunk of 32 tokens or fewer joins the one before, so the prompt keeps its checkpoint), so a prompt that
     arrives while others decode gets the reply it gets alone. A closed job is dropped from the queue, its prefill abandoned at the next chunk, or its slot left out of the
     next cycle; a prompt fed by a call of its own (no slot decodes, or MK_PF_MIX=0) is stopped inside the call, at the
@@ -271,7 +272,7 @@ class SlotScheduler:
         self.exact = bool(getattr(eng, "exact", False))
         self.mix = env_int("MK_PF_MIX", 256, 0)
         self.chunk = env_int("MK_PF_CHUNK", 512, 0)
-        self.solo = env_int("MK_PF_SOLO", 0, 0)
+        self.solo = env_int("MK_PF_SOLO", SOLO_PIECE if n > 1 else 0, 0)
         if mk_log.VERBOSE:  # (tokens per call while no slot decodes, in the form of the engine's line for MK_PF_CAP)
             CON.line(f"[mk] slot prefill chunk: {self.solo} tokens (MK_PF_SOLO {self.solo}"
                      f"{': the whole prompt in one call' if not self.solo else ''})")

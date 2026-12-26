@@ -29,7 +29,7 @@ import time
 import types
 
 LIB, MODEL, DV = sys.argv[1:4]
-CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
+CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "slots_reserve", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
          "slots_deep", "slots_share_q8", "slots_share_D", "slots_share_F",
@@ -656,6 +656,38 @@ def case_slots_fit(L):
     ok &= check(begin(L, h, 0, toks, n) and slot_steps(L, h, [0], 3), "slot 0: begin + prefill + 3 steps", L)
     L.mk_free(h)
     D.uncap()
+    return ok
+
+
+def case_slots_reserve(L):
+    """the device memory that stays free beside the slots (MK_SLOT_RESERVE_MIB): "the most that fit" leaves it, a size given by hand is
+    refused past exactly that size, and what the engine takes afterwards comes out of it"""
+    D, want = Drv(), 1024 if os.name == "nt" or os.path.exists("/dev/dxg") else 768
+    os.environ.pop("MK_SLOT_RESERVE_MIB", None)
+    h = new(L, 1024)
+    if not check(bool(h), "engine", L):
+        return False
+    os.environ["MK_SLOT_RESERVE_MIB"] = str(D.free() // MiB)
+    ok = check(L.mk_slots_open2(h, 2, 4096, 0) < 0 and "MK_SLOT_RESERVE_MIB" in err(L), "2 x 4096 with all the free memory reserved: refused", L)
+    del os.environ["MK_SLOT_RESERVE_MIB"]
+    n = L.mk_slots_open2(h, 2, 0, 0)
+    left = D.free() // MiB
+    ok &= check(n > 4096, f"slots_open 2 x 0: {n:,} positions each", L)
+    # (a step of 640 positions of two slots is under 50 MiB, and a buffer's rounding a few)
+    ok &= check(want - LEFT_MIB <= left <= want + 128, f"{left} MiB stay free, {want} asked for")
+    toks, k = ids(L, h)
+    long = (ctypes.c_int * 6000)(*(list(toks) * (6000 // k + 1))[:6000])
+    ok &= check(begin(L, h, 0, long, 6000) and begin(L, h, 1, toks, k) and slot_steps(L, h, [0, 1], 20) and slot_steps(L, h, [1], 20),
+                "both slots: a prompt, then steps together and alone", L)
+    now = D.free() // MiB
+    ok &= check(now > want // 3, f"{now} MiB are free after that ({left - now} taken)")
+    L.mk_free(h)
+    h = new(L, 1024)
+    if not check(bool(h), "engine again", L):
+        return False
+    ok &= check(L.mk_slots_open2(h, 2, n + 640, 0) < 0 and "kept free" in err(L), f"2 x {n + 640:,} by hand: refused ({err(L)})")
+    ok &= check(L.mk_slots_open2(h, 2, n - 640, 0) == n - 640, f"2 x {n - 640:,} by hand: opened", L)
+    L.mk_free(h)
     return ok
 
 
