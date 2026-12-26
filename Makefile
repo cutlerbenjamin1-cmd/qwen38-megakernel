@@ -21,19 +21,20 @@ MK_RDC = $(if $(filter bits,$(DEV)),-rdc=true)
 endif
 # RELEASE=1: the packages' build (scripts/package_release.sh refuses any other), machine code for ARCH only. The default
 # build also holds the device code as PTX, which the driver would compile for a GPU without machine code (the loader
-# refuses such a GPU first), and -lineinfo's line tables for profiling (ncu's source view); both name the build tree's
-# files. A release gates and packages this build; its machine code is the default build's (cuobjdump -sass of the two,
-# worth checking again after a CUDA toolkit change).
+# refuses such a GPU first); it names the build tree's files. A release gates and packages this build; its machine code is
+# the default build's (cuobjdump -sass of the two, worth checking again after a CUDA toolkit change).
+# LINEINFO=1: line tables for a profiler's source view (ncu), which cost compile time; not in a release.
 ifneq ($(filter 1,$(RELEASE))$(filter 1 bits,$(DEV)),)
 NVARCH = -gencode arch=compute_$(patsubst sm_%,%,$(ARCH)),code=$(ARCH)
 LINKARCH = $(NVARCH)
 else
-NVARCH = -arch=$(ARCH) -lineinfo
-LINKARCH = -arch=$(ARCH)
+NVARCH = -arch=$(ARCH)
+LINKARCH = $(NVARCH)
 endif
+LINETAB = $(if $(filter 1,$(RELEASE)),,$(if $(filter 1,$(LINEINFO)),-lineinfo))
 # ptxas / host options as single tokens (-Xptxas=a,b): ccache does not know that nvcc's -Xptxas takes the next word, so
 # with "-Xptxas -v" it moves -v out of its pair and its `nvcc -E` fails ("Unknown option '-fPIC'"): no caching at all.
-NVFLAGS = -O3 -std=c++17 $(NVARCH) -Xptxas=-dlcm=cg,-v -Xcompiler=-fPIC $(MKFLAGS)
+NVFLAGS = -O3 -std=c++17 $(NVARCH) $(LINETAB) -Xptxas=-dlcm=cg,-v -Xcompiler=-fPIC $(MKFLAGS)
 # With NVCC="ccache nvcc": depend mode (keys = the whole command line + the -MD header list). ccache's default fallback
 # hashes `nvcc -E`, which is only the device-side preprocessing, without the -D flags: a -D that changes only host-side
 # code (#ifndef __CUDA_ARCH__, e.g. in the CUDA headers) would get the other build's object back. No effect without ccache.

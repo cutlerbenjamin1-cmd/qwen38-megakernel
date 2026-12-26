@@ -670,6 +670,7 @@ of them stops the build with an error that names it.
 | `MKFLAGS` (make) / `-MkFlags` (build.ps1) | empty (the served build) | extra engine `-D` flags (debug and experiment builds; `-DMK_MAXD=16`, the deep-pass build) |
 | `DEV=1` (make; `make dev`) / `-Dev` (build.ps1) | off | the developer build, [`MK_DEV`](#engine--d-flags): it compiles in about a third of the time |
 | `DEV=bits` (make; `make dev-bits`) | off | the developer build as relocatable device code (`-DMK_DEV_BITS=1`): the same tokens after 40 s of ptxas, at a speed that says nothing |
+| `LINEINFO=1` (make) / `-LineInfo` (build.ps1) | off | line tables in the device code, for a profiler's source view (ncu); they cost compile time. Not in a release build |
 | `ARCH` (make) / `-Arch` (build.ps1) | the first GPU's compute capability from nvidia-smi, else `sm_86` | the CUDA architecture, `sm_89` or `89` |
 | `LLAMA` (make) / `-Llama` (build.ps1) | `../llama.cpp` | the llama.cpp checkout and build (tokenizer, libmtmd, reference tools) |
 | `NVCC` (make) | `/usr/local/cuda/bin/nvcc` | the CUDA compiler |

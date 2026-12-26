@@ -7,8 +7,8 @@
 #                                       weight types of UD-Q4_K_XL v3.1 only; never packaged
 # -Llama: llama.cpp built with CMake (BUILD_SHARED_LIBS=ON; default ..\llama.cpp). -Cuda: the CUDA toolkit (default
 # $env:CUDA_PATH). -Arch: e.g. sm_86 (default: the first GPU's compute capability). -Release: the engine's machine code
-# only, as the Makefile's RELEASE=1 (no PTX copy of the device code, no -lineinfo line tables: both name this folder's
-# files), and source file names (__FILE__, asserts) without this folder or llama.cpp's (/d1trimfile).
+# only, as the Makefile's RELEASE=1 (no PTX copy of the device code, which names this folder's files), and source file names
+# (__FILE__, asserts) without this folder or llama.cpp's (/d1trimfile). -LineInfo: the Makefile's LINEINFO=1.
 param(
     [string] $Llama = (Join-Path $PSScriptRoot "..\llama.cpp"),
     [string] $Cuda = $env:CUDA_PATH,
@@ -16,7 +16,8 @@ param(
     [string] $MkFlags = "",
     [ValidateSet("all", "engine", "vision", "tools")] [string[]] $Targets = @("all"),
     [switch] $Release,
-    [switch] $Dev
+    [switch] $Dev,
+    [switch] $LineInfo
 )
 if ($Dev) { $MkFlags = "$MkFlags -DMK_DEV=1".Trim() }
 $ErrorActionPreference = "Stop"
@@ -50,10 +51,9 @@ $nvccVer = (& $nvcc --version) -join " "
 if ($nvccVer -match "release (\d+)\.(\d+)," -and ([int]$Matches[1] -lt 13 -or ([int]$Matches[1] -eq 13 -and [int]$Matches[2] -lt 2))) {
     Write-Warning "$nvcc is CUDA $($Matches[1]).$($Matches[2]); the engine is built and tested with CUDA 13.2 (docs/BUILDING.md)"
 }
-# the device code's architectures (the default: also the PTX and the line tables, for profiling) and the host compiler's
-# __FILE__ strings
-$nvArch = if ($Release) { @("-gencode", "arch=compute_$($Arch -replace '^sm_', ''),code=$Arch") } else { @("-arch=$Arch", "-lineinfo") }
-$linkArch = if ($Release) { $nvArch } else { @("-arch=$Arch") }
+# the device code's architectures (the default: also the PTX) and the host compiler's __FILE__ strings
+$linkArch = if ($Release) { @("-gencode", "arch=compute_$($Arch -replace '^sm_', ''),code=$Arch") } else { @("-arch=$Arch") }
+$nvArch = if ($LineInfo -and -not $Release) { $linkArch + "-lineinfo" } else { $linkArch }
 $trim = if ($Release) { @("-Xcompiler", "/d1trimfile:$PSScriptRoot", "-Xcompiler", "/d1trimfile:$Llama") } else { @() }
 
 $llInc = @("-I$Llama\include", "-I$Llama\ggml\include")

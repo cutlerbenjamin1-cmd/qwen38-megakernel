@@ -49,12 +49,19 @@ class MakefileFlags(unittest.TestCase):
         self.assertEqual(len(lines), 3, r.stdout)
         return lines
 
-    def test_default_build_keeps_ptx_and_lineinfo(self):
-        obj, cli, lib = self.make_n("ARCH=sm_86")
-        self.assertIn(" -arch=sm_86 -lineinfo ", obj)
-        for l in (cli, lib):
+    def test_default_build_keeps_ptx(self):
+        for l in self.make_n("ARCH=sm_86"):
             self.assertIn(" -arch=sm_86 ", l)
             self.assertNotIn("-gencode", l)
+            self.assertNotIn("-lineinfo", l)
+
+    def test_line_tables_on_request_and_never_in_a_release(self):
+        for args, want in ((("LINEINFO=1",), True), (("LINEINFO=1", "DEV=1"), True), (("LINEINFO=1", "RELEASE=1"), False), ((), False)):
+            out = self.make_all(*args)
+            compiles = re.findall(r"nvcc .* -c \w+\.cu ", out)
+            self.assertGreater(len(compiles), 5)
+            for l in compiles:
+                self.assertEqual("-lineinfo" in l, want, (args, l))
 
     def test_release_build_is_machine_code_only(self):
         for l in self.make_n("ARCH=sm_86", "RELEASE=1"):
@@ -189,11 +196,12 @@ class PowerShellReleaseGuards(unittest.TestCase):
             return f.read()
 
     def test_a_release_build_compiles_machine_code_only(self):
-        m = re.search(r"^\$nvArch = if \(\$Release\) \{ (.*?) \} else \{ (.*?) \}\r?$", self.read("build.ps1"), re.M)
-        self.assertIsNotNone(m, "build.ps1: no $nvArch line")
+        m = re.search(r"^\$linkArch = if \(\$Release\) \{ (.*?) \} else \{ (.*?) \}\r?$", self.read("build.ps1"), re.M)
+        self.assertIsNotNone(m, "build.ps1: no $linkArch line")
         self.assertEqual(m[1], '@("-gencode", "arch=compute_$($Arch -replace \'^sm_\', \'\'),code=$Arch")')
-        self.assertIn('"-arch=$Arch", "-lineinfo"', m[2])
-        self.assertRegex(self.read("build.ps1"), r"(?m)^\$linkArch = if \(\$Release\) \{ \$nvArch \}")
+        self.assertEqual(m[2], '@("-arch=$Arch")')
+        self.assertRegex(self.read("build.ps1"),
+                         r'(?m)^\$nvArch = if \(\$LineInfo -and -not \$Release\) \{ \$linkArch \+ "-lineinfo" \} else \{ \$linkArch \}\r?$')
 
     def test_the_windows_package_refuses_a_build_with_ptx(self):
         text = self.read("scripts/package_release.ps1")

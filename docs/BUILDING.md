@@ -152,12 +152,13 @@ Build settings:
 - **Release build:** `make RELEASE=1` builds the engine's machine code only, and a release gates the build it ships:
   `make RELEASE=1 all`, `scripts/gate.sh` on that tree (or `make gate RELEASE=1`), then `scripts/package_release.sh`
   on the same tree (Windows: `build.ps1 -Release`, then `scripts\package_release.ps1`). The default build, for
-  development and profiling, also embeds the device code as PTX (63 MB, which the driver never compiles: the engine
-  refuses a GPU its machine code cannot run on) and `-lineinfo`'s line tables; both name this tree's files. The two
+  development and profiling, also embeds the device code as PTX (which the driver never compiles: the engine
+  refuses a GPU its machine code cannot run on); it names this tree's files. The two
   builds' machine code is the same (`cuobjdump -sass`), worth checking again after a CUDA toolkit change.
 - **Huge pages:** the Makefile sets `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, which lets ptxas's heap use transparent
   huge pages and runs it ~20% faster with the same machine code (glibc 2.35+; it needs THP in `madvise` or `always`
   mode, `/sys/kernel/mm/transparent_hugepage/enabled`; nothing changes where THP is off).
+- **Line tables:** `LINEINFO=1` (`build.ps1 -LineInfo`) adds them for a profiler's source view (ncu); they cost compile time.
 - **Reports:** `ptxas.log` lists registers and spills for every function. `build/mk_build_info.h` records the commit and
   the engine flags, which the server reports in `/props`.
 
