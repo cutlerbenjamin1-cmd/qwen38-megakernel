@@ -713,54 +713,89 @@ void MKEngine::Impl::alt_next() {
     set_tune(alt[alt_i].pol);
 }
 
-// per T: the arms' medians over the launches, main pass and phase by phase, as differences to the first arm (us per launch,
-// +- one standard error from the quartiles)
+// The arms' differences from the first one, main pass and phase by phase, +- one standard error (from the quartiles): per row
+// count in us, then over all launches in %. MK_PROFILE_ALT_FILE: the launches as CSV (ms per phase)
 void MKEngine::Impl::alt_print() const {
-    const auto stat = [](std::vector<float> v) {
+    // The clocks drift during a run by more than the arms differ. So a launch counts by its neighbours: a phase's time over
+    // the median of the launches with as many rows, less the median of that ratio over the launches around it, whatever
+    // their arm and rows (each arm runs once a round, so a window holds about as many of each).
+    constexpr int NEAR = 8;
+    const int n = (int) alt_seq.size();
+    const auto med = [](std::vector<double> v) {
         std::sort(v.begin(), v.end());
-        const size_t n = v.size();
-        const double med = n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
-        return std::pair<double, double>(med, 1.2533 * (v[n * 3 / 4] - v[n / 4]) / 1.349 / std::sqrt((double) n));
+        const size_t k = v.size();
+        return !k ? 0.0 : k % 2 ? v[k / 2] : 0.5 * (v[k / 2 - 1] + v[k / 2]);
     };
-    const auto name = [&](int ph) { return ph < PH_COUNT ? kPhName[ph] : "main pass"; };
-    const auto col = [&](const std::vector<std::vector<float>> & ls, int ph) {
-        std::vector<float> v;
-        for (const auto & l : ls) {
-            float x = 0.f;
-            if (ph < PH_COUNT) x = l[ph];
-            else for (int i = 0; i <= PH_LMHEAD; i++) x += l[i];
-            v.push_back(x);
+    const auto ms = [&](int i, int ph) {
+        if (ph < PH_COUNT) return (double) alt_seq[i].ms[ph];
+        double x = 0;
+        for (int k = 0; k <= PH_LMHEAD; k++) x += alt_seq[i].ms[k];
+        return x;
+    };
+    if (const char * f = getenv("MK_PROFILE_ALT_FILE"); f && *f) {
+        FILE * o = fopen(f, "w");
+        if (!o) fprintf(stderr, "[mk] MK_PROFILE_ALT_FILE: cannot write %s\n", f);
+        else {
+            fprintf(o, "launch,rows,arm");
+            for (int ph = 0; ph < PH_COUNT; ph++) fprintf(o, ",%s", kPhName[ph]);
+            for (int i = 0; i < n; i++) {
+                fprintf(o, "\n%d,%d,%d", i, alt_seq[i].T, alt_seq[i].arm);
+                for (int ph = 0; ph < PH_COUNT; ph++) fprintf(o, ",%.4f", alt_seq[i].ms[ph]);
+            }
+            fprintf(o, "\n");
+            fclose(o);
         }
-        return stat(v);
+    }
+    struct Stat { size_t n; double med, se; };
+    std::vector<std::vector<double>> mid(PH_COUNT + 1), rel(PH_COUNT + 1); // [phase][T], [phase][launch]
+    for (int ph = 0; ph <= PH_COUNT; ph++) {
+        std::vector<std::vector<double>> by(MAXD + 1);
+        for (int i = 0; i < n; i++) by[alt_seq[i].T].push_back(ms(i, ph));
+        for (const auto & v : by) mid[ph].push_back(med(v));
+        std::vector<double> r(n, NAN);
+        for (int i = 0; i < n; i++)
+            if (const double m = mid[ph][alt_seq[i].T]; m > 0) r[i] = ms(i, ph) / m - 1;
+        rel[ph].assign(n, NAN);
+        for (int i = 0; i < n; i++) {
+            std::vector<double> w;
+            for (int k = std::max(0, i - NEAR); k <= std::min(n - 1, i + NEAR); k++)
+                if (!std::isnan(r[k])) w.push_back(r[k]);
+            rel[ph][i] = r[i] - med(w);
+        }
+    }
+    const auto stat = [&](int ph, int T, int arm) { // (T 0: every launch)
+        std::vector<double> v;
+        for (int i = 0; i < n; i++)
+            if (alt_seq[i].arm == arm && (!T || alt_seq[i].T == T) && !std::isnan(rel[ph][i])) v.push_back(rel[ph][i]);
+        std::sort(v.begin(), v.end());
+        const size_t k = v.size();
+        return Stat{k, med(v), k < 8 ? 0.0 : 1.2533 * (v[k * 3 / 4] - v[k / 4]) / 1.349 / std::sqrt((double) k)};
     };
-    for (int T = 1; T <= MAXD; T++) {
-        const auto base = alt_ph.find({T, 0});
-        if (base == alt_ph.end() || base->second.size() < 8) continue;
-        fprintf(stderr, "[mk-alt] T=%d: ms per launch of \"%s\" (%zu launches), the other arms' difference in us\n", T, alt[0].name.c_str(),
-                base->second.size());
-        std::string head = "  phase                 ms  +-us";
-        char b[64];
-        for (size_t a = 1; a < alt.size(); a++) snprintf(b, sizeof b, "  %16.16s", alt[a].name.c_str()), head += b;
-        fprintf(stderr, "%s\n", head.c_str());
-        for (int ph = PH_COUNT; ph >= 0; ph--) {
-            const int p = ph == PH_COUNT ? PH_COUNT : PH_COUNT - 1 - ph;
-            const auto s0 = col(base->second, p);
-            if (s0.first == 0.0) continue;
-            fprintf(stderr, "  %-16s %8.3f %5.1f", name(p), s0.first, s0.second * 1e3);
+    for (int T = 1; T <= MAXD + 1; T++) {
+        const int t = T <= MAXD ? T : 0;
+        const size_t n0 = stat(PH_COUNT, t, 0).n;
+        if (n0 < 8) continue;
+        if (t) fprintf(stderr, "[mk-alt] T=%d: median ms per launch, and each arm's difference from \"%s\" (%zu launches) in us\n", t, alt[0].name.c_str(), n0);
+        else fprintf(stderr, "[mk-alt] all rows: each arm's difference from \"%s\" (%zu launches) in %%\n", alt[0].name.c_str(), n0);
+        fprintf(stderr, "  phase                 ms");
+        for (size_t a = 1; a < alt.size(); a++) fprintf(stderr, "  %17.17s", alt[a].name.c_str());
+        fprintf(stderr, "\n");
+        for (int k = -1; k < PH_COUNT; k++) {
+            const int ph = k < 0 ? PH_COUNT : k;
+            const Stat s0 = stat(ph, t, 0);
+            if (s0.n < 8) continue;
+            if (t) fprintf(stderr, "  %-16s %8.3f", k < 0 ? "main pass" : kPhName[ph], mid[ph][t]);
+            else fprintf(stderr, "  %-16s %8s", k < 0 ? "main pass" : kPhName[ph], "");
             for (size_t a = 1; a < alt.size(); a++) {
-                const auto it = alt_ph.find({T, (int) a});
-                if (it == alt_ph.end() || it->second.size() < 8) {
-                    fprintf(stderr, "  %16s", "-");
-                    continue;
-                }
-                const auto s = col(it->second, p);
-                fprintf(stderr, "  %+9.1f +-%4.1f", (s.first - s0.first) * 1e3, std::hypot(s.second, s0.second) * 1e3);
+                const Stat s = stat(ph, t, (int) a);
+                const double u = t ? 1e3 * mid[ph][t] : 100.0;
+                if (s.n < 8) fprintf(stderr, "  %17s", "-");
+                else fprintf(stderr, t ? "  %+9.1f +-%5.1f" : "  %+9.3f +-%5.3f", (s.med - s0.med) * u, std::hypot(s.se, s0.se) * u);
             }
             fprintf(stderr, "\n");
         }
     }
 }
-
 void MKEngine::Impl::prof_collect(int T) {
     std::vector<unsigned long long> pr(4096 + 1024 * 128);
     CK(cudaMemcpy(pr.data(), hb.prof, pr.size() * 8, cudaMemcpyDeviceToHost));
@@ -822,7 +857,7 @@ void MKEngine::Impl::prof_collect(int T) {
         if (bt[k - 1] != tag) { bt[k - 1] = tag; bn[k - 1] = dt; bf[k - 1] = fill; } // sequence changed
         else if (dt < bn[k - 1]) { bn[k - 1] = dt; bf[k - 1] = fill; }
     }
-    if (alt_i >= 0) alt_ph[{T > 5 && T <= MAXT ? MAXT : T, alt_i}].push_back(std::move(ph_ms));
+    if (alt_i >= 0 && T > 0) alt_seq.push_back({T > 5 && T <= MAXT ? MAXT : T, alt_i, std::move(ph_ms)});
     launches++;
 }
 

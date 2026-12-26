@@ -473,8 +473,8 @@ struct MKEngine::Impl {
     };
     std::map<std::pair<int, int>, ProfMin> best_min;
     // MK_PROFILE_ALT (with MK_PROFILE): decode launches of one sequence run these arms in turns, each round in a new random
-    // order: qwen38_mk.cu's kernel (main) or the engine's own, with an arm's tune, mix8 and mix5. alt_ph: per arm and T the
-    // launches' time in each phase; print_profile compares the arms' medians
+    // order: qwen38_mk.cu's kernel (main) or the engine's own, with an arm's tune, mix8 and mix5. alt_seq: the launches in
+    // their order; print_profile compares the arms (alt_print)
     struct ProfArm {
         std::string name;
         bool main = false;
@@ -484,7 +484,8 @@ struct MKEngine::Impl {
     std::vector<int> alt_order; // the arms left of this round
     int alt_i = -1;             // the running launch's arm (-1: none)
     unsigned alt_rng = 1;
-    std::map<std::pair<int, int>, std::vector<std::vector<float>>> alt_ph; // {T, arm} -> launches of [PH_COUNT] ms
+    struct ProfLaunch { int T, arm; std::vector<float> ms; }; // (6 and 7 rows count as 8, whose code they run; ms: [PH_COUNT])
+    std::vector<ProfLaunch> alt_seq;
     void alt_parse(const char * s);
     void alt_next();
     void alt_print() const;
