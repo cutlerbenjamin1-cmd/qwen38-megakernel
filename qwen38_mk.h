@@ -260,9 +260,9 @@ class MKEngine {
     // slots_step_mixed: pslot's next prompt chunk, then slots_step (a failed chunk steps nothing: no token is lost). pslot
     // may be among the slots: it emits nothing while remain > 0. remain is set as soon as the chunk is in.
     // Slot calls do not change the engine's own sequence (a slot call may leave its slot's state in the engine's members
-    // for the next call on it; a call on the own sequence puts it away first). Slots of no more positions than the
-    // engine's own context read its RoPE table: images on the engine's own sequence (prefill, score_logits, unpark) are
-    // refused then.
+    // for the next call on it; a call on the own sequence puts it away first). With MK_ROPE_WIN=0, slots of no more
+    // positions than the engine's own context read its RoPE table: images on the engine's own sequence (prefill,
+    // score_logits, unpark) are refused then.
     // An MKCudaError fails the slots the call ran on: slot_prefill / slots_step refuse them (std::runtime_error) until
     // slot_begin, which starts them from scratch (reuses nothing). A slot_prefill stopped by cancel() (MKCancelled) queues
     // the prompt's rest again from where the slot's sequence ends.
