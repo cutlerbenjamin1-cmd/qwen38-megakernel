@@ -898,6 +898,16 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     if (want_kv && kv_mode >= 0 && kv_mode != 1) throw std::runtime_error("MK_KV needs the q8 KV cache (--kv q8 or auto, not f16)");
     const mkload::KvSpec kv_spec = mkload::parse_kv(want_kv ? kv_env : "", N_ATT_SLOTS);
     const int kv_win = mkload::parse_kv_win(getenv("MK_KV_WIN"), want_kv);
+#if !KV_OLD
+    if (mkenv::env_int("MK_KV_ROW", 2) < 2) throw std::runtime_error("MK_KV_ROW=0 and 1 need a build with -DMK_KV_OLD=1 (docs/BUILDING.md)");
+    for (int s = 0; s < N_ATT_SLOTS; s++) {
+        const int k = kv_spec.bits[0][s], v = kv_spec.bits[1][s];
+        if (want_kv && !((k == 8 && v == 8) || ((k == 5 || k == 6) && v == 5)))
+            throw std::runtime_error("MK_KV: K / V at " + std::to_string(k) + " / " + std::to_string(v) + " bits (slot " + std::to_string(s) +
+                                     ") needs a build with -DMK_KV_OLD=1. Use " + (v == 4 ? "preset F, MK_KV='K*=5r,V*=5'" : "preset D, MK_KV='K*=6,V*=5'") +
+                                     " with MK_KV_WIN=2048 instead");
+    }
+#endif
     mkenv::opt_int("MK_PF_CAP");
     pf_switches();
     pf_head = mkenv::env_int("MK_EXACT", exact) != 0 ? (int) mkenv::env_ll("MK_PF_HEAD", 1, 0, 2) : 0;
@@ -1532,18 +1542,23 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         // (kv_store_qn), e.g. "V*=6r,K16=4r": comma-separated <K|V|*><slot>=<4..8>[r], slot 0..15 = attention layer
         // 4 slot + 3, 16 = MTP block, * or empty = all slots; r: stored Hadamard-rotated (K: the queries get the same
         // rotation; V: the head's attention output is rotated back)
-        const int kv_row = MK_KV_EMU ? 0 : mkenv::env_int("MK_KV_ROW", 1);
+        // (2: neither the deep pass nor MK_ATT_I8's kernels read 8 / 8 layers in it)
+        const int kv_row = MK_KV_EMU ? 0 : std::min(mkenv::env_int("MK_KV_ROW", 2), MAXD > 8 || hb.att_i8 ? 1 : 2);
         for (int s = 0; s < N_ATT_SLOTS; s++) {
             const bool on = s < kv_slots; // (no MTP block: its slot is not allocated)
             hb.kvb[0][s] = on ? kv_spec.bits[0][s] : 8;
             hb.kvb[1][s] = on ? kv_spec.bits[1][s] : 8;
             hb.kvr[s] = on && kv_spec.rot[0][s];
             hb.kvrv[s] = on && kv_spec.rot[1][s];
-            // MK_KV_ROW: the row format (kvrow.cuh) for slots with K at 5 or 6 bits and V at 5, in place of a scale per 32 values;
-            // 2 (a measurement knob): for slots at 8 / 8 bits as well. It always stores both sides rotated
+            // MK_KV_ROW: the row format (kvrow.cuh) for slots with K at 5 or 6 bits and V at 5 and, from 2 on, those at 8 / 8 bits, in
+            // place of a scale per 32 values. It always stores both sides rotated
             const int kb = hb.kvb[0][s], vb = hb.kvb[1][s];
             hb.kvrow[s] = on && q8 && ((kv_row >= 1 && (kb == 5 || kb == 6) && vb == 5) || (kv_row == 2 && kb == 8 && vb == 8));
             if (hb.kvrow[s]) hb.kvr[s] = hb.kvrv[s] = 1;
+#if !KV_OLD
+            else if (on && q8) // (no other kernel reads a quantized layer here, the draft head's slot 16 included)
+                throw std::runtime_error("KV slot " + std::to_string(s) + " is not in the row format, the only one this build's attention reads");
+#endif
         }
         // MK_KV_WIN (with MK_KV): the window's positions
         if (!want_kv && mkenv::env_ll("MK_KV_WIN", 0) > 0)
@@ -1859,7 +1874,8 @@ std::string MKEngine::Impl::kv_label() const {
         ring |= hb.kvrp[0][sl] != nullptr || hb.kvrp[1][sl] != nullptr;
     }
     if (!low) return "q8_0";
-    return "MK_KV K " + k + " V " + v + (hb.kvwin > 0 && ring ? " + q8_0 window" : "");
+    if (k == "8r" && v == "8r" && hb.kvrow[0]) return "q8"; // (the 8-bit cache in the row format, MK_KV_ROW=2)
+    return "MK_KV K " + k + " V " + v + (hb.kvwin > 0 && ring ? hb.kvrow[0] ? " + 8-bit window" : " + q8_0 window" : "");
 }
 
 void MKEngine::Impl::load_report(double pf_wait, size_t pf_bytes) {

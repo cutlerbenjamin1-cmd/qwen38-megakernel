@@ -314,6 +314,7 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
         }
         const int grid = p.nfull + (N - p.nfull) * p.S;
         if (rowf) mkl::pk_attn9r(kb, vb, true, grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+#if KV_OLD
         else if (kv_k6v5(slot))
             mkl::pk_attn9<true, true, 6, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
         else if (kv_k5v5(slot))
@@ -322,6 +323,7 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
             mkl::pk_attn9<true, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
         else if (hb.kvb[1][slot] == 8) mkl::pk_attn9<false, true, 0, 8>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
         else mkl::pk_attn9<false, true>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+#endif
         if (N > p.nfull) mkl::pk_attn9_combx(N - p.nfull, T, n, p.nfull, p.S, ex_segt, p.h, r0, pt.first, pt.second, p.nA);
         return;
     }
@@ -340,7 +342,9 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
         const bool kl = hb.kvb[0][slot] != 8; // low-bit K: the expanding instantiation (q8 K: the plain kernel)
         if (rowf) {
             mkl::pk_attn9r(kb, vb, false, grid, T, n, slot, nfull, S, hp.y1, r0, 0, 0, nullptr, 0);
-        } else if (attn_s8 == 1) {
+        }
+#if KV_OLD
+        else if (attn_s8 == 1) {
             if (kv_k6v5(slot)) mkl::pk_attn9<true, false, 6, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
             else if (kv_k5v5(slot)) mkl::pk_attn9<true, false, 5, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
             else if (kl) mkl::pk_attn9<true>(grid, T, n, slot, nfull, S, hp.y1, r0);
@@ -348,6 +352,7 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
             else mkl::pk_attn9<false>(grid, T, n, slot, nfull, S, hp.y1, r0);
         }
         else mkl::pk_attn2<true>(grid, T, n, slot, nfull, S, hp.y1, r0);
+#endif
     } else {
         mkl::pk_attn2<false>(grid, T, n, slot, nfull, S, hp.y1, r0);
     }
