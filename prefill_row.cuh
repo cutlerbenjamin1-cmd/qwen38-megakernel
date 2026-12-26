@@ -9,7 +9,7 @@
 //   rounded to u8, the row sum takes P S_v / S_v before rounding, and outputs are o / l as ever.
 // - P V: half hf takes dims 128 hf .. + 127. Two chained m16n8k32 MMAs over the 64 positions, one int32 result scaled into the fp32 sums:
 //   the kernel is bound by its instruction count, and these two multiply-adds per output and step are its largest part.
-// - 8 / 8 slots take P in 16 bits, the low 8 through a second pass of products: its rounding to 8 is the largest error of this arithmetic,
+// - 8 / 8 slots take P in 16 bits, the low 8 in products of their own: its rounding to 8 is the largest error of this arithmetic,
 //   more than K, V and Q in 8 bits together. Low-bit rows' own rounding is larger.
 // Steps are absolute (positions 64 i ..), so a row's result does not depend on its chunk or on how the work is split.
 // A step's life: copied during the P V products of step i - 2, converted (K's bytes in place, V to words of four positions) beside the
@@ -572,9 +572,13 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
             {
                 const uint4 P0 = xp[tid & ~32], P1 = xp[tid | 32];
                 const unsigned A0[4] = {P0.x, P0.y, P0.z, P0.w}, A1[4] = {P1.x, P1.y, P1.z, P1.w};
+                unsigned L0[4], L1[4]; // (fine: the low bytes, through the same words of shared memory)
                 if constexpr (fine) {
-                    a2_pair_sync(hq); // (both have read the high bytes)
+                    a2_pair_sync(hq);
                     xp[tid] = make_uint4(pl[0], pl[1], pl[2], pl[3]);
+                    a2_pair_sync(hq);
+                    const uint4 x0 = xp[tid & ~32], x1 = xp[tid | 32];
+                    L0[0] = x0.x, L0[1] = x0.y, L0[2] = x0.z, L0[3] = x0.w, L1[0] = x1.x, L1[1] = x1.y, L1[2] = x1.z, L1[3] = x1.w;
                 }
                 const float f0 = pm0 * (1.f / 255.f), f1 = pm1 * (1.f / 255.f), mg = fine ? -KVR_MAGIC * (1.f + 1.f / 256.f) : -KVR_MAGIC; // (both passes')
                 const float c0 = mg * f0, c1 = mg * f1;
@@ -602,32 +606,16 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
                             y[1] = fmaf(__int_as_float(d[1]), f0, fmaf(y[1], al0, c0));
                             y[2] = fmaf(__int_as_float(d[2]), f1, fmaf(y[2], al1, c1));
                             y[3] = fmaf(__int_as_float(d[3]), f1, fmaf(y[3], al1, c1));
+                            if constexpr (fine) {
+                                a9r_imma_us(d, L0, j ? b[0].z : b[0].x, j ? b[0].w : b[0].y, mgc);
+                                a9r_imma_us(d, L1, j ? b[1].z : b[1].x, j ? b[1].w : b[1].y, d);
+                                y[0] = fmaf(__int_as_float(d[0]), f0 * (1.f / 256.f), y[0]);
+                                y[1] = fmaf(__int_as_float(d[1]), f0 * (1.f / 256.f), y[1]);
+                                y[2] = fmaf(__int_as_float(d[2]), f1 * (1.f / 256.f), y[2]);
+                                y[3] = fmaf(__int_as_float(d[3]), f1 * (1.f / 256.f), y[3]);
+                            }
                         }
                     }
-                if constexpr (fine) { // the low bytes' products
-                    a2_pair_sync(hq);
-                    const uint4 L0 = xp[tid & ~32], L1 = xp[tid | 32];
-                    const unsigned B0[4] = {L0.x, L0.y, L0.z, L0.w}, B1[4] = {L1.x, L1.y, L1.z, L1.w};
-                    const float g0 = f0 * (1.f / 256.f), g1 = f1 * (1.f / 256.f);
-#pragma unroll
-                    for (int u = 0; u < 8; u++) {
-                        uint4 b[2];
-#pragma unroll
-                        for (int t = 0; t < 2; t++)
-                            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[t].x), "=r"(b[t].y), "=r"(b[t].z), "=r"(b[t].w) : "r"(va + (u >> 2) * 8 * A9R_CVL + 16 * (u & 3) + t * 32 * A9R_CVL));
-#pragma unroll
-                        for (int j = 0; j < 2; j++) {
-                            int d[4];
-                            a9r_imma_us(d, B0, j ? b[0].z : b[0].x, j ? b[0].w : b[0].y, mgc);
-                            a9r_imma_us(d, B1, j ? b[1].z : b[1].x, j ? b[1].w : b[1].y, d);
-                            float(&y)[4] = o[2 * u + j];
-                            y[0] = fmaf(__int_as_float(d[0]), g0, y[0]);
-                            y[1] = fmaf(__int_as_float(d[1]), g0, y[1]);
-                            y[2] = fmaf(__int_as_float(d[2]), g1, y[2]);
-                            y[3] = fmaf(__int_as_float(d[3]), g1, y[3]);
-                        }
-                    }
-                }
             }
             if (ip + 2 >= ipr && ip + 2 < ip1) copy_ring(ip + 2, 0), copy_ring(ip + 2, 1);
             pf::cpa_commit();
