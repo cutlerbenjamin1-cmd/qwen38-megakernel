@@ -124,6 +124,9 @@ static void pk_attn9(int, int T, int, int, int nfull, int S, float * p1, int r0,
     op(0, {{P().qh + (size_t) r0 * NH * HD, (size_t) T * NH * HD * 2, QH}},
        {{P().y2 + (size_t) r0 * VD, (size_t) T * VD * 4, Y2}, {p1, part_b(std::min(ns, nA), S), PART}, {p2, part_b(ns - nA, S), PART2}});
 }
+static void pk_attn9r(int, int, bool, int grid, int T, int n0, int slot, int nfull, int S, float * p1, int r0, int segt, int exh, float * p2, int nA) {
+    pk_attn9<true, true>(grid, T, n0, slot, nfull, S, p1, r0, segt, exh, p2, nA);
+}
 static void pk_attn9_combx(int ns, int T, int, int, int S, int, int, int r0, const float * p1, const float * p2, int nA) {
     op(0, {{p1, part_b(std::min(ns, nA), S), PART}, {p2, part_b(ns - nA, S), PART2}}, {{P().y2 + (size_t) r0 * VD, (size_t) T * VD * 4, Y2}});
 }
@@ -144,7 +147,7 @@ struct MKEngine {
     using LogitSink = std::function<void(int, int, const float *)>;
     struct Impl {
         struct { Mat head, eh; const float * onorm; LayerW L[NLA]; int embd_t = T_Q6K; } hw{};
-        struct { bool kvq8 = true; int kvb[2][17] = {}, kvrc = 0; void * kvrp[2][17] = {}; float *dstate = fake<float>(8), *h_hist = fake<float>(9); } hb;
+        struct { bool kvq8 = true; int kvb[2][17] = {}, kvrc = 0; bool kvrow[17] = {false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false}; void * kvrp[2][17] = {}; float *dstate = fake<float>(8), *h_hist = fake<float>(9); } hb;
         PBufs hp{}, hp_other{};
         int pf_head = 1, a2_slots = 82, attn_s8 = 1, pfx_bits = 0, kv_top = 0, pf_stop = 0, pf_rows = 0, wd_T = 0, wd_mode = 0, live = -1;
         bool pf_own = false, pf_apart = false, exact = true, poison = false, pf_sync = false, pf_gaps = false, pf_fork = true, pf_prof = false, k8_ab = false, pf_beside = false,

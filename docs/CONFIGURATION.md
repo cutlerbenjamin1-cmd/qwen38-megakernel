@@ -132,18 +132,25 @@ The launchers' KV cache is q8_0 (8 bits per value, one fp16 scale per 32); `--kv
 fits and q8_0 otherwise. `MK_KV` stores chosen layers'
 K and V at fewer bits, and `MK_KV_WIN` keeps the most recent positions at 8 bits in a ring on top. The presets are
 opt-in and near-lossless: measured by KL divergence against llama.cpp's reference distributions, not bit-identical to
-the q8_0 cache. With C, D and D', a prompt that fits in the window reads only q8_0 rows, and the short-prompt KL report
-is byte-identical to q8_0's; E and F store rotated rows (F only K), which changes it slightly. A
+the q8_0 cache. With C, a prompt that fits in the window reads only q8_0 rows, and the short-prompt KL report is
+byte-identical to q8_0's; the others store rotated rows, which changes it slightly. A
 [deep-pass build](EXPERIMENTAL.md#the-deep-pass) runs the presets at up to 7 drafts only: its drafts 8-15 need the
 plain q8_0 cache (the deep pass is in active development; low-bit support is on the list).
 
 | Preset | Settings | K / V bits |
 |---|---|---|
 | C | `MK_KV='V*=5' MK_KV_WIN=2048` | 8 / 5 |
-| **D** | `MK_KV='K*=6,V*=5' MK_KV_WIN=2048` | 6 / 5 |
-| D' | `MK_KV='K*=6,V*=5,*16=8' MK_KV_WIN=2048` | 6 / 5, the MTP layer at 8 / 8 |
+| **D** | `MK_KV='K*=6,V*=5' MK_KV_WIN=2048` | 6 / 5, row format |
+| D' | `MK_KV='K*=6,V*=5,*16=8' MK_KV_WIN=2048` | 6 / 5, row format; the MTP layer at 8 / 8 |
 | E | `MK_KV='K*=6r,V*=4r' MK_KV_WIN=2048` | 6 / 4, both stored Hadamard-rotated |
-| F | `MK_KV='K*=5r,V*=5' MK_KV_WIN=2048` | 5 / 5, K stored Hadamard-rotated; the launchers above 176k |
+| F | `MK_KV='K*=5r,V*=5' MK_KV_WIN=2048` | 5 / 5, row format; the launchers above 176k |
+
+The row format (`MK_KV_ROW`) is what layers with K at 5 or 6 bits and V at 5 get, D's and F's: both sides Hadamard-rotated,
+one scale per row of 256 values and a whole-number ratio per 8 of them, in the bytes the other widths use. Its
+rounding error is smaller than that of a scale per 32 values (squared, on K 0.75 of it at 5 bits and 0.65 at 6, on V
+0.52, on cached conversations of 97k and 123k tokens), and both attention products run on 8-bit integers. The window's
+8-bit rows are rotated and have one scale per row as well. `MK_KV_ROW=0` stores a scale per 32 values, D's sides plain
+and of F's only K rotated.
 
 C, D and E side by side (what each frees at 120k, the launchers' default context, how much context fits in the VRAM
 q8_0 uses there, KL, decode and prefill cost): [BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side). F runs the
@@ -154,15 +161,15 @@ D' is D with the MTP layer's cache at 8 bits: ~70 MB more, and the drafts read q
 [BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side)).
 
 **Preset D** frees ~1.1 GB at 120k context. On 24 GB it fits the model's full 262,144-token context on a card without a
-desktop on it; beside one (Windows, 0.65 GB of the card) about 250,000 tokens, and the engine refuses more. A prompt
-that fits in the window reads only q8_0 rows, so its output is q8_0's; past the window, KL at 32k is 0.00236 against
-q8_0's 0.00219, the 282 questions score the same 230, and prompts read about 4% slower. Decode tok/s also depends on
+desktop on it; beside one (Windows, 0.65 GB of the card) about 250,000 tokens, and the engine refuses more. With
+`MK_KV_ROW=0`, the format D's and F's numbers here and in BENCHMARKS.md were measured in, a prompt that fits in the
+window reads only q8_0 rows, so its output is q8_0's; past the window, KL at 32k is 0.00236 against q8_0's 0.00219, the 282 questions score the same 230, and prompts read about 4% slower. Decode tok/s also depends on
 the text: with D the reply differs from q8_0's, and with it the draft acceptance. At the full context (2026-10-20,
 7322fbd) a 260,896-token prompt was read in 326 s, decode at that depth ran at 66 tok/s, a follow-up turn took 1.28 s,
 the card held 23.5 GB, and 4 of 4 needle-in-a-haystack and 4 of 6 LongBench v2 questions at that length were right.
 Every number, with the fp16 cache's own KL floor: [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
-**Preset F** stores K at 5 bits, Hadamard-rotated, and V at 5 bits, with the same window: 0.26 GB less KV cache than D
+**Preset F** stores K and V at 5 bits, with the same window: 0.26 GB less KV cache than D
 at 120k context (2.99 against 3.25 GB) and 0.58 GB less at 262,144 (6.39 against 6.97 GB). Its KL equals q8_0's at 64k
 (0.00163), at 100k (0.00218 against 0.00217; D 0.00226) and on 160k tokens of prose (0.00472 against 0.00467), and is
 10% above q8_0's at 32k (0.00242; D 0.00236; the set's noise is about 0.00008 either way), and a larger window did not
@@ -398,6 +405,7 @@ second or two of the start.
 |---|---|---|---|---|
 | `MK_KV` | empty: q8_0 everywhere | per-layer K / V formats on top of the q8_0 cache ([presets, syntax](#kv-cache-presets)) | changes (lossy, KL-gated) | opt-in |
 | `MK_KV_WIN` | `0`: no window | with `MK_KV`: the most recent W positions of every low-bit side also kept as q8_0 in a ring (W up to 2^30, a bound of the ring arithmetic; without `MK_KV`, or when every side of it has 8 bits, the load says it is ignored) | changes (closer to q8_0) | opt-in |
+| `MK_KV_ROW` | `1` | with `MK_KV`: how layers with K at 5 or 6 bits and V at 5 are stored. `1`: the row format, both sides Hadamard-rotated with one scale per row and a whole-number ratio per 8 values ([presets](#kv-cache-presets)), read by integer kernels; `0`: a scale per 32 values, as every other width | changes (less rounding error than `0`) | served |
 | `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 35: the window starts on a 32-position tile, for all of a pass's rows). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s | drafts only | slower |
 
 ### Exact reuse and checkpoints
@@ -767,12 +775,13 @@ These are for measuring and checking, not for serving. Each one's usage text is 
 | `scripts/console_demo.py` (the server's full-screen console with made-up requests, on a terminal: no model, no GPU) | `--agents N` (the screen of `--agents N`: N requests at once), `--seconds S` (end after S seconds; default: at Ctrl+C), `--speed X` (time runs X times faster), `--die S` (after S seconds, end as the engine does on a stuck GPU: a line on stderr and `_exit`, the screen not closed) |
 
 The CUDA microbenchmarks in `bench/`: `make check` builds and runs `wvgemm_bench`, `mmq_bench`, `kvattn_tinv`
-(`kvattn_bench.cu` on the kernels `bench/kvattn_gen.py` cuts out of `qwen38_mk.cu`) and `attn_bench`; `make bench/<name>`
+(`kvattn_bench.cu` on the kernels `bench/kvattn_gen.py` cuts out of `qwen38_mk.cu`), `kvrow_bench` and `attn_bench`; `make bench/<name>`
 builds one of them. They take these switches:
 
 | Switch | File | What it does |
 |---|---|---|
-| `AB_VARS=<digits>` (env) | `attn_bench.cu` | prefill attention kernels to run, the first is the reference (0 `pk_attn9` reading the formats at run time, 1 `pk_attn9` as the engine instantiates it for the format; default `01`) |
+| `AB_VARS=<digits>` (env) | `attn_bench.cu` | prefill attention kernels to run, the first is the reference (0 `pk_attn9` reading the formats at run time, 1 `pk_attn9` as the engine instantiates it for the format; default `01`). On the row format (`RF`, `RD`, `R8`: preset F's, D's and 8 / 8 bits) 0 and 1 are `pk_attn9r`, 2 is `pk_attn9` on a cache of the same bits in the other format, for timing |
+| `KVB_TS='X(1) X(5)'`, `KVB_NOOLD` (-D), `KVB_WARM=S` (env) | `kvrow_bench.cu` | the row counts to build (default 1 to 5 and 8); no kernels of the other formats; seconds of warm-up before timing (default 3) |
 | `EXA=1\|2\|3`, `A2=1`, `QSCALE`, `SPECIAL=1`, `SEED`, `OUT_REPS`, `BETWEEN`, `DIFF_HIST=1`, `WARM_MS`, `NCU_N`, `REF` (env) | `attn_bench.cu` | MK_EXACT's form (2: split, 3: split over two partial buffers), `pk_attn2` instead (`MK_ATTN_S8=0`; the format `f16` runs the fp16 cache's), inputs, repeated comparisons under other launch timing, where outputs differ, the fp64 reference (`REF=0` off, `1` on; default on up to 32768 positions); the top of the file |
 | `WV_L2PF`, `WV_LD256`, `WV_NOPOL`, `WV_TILEMAJ`, `WV_SBU`, `WV_SPS`, `WV_RH`, `WV_PF`, `WV_Q6FM`, `WV_Q6HP`, `WV2_ROLL`, `WV_V2` (-D) | `wvgemm_bench.cu` | variants of the tensor-core verify GEMM under test: L2 prefetch distance, 256-byte fetch hint, no evict-first policy, tile-major layout, super-blocks per batch, stage / row tiling parameters, prefetch form, Q6_K fragment-ordered forms, rolling prefetch, the v2 kernel |
 | `WV_MODE` (-D) | `wvgemm_bench.cu` | diagnostics: 0 normal, 1 loads only, 2 compute only |

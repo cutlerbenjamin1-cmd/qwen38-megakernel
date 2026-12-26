@@ -898,6 +898,7 @@ __global__ void __launch_bounds__(256) pk_attn_prep(int n0, int slot, const floa
 }
 
 #include "prefill_attn.cuh"
+#include "prefill_row.cuh"
 
 // attention output * sigmoid(gate) -> fp16 xh (K = VD, hperm order within each 16-group). One warp per head, 8 dims per
 // lane: a slot whose V is stored rotated (MK_KV "r" on V) gets its output rotated back here (WHT, its own inverse).

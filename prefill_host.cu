@@ -198,6 +198,8 @@ void MKEngine::Impl::pf_init() {
     if (exact) {
         attn_split = false;
         if (const auto e = mkenv::opt_int("MK_EXACT_SEG")) ex_segt = std::max(1, *e / A2_K);
+        for (int s = 0; s < N_ATT_SLOTS; s++)
+            if (hb.kvrow[s]) ex_segt = std::max(2, ex_segt / 2 * 2); // (pk_attn9r takes two key tiles per step)
         if (const auto e = mkenv::opt_int("MK_EXACT_SPLIT")) ex_split = *e != 0;
         mkl::pk_attn9_exa_attr();
     }
@@ -297,7 +299,9 @@ auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap, bool 
 }
 
 void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
-    if (exact && hb.kvq8 && attn_s8 == 1) { // MK_EXACT: pk_attn9's EXA form
+    const int kb = hb.kvb[0][slot], vb = hb.kvb[1][slot];
+    const bool rowf = hb.kvrow[slot]; // (pk_attn9r is the one prefill kernel that reads the row format)
+    if (exact && hb.kvq8 && (attn_s8 == 1 || rowf)) { // MK_EXACT: pk_attn9's EXA form
         const int N = (T + A2_Q - 1) / A2_Q * NKV;
         const bool pcs = hb.kvrp[0][slot] || hb.kvrp[1][slot]; // (the chunk runs in pieces: pf_run)
         const ExPlan p = ex_plan(T, n, ex_cap(pcs), pf_late);
@@ -309,7 +313,8 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
             lent_write(pt.second, k[1]);
         }
         const int grid = p.nfull + (N - p.nfull) * p.S;
-        if (kv_k6v5(slot))
+        if (rowf) mkl::pk_attn9r(kb, vb, true, grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
+        else if (kv_k6v5(slot))
             mkl::pk_attn9<true, true, 6, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
         else if (kv_k5v5(slot))
             mkl::pk_attn9<true, true, 5, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
@@ -333,7 +338,9 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
         // int8 Q fragments are rotated as well; pk_attn_out un-rotates a rotated V's output for every kernel. MK_ATTN_S8=0
         // keeps pk_attn2 (fp16 Q) for comparison.
         const bool kl = hb.kvb[0][slot] != 8; // low-bit K: the expanding instantiation (q8 K: the plain kernel)
-        if (attn_s8 == 1) {
+        if (rowf) {
+            mkl::pk_attn9r(kb, vb, false, grid, T, n, slot, nfull, S, hp.y1, r0, 0, 0, nullptr, 0);
+        } else if (attn_s8 == 1) {
             if (kv_k6v5(slot)) mkl::pk_attn9<true, false, 6, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
             else if (kv_k5v5(slot)) mkl::pk_attn9<true, false, 5, 5>(grid, T, n, slot, nfull, S, hp.y1, r0);
             else if (kl) mkl::pk_attn9<true>(grid, T, n, slot, nfull, S, hp.y1, r0);
@@ -616,7 +623,7 @@ void MKEngine::Impl::ex_extent(const ExPlan & p, int T, size_t (&n)[2]) const {
 }
 
 void MKEngine::Impl::lent_parts(ByteRanges & w, int T, int n, int slot, bool late) {
-    if (attn_s8 != 1 || !hb.kvq8) return; // (exact mode: only pk_attn9 splits)
+    if (!hb.kvq8 || (attn_s8 != 1 && !hb.kvrow[slot])) return; // (exact mode: only pk_attn9 and pk_attn9r split)
     const bool pcs = hb.kvrp[0][slot] || hb.kvrp[1][slot];
     const auto pt = ex_part(pcs);
     const size_t o[2] = {lent_off(pt.first), lent_off(pt.second)};

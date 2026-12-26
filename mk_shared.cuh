@@ -257,6 +257,7 @@ static_assert(MAXD + 3 <= CONV_RING && 2 * MAXD - 1 <= KV_RING && MAXD + 1 <= H_
 // rows up to P + MAXD - 2), and step() admits n while n + MAXD + 2 < ctx, so rows up to ctx + MAXD - 5 are written
 constexpr int KV_PAD = 2 * MAXD;
 static_assert((2 * MAXD - 2) - (MAXD + 3) < KV_PAD, "KV_PAD: the deepest MTP draft row at the end of the context");
+constexpr int kv_rows(int ctx) { return (ctx + KV_PAD + 63) / 64 * 64; } // Bufs::ctx: attn_core_row and pk_attn9r copy whole tiles (32 and 64 positions) without a look at the end
 constexpr int KVGB = NKH * HK + NVH * HK + 2 * NVH; // k | v | g | beta
 constexpr int KVGB_V = NKH * HK, KVGB_G = KVGB_V + NVH * HK, KVGB_B = KVGB_G + NVH;
 constexpr int N_ATT_SLOTS = 17; // 16 trunk attention layers + MTP block
@@ -276,6 +277,13 @@ constexpr int ATT_NCH = 20;                // max split-K chunks per kv head (4 
 constexpr int ATT_BUCKET = ATT_NCH * ATP;  // the chunk size steps by one tile every ATT_BUCKET positions
 constexpr int MAX_CH = ATT_NCH + 1;        // apart / aml chunks per kv head: attn_dims' <= ATT_NCH + the MTP window's sink chunk
 static_assert(MAX_CH <= 32, "attn_combine: one chunk's (m, l) per lane");
+// The main buffers' rows per kv head when every side of the cache keeps a window ring of win positions, for a cache of rows positions: a
+// launch reads a position from a main buffer only below its window's start (kv_ws, which grows with its context), so none from the start at
+// the longest context on is ever read, by k_ring_refill neither (rows below kv_top - kvrc)
+constexpr int kv_main_rows(int rows, int win) {
+    const int ws = ((rows + ATT_BUCKET - 1) / ATT_BUCKET - 1 - (win + ATT_BUCKET - 1) / ATT_BUCKET) * ATT_BUCKET;
+    return ws > ATT_BUCKET ? ws : rows < ATT_BUCKET ? rows : ATT_BUCKET;
+}
 // The L2 prefetch budgets, sized for the 6 MB of an RTX 3090 (hints only: no value depends on them)
 constexpr int DN_PF_ITEM = 4096; // dn_commit: bytes of resid_sout per (tile, chunk) item, the phase-top unit included
 constexpr int ATT_PFO_L = 8;     // attn_idle_pf: 128-B lines of resid_o per item, past the phase-top unit
@@ -436,6 +444,7 @@ struct Bufs {
     int kvb[2][N_ATT_SLOTS];
     int kvr[N_ATT_SLOTS]; // K stored Hadamard-rotated (MK_KV "4r"): the queries get the same orthonormal 256-point rotation
     int kvrv[N_ATT_SLOTS]; // V stored Hadamard-rotated (MK_KV "6r" on V): the head's attention output is rotated back
+    int kvrow[N_ATT_SLOTS]; // both sides in the row format (kvrow.cuh), main buffers and rings alike: kvr = kvrv = 1, the same bytes per row
     // MK_KV_WIN=W (recent-window ring): a side (w, slot) whose main buffer is low-bit also keeps its most recent rows as
     // q8 in a ring of kvrc rows per kv head: kvrp [kv head][kvrc][HD] values, kvrs [kv head][kvrc][HD / 32] scales
     // (nullptr: no ring). A tile at position p is read from the ring when p >= kv_ws(L_ctx); kvrc = (Wb + 1) ATT_BUCKET + ATP
@@ -444,6 +453,7 @@ struct Bufs {
     int8_t * kvrp[2][N_ATT_SLOTS];
     __half * kvrs[2][N_ATT_SLOTS];
     int kvwin, kvrc;
+    int kvn; // rows per kv head of the q8 cache's main buffers: ctx, or kv_main_rows when every side has a window ring
     float * apart;
     float2 * aml;
     float *h_hist, *hm;
@@ -463,7 +473,7 @@ struct Bufs {
     unsigned * cnt;
     Ctl * ctl;
     unsigned long long * prof; // optional per-barrier timestamps (block 0)
-    int ctx; // KV rows per kv head and RoPE rows (the [ctx] above): the engine's context + KV_PAD
+    int ctx; // KV rows per kv head and RoPE rows (the [ctx] above): kv_rows(the engine's context)
 #if MK_KV_EMU
     int kvemu[2][N_ATT_SLOTS]; // per slot, K / V: 0 plain q8, else the kv_store_emu mode (MK_KV_EMU_SPEC)
     int kvemu_sink;            // positions < kvemu_sink stay plain q8 (attention sinks; MK_KV_EMU_SPEC "sink=N")

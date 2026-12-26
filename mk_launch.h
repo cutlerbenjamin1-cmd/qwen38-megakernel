@@ -74,6 +74,9 @@ void pk_attn9(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part
               float * part2 = nullptr, int exa = 0);
 void pk_attn9_combx(dim3 grid, int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * part, const float * part2,
                     int exa);
+// pk_attn9r (prefill_row.cuh), for slots in the row format: K / V bits 5 / 5, 6 / 5 or 8 / 8
+void pk_attn9r(int kb, int vb, bool exact, dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0, int segt, int exh,
+               float * part2, int exa);
 void pk_attn_attr();
 void pk_attn9_exa_attr();
 void pk_attn2_occupancy(int * nb);

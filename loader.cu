@@ -1415,7 +1415,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         fprintf(stderr, "[mk] C1: ffn_gu -> ffn_down per-chunk waits instead of a grid barrier\n");
     }
     CK(mkl::wv_deal_init(nsm)); // (every mk_cycle launch that runs a wv phase has nsm blocks)
-    hb.ctx = ctx + KV_PAD; // rows per kv head (KV_PAD: the MTP draft rows written past the last admitted position)
+    hb.ctx = kv_rows(ctx); // rows per kv head (KV_PAD: the MTP draft rows written past the last admitted position)
     // the device buffers, before the KV cache so that its fit check sees them
     auto dev_bufs = [&] {
         hb.apart = dalloc<float>((size_t) NKV * MAX_CH * AR * 256);
@@ -1515,17 +1515,27 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         // (kv_store_qn), e.g. "V*=6r,K16=4r": comma-separated <K|V|*><slot>=<4..8>[r], slot 0..15 = attention layer
         // 4 slot + 3, 16 = MTP block, * or empty = all slots; r: stored Hadamard-rotated (K: the queries get the same
         // rotation; V: the head's attention output is rotated back)
-        const size_t srows = (size_t) NKV * hb.ctx; // rows of one slot
+        const int kv_row = MK_KV_EMU ? 0 : mkenv::env_int("MK_KV_ROW", 1);
         for (int s = 0; s < N_ATT_SLOTS; s++) {
             const bool on = s < kv_slots; // (no MTP block: its slot is not allocated)
             hb.kvb[0][s] = on ? kv_spec.bits[0][s] : 8;
             hb.kvb[1][s] = on ? kv_spec.bits[1][s] : 8;
             hb.kvr[s] = on && kv_spec.rot[0][s];
             hb.kvrv[s] = on && kv_spec.rot[1][s];
+            // MK_KV_ROW: the row format (kvrow.cuh) for slots with K at 5 or 6 bits and V at 5, in place of a scale per 32 values;
+            // 2 (a measurement knob): for slots at 8 / 8 bits as well. It always stores both sides rotated
+            const int kb = hb.kvb[0][s], vb = hb.kvb[1][s];
+            hb.kvrow[s] = on && q8 && ((kv_row >= 1 && (kb == 5 || kb == 6) && vb == 5) || (kv_row == 2 && kb == 8 && vb == 8));
+            if (hb.kvrow[s]) hb.kvr[s] = hb.kvrv[s] = 1;
         }
         // MK_KV_WIN (with MK_KV): the window's positions
         if (!want_kv && mkenv::env_ll("MK_KV_WIN", 0) > 0)
             fprintf(stderr, "[mk] MK_KV_WIN ignored: the window is for MK_KV's low-bit sides (MK_KV is empty)\n");
+        kv_ringed = q8 && kv_win > 0 && !MK_KV_EMU;
+        for (int s = 0; s < kv_slots; s++) // (an 8 / 8 slot's decode kernels read its main buffers only, also with MK_KV_WIN_ALL's rings)
+            if (hb.kvb[0][s] == 8 || hb.kvb[1][s] == 8) kv_ringed = false;
+        hb.kvn = kv_ringed ? kv_main_rows(hb.ctx, kv_win) : hb.ctx;
+        const size_t srows = (size_t) NKV * hb.kvn; // rows of one slot (q8 cache)
         size_t vbytes[2] = {0, 0};
         int n4 = 0;
         for (int w = 0; w < 2; w++)
@@ -1551,9 +1561,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             }
             // bytes per position: the cache's rows (every slot's K and V, the q8 scales) and the RoPE table's (32 float2)
             const size_t rope_b = rope_win.on ? 0 : 32 * sizeof(float2);
-            const size_t row_b = (q8 ? (vbytes[0] + vbytes[1]) / hb.ctx + (size_t) kv_slots * NKV * (HD / 32) * 4
+            const size_t row_b = (q8 ? (vbytes[0] + vbytes[1]) / hb.kvn + (size_t) kv_slots * NKV * (HD / 32) * 4
                                      : (size_t) kv_slots * NKV * HD * 4) + rope_b;
-            fit_b = (q8 ? vbytes[0] + vbytes[1] + (size_t) 2 * rows * (HD / 32) * 2 + 64 : rows * HD * 4 + 32) + ring_b;
+            fit_b = (q8 ? vbytes[0] + vbytes[1] + (size_t) 2 * kv_slots * srows * (HD / 32) * 2 + 64 : rows * HD * 4 + 32) + ring_b;
             const bool ex = mkenv::env_int("MK_EXACT", exact) != 0;
             const bool ckd = mkenv::env_int("MK_CK_DEVICE", 0) != 0 || !ck_pin_first(); // (ck_alloc's device slot)
             // what is allocated after the cache with a prefill chunk of c tokens
@@ -1606,8 +1616,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             if (left < margin) {
                 // the -c whose cache and RoPE table leave the margin (the table is allocated already, at this -c). Beside this
                 // chunk: MK_PF_CAP's, or the smallest, which pf_cap_fit falls back to at any -c
-                const long long room = avail + (long long) (hb.ctx * rope_b) - (long long) (ring_b + post + 64) - margin;
-                const long long cf = std::max(0LL, (room > 0 ? room / (long long) row_b : 0) - KV_PAD) / 1024 * 1024;
+                const long long room = avail + (long long) (hb.ctx * rope_b) +
+                                       (long long) ((size_t) (hb.ctx - hb.kvn) * (row_b - rope_b)) - (long long) (ring_b + post + 64) - margin;
+                const long long cf = std::max(0LL, (room > 0 ? room / (long long) row_b : 0) - KV_PAD - 63) / 1024 * 1024;
                 const char * win = getenv("MK_KV_WIN");
                 const std::string fits = mkload::ctx_hint(cf, want_kv ? kv_env : "", win ? win : "");
                 char msg[1024];
@@ -1624,7 +1635,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         }
         const size_t ab0 = alloc_bytes; // (alloc_bytes - ab0: the cache's device bytes, rings included)
         // a driver without the CUDA sysmem fallback (Linux) fails the allocation where others get the warning below
-        const double kv_gb = q8 ? (vbytes[0] + vbytes[1] + 2.0 * rows * (HD / 32) * 2) / 1e9 : rows * HD * 4.0 / 1e9;
+        const double kv_gb = q8 ? (vbytes[0] + vbytes[1] + 2.0 * kv_slots * srows * (HD / 32) * 2) / 1e9 : rows * HD * 4.0 / 1e9;
         const auto kv_oom = [&](const MKCudaError & e, const char * rings) {
             char msg[1280];
             snprintf(msg, sizeof msg, "the KV cache (%.2f GB for %d positions%s) does not fit in the free device memory (%.2f GB): %s fits (%s)",
@@ -1636,8 +1647,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         try {
             hb.kc = q8 ? (void *) dalloc<int8_t>(vbytes[0]) : (void *) dalloc<__half>(rows * HD);
             hb.vc = q8 ? (void *) dalloc<int8_t>(vbytes[1]) : (void *) dalloc<__half>(rows * HD);
-            hb.ksc = q8 ? dalloc<__half>(rows * (HD / 32)) : nullptr;
-            hb.vsc = q8 ? dalloc<__half>(rows * (HD / 32)) : nullptr;
+            hb.ksc = q8 ? dalloc<__half>(kv_slots * srows * (HD / 32)) : nullptr;
+            hb.vsc = q8 ? dalloc<__half>(kv_slots * srows * (HD / 32)) : nullptr;
         } catch (const MKCudaError & e) {
             throw kv_oom(e, "");
         }
@@ -1695,7 +1706,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 fprintf(stderr, "[mk] KV recent window: the last %d..%d positions of %d low-bit sides stay q8 (MK_KV_WIN=%d; rings of %d rows per head, %.1f MiB)\n",
                         kvwr - ATT_BUCKET + 1, kvwr, nr, hb.kvwin, hb.kvrc, ring_bytes / 1048576.0);
         }
-        const double gb = q8 ? (vbytes[0] + vbytes[1] + 2.0 * rows * (HD / 32) * 2 + ring_bytes) / 1e9 : rows * HD * 4.0 / 1e9;
+        const double gb = q8 ? (vbytes[0] + vbytes[1] + 2.0 * kv_slots * srows * (HD / 32) * 2 + ring_bytes) / 1e9 : rows * HD * 4.0 / 1e9;
         if (alloc_bytes - ab0 != fit_b)
             fprintf(stderr, "[mk] warning: the KV fit check counted %zu bytes for the KV cache, it took %zu: update the check\n",
                     fit_b, alloc_bytes - ab0);
@@ -1715,14 +1726,15 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                     "a smaller context fits)\n",
                     (alloc_bytes - ab0) / 1e9, free_b / 1e9);
         if (n4 && mk_verbose()) {
-            std::string k, v, kr, vr;
+            std::string k, v, kr, vr, rw;
             for (int s = 0; s < N_ATT_SLOTS; s++) {
                 k += (char) ('0' + hb.kvb[0][s]);
                 v += (char) ('0' + hb.kvb[1][s]);
                 kr += hb.kvr[s] ? 'r' : '.';
                 vr += hb.kvrv[s] ? 'r' : '.';
+                rw += hb.kvrow[s] ? 'w' : '.';
             }
-            fprintf(stderr, "[mk] MK_KV bits per slot (layers 3, 7, .., 63, MTP): K %s  V %s; rotated: K %s  V %s\n", k.c_str(), v.c_str(), kr.c_str(), vr.c_str());
+            fprintf(stderr, "[mk] MK_KV bits per slot (layers 3, 7, .., 63, MTP): K %s  V %s; rotated: K %s  V %s; row format: %s\n", k.c_str(), v.c_str(), kr.c_str(), vr.c_str(), rw.c_str());
         }
     }
     mem_mark("KV cache");
