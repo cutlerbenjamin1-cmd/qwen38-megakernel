@@ -3261,7 +3261,7 @@ __device__ __forceinline__ void aqx_conv(float (&acc)[MTA][4][4], const uint8_t 
 // S = Q K^T from the fragments above (the same MMAs in the same order: k-step ks, then row tile i). The Q loads go out AQX_LA MMAs
 // ahead in the program text: a small module keeps that, in the engine ptxas moves each load back in front of its MMA (no effect
 // there; the stall is ~30% of the S warps' samples at 101k). KS: k-step ks + 1's Q loads before k-step ks's MMAs,
-// two k-steps of fragments; with attn_core_w48's acc[2] relief ptxas keeps w48m<8>'s loads a k-step ahead.
+// two k-steps of fragments. How far ahead the loads really go is ptxas's choice in each build (the register budget decides).
 constexpr int AQX_LA = 4;
 template <int MT, int MTA, int LDH, bool KS = false>
 __device__ __forceinline__ void aqx_mma(float (&s)[MT][4], const float (&acc)[MTA][4][4], unsigned qaddr) {
@@ -3305,8 +3305,8 @@ __device__ __forceinline__ void aqx_mma(float (&s)[MT][4], const float (&acc)[MT
     }
 }
 // a row tile of acc that the S / softmax-group warps never read (attn_core_w48 MIX: acc[2]) re-zeroed at the end of their
-// branches: its value (0 since the item start for those warps) is unchanged, its registers are dead inside the branches (with aqx_mma's
-// KS order: the S warp's Q-fragment loads a k-step ahead of their MMAs)
+// branches: its value (0 since the item start for those warps) is unchanged, its registers are dead inside the branches (room for
+// aqx_mma's second k-step of Q fragments)
 __device__ __forceinline__ void aqx_zero(float (&a)[4][4]) {
 #pragma unroll
     for (int j = 0; j < 4; j++)
