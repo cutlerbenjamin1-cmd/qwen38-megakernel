@@ -433,6 +433,7 @@ void MKEngine::Impl::release() noexcept {
     // a constructor that threw while the weights loaded: wv_dev_done did not give back the staging buffer (192 MiB) and
     // the gather tables (cudaMalloc, outside allocs)
     if (stg_d) cudaFree(stg_d);
+    if (sk_mem) cudaFree(sk_mem);
     for (void * t : wv_tabs) cudaFree(t);
     stg_d = nullptr;
     wv_tabs.clear();
@@ -637,7 +638,7 @@ static double g_sub[MAXD + 1][PH_COUNT][4];
 static long g_sub_n[MAXD + 1][PH_COUNT];
 #endif
 
-// "arm;arm;...": an arm is a list of the policy keys tune=N, mix8=N, mix5=N, "" the engine as it runs without it
+// "arm;arm;...": an arm is a list of policy keys (tune, mix8, mix5, mtp1, dlist, dlfrom), "" the engine as it runs without it
 void MKEngine::Impl::alt_parse(const char * s) {
     std::istringstream in(std::string(s) + ";");
     for (std::string a; std::getline(in, a, ';');) {
@@ -1198,7 +1199,9 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
 // forms of the decode kernel with the same bits: tune=N (the sum of TUNE_* bits), mix8=N, mix5=N (all-q8 K / V layers past
-// position N run the low-bit layers' attention: 8-row launches, launches of up to 5 rows);
+// position N run the low-bit layers' attention: 8-row launches, launches of up to 5 rows), mtp1=0|1 (the draft head's passes
+// run one row from the attention on);
+// the draft head's attention (other drafts, the same output; needs mtp1): dlist=N (0 .. MA_PICK), dlfrom=N, see Impl::Policy;
 // dsk=0|1, msk=0|1: the draft head, the main head without / with the 1-bit sketch of output.weight (other drafts, the same replies);
 // msk=2: the main head with it and without, every row compared (the counts to stderr when msk changes and at the end);
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
@@ -1211,6 +1214,10 @@ void MKEngine::set_policy(const std::string & spec) {
 }
 
 void MKEngine::Impl::set_tune(const Policy & p) {
+    // mtp_attn reads the quantized cache with fp16 queries, whole or by its list; the score table holds MA_TILES tiles, and a
+    // list needs its tiles in front of the newest MA_NEW positions
+    const int mtp1 = p.mtp1 && hb.kvq8 && !hb.att_i8 && hb.mtp_win <= 0 && !MK_KV_EMU;
+    const int dl_n = mtp1 && hb.ctx <= MA_TILES * ATP ? p.dlist : 0, dl_from = std::max(p.dlfrom, dl_n ? dl_n * ATP + MA_NEW : 0);
     if (const int sd = sk_on(p); sd != hw.sk_draft) {
         hw.sk_draft = sd;
         CK(mkl::set_cW(&hw.sk_draft, sizeof(int), offsetof(ModelW, sk_draft)));
@@ -1224,10 +1231,11 @@ void MKEngine::Impl::set_tune(const Policy & p) {
     const int mix8 = hb.att_i8 && p.mix8 == Policy{}.mix8 ? INT_MAX : p.mix8;
     if (hb.att_i8 && (mix8 != INT_MAX || p.mix5 != INT_MAX))
         throw std::runtime_error("policy mix8 / mix5: not with MK_ATT_I8");
-    if (p.tune == hw.tune && mix8 == hw.mix8 && p.mix5 == hw.mix5) return;
+    if (p.tune == hw.tune && mix8 == hw.mix8 && p.mix5 == hw.mix5 && mtp1 == hw.mtp1 && dl_n == hw.dl_n && dl_from == hw.dl_from) return;
     hw.tune = p.tune, hw.mix8 = mix8, hw.mix5 = p.mix5;
-    static_assert(offsetof(ModelW, mix5) == offsetof(ModelW, tune) + 2 * sizeof(int), "one copy of the three");
-    CK(mkl::set_cW(&hw.tune, 3 * sizeof(int), offsetof(ModelW, tune)));
+    hw.mtp1 = mtp1, hw.dl_n = dl_n, hw.dl_from = dl_from;
+    static_assert(offsetof(ModelW, dl_from) == offsetof(ModelW, tune) + 5 * sizeof(int), "one copy of the six");
+    CK(mkl::set_cW(&hw.tune, 6 * sizeof(int), offsetof(ModelW, tune)));
 }
 
 auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy {
@@ -1291,6 +1299,9 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 7");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
+        else if (k == "mtp1") pol.mtp1 = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "dlist") pol.dlist = pol_int(k, v, 0, MA_PICK, "an integer from 0 to 606");
+        else if (k == "dlfrom") pol.dlfrom = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else throw std::runtime_error("policy: unknown key " + k);
     }
     for (int j = 0; j < MAXD - 1; j++) {

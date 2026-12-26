@@ -111,6 +111,11 @@ struct MKEngine::Impl {
         // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5). mix8: 8-row launches gain
         // from about 27k positions on (attn_core -3% at 45k, -5.8% at 109k), launches of up to 5 rows at no context
         int tune = TUNE_ALL, mix8 = 28672, mix5 = INT_MAX;
+        // mtp1: in contexts of dlfrom positions and more the draft head's passes run one row from the attention on, the same drafts
+        // (ModelW::mtp1). With it, dlist: the draft steps after a launch's first read this many blocks of 32 positions, those that
+        // weighed most in the first one, and the newest 1,024 positions (0: every position); 266 fill the attention's 80 items
+        // evenly. Below about 11k positions the list costs more than it saves
+        int mtp1 = 1, dlist = 266, dlfrom = 12288;
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
         int msk = 1; // the main head on it (MK_HEAD_SK=1); 2: beside the full pass, every row compared
     } pol;
@@ -119,7 +124,7 @@ struct MKEngine::Impl {
     int sk_on(const Policy & p) const { return p.dsk && sk_rows ? sk_rows : 0; } // ModelW::sk_draft
     int sk_main_on(const Policy & p) const { return head_sk ? p.msk : 0; }       // ModelW::sk_main
     void sk_report();                                                            // the counters of cB.skm, to stderr (msk=2, MK_VERBOSE)
-    void set_tune(const Policy & p); // p's tune, mix8, mix5 and dsk to the kernels, from the next launch on
+    void set_tune(const Policy & p); // p's forms of the kernel (tune .. dlfrom, dsk, msk) to the device, from the next launch on
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
 #if MK_SPEC_LOG
@@ -594,6 +599,14 @@ struct MKEngine::Impl {
     // vocabulary's rows come first in it) and scores exactly only the words that can still matter: the same tokens but for a
     // proven chance below 1e-12 per row (docs/SKETCH.md). Policy key msk=0|1 switches it.
     bool head_sk = false;
+    // MK_HEAD_SK unset: the main head gets its table when the KV fit check, after it has picked the prefill chunk, finds the
+    // margin still free beside it (sk_fits), and slots that need the memory take it back (slots_open)
+    bool head_auto = false;
+    static constexpr size_t SK_MAIN_B = (size_t) SK_NT * SK_TILE + SKM_BYTES + (size_t) SK_ROTN * 2;
+    static bool sk_fits(long long left, long long margin) { return left - (long long) SK_MAIN_B >= margin; }
+    uint8_t * sk_mem = nullptr; // its table, hand-over buffer and rotations: one allocation, outside the pool
+    void sk_main_alloc();
+    void sk_main_drop(); // (no kernel may be running)
     std::future<SketchHost> sk_bg; // (the load's: the host's part of the tables, beside the uploads)
     const gguf::Tensor * head_src() const;
     void sk_alloc();
