@@ -665,8 +665,10 @@ void MKEngine::Impl::alt_next() {
 void MKEngine::Impl::alt_print() const {
     // The clocks drift during a run by more than the arms differ. So a launch counts by its neighbours: a phase's time over
     // the median of the launches with as many rows, less the median of that ratio over the launches around it, whatever
-    // their arm and rows (each arm runs once a round, so a window holds about as many of each).
-    constexpr int NEAR = 8;
+    // their arm and rows. Not over itself: it would be its own median once in 17 times, and those zeros pull a small
+    // difference towards 0. And each neighbour less its own arm's effect, since without the launch its arm is the rarer
+    // one around it; the effects come out of the pass before.
+    constexpr int NEAR = 8, PASSES = 4;
     const int n = (int) alt_seq.size();
     const auto med = [](std::vector<double> v) {
         std::sort(v.begin(), v.end());
@@ -703,11 +705,23 @@ void MKEngine::Impl::alt_print() const {
         for (int i = 0; i < n; i++)
             if (const double m = mid[ph][alt_seq[i].T]; m > 0) r[i] = ms(i, ph) / m - 1;
         rel[ph].assign(n, NAN);
-        for (int i = 0; i < n; i++) {
-            std::vector<double> w;
-            for (int k = std::max(0, i - NEAR); k <= std::min(n - 1, i + NEAR); k++)
-                if (!std::isnan(r[k])) w.push_back(r[k]);
-            rel[ph][i] = r[i] - med(w);
+        std::vector<double> eff(alt.size(), 0.0);
+        for (int pass = 0; pass < PASSES; pass++) {
+            for (int i = 0; i < n; i++) {
+                std::vector<double> w;
+                for (int k = std::max(0, i - NEAR); k <= std::min(n - 1, i + NEAR); k++)
+                    if (k != i && !std::isnan(r[k])) w.push_back(r[k] - eff[alt_seq[k].arm]);
+                rel[ph][i] = w.empty() ? NAN : r[i] - med(w);
+            }
+            double mean = 0;
+            for (size_t a = 0; a < alt.size(); a++) {
+                std::vector<double> v;
+                for (int i = 0; i < n; i++)
+                    if (alt_seq[i].arm == (int) a && !std::isnan(rel[ph][i])) v.push_back(rel[ph][i]);
+                eff[a] = med(v);
+                mean += eff[a] / alt.size();
+            }
+            for (double & e : eff) e -= mean;
         }
     }
     const auto stat = [&](int ph, int T, int arm) { // (T 0: every launch)

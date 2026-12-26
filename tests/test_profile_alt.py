@@ -108,6 +108,15 @@ class ProfileArms(unittest.TestCase):
         self.assertLess(abs(d - 13.7), 4 * se)
         self.assertLess(se, 5)
 
+    def test_differences_below_the_noise_of_a_launch_are_not_shrunk(self):
+        # (a launch in its own window is its own median now and then: such zeros made 0.10% read 0.06%)
+        for want in (0.05, 0.10, -0.45, -2.0):
+            got = [self.table(({}, {"ffn_down": want / 100}), 1000, 0.04, seed)[0]["ffn_down"][0][0] for seed in range(16)]
+            mean = sum(got) / len(got)
+            err = math.sqrt(sum((x - mean) ** 2 for x in got) / (len(got) - 1) / len(got))
+            self.assertLess(abs(mean - want), 3.5 * err, (want, mean, err))
+            self.assertLess(err, 0.01)
+
     def test_the_printed_error_covers_equal_arms(self):
         far = total = 0
         for seed in range(30):
