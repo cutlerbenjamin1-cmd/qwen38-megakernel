@@ -80,7 +80,8 @@ int mk_n_vocab(void * hp);
 int mk_n_embd(void);
 
 /* ---- the engine's own sequence ---- */
-/* temp 0: greedy; else llama.cpp's order top_k (1..32), top_p, min_p, temperature */
+/* temp 0: greedy; else llama.cpp's order top_k (1..32), top_p, min_p, temperature. For the cycles launched after it: one
+ * that mk_step_ahead left running keeps the values it was launched with */
 int mk_set_sampling(void * hp, float temp, float top_p, int top_k, float min_p, unsigned long long seed);
 /* presence / frequency penalty of the engine's own sequence (never the slots) */
 int mk_set_penalty(void * hp, float presence, float frequency);
@@ -122,8 +123,9 @@ void mk_reset(void * hp);
 int mk_truncate(void * hp, int len);
 /* goes on in the running reply with these tokens instead of the model's own: drops what was emitted past len positions
  * (as mk_truncate), appends toks and returns the token that follows them (-1: error). Not a new prompt: the rows are the
- * decode kernel's (the same bits whatever the drafts), the penalties count the reply's
- * tokens, the fed ones too, and hold for the token returned; no checkpoint is saved */
+ * decode kernel's (the same bits whatever the drafts), the penalties count the reply's tokens, the fed ones too, and hold
+ * for the token returned; no checkpoint is saved. Tokens that cannot be fed (an id outside the vocabulary, no room in the
+ * context) are refused with the reply as it was */
 int mk_feed(void * hp, int len, const int * toks, int n);
 /* the sequence so far (up to cap tokens): its length */
 int mk_sequence(void * hp, int * out, int cap);
@@ -179,6 +181,27 @@ int mk_unpark(void * hp, int id);
 int mk_park_drop(void * hp, int id);
 /* the bytes mk_park would take now (-1: error) */
 long long mk_park_need(void * hp, int max_checkpoints);
+
+/* ---- a conversation's state in the caller's buffers (the server's saved conversations) ----
+ * What a prefill resumed at a checkpoint at position P reads: the KV rows before P and that checkpoint. id 0 is the
+ * engine's own sequence, else a parked conversation. The calls that read leave the keep-warm load running. A side request
+ * refuses them all */
+/* what the bytes depend on besides the model, the library and the environment, as text (the GPU, the KV format, the
+ * sizes): its length, up to cap bytes copied (-1: error) */
+int mk_keep_desc(void * hp, char * buf, int cap);
+/* KV rows a .. b - 1 into buf: the bytes written ((b - a) x mk_kv_sizes' per_token), or -1 */
+int mk_keep_rows(void * hp, int id, int a, int b, char * buf, int cap);
+/* the checkpoint at pos (at most mk_kv_sizes' checkpoint bytes): the bytes written, or -1; *mtp_valid belongs to it */
+int mk_keep_ck(void * hp, int id, int pos, char * buf, int cap, int * mtp_valid);
+/* the images as (position, nx, ny), up to cap ints: the ints there are (-1: error) */
+int mk_keep_spans(void * hp, int id, int * out, int cap);
+/* the way back, after mk_reset: the rows from 0 on, in order. buf holds n bytes, rows a .. b - 1 as mk_keep_rows wrote
+ * them, and rows a .. upto - 1 are taken: 0, or -1 */
+int mk_keep_put_rows(void * hp, int a, int b, int upto, const char * buf, int n);
+/* then the n tokens before the checkpoint, the images that start in them (nspans x (position, nx, ny)) and the
+ * checkpoint's bytes: 0, and the engine is as after mk_rewind_to(n) in that conversation; or -1 (values out of range:
+ * nothing changed). The bytes themselves are not checked: a caller that read them from a file compares a digest first */
+int mk_keep_put(void * hp, const int * toks, int n, const int * spans, int nspans, int mtp_valid, const char * ck, int nck);
 
 /* ---- parallel slots (open-jet's slot API) ---- */
 /* n slots of ctx positions each (0: the most that fit): a slot's positions, or -1. A CUDA error fails the slots the

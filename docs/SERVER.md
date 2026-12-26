@@ -98,7 +98,7 @@ what they do.
 | several agents at once | `--agents N` [0] (`MK_AGENTS`), `--parallel N` / `-np N`: [several agents at once](#several-agents-at-once---agents) |
 | model and engine | `-m` / `--model` (required), `-c` / `--ctx` [32768], `-d` / `--draft` [4], `--kv auto\|f16\|q8` [auto], `--draft-vocab` [draft_vocab_32k.bin], `--mtp FILE` (`MK_MTP`), `--no-mtp` (`MK_NO_MTP=1`), `--lookup` (`MK_LOOKUP=1`: [lookup drafts](EXPERIMENTAL.md#lookup-drafts)), `--lib` |
 | network | `--host` [127.0.0.1], `--port` [18080], `--allow-host NAME` (`MK_ALLOW_HOSTS`), `--cors-origin ORIGIN` (`MK_CORS_ORIGINS`), `--api-key KEY` (`MK_API_KEY`): [Security](#security) |
-| conversation cache | `--exact-reuse` (`MK_EXACT=1`), `--ck-every` [4096], `--ck-msgs` [1], `--ck-pin` [1], `--side-max` [8192] (`MK_SIDE_MAX`), `--park-mib` [8192] (`MK_PARK_MIB`), `--park-min` [1024], `--park-cks` [2]: [the conversation cache](#the-conversation-cache) |
+| conversation cache | `--exact-reuse` (`MK_EXACT=1`), `--ck-every` [4096], `--ck-msgs` [1], `--ck-pin` [1], `--side-max` [8192] (`MK_SIDE_MAX`), `--park-mib` [8192] (`MK_PARK_MIB`), `--park-min` [1024], `--park-cks` [2], `--keep-conversations [DIR]` [off] (`MK_KEEP_CONVERSATIONS`), `--keep-idle` [60] (`MK_KEEP_IDLE_S`), `--keep-mib` [32768] (`MK_KEEP_MIB`): [the conversation cache](#the-conversation-cache) |
 | templates and output | `--chat-template-file PATH`, `--chat-template TEMPLATE`, `--chat-template-kwargs JSON` (`MK_CHAT_TEMPLATE_KWARGS`), `--reasoning-format` [auto] (`MK_REASONING_FORMAT`), `--think-cap` [auto] (`MK_THINK_CAP`: [the thinking cap](#the-thinking-cap)), `--content-specials` [text] (`MK_CONTENT_SPECIALS`) |
 | sampling defaults | `--temp` [1.0], `--top-p` [0.95], `--top-k` [20; <= 0: off], `--min-p` [0]: for requests that leave the field out; [sampling](#sampling) |
 | images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--image-cache-mb` [2048] (`MK_IMAGE_CACHE_MB`), `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--video-cache-mb` [5120] (`MK_VIDEO_CACHE_MB`), `--video-codecs` [[the decoder list](#video-decoders)] (`MK_VIDEO_CODECS`), `--ffmpeg` (`MK_FFMPEG`) |
@@ -378,6 +378,60 @@ launchers do not change it. Do not raise it to 8192: side requests are tied to i
 conversation stop being side requests and that conversation is not parked either (on the same sequences: 2.6 times the
 cache misses and 15% more tokens prefilled).
 
+### After a restart: saved conversations
+
+The cache lives in the server's memory, so a restart empties it and the next turn of a long conversation reads all of it
+again. With `--keep-conversations` (launchers: `MK_KEEP_CONVERSATIONS=1`; off by default) the server also saves its
+conversations to disk and goes on with them after a restart: the follow-up resumes at the checkpoint where the server that
+was stopped would have resumed it, reads only what comes after it, and with exact reuse answers bit for bit the same.
+
+- **When it saves:** after `--keep-idle` [60] seconds without a request, the conversation in the engine and the parked
+  ones that changed since their last save. Not when the server ends: a closed console window leaves a program only
+  seconds. A server stopped earlier than that goes on from the save before, or reads the conversation again. A request
+  that comes during a save is served at once (the save holds the engine for one 64 MiB copy at a time, or one checkpoint,
+  never while it writes to the disk), and the next save goes on where this one stopped.
+- **What it writes:** what a follow-up reads, no more: the token ids, the KV rows up to the newest checkpoint, and that
+  checkpoint. Rows before a checkpoint do not change while a conversation goes on, so the first save of a conversation
+  writes all of it and every later one adds the new rows and one checkpoint. Per token that is 36,992 bytes with the q8_0
+  cache, 26,112 with preset D and 23,936 with preset F; a checkpoint is 174 MiB with the q8_0 cache and 288 MiB with D or
+  F and exact reuse. A turn that added 2,000 tokens costs 245 MiB (q8_0) or 334 MiB (F), and nothing at all when the next
+  one follows within the idle time. A longer `--keep-idle` writes less. Each save logs the bytes it wrote and the sum since
+  the start; `/props` (`engine.saved_conversations`) and `/metrics` have them too.
+- **What it takes** (RTX 3090 under WSL2, preset F, exact reuse, one run): a conversation of 24,256 tokens was saved in 3.2 s
+  (842 MiB) and loaded in 1.2 s. Its follow-up had its first token 2.3 s after the request on the restarted server, and
+  12.4 s after it on a server that read the whole prompt.
+- **What it leaves out:** conversations under 4,096 tokens (read again in about 2 seconds), side requests' own ones, the
+  ones parked with low priority, and a conversation with an image whose identity the server does not know. An image is
+  saved as its place and the hash of its file; the encoder's output is in the KV rows, so it is not encoded again.
+- **Room:** at most `--keep-mib` [32768] MiB. The oldest conversations are deleted first, never a newer one for an older one,
+  and a save leaves 2 GiB of the disk free. A write that fails (a full disk, no rights) is one warning on the console, and
+  serving goes on.
+- **When it loads:** when a prompt continues a saved conversation better than what is in memory. So nothing is read at the
+  start but the list, and a conversation that left the host store comes back from disk as well. The one in the engine is
+  parked first.
+- **Which files count:** those of the same model file (size, time and both ends of it), GPU kernels, GPU, cache format,
+  exact-reuse setting and MTP file; with images also the same projector, vision library, image limits and `MK_IMAGE_ALPHA`. The context size
+  and the prefill chunk may change, and so may the rest of the build: an update of the server that leaves the kernels alone
+  keeps the files. Others are ignored with one line at the start, and go when the folder is full.
+- **Safety of the files:** each is written once, flushed, and named by a manifest that is replaced as a whole, so a crash or
+  a power cut leaves the last complete save. A length and a digest are checked before a byte of a file is used, and every
+  number in a manifest before the engine sees it; a damaged conversation is deleted with one line and read again. One server
+  uses a folder at a time: a second one on the same folder says so and saves nothing.
+- **Privacy:** the files hold the token ids of your conversations, which anyone with the model file can turn back into text,
+  and state computed from them. They are not encrypted. On Linux the folder and its files are readable by you only; on
+  Windows a folder the server makes is yours and the administrators' (Python 3.12.4 or newer) or has its parent folder's
+  rights, and the default one is in `%LOCALAPPDATA%`, which other users cannot read and OneDrive does not sync. The server
+  warns about a folder inside OneDrive, Dropbox and the like. To delete them, stop the server and
+  delete the folder, or one conversation's `mk-...` folder in it.
+- **Without exact reuse** a follow-up after a restart resumes at the last checkpoint and reads the last reply again, where a
+  running server may append to it: the same conversation, with replies that can differ in the way they do between any two
+  ways of reuse.
+- **With `--agents`** the option is ignored: the slots' conversations are not saved.
+
+```text
+saved conversations: 1 to go on with (tokens: 101,312), 2,601 MiB in /home/me/.cache/qwen38-megakernel/conversations; saved after 60 s without a request, at most 32,768 MiB
+```
+
 ### What the console shows
 
 Each generation request logs three lines: what it asks for, its prompt, and its reply. The prompt line says how the
@@ -423,6 +477,7 @@ fewer of them (Claude Code's sequence: 4 conversations instead of 6, and two req
 | `--ck-pin 0` | no pinned checkpoints (new sessions re-read the system prompt once the pool has thinned it out) |
 | `--park-mib 0` (`MK_PARK_MIB`) | no parking; side requests keep a 1 GiB store |
 | `--side-max 0` (`MK_SIDE_MAX`) | no side requests |
+| no `--keep-conversations` (the default) | nothing of a conversation is written to disk |
 | `--side-max 0 --park-mib 0` | the whole host cache off: what a from-scratch benchmark needs (`cache_prompt: false` is accepted and ignored) |
 | `--ck-every 0`, `--ck-msgs 0` | fewer checkpoints: more re-prefill after an edit |
 
@@ -511,7 +566,7 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   meanwhile wait for it.
 - **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
   (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
-  The single-conversation cache features are off: side requests, parked conversations, pinned checkpoints and the
+  The single-conversation cache features are off: side requests, parked and saved conversations, pinned checkpoints and the
   `--ck-*` checkpoints (each slot keeps `MK_SLOT_CK` [2] checkpoints of its own). The keep-warm window starts when every
   slot is idle. Prefill chunks are 1,024 tokens (`MK_PF_CAP`, unless set): more context for the slots.
 - **Monitoring:** each request logs the three lines of a request without `--agents`; its prompt line names its slot and
@@ -603,7 +658,8 @@ them; the request is translated to a chat request, as llama-server does.
 - **Thinking:** `thinking` `enabled` or `adaptive` turns it on; `disabled`, `between_tools` or absent turns it off
   (absent: as Claude 4.8 and earlier; later Claude models think by default); `chat_template_kwargs` win. So
   `--chat-template-kwargs '{"enable_thinking": ...}'` and Qwen's soft switches do not reach `/v1/messages`
-  ([Thinking](#thinking)). `budget_tokens` lowers [the thinking cap](#the-thinking-cap) for the request; with
+  ([Thinking](#thinking)). `budget_tokens`, a whole number above 0 (else a 400), lowers
+  [the thinking cap](#the-thinking-cap) for the request; with
   `--think-cap off` it is not enforced (the console warns once). The thinking's text is always sent, also with `display` `omitted`
   (Claude Code asks for that). Earlier turns' thinking blocks that a client sends back (Claude Code does) stay in the
   prompt: Qwen3.8's template keeps them unless `preserve_thinking` is false (`--chat-template-kwargs
@@ -812,7 +868,8 @@ At the first line's end past the cap (after 128 tokens without one, wherever a c
 its tool call. The line is part of the reasoning the client gets, and its tokens count in the usage, as they are in the
 context. A greedy reply is cut at the same token at every draft depth. A reply whose thinking ends before the cap is the
 one it is without a cap, token for token. Where the line would leave no room for an answer nothing is cut. It works the
-same with `--agents`.
+same with `--agents`. A `presence_penalty` or `frequency_penalty` holds from the first token after the cut, and
+counts the line's tokens as the reply's.
 
 Which number: on 1,890 logged replies of a coding agent with `max_tokens` 32768, 8 thought until the limit and returned
 nothing. After a cut at 16,384 or 8,192 tokens each of those thoughts went on with its tool call. 16,384 also cut 6
@@ -1198,7 +1255,9 @@ every, messages, pinned, slots), the keep-warm window, `pinned_host_mib` (the pa
 holds now, in MiB: the token table, the checkpoint pool, the host cache's chunks as they are allocated and the slots'
 checkpoints; `null` for a library without `mk_stats2`), `host_cache` (budget, side-request and parking settings, the
 parked conversations and their token counts, how many are side conversations or low priority, whether side
-conversations are kept, host memory in use and allocated), the vision settings, the limits, the `MK_*` variables of the
+conversations are kept, host memory in use and allocated), `saved_conversations` (`null` without `--keep-conversations`:
+how many are on disk and their token counts, their size, the bytes written, saves and loads since the start, the idle time
+and the limit), the vision settings, the limits, the `MK_*` variables of the
 server, its engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key, and so `MK_ALLOW_HOSTS` and
 `MK_CORS_ORIGINS`, not your machines' names and web UIs' origins; `MK_HOST` as set; paths, here and in `mtp_file` /
 `mmproj`, as file names; other `MK_*` names, such as another program's, are not shown), busy and uptime. Some clients
@@ -1224,6 +1283,7 @@ the rest:
 | `megakernel:side_conversations_parked_total`, `megakernel:side_conversations_resumed_total` | side conversations kept; continued as side requests |
 | `megakernel:parks_total`, `megakernel:park_restores_total`, `megakernel:park_evictions_total` | conversations parked, brought back, evicted |
 | `megakernel:parked_conversations`, `megakernel:host_cache_bytes` | parked conversations now, and their host memory |
+| `megakernel:saves_total`, `megakernel:save_loads_total`, `megakernel:save_bytes_written_total` | conversations saved to disk, loaded from it, and the bytes written (`--keep-conversations`) |
 
 ## Errors, cancels and disconnects
 
@@ -1346,6 +1406,8 @@ another client's, as with llama-server.
   llama-server's routes this server lacks, answered before a byte of the body is read or charged to
   `MK_MAX_INFLIGHT_MB`), is answered with `Connection: close` and the connection closes, so the body is never taken for
   the next request (behind a reverse proxy: a request the proxy never saw).
+- **Saved conversations** (`--keep-conversations`, off by default) are files with the token ids of your conversations, not
+  encrypted: who can read them, and how to delete them, is [above](#after-a-restart-saved-conversations).
 - **Untrusted uploads:** the limits below refuse oversized bodies, images and video frames before they are decoded, and
   video is decoded with a short list of ffmpeg's decoders only ([Video decoders](#video-decoders)).
 
@@ -1423,6 +1485,7 @@ reading the code:
 | pinned checkpoints | `mk_ck_pin`, `mk_ck_pinned` | `MKEngine::ck_pin` |
 | parking | `mk_park`, `mk_unpark`, `mk_park_drop`, `mk_park_need`, `mk_store_budget`, `mk_store_info`, `mk_kv_sizes` | `MKEngine::park` / `unpark`, the host store of pinned chunks |
 | side requests | `mk_side_begin`, `mk_side_end`, `mk_side_drop`, `mk_side_active`, `mk_side_end_park`, `mk_side_unpark` | `MKEngine::side_begin` / `side_end` / `side_end_park` / `side_unpark` |
+| saved conversations | `mk_keep_desc`, `mk_keep_rows`, `mk_keep_ck`, `mk_keep_spans`, `mk_keep_put_rows`, `mk_keep_put` (copies between the engine and the server's buffers; the files are the server's, `server/mk_srv_keep.py`) | `MKEngine::Impl::keep_*` (`state_files.cu`) |
 | stopping a prefill | `mk_cancel` (a host flag read between prefill chunks, no device sync) | `MKEngine::cancel` |
 | the console's prefill progress | `mk_prefill_progress` (host counters per chunk, no device sync) | `MKEngine::prefill_progress` |
 | step ahead | `mk_step_ahead`, `mk_step_finish` (a library before them: `mk_step`) | `MKEngine::step`, whose halves `capi.cpp` runs in two calls |

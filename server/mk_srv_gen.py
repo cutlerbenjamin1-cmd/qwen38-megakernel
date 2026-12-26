@@ -145,6 +145,8 @@ class GenerateMixin:
         self.watch_speed()
         self.watch_vram()
         self.eng.keep_warm()  # (MK_KEEP_WARM_S: the window restarts after every request)
+        if self.keep is not None:
+            self.keep.poke()
 
     def watch_speed(self):
         """after a reply: the console's warning when it and the long one before it decoded slower than this card should"""

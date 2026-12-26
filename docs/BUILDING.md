@@ -279,9 +279,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   image, and a slot's) that keeps its chunks and, fed on, leaves the state of a fresh prefill,
   out-of-memory kept inside the free VRAM, the state after a resume, a branch, a park and a side request, bitwise
   against a fresh prefill on q8_0, D, F and with `MK_KV_WIN=1024`, a step right after a restore from a park or a side
-  request refused until a prefill, an `MK_EXACT` slot's prompt fed in short chunks keeping its checkpoint, the rows a
-  reply writes at 0, 4 and 7 drafts bit for bit the same, a prompt tokenized in pieces with the ids of the whole text,
-  and at least one check of every exported call), and
+  request refused until a prefill, a conversation copied to the caller's buffers and put back, an `MK_EXACT` slot's
+  prompt fed in short chunks keeping its checkpoint, the rows a reply writes at 0, 4 and 7 drafts bit for bit the same, a
+  prompt tokenized in pieces with the ids of the whole text, and at least one check of every exported call), and
   with `--kld-ref <file>` the KL reports against llama.cpp within bounds (q8_0; D inside its window, which must be
   q8_0's report; D and F past a 640-position window);
   `--model2 <gguf>` adds a second model: the exactness script's `depth`, `chunks`, `server` and `agents2` checks on q8_0
@@ -331,7 +331,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   AddressSanitizer and UBSan (CPU only, Linux; the CI runs it as the `gguf-fuzz` job).
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
   `python scripts\exactness.py -m <gguf>`) checks the README's [exact output](../README.md#exact-output) claims on the
-  GPU: greedy ids identical at 0, 4 and 7 drafts and without the MTP
+  GPU: greedy ids identical at 0, 4 and 7 drafts, on the parallel slots' decode kernel
+  (`MK_SOLO=0`, with the same draft counts) and without the MTP
   layer, over up to 2,048 tokens at no drafts and 7, and under fourteen draft policies (the defaults, with `MK_POLICY`
   empty whatever the caller set, and thirteen `MK_POLICY` settings); the exact-reuse state digest and ids
   independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a window of 8-bit
