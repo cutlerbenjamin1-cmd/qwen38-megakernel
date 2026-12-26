@@ -42,7 +42,6 @@ BAT_CONFIG = [
     'set "MK_KV=K*=5r,V*=5"',
     'if not defined MK_KV_WIN set "MK_KV_WIN=2048"',
     'set "KVF=1"',
-    'if %CTX% GTR 240000 if not defined KVF if not defined MK_DRAFT_Q4 set "MK_DRAFT_Q4=0"',
     'if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 240000 if not defined KVF if not defined MK_PF_CAP set "MK_PF_CAP=512"',
     'if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 96000 if not defined MK_PF_CAP set "MK_PF_CAP=1024"',
     'set "XR=--exact-reuse"',
@@ -297,13 +296,12 @@ class ServeBatTests(Launcher, unittest.TestCase):
         self.assertEqual((self.flags(argv, "-c"), env.get("MK_KV")), ("176001", "K*=5r,V*=5"))
 
     def test_your_own_preset_above_240k(self) -> None:
-        # (the draft head on lm_head unless set)
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5")[1]
-        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_DRAFT_Q4="0"))
+        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5"))
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048")[1]
-        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_DRAFT_Q4="0"))
+        self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="2048"))
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_EXACT_REUSE="0")[1]
-        self.assertEqual((env["MK_PF_CAP"], env["MK_DRAFT_Q4"]), ("512", "0"))
+        self.assertEqual(env["MK_PF_CAP"], "512")
         env = self.start("8080", "262144", MK_KV="K*=6,V*=5", MK_KV_WIN="2048", MK_PF_CAP="1024", MK_DRAFT_Q4="1")[1]
         self.assertEqual((env["MK_KV_WIN"], env["MK_PF_CAP"], env["MK_DRAFT_Q4"]), ("2048", "1024", "1"))
         env = self.start("8080", "120000", MK_KV="K*=6,V*=5")[1]  # (240k and below: as set)
@@ -312,7 +310,7 @@ class ServeBatTests(Launcher, unittest.TestCase):
         self.assertEqual(env, self.own(MK_KV="K*=6,V*=5", MK_KV_WIN="2048"))
 
     def test_a_quote_in_a_compared_setting_is_refused(self) -> None:
-        for name in ("MK_KV_WIN", "MK_EXACT_REUSE", "MK_DRAFT_Q4"):
+        for name in ("MK_KV_WIN", "MK_EXACT_REUSE"):
             r = subprocess.run(self.command(("8080",)), capture_output=True, text=True, timeout=60,
                                env=self.environ({name: '0" & echo ran & "'}), stdin=subprocess.DEVNULL)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)

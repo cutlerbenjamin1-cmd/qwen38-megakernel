@@ -22,8 +22,7 @@ LEGS = ("depth", "mtp", "sketch", "long", "policy", "chunks", "window", "server"
         "agents3", "thinking", "image")
 # the KV caches the launchers offer (scripts/serve.sh and serve.bat use F above 176k); a prompt inside the 8-bit window
 # never reads a low-bit row.
-# E (V at 4 bits, both sides rotated: docs/CONFIGURATION.md's presets) is no launcher's: --presets E runs it. Every run starts
-# from q8's settings (empty: the q8_0 cache, no window), so a caller's MK_KV / MK_KV_WIN never reach a q8 check
+# Every run starts from q8's settings (empty: the q8_0 cache, no window), so a caller's MK_KV / MK_KV_WIN never reach a q8 check
 PRESETS = {"q8": {"MK_KV": "", "MK_KV_WIN": ""}, "D": {"MK_KV": "K*=6,V*=5", "MK_KV_WIN": "2048"},
            "F": {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}}
 PRESETS_RUN = ("q8", "D", "F")  # (--presets' default)

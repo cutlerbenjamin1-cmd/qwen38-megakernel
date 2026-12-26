@@ -1255,6 +1255,8 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 void MKEngine::set_policy(const std::string & spec) {
     int dq4 = -1; // (applied once every item is read)
     const Impl::Policy pol = Impl::policy_parse(spec, dq4);
+    if (p_->hb.att_i8 && ((pol.mix8 != INT_MAX && pol.mix8 != Impl::Policy{}.mix8) || pol.mix5 != INT_MAX))
+        throw std::runtime_error("policy mix8 / mix5: not with MK_ATT_I8");
     if (dq4 >= 0) p_->set_draft_q4(dq4);
     p_->set_tune(pol);
     p_->pol = pol;
@@ -1278,8 +1280,6 @@ void MKEngine::Impl::set_tune(const Policy & p) {
     }
     // (MK_ATT_I8's int8 queries give other bits than the low-bit layers' attention: there the default is off)
     const int mix8 = hb.att_i8 && p.mix8 == Policy{}.mix8 ? INT_MAX : p.mix8;
-    if (hb.att_i8 && (mix8 != INT_MAX || p.mix5 != INT_MAX))
-        throw std::runtime_error("policy mix8 / mix5: not with MK_ATT_I8");
     if (p.tune == hw.tune && mix8 == hw.mix8 && p.mix5 == hw.mix5 && mtp1 == hw.mtp1 && dl_n == hw.dl_n && dl_from == hw.dl_from) return;
     hw.tune = p.tune, hw.mix8 = mix8, hw.mix5 = p.mix5;
     hw.mtp1 = mtp1, hw.dl_n = dl_n, hw.dl_from = dl_from;
@@ -1344,7 +1344,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "newest") pol.newest = pol_int(k, v, 0, 1, "0 or 1"); // (from the next prefill)
         else if (k == "feed") pol.feed = pol_int(k, v, 0, TOPK_MAX, "an integer from 0 to 32");
         else if (k == "dsk") pol.dsk = pol_int(k, v, 0, 1, "0 or 1"); // (without a sketch, MK_DRAFT_SK=0 or no draft vocabulary: no effect)
-        else if (k == "msk") pol.msk = pol_int(k, v, 0, 2, "0, 1 or 2"); // (without MK_HEAD_SK=1: no effect)
+        else if (k == "msk") pol.msk = pol_int(k, v, 0, 2, "0, 1 or 2"); // (no effect while the head has no table)
         else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 7");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");

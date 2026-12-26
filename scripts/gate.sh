@@ -417,8 +417,8 @@ leg_kld() {
         set -- $k
         kld_one "kld_$1" "MK_KV=$2" MK_KV_WIN=640 || return
         if ! grep -q 'KV recent window: the last 641\.\.1280 positions' "$d/kld_$1.err"; then fail "kld $1: no 641..1280-position window in kld/kld_$1.err"
-        elif cmp -s "$d/kld.out" "$d/kld_$1.out"; then fail "kld $1: the report is q8_0's: no low-bit row was read"
-        else ok "kld $1: past the window (641..1280 positions at 8 bits), the report differs from q8_0's"; fi
+        elif cmp -s "$d/kld_${1%640}.out" "$d/kld_$1.out"; then fail "kld $1: the report is that of the 2,048 window: no low-bit row was read"
+        else ok "kld $1: past the window (641..1280 positions at 8 bits), the report differs from the 2,048 window's"; fi
     done
 }
 

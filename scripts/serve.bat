@@ -32,8 +32,6 @@ REM                       others); above 176k context, unless set: preset F (MK_
 REM   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
 REM   MK_WATCHDOG_SPIN=0  the engine's waits for the GPU sleep instead of spinning: frees the CPU core they hold at
 REM                       100% while it generates, for ~1% fewer tok/s on Windows (docs/CONFIGURATION.md)
-REM   MK_DRAFT_Q4=0       the draft head reads lm_head instead of its Q4_K copy (saves 90 MiB; the copy is on
-REM                       by default, off above 240k context with your own MK_KV)
 REM   MK_MTP              the MTP draft layer from a separate GGUF of the same model (e.g. an mtp-*.gguf)
 REM   MK_NO_MTP=1         no MTP layer: plain decoding, depth 0 (also automatic for a model file without one)
 REM   MK_CHAT_TEMPLATE_FILE  a Jinja chat template file used instead of the GGUF's (--chat-template-file, as llama-server)
@@ -92,7 +90,7 @@ for /f "delims=0123456789" %%A in ("!NUM!") do (
     exit /b 2
 )
 REM (these are compared as text below, where a quote inside one would end the comparison)
-for %%V in (MK_KV_WIN MK_EXACT_REUSE MK_DRAFT_Q4) do if defined %%V (
+for %%V in (MK_KV_WIN MK_EXACT_REUSE) do if defined %%V (
     set "NUM=!%%V:"=!"
     if not "!NUM!"=="!%%V!" (
         echo %%V holds a quote character
@@ -132,7 +130,6 @@ if not exist "%MK_MODEL%" (
 )
 REM above 176k, q8_0's KV cache does not fit a 24 GB card beside the desktop (~181k beside a 0.65 GB one; the engine
 REM refuses a cache that does not fit). Unless MK_KV is set: preset F, which fits the full 262,144. With your own MK_KV
-REM above 240k: the draft head on lm_head (90 MiB less, the same output)
 set "KVF="
 set "KVS="
 if %CTX% GTR 176000 if not defined MK_KV (
@@ -141,7 +138,6 @@ if %CTX% GTR 176000 if not defined MK_KV (
     set "KVF=1"
     set "KVS= (preset F)"
 )
-if %CTX% GTR 240000 if not defined KVF if not defined MK_DRAFT_Q4 set "MK_DRAFT_Q4=0"
 REM without exact reuse a prompt's rows depend on the prefill chunk: 1024 above 96k, 512 above 240k with your own MK_KV.
 REM With it the engine picks the chunk by the memory left beside the cache
 if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 240000 if not defined KVF if not defined MK_PF_CAP set "MK_PF_CAP=512"
@@ -174,14 +170,12 @@ if defined MK_TOP_P set SA=%SA% --top-p "%MK_TOP_P%"
 if defined MK_TOP_K set SA=%SA% --top-k "%MK_TOP_K%"
 if defined MK_MIN_P set SA=%SA% --min-p "%MK_MIN_P%"
 if defined MK_THINK_CAP set SA=%SA% --think-cap "%MK_THINK_CAP%"
-set "DQ="
-if "%MK_DRAFT_Q4%"=="0" set "DQ=, draft head on lm_head"
 set "KVT=q8_0"
 if defined MK_KV set "KVT=q8_0 + MK_KV=%MK_KV%"
 if defined MK_KV if defined MK_KV_WIN set "KVT=%KVT% (window %MK_KV_WIN%)"
 REM (delayed expansion: a path's "&" or ")" is printed, not run)
 setlocal EnableDelayedExpansion
-echo megakernel: !MK_MODEL!, ctx !CTX!, KV !KVT!!KVS!, !MK_DRAFT! MTP drafts!DQ!, prefill chunk !PFC!, exact reuse !XS!, images !VS!!CTS!, http://!MK_HOST!:!PORT!
+echo megakernel: !MK_MODEL!, ctx !CTX!, KV !KVT!!KVS!, !MK_DRAFT! MTP drafts, prefill chunk !PFC!, exact reuse !XS!, images !VS!!CTS!, http://!MK_HOST!:!PORT!
 endlocal
 REM the full-screen console keeps its log in this file and removes it when it closes. The engine ends the process itself
 REM on a stuck GPU or a CUDA error, with the terminal still in the screen: then the file is left, the terminal is given

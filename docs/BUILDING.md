@@ -85,11 +85,10 @@ MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options o
   CUDA 13.2; it links the CUDA runtime statically, so at run time only the driver is needed.
 - **OS:** Linux, WSL2, or Windows 10 / 11 x64.
 - **RAM to compile:** most of the build is ptxas on the megakernel (`qwen38_mk.cu`, the device code), one thread with a
-  large heap. For the served configuration it peaks at 19.7 GiB on Linux / WSL2 (a 13-minute
-  `make -j6 RELEASE=1 all vision`, 2026-12-15),
-  the [deep-pass build](EXPERIMENTAL.md#the-deep-pass) at 21.1 GiB, int8 decode attention
-  ([`-DMK_ATT_I8=1`](EXPERIMENTAL.md#int8-decode-attention)) 26.1 GiB in 17 minutes of ptxas; natively on Windows
-  expect about the same. A change to the host side alone (`engine.cu`, `engine_impl.h` and the other host files)
+  large heap. For the served configuration it peaks at about 24 GiB on Linux / WSL2 (15 to 22
+  minutes, 2026-12-26). Builds that also have the older attention kernels (`-DMK_KV_OLD=1`, the
+  [deep-pass build](EXPERIMENTAL.md#the-deep-pass), [int8 decode attention](EXPERIMENTAL.md#int8-decode-attention)) need
+  about 35 GiB; natively on Windows expect about the same. A change to the host side alone (`engine.cu`, `engine_impl.h` and the other host files)
   does not recompile it: `make -j2` rebuilds and links in about 10 s for one host file and 30 s for `engine_impl.h` (all
   seven), with under 0.5 GB per compile.
 - **RAM at run time:** parked conversations and side requests use page-locked host memory, up to `--park-mib` /

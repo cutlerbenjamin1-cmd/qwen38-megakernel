@@ -74,8 +74,9 @@ fails at once instead of after the load. With the model on a local disk the serv
 context too large for the card fails at startup rather than on the first request: the engine refuses a KV cache that
 does not fit, naming the `-c` that fits (with `MK_VRAM_OVERCOMMIT=1` it loads anyway, with a warning, and on a driver
 with the CUDA sysmem fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A startup line gives
-the page-locked (pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table and the
-`MK_CK_SLOTS` checkpoints of ~0.17 GB each) and, with the host cache on, how much more it can pin as it fills; `/props`
+the page-locked (pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table, the
+`MK_CK_SLOTS` checkpoints of ~0.17 GB each and, with exact reuse, a copy of the output layer's rows that a prefill's
+scratch covers, 282 MiB at a chunk of 1,280) and, with the host cache on, how much more it can pin as it fills; `/props`
 has the current total. There is no overall cap: those settings bound it.
 
 Ctrl+C (SIGINT) ends the server with exit code 0 and SIGTERM with 143, during the load, a prefill or a decode alike:

@@ -899,12 +899,12 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     const mkload::KvSpec kv_spec = mkload::parse_kv(want_kv ? kv_env : "", N_ATT_SLOTS);
     const int kv_win = mkload::parse_kv_win(getenv("MK_KV_WIN"), want_kv);
 #if !KV_OLD
-    if (mkenv::env_int("MK_KV_ROW", 2) < 2) throw std::runtime_error("MK_KV_ROW=0 and 1 need a build with -DMK_KV_OLD=1 (docs/BUILDING.md)");
+    if (mkenv::env_ll("MK_KV_ROW", 2, 0, 2) < 2 && (kv_mode < 0 || kv_mode == 1)) throw std::runtime_error("MK_KV_ROW=0 and 1 need a build with -DMK_KV_OLD=1 (docs/BUILDING.md)");
     for (int s = 0; s < N_ATT_SLOTS; s++) {
         const int k = kv_spec.bits[0][s], v = kv_spec.bits[1][s];
         if (want_kv && !((k == 8 && v == 8) || ((k == 5 || k == 6) && v == 5)))
             throw std::runtime_error("MK_KV: K / V at " + std::to_string(k) + " / " + std::to_string(v) + " bits (slot " + std::to_string(s) +
-                                     ") needs a build with -DMK_KV_OLD=1. Use " + (v == 4 ? "preset F, MK_KV='K*=5r,V*=5'" : "preset D, MK_KV='K*=6,V*=5'") +
+                                     ") needs a build with -DMK_KV_OLD=1. Use " + (v == 4 ? "preset F, MK_KV=K*=5r,V*=5" : "preset D, MK_KV=K*=6,V*=5") +
                                      " with MK_KV_WIN=2048 instead");
     }
 #endif
@@ -1048,7 +1048,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // (a list whose share of a block passes the kernel's estimates in shared memory keeps the row-by-row head)
     draft_sk = mkenv::env_ll("MK_DRAFT_SK", 1, 0, 1) != 0 && has_mtp && !dv_file.empty() &&
                16 * (((int) dv_file.size() / 16 + 1) / nsm + 1) + 2 * (DV_EXTRA / 2 / nsm + 1) <= SKD_CAP;
-    const bool dq4_load = draft_q4 && (!draft_sk || draft_q4_env);
+    const bool dq4_load = draft_q4 && !draft_sk; // (with the sketch only the slots' batched heads read it: slots_open makes it)
     // (its bounds of 8 rows fill a block's shared memory at 190 tiles: a smaller GPU's blocks would hold more)
     const auto want_sk = mkenv::opt_ll("MK_HEAD_SK", 0, 1);
     head_sk = want_sk && *want_sk == 1;
@@ -1543,7 +1543,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         // 4 slot + 3, 16 = MTP block, * or empty = all slots; r: stored Hadamard-rotated (K: the queries get the same
         // rotation; V: the head's attention output is rotated back)
         // (2: neither the deep pass nor MK_ATT_I8's kernels read 8 / 8 layers in it)
-        const int kv_row = MK_KV_EMU ? 0 : std::min(mkenv::env_int("MK_KV_ROW", 2), MAXD > 8 || hb.att_i8 ? 1 : 2);
+        const int kv_row = MK_KV_EMU ? 0 : std::min((int) mkenv::env_ll("MK_KV_ROW", 2, 0, 2), MAXD > 8 || hb.att_i8 ? 1 : 2);
         for (int s = 0; s < N_ATT_SLOTS; s++) {
             const bool on = s < kv_slots; // (no MTP block: its slot is not allocated)
             hb.kvb[0][s] = on ? kv_spec.bits[0][s] : 8;

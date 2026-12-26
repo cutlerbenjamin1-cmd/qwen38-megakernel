@@ -118,7 +118,7 @@ struct MKEngine::Impl {
         // evenly. Below about 11k positions the list costs more than it saves
         int mtp1 = 1, dlist = 266, dlfrom = 12288;
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
-        int msk = 1; // the main head on it (MK_HEAD_SK=1); 2: beside the full pass, every row compared
+        int msk = 1; // the main head on it (MK_HEAD_SK); 2: beside the full pass, every row compared
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);
@@ -595,7 +595,7 @@ struct MKEngine::Impl {
     double req_s = 0;
 
     // MK_DRAFT_Q4 (default 1): the draft head's base rows (the draft vocabulary, --draft-vocab) re-quantised from lm_head's
-    // Q6_K to a Q4_K copy at load (ggml_quantize_chunk, no imatrix; +94 MB of VRAM): each draft streams 0.69x the head's
+    // Q6_K to a Q4_K copy (ggml_quantize_chunk, no imatrix; +94 MB of VRAM), at load when the head has no sketch: each draft streams 0.69x the head's
     // bytes. Lossy, but only the drafts can change (they are verified by the exact main head), so the output (greedy ids,
     // the sampled distribution) is unchanged and only acceptance moves. MK_DRAFT_Q4=0: off. Policy key dq4=0|1 switches it.
     bool draft_q4 = true;
@@ -608,10 +608,10 @@ struct MKEngine::Impl {
     // MK_DRAFT_SK (default 1): the draft head of one sequence screens the draft vocabulary with a 1-bit sketch of its rows
     // (sketch.cu, sketch.cuh; 23 MiB) and scores the best 8 rows of each block with lm_head's own, a quarter of the Q4_K
     // copy's bytes per draft. Only the drafts can change. The batched launches' draft heads read the Q4_K copy: with the
-    // sketch, slots_open makes it (or the load, with MK_DRAFT_Q4=1). Policy key dsk=0|1 switches it.
+    // sketch, slots_open makes it (or policy dq4=1). Policy key dsk=0|1 switches it.
     bool draft_sk = true;
     int sk_rows = 0; // rows of the table the draft head screens (0: none)
-    // MK_HEAD_SK (default 0): the main head of decode launches reads the sketch of the whole output layer (165 MiB; the draft
+    // MK_HEAD_SK: the main head of decode launches reads the sketch of the whole output layer (165 MiB; the draft
     // vocabulary's rows come first in it) and scores exactly only the words that can still matter: the same tokens but for a
     // proven chance below 1e-12 per row (docs/SKETCH.md). Policy key msk=0|1 switches it.
     bool head_sk = false;

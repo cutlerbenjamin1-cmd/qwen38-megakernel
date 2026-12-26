@@ -369,7 +369,7 @@ class SlotServer(Server):
             feed = "a waiting prompt is fed whole between two decode cycles (the other slots wait meanwhile)"
         if s.solo:
             feed += f", {s.solo} tokens at a time while no slot decodes"
-        vlog(f"--agents {args.agents}: {plural(args.agents, 'slot')} of {args.ctx:,} positions each (q8_0 KV{', ' + kv if kv else ''}"
+        vlog(f"--agents {args.agents}: {plural(args.agents, 'slot')} of {args.ctx:,} positions each (q8 KV{', ' + kv if kv else ''}"
              f"{', MK_EXACT: prefill rows independent of the chunking' if self.eng.exact else ''}); {feed}; side requests, "
              f"parked conversations, pinned checkpoints and images are off; presence / frequency penalties are refused")
 

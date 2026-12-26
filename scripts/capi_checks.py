@@ -1988,15 +1988,15 @@ def case_block_rule(L):
         assert L.mk_set_policy(h, policy) == 0 and L.mk_set_sampling(h, *smp, seed) == 0, err(L)
         assert L.mk_set_penalty(h, presence, 0.0) == 0 and L.mk_prefill(h, *prompt) >= 0, err(L)
 
-    for policy, smp, presence in ((b"", (1.0, 0.95, 20, 0.0), 0.0), (b"blk=1", (1.0, 0.95, 20, 0.0), 0.0),
-                                  (b"blk=1", (0.7, 1.0, 32, 0.05), 0.6), (b"blk=1,reuse=1", (1.0, 0.95, 20, 0.0), 0.0)):
+    for policy, smp, presence in ((b"blk=0", (1.0, 0.95, 20, 0.0), 0.0), (b"blk=1", (1.0, 0.95, 20, 0.0), 0.0),
+                                  (b"blk=1", (0.7, 1.0, 32, 0.05), 0.6), (b"", (1.0, 0.95, 20, 0.0), 0.0)):
         cycles, wrong, near = [], [], 0
         for seed in range(1, 5):
             begin(policy, seed, smp, presence)
             c, w, k = sc.play(L, h, tap, seed, sc.sampler(smp[0], smp[2], smp[1], smp[3]), 200)
             cycles, wrong, near = cycles + c, wrong + w, near + k
         block = sum(u["drawn"] == 2 for u, _ in cycles)
-        ok &= check(not wrong and near <= 5 and block == (len(cycles) if policy else 0),
+        ok &= check(not wrong and near <= 5 and block == (0 if policy == b"blk=0" else len(cycles)),
                     f"policy {policy.decode() or 'default'!r}, temperature {smp[0]}: {len(cycles)} cycles, {len(wrong)} differ, {near} too "
                     f"close to call, {sum(c['acc'] for _, c in cycles)} of {sum(u['nd'] for u, _ in cycles)} drafts accepted")
         for w in wrong[:3]:
@@ -2012,7 +2012,7 @@ def case_block_rule(L):
         drawn |= {(u["drawn"], v["T"] > 1) for u, v in c}
         assert L.mk_set_policy(h, (b"blk=0", b"blk=1,reuse=1")[i % 2]) == 0, err(L)
     ok &= check(not wrong and {(1, True), (2, True)} <= drawn, "the rule switched after every cycle: each launch verifies by the rule its drafts were drawn for")
-    for policy in (b"", b"blk=1,reuse=1"):
+    for policy in (b"blk=0", b"blk=1,reuse=1"):
         begin(policy, 1, (0.0, 1.0, 0, 0.0))
         out, got = (ctypes.c_int * 16)(), []
         while len(got) < 200:

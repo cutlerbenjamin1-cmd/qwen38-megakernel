@@ -323,7 +323,8 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     if (head_auto && sk_mem) { // (the slots come first: the main head keeps its table only where the largest of them fit beside it)
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        if (slots_need(lctx > 0 ? lctx : lmax) + ((size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536, 0, 1 << 24) << 20) > free_b) {
+        const size_t need = slots_need(lctx > 0 ? lctx : lmax), slack = (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536, 0, 1 << 24) << 20;
+        if (need + slack > free_b && (lctx <= 0 || need <= free_b + SK_MAIN_B)) { // (slots that do not fit either way leave it)
             sk_main_drop();
             fprintf(stderr, "[mk] parallel slots: they take the memory of the output layer's sketch (MK_HEAD_SK=1 keeps it)\n");
         }

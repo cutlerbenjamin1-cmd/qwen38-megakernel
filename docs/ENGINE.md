@@ -315,7 +315,7 @@ and `tests/test_engine_capi.py` checks the ctypes declarations of the server, `s
 - **Counters:** `mk_stats2` gives the engine's decode counters as 64-bit integers (`mk_stats`' `long` is 32 bits on
   Windows), among them the lookup cycles with their drafts and the cycles that took the 16-row deep pass, and the
   page-locked host memory the process holds through the library: the token table, the checkpoint pool,
-  the host store's chunks as they are allocated, the slots' checkpoints and a few small buffers (every pinned
+  the output layer's rows under the prefill's scratch (`MK_PF_HEAD`), the host store's chunks as they are allocated, the slots' checkpoints and a few small buffers (every pinned
   allocation of the engine and the C API goes through `host_pin.h`, which counts it). The server prints it at startup
   and shows it in `/props` (`engine.pinned_host_mib`).
 - **Build info:** `mk_build_info()`'s JSON has `maxd`, the most tokens of one decode verify pass (8; 16 in the
