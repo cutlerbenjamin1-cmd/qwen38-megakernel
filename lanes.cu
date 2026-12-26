@@ -192,6 +192,11 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
     }
     lanes.clear();
     shares_free();
+    if (std::find(allocs.begin() + na, allocs.end(), (const void *) hw.dq4) != allocs.end()) { // (policy dq4=1 made it while the slots were open)
+        dq4_rows = hw.dq4_n = 0;
+        hw.dq4 = nullptr;
+        mkl::set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n));
+    }
     for (size_t i = na; i < allocs.size(); i++) use_pool ? cudaFreeAsync(allocs[i], 0) : cudaFree(allocs[i]);
     allocs.resize(na);
     alloc_bytes = ab;
@@ -202,12 +207,6 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
     if (MAXD <= MAXT && hb.lmscr) { // (slots_open's; nothing reads it without slots)
         hb.lmscr = nullptr;
         mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr));
-    }
-    if (dq4_slots) { // (the draft heads' Q4_K copy: likewise)
-        dq4_slots = false;
-        dq4_rows = hw.dq4_n = 0;
-        hw.dq4 = nullptr;
-        mkl::set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n));
     }
     cudaGetLastError();
 }
@@ -504,8 +503,6 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     const bool scr = par_wide && !hb.lmscr && n >= 2;
     // without such passes, with the output layer's sketch: room for a batched pass's bounds (skb_open)
     const bool skb = !scr && !hb.lmscr && n >= 2 && sk_mem;
-    // batched draft heads without the sketch read the Q4_K copy of their rows, which the load leaves out when the solo head has its sketch
-    const bool dq4 = draft_q4 && !dq4_rows && !dv_in.empty() && n >= 2 && !sk_lanes_on(pol);
     // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows and the draft head's record when the
     // engine's own do not serve them
     auto slots_need = [&](int c) {
@@ -513,8 +510,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         const size_t rec = n > 1 ? (size_t) n * (da_rec_n(kv_rows(c)) * sizeof(float) + MA_TILES * sizeof(short) + MA_PICK * sizeof(int) + 3 * 16)
                            : kv_rows(c) > hb.ctx ? da_rec_n(kv_rows(c)) * sizeof(float) + 16 : 0;
         const size_t lm = scr ? lmscr_n() : skb ? LMSCR_SK : 0;
-        return (size_t) n * lane_bytes(c) + rope + rec + (lm ? lm * sizeof(float) + 16 : 0) +
-               (dq4 ? (size_t) DQ4_RB * dv_base + 16 : 0);
+        return (size_t) n * lane_bytes(c) + rope + rec + (lm ? lm * sizeof(float) + 16 : 0);
     };
     // the device's free memory + what the allocation pool holds unused
     auto free_mem = [&] {
@@ -572,12 +568,6 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     if (scr || (skb && sk_mem)) { // (before the lanes copy hb; the table may be gone by now)
         hb.lmscr = dalloc<float>(scr ? lmscr_n() : LMSCR_SK);
         CK(mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr)));
-    }
-    if (dq4) {
-        dq4_slots = true;
-        dq4_place(std::vector<int>(dv_ids.begin(), dv_ids.begin() + dv_base), {});
-        CK(mkl::set_cW(&hw.dq4, sizeof(hw.dq4), offsetof(ModelW, dq4)));
-        CK(mkl::set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n)));
     }
     // RoPE rows for the lanes (plain positions; the engine's own table when it is whole and long enough)
     float2 * rope = const_cast<float2 *>(hb.rope);
@@ -927,7 +917,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     L.wide_min = nl == 2 && top >= MAXT / 2 && pol.lwide == 1 && L.gate_chain == 1 ? pol.lwmin : 0.f;
     L.spec_smp = 0;
     for (int i = 0; i < L.nl; i++) L.spec_smp |= L.ln[i].spec_smp;
-    L.blk = L.spec_smp && pol.blk && (pol.lnf & LNF_BLOCK);
+    L.blk = L.spec_smp && pol.blk && L.nl >= pol.lblk;
     if (L.gate_chain == 2 && L.spec_smp)
         for (int k = 0; k < MAXD - 1; k++) L.gate_drop[k] = 0.f;
     for (int i = 0; i < nl; i++) {

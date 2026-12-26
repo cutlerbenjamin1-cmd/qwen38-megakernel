@@ -6908,16 +6908,6 @@ __device__ __forceinline__ void dn_core_n(int T, const LayerW & W, int dl, int n
         default: dn_core<MAXT, false>(W, dl, n, dn_c, 1, smem, h); break;
     }
 }
-__device__ __forceinline__ void write_h_rows_n(int T, int n) {
-    switch (T) {
-        case 1: write_h_rows<1>(cB.x, cB.qn, cW.onorm, cB.h_hist, n, true, smem); break;
-        case 2: write_h_rows<2>(cB.x, cB.qn, cW.onorm, cB.h_hist, n, true, smem); break;
-        case 3: write_h_rows<3>(cB.x, cB.qn, cW.onorm, cB.h_hist, n, true, smem); break;
-        case 4: write_h_rows<4>(cB.x, cB.qn, cW.onorm, cB.h_hist, n, true, smem); break;
-        case 5: write_h_rows<5>(cB.x, cB.qn, cW.onorm, cB.h_hist, n, true, smem); break;
-        default: write_h_rows<MAXT>(cB.x, cB.qn, cW.onorm, cB.h_hist, n, true, smem); break;
-    }
-}
 
 // a greedy row's token from its sampling candidate list (descending, insertion order among equals): the smallest id of
 // the leading equal values, as the argmax's "larger value, then smaller id"; an unfilled list (no finite logit: ids -1,
@@ -6929,19 +6919,15 @@ __device__ __forceinline__ int cand_argmax(const float2 * c) {
     return max(id, 0);
 }
 
-// the batched passes' lm_head in LT-row passes over the head (each pass's last block leaves its rows in cB.cand: sampling,
-// the candidates; greedy, the argmax id at .y of the row's first entry), a grid barrier after each. out: into another buffer
-template <int LT, int RT>
-__device__ __forceinline__ void lm_head_passes(bool smp, uint8_t * sm, int * s_tok, unsigned & epoch, float2 * out = nullptr) {
-    static_assert(RT % LT == 0, "whole lm_head passes");
+// every row of the output layer for the RT rows of a batched pass: the last block leaves in cB.cand (out: elsewhere) a row's candidates when
+// smp, else its best word's id at .y of the row's first entry
+template <int RT>
+__device__ __forceinline__ void lm_head_rows(bool smp, uint8_t * sm, int * s_tok, unsigned & epoch, float2 * out = nullptr) {
     float2 * const cand = out ? out : cB.cand;
-#pragma unroll 1
-    for (int g = 0; g < RT / LT; g++) {
-        const bool last = smp ? lm_head<LT, true>(LT * g, false, sm, s_tok, cand + LT * g * TOPK_MAX) : lm_head<LT>(LT * g, false, sm, s_tok);
-        if (last && !smp && threadIdx.x < LT) cand[(LT * g + threadIdx.x) * TOPK_MAX] = make_float2(0.f, __int_as_float(s_tok[threadIdx.x]));
-        __threadfence();
-        gsync(epoch, PH_LMHEAD);
-    }
+    const bool last = smp ? lm_head<RT, true>(0, false, sm, s_tok, cand) : lm_head<RT>(0, false, sm, s_tok);
+    if (last && !smp && threadIdx.x < RT) cand[threadIdx.x * TOPK_MAX] = make_float2(0.f, __int_as_float(s_tok[threadIdx.x]));
+    __threadfence();
+    gsync(epoch, PH_LMHEAD);
 }
 // sk_check for a lane's rows: its lists a against the full pass's, b (the lanes' controls run side by side: the counts are atomic)
 __device__ __noinline__ void lane_check(const Launch::Lane & l, const float2 * a, const float2 * b, bool smp) {
@@ -7006,54 +6992,56 @@ __device__ __noinline__ void write_h_rows_b(RowTab rt) {
     }
     __syncthreads();
 }
-// the output section of a batched launch on the sketch of output.weight: main_lm_sk's steps over the rows of all lanes (skb_open,
-// skb_round), then each lane's sampling and control on a block of its own
+// the output section of a batched launch: main_lm_sk's steps over the rows of all lanes (skb_open, skb_round), without the sketch of
+// output.weight every row; then each lane's sampling and control on a block of its own
 template <int RT>
 __device__ __noinline__ void main_lm_lanes(const Launch & P, bool smp, unsigned & epoch) {
     constexpr int T = RT > MAXT ? LM_RB : MAXT;
-    static_assert(RT <= LM_RB, "main_lm_lanes: one pass");
     uint8_t * const sm = smem;
     int * const s_tok = reinterpret_cast<int *>(misc(sm) + 400);
     write_h_rows_b<RT>(row_tab(P));
-    if (cW.sk_main == 2) lm_head_passes<T, T>(smp, sm, s_tok, epoch, reinterpret_cast<float2 *>(cB.skm + SKM_CK)); // (the full pass first: lane_check)
-    int * const s_pos = reinterpret_cast<int *>(misc(sm)) + 96; // [T] a row's position in its lane, the number its random rounding hangs on
-    if (threadIdx.x < T) {
-        const int t = threadIdx.x;
-        int r0 = 0;
-        const int ln = t < RT ? rt_lane(row_tab(P), t, r0) : -1;
-        s_pos[t] = ln < 0 ? t : ((volatile Ctl *) cBs[view_main(ln)].ctl)->n + t - r0;
-    }
-    __syncthreads();
-    sk_pf(cW.sk, SK_TILE, SK_NT);
-    sk_rotate<MAXT>(cB.qn, 0, 0, [s_pos](int t) { return s_pos[t]; });
-    if constexpr (T > MAXT) sk_rotate<MAXT, MAXT>(cB.qn, MAXT, 0, [s_pos](int t) { return s_pos[MAXT + t]; });
-    gsync(epoch, PH_LM_ROT);
-    skb_open<T>(P);
-    gsync(epoch, PH_LM_SK);
-    int2 nx = sk_head_next();
-    bool full = false;
-    do {
-        int st = 0;
-        if (nx.y) {
-            full = true;
-            lm_head_passes<T, T>(smp, sm, s_tok, epoch);
-            if (blockIdx.x == 0 && threadIdx.x == 0) {
-                skm_reset(T);
-                st = 3;
-            }
-        } else {
-            st = skb_round<T>(smp, nx.x > 0);
+    bool full = !main_sk_takes(MODE_DECODE, 0, 0.f, 0.f);
+    if (full) {
+        lm_head_rows<RT>(smp, sm, s_tok, epoch);
+    } else {
+        if (cW.sk_main == 2) lm_head_rows<T>(smp, sm, s_tok, epoch, reinterpret_cast<float2 *>(cB.skm + SKM_CK)); // (the full pass first: lane_check)
+        int * const s_pos = reinterpret_cast<int *>(misc(sm)) + 96; // [T] a row's position in its lane, the number its random rounding hangs on
+        if (threadIdx.x < T) {
+            const int t = threadIdx.x;
+            int r0 = 0;
+            const int ln = t < RT ? rt_lane(row_tab(P), t, r0) : -1;
+            s_pos[t] = ln < 0 ? t : ((volatile Ctl *) cBs[view_main(ln)].ctl)->n + t - r0;
         }
-        if (threadIdx.x == 0 && st > 1) reinterpret_cast<unsigned *>(cB.skm + SKM_STAT)[st == 2 ? SKMT_ROUNDS : SKMT_FULL]++;
-        gsync(epoch, PH_LMHEAD);
-        nx = sk_head_next();
-    } while (nx.x);
+        __syncthreads();
+        sk_pf(cW.sk, SK_TILE, SK_NT);
+        sk_rotate<MAXT>(cB.qn, 0, 0, [s_pos](int t) { return s_pos[t]; });
+        if constexpr (T > MAXT) sk_rotate<MAXT, MAXT>(cB.qn, MAXT, 0, [s_pos](int t) { return s_pos[MAXT + t]; });
+        gsync(epoch, PH_LM_ROT);
+        skb_open<T>(P);
+        gsync(epoch, PH_LM_SK);
+        int2 nx = sk_head_next();
+        do {
+            int st = 0;
+            if (nx.y) {
+                full = true;
+                lm_head_rows<T>(smp, sm, s_tok, epoch);
+                if (blockIdx.x == 0 && threadIdx.x == 0) {
+                    skm_reset(T);
+                    st = 3;
+                }
+            } else {
+                st = skb_round<T>(smp, nx.x > 0);
+            }
+            if (threadIdx.x == 0 && st > 1) reinterpret_cast<unsigned *>(cB.skm + SKM_STAT)[st == 2 ? SKMT_ROUNDS : SKMT_FULL]++;
+            gsync(epoch, PH_LMHEAD);
+            nx = sk_head_next();
+        } while (nx.x);
+    }
     if (blockIdx.x < P.nl && threadIdx.x == 0) lane_control(P, blockIdx.x, smp, cW.sk_main == 2 && !full);
     gsync(epoch, PH_LMHEAD);
 }
 // the main pass of a batched launch: RT rows (the lanes' slots, then padding rows up to RT). RT > MAXT (MK_PAR_WIDE): the
-// weight phases in K sub-chunk fills (the _ck phases), lm_head in 16-row passes (8 when RT is not a multiple of 16) with
-// the candidates / argmax in cB.cand
+// weight phases in K sub-chunk fills (the _ck phases)
 template <int RT>
 __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) {
     uint8_t * const sm = smem;
@@ -7149,64 +7137,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
     }
     bool smp = false;
     for (int i = 0; i < P.nl; i++) smp |= P.ln[i].temp > 0.f;
-    if ((cW.lnf & LNF_HEAD) && main_sk_takes(MODE_DECODE, 0, 0.f, 0.f)) {
-        main_lm_lanes<RT>(P, smp, epoch);
-        return;
-    }
-    for (int i = 0; i < P.nl; i++) { // (block 0 writes them)
-        set_view(view_main(P.ln[i].lane));
-        write_h_rows_n(lane_slot(P.ln[i].T), ((volatile Ctl *) cB.ctl)->n);
-    }
-    set_view(0);
-
-    int * s_tok = reinterpret_cast<int *>(misc(sm) + 400);
-    if constexpr (CK) {
-        if constexpr (RT % LM_RB == 0) lm_head_passes<LM_RB, RT>(smp, sm, s_tok, epoch); // (each pass over the whole head)
-        else lm_head_passes<8, RT>(smp, sm, s_tok, epoch);
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            const float2 * cand = cB.cand; // (view 0's rows)
-            for (int i = 0; i < P.nl; i++) {
-                const Launch Q = lane_launch(P, i);
-                const int T = Q.T, r0 = P.ln[i].r0;
-                s_view = view_main(P.ln[i].lane);
-                int tg[MAXT];
-                if (Q.temp > 0.f)
-                    sample_targets_ol(Q.mode, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
-                else if (smp)
-                    for (int t = 0; t < T; t++) tg[t] = cand_argmax(cand + (r0 + t) * TOPK_MAX);
-                else
-                    for (int t = 0; t < T; t++) tg[t] = __float_as_int(cand[(r0 + t) * TOPK_MAX].y);
-                for (int t = 0; t < T; t++) cB.ctl->tgt[t] = tg[t];
-                main_control(MODE_DECODE, 0, T, tg, false, true);
-            }
-            s_view = 0;
-            __threadfence();
-        }
-        gsync(epoch, PH_LMHEAD);
-    } else {
-    // (sampling lanes: the candidates at SM_CAND; a greedy lane beside them takes each row's best candidate)
-    const bool am_last = smp ? lm_head<RT, true>(0, false, sm, s_tok) : lm_head<RT>(0, false, sm, s_tok);
-    if (am_last && threadIdx.x == 0) {
-        const float2 * cand = reinterpret_cast<const float2 *>(sm + SM_CAND);
-        for (int i = 0; i < P.nl; i++) {
-            const Launch Q = lane_launch(P, i);
-            const int T = Q.T, r0 = P.ln[i].r0;
-            s_view = view_main(P.ln[i].lane);
-            int tg[MAXT];
-            if (Q.temp > 0.f)
-                sample_targets_ol(Q.mode, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
-            else if (smp)
-                for (int t = 0; t < T; t++) tg[t] = cand_argmax(cand + (r0 + t) * TOPK_MAX);
-            else
-                for (int t = 0; t < T; t++) tg[t] = s_tok[r0 + t];
-            for (int t = 0; t < T; t++) cB.ctl->tgt[t] = tg[t];
-            main_control(MODE_DECODE, 0, T, tg, false, true);
-        }
-        s_view = 0;
-        __threadfence();
-    }
-    gsync(epoch, PH_LMHEAD);
-    }
+    main_lm_lanes<RT>(P, smp, epoch);
 }
 #endif // !MK_DEV
 
@@ -7427,7 +7358,7 @@ __device__ __noinline__ void mtp_h_rows(const MtpRows & mr) {
 // > 0: the first tile its draft steps read whatever it weighed (mtp_list_t0's rule)
 __device__ __forceinline__ int mtp_lane_t0(const Launch & P, int li, int pos, int k) {
     const int p1 = pos - k + 1; // (the launch's P + 1)
-    if (!(cW.lnf & LNF_DLIST) || !cW.mtp1 || p1 < cW.dl_from || (MA_OLD && !cB.kvrow[N_ATT_SLOTS - 1])) return -1; // (every view has the same formats)
+    if (!cW.mtp1 || p1 < cW.dl_from || (MA_OLD && !cB.kvrow[N_ATT_SLOTS - 1])) return -1; // (every view has the same formats)
     return cW.dl_n && P.ln[li].nd > 1 ? (p1 - MA_NEW) / ATP : 0;
 }
 // a full MTP pass over one row per lane (k = 0: the lanes' last catch-up rows, k >= 1: their draft-k rows) -> draft k + 1
@@ -7501,7 +7432,7 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
     mtp_pf_resid(W.fd, 12);
     gsync(epoch, PH_MTP_FFN_GU);
     resid_any<R, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
-    const bool sk = cW.sk_draft && (cW.lnf & LNF_DRAFT);
+    const bool sk = cW.sk_draft && skd_entries_b(cW.sk_draft + DV_EXTRA, cW.sk_draft, gridDim.x) <= SKD_CAP_B; // (a longer list: every row)
     if (!sk) mtp_pf_head();
     gsync(epoch, PH_MTP_FFN_DOWN);
     if (sk) { // the rows turned for the sketch; the h rows on the blocks behind them

@@ -185,7 +185,11 @@ bool repack_iq3s(const uint8_t * src, uint8_t * q, uint8_t * meta, int nb, const
 void MKEngine::Impl::set_draft_q4(int on) {
     if (on && !dq4_rows) { // (no copy from the load: the sketch is served, or MK_DRAFT_Q4=0)
         if (dv_in.empty()) throw std::runtime_error("policy dq4=1 needs a draft vocabulary (--draft-vocab)");
-        dq4_place(std::vector<int>(dv_ids.begin(), dv_ids.begin() + dv_base), {});
+        std::vector<uint8_t> q((size_t) DQ4_RB * dv_base);
+        dq4_make(file.get("output.weight"), std::vector<int>(dv_ids.begin(), dv_ids.begin() + dv_base), q.data());
+        uint8_t * d = dalloc<uint8_t>(q.size(), false);
+        CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
+        hw.dq4 = d, dq4_rows = dv_base;
         CK(mkl::set_cW(&hw.dq4, sizeof(hw.dq4), offsetof(ModelW, dq4)));
     }
     hw.dq4_n = on ? dq4_rows : 0;
@@ -230,17 +234,6 @@ std::vector<float2> MKEngine::Impl::rope_table(int rows) {
         }
     });
     return rt;
-}
-
-void MKEngine::Impl::dq4_place(const std::vector<int> & ids, std::vector<uint8_t> q) {
-    if (q.empty()) {
-        q.resize((size_t) DQ4_RB * ids.size());
-        dq4_make(file.get("output.weight"), ids, q.data());
-    }
-    uint8_t * d = dalloc<uint8_t>(q.size(), false);
-    CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
-    hw.dq4 = d;
-    hw.dq4_n = dq4_rows = (int) ids.size();
 }
 
 // the sketches' buffers, before the KV cache is sized; the tables themselves once the head is on the device (sk_make)
@@ -1132,7 +1125,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // (a list whose share of a block passes the kernel's estimates in shared memory keeps the row-by-row head)
     draft_sk = mkenv::env_ll("MK_DRAFT_SK", 1, 0, 1) != 0 && has_mtp && !dv_file.empty() &&
                16 * (((int) dv_file.size() / 16 + 1) / nsm + 1) + 2 * (DV_EXTRA / 2 / nsm + 1) <= SKD_CAP;
-    const bool dq4_load = draft_q4 && !draft_sk; // (with the sketch only the slots' batched heads read it: slots_open makes it)
+    const bool dq4_load = draft_q4 && !draft_sk;
     // (its bounds of 8 rows fill a block's shared memory at 190 tiles: a smaller GPU's blocks would hold more)
     const auto want_sk = mkenv::opt_ll("MK_HEAD_SK", 0, 1);
     head_sk = want_sk && *want_sk == 1;
@@ -1454,7 +1447,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     mem_mark("token_embd");
     wv_dev_done();
     hw.tune = pol.tune, hw.mix8 = pol.mix8, hw.mix5 = pol.mix5; // (the defaults: set_policy changes them)
-    hw.sk_draft = sk_on(pol), hw.sk_main = sk_main_on(pol), hw.lnf = sk_lanes_on(pol) ? pol.lnf : pol.lnf & ~LNF_DRAFT;
+    hw.sk_draft = sk_on(pol), hw.sk_main = sk_main_on(pol);
 #if MK_SK_DELAY
     hw.sk_delay = mkenv::env_int("MK_SK_DELAY", 0);
     fprintf(stderr, "[mk] MK_SK_DELAY=%d (a test build)\n", hw.sk_delay);

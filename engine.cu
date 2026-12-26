@@ -554,8 +554,8 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
 #endif
     L.gate_chain = pol.gate_chain;
     L.spec_smp = smp_temp > 0.f && pol.h1;
-    L.blk = L.spec_smp && pol.blk && (live < 0 || (pol.lnf & LNF_BLOCK)); // (a lone slot: as its batched launches)
-    L.reuse = L.blk && pol.reuse && live < 0;
+    L.blk = L.spec_smp && pol.blk && live < 0;
+    L.reuse = L.blk && pol.reuse;
     if (L.blk && pol.g7) {
         for (int k = 0; k < MAXD - 1; k++) L.gate_drop[k] = L.gate_stop[k] = 0.f;
         L.gate_stop[3] = pol.bstop >= 0.f ? pol.bstop : Policy::bstop_at(hctl.n);
@@ -1243,14 +1243,13 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // blk=0|1, bstop=F, reuse=0|1 (block verification of sampled drafts, its one gate, its rejected rows, Impl::Policy);
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
-// parallel slots: lgate=3|4|5, ldeal=0|1, lwide=0|1|2, lwmin=F, see Impl::Policy;
+// parallel slots: lgate=3|4|5, ldeal=0|1, lwide=0|1|2, lwmin=F, lblk=2|3|4|5, see Impl::Policy;
 // forms of the decode kernel with the same bits: tune=N (the sum of TUNE_* bits), mix8=N, mix5=N (all-q8 K / V layers past
 // position N run the low-bit layers' attention: 8-row launches, launches of up to 5 rows), mtp1=0|1 (the draft head's passes
 // run one row from the attention on);
 // the draft head's attention (other drafts, the same output; needs mtp1): dlist=N (0 .. MA_PICK), dlfrom=N, see Impl::Policy;
 // dsk=0|1, msk=0|1: the draft head, the main head without / with the 1-bit sketch of output.weight (other drafts, the same replies);
 // msk=2: the main head with it and without, every row compared (the counts to stderr when msk changes and at the end);
-// lanes=N (the sum of LNF_* bits): forms of the parallel slots' batched launches, the same replies (LNF_DRAFT, LNF_DLIST: from other drafts);
 // loud=0|1: decode rounds the loud channel with its neighbours, or keeps it exact (other bits; with MK_LOUD's columns only);
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
@@ -1278,10 +1277,6 @@ void MKEngine::Impl::set_tune(const Policy & p) {
         if (hw.sk_main == 2) sk_report();
         hw.sk_main = sm;
         CK(mkl::set_cW(&hw.sk_main, sizeof(int), offsetof(ModelW, sk_main)));
-    }
-    if (const int lf = sk_lanes_on(p) ? p.lnf : p.lnf & ~LNF_DRAFT; lf != hw.lnf) {
-        hw.lnf = lf;
-        CK(mkl::set_cW(&hw.lnf, sizeof(int), offsetof(ModelW, lnf)));
     }
     if (set_loud(p.loud)) CK(mkl::set_cW(&hw.L, sizeof(hw.L), offsetof(ModelW, L)));
     // (MK_ATT_I8's int8 queries give other bits than the low-bit layers' attention: there the default is off)
@@ -1353,10 +1348,10 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "ldeal") pol.ldeal = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "lwide") pol.lwide = pol_int(k, v, 0, 2, "0, 1 or 2");
         else if (k == "lwmin") pol.lwmin = gate(k, v);
+        else if (k == "lblk") pol.lblk = pol_int(k, v, 2, 5, "an integer from 2 to 5");
         else if (k == "dsk") pol.dsk = pol_int(k, v, 0, 1, "0 or 1"); // (without a sketch, MK_DRAFT_SK=0 or no draft vocabulary: no effect)
         else if (k == "msk") pol.msk = pol_int(k, v, 0, 2, "0, 1 or 2"); // (no effect while the head has no table)
         else if (k == "loud") pol.loud = pol_int(k, v, 0, 1, "0 or 1");
-        else if (k == "lanes") pol.lnf = pol_int(k, v, 0, LNF_ALL, "an integer from 0 to 15");
         else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 7");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");

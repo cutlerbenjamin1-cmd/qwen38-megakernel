@@ -96,7 +96,7 @@ struct MKEngine::Impl {
         // blk: sampled drafts of the engine's own sequence are verified as one block (Launch::blk). A late draft can then save
         // an earlier one, so chains pay longer than g7 lets them run, and two row counts are enough: 4 drafts always (5 rows),
         // and all n_draft (the 8-row pass) when the chain's confidence after draft 4 is bstop or more (-1: bstop_at, the
-        // deeper the context the more a wide pass costs). Parallel slots: with LNF_BLOCK, at the batched launches' own row counts
+        // deeper the context the more a wide pass costs). Parallel slots: lblk
         int blk = 1;
         float bstop = -1.f;
         static float bstop_at(int pos) { return std::min(0.1f + 1.5e-6f * (float) pos, 0.45f); }
@@ -121,12 +121,12 @@ struct MKEngine::Impl {
         // lgate: the stop and drop gates run from this many slots on (5: never). Three slots have rows for all their drafts, so a
         // gate only removes some; ldeal: four slots draft 4 each, and the pass's 12 draft rows go to the drafts with the
         // highest products of confidences (0: 3 each); lwide: two slots draft up to n_draft under g7's gates and take the wide
-        // pass when their first three confidences promise lwmin tokens more there than at 4 rows each (2: always, 0: never)
-        int lgate = 4, ldeal = 1, lwide = 0;
+        // pass when their first three confidences promise lwmin tokens more there than at 4 rows each (2: always, 0: never);
+        // lblk: launches of this many slots or more verify sampled drafts as one block, blk's rule at their own row counts (5: never)
+        int lgate = 4, ldeal = 1, lwide = 0, lblk = 5;
         float lwmin = 1.f;
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
         int msk = 1; // the main head on it (MK_HEAD_SK); 2: beside the full pass, every row compared
-        int lnf = LNF_ALL & ~LNF_BLOCK; // forms of a batched launch's phases (ModelW::lnf)
         int loud = 1; // decode keeps the loud channel out of its int8 rounding, where the load made its columns (LayerW::dattn; other bits)
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
@@ -134,11 +134,7 @@ struct MKEngine::Impl {
     int sk_on(const Policy & p) const { return p.dsk && sk_rows ? sk_rows : 0; } // ModelW::sk_draft
     int sk_main_on(const Policy & p) const { return head_sk ? p.msk : 0; }       // ModelW::sk_main
     void sk_report();                                                            // the counters of cB.skm, to stderr (msk=2, MK_VERBOSE)
-    // the batched launches' draft heads run on the sketch: no Q4_K copy of their rows is needed (a longer list than a block has room for: it is)
-    bool sk_lanes_on(const Policy & p) const {
-        return sk_on(p) && (p.lnf & LNF_DRAFT) && skd_entries_b(sk_rows + DV_EXTRA, sk_rows, nsm) <= SKD_CAP_B;
-    }
-    void set_tune(const Policy & p); // p's forms of the kernel (tune .. dlfrom, dsk, msk, lanes) to the device, from the next launch on
+    void set_tune(const Policy & p); // p's forms of the kernel (tune .. dlfrom, dsk, msk) to the device, from the next launch on
     // the policy's draft depth at position pos: n_draft, or at most 4 from Policy::dctx on
     int depth_top(int pos) const { return pos >= pol.dctx ? std::min(n_draft_max, 4) : n_draft_max; }
 #if MK_SPEC_LOG
@@ -615,13 +611,11 @@ struct MKEngine::Impl {
     bool draft_q4_env = false; // MK_DRAFT_Q4 given explicitly (only then is a missing draft vocabulary worth a note)
     int dq4_rows = 0; // rows of the copy (0: none)
     void set_draft_q4(int on);
-    bool dq4_slots = false; // slots_open made the copy: it goes with the slots
-    void dq4_place(const std::vector<int> & ids, std::vector<uint8_t> q); // the copy (empty: made here) on the device, hw's
 
     // MK_DRAFT_SK (default 1): the draft head of one sequence screens the draft vocabulary with a 1-bit sketch of its rows
     // (sketch.cu, sketch.cuh; 11 MiB) and scores the best 8 rows of each block with lm_head's own, an eighth of the Q4_K
-    // copy's bytes per draft. Only the drafts can change. The batched launches' draft heads read the Q4_K copy: with the
-    // sketch, slots_open makes it (or policy dq4=1). Policy key dsk=0|1 switches it.
+    // copy's bytes per draft. Only the drafts can change. Batched launches screen their lanes' lists with it too, up to
+    // SKD_CAP_B estimates a block (mtp_pass_b). Policy key dsk=0|1 switches it.
     // the loud channel (LayerW::hmix, hffn; MK_LOUD): the residual channel that the file's norms name, -1: none; per layer the split's
     // {dattn, dpost, hmix, hffn}, which set_loud puts into cW
     int loud_channel();

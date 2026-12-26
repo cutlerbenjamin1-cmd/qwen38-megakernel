@@ -249,7 +249,7 @@ static_assert(MAXD == MAXT || MAXD == 2 * MAXT, "MK_MAXD: 8 or 16 (the deep pass
 #endif
 #define MK_PAR_WIDE (MK_PAR_RMAX > 8) // (8: MAXT, which the preprocessor cannot see)
 constexpr int RMAX = MK_PAR_WIDE ? MK_PAR_RMAX : MAXT;
-static_assert(RMAX % 8 == 0 && RMAX <= 32, "RMAX: whole 8-row lm_head passes, store_lane_t's 32 lanes");
+static_assert(RMAX == MAXT || RMAX == 2 * MAXT, "MK_PAR_RMAX: up to 8, or 16 (the output layer takes a pass's rows at once)");
 static_assert(MAXD <= RMAX, "MK_MAXD=16 runs the RMAX-row weight phases (MK_PAR_RMAX >= 16)");
 constexpr int MAXT_PF = 5; // rows of prefill-mode and scoring launches (T >= 6 runs only as a decode verify pass)
 constexpr int NT = 512, NW = NT / 32;
@@ -403,15 +403,6 @@ struct ModelW {
     int dl_n, dl_from; // with it: draft steps after a launch's first read the dl_n tiles that weighed most in the first and the
                        // newest MA_NEW positions (0: every position)
     int hc;            // the residual channel far above the others, which LayerW::hmix / hffn hold the columns of
-    int lnf;           // LNF_* bits: forms of a batched launch's phases, switched at run time (policy lanes=)
-};
-// ModelW::lnf
-enum {
-    LNF_HEAD = 1,  // the output layer on its sketch, all rows in one pass (main_lm_lanes)
-    LNF_DRAFT = 2, // the draft heads on theirs, all lanes in one pass (sk_draft_heads)
-    LNF_DLIST = 4, // their attention over each lane's own list of tiles, as a launch of one sequence has it (mtp1, dl_n, dl_from)
-    LNF_BLOCK = 8, // sampled drafts of the slots, also a lone one's, are verified as one block (Launch::blk)
-    LNF_ALL = 15
 };
 // ModelW::tune
 enum {
