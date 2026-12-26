@@ -271,7 +271,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   out-of-memory kept inside the free VRAM, the state after a resume, a branch, a park and a side request, bitwise
   against a fresh prefill on q8_0, D, F and with `MK_KV_WIN=1024`, a step right after a restore from a park or a side
   request refused until a prefill, an `MK_EXACT` slot's prompt fed in short chunks keeping its checkpoint, the rows a
-  reply writes at 0, 4 and 7 drafts bit for bit the same,
+  reply writes at 0, 4 and 7 drafts bit for bit the same, a prompt tokenized in pieces with the ids of the whole text,
   and at least one check of every exported call), and
   with `--kld-ref <file>` the KL reports against llama.cpp within bounds (q8_0; D inside its window, which must be
   q8_0's report; D and F past a 640-position window);

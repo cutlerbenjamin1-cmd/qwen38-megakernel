@@ -1,14 +1,20 @@
 """scripts/capi_checks.py's host-side helpers, without a GPU: the devoom cases' commit guard waits about its deadline (its
 message says how long it waited), make_sparse makes the model_values case's model-sized copy a sparse file, row_digests
-reads a state digest's rows. And every export of the C API has a call in the script."""
+reads a state digest's rows, and the prompt_pieces case finds a tokenizer whose pieces are not the whole text's. And every
+export of the C API has a call in the script."""
+import contextlib
 import ctypes
 import importlib.util
+import io
 import os
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import server_modules  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -149,6 +155,42 @@ class RowDigestTests(unittest.TestCase):
             self.assertEqual(c[2, 1, 0], [(2, 1, 0, p) for p in range(n)])
             self.assertEqual(r[1, 0, 1], [(1, 0, 1, p) for p in range(live, n)])
             self.assertEqual((len(c), len(r)), (slots * 2 * heads,) * 2)
+
+
+class PromptPieceTests(unittest.TestCase):
+    CONTROLS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
+
+    def run_pieces(self, after=lambda out: out):
+        """the prompt_pieces case on a tokenizer of one id per character, its ids of a text with control tokens changed by
+        after"""
+        if importlib.util.find_spec("jinja2") is None:
+            self.skipTest("needs jinja2")
+        controls = {t: i for i, t in enumerate(self.CONTROLS)}
+
+        class Engine:
+            def controls(self):
+                return controls
+
+            def tokenize(self, text, special=True, **kw):
+                parts = re.split("(" + "|".join(map(re.escape, controls)) + ")", text) if special else [text]
+                return after([i for p in parts for i in ([controls[p]] if p in controls and special else [9 + ord(c) for c in p])])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ok = load().pieces_of_prompts(Engine(), server_modules.load())
+        return ok, out.getvalue()
+
+    def test_pieces_that_are_the_whole_texts_ids_pass(self):
+        ok, out = self.run_pieces()
+        self.assertTrue(ok, out)
+        self.assertEqual(out.count("the same ids"), 10, out)  # (five conversations, two templates)
+
+    def test_a_tokenizer_that_joins_across_a_control_token_fails(self):
+        # (the line break after <|im_end|> gets another id there than at the start of a piece)
+        def join(out):
+            return [7 if i and out[i - 1] == 1 and t == 9 + 10 else t for i, t in enumerate(out)]
+        ok, out = self.run_pieces(join)
+        self.assertFalse(ok, out)
+        self.assertRegex(out, r"FAIL qwen38_unsloth\.jinja, tools: .* in pieces and whole: 2 messages, thinking True: token \d+ of")
 
 
 if __name__ == "__main__":
