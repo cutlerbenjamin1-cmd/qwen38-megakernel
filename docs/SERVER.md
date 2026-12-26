@@ -465,15 +465,17 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   whatever runs beside it, its follow-up turns included (one exception, rare: beside a sampled request, a greedy one
   picks among its top candidates after the final norm scale, so two logits within one float step of each other can
   tie there and pick the smaller token id, where alone it compares them unscaled). Each slot decodes as it decodes
-  alone, and `--agents` turns on `MK_EXACT` (unless it is set), so a prompt never reuses the rows a slot decoded (their
-  bits depend on how many drafts each cycle verified, which depends on the slots beside it): a follow-up that reaches
+  alone, and `--agents` turns on `MK_EXACT` (unless it is set), so a prompt never reuses the rows a slot decoded, which
+  are not a fresh prompt's bits (decode rounds its inputs to int8, prefill keeps them in fp16): a follow-up that reaches
   into its last reply resumes at a checkpoint inside its last prompt, as with
   [exact reuse](#exact-and-how-it-is-checked) (the engine's `slot_begin` goes back there itself under `MK_EXACT`,
   `qwen38_mk.h`). A prompt that arrives while other slots decode is
   fed in chunks beside their cycles; with `MK_EXACT` its rows are those of the same prompt fed in one go (the engine
   computes every chunk but the prompt's last with the batched prefill kernels and ends it on their 32-token scan grid,
   so its rows do not depend on where the prompt is cut; a last chunk of 32 tokens or fewer joins the one before, so
-  the prompt keeps its checkpoint).
+  the prompt keeps its checkpoint). How many drafts a cycle verified does not change the rows it writes: a 400-token
+  reply leaves the same ones at 0, 4 and 7 drafts, on q8_0 and on preset F (`scripts/capi_checks.py`, one conversation
+  by itself; rows decoded beside other slots were not compared).
   Sampled replies (temperature above 0 with a `seed`) are reproducible alone, and beside other
   requests keep their distribution but not their tokens: speculative sampling's tokens depend on the draft schedule,
   and a slot's drafts depend on how many slots share the cycle (an engine limitation). Tested with Q4_K_M across

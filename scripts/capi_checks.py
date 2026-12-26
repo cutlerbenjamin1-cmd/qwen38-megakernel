@@ -26,13 +26,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step",
          "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
-         "draft_list")
+         "draft_list",
+         "rows_q8", "rows_F")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -2020,6 +2022,126 @@ def case_step_ahead(L):
         ok &= check(ids == runs[0][0][k][0] and L.mk_committed(E.h) == len(whole[k]), f"no launch when {len(ids)} tokens use `left` up")
     L.mk_free(E.h)
     return ok
+
+
+def own_sequence(L, h):
+    """the engine's own sequence as functions, for the cases below"""
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_stats.argtypes = [vp] + [ctypes.POINTER(ctypes.c_long)] * 3
+    L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)
+
+    def read(call, ctype=ctypes.c_int):
+        n = call(h, None, 0)
+        assert n >= 0, err(L)
+        a = (ctype * max(n, 1))()
+        call(h, a, n)
+        return list(a[:n])
+
+    def tok(text):
+        buf = (ctypes.c_int * (len(text) + 16))()
+        n = L.mk_tokenize(h, text, len(text), buf, len(text) + 16)
+        assert n > 0, err(L)
+        return list(buf[:n])
+
+    def feed(toks, cks=()):
+        first = L.mk_prefill_cks(h, (ctypes.c_int * len(toks))(*toks), len(toks), (ctypes.c_int * max(len(cks), 1))(*cks), len(cks), -1)
+        assert first >= 0, err(L)
+        return first
+
+    def decode(first, n=64):
+        out, got = (ctypes.c_int * 16)(), [first]
+        while len(got) < n:
+            k = L.mk_step(h, out, 16)
+            assert k > 0, err(L)
+            got += list(out[:k])
+        return got[:n]
+
+    def stats():
+        c = [ctypes.c_long() for _ in range(3)]
+        L.mk_stats(h, *[ctypes.byref(x) for x in c])
+        return [x.value for x in c]
+    return types.SimpleNamespace(tok=tok, feed=feed, decode=decode, stats=stats, reset=lambda: L.mk_reset(h),
+                                 digest=lambda: read(L.mk_state_digest, ctypes.c_ulonglong), seq=lambda: read(L.mk_sequence),
+                                 cks=lambda: read(L.mk_checkpoints))
+
+
+def row_digests(words):
+    """mk_state_digest's K / V part: (the cache's and the window ring's row digests {(layer slot, K / V, head): list}, the
+    position of each one's first row). A ring of w x 640 + 32 rows has 32 that no window reads: the last cycle's drafts,
+    rows past the sequence's end, are written over its oldest ones, so those are left out"""
+    n, ring, ring0, slots, heads = words[1], words[3], words[4], words[5], words[6]
+    live = max(ring0, n + ring % 640 - ring) if ring else n
+    maps, at = ({}, {}), 8
+    for m, first, keep in zip(maps, (0, ring0), (0, live)):
+        for k in ((s, w, g) for s in range(slots) for w in range(2) for g in range(heads)):
+            m[k] = words[at + keep - first:at + n - first]
+            at += n - first
+    return maps, (0, live)
+
+
+def decoded_rows(L, env):
+    """The K / V rows that decode writes are the same bits at 0, 4 and 7 drafts: one greedy reply behind one prompt at each,
+    then the digest of every row of the 16 attention layers, in the cache and in the window's ring (the MTP layer's rows
+    are left out: no output reads them, and without drafts none are written). The same tokens read as a prompt are the
+    control: prefill multiplies in fp16 where decode quantizes to int8, so those rows must differ."""
+    os.environ.update({"MK_EXACT": "1", **env})
+    text = (b"<|im_start|>user\n" + reuse_text(240) + b"\n\nSkip those functions. Write an essay of at least 1,000 words on how "
+            b"lighthouses were built.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    new_tokens, got = 400, {}
+    for d in (0, 4, 7):
+        h = L.mk_new2(MODEL.encode(), 8192, d, DV.encode(), 1, 0)
+        if not check(bool(h), f"engine at {d} drafts", L):
+            return False
+        o = own_sequence(L, h)
+        toks = o.tok(text)
+        ids_d = o.decode(o.feed(toks), new_tokens)
+        got[d] = ids_d, row_digests(o.digest()), o.stats()[2]
+        if d == 7:
+            o.reset()
+            o.feed(toks + ids_d)
+            control = row_digests(o.digest())
+        L.mk_free(h)
+    N, end = len(toks), len(toks) + new_tokens - 8  # (a cycle may end up to 7 tokens before the last one's)
+    ok = check(got[4][2] > 0 and got[7][2] > 0, f"the replies at 4 and 7 drafts accepted {got[4][2]} and {got[7][2]} drafts")
+    ok &= check(got[0][0] == got[4][0] == got[7][0], f"{new_tokens} greedy ids behind {N} tokens identical at 0, 4 and 7 drafts")
+    if env:
+        ok &= check(got[0][1][1][1] < N, "the window's ring holds rows of the prompt and of the reply")
+
+    def differ(a, b, lo, hi):  # (rows of positions lo .. hi - 1 that differ, rows compared, the first that differs)
+        bad, rows, first = 0, 0, None
+        for part, (ma, mb) in enumerate(zip(a[0], b[0])):
+            fa, fb = a[1][part], b[1][part]
+            p0 = max(lo, fa, fb)
+            for k in ma:
+                if k[0] >= 16 or p0 >= hi:
+                    continue
+                x, y = ma[k][p0 - fa:hi - fa], mb[k][p0 - fb:hi - fb]
+                assert len(x) == len(y) == hi - p0, f"rows up to {hi} expected"
+                rows += len(x)
+                if x != y:
+                    bad += sum(p != q for p, q in zip(x, y))
+                    first = first or (("cache", "ring")[part], *k, p0 + next(i for i in range(len(x)) if x[i] != y[i]))
+        return bad, rows, first
+    for d in (4, 7):
+        for what, lo, hi in (("the prompt's", 0, N - 1), ("the reply's", N, end)):
+            bad, rows, first = differ(got[0][1], got[d][1], lo, hi)
+            ok &= check(rows > 0 and bad == 0, f"{what} rows at {d} drafts and at none: {bad} of {rows:,} differ"
+                                               + (f", first (part, layer slot, K / V, head, position) {first}" if first else ""))
+    bad, rows, _ = differ(got[7][1], control, N, end)
+    return ok & check(bad > rows // 2, f"the control, the reply read as a prompt: {bad:,} of its {rows:,} rows differ from the decoded ones")
+
+
+def case_rows_q8(L):
+    return decoded_rows(L, {})
+
+
+def case_rows_F(L):
+    return decoded_rows(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
 def win_commit_free_gb():

@@ -1,5 +1,6 @@
 """scripts/capi_checks.py's host-side helpers, without a GPU: the devoom cases' commit guard waits about its deadline (its
-message says how long it waited), and make_sparse makes the model_values case's model-sized copy a sparse file."""
+message says how long it waited), make_sparse makes the model_values case's model-sized copy a sparse file, row_digests
+reads a state digest's rows."""
 import ctypes
 import importlib.util
 import os
@@ -117,6 +118,27 @@ class SparseCopyTests(unittest.TestCase):
                     f.seek(1 << 30)
                     self.assertEqual(f.read(), b"tail")
                 self.assertLess(allocated(path), 16 << 20, f"run {k}: the 1 GiB copy took its clusters on disk")
+
+
+class CaseListTests(unittest.TestCase):
+    def test_every_case_is_listed_and_exists(self):
+        m = load()
+        self.assertEqual(sorted(m.CASES), sorted(n[5:] for n in vars(m) if n.startswith("case_")))
+
+
+class RowDigestTests(unittest.TestCase):
+    def test_the_cache_and_the_ring_are_read_by_layer_side_head_and_position(self):
+        # (rings of 640 + 32 rows: full, with the drafts' rows over its oldest 32; not full yet; none)
+        slots, heads = 3, 2
+        for n, rows, ring0, live in ((700, 672, 28, 60), (650, 672, 0, 10), (600, 672, 0, 0), (5, 0, 5, 5)):
+            head = [0x4D4B444701, n, 0, rows, ring0, slots, heads, 4]
+            cache = [(s, w, g, p) for s in range(slots) for w in range(2) for g in range(heads) for p in range(n)]
+            ring = [(s, w, g, p) for s in range(slots) for w in range(2) for g in range(heads) for p in range(ring0, n)]
+            (c, r), first = load().row_digests(head + cache + ring + ["state"] * 9)
+            self.assertEqual(first, (0, live))
+            self.assertEqual(c[2, 1, 0], [(2, 1, 0, p) for p in range(n)])
+            self.assertEqual(r[1, 0, 1], [(1, 0, 1, p) for p in range(live, n)])
+            self.assertEqual((len(c), len(r)), (slots * 2 * heads,) * 2)
 
 
 if __name__ == "__main__":
