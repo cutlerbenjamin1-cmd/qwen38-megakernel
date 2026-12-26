@@ -12,15 +12,18 @@ MKFLAGS ?=
 # DEV=1 (make dev): the developer build, for a kernel change's first tests. One device module, the one-sequence decode
 # kernel and the prefill kernels, with the weight types of UD-Q4_K_XL v3.1 only: no parallel slots, other model files
 # refused at load, scripts/package_release.sh refuses it.
-ifeq ($(DEV),1)
-override MKFLAGS := $(strip $(MKFLAGS) -DMK_DEV=1)
+# DEV=bits (make dev-bits): the same source as relocatable device code: ptxas compiles each function alone, in 40 s and 0.8 GB
+# instead of 3.5 minutes and 8 GB. The same bits, but calls save registers in memory: never time it.
+ifneq ($(filter 1 bits,$(DEV)),)
+override MKFLAGS := $(strip $(MKFLAGS) -DMK_DEV=1 $(if $(filter bits,$(DEV)),-DMK_DEV_BITS=1))
+MK_RDC = $(if $(filter bits,$(DEV)),-rdc=true)
 endif
 # RELEASE=1: the packages' build (scripts/package_release.sh refuses any other), machine code for ARCH only. The default
 # build also holds the device code as PTX, which the driver would compile for a GPU without machine code (the loader
 # refuses such a GPU first), and -lineinfo's line tables for profiling (ncu's source view); both name the build tree's
 # files. A release gates and packages this build; its machine code is the default build's (cuobjdump -sass of the two,
 # worth checking again after a CUDA toolkit change).
-ifeq ($(RELEASE),1)
+ifneq ($(filter 1,$(RELEASE))$(filter 1 bits,$(DEV)),)
 NVARCH = -gencode arch=compute_$(patsubst sm_%,%,$(ARCH)),code=$(ARCH)
 LINKARCH = $(NVARCH)
 else
@@ -99,11 +102,11 @@ build/nvflags: FORCE
 # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log
 GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh
 qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.cuh wv_dev.cuh build/nvflags
-	$(NVCC) $(NVFLAGS) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_mk.cu -o $@ 2> ptxas.log || (cat ptxas.log; false)
+	$(NVCC) $(NVFLAGS) $(MK_RDC) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_mk.cu -o $@ 2> ptxas.log || (cat ptxas.log; false)
 
 # its second module: the decode kernel for launches of one sequence (ptxas_solo.log). After the first (order only): two
 # ptxas runs at once would take twice the RAM. A developer build has no second module, its one is this kernel
-MK_OBJ = qwen38_mk.o $(if $(filter 1,$(DEV)),,qwen38_solo.o)
+MK_OBJ = qwen38_mk.o $(if $(filter 1 bits,$(DEV)),,qwen38_solo.o)
 qwen38_solo.o: qwen38_solo.cu qwen38_mk.cu $(GPU_HDR) build/nvflags | qwen38_mk.o
 	$(NVCC) $(NVFLAGS) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_solo.cu -o $@ 2> ptxas_solo.log || (cat ptxas_solo.log; false)
 
@@ -135,9 +138,11 @@ libqwen38mk.so: $(MK_OBJ) $(HOST_OBJ) capi.cpp env_num.h watchdog.h qwen38_mk.h 
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) \
 		-Xlinker --version-script=libqwen38mk.map -o $@
 
-# the developer build (DEV=1 above): the engine and its library, in place of the tree's
+# the developer builds (DEV above): the engine and its library, in place of the tree's
 dev:
 	$(MAKE) DEV=1 qwen38_mk libqwen38mk.so
+dev-bits:
+	$(MAKE) DEV=bits qwen38_mk libqwen38mk.so
 
 tools/vocab_freq: tools/vocab_freq.cpp
 	g++ -O2 -std=c++17 $(LLAMA_MAP) -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(LLAMA)/build/bin -lllama \
@@ -219,6 +224,6 @@ clean:
 		bench/wvgemm_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/wv_ref.cuh.tmp build/nvflags build/mk_build_info.h
 	rm -rf build/kvattn
 
-.PHONY: all dev vision clean exactness check gate FORCE
+.PHONY: all dev dev-bits vision clean exactness check gate FORCE
 # a recipe that fails after writing to its target leaves no half-made file that the next make would take as built
 .DELETE_ON_ERROR:

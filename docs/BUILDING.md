@@ -144,7 +144,10 @@ Build settings:
   ptxas runs at once would take twice the RAM.
 - **Developer build:** `make dev` (or `DEV=1` on any target; Windows: `build.ps1 -Dev`) compiles one module, decode for
   one sequence and prefill, with the weight types of `Qwen3.8-27B-UD-Q4_K_XL` v3.1 only. It is for the first tests of a kernel change: no parallel slots, other model files are refused at load, and the package
-  scripts refuse it.
+  scripts refuse it. On a quiet machine ptxas takes 3.5 minutes and 8 GiB for it.
+- **Developer build for bits only:** `make dev-bits` (Linux / WSL2) compiles the same source as relocatable device code:
+  40 s of ptxas in under 1 GiB. It gives the same tokens, but every call in the kernel saves registers in memory, so its
+  speed says nothing.
 - **In active development, opt-in:** the deep pass (`-DMK_MAXD=16`) and int8 decode attention
   (`-DMK_ATT_I8=1`), alone or together: [EXPERIMENTAL.md](EXPERIMENTAL.md).
 - **Architecture:** `make` asks `nvidia-smi` for the first GPU's compute capability (sm_86 if it is missing); override

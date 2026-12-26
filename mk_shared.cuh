@@ -91,6 +91,10 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_DEV
 #define MK_DEV 0
 #endif
+// MK_DEV_BITS=1 (make dev-bits): that build as relocatable device code, for bits only: its calls spill, so its times say nothing
+#ifndef MK_DEV_BITS
+#define MK_DEV_BITS 0
+#endif
 // MK_SOLO_TU=1 (set by qwen38_solo.cu alone): this device module is the second one, the decode kernel for launches of one
 // sequence. Its buffers sit at fixed constant addresses; qwen38_mk.cu's kernel finds them through its launch's view index
 #ifndef MK_SOLO_TU

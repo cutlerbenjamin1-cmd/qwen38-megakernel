@@ -511,7 +511,7 @@ cudaError_t MKEngine::Impl::one_cW_async(const void * src, size_t n, size_t off)
     return mkl::set_cW_async(src, n, off, cudaMemcpyHostToDevice, 0);
 }
 
-cudaError_t MKEngine::Impl::one_cW_get(void * dst, size_t n, size_t off) {
+cudaError_t MKEngine::Impl::one_cW_get(void * dst, size_t n, size_t off) const {
 #if MK_SOLO_MOD
     if (solo) return mks::get_cW(dst, n, off);
 #endif

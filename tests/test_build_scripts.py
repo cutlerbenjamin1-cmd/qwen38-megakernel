@@ -89,6 +89,13 @@ class MakefileFlags(unittest.TestCase):
                 self.assertRegex(out, r"nvcc .* -DMK_DEV=1 .*" + re.escape(src))
             self.assertEqual("-DMK_SPEC_LOG=1 -DMK_DEV=1" in out, len(args) > 1 and args[0] == "dev", args)
             self.assertRegex(out, r'MK_BUILD_FLAGS[^\n]*\n[^\n]*\n\s*"[^"]*-DMK_DEV=1"')  # (what the package scripts read)
+            self.assertNotIn("-rdc=true", out)
+
+    def test_the_bits_build_is_relocatable_and_says_so(self):
+        out = self.make_all("dev-bits", targets=())
+        self.assertRegex(out, r"nvcc .* -DMK_DEV=1 -DMK_DEV_BITS=1 .*-rdc=true .*-c qwen38_mk\.cu")
+        self.assertRegex(out, r"nvcc .* -DMK_DEV=1 -DMK_DEV_BITS=1 .*-c engine\.cu")
+        self.assertNotIn("qwen38_solo", out)
 
     def make_all(self, *args, targets=("qwen38_mk", "libqwen38mk.so")):
         r = subprocess.run([MAKE, "-n", "-B", "ARCH=sm_86", *args, *targets], cwd=ROOT, env=clean_env(), capture_output=True,
