@@ -184,9 +184,14 @@ extern char ** environ; // (state files: the MK_* settings in the key)
         case cudaErrorContextIsDestroyed:
             sticky = true;
             break;
-        default: // anything else is sticky if it survives clearing the last error
+        default: // anything else is sticky if a new call after clearing it fails too, twice (the first may report a failed launch)
+            for (int i = 0; i < 2; i++) {
+                cudaGetLastError();
+                const cudaError_t q = cudaStreamQuery(0);
+                sticky = q != cudaSuccess && q != cudaErrorNotReady;
+                if (!sticky) break;
+            }
             cudaGetLastError();
-            sticky = cudaGetLastError() != cudaSuccess;
     }
     if (sticky) {
         fprintf(stderr, "[mk] the CUDA error is sticky (the CUDA context is unusable): exiting with code 4\n");
