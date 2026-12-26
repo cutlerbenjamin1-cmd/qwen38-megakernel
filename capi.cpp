@@ -357,6 +357,12 @@ std::vector<int> vec(const int * p, int n) {
     return n > 0 ? std::vector<int>(p, p + n) : std::vector<int>();
 }
 
+// a caller's array for the n values a call gives back (n <= 0: none): a null one is refused before the call does anything,
+// as what the engine did would be lost
+void need(const void * p, int n, const char * what) {
+    if (n > 0 && !p) throw std::runtime_error(std::string("a null array for ") + what);
+}
+
 // a slot step's buffer of n tokens per slot, for the engine's check before anything runs
 struct SlotsPer {
     explicit SlotsPer(int n) { mkslots::per() = n; }
@@ -394,6 +400,7 @@ void * mk_new_mtp(const char * model, int ctx, int n_draft, const char * draft_v
     Handle * h = nullptr;
     VocabLog vlog; // (outside the try: a load that throws shows what it logged too)
     try {
+        if (!model) throw std::runtime_error("mk_new: a null model path");
         h = new Handle;
         {
             struct Restore {
@@ -520,6 +527,8 @@ static void slots_out(const std::vector<std::vector<int>> & em, int n, int * out
 }
 int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int * counts) {
     try {
+        need(out, n, "the slots' tokens");
+        need(counts, n, "the slots' counts");
         const SlotsPer limit(per);
         slots_out(gpu_engine(hp)->slots_step(vec(slots, n)), n, out, per, counts);
         return 0;
@@ -535,6 +544,8 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
 int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int n, int * out, int per, int * counts, int * remain) {
     int rem = -1, r = 0;
     try {
+        need(out, n, "the slots' tokens");
+        need(counts, n, "the slots' counts");
         const SlotsPer limit(per);
         slots_out(gpu_engine(hp)->slots_step_mixed(pslot, budget, vec(slots, n), rem), n, out, per, counts);
     } catch (...) {
@@ -546,10 +557,11 @@ int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int
     return r;
 }
 
-// the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (0, or -1 for no such slot; long: 32 bits
-// on Windows)
+// the slot's decode cycles, drafted and accepted tokens since mk_slots_open2 (0, or -1 for no such slot or a null counter;
+// long: 32 bits on Windows)
 int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * accepted) {
     try {
+        for (const long * p : {cycles, drafted, accepted}) need(p, 1, "a slot's counter");
         const MKStats s = static_cast<Handle *>(hp)->eng->slot_stats(slot); // (host counters: no GPU work)
         *cycles = (long) s.cycles;
         *drafted = (long) s.drafted;
@@ -611,7 +623,11 @@ int mk_chat_template(void * hp, char * buf, int cap) {
 // text -> token ids (special tokens such as <|im_start|> parsed); returns the count (negative: -needed; INT_MIN: error)
 int mk_tokenize(void * hp, const char * text, int len, int * out, int cap) {
     auto * h = static_cast<Handle *>(hp);
-    return vocab_call([&] { return llama_tokenize(h->vocab, text, len, out, cap, false, true); });
+    return vocab_call([&] {
+        need(text, len, "the text");
+        need(out, cap, "the tokens");
+        return llama_tokenize(h->vocab, text, len, out, cap, false, true);
+    });
 }
 
 // mk_tokenize with llama_tokenize's flags: add_special: the vocabulary's BOS / EOS where it adds them; parse_special: the
@@ -619,7 +635,11 @@ int mk_tokenize(void * hp, const char * text, int len, int * out, int cap) {
 // such as <think> are matched either way, as in llama.cpp and Hugging Face tokenizers)
 int mk_tokenize2(void * hp, const char * text, int len, int * out, int cap, int add_special, int parse_special) {
     auto * h = static_cast<Handle *>(hp);
-    return vocab_call([&] { return llama_tokenize(h->vocab, text, len, out, cap, add_special != 0, parse_special != 0); });
+    return vocab_call([&] {
+        need(text, len, "the text");
+        need(out, cap, "the tokens");
+        return llama_tokenize(h->vocab, text, len, out, cap, add_special != 0, parse_special != 0);
+    });
 }
 
 // a token's llama_token_attr bits (LLAMA_TOKEN_ATTR_CONTROL 8, _USER_DEFINED 16, _UNKNOWN 1, ...; the control and unknown
@@ -635,7 +655,10 @@ int mk_token_attr(void * hp, int tok) {
 // token -> its bytes (special tokens rendered as text); returns the byte count (INT_MIN: an id outside the vocabulary)
 int mk_piece(void * hp, int tok, char * buf, int cap) {
     auto * h = static_cast<Handle *>(hp);
-    return vocab_call([&] { return llama_token_to_piece(h->vocab, tok, buf, cap, 0, true); });
+    return vocab_call([&] {
+        need(buf, cap, "the token's bytes");
+        return llama_token_to_piece(h->vocab, tok, buf, cap, 0, true);
+    });
 }
 
 int mk_is_eog(void * hp, int tok) {
@@ -738,6 +761,7 @@ void mk_prefill_progress(void * hp, int * done, int * total) {
 // one decode cycle; writes 1..n_draft+1 tokens; returns the count (negative on error; a smaller cap: before the step runs)
 int mk_step(void * hp, int * out, int cap) {
     return guarded(hp, [&](MKEngine * e) {
+        need(out, 1, "the step's tokens");
         if (cap < e->n_draft() + 1)
             throw std::runtime_error("mk_step: the buffer holds " + std::to_string(cap) + " tokens, a step writes up to n_draft + 1 = " +
                                      std::to_string(e->n_draft() + 1));
@@ -961,13 +985,13 @@ double mk_keep_warm(void * hp, int on) {
     });
 }
 
-// (long: 32 bits on Windows; mk_stats2 has the 64-bit counts)
+// (each may be null: not wanted; long: 32 bits on Windows; mk_stats2 has the 64-bit counts)
 void mk_stats(void * hp, long * cycles, long * drafted, long * accepted) {
     caught(0, [&] {
         const auto & s = static_cast<Handle *>(hp)->eng->stats;
-        *cycles = (long) s.cycles;
-        *drafted = (long) s.drafted;
-        *accepted = (long) s.accepted;
+        if (cycles) *cycles = (long) s.cycles;
+        if (drafted) *drafted = (long) s.drafted;
+        if (accepted) *accepted = (long) s.accepted;
         return 0;
     });
 }

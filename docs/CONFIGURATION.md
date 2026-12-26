@@ -78,7 +78,7 @@ on when the vision projector is found. These are the settings worth knowing:
 | Several agents at once | `MK_AGENTS` (with context `0`) | `--agents N` | off | serve up to 4 requests at once, each in a slot of its own context ([SERVER.md](SERVER.md#several-agents-at-once---agents)) |
 | Prefill chunk | `MK_PF_CAP` | (engine) | the engine's [pick](#prefill) by the memory left beside the cache: 2048 when a GiB stays free, else 1024, 768 or 512; a window cache (`MK_KV_WIN`) above 96k 1280 when it fits (1920 on a GPU of 100 SMs or more), else 1024, 640 or 512. Without exact reuse the launchers set 1024 above 96k | 1024 frees ~0.26 GB of VRAM (with exact reuse) |
 | Thinking off by default | `MK_CHAT_TEMPLATE_KWARGS` | `--chat-template-kwargs` | thinking on | `{"enable_thinking": false}` |
-| Python | `MK_PYTHON` | - | `python3` (Windows: `python.exe` on PATH, never the current folder's) | a virtual environment with jinja2 |
+| Python | `MK_PYTHON` | - | the `.venv` beside `scripts/`, else `python3` (Windows: `python.exe` on PATH, never the current folder's) | a virtual environment elsewhere |
 
 Running `server/mk_server.py` directly instead of a launcher: its own defaults are more conservative (port 18080,
 context 32768, 4 drafts, `--kv auto`, exact reuse off, no images unless `--mmproj`). More than 4 drafts needs the q8_0
@@ -102,9 +102,8 @@ MK_WATCHDOG_SPIN=0 scripts/serve.sh                             # no CPU core he
 Windows (`cmd`; `set` keeps the value for the rest of the window):
 
 ```bat
-REM the model and a Python with jinja2, then the defaults
+REM the model, then the defaults
 set MK_MODEL=D:\models\Qwen3.8-27B-UD-Q4_K_XL.gguf
-set MK_PYTHON=%CD%\.venv\Scripts\python.exe
 scripts\serve.bat
 
 REM the model's full context: above 176k serve.bat uses preset F unless MK_KV is set
@@ -229,7 +228,9 @@ engine library and the model file exist, print one line with the settings, and s
 ```
 
 with the environment passed on unchanged. The defaults are port 8080 and 120,000 tokens of context; the KV cache is
-always q8_0 (`--kv q8`), with or without a low-bit preset on top.
+always q8_0 (`--kv q8`), with or without a low-bit preset on top. After an error `serve.bat` keeps a window that a
+double-click opened until a key is pressed, 10 minutes at most; started any other way it ends at once with the exit
+code.
 
 These variables are read by the launchers themselves and turned into options:
 
@@ -245,7 +246,7 @@ These variables are read by the launchers themselves and turned into options:
 | `MK_VIDEO_MAX_TOKENS` | the image limit | `--video-max-tokens`, with images on |
 | `MK_CHAT_TEMPLATE_FILE` | the GGUF's template | `--chat-template-file` |
 | `MK_TEMP`, `MK_TOP_P`, `MK_TOP_K`, `MK_MIN_P` | the server's: 1.0, 0.95, 20, 0 | `--temp`, `--top-p`, `--top-k`, `--min-p`: the sampling of a request that sends none of its own (values a request sends win) |
-| `MK_PYTHON` | `python3`; Windows `python` | the Python that runs the server (needs jinja2). `serve.bat` looks a name without a folder up on PATH only (cmd would run a `python.exe` / `python.bat` in the current folder first) |
+| `MK_PYTHON` | `.venv/bin/python` (Windows `.venv\Scripts\python.exe`) in the folder above `scripts/` when it exists, else `python3` (Windows `python`) | the Python that runs the server (needs jinja2). `serve.bat` looks a name without a folder up on PATH only (cmd would run a `python.exe` / `python.bat` in the current folder first) |
 | `MK_KV`, `MK_KV_WIN` | unset (q8_0): the launchers set preset F (`K*=5r,V*=5`, window `2048`) above 176,000 | read by the engine ([KV cache presets](#kv-cache-presets)) |
 | `MK_PF_CAP` | unset: the engine picks the chunk. With `MK_EXACT_REUSE=0`, where a prompt's rows depend on it, the launchers set `1024` when the context is above 96,000 (`serve.bat` `512` above 240,000 when `MK_KV` was set by you) | read by the engine ([Prefill](#prefill)) |
 | `MK_DRAFT_Q4` | unset (the engine's default, on): `serve.bat` sets `0` above 240,000 when `MK_KV` was set by you | read by the engine ([Speculation](#speculation-drafts)) |
@@ -254,7 +255,7 @@ Everything else is read from the environment by the server or the engine, so it 
 launcher: `MK_KV`, `MK_KV_WIN`, `MK_KEEP_WARM_S`, `MK_DRAFT_Q4`, `MK_MTP`, `MK_NO_MTP`, `MK_SIDE_MAX`, `MK_PARK_MIB`,
 `MK_ALLOW_HOSTS`, `MK_CORS_ORIGINS`, `MK_API_KEY`, `MK_CHAT_TEMPLATE_KWARGS`, `MK_CONTENT_SPECIALS`,
 `MK_REASONING_FORMAT`, `MK_TIMEOUT_S`, `MK_REQUEST_TIMEOUT_S`, `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`,
-`MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_VIDEO_CODECS`,
+`MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_IMAGE_MAX_PIXELS`, `MK_IMAGE_ALPHA`, `MK_IMAGE_WEBP`, `MK_MAX_VIDEO_FRAMES`, `MK_FFMPEG`, `MK_VIDEO_CODECS`,
 `MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`, `MK_LOOKUP`, `MK_PF_MIX`, `MK_PF_CHUNK`, `MK_PF_SOLO`,
 `MK_CK_EVERY`, `MK_VERBOSE`, `MK_PLAIN`, `MK_CONSOLE_LOG` (most of them also described at the top of
 `scripts/serve.sh`) and every engine variable below.
@@ -319,10 +320,10 @@ limits in [SERVER.md](SERVER.md#limits).
 | `--video-cache` | - | `2` | videos kept decoded / encoded for the next requests of a conversation | - |
 | `--video-cache-mb MB` | `MK_VIDEO_CACHE_MB` | `5120`: one clip as long as the model's whole context (262,144 tokens of 20 KB) | most host memory in MB the cached videos hold between requests, counted as for images (a frame pair before its encode: 6 KB a token): past it, as past `--video-cache`, the least recently used clips are freed; the clips of running requests count but stay. `0`: no limit but `--video-cache` (two clips of up to a context each) | - |
 | `--video-codecs LIST` | `MK_VIDEO_CODECS` | `h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora` (AV1 by libdav1d or libaom-av1: ffmpeg's own `av1` decodes only with a hardware accelerator) | the ffmpeg decoders a client's video may use (ffmpeg's `-codec_whitelist`; decoder names as `ffmpeg -decoders` lists them, comma-separated): a clip that needs another gets a 400 naming its decoder. The list replaces the default one, so to add a decoder copy the default list and append it. Each decoder is code that parses untrusted files in the ffmpeg process: add only what your clients send ([SERVER.md](SERVER.md#video-decoders)) | - |
-| `--ffmpeg` | `MK_FFMPEG` | `ffmpeg` (Windows: `ffmpeg.exe`, not `.bat` / `.cmd`) in a PATH folder, absolute entries only (never the current folder), else the imageio-ffmpeg package's | the ffmpeg executable (or its folder) for video input; without one, video requests get a 400 | - |
+| `--ffmpeg` | `MK_FFMPEG` | `ffmpeg` (Windows: `ffmpeg.exe`, not `.bat` / `.cmd`) in a PATH folder, absolute entries only (never the current folder), else the imageio-ffmpeg package's | the ffmpeg executable (or its folder) for video input and WebP pictures; without one, both get a 400 | - |
 | `-v`, `--verbose` | `MK_VERBOSE` | off | the console's details too: the engine's load steps and libllama's vocabulary log, the host cache's parks, restores, evictions and side-request ends; without it the console has a startup summary, each request's three lines, warnings and errors ([SERVER.md](SERVER.md#the-console)) | - |
 | `--plain` | `MK_PLAIN` | off | on a terminal too, the console as log lines with a status line, not the [full-screen view](SERVER.md#the-full-screen-view); a file or a pipe always gets the log lines. Set it where a terminal is attached but nobody watches it (`docker run -t`, a compose service with `tty: true`: `docker logs` would hold screen frames) | - |
-| - | `MK_CONSOLE_LOG` | a new file in the temporary directory | the file the full-screen view keeps the console's log in while it is up (removed when it closes; a file already there is emptied and used). A symbolic link (on Windows any reparse point) at that path is not followed: the view is then off, the console shows the log lines and one of them says why. `scripts/serve.bat` sets it, to show the log after a run that ended without closing the screen | - |
+| - | `MK_CONSOLE_LOG` | a new file in the temporary directory | the file the full-screen view keeps the console's log in while it is up (removed when it closes; a file already there is emptied and used). A symbolic link (on Windows any reparse point) at that path is not followed: the view is then off, the console shows the log lines and one of them says why. `scripts/serve.bat` sets it, to show the log after a run that ended without closing the screen; it then deletes the file unless you named it | - |
 
 "Same with exact reuse": with `--exact-reuse` these options decide only how much is re-read, never the output;
 without it, a reused prompt appends to the rows the previous reply decoded, which is not bit-identical to a fresh
@@ -347,10 +348,13 @@ Read by the server only (there is no option for them):
 | `MK_PF_MIX` | `256` | `--agents`: rows of a waiting prompt fed right before each decode cycle of the decoding slots (`mk_slot_prefill`, then `mk_slots_step`: separate launches), so they keep decoding while a long prompt is read; `0`: `MK_PF_CHUNK` tokens between the cycles. With `MK_EXACT` (the `--agents` default) a chunk before the prompt's last ends on the 32-token scan grid (up to 31 tokens off this budget), a last chunk of 32 tokens or fewer joins the one before (so the prompt keeps its checkpoint), and the chunking changes no reply |
 | `MK_PF_CHUNK` | `512` | `--agents` with `MK_PF_MIX=0`: prompt tokens fed between two decode cycles (`0`: the whole prompt, the other slots wait); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX` |
 | `MK_PF_SOLO` | `0` | `--agents`: prompt tokens fed per call while no slot decodes (`0`: the whole prompt); with `MK_EXACT`, on the 32-token grid as `MK_PF_MIX`. With `-v` the server names it at start (`[mk] slot prefill chunk: 100 tokens (MK_PF_SOLO 100)`) |
+| `MK_IMAGE_ALPHA` | `white` | the transparent areas of a PNG, GIF or WebP: `white` (black behind a picture whose visible part is nearly white), or `drop`: the colour the file has under them, mostly black, as llama-server shows them. Read by the vision library. Pictures without transparent pixels are the same with both ([SERVER.md](SERVER.md#images)) |
+| `MK_IMAGE_WEBP` | `1` | `0`: WebP pictures are refused also where the server has an ffmpeg to decode them |
 | `MK_IMAGE_MAX_PIXELS` | `100000000` | largest image or video frame in pixels, checked from the file header before decoding; also read by the vision library. The server reads it only with `--mmproj`. An image's decode is held to its header's size by fixed limits (no setting: a JPEG's scans, a GIF's LZW strings, the decode's memory at 32 bytes a pixel), which no valid file reaches ([SERVER.md](SERVER.md#limits)) |
 
 `MK_MAX_BODY_MB`, `MK_MAX_INFLIGHT_MB`, `MK_MAX_CONNECTIONS`, `MK_MAX_IMAGES`, `MK_MAX_VIDEO_FRAMES` and (with
-`--mmproj`) `MK_IMAGE_MAX_PIXELS` must be positive integers, the three `MK_PF_*` (with `--agents`) integers >= 0: anything
+`--mmproj`) `MK_IMAGE_MAX_PIXELS` must be positive integers, `MK_IMAGE_WEBP` and the three `MK_PF_*` (with `--agents`)
+integers >= 0: anything
 else ends the server at startup with a message. `MK_SIDE_MAX`, `MK_PARK_MIB`, `MK_IMAGE_CACHE_MB`, `MK_VIDEO_CACHE_MB`, `MK_AGENTS`,
 `MK_CK_EVERY`, `MK_TIMEOUT_S` and `MK_REQUEST_TIMEOUT_S` accept `0` (off).
 The server sets `MK_EXACT=1` for the engine when `--exact-reuse` is given, and
@@ -367,7 +371,8 @@ on (even `0`). The measurement and test switches are in [their own section](#mea
 A numeric value is read strictly: an integer is an optional sign and decimal digits, a number (seconds, MiB) a decimal
 number that is finite, each with any blanks around it (a Windows `set X=60 ` keeps the trailing blank), and an empty
 value is the default. Anything else (`O60`, `2048x`, `1.5` for an integer, `inf`) stops the load, or the call that reads
-the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: expected an integer`.
+the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: expected an integer`. `MK_KV`,
+`MK_KV_WIN`, `MK_POLICY` and `MK_PF_CAP` are checked before the weights load, within a second or two of the start.
 
 ### KV cache
 
@@ -375,7 +380,7 @@ the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: e
 |---|---|---|---|---|
 | `MK_KV` | empty: q8_0 everywhere | per-layer K / V formats on top of the q8_0 cache ([presets, syntax](#kv-cache-presets)) | changes (lossy, KL-gated) | opt-in |
 | `MK_KV_WIN` | `0`: no window | with `MK_KV`: the most recent W positions of every low-bit side also kept as q8_0 in a ring (W up to 2^30, a bound of the ring arithmetic; without `MK_KV`, or when every side of it has 8 bits, the load says it is ignored) | changes (closer to q8_0) | opt-in |
-| `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 31: the window starts on a 32-position tile). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s | drafts only | slower |
+| `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 35: the window starts on a 32-position tile, for all of a pass's rows). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s | drafts only | slower |
 
 ### Exact reuse and checkpoints
 
@@ -396,7 +401,7 @@ the variable, with a message that names it and its value, e.g. `MK_PF_CAP=O60: e
 | `MK_MTP_Q4` | `1` | the MTP layer's matrices stored wider than Q4_K are re-quantized to Q4_K at load (-107 MiB), IQ4_NL too. Always on: `0` (as stored) and `ab` (both copies) are refused ([why](ENGINE.md#the-gguf)) | drafts only | served |
 | `MK_MTP` | unset | the MTP layer from another GGUF of the same model (as `--mtp`; the CLI's and server's options win) | drafts only | option |
 | `MK_NO_MTP` | unset | `1`: no MTP layer, plain decoding at depth 0 (as `--no-mtp`) | drafts only | option |
-| `MK_MTP_KVC` | `1` | the MTP catch-up rows before the last 5 compute K / V only; `0`: the full pass. +0.9% at 38k, +0.7% at 101.6k | same (identical drafts) | served |
+| `MK_MTP_KVC` | `1` | the MTP catch-up rows before the last 5 compute K / V only; `0`: the full pass (with `--agents` the batched passes keep `1`'s form). +0.9% at 38k, +0.7% at 101.6k | same (identical drafts) | served |
 
 ### MK_POLICY keys
 
@@ -412,7 +417,7 @@ keeps its distribution). The defaults are tuned on replayed decode logs.
 | `drop` | none (the deepest draft: `droplast`) | drop a draft whose running product falls below this (every draft) |
 | `stopK`, `dropK` | - | the same for draft K alone (K = 1-7; 1-15 in a deep-pass build), e.g. `drop4=0.4` |
 | `droplast` | `0.4` | drop the deepest draft below this |
-| `g7` | `1` | the gates for depths above 5: stop after drafts 2-4 below 0.25, drop draft 5 below 0.3, stop after drafts 5-6 below 0.3, never drop the deepest draft. Any explicit `stop` / `drop` key turns it off, unless `g7=1` follows it. +2.0% at 38k and +4.1% at 101.6k greedy, together with `MK_MTP_KVC` |
+| `g7` | `1` | the gates for depths above 5: stop after drafts 2-4 below 0.25, drop draft 5 below 0.3, stop after drafts 5-6 below 0.3, never drop the deepest draft. Any explicit `stop`, `drop`, `stopK`, `dropK` or `droplast` key turns it off, unless `g7=1` follows it. +2.0% at 38k and +4.1% at 101.6k greedy, together with `MK_MTP_KVC` |
 | `dstop` | `0.5` | [deep-pass build](EXPERIMENTAL.md#the-deep-pass) at depths above 7, with `g7`: stop after drafts 8 and later below this (after draft 7 below `stop`'s 0.4) |
 | `tier` | `3` | deep-pass build: a cycle verifies its drafts past the 7th (the 16-row pass) only when the sum of the running products of their MTP probabilities, the MTP's own estimate of how many of them will be accepted, is at least this; else up to 7 drafts. `0`: no such condition. With sampled drafts verified by sampling (`h1=1`), the sum uses only what is known before the 8th draft is drawn: the running product through the 8th draft's probability, then that probability again for each further draft up to the depth (choosing by the later drafts' own probabilities which drafts get verified would bias the output) |
 | `dctx` | off | from position N on, at most 4 drafts |
@@ -643,7 +648,7 @@ Model and engine (one per process; in `--batch` mode these stay the command line
 | `--kv f16\|q8\|auto` | `auto` | KV cache format; `auto`: q8_0 when fp16 does not fit, or when `MK_KV` is set |
 | `--draft-vocab FILE` | none: the full lm_head | the draft head's vocabulary (`draft_vocab_32k.bin`) |
 | `--mtp FILE`, `--no-mtp` | the model file's MTP layer | as the server's options (env `MK_MTP`, `MK_NO_MTP=1`) |
-| `--batch FILE` | - | one job per line (the job options below plus `-o <prefix>`: stdout to `<prefix>.out`, stderr to `<prefix>.err`), one model load, the engine reset between jobs: each job's output equals a separate run's; `#` lines are comments |
+| `--batch FILE` | - | one job per line (the job options below plus `-o <prefix>`: stdout to `<prefix>.out`, stderr to `<prefix>.err`), one model load, the engine reset between jobs: each job's output equals a separate run's; `#` lines are comments. A `\` outside quotes escapes the next character: write Windows paths with `/` or in quotes |
 
 Generation job (the command line's job, and the defaults of every `--batch` line):
 
@@ -675,8 +680,8 @@ Scoring and measurement:
 | `--score-path prefill\|decode\|mixed` | `prefill` | which kernels score: the batched prefill, the decode megakernel, or the unscored prefix through the prefill and the scored positions through decode |
 | `--kld-images FILE` | - | with `--kld`: the reference's image rows (`tools/vision_ref --images-out`) |
 | `--kld-specs SPECS` | - | `-DMK_KV_EMU=1` builds: score the reference once per `;`-separated `MK_KV_EMU_SPEC` value, one model load |
-| `--score FILE` | - | teacher-forced top-1 agreement of the prompt plus the token ids in FILE |
-| `--bench-phases` | off | per-phase timing of the decode megakernel (with `MK_GSB`: the grid-barrier benchmark) |
+| `--score FILE` | - | (not with `--kld`, which ends the run after its reports) teacher-forced top-1 agreement of the prompt plus the token ids in FILE |
+| `--bench-phases` | off | (not with `--kld`) per-phase timing of the decode megakernel (with `MK_GSB`: the grid-barrier benchmark) |
 
 Exit codes: 1 for an error the engine reports (bad arguments, a prompt over the context), 3 for a watchdog timeout,
 4 for a sticky CUDA error.
@@ -766,7 +771,7 @@ refused at load.
 | `MK_TEST_SLOTS_FAIL_AT=k` | `-DMK_TEST_SLOTS_FAIL=1` builds: `slots_open` fails once slot k (from 0) is built |
 | `MK_KV_EMU_SPEC` | `-DMK_KV_EMU=1` builds: the layers and formats to emulate, as `MK_KV` items `<K\|V\|*><slot>=<bits 2-8><modes>` (modes `r` Hadamard rotation, `s` random signs + rotation, `a` q4_0-style scale, `l` Lloyd-Max codebook with an rms scale, `n` one scale per 256-value row, `t` / `T` variants of `s`; `8` without modes = plain q8_0) plus `sink=N` (positions below N stay q8_0) and `win=N` (an emulated recent window) |
 | `MK_SPEC_LOG_FILE=path` | `-DMK_SPEC_LOG=1` builds: append one JSON line per decode cycle (its drafted and emitted token ids, so the file holds every reply as ids; created with the default file mode) |
-| `MK_ATT_I8=1` | `-DMK_ATT_I8=1` builds: int8 Q K^T in the decode attention of the all-q8_0 slots ([Engine -D flags](#engine--d-flags)); other builds print that it is ignored |
+| `MK_ATT_I8=1` (`2` is the same) | `-DMK_ATT_I8=1` builds: int8 Q K^T in the decode attention of the all-q8_0 slots ([Engine -D flags](#engine--d-flags)); other builds print that it is ignored |
 | `MK_L2_DN`, `MK_L2_ATTN`, `MK_L2_ATTN_CTX`, `MK_L2_TOP`, `MK_L2_CK`, `MK_L2_MTP`, `MK_L2_MTP_R`, `MK_L2_MTP_KEEP` | `-DMK_L2_TUNE=1` builds: the L2 prefetch budgets ([EXPERIMENTAL.md](EXPERIMENTAL.md#l2-prefetch-budgets)); other builds print that they are ignored |
 | `MK_KV_WIN_ALL=1` | with `MK_KV_WIN`: rings for the q8_0 sides too; their rows are the same q8_0 rows, so the output must stay byte-identical (a test of the ring paths) |
 | `MK_GSB=N` | CLI `--bench-phases`: the grid-barrier benchmark on N blocks instead, every form: `0` upstream's (the engine's), `1`-`3` flag-broadcast and relaxed-polling variants (measured slower: 0.61-0.94 us against 0.51-0.55 us per barrier) |

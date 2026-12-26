@@ -2,7 +2,7 @@
 // prefill (MKImage), computed entirely on the CPU (no GPU memory). Projector "qwen3vl_merger" (the Qwen3.5 / 3.6 /
 // 3.8 vision towers). Decoding (stb_image) and preprocessing (smart resize rounding half to even, Pillow's bicubic
 // straight to that size, normalisation) are libmtmd's (llama.cpp v1.0.0's llama-server's, as Hugging Face's processor),
-// bit for bit.
+// bit for bit, but for transparent pictures: theirs go on white, as Hugging Face's do.
 // Backends:
 //   cpu   vit_cpu.cpp: the tower in fp32 with AVX2 / FMA kernels (x86-64 with AVX2 + FMA: Zen 2+, Haswell+), weights
 //         widened from the mmproj's type (BF16 / F16 exactly). On a Ryzen 9 5900XT ~1.5x faster than libmtmd and
@@ -52,7 +52,8 @@ int mkv_n_threads(const mkv_ctx * ctx);
 int mkv_backend(const mkv_ctx * ctx);
 
 // Decodes (stb_image: PNG, JPEG, GIF (first frame) or BMP; other formats are refused) and preprocesses an image; NULL
-// on error. The grid is final here.
+// on error. The grid is final here. The transparent areas of a PNG or GIF become white, or black when what is visible is
+// itself nearly white; MK_IMAGE_ALPHA=drop (environment, read by mkv_new) gives them the colour the file has under them.
 // An image of more than MK_IMAGE_MAX_PIXELS pixels (environment, read by mkv_new; default 100,000,000) or with an
 // aspect ratio over 200 (as Hugging Face's Qwen-VL processor) is refused from its header, before decoding; one whose
 // decode would cost more than its header's size allows (decode_limits.h: a JPEG of more than 40 scans or

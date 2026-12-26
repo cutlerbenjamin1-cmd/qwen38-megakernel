@@ -129,7 +129,10 @@ def responses_tools(tools, notes):
                                "required": ["input"]}
             custom.add(name)
         else:
-            f["parameters"] = t.get("parameters") if isinstance(t.get("parameters"), dict) else {}
+            f["parameters"] = t.get("parameters") if t.get("parameters") is not None else {}
+            if not isinstance(f["parameters"], dict):  # (check_params' answer to a chat request's tool)
+                raise BadRequest(f"tools: {name[:80]}: parameters must be an object (a JSON Schema), not "
+                                 f"{str(f['parameters'])[:80]!r}")
         if space:
             ns[name] = space
         out.append({"type": "function", "function": f})

@@ -203,7 +203,7 @@ conversation (a regenerated or edited last turn resumes close by) and spreads th
 prompt that changes deep in a long conversation (a client that drops old images, or rewrites its history to compact
 it) resumes within about E / (slots - 3) tokens of the change, E the conversation's length: ~36k in a 180k-token
 conversation with 8 slots, ~20k with `MK_CK_SLOTS=12`. A new session resumes after the system prompt through pinning
-(below). A checkpoint holds 174 MiB with the q8_0 cache and 288 MiB with preset D (the server prints the size at
+(below). A checkpoint holds 174 MiB with the q8_0 cache and 288 MiB with preset D (with `-v` the server prints the size at
 startup with `-v`).
 
 ### New sessions: pinned prefix checkpoints
@@ -287,8 +287,9 @@ Park and restore against reading the conversation again (WSL2, q8_0 cache, memor
 | 120k tokens (4.99 GB) | 177 ms | 178 ms | 98.4 s |
 
 Preset D's window rings add a little (38k: 63 ms to park, 74-92 ms to restore). The copies run at ~26 GB/s, but the
-first park of a large conversation is slower, because page-locked memory is allocated at ~1 GB/s (5.7 s for the first
-120k-token park); after that the memory is reused.
+first park of a large conversation is slower, because its page-locked memory is allocated then; after that it is reused.
+Under WSL2, where this table was measured, that runs at ~1 GB/s (5.7 s for the first 120k-token park); native Windows
+allocates 3.4 GiB in 0.26 to 0.44 s.
 
 The table is the full copy. Switches back and forth copy less: a restore copies only the KV rows the conversations
 between wrote over the parked one (a short sub-agent's rows, say), and parking a conversation that was restored copies
@@ -808,7 +809,9 @@ Absent values default to Unsloth's thinking-mode preset for Qwen3.8: `temperatur
 `top_k` runs 1..32 (<= 0 means 32, the engine's maximum; above 32 is clamped with a one-time warning; `--top-k` above
 32 is refused at startup).
 `seed` (absent or negative: a random one per request), `presence_penalty` / `frequency_penalty` (-2..2, vLLM's
-semantics: over the tokens generated in this response). `repetition_penalty` is ignored, with a warning. Temperature 0
+semantics: over the tokens generated in this response). `repetition_penalty` and vLLM's fields for constrained output
+(`guided_json`, `guided_regex`, `guided_choice`, `guided_grammar`, `structured_outputs`) are ignored, with a warning in
+the console the first time; `response_format` and `json_schema`, OpenAI's and llama-server's, are refused. Temperature 0
 is greedy, and greedy replies are the same at any draft depth; sampled replies keep the distribution of sampling
 without drafts ([BENCHMARKS.md](BENCHMARKS.md) has the tests).
 
@@ -824,7 +827,7 @@ does: top_k, top_p, min_p and temperature in llama.cpp's default order (others i
 when one is set), e.g. the web UI's "edkypmxt". A body that is not a JSON object (or not in UTF-8: UTF-16 and UTF-32 are
 refused, as RFC 8259 asks), non-numeric sampling values and a missing `messages` array are 400s too, and so is a tool
 that is not an object whose function (wrapped or flat) is an object with a non-empty string `name` and `parameters`
-absent, null or an object (Anthropic: `input_schema`), checked before the prompt is rendered, and a `stream` that is
+absent, null or an object (Anthropic: `input_schema`; the Responses API's tools too), checked before the prompt is rendered, and a `stream` that is
 not `true`, `false` or `null`. A lone UTF-16 surrogate in
 a request body (a `\ud800`-`\udfff` escape without its pair, or its raw UTF-8 bytes: JS clients send them when they cut
 a string inside a pair) is replaced with U+FFFD, as a JS client's UTF-8 encoder would, and the request runs (a one-time
@@ -885,12 +888,22 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   #30736): the same token counts and pixels as its `llama-server --mmproj` and `--vision-backend mtmd`. (llama.cpp
   b10246 and older pad a bilinear resize, round half up, and merge two images of the same size with no text
   between them into one temporal pair; this server and Hugging Face keep them as two stills.) EXIF orientation is not
-  applied (as in llama.cpp; Hugging Face's loader applies it): rotate phone photos before sending them.
+  applied (as in llama.cpp; Hugging Face's loader applies it): rotate phone photos before sending them. One thing is not
+  llama-server's: transparent areas (next point).
   `--image-min-tokens` / `--image-max-tokens` set the limits (fewer tokens encode faster; without them an mmproj's own
   `clip.vision.image_min_pixels` / `image_max_pixels`, as llama.cpp reads them, else 8 / 4,096). The cpu backend keeps
   its working memory for the next image: about 1.07 GB of RAM after one of 4,096 tokens, less with a lower limit.
-- **Image formats:** PNG, JPEG, GIF (its first frame) and BMP. The other formats stb_image reads (TGA, PSD, HDR, PIC,
-  PNM) are refused with a 400: their loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149).
+- **Transparent areas** of a PNG, GIF or WebP become white, each pixel blended by its alpha, as Qwen's own
+  preprocessing, Hugging Face's and vLLM's have it; llama-server drops the alpha channel, which shows the colour under
+  it, mostly black: a dark diagram drawn on a clear background was black on black. When what is visible is itself nearly
+  white (a mean brightness over 215 of 255: a white icon), the background is black. Pictures without transparent pixels
+  keep their pixels. `MK_IMAGE_ALPHA=drop` gives llama-server's.
+- **Image formats:** PNG, JPEG, GIF (its first frame) and BMP, and WebP where the server has an ffmpeg (the one for
+  [video](#video); `MK_IMAGE_WEBP=0` turns it off). The file's bytes decide, not the type the client names. ffmpeg turns
+  a WebP into a PNG, with its WebP demuxer and decoder only and no file or network access; a picture over the limits, cut
+  off or animated is refused from its header, before ffmpeg starts, and without an ffmpeg every WebP is, with a 400 that
+  says to send PNG or JPEG. The other formats stb_image reads (TGA, PSD, HDR, PIC, PNM) are refused with a 400: their
+  loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149). So are HEIC and AVIF.
 - **Decoding:** a file whose decode would cost more time or memory than its header's size allows is refused (400): a
   JPEG of more than 40 scans or whose scans code the same data twice, a GIF whose first frame's data expands past its
   pixels, a decode that needs more memory than an image of its size ([Limits](#limits)). So is a progressive JPEG that is
@@ -944,7 +957,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 - **Frames:** ffmpeg decodes the clip (written to a temporary file, `mkvideo*` in the system's temporary folder, read
   with the file protocol only, and removed after the decode; a server killed during one leaves it there) through its `fps`
   filter at `--video-fps` [2, Qwen3-VL's: Hugging Face's video processor samples 2 fps, as llama.cpp does for this
-  projector] into RGB24 (`-vf fps=2.000000 -pix_fmt rgb24`), read as a PPM stream so that no ffprobe is needed: frame k
+  projector] into RGB24 (`-vf fps=2.000000 -pix_fmt rgb24`), on 4 decoder threads, read as a PPM stream so that no
+  ffprobe is needed: frame k
   is the one at k / fps seconds. Each frame is resized like an image (the pixels libmtmd gives a frame of that size);
   `--video-max-tokens` caps a frame pair's tokens (default: the image limit). A decode that takes over 300 s, or a clip
   ffmpeg cannot read, is a 400. (Hugging Face and llama.cpp v1.0.0 pick and size the frames otherwise: 2 fps evenly
@@ -1373,7 +1387,7 @@ reading the code:
 | decode counters, `/props` `pinned_host_mib` | `mk_stats2` (a library before it: `mk_stats`, no pinned total) | `MKEngine::stats`, `host_pin.h` |
 | the C API's version | `mk_api_version` (another version: the server refuses the library at startup) | - |
 | special-token text as text | `mk_tokenize2`, `mk_token_attr` | - |
-| the reuse probe | `mk_state_digest`, `mk_draft_vocab` | `MKEngine::state_digest`, `MKEngine::draft_vocab` |
+| the reuse probes of the GPU checks (the server does not call them) | `mk_state_digest`, `mk_draft_vocab` | `MKEngine::state_digest`, `MKEngine::draft_vocab` |
 
 A library built before one of these existed lacks the export: the server then turns that feature off with a startup
 line that says to rebuild (with `--mmproj`, a library without `mk_prefill_img` stops it from starting). A library of
@@ -1383,7 +1397,8 @@ another C API version (`mk_api_version`) stops the server before the model loads
 
 - `scripts\serve.bat` takes the same settings as `scripts/serve.sh` (`set MK_KV=K*=6,V*=5` and `set MK_KV_WIN=2048` for
   preset D, `MK_HOST=0.0.0.0` with an `MK_API_KEY` for the LAN, `MK_MMPROJ=off` for no images); images are on when `mmproj-BF16.gguf` sits
-  next to the model or `MK_MMPROJ` names it. Set `MK_PYTHON` to a Python with the server's requirements.
+  next to the model or `MK_MMPROJ` names it. It runs on the `.venv` beside `scripts\`; `MK_PYTHON` names another Python
+  with the server's requirements.
 - The Windows build gives the same replies as the Linux build, bit for bit: text, thinking, images and follow-up turns.
   v2026.12.14 passed every exactness check natively with results identical to the Linux build's; earlier releases were
   checked in part ([BENCHMARKS.md](BENCHMARKS.md#windows-and-linux)).

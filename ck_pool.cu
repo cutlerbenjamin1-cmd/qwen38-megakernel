@@ -17,6 +17,7 @@ void MKEngine::Impl::ck_alloc() {
     int nslots = 8;
     if (const auto e = mkenv::opt_int("MK_CK_SLOTS")) nslots = std::max(1, std::min(64, *e));
     const size_t nf = CK_NS + CK_NC + CK_NH;
+    ck.reserve(nslots); // (so that a slot's block is in `ck`, which ck_free frees, before the next call that can throw)
     for (int i = 0; i < (ck_dev ? 1 : nslots); i++) {
         CkSlot s;
         if (!ck_dev && i == 0 && ck_first) {
@@ -37,10 +38,11 @@ void MKEngine::Impl::ck_alloc() {
         s.dstate = static_cast<float *>(s.mem);
         s.conv = s.dstate + CK_NS;
         s.hhist = s.conv + CK_NC;
-        if (ck_dev) s.hdev = s.hhist;
-        else CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&s.hdev), s.hhist, 0));
-        CK(cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming));
         ck.push_back(s);
+        CkSlot & k = ck.back();
+        if (ck_dev) k.hdev = k.hhist;
+        else CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&k.hdev), k.hhist, 0));
+        CK(cudaEventCreateWithFlags(&k.ev, cudaEventDisableTiming));
     }
     pin_max = std::min(2, (int) ck.size() / 4);
     CK(cudaStreamCreateWithFlags(&ck_st, cudaStreamNonBlocking));

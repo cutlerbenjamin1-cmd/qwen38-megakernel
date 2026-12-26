@@ -5,7 +5,8 @@ How the engine works inside. Measurements are in [BENCHMARKS.md](BENCHMARKS.md),
 
 A specialised CUDA inference engine for Qwen3.8-27B `Q4_K_M` and unsloth's `UD-Q4_K_XL` (llama.cpp arch `qwen35`:
 48 Gated-DeltaNet + 16 gated-attention layers, one MTP block). It is tuned and tested on an RTX 3090 (sm_86, 82 SMs);
-`make` builds for the installed GPU's architecture, so other 24 GB GPUs (sm_89, sm_120) build too; they are untested.
+`make` builds for the installed GPU's architecture, so other 24 GB GPUs (sm_89, sm_120) build too. An RTX 4090 runs the sm_86
+build ([BUILDING.md](BUILDING.md#prebuilt-packages)); sm_120 is untested.
 
 ## Model files
 
@@ -14,7 +15,7 @@ Which model file runs on it (details in [The GGUF](#the-gguf)):
 | Model file | Runs on the engine |
 |---|---|
 | unsloth's Qwen3.8-27B `UD-Q4_K_XL` | yes (tuned on it) |
-| unsloth's Qwen3.8-27B `Q4_K_M` | yes |
+| unsloth's Qwen3.8-27B `UD-Q4_K_M`, and the older plain `Q4_K_M` | yes ([which file for what](BUILDING.md#model-files)) |
 | another Qwen3.8-27B `Q4_K_M` | when every tensor has a type listed under [The GGUF](#the-gguf); untested |
 | fine-tunes of Qwen3.8-27B (other quantizers) | when every tensor has a type listed under [The GGUF](#the-gguf); four checked |
 | a file without the MTP layer | yes, without drafting (depth 0), or with `--mtp` and a separate MTP file of the same model |
@@ -512,8 +513,8 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
 ## Limitations
 
 - Specialised to this model's shapes (27B) and the weight types under [The GGUF](#the-gguf) (tested: unsloth's Q4_K_M
-  and UD-Q4_K_XL); the loader rejects any other model or type. Tuned and tested on sm_86 (RTX 3090); sm_89 and sm_120
-  GPUs with 24 GB or more build but are untested. `make` builds for one architecture, the installed GPU's (`make
+  and UD-Q4_K_XL); the loader rejects any other model or type. Tuned and tested on sm_86 (RTX 3090), a build an RTX 4090
+  runs too; builds for sm_89 and sm_120 are untested. `make` builds for one architecture, the installed GPU's (`make
   ARCH=sm_89` to override).
 - More than 4 drafts needs the q8 KV cache (`--kv q8`; low-bit `MK_KV` presets are fine).
 - The decode kernel runs one block per SM and needs at least 80 SMs for more than 4 drafts (50 for up to 4): the

@@ -12,7 +12,7 @@
 #   MK_VIDEO_FPS        video input (input_video parts, with the mmproj; needs ffmpeg: on PATH, MK_FFMPEG, or
 #                       pip install imageio-ffmpeg): frames sampled per second (default 2, Qwen3-VL's)
 #   MK_VIDEO_MAX_TOKENS tokens per video frame pair (default: the image limit); fewer fit longer clips
-#   MK_FFMPEG           the ffmpeg executable (or its directory) for video input
+#   MK_FFMPEG           the ffmpeg executable (or its directory) for video input and WebP pictures
 #   MK_HOST             listen address (default 127.0.0.1; 0.0.0.0 for other machines on the LAN: set MK_API_KEY too)
 #   MK_ALLOW_HOSTS      host names clients use besides localhost, IP addresses and MK_HOST (comma-separated; * = any):
 #                       requests for other names get a 403 (DNS rebinding)
@@ -66,14 +66,19 @@
 #                       request bodies in memory at once (default 256 MB), open connections (256): past them a 503
 #   MK_TIMEOUT_S        seconds a connection may make no progress before it closes (default 600, 0 = never)
 #   MK_REQUEST_TIMEOUT_S seconds a request may take to arrive before its connection closes (default 300, 0 = no limit)
-#   MK_PYTHON           Python with jinja2 (default python3)
+#   MK_PYTHON           Python with jinja2 (default: .venv/bin/python in the folder above scripts/ if it exists, else
+#                       python3)
 #   MK_VERBOSE=1        the console's details too: the engine's load steps, the host cache's parks and evictions (-v)
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${1:-8080}"
 CTX="${2:-120000}"
 MODEL="${MK_MODEL:-$HOME/models/Qwen3.8-27B-UD-Q4_K_XL.gguf}"
-PY="${MK_PYTHON:-python3}"
+PY="${MK_PYTHON:-}"
+if [ -z "$PY" ]; then
+    PY=python3
+    [ ! -x "$HERE/.venv/bin/python" ] || PY="$HERE/.venv/bin/python"
+fi
 case "$PORT$CTX${MK_DRAFT:-7}" in
     *[!0-9]*) echo "the port, the context and MK_DRAFT must be whole numbers: \"$PORT\" \"$CTX\" \"${MK_DRAFT:-7}\"" >&2; exit 2 ;;
 esac

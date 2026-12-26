@@ -470,11 +470,11 @@ void MKEngine::Impl::emb_reserve() {
         emb_host = nullptr;
         throw std::runtime_error("no page-locked host memory for the image rows (" + std::to_string((floats * sizeof(float)) >> 20) + " MiB)");
     }
-    emb_cap = floats;
     float * dev = nullptr;
     CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev), emb_host, 0));
     hp.emb = dev;
     CK(mkl::set_cP(&hp, sizeof(PBufs)));
+    emb_cap = floats; // (last: after a call above failed, the next image prompt allocates again)
 }
 
 void MKEngine::Impl::launch(int mode, int T, int last, int score, bool mtp_only) {
@@ -825,8 +825,10 @@ void MKEngine::Impl::bench() {
 
 void MKEngine::Impl::logits_alloc() {
     if (hb.logits) return;
-    hb.logits = dalloc<float>((size_t) MAXT * VOCAB);
-    CK(mkl::set_cBs(&hb.logits, sizeof(hb.logits), live_view * sizeof(Bufs) + offsetof(Bufs, logits)));
+    // (hb.logits only after the kernels' copy, as set_penalty's counts: a failed copy leaves both unset)
+    decltype(hb.logits) lg = dalloc<float>((size_t) MAXT * VOCAB);
+    CK(mkl::set_cBs(&lg, sizeof(lg), live_view * sizeof(Bufs) + offsetof(Bufs, logits)));
+    hb.logits = lg;
     mem_mark("scoring logits");
 }
 
@@ -963,8 +965,15 @@ MKEngine::MKEngine(const std::string & path, int ctx, int n_draft, const std::st
     if (ctx < 1) throw std::runtime_error("context of " + std::to_string(ctx) + " positions (-c): expected at least 1");
     if (mkl::abi_sig() != mk_abi_sig())
         throw std::runtime_error("engine build: the device object (qwen38_mk.cu) was compiled with other settings than the host files: rebuild both");
+    const char * pol = getenv("MK_POLICY");
+    int dq4 = -1;
+    try { // (a typing error is refused here, before the weights load)
+        if (pol) Impl::policy_parse(pol, dq4);
+    } catch (const std::runtime_error & e) {
+        throw std::runtime_error(std::string("MK_POLICY: ") + e.what());
+    }
     p_ = new Impl(path, ctx, n_draft, draft_vocab, kv_mode, mtp);
-    struct DeleteOnThrow { // (~MKEngine does not run for a constructor that throws: a bad MK_POLICY, a CUDA error)
+    struct DeleteOnThrow { // (~MKEngine does not run for a constructor that throws: a CUDA error, a bad MK_COPY_ORACLE)
         Impl *& p;
         int n0;
         ~DeleteOnThrow() {
@@ -984,7 +993,7 @@ MKEngine::MKEngine(const std::string & path, int ctx, int n_draft, const std::st
     // attn_core_w48m for the low-bit MK_KV sides)
     if (n_draft > 4 && !p_->hb.kvq8) throw std::runtime_error("n_draft > 4 needs the q8 KV cache (--kv q8)");
     reset();
-    if (const char * pol = getenv("MK_POLICY")) set_policy(pol);
+    if (pol) set_policy(pol);
     if (const char * f = getenv("MK_COPY_ORACLE"); f && *f) p_->cp_orc = copy_oracle_load(f, VOCAB);
 #if MK_SPEC_LOG
     if (const char * f = getenv("MK_SPEC_LOG_FILE")) p_->slog = fopen(f, "a");
@@ -1021,18 +1030,24 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // sampling); dq4=0|1 (MK_DRAFT_Q4=1 only: the draft head reads lm_head / its Q4_K copy; kept until changed);
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
-// g7=0|1 (the depth > 5 gates, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
+// g7=0|1 (the depth > 5 gates, Impl::Policy); dstop=F, tier=F (the deep chain's, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
-    Impl::Policy pol;
+    int dq4 = -1; // (applied once every item is read)
+    const Impl::Policy pol = Impl::policy_parse(spec, dq4);
+    if (dq4 >= 0) p_->set_draft_q4(dq4);
+    p_->pol = pol;
+}
+
+auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy {
+    Policy pol;
     float dk[MAXD - 1], sk[MAXD - 1]; // per-draft overrides
     for (int j = 0; j < MAXD - 1; j++) dk[j] = sk[j] = -1.f;
     const auto gate = [](const std::string & k, const std::string & v) {
         return pol_num(k, v, 0.f, std::numeric_limits<float>::max(), "a number >= 0");
     };
-    int dq4 = -1; // (applied once every item is read)
     auto draft_key = [](const std::string & k) { // dropK / stopK: K (1 .. MAXD - 1), else 0
         if (k.size() < 5 || k.size() > 6 || (k.compare(0, 4, "drop") != 0 && k.compare(0, 4, "stop") != 0)) return 0;
         int K = 0;
@@ -1089,8 +1104,7 @@ void MKEngine::set_policy(const std::string & spec) {
         if (dk[j] >= 0.f) pol.gate_drop[j] = dk[j];
         if (sk[j] >= 0.f) pol.gate_stop[j] = sk[j];
     }
-    if (dq4 >= 0) p_->set_draft_q4(dq4);
-    p_->pol = pol;
+    return pol;
 }
 
 MKEngine::~MKEngine() { delete p_; }

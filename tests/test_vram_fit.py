@@ -414,7 +414,7 @@ class FitCheck(unittest.TestCase):
         self.assertIsNotNone(m, "engine_impl.h: LOGITS_BYTES not found")
         self.assertEqual(m.group(1), "(size_t) MAXT * VOCAB * sizeof(float)")
         # (the counted bytes are logits_alloc's buffer)
-        self.assertIn("hb.logits = dalloc<float>((size_t) MAXT * VOCAB);", _cut("engine.cu", "void MKEngine::Impl::logits_alloc() {"))
+        self.assertIn("= dalloc<float>((size_t) MAXT * VOCAB);", _cut("engine.cu", "void MKEngine::Impl::logits_alloc() {"))
 
 
 if __name__ == "__main__":

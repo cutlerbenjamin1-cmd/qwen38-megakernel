@@ -2970,7 +2970,7 @@ class EngineTokenizeTests(unittest.TestCase):
         attrs = {5: 8, 6: 16, 7: 9, 8: 1 | 4, 9: -1}  # (control, user-defined, control + unknown, unknown, none)
         L = types.SimpleNamespace(mk_tokenize=fill("mk_tokenize", [1] * 40), mk_tokenize2=fill("mk_tokenize2", [2, 3]),
                                   mk_token_attr=lambda h, t: attrs.get(t, 4),
-                                  mk_piece=lambda h, t, buf, cap: 0)
+                                  mk_piece=lambda h, t, buf, cap: 0, mk_is_eog=lambda h, t: 0)
         e = object.__new__(self.mk.Engine)
         e.L, e.h, e.n_vocab, e.tok_flags, e._controls = L, None, 12, flags, None
         e._pieces = {5: b"<|c5|>", 7: b"<|c7|>", 8: b"<unk>"}
