@@ -156,6 +156,14 @@ EXPORT void mkt_errors(int draws, int nw, double * out) {
     out[0] = s1 / n, out[1] = std::sqrt(s2 / n), out[2] = mx;
 }
 
+// the main head's table beside the KV cache and the prefill chunk (engine_impl.h, loader.cu)
+constexpr int SK_NT = 15520, SK_TILE = 11136, SKM_BYTES = 80 << 10, SK_ROTN = 1356800 + 2560;
+struct Fit {
+    @FITS@
+};
+EXPORT int mkt_fits(long long left, long long margin) { return Fit::sk_fits(left, margin); }
+EXPORT long long mkt_main_bytes() { return (long long) Fit::SK_MAIN_B; }
+
 // the thresholds against the sampler's own rule
 #define __device__
 #define __noinline__
@@ -252,6 +260,8 @@ class Sketch(unittest.TestCase):
                                      ("@CLOSED@", "__device__ __noinline__ bool skm_closed(", "sketch.cuh"),
                                      ("@PROBS@", "__device__ int cand_probs(const float2 * c, const Launch & P, float (&p)[TOPK_MAX]) {", "qwen38_mk.cu")):
                 tu = tu.replace(name, _cut(head, path))
+            impl = (ROOT / "engine_impl.h").read_text(encoding="utf-8")
+            tu = tu.replace("@FITS@", "\n".join(re.search(p, impl).group(0) for p in (r"static constexpr size_t SK_MAIN_B = .*;", r"static bool sk_fits\(.*")))
             cuh = (ROOT / "sketch.cuh").read_text(encoding="utf-8")
             tu = tu.replace("@SL@", re.search(r"SKM_SL = ([0-9.e-]+)f;", cuh).group(1))
             if "fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t] - 0.05f)" not in cuh:
@@ -268,6 +278,8 @@ class Sketch(unittest.TestCase):
             cls.lib.mkt_ln.argtypes, cls.lib.mkt_ln.restype = [ctypes.c_double], ctypes.c_double
             cls.lib.mkt_normals.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p]
             cls.lib.mkt_subspace.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
+            cls.lib.mkt_fits.argtypes = [ctypes.c_longlong] * 2
+            cls.lib.mkt_main_bytes.restype = ctypes.c_longlong
             cls.lib.mkt_errors.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
             cls.lib.mkt_rounds.argtypes = [ctypes.c_uint] + [ctypes.c_int] * 4 + [ctypes.c_float] * 3 + [ctypes.POINTER(ctypes.c_int)]
         except BaseException:
@@ -338,6 +350,26 @@ class Sketch(unittest.TestCase):
         self.assertGreater(more, n // 100)  # (the further rounds were tried)
         self.assertLess(more, n // 2)
         self.assertLess(full, n // 500)
+
+    def test_the_main_heads_table_takes_only_what_the_cache_and_the_chunk_leave(self):
+        need, margin = self.lib.mkt_main_bytes(), 384 << 20
+        self.assertEqual(need >> 20, 167)
+        self.assertEqual([self.lib.mkt_fits(margin + need + d, margin) for d in (-1, 0, 1 << 30)], [0, 1, 1])
+        self.assertEqual(self.lib.mkt_fits(margin, margin), 0)
+        # the check picks the chunk and refuses a cache that does not fit before it looks at the table; nothing of the table is
+        # allocated before that unless MK_HEAD_SK=1
+        src = (ROOT / "loader.cu").read_text(encoding="utf-8")
+        at = [src.find(x) for x in ("head_auto = !want_sk && nsm >= SKM_GRID;", "if (head_sk) sk_main_alloc();", "pf_cap_def = pf_cap_fit(", "if (left < margin) {",
+                                    "if (head_auto && sk_fits(left, margin)) {", "const size_t ab0 = alloc_bytes;", "mkl::set_cBs(&hb, sizeof")]
+        self.assertGreaterEqual(min(at[2:]), 0, at)
+        self.assertEqual(at[2:], sorted(at[2:]), at)
+        self.assertGreaterEqual(min(at), 0, at)
+        # slots: the table goes before the slots' own checks read the free memory
+        src = (ROOT / "lanes.cu").read_text(encoding="utf-8")
+        at = [src.find(x) for x in ("auto slots_need = [&](int c) {", "if (head_auto && sk_mem) {", "sk_main_drop();", "if (lctx <= 0) {\n        size_t free_b",
+                                    "const size_t need = slots_need(lctx);")]
+        self.assertGreaterEqual(min(at), 0, at)
+        self.assertEqual(at, sorted(at), at)
 
     def test_the_tables_inputs_are_in_the_activation_buffers_order(self):
         src = (ROOT / "qwen38_mk.cu").read_text(encoding="utf-8")  # (value 32 j + lane of a row, q32_store)

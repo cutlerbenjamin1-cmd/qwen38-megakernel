@@ -675,6 +675,8 @@ class Check:
         """the main head on the sketch of the output layer (MK_HEAD_SK=1), every row beside the full pass (policy msk=2)"""
         top = f"d{max(self.a.depths)}"
         jobs = [(f"sketch_{p}", ["-p", t, "-d", top[1:]]) for p, t in PROMPTS.items()]
+        jobs += [(f"full_{p}", ["-p", t, "-d", top[1:], "--policy", "msk=0"]) for p, t in PROMPTS.items()]
+        jobs.append(("full_sampled", ["-p", PROMPTS["story"], "-d", top[1:], "--policy", "msk=0"] + SAMPLED))
         jobs += [("sketch_sampled", ["-p", PROMPTS["story"], "-d", top[1:]] + SAMPLED),
                  ("sketch_top_p", ["-p", PROMPTS["story"], "-d", top[1:], "--temp", "1", "--top-p", "0.95", "--top-k", "32", "--seed", "7"]),
                  ("sketch_top_k", ["-p", PROMPTS["story"], "-d", top[1:], "--temp", "1", "--top-p", "1", "--top-k", "20", "--seed", "7"]),
@@ -685,9 +687,9 @@ class Check:
             return
         for p in PROMPTS:
             self.same(f"sketch, {p} prompt: greedy ids of the main head on the sketch (MK_HEAD_SK=1) equal those of the full pass",
-                      {top: self.rec.get(f"cli/{p}/{top}"), "sketch": self.ran(f"cli/{p}/sketch", f"sketch_{p}")})
+                      {top: self.rec.get(f"cli/{p}/{top}"), "full pass": self.ids(f"full_{p}"), "sketch": self.ran(f"cli/{p}/sketch", f"sketch_{p}")})
         self.same("sketch, sampled: the reply on the sketch equals the full pass's of the same seed",
-                  {top: self.rec.get("cli/story/sampled"), "sketch": self.ran("cli/story/sketch_sampled", "sketch_sampled")})
+                  {"full pass": self.ids("full_sampled"), "sketch": self.ran("cli/story/sketch_sampled", "sketch_sampled")})
         what = "sketch: every decoded row keeps the candidates of the full pass, bit for bit (greedy, sampled, top_k 32, top_p off, penalties)"
         m = re.search(r"output sketch: (\d+) rows compared with the full pass, (\d+) differ", tail(self.path("sketch", "err"), 200))
         self.verdict(m is not None and int(m[1]) > 0 and int(m[2]) == 0, what, m[0] if m else "the run did not report its comparison")

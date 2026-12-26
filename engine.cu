@@ -433,6 +433,7 @@ void MKEngine::Impl::release() noexcept {
     // a constructor that threw while the weights loaded: wv_dev_done did not give back the staging buffer (192 MiB) and
     // the gather tables (cudaMalloc, outside allocs)
     if (stg_d) cudaFree(stg_d);
+    if (sk_mem) cudaFree(sk_mem);
     for (void * t : wv_tabs) cudaFree(t);
     stg_d = nullptr;
     wv_tabs.clear();

@@ -594,6 +594,14 @@ struct MKEngine::Impl {
     // vocabulary's rows come first in it) and scores exactly only the words that can still matter: the same tokens but for a
     // proven chance below 1e-12 per row (docs/SKETCH.md). Policy key msk=0|1 switches it.
     bool head_sk = false;
+    // MK_HEAD_SK unset: the main head gets its table when the KV fit check, after it has picked the prefill chunk, finds the
+    // margin still free beside it (sk_fits), and slots that need the memory take it back (slots_open)
+    bool head_auto = false;
+    static constexpr size_t SK_MAIN_B = (size_t) SK_NT * SK_TILE + SKM_BYTES + (size_t) SK_ROTN * 2;
+    static bool sk_fits(long long left, long long margin) { return left - (long long) SK_MAIN_B >= margin; }
+    uint8_t * sk_mem = nullptr; // its table, hand-over buffer and rotations: one allocation, outside the pool
+    void sk_main_alloc();
+    void sk_main_drop(); // (no kernel may be running)
     std::future<SketchHost> sk_bg; // (the load's: the host's part of the tables, beside the uploads)
     const gguf::Tensor * head_src() const;
     void sk_alloc();
