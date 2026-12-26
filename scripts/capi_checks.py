@@ -603,7 +603,12 @@ def case_slots_oom(L):
     h = new(L)
     if not check(bool(h), "engine", L):
         return False
-    free = D.free()
+    toks, n = ids(L, h)
+    if not check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "the engine's own sequence: prefill + 3 steps", L):
+        return False
+    L.mk_reset.argtypes = [vp]
+    L.mk_reset(h)
+    free = D.free()  # (behind the first launches: the driver takes several hundred MiB for the kernels' stacks then, once)
     if free < CAP_SLOTS + HEADROOM:
         L.mk_free(h)
         skip(f"only {free // MiB} MiB of device memory free beside the engine: the capped pool needs {(CAP_SLOTS + HEADROOM) // MiB}")
