@@ -11,7 +11,7 @@ REM                       20 KB a token once encoded, ~40 MB for a 1080p screens
 REM   MK_VIDEO_FPS        video input (input_video parts, with the mmproj; needs ffmpeg: on PATH, MK_FFMPEG, or
 REM                       pip install imageio-ffmpeg): frames sampled per second (default 2, Qwen3-VL's)
 REM   MK_VIDEO_MAX_TOKENS tokens per video frame pair (default: the image limit); fewer fit longer clips
-REM   MK_FFMPEG           the ffmpeg executable (or its directory) for video input
+REM   MK_FFMPEG           the ffmpeg executable (or its directory) for video input and WebP pictures
 REM   MK_HOST             listen address (default 127.0.0.1; 0.0.0.0 for other machines on the LAN: set MK_API_KEY too)
 REM   MK_ALLOW_HOSTS      host names clients use besides localhost, IP addresses and MK_HOST (comma-separated; * = any)
 REM   MK_CORS_ORIGINS     web origins whose pages may call the server (comma-separated; see scripts/serve.sh)
@@ -23,9 +23,9 @@ REM   MK_EXACT_REUSE=0    turn exact reuse off (see scripts/serve.sh)
 REM   MK_SIDE_MAX         side requests up to this many prompt tokens (default 8192; 0 = off; see scripts/serve.sh)
 REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB; 0 = off; see scripts/serve.sh)
 REM   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off; see scripts/serve.sh)
-REM   MK_PF_CAP           prefill chunk tokens (default 2048; above 96k context 1024, 512 above 240k with your own MK_KV;
-REM                       with an MK_KV_WIN window and exact reuse the engine's pick instead: 1280 when it fits beside
-REM                       the cache, else 1024, 640 or 512)
+REM   MK_PF_CAP           prefill chunk tokens (default: the engine picks by the memory left beside the cache, see
+REM                       scripts/serve.sh; with MK_EXACT_REUSE=0 1024 above 96k context, 512 above 240k with your own
+REM                       MK_KV)
 REM   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: set MK_KV=K*=6,V*=5 and MK_KV_WIN=2048 (docs/CONFIGURATION.md: the
 REM                       others); above 176k context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
 REM   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
@@ -51,10 +51,25 @@ REM   MK_MAX_INFLIGHT_MB, MK_MAX_CONNECTIONS
 REM                       request bodies in memory at once (default 256 MB), open connections (256): past them a 503
 REM   MK_TIMEOUT_S        seconds a connection may make no progress before it closes (default 600, 0 = never)
 REM   MK_REQUEST_TIMEOUT_S seconds a request may take to arrive before its connection closes (default 300, 0 = no limit)
-REM   MK_PYTHON           Python with jinja2 (default python.exe from PATH; a name without a folder is looked up on
-REM                       PATH only, never in the current folder)
+REM   MK_PYTHON           Python with jinja2 (default: .venv\Scripts\python.exe in the folder above scripts\ if it exists,
+REM                       else python.exe from PATH; a name without a folder is looked up on PATH only, never in the
+REM                       current folder)
 REM   MK_VERBOSE=1        the console's details too: the engine's load steps, the host cache's parks and evictions (-v)
 REM   MK_PLAIN=1          the console as log lines, not the full-screen view a terminal gets (--plain)
+setlocal
+REM started by a double-click, an error would close the window with its message: it waits for a key, 10 minutes at most
+REM (timeout.exe returns at once where input is not a console, so a program that starts this file never hangs on it)
+call :clicked
+if errorlevel 1 goto :serve
+call :serve
+set "MK_RC=%ERRORLEVEL%"
+if "%MK_RC%"=="0" exit /b 0
+echo(
+echo the server did not start or ended with an error ^(exit code %MK_RC%^): its message is above
+"%SystemRoot%\System32\timeout.exe" /t 600
+exit /b %MK_RC%
+
+:serve
 setlocal
 set "HERE=%~dp0.."
 set "PORT=%~1"
@@ -62,6 +77,7 @@ if "%PORT%"=="" set PORT=8080
 set "CTX=%~2"
 if "%CTX%"=="" set CTX=120000
 if not defined MK_MODEL set "MK_MODEL=%USERPROFILE%\models\Qwen3.8-27B-UD-Q4_K_XL.gguf"
+if not defined MK_PYTHON if exist "%HERE%\.venv\Scripts\python.exe" set "MK_PYTHON=%HERE%\.venv\Scripts\python.exe"
 if not defined MK_PYTHON set "MK_PYTHON=python"
 if not defined MK_HOST set "MK_HOST=127.0.0.1"
 if not defined MK_DRAFT set "MK_DRAFT=7"
@@ -115,7 +131,7 @@ if not exist "%MK_MODEL%" (
 )
 REM above 176k, q8_0's KV cache does not fit a 24 GB card beside the desktop (~181k beside a 0.65 GB one; the engine
 REM refuses a cache that does not fit). Unless MK_KV is set: preset F, which fits the full 262,144. With your own MK_KV
-REM above 240k: the draft head on lm_head (90 MiB less, the same output) and, unless the engine picks it, a 512 chunk
+REM above 240k: the draft head on lm_head (90 MiB less, the same output)
 set "KVF="
 set "KVS="
 if %CTX% GTR 176000 if not defined MK_KV (
@@ -124,17 +140,11 @@ if %CTX% GTR 176000 if not defined MK_KV (
     set "KVF=1"
     set "KVS= (preset F)"
 )
-REM the prefill chunk above 96k: 1024, unless the engine picks it (an MK_KV_WIN window with exact reuse: 1280 when it
-REM fits beside the cache, else 1024, 640 or 512)
-set "PFA="
-REM (a window: a number above 0, as the engine reads MK_KV_WIN)
-set "KVW="
-if defined MK_KV_WIN for /f "tokens=* delims=0+ " %%A in ("%MK_KV_WIN%") do set "KVW=%%A"
-if defined KVW if "%KVW:~0,1%"=="-" set "KVW="
-if defined MK_KV if defined KVW if not "%MK_EXACT_REUSE%"=="0" set "PFA=1"
-if %CTX% GTR 240000 if not defined KVF if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=512"
 if %CTX% GTR 240000 if not defined KVF if not defined MK_DRAFT_Q4 set "MK_DRAFT_Q4=0"
-if %CTX% GTR 96000 if not defined PFA if not defined MK_PF_CAP set "MK_PF_CAP=1024"
+REM without exact reuse a prompt's rows depend on the prefill chunk: 1024 above 96k, 512 above 240k with your own MK_KV.
+REM With it the engine picks the chunk by the memory left beside the cache
+if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 240000 if not defined KVF if not defined MK_PF_CAP set "MK_PF_CAP=512"
+if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 96000 if not defined MK_PF_CAP set "MK_PF_CAP=1024"
 set "XR=--exact-reuse"
 set "XS=on"
 if "%MK_EXACT_REUSE%"=="0" (
@@ -151,8 +161,7 @@ if /i not "%MK_MMPROJ%"=="off" if exist "%MK_MMPROJ%" if exist "%HERE%\qwen38vis
 if defined VA if defined MK_IMAGE_MAX_TOKENS set VA=%VA% --image-max-tokens "%MK_IMAGE_MAX_TOKENS%"
 if defined VA if defined MK_VIDEO_FPS set VA=%VA% --video-fps "%MK_VIDEO_FPS%"
 if defined VA if defined MK_VIDEO_MAX_TOKENS set VA=%VA% --video-max-tokens "%MK_VIDEO_MAX_TOKENS%"
-if not defined MK_PF_CAP (set "PFC=2048") else (set "PFC=%MK_PF_CAP%")
-if not defined MK_PF_CAP if defined PFA if %CTX% GTR 96000 set "PFC=1280 if it fits"
+if not defined MK_PF_CAP (set "PFC=by the free memory") else (set "PFC=%MK_PF_CAP%")
 set "CT="
 set "CTS="
 if defined MK_CHAT_TEMPLATE_FILE set CT=--chat-template-file "%MK_CHAT_TEMPLATE_FILE%"
@@ -175,8 +184,10 @@ echo megakernel: !MK_MODEL!, ctx !CTX!, KV !KVT!!KVS!, !MK_DRAFT! MTP drafts!DQ!
 endlocal
 REM the full-screen console keeps its log in this file and removes it when it closes. The engine ends the process itself
 REM on a stuck GPU or a CUDA error, with the terminal still in the screen: then the file is left, the terminal is given
-REM back here and the log (the engine's last lines in it) is shown
-if not defined MK_CONSOLE_LOG set "MK_CONSOLE_LOG=%TEMP%\mk-server-%RANDOM%%RANDOM%.log"
+REM back here and the log (the engine's last lines in it) is shown; a file you named yourself is kept
+set "OWNLOG="
+if not defined MK_CONSOLE_LOG set "OWNLOG=1"
+if defined OWNLOG set "MK_CONSOLE_LOG=%TEMP%\mk-server-%RANDOM%%RANDOM%.log"
 "%MK_PYTHON%" "%HERE%\server\mk_server.py" -m "%MK_MODEL%" --host "%MK_HOST%" --port %PORT% -c %CTX% --kv q8 -d %MK_DRAFT% %XR% %VA% %CT%%SA% %3 %4 %5 %6 %7 %8 %9
 set "MK_RC=%ERRORLEVEL%"
 if not exist "%MK_CONSOLE_LOG%" exit /b %MK_RC%
@@ -184,9 +195,21 @@ REM (the child cmd's last line is the escape character; its banner lines come be
 for /f %%E in ('echo prompt $E^| "%ComSpec%"') do set "ESC=%%E"
 <nul set /p "=%ESC%[0m%ESC%[?7h%ESC%[?25h%ESC%[?1049l"
 type "%MK_CONSOLE_LOG%"
-del "%MK_CONSOLE_LOG%"
+if defined OWNLOG del "%MK_CONSOLE_LOG%"
 echo [mk-server] the server ended without closing its console (exit code %MK_RC%): its log is above
 exit /b %MK_RC%
+
+REM 0 when Explorer started this file by a double-click, which runs cmd.exe /c ""<this file>" " (the blank: its empty
+REM argument list); a program or a shell that runs the file writes no such blank, or adds arguments
+:clicked
+setlocal
+set "SELF=%~f0"
+setlocal EnableDelayedExpansion
+set "RUN=!CMDCMDLINE!"
+set "RUN=!RUN:*/c =!"
+set "CLICK=""!SELF!" ""
+if /i "!RUN!"=="!CLICK!" exit /b 0
+exit /b 1
 
 REM MK_PYTHON: PYN in the first absolute PATH folder that holds it. cmd's own search (for's ~$PATH: modifier) takes an
 REM empty or relative PATH entry as the current folder; a PATH of over 6,000 characters (too long for the walk's line;

@@ -273,6 +273,7 @@ class Server(CacheMixin, InfoMixin, PromptMixin, GenerateMixin):
             log(f"video input off: {e}")
             return
         self.decoder, self.video_ok = dec, True
+        self.vision.webp_exe = exe if mk_limits.IMAGE_WEBP else None
         ver = re.match(r"ffmpeg version (\S+)", dec.version)
         most = args.video_max_tokens or args.image_max_tokens
         vlog(f"video input: ffmpeg {ver.group(1) if ver else dec.version} ({exe}), {args.video_fps:g} fps, "

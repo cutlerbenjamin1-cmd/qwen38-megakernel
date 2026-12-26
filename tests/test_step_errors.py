@@ -33,7 +33,8 @@ TU = EXPORT + r'''
 #include <string>
 #include <utility>
 #include <vector>
-constexpr int MAXD = 8, RMAX = 16, MODE_DECODE = 0;
+constexpr int MAXD = 8, RMAX = 16, TOPK_MAX = 32, MODE_DECODE = 0;
+struct float2 { float x, y; };
 struct uint2 { unsigned x, y; };
 struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct MKCancelled : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -75,7 +76,7 @@ struct MKEngine {
             Ctl hctl{};
             Ctl eg{};
             Ctl * ctl_eg_host = nullptr;
-            int nd_avail = 0, ndraft = 0, last_acc = 0, dv_n = 0, first = -1;
+            int nd_avail = 0, ndraft = 0, last_acc = 0, first = -1;
             bool all_acc = false, dead = false;
             std::string dead_why;
             MKStats stats;
@@ -85,18 +86,20 @@ struct MKEngine {
         std::vector<CkSlot> ck;
         std::vector<int> seq;
         Ctl hctl{};
-        int ctx = 100, slot_depth = 0, cp_k = 0, nd_avail = 0, last_acc = 0, dv_n = 0;
+        int ctx = 100, slot_depth = 0, cp_k = 0, nd_avail = 0, last_acc = 0;
         bool exact = true, all_acc = false, stale_replay = false, err_mtp_warned = false;
         float temp = 0.f;
         int err_host[2] = {0, 0};
         struct { struct { uint2 * meta; int U; } qo; } hb{};
         struct { int cmin = 0, cmiss = 0, cmax = 0; } pol;
         struct { void backoff(int, int, int, int, int) {} } cix;
-        int fail_at = 0, adds = 0; // (dv_add's call that has no memory)
-        void dv_add(const int *, size_t) {
+        float2 * cand_pin = nullptr;
+        int cand_rows = 0;
+        int fail_at = 0, adds = 0; // (dv_reply's call that has no memory)
+        void dv_reply(const int *, size_t, const float2 *, int) {
             if (++adds == fail_at) throw std::bad_alloc();
         }
-        void dv_lane_add(Lane &, const int * t, size_t n) { dv_add(t, n); }
+        void dv_lane_reply(Lane &, const int * t, size_t n, const float2 * c, int T) { dv_reply(t, n, c, T); }
         void ctl_fetch(Ctl & c) { c = next; }
         Ctl next{};
         void lane_in(int k) {
@@ -131,6 +134,9 @@ struct MKEngine {
             const int nl = (int) ks.size();
             std::vector<std::vector<int>> out(nl);
             const std::vector<int> li(nl, 0), nd(nl, 3), Ti(nl, 4);
+            struct Launch {
+                struct Lane { int T = 4, r0 = 0; float temp = 0.f; } ln[1];
+            } L;
 @BATCH@);
             return out;
         }
@@ -196,7 +202,7 @@ EXPORT void mkt_open(int n) {
     }
     dev_errs = busy = queries = last_err = 0;
 }
-// the end of a step (solo; lanes: a batched one of the n lanes) whose dv_add number fail_at has no memory (0: none)
+// the end of a step (solo; lanes: a batched one of the n lanes) whose dv_reply number fail_at has no memory (0: none)
 EXPORT int mkt_solo(int fail_at) {
     I.fail_at = fail_at, I.adds = 0;
     I.next = Ctl{}, I.next.n_out = 1;

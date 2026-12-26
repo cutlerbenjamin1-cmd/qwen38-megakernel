@@ -22,7 +22,13 @@
  * Errors: a call that fails returns the value its comment names (mostly -1, NULL, INT_MIN for the tokenizer) and
  * mk_last_error() says why (per thread). A CUDA error inside a call that runs the engine's own sequence resets that
  * sequence (the next prompt is prefilled in full); a slot call fails its slots instead (mk_slots_open2), as does a
- * failure while a call puts away the slot the last slot call left in the engine. Nothing throws across the API. */
+ * failure while a call puts away the slot the last slot call left in the engine. Nothing throws across the API.
+ *
+ * NULL: an array a call would read or fill (n or cap above 0) is refused like any other error, before the call does
+ * anything; so is a null counter of mk_slot_stats. Allowed: a single value the caller does not want of mk_stats,
+ * mk_kv_sizes and mk_prefill_progress, remain and id, and the out array of a call that returns a length
+ * (mk_chat_template, mk_sequence, mk_slot_sequence, mk_checkpoints, mk_ck_pinned, mk_state_digest), which then only
+ * counts. hp is always a handle mk_new gave. */
 #ifndef QWEN38_MK_C_H
 #define QWEN38_MK_C_H
 
@@ -135,6 +141,8 @@ int mk_ck_pin(void * hp, const int * pos, int n);
 int mk_ck_pinned(void * hp, int * out, int cap);
 /* test helper: 64-bit digests of the sequence state (up to cap words): their count */
 int mk_state_digest(void * hp, unsigned long long * out, int cap);
+/* test helper: the draft vocabulary's token ids as the device holds them (up to cap): their count */
+int mk_draft_vocab(void * hp, int * out, int cap);
 
 /* ---- conversation state in host memory: side requests, parked conversations ----
  * A conversation comes back (mk_unpark, mk_side_unpark, mk_side_end) as it was, so a prefill goes on from its end. An

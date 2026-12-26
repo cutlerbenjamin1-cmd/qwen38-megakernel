@@ -297,12 +297,12 @@ class GateScript(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # (it ran, with nothing to check)
         for f in ("mk_vision.cpp", "decode_limits.h"):
             src = os.path.join(vision, f)
-            was = os.stat(src).st_mtime
+            was = os.stat(src).st_mtime_ns  # (as a float it rounds, up to past the library's)
             os.utime(src, (2e9, 2e9))
             r = self.run_gate(os.path.join(self.tmp, "stale"))
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn(f"libqwen38vision.so is older than {f} - run make vision", r.stderr)
-            os.utime(src, (was, was))
+            os.utime(src, ns=(was, was))
 
     def test_out_takes_an_earlier_gate_run_and_a_new_directory(self):
         earlier = os.path.join(self.tmp, "gate-out")
@@ -565,6 +565,23 @@ class DocsFollowTheScripts(unittest.TestCase):
         self.assertEqual(sh, bat)
         for name in ("scripts/package_release.sh", "scripts/package_release.ps1"):
             self.assertEqual(re.findall(r"above (\d+)k", self.read(name)), [sh], name)
+
+    def test_the_quickstarts_leave_nothing_to_set(self):
+        # (the .venv the launchers look for, and the model and projector where they look for them: a reader who follows
+        # the lines needs no variable, in the next terminal either)
+        for launcher, venv, home, home_name in (
+                ("scripts/serve.sh", r'\$HERE/(\.venv/bin)/python"', r'MODEL="\$\{MK_MODEL:-\$HOME/(\w+)/([^}]+)\}"', "~"),
+                ("scripts/serve.bat", r'%HERE%\\(\.venv\\Scripts)\\python\.exe"',
+                 r'"MK_MODEL=%USERPROFILE%\\(\w+)\\([^"]+)"', "%USERPROFILE%")):
+            src = self.read(launcher)
+            bin_, (folder, model) = re.search(venv, src)[1], re.search(home, src).groups()
+            sep, package = ("/", ".sh") if home_name == "~" else ("\\", ".ps1")
+            text = self.read("scripts/package_release" + package).split("QUICKSTART.txt")[1]
+            self.assertIn(f"{bin_}{sep}hf download unsloth/Qwen3.8-27B-GGUF {model} mmproj-BF16.gguf "
+                          f"--local-dir {home_name}{sep}{folder}", text)
+            self.assertIn(f"{bin_}{sep}pip install -r requirements.txt", text)
+            self.assertIn("mmproj-BF16.gguf", src)
+            self.assertNotIn("MK_PYTHON", text)
 
     def test_the_docs_count_the_policies_of_the_policy_check(self):
         n = len(re.findall(r'\("[^"]+", "[^"]*"\)', re.search(r"^POLICIES = \((.*?)\)\n#", self.read("scripts/exactness.py"), re.S | re.M)[1]))

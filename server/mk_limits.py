@@ -1,5 +1,5 @@
 """Request limits and defaults. main() rebinds MAX_BODY_MB, MAX_INFLIGHT_MB, MAX_CONNECTIONS, REQUEST_TIMEOUT_S,
-MAX_IMAGES, MAX_VIDEO_FRAMES, IMAGE_MAX_PIXELS, REASONING_MAX_BYTES and the sampling defaults (DEF_TEMP, DEF_TOP_P,
+MAX_IMAGES, MAX_VIDEO_FRAMES, IMAGE_MAX_PIXELS, IMAGE_WEBP, REASONING_MAX_BYTES and the sampling defaults (DEF_TEMP, DEF_TOP_P,
 DEF_TOP_K, DEF_MIN_P), so those are read as mk_limits.NAME, never imported by name."""
 import os
 import sys
@@ -33,7 +33,9 @@ MAX_STOP, MAX_STOP_LEN = 64, 1024  # stop strings per request, characters per st
 JSON_DEPTH = 512
 MAX_VIDEO_FRAMES = 256  # MK_MAX_VIDEO_FRAMES: video frames per request (all of its videos; 128 s at 2 fps)
 IMAGE_MAX_PIXELS = 100_000_000  # MK_IMAGE_MAX_PIXELS (the vision library's too): larger video frames are not decoded
+IMAGE_WEBP = 1  # MK_IMAGE_WEBP: 0 refuses WebP pictures also where there is an ffmpeg to decode them
 VIDEO_DECODE_S = 300  # a video's ffmpeg decode is stopped after this many seconds (400)
+WEBP_DECODE_S = 60  # a WebP picture's (a 100-megapixel one takes a few)
 TIMEOUT_S = 600  # MK_TIMEOUT_S: a read or write stalled this long closes the connection (llama-server's --timeout)
 # TCP keepalive on each connection: probes after this long without traffic, this far apart, this many unanswered end it.
 # A client whose machine is gone (powered off, off the network) sends no close, and would keep its place in the queue or

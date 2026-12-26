@@ -85,7 +85,7 @@ foreach ($f in "qwen38mk.dll", "qwen38_mk.exe") {
         throw "$f holds PTX (a default build): package a build.ps1 -Release build"
     }
 }
-$gpuNote = if ($archs -eq "sm_86") { " (compute capability 8.6; 8.9 runs it, untested)" } else { "" }
+$gpuNote = if ($archs -eq "sm_86") { " (compute capability 8.6; 8.9 runs it, tried on an RTX 4090)" } else { "" }
 
 $name = "qwen38-megakernel-$Version-windows-x64-$($archs -replace '_', '')"
 $stage = Join-Path $Out $name
@@ -167,8 +167,7 @@ Write-Lines "$stage\QUICKSTART.txt" @(
     "1. Python 3.10+:   python -m venv .venv",
     "                   .venv\Scripts\pip install -r requirements.txt huggingface_hub",
     "2. The model:      .venv\Scripts\hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir %USERPROFILE%\models",
-    "3. Run (cmd), after pointing MK_PYTHON at the venv's Python: http://127.0.0.1:8080 with 120k context",
-    "                   set MK_PYTHON=%CD%\.venv\Scripts\python.exe",
+    "3. Run (cmd, or a double-click): http://127.0.0.1:8080 with 120k context",
     "                   scripts\serve.bat",
     "   or with a port and a context (262144 is the full context, on preset F, which serve.bat picks above 176k):",
     "                   scripts\serve.bat 8080 262144",

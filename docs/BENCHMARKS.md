@@ -632,7 +632,8 @@ scored worse than the plain per-32-value grid.
 
 ## Q4_K_M and upstream's scripts
 
-unsloth's plain `Qwen3.8-27B-Q4_K_M.gguf` runs on the same engine. Its last full run was on 2026-10-14 (b3be928), in one
+unsloth's plain `Qwen3.8-27B-Q4_K_M.gguf` (no longer in its repository, where `UD-Q4_K_M` is the file of that size) runs
+on the same engine. Its last full run was on 2026-10-14 (b3be928), in one
 session with UD-Q4_K_XL (q8_0 KV, 7 drafts, 120k context, WSL2):
 
 | | UD-Q4_K_XL | Q4_K_M |
@@ -814,8 +815,9 @@ How it works: [SERVER.md](SERVER.md). Costs (WSL2, q8_0 unless noted, host memor
 | restore it | 29 ms | 65 ms (D: 74-92 ms) | 152 ms | 178 ms |
 | read it again instead | 7.4 s | 23.9 s | 78.7 s | 98.4 s |
 
-- The first park of a large conversation pays for page-locked host memory at ~1.1 s per GB (5.7 s for 120k tokens); it
-  is kept for reuse until the server exits.
+- The first park of a large conversation pays for page-locked host memory, under WSL2 (these numbers) at ~1.1 s per GB
+  (5.7 s for 120k tokens); native Windows allocates 3.4 GiB in 0.26 to 0.44 s. It is kept for reuse until the server
+  exits.
 - A side request (a client's title or summary request beside a long conversation) moves only the rows it overwrites:
   12 ms each way for a 2.7k-token side prompt, 20 / 19 ms for 8k (preset D: 17-22 ms), whatever the length of the cached
   conversation (2026-10-19). Its own conversation is parked afterwards: 10-15 ms for a title, ~10 ms back, 15-21 ms for

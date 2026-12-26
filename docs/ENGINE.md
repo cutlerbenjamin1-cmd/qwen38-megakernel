@@ -5,7 +5,8 @@ How the engine works inside. Measurements are in [BENCHMARKS.md](BENCHMARKS.md),
 
 A specialised CUDA inference engine for Qwen3.8-27B `Q4_K_M` and unsloth's `UD-Q4_K_XL` (llama.cpp arch `qwen35`:
 48 Gated-DeltaNet + 16 gated-attention layers, one MTP block). It is tuned and tested on an RTX 3090 (sm_86, 82 SMs);
-`make` builds for the installed GPU's architecture, so other 24 GB GPUs (sm_89, sm_120) build too; they are untested.
+`make` builds for the installed GPU's architecture, so other 24 GB GPUs (sm_89, sm_120) build too. An RTX 4090 runs the sm_86
+build ([BUILDING.md](BUILDING.md#prebuilt-packages)); sm_120 is untested.
 
 ## Model files
 
@@ -14,7 +15,7 @@ Which model file runs on it (details in [The GGUF](#the-gguf)):
 | Model file | Runs on the engine |
 |---|---|
 | unsloth's Qwen3.8-27B `UD-Q4_K_XL` | yes (tuned on it) |
-| unsloth's Qwen3.8-27B `Q4_K_M` | yes |
+| unsloth's Qwen3.8-27B `UD-Q4_K_M`, and the older plain `Q4_K_M` | yes ([which file for what](BUILDING.md#model-files)) |
 | another Qwen3.8-27B `Q4_K_M` | when every tensor has a type listed under [The GGUF](#the-gguf); untested |
 | fine-tunes of Qwen3.8-27B (other quantizers) | when every tensor has a type listed under [The GGUF](#the-gguf); four checked |
 | a file without the MTP layer | yes, without drafting (depth 0), or with `--mtp` and a separate MTP file of the same model |
@@ -114,8 +115,12 @@ resampling numbers by its position, a sampled draft's by the position it drafts.
 position drafted again after a rejection before it draws the same number, but that number is independent of
 everything that decided the tokens before it, so the output stays exact (checked with a CPU replica of the loop,
 `tests/spec_rng_sim.py`, 396k re-drafted positions, and a PIT test on 13,401 re-drafted rows of the engine at 7
-drafts). One opt-in `MK_POLICY` setting needs a restriction: `chain=2` with sampled drafts runs without drop gates
-(dropping a draft on its own probability selects which drafts get verified: biased).
+drafts). The same reuse is why the main model's words join the draft vocabulary only behind the drafts they depend on
+(`feed`): row i of a launch at position m has seen the drafts of the positions up to m + i, so its words enter the list
+before a launch at n only when m + i <= n + 1, that is when its drafts, from n + 2 on, lie past them
+(`tests/test_draft_feed.py` runs the engine's list code in a small model whose law is known: exact with this rule, far
+off with n + 2). One opt-in `MK_POLICY` setting needs a restriction: `chain=2` with sampled drafts runs without drop
+gates (dropping a draft on its own probability selects which drafts get verified: biased).
 
 **unsloth UD-Q4_K_XL** (`Qwen3.8-27B-UD-Q4_K_XL.gguf`, 17.6 GB: Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_XS per tensor plus a
 few Q3_K, IQ3_S and IQ4_NL) puts its extra bits where the decode spends its time: its FFN gate / up average 5.1 bits
@@ -442,9 +447,14 @@ engine each frame or frame pair is an image (the same M-RoPE positions, so the e
   512 tokens the model emits most often outside them in spec-log captures of coding-agent, prose and Q&A replies,
   `tools/vocab_outputs.py`; on held-out requests of that traffic 87-98% of the tokens the model emits: 98% on
   coding-agent replies, 87% on prose and Q&A), plus the
-  tokens of the current sequence that are missing from it, added on the fly (identifiers of pasted code; up to 4,096 rows
-  of them, after which new ones are not added; with `--agents` each parallel slot keeps a list of its own, the base list
-  then its own conversation's tokens).
+  tokens of the current sequence that are missing from it, added on the fly (identifiers of pasted code; 4,095 rows for
+  them: a conversation with more keeps the ones it used last, 512 rows short of full so that the reply's words fit, and
+  the engine says so once; with `--agents` each parallel slot keeps a list of its own, the base list then its own
+  conversation's tokens). In a sampled reply the 8 best words of every verified row join it too (`MK_POLICY` key `feed`):
+  a word the model weighed is often one it writes soon, which counts most in languages the fixed list covers badly. Such
+  a word waits until no draft that led to it can be drawn again, since the draws are keyed by position
+  ([Correctness](#correctness)), and leaves with the reply: a prefill builds that part of the list from the
+  conversation's text alone, so a reused prefix drafts as the same prompt sent fresh.
   Verification always uses the full vocabulary, so this affects only the acceptance rate, never the output.
 - **Sampling** keeps the 32 best logits of each verified row; a sampled draft is accepted with probability
   min(1, p / q') and a rejected position resampled from max(0, p - q') ([Correctness](#correctness)), which keeps the
@@ -503,8 +513,8 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
 ## Limitations
 
 - Specialised to this model's shapes (27B) and the weight types under [The GGUF](#the-gguf) (tested: unsloth's Q4_K_M
-  and UD-Q4_K_XL); the loader rejects any other model or type. Tuned and tested on sm_86 (RTX 3090); sm_89 and sm_120
-  GPUs with 24 GB or more build but are untested. `make` builds for one architecture, the installed GPU's (`make
+  and UD-Q4_K_XL); the loader rejects any other model or type. Tuned and tested on sm_86 (RTX 3090), a build an RTX 4090
+  runs too; builds for sm_89 and sm_120 are untested. `make` builds for one architecture, the installed GPU's (`make
   ARCH=sm_89` to override).
 - More than 4 drafts needs the q8 KV cache (`--kv q8`; low-bit `MK_KV` presets are fine).
 - The decode kernel runs one block per SM and needs at least 80 SMs for more than 4 drafts (50 for up to 4): the

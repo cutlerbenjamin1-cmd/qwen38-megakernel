@@ -818,8 +818,15 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         }
     };
     // refused before the read-ahead, the CUDA context and the weights (the metadata and the draft vocabulary file only): the
-    // draft vocabulary, token_embd's type, and an lm_head type no re-encode of want()'s makes Q6_K or Q8_0 (the head check
-    // after its upload decides the others)
+    // KV cache's settings and the prefill chunk (the engine reads the chunk again where it needs it), the draft vocabulary,
+    // token_embd's type, and an lm_head type no re-encode of want()'s makes Q6_K or Q8_0 (the head check after its upload
+    // decides the others)
+    const char * kv_env = getenv("MK_KV");
+    const bool want_kv = kv_env && kv_env[0];
+    if (want_kv && kv_mode >= 0 && kv_mode != 1) throw std::runtime_error("MK_KV needs the q8 KV cache (--kv q8 or auto, not f16)");
+    const mkload::KvSpec kv_spec = mkload::parse_kv(want_kv ? kv_env : "", N_ATT_SLOTS);
+    const int kv_win = mkload::parse_kv_win(getenv("MK_KV_WIN"), want_kv);
+    mkenv::opt_int("MK_PF_CAP");
     std::vector<int> dv_file; // (the draft vocabulary's ids: 2 .. VOCAB)
     if (!draft_vocab.empty() && has_mtp) { // (no MTP block: no draft head)
         std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(draft_vocab.c_str(), "rb"), fclose); // (a UTF-8 path on Windows too)
@@ -855,8 +862,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         if (prop.multiProcessorCount < need)
             throw std::runtime_error(std::string(prop.name) + " has " + std::to_string(prop.multiProcessorCount) +
                                      " SMs; the megakernel runs one block per SM and needs at least " + std::to_string(need) +
-                                     " (launches of " + std::to_string(rows) + " rows at n_draft " + std::to_string(ndraft) +
-                                     "; n_draft <= 4: " + std::to_string(mk_min_grid(MAXT_PF)) + ")");
+                                     " (launches of " + std::to_string(rows) + " rows at n_draft " + std::to_string(ndraft) + ")" +
+                                     mkload::draft_hint(prop.multiProcessorCount, mk_min_grid(MAXT_PF), MAXT_PF - 1));
     }
 #ifdef __CUDA_ARCH_LIST__
     { // (without machine code for the GPU the driver JIT-compiles the megakernel from PTX, or finds no kernel image)
@@ -1150,6 +1157,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             fprintf(stderr, "[mk] warning: no pinned host memory for the draft ids (%s): their updates are synchronous copies\n",
                     cudaGetErrorString(e));
         }
+        if (mk_host_alloc(&cand_pin, (size_t) RMAX * TOPK_MAX * sizeof(float2), cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            cand_pin = nullptr; // (cand_fetch: sampled replies draft without the main model's words)
+        }
         dv_in.assign(VOCAB, 0);
         for (int t : ids) dv_in[t] = 1;
         if (mk_verbose()) fprintf(stderr, "[mk] MTP draft head restricted to %d tokens (%s)\n", m.N, draft_vocab.c_str());
@@ -1355,8 +1366,6 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         CK(cudaMemGetInfo(&free_b, &total_b));
         // fp16 needs 2 x rows x HD x 2 bytes; leave ~1.5 GB for the prefill buffers, checkpoint and runtime.
         // A non-empty MK_KV picks the quantized cache in auto mode too.
-        const char * kv_spec = getenv("MK_KV");
-        const bool want_kv = kv_spec && kv_spec[0];
         const bool q8 = kv_mode == 1 || (kv_mode < 0 && (want_kv || rows * HD * 4 + (size_t) 1536 * 1024 * 1024 > free_pre));
         hb.kvq8 = q8;
         // MK_ATT_I8=1 or 2 (q8 cache, -DMK_ATT_I8=1 builds): int8 Q.K^T in the decode attention of the all-q8 slots, in
@@ -1386,56 +1395,15 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         // rotation; V: the head's attention output is rotated back)
         const size_t srows = (size_t) NKV * hb.ctx; // rows of one slot
         for (int s = 0; s < N_ATT_SLOTS; s++) {
-            hb.kvb[0][s] = hb.kvb[1][s] = 8;
-            hb.kvr[s] = hb.kvrv[s] = 0;
+            const bool on = s < kv_slots; // (no MTP block: its slot is not allocated)
+            hb.kvb[0][s] = on ? kv_spec.bits[0][s] : 8;
+            hb.kvb[1][s] = on ? kv_spec.bits[1][s] : 8;
+            hb.kvr[s] = on && kv_spec.rot[0][s];
+            hb.kvrv[s] = on && kv_spec.rot[1][s];
         }
-        if (want_kv) {
-            if (!q8) throw std::runtime_error("MK_KV needs the q8 KV cache (--kv q8 or auto, not f16)");
-            const std::string str = kv_spec;
-            size_t i = 0;
-            while (i < str.size()) {
-                size_t j = str.find(',', i);
-                if (j == std::string::npos) j = str.size();
-                const std::string tok = str.substr(i, j - i);
-                i = j + 1;
-                if (tok.empty()) continue;
-                const size_t e = tok.find('=');
-                if (e == std::string::npos || e == 0 || !strchr("KV*", tok[0])) throw std::runtime_error("MK_KV: bad item " + tok);
-                const std::string sl = tok.substr(1, e - 1), md = tok.substr(e + 1);
-                if (md.empty() || md.size() > 2 || md[0] < '4' || md[0] > '8' || (md.size() == 2 && md[1] != 'r'))
-                    throw std::runtime_error("MK_KV: expected 4..8 or 4r..8r in " + tok);
-                const bool rot = md.size() == 2;
-                const bool all = sl.empty() || sl == "*";
-                char * end = nullptr; // (digits only: strtol alone also takes blanks and a sign)
-                const long slot = all ? -1 : strtol(sl.c_str(), &end, 10);
-                if (!all && (*end || sl.find_first_not_of("0123456789") != std::string::npos || slot < 0 || slot >= N_ATT_SLOTS))
-                    throw std::runtime_error("MK_KV: bad slot in " + tok + " (0.." + std::to_string(N_ATT_SLOTS - 1) + " or *)");
-                for (int w = 0; w < 2; w++)
-                    if (tok[0] == '*' || tok[0] == "KV"[w])
-                        for (int s = 0; s < N_ATT_SLOTS; s++)
-                            if (all || s == slot) {
-                                hb.kvb[w][s] = md[0] - '0';
-                                (w == 0 ? hb.kvr : hb.kvrv)[s] = rot;
-                            }
-            }
-        }
-        for (int s = kv_slots; s < N_ATT_SLOTS; s++) { // (not allocated)
-            hb.kvb[0][s] = hb.kvb[1][s] = 8;
-            hb.kvr[s] = hb.kvrv[s] = 0;
-        }
-        // MK_KV_WIN (with MK_KV): the window's positions (0 or negative: no window), at most 2^30 (the ring and window-start
-        // arithmetic is int)
-        int kv_win = 0;
-        if (const char * w = getenv("MK_KV_WIN"); w && mkenv::parse_int("MK_KV_WIN", w)) {
-            const long long v = *mkenv::parse_int("MK_KV_WIN", w);
-            if (!want_kv) {
-                if (v > 0) fprintf(stderr, "[mk] MK_KV_WIN ignored: the window is for MK_KV's low-bit sides (MK_KV is empty)\n");
-            } else if (v > (1L << 30)) {
-                throw std::runtime_error(std::string("MK_KV_WIN=") + w + ": at most " + std::to_string(1L << 30) + " positions");
-            } else if (v > 0) {
-                kv_win = (int) v;
-            }
-        }
+        // MK_KV_WIN (with MK_KV): the window's positions
+        if (!want_kv && mkenv::env_ll("MK_KV_WIN", 0) > 0)
+            fprintf(stderr, "[mk] MK_KV_WIN ignored: the window is for MK_KV's low-bit sides (MK_KV is empty)\n");
         size_t vbytes[2] = {0, 0};
         int n4 = 0;
         for (int w = 0; w < 2; w++)
@@ -1444,7 +1412,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                 n4 += hb.kvb[w][s] != 8 || (w == 0 ? hb.kvr[s] : hb.kvrv[s]);
             }
         size_t fit_b = 0; // (the cache's device bytes, rings included, as its fit check counts them)
-        int fit_chunk = 0; // (the prefill chunk the fit check picked, MK_PF_CAP unset: pf_cap_fit; on the KV cache's line)
+        int fit_chunk = 0; // (the prefill chunk when the fit check picked it, MK_PF_CAP unset; on the KV cache's line)
         {
             // the fit check: the cache, its MK_KV_WIN rings and what is allocated after them (the prefill scratch, a device
             // checkpoint, the scoring launches' logits) plus MK_VRAM_MARGIN MiB for what loads later (kernels at the first
@@ -1488,23 +1456,26 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             const long long avail = (long long) fr + (long long) (res > used ? res - used : 0);
             // the chunk without MK_PF_CAP (pf_cap_fit: by what fits beside the cache), then the one pf_init allocates for
             // (exact checkpoints keep the rings when there are any: ck_pool's ring_bytes_ck > 0, which pf_init's cap reads)
-            pf_cap_def = pf_cap_fit(mkenv::opt_int("MK_PF_CAP").has_value(), ctx, kv_win > 0, ex, ring_b > 0,
-                                    [&](int c) { return avail - (long long) (fit_b + post_at(c)) >= margin; });
+            const bool cap_set = mkenv::opt_int("MK_PF_CAP").has_value();
+            pf_cap_def = pf_cap_fit(cap_set, ctx, ex, ring_b > 0, nsm,
+                                    [&](int c, long long more) { return avail - (long long) (fit_b + post_at(c)) >= margin + more; });
             const int chunk = pf_cap_eff(ex && ring_b > 0, (int) rc);
             const size_t scr = pf_scratch_bytes(chunk, ex);
             const size_t post = post_at(chunk);
             const long long left = avail - (long long) (fit_b + post);
-            if (pf_cap_def != 2048) fit_chunk = chunk;
+            if (!cap_set) fit_chunk = chunk;
             if (mk_verbose())
                 fprintf(stderr, "[mk] KV fit: %.1f MiB free (+ %.1f in the pool), the cache %.1f MiB (rings %.1f), after it "
                                 "%.1f (prefill scratch %.1f, chunk %d): %.1f MiB left, margin %.1f (MK_VRAM_MARGIN)\n",
                         fr / MiB, (avail - (long long) fr) / MiB, fit_b / MiB, ring_b / MiB, post / MiB, scr / MiB, chunk, left / MiB,
                         margin / MiB);
             if (left < margin) {
-                // the -c whose cache and RoPE table leave the margin (the table is allocated already, at this -c)
+                // the -c whose cache and RoPE table leave the margin (the table is allocated already, at this -c). Beside this
+                // chunk: MK_PF_CAP's, or the smallest, which pf_cap_fit falls back to at any -c
                 const long long room = avail + (long long) ((size_t) hb.ctx * 32 * sizeof(float2)) - (long long) (ring_b + post + 64) - margin;
                 const long long cf = std::max(0LL, (room > 0 ? room / (long long) row_b : 0) - KV_PAD) / 1024 * 1024;
-                const std::string fits = cf >= 1024 ? "-c " + std::to_string(cf) + " fits" : "no context fits next to the weights";
+                const char * win = getenv("MK_KV_WIN");
+                const std::string fits = mkload::ctx_hint(cf, want_kv ? kv_env : "", win ? win : "");
                 char msg[1024];
                 snprintf(msg, sizeof msg,
                          "%.0f MiB of device memory are free for the KV cache of %d positions (%.0f MiB) and the prefill scratch "

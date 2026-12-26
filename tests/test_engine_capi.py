@@ -7,7 +7,8 @@ pointer where it takes a value would be memory the C side misreads). mk_engine.p
 library of another version is refused. The page-locked host memory book (host_pin.h) counts what it allocates and
 frees, and every pinned allocation of the library goes through it. An exception ends inside the call it came from, with
 mk_last_error's text, also when there is no memory for that text. A cancel ends with the prefill call it was for, also when
-the C API refuses that call's arguments, and a slot step's buffer size reaches the engine for that call only."""
+the C API refuses that call's arguments, and a slot step's buffer size reaches the engine for that call only. A null array
+is refused before anything runs."""
 import ast
 import ctypes
 import importlib.util
@@ -681,6 +682,160 @@ class CancelFlagTests(unittest.TestCase):
         # (null arrays: refused, the engine not called, no flag left for the next prompt; then a prefill that runs, and a
         # mixed step that fails after its chunk: the flag set meanwhile stays)
         self.assertEqual(r.stdout.splitlines(), ["-1 0 0"] * 5 + ["5 0 1", "-1 1 1", "5 9 1", "900 -1 -1", "9 1", "8 1", "0 5 1", "-1 1 1"], r.stderr)
+
+
+# the calls that fill a caller's arrays (@CALLS@), each with a null one, over an engine that counts its runs
+NULL_TU = r'''
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <stdexcept>
+#include <string>
+#include <vector>
+struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct MKCancelled : std::runtime_error { using std::runtime_error::runtime_error; };
+struct MKStats { long long cycles = 5, drafted = 6, accepted = 7; };
+struct llama_model;
+struct llama_vocab;
+struct Warmer { double pause() { return 0.0; } };
+static int ran = 0; // (the engine's and libllama's calls)
+namespace mkslots {
+static int & per() {
+    static int v = INT_MAX;
+    return v;
+}
+}
+namespace mkstep {
+enum { STEP, START, DRAIN };
+static int & op() {
+    static int v = STEP;
+    return v;
+}
+}
+namespace mkfeed {
+static const std::vector<int> *& toks() {
+    static const std::vector<int> * v = nullptr;
+    return v;
+}
+static int & len() {
+    static int v = 0;
+    return v;
+}
+}
+struct MKEngine {
+    MKStats stats;
+    MKStats slot_stats(int) const { return stats; }
+    int n_draft() const { return 7; }
+    void step(std::vector<int> & v) { ran++, v = {11, 12}; }
+    std::vector<std::vector<int>> slots_step_mixed(int, int, const std::vector<int> & s, int & remain) { return remain = 3, slots_step(s); }
+    std::vector<std::vector<int>> slots_step(const std::vector<int> & s) {
+        ran++;
+        return std::vector<std::vector<int>>(s.size(), std::vector<int>(2, 7));
+    }
+    void cancel(bool) {}
+    bool side_active() const { return false; }
+    void side_drop() {}
+    void reset() {}
+};
+// (libllama: three tokens for any text, three bytes for any token; a buffer too small: -3)
+static bool llama_vocab_is_eog(const llama_vocab *, int) { return false; }
+static int llama_tokenize(const llama_vocab *, const char * text, int len, int * out, int cap, bool, bool) {
+    ran += len > 0 && text[0];
+    if (cap < 3) return -3;
+    for (int i = 0; i < 3; i++) out[i] = 100 + i;
+    return 3;
+}
+static int llama_token_to_piece(const llama_vocab *, int, char * buf, int cap, int, bool) {
+    ran++;
+    if (cap < 3) return -3;
+    memcpy(buf, "abc", 3);
+    return 3;
+}
+@ERR@
+@GUARDED@
+@CALLS@
+static void show(const char * what, int r) {
+    printf("%s %d %d %s\n", what, r == INT_MIN ? -99 : r, ran, g_err.c_str());
+    ran = 0, g_err = "";
+}
+int main() {
+    MKEngine e;
+    Handle h;
+    h.eng = &e;
+    int s[1] = {0}, out[16], counts[1], remain = 0;
+    char buf[8];
+    show("step", mk_step(&h, nullptr, 16));
+    show("slots out", mk_slots_step(&h, s, 1, nullptr, 8, counts));
+    show("slots counts", mk_slots_step(&h, s, 1, out, 8, nullptr));
+    show("mixed out", mk_slots_step_mixed(&h, 0, 4, s, 1, nullptr, 8, counts, &remain));
+    show("mixed counts", mk_slots_step_mixed(&h, 0, 4, s, 1, out, 8, nullptr, &remain));
+    show("tokens", mk_tokenize(&h, "x", 1, nullptr, 4));
+    show("text", mk_tokenize(&h, nullptr, 1, out, 4));
+    show("tokens2", mk_tokenize2(&h, "x", 1, nullptr, 4, 0, 1));
+    show("piece", mk_piece(&h, 1, nullptr, 8));
+    // allowed: no slots (a chunk alone), no buffer (the length), a counter that is not wanted
+    show("a chunk alone", mk_slots_step_mixed(&h, 0, 4, nullptr, 0, nullptr, 0, nullptr, nullptr));
+    show("tokens of 0", mk_tokenize(&h, "x", 1, nullptr, 0));
+    show("piece of 0", mk_piece(&h, 1, nullptr, 0));
+    long c = 0, d = 0, a = 0;
+    show("slot stats", mk_slot_stats(&h, 0, &c, nullptr, &a));
+    printf("%ld %ld\n", c, a);
+    show("slot stats", mk_slot_stats(&h, 0, &c, &d, &a));
+    printf("%ld %ld %ld\n", c, d, a);
+    c = a = 0;
+    mk_stats(&h, nullptr, &c, nullptr);
+    mk_stats(&h, nullptr, nullptr, &a);
+    printf("%ld %ld\n", c, a);
+    // and with every array
+    show("step", mk_step(&h, out, 16));
+    show("slots", mk_slots_step(&h, s, 1, out, 8, counts));
+    show("tokens", mk_tokenize(&h, "x", 1, out, 4));
+    show("piece", mk_piece(&h, 1, buf, 8));
+}
+'''
+
+
+class NullArrayTests(unittest.TestCase):
+    def test_a_null_array_is_refused_before_anything_runs(self) -> None:
+        src = (ROOT / "capi.cpp").read_text(encoding="utf-8")
+        a = src.index("\nnamespace {\n") + len("\nnamespace {\n")
+        err = src[a:src.index("\n// libllama's log during mk_new's", a)]
+        a = src.index("\nstruct Handle {\n")
+        guarded = src[a:src.index('\n}\n\nextern "C" {', a)]
+        calls = []
+        for head in ("static void slots_out(", "int mk_slots_step(", "int mk_slots_step_mixed(", "int mk_slot_stats(", "int mk_tokenize(",
+                     "int mk_tokenize2(", "int mk_piece(", "int mk_step_ahead(", "int mk_step(",
+                     "void mk_stats("):
+            a = src.index("\n" + head)
+            calls.append(src[a:src.index("\n}\n", a) + 3])
+        tu = NULL_TU.replace("@ERR@", err).replace("@GUARDED@", guarded).replace("@CALLS@", "".join(calls))
+        with tempfile.TemporaryDirectory(prefix="mk-capi-null-") as d:
+            cmd = compiler(d)
+            if cmd is None:
+                self.skipTest(NO_CXX)
+            t, exe = Path(d, "null.cpp"), Path(d, "null.exe")
+            t.write_text(tu, encoding="utf-8")
+            r = subprocess.run(cmd(t, exe, shared=False), cwd=d, capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        # (the result, the calls that ran, the message; -99: INT_MIN)
+        self.assertEqual([ln.rstrip() for ln in r.stdout.splitlines()], [
+            "step -1 0 a null array for the step's tokens", "slots out -1 0 a null array for the slots' tokens",
+            "slots counts -1 0 a null array for the slots' counts", "mixed out -1 0 a null array for the slots' tokens",
+            "mixed counts -1 0 a null array for the slots' counts", "tokens -99 0 a null array for the tokens",
+            "text -99 0 a null array for the text", "tokens2 -99 0 a null array for the tokens",
+            "piece -99 0 a null array for the token's bytes", "a chunk alone 0 1", "tokens of 0 -3 1", "piece of 0 -3 1",
+            "slot stats -1 0 a null array for a slot's counter", "0 0", "slot stats 0 0", "5 6 7", "6 7", "step 2 1", "slots 0 1", "tokens 3 1", "piece 3 1"], r.stderr)
+
+    def test_a_null_model_path_is_refused_before_the_vocabulary_s_thread(self) -> None:
+        # (that thread would end the process: nothing catches there)
+        src = (ROOT / "capi.cpp").read_text(encoding="utf-8")
+        a = src.index("void * mk_new_mtp(")
+        body = src[a:src.index("\n}\n", a)]
+        self.assertLess(body.index("if (!model) throw"), body.index("std::thread(load_vocab)"))
 
 
 class _Recorder:

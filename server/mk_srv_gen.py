@@ -15,6 +15,8 @@ from mk_think import THINK_CLOSE, ThinkCap, cap_for
 # prompt tokens below which the prompt line shows no rate: a few launches' latency (and with --agents the other slots'
 # cycles in between), not a throughput, which would read as a slow prefill
 RATE_MIN = 128
+# vLLM's request fields for constrained output, in the names its versions have had
+GUIDED_FIELDS = ("guided_json", "guided_regex", "guided_choice", "guided_grammar", "structured_outputs")
 
 
 class GenerateMixin:
@@ -63,6 +65,10 @@ class GenerateMixin:
             raise BadRequest("repetition_penalty must be a number")
         if rep != 1.0:
             self.warn_once("rep", "repetition_penalty is not supported by the megakernel and is ignored")
+        for k in GUIDED_FIELDS:
+            if body.get(k):
+                self.warn_once(k, f"{k} (vLLM's constrained output) is not supported by the megakernel and is ignored: the "
+                                  "reply is free text")
         if temp <= 0:
             temp, top_p, top_k, min_p = 0.0, 1.0, TOPK_MAX, 0.0
             desc = "greedy"

@@ -233,7 +233,6 @@ auto MKEngine::Impl::book_get() const -> Book {
     Book k;
     k.seq = seq;
     k.dv = dv_ids;
-    k.dv_n = dv_n;
     k.ctl = hctl;
     k.spans = spans;
     k.kv_top = kv_top;
@@ -249,7 +248,6 @@ void MKEngine::Impl::book_set(const Book & k) {
     seq = k.seq;
     cix.clear(); // (rebuilt from seq when a lookup next needs it)
     dv_set(k.dv);
-    dv_n = k.dv_n;
     hctl = k.ctl;
     CK(cudaMemcpy(hb.ctl, &hctl, sizeof(Ctl), cudaMemcpyHostToDevice));
     spans = k.spans;
@@ -266,7 +264,7 @@ void MKEngine::Impl::book_set(const Book & k) {
 
 void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
     if (dv_in.empty()) return;
-    dv_truncate(dv_base);
+    dv_reset();
     for (size_t i = dv_base; i < ids.size(); i++) {
         dv_ids.push_back(ids[i]);
         dv_in[ids[i]] = 1;
@@ -277,8 +275,10 @@ void MKEngine::Impl::dv_set(const std::vector<int> & ids) {
     const int rows = (int) dv_ids.size();
     if (dv_nw) CK(cudaMemcpy(dv_nw, &rows, sizeof(int), cudaMemcpyHostToDevice));
     if (hw.draft_ids == dv_dev) { // (cW's list: as dv_add)
+        hw.draft_ids = nullptr;
+        CK(mkl::set_cW(&rows, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
+        hw.draft_ids = dv_dev;
         hw.head_d.N = rows;
-        CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     }
 }
 

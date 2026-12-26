@@ -19,6 +19,7 @@ On WSL2 every device allocation is charged to Windows commit (also inside the VR
 CAPI_COMMIT_MIN_GB (default 45) of Windows commit free. CAPI_DEVOOM=0 skips them."""
 import ctypes
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -30,7 +31,8 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step",
-         "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead")
+         "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
+         "draft_list")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -792,17 +794,30 @@ def case_ctor_devoom(L):
 
 
 def case_policy(L):
-    # a constructor that throws after the engine is built (a bad MK_POLICY) deletes it
+    # a typing error in a setting is refused before the weights load; a constructor that throws after the engine is built (a
+    # MK_COPY_ORACLE file that is not there) deletes it
     v0 = vram()
-    os.environ["MK_POLICY"] = "garbage"  # (no key=value: set_policy throws after the Impl is built)
+    ok = True
+    for name, value, message in (("MK_POLICY", "garbage", "MK_POLICY: policy: expected key=value"), ("MK_KV", "K*=6,V*=x", "MK_KV: expected 4..8"),
+                                 ("MK_KV_WIN", "2o48", "MK_KV_WIN=2o48: expected an integer")):
+        os.environ[name] = value
+        t0 = time.monotonic()
+        h = new(L)
+        dt = time.monotonic() - t0
+        del os.environ[name]
+        ok &= check(not h and err(L).startswith(message), f"{name}={value}: refused ({'up' if h else err(L)})")
+        ok &= check(dt < 4.0, f"{name}={value}: refused after {dt:.1f} s (< 4: the vocabulary's thread, no weights)")
+        if h:
+            L.mk_free(h)
+    os.environ["MK_COPY_ORACLE"] = os.path.join(tempfile.gettempdir(), "mk-no-such-oracle")
     h = new(L)
     v1 = vram()
     note(f"VRAM MiB: before {v0}, after the failed start {v1}; engine: {'up' if h else err(L)}")
-    ok = check(not h, "MK_POLICY=garbage: the engine refuses to start")
+    ok &= check(not h, "a MK_COPY_ORACLE file that is not there: the engine refuses to start")
     ok &= check(v1 - v0 < 1024, f"the failed start left {v1 - v0} MiB behind (< 1024: the CUDA context)")
     if h:
         L.mk_free(h)
-    del os.environ["MK_POLICY"]
+    del os.environ["MK_COPY_ORACLE"]
     h = new(L)
     ok &= check(bool(h), "without it the engine starts", L)
     if h:
@@ -1646,6 +1661,113 @@ def case_cancel_F640(L):
     """cancel_F with the chunk the engine takes when 1024 tokens' scratch does not fit beside the cache. With every gate / up
     pair fused (plain Q4_K_M) that scratch cannot hold the stop's checkpoint: it is copied straight from the live state"""
     return cancel_keeps(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"}, 640)
+
+
+def case_draft_list(L):
+    """The draft vocabulary on the device (mk_draft_vocab, which also compares it with the host's) of a conversation with
+    more words outside the base list than it has rows for: the ones used last, the same list after a rewind, an unpark and
+    a reset, and the same greedy ids whatever it holds. A seeded sampled reply, whose rows add words of their own, repeats
+    with its list on a reused prefix, and the next prompt's list is its text's alone."""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8"})
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_draft_vocab.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_park.argtypes = [vp, ctypes.c_int]
+    L.mk_unpark.argtypes = [vp, ctypes.c_int]
+    rows, free = 4095, 512  # (engine_impl.h: DV_WORDS, DV_FREE)
+    with open(DV, "rb") as f:
+        raw = f.read()
+    base = list(struct.unpack(f"<{len(raw) // 4}i", raw))
+    base += base[-1:] if len(base) % 2 else []
+    known = set(base)
+    h = new(L, 16384)
+    if not check(bool(h), "the engine starts", L):
+        return False
+    L.mk_store_budget(h, 4 * GiB)
+    rng = random.Random(4)
+    words = rng.sample([i for i in range(200000) if i not in known], 5200)
+    text = [w for i, w in enumerate(words) for w in ((w, words[rng.randrange(i + 1)]) if i % 3 == 0 else (w,))]
+    prompt = ids(L, h)
+    toks = text + list(prompt[0])
+    P = len(text) // 32 * 32
+
+    def of_text(t):
+        first = [x for x in dict.fromkeys(t) if x not in known]
+        if len(first) <= rows:
+            return first
+        last = {x: i for i, x in enumerate(t) if x not in known}
+        return sorted(last, key=last.get)[-(rows - free):]
+
+    def dv():
+        """the words after the base list (its rows come in pairs: an odd one is there twice)"""
+        n = L.mk_draft_vocab(h, None, 0)
+        assert n >= len(base), err(L)
+        a = (ctypes.c_int * n)()
+        assert L.mk_draft_vocab(h, a, n) == n and list(a[:len(base)]) == base and n % 2 == 0, err(L)
+        v = list(a[len(base):])
+        return v[:-1] if len(v) > 1 and v[-1] == v[-2] else v
+
+    def feed(t, cks=()):
+        first = L.mk_prefill_cks(h, (ctypes.c_int * len(t))(*t), len(t), (ctypes.c_int * max(len(cks), 1))(*cks), len(cks), -1)
+        assert first >= 0, err(L)
+        return first
+
+    def decode(first, n=200):
+        out, got = (ctypes.c_int * 16)(), [first]
+        while len(got) < n:
+            k = L.mk_step(h, out, 16)
+            assert k > 0, err(L)
+            got += list(out[:k])
+        return got
+
+    greedy = lambda: L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)  # noqa: E731
+    greedy()
+    first = feed(toks, (2048, P))
+    want = of_text(toks)
+    ok = check(dv() == want and len(want) == rows - free, f"{len(set(toks) - known)} words outside the base list: the "
+                                                          f"{len(want)} used last are listed, on the device too", L)
+    ids0 = decode(first)
+    own = [x for x in dict.fromkeys(ids0[1:]) if x not in known and x not in set(want)]  # (the first is the prefill's)
+    ok &= check(dv() == want + own, f"a greedy reply adds its own {len(own)} new words", L)
+    ok &= check(L.mk_rewind_to(h, 2048) == 0 and dv() == of_text(toks[:2048]), "back to 2048: the list of that text", L)
+    ok &= check(feed(toks[2048:], (P,)) == first and dv() == want and decode(first) == ids0,
+                "the rest again: the fresh prompt's list and greedy ids", L)
+    pid = L.mk_park(h, 1)
+    L.mk_reset(h)
+    ok &= check(dv() == [], "a reset: the base list", L)
+    feed(toks[100:900])
+    ok &= check(pid > 0 and L.mk_unpark(h, pid) == 0 and L.mk_rewind_to(h, P) == 0 and feed(toks[P:]) == first and dv() == want,
+                "parked, unparked and resumed: the same list", L)
+    ok &= check(L.mk_set_policy(h, b"newest=0") == 0 and L.mk_rewind_to(h, P) == 0 and feed(toks[P:]) == first
+                and dv() == [x for x in dict.fromkeys(toks) if x not in known][:rows] and decode(first) == ids0,
+                "newest=0: the first 4,095 words, the same greedy ids", L)
+    L.mk_set_policy(h, b"")
+
+    def sampled(at):
+        L.mk_set_sampling(h, 1.0, 0.95, 20, 0.0, 77)
+        if at:
+            assert L.mk_rewind_to(h, at) == 0, err(L)
+        else:
+            L.mk_reset(h)
+        got = decode(feed(toks[at:], () if at else (P,)))
+        return got, dv()
+
+    got, listed = sampled(0)
+    fed = set(listed) - set(want) - set(got)
+    ok &= check(len(fed) > 0, f"a sampled reply: {len(fed)} words of its rows are listed", L)
+    ok &= check(sampled(P) == (got, listed) and sampled(0) == (got, listed), "resumed, and on a fresh sequence: the same ids and list", L)
+    greedy()
+    ok &= check(L.mk_rewind_to(h, P) == 0 and feed(toks[P:]) == first and dv() == want, "the next prompt: its text's words alone", L)
+    ok &= check(decode(first) == ids0, "and the greedy ids")
+    ok &= check(L.mk_set_policy(h, b"feed=0") == 0, "feed=0", L)
+    got0, listed0 = sampled(P)
+    ok &= check(not set(listed0) - set(want) - set(got0), "feed=0: no word but the text's and the reply's", L)
+    L.mk_free(h)
+    return ok
 
 
 def case_ck_exact(L):
