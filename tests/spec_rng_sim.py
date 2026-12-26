@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Does keying the sampling random numbers by position bias the engine's speculative sampling? A CPU replica of the
 sampled decode loop of qwen38_mk.cu: sample_targets (per-token rule with sampled drafts), main_control, the MTP draft
-chain with the confidence gates (the default gates at 7 drafts; chain=1 or chain=2) and draft_sample, plus a policy
-the engine does not have, blk=1 (block verification of sampled drafts), with the device's counter-based urand
-(splitmix64) and its keys:
+chain with the confidence gates (the default gates at 7 drafts; chain=1 or chain=2) and draft_sample, and the policy blk=1
+(block verification of sampled drafts: sample_block; tests/test_spec_block.py runs the device's own code), with the device's
+counter-based urand (splitmix64) and its keys:
   acceptance of row i (position n + i): urand(seed, 2 (n + i)); residual / bonus draw: urand(seed, 2 (n + i) + 1);
   blk eta_i: urand(seed, 2 (n + i - 1)); a draft at absolute position x: urand(seed ^ 0xD1B54A32D192ED03, x).
 The "fix" configurations salt the blk etas and the drafts with the launch's start position (mix); "tok_chain2_fix" is

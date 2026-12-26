@@ -124,6 +124,18 @@ before a launch at n only when m + i <= n + 1, that is when its drafts, from n +
 off with n + 2). One opt-in `MK_POLICY` setting needs a restriction: `chain=2` with sampled drafts runs without drop
 gates (dropping a draft on its own probability selects which drafts get verified: biased).
 
+The policy key `blk=1` verifies a cycle's sampled drafts together instead of one by one (block verification,
+[arXiv 2403.10444](https://arxiv.org/abs/2403.10444)): draft i has the weight w_i = min(1, w_(i-1) p / q'), and the last
+draft whose number lies below its threshold ends the accepted block, so a draft that p / q' alone would have rejected
+stays when the ones around it have weight to spare. The output keeps its distribution, and no rule that sees one chain
+accepts more of it. It reads numbers and drafts behind the point where it stops, and those positions are drafted and
+verified again, so its numbers and its drafts' carry the cycle's start position besides the seed and their own. With
+that, everything a later cycle takes from an earlier one is independent of its numbers: the draft vocabulary's new
+words, the gates, and with `reuse=1` the main model's own distributions behind a rejected draft, which are mixed into
+the next drafts where their text comes back to the same word. `tests/test_spec_block.py` runs the kernel's code in a small
+model whose law is known (exact; far off without the start position), `scripts/spec_cycles.py` compares every cycle of
+real replies with a second copy of both rules.
+
 **unsloth UD-Q4_K_XL** (`Qwen3.8-27B-UD-Q4_K_XL.gguf`, 17.6 GB: Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_XS per tensor plus a
 few Q3_K, IQ3_S and IQ4_NL) puts its extra bits where the decode spends its time: its FFN gate / up average 5.1 bits
 per weight against Q4_K's 4.5, so a cycle reads more weight bytes than with the plain Q4_K_M. Its MTP block (Q6_K in
@@ -220,12 +232,14 @@ model and all 15 `blk.64` tensors are there. A model file without the layer (`bl
 or MTP KV slot (1/17 of the KV cache), and the prefill skips the MTP block's K / V. Greedy output equals the drafted
 engine's at depth 0 bit for bit (checked on UD-Q4_K_XL).
 
-The draft head gets the same treatment (`MK_DRAFT_Q4`, on by default; `MK_DRAFT_Q4=0` turns it off and saves its 91 MiB
-of VRAM): the 33,280 rows of the draft vocabulary are re-quantized from `output`'s rows to a Q4_K copy at load (0.8 s),
-which every draft pass reads instead of the shared lm_head rows (0.69x the bytes, contiguous). Tokens added to the draft
-vocabulary on the fly still come from lm_head. Greedy output and the sampled distribution are unchanged (the main head
-verifies); the policy key `dq4=0|1` switches it at run time. It adds ~2% to greedy decode on short prompts (the same
-cycles and accepted drafts) and nothing measurable at 38k and 101.6k.
+The draft head reads a sketch of its rows (`MK_DRAFT_SK`, on by default; [SKETCH.md](SKETCH.md)): the signs of 2,560 projections of
+each of the 33,280 rows of the draft vocabulary and a few numbers per row, 11 MiB, made at load. Each draft pass estimates
+every row from it and scores the best 8 of each block with lm_head's rows, an eighth of the bytes of all rows in Q4_K.
+Tokens added to the draft vocabulary on the fly are scored from lm_head as they stream. Greedy output and the sampled
+distribution are unchanged (the main head verifies); the policy key `dsk=0|1` switches it at run time. Without it
+(`MK_DRAFT_SK=0`), and in the parallel slots' batched draft passes, the draft head reads a Q4_K copy of its rows
+(`MK_DRAFT_Q4`, 91 MiB, 0.8 s to make; `0`: lm_head itself). `MK_HEAD_SK=1` lets the main head use a table of one bit per
+weight of the whole output layer.
 
 Gate and up projections of different types (25 of the 65 layers of UD-Q4_K_XL) are read each in its own type over the
 shared activations in decode. In prefill one mixed-type fused GEMM computes both (warps 0-3 gate rows, warps 4-7 up

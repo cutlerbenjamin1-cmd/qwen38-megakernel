@@ -381,8 +381,6 @@ Profile Inspector, for every CUDA program started afterwards. Under WSL2 the clo
 |---|---|---|---|
 | short prompt, q8_0, 4 drafts | 23.10 ms per cycle | 22.59 | -2.2% |
 | the same, 7 drafts | 25.22 ms | 24.68 | -2.1% |
-| 97k context, preset F, 4 drafts | 32.99 ms | 32.85 | -0.4% |
-| the same, 7 drafts | 37.58 ms | 36.98 | -1.6% |
 
 - **How:** two runs per cell, in the order full, lower, lower, full clock.
 - **Output:** `scripts/exactness.py` passed 91 of 91 checks in 65 minutes at 10,101 MHz, with the greedy results of a run
@@ -700,7 +698,7 @@ either.
     window: identical
     (`scripts/exactness.py`, the long check);
   - the same essay under five draft policies, from no gates to tight gates: identical to no drafts (the policy check of
-    that release; the script's has fourteen: [BUILDING.md](BUILDING.md#checking-a-build)).
+    that release; the script's has fifteen: [BUILDING.md](BUILDING.md#checking-a-build)).
 - **llama.cpp's greedy output depends on drafting.** Its greedy answers to the 282 questions (b12024, 2026-11-06) differ
   from its own at no drafts on 113 at 4 drafts and 113 at 7; 72 of the 113 at 4 drafts are under 1,000 tokens. It repeats
   itself: a fresh no-draft server gave the first 120 questions' answers back byte for byte, the 73 of them that differ from

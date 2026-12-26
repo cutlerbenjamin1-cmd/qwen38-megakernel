@@ -85,6 +85,10 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_L2_TUNE
 #define MK_L2_TUNE 0
 #endif
+// MK_SK_DELAY=1 (tests): delays at the sketch's hand-over points, chosen by env MK_SK_DELAY (sketch.cuh sk_wait)
+#ifndef MK_SK_DELAY
+#define MK_SK_DELAY 0
+#endif
 // MK_DEV=1 (make dev, build.ps1 -Dev): the developer build, for a kernel change's first tests: one device module (the
 // one-sequence decode kernel and the prefill kernels; no parallel slots) with the kernels of one model file's weight types
 // only (mk_dev_types). It compiles in about a third of the time and is never packaged.
@@ -369,6 +373,15 @@ struct ModelW {
     // draft head reads instead; 0 rows: off. Rows past it (tokens dv_add appended) come from lm_head.
     const uint8_t * dq4;
     int dq4_n;
+    // the 1-bit sketches of output.weight (sketch.cuh), tiles and rotation table: the draft vocabulary's (row r = lm_head row
+    // draft_ids[r]), the rows the draft head screens with it (0: off); the whole output layer's, its largest factor, 1: the main head reads it
+    const uint8_t * sd, * sd_rot;
+    const uint8_t * sk;
+    const __half * sk_rot;
+    int sk_draft;
+    float sk_gmax;
+    int sk_main;  // (2: beside the full pass, every row compared)
+    int sk_delay; // -DMK_SK_DELAY=1 builds: the hand-over points that wait (sketch.cuh SKW_*)
     int embd_t; // token_embd's type: T_Q4K, T_Q6K or T_Q8_0 (ggml rows, embd_rb<type>() bytes)
     int tune;   // TUNE_* bits: forms of a phase with the same bits, switched at run time (policy tune=)
     int mix8, mix5; // all-q8 slots at contexts past this many positions run the low-bit slots' decode attention (the same
@@ -408,8 +421,10 @@ struct Ctl {
     float dconf[MAXD];
     float dchain;
     int nd_prod, nd_stop;
-    int dsmp; // the drafts in tok[1..] were sampled from q' (cB.dq; speculative sampling with sampled drafts)
-    int pad[4];
+    int dsmp; // the drafts in tok[1..] were sampled from q' (cB.dq; speculative sampling with sampled drafts): 1, or 2 when
+              // their random numbers carried the launch's salt (Launch::blk). 0: point masses
+    int old_T, old[MAXD]; // the last decode launch's rows and their tokens (tok before the new drafts overwrite it); 0: none
+    int pad[3];
 };
 static_assert(sizeof(Ctl) % 4 == 0 && sizeof(Ctl) / 4 <= NT, "the ctl egress copies Ctl one 4-byte word per thread of a block");
 
@@ -443,6 +458,8 @@ struct Bufs {
     float2 * aml;
     float *h_hist, *hm;
     const float2 * rope; // [ctx][32] (cos, sin) of pos * base^(-2i/64)
+    uint8_t * skm;     // [SKM_BYTES] the main head's hand-over on the sketch (sk_head_open, sk_head_round)
+    uint8_t * skact;   // [RMAX][SK_ACT] the final rows turned for a sketch of output.weight (sk_rotate; sd_rotate: [][SD_ACT])
     float2 * blk_best; // per block: best (logit, id) per row, or the TOPK_MAX best when sampling
     float * lmscr;     // lm_head<16, true>: the rows' true logits, one 128 B line per (row pair, warp) [VOCAB / 2 + nwarps][32]
     float2 * blk_lse;  // per block: (max, sum of exp) of the draft logits (draft confidence); [NSEQ][grid]: row t is lane
@@ -525,6 +542,12 @@ struct Launch {
         float temp, top_p, min_p;
         unsigned long long seed;
     } ln[NSEQ];
+    // the sampled drafts a solo launch makes: 1: the next launch judges them as one block (sample_block), and the random numbers
+    // of the drafts and of that test carry its start position (launch_salt); 0: the per-token rule, numbers by position
+    int blk;
+    // with blk: a draft step whose context ends like that of a row behind the last rejection mixes this row's distribution
+    // into its own (draft_reuse)
+    int reuse;
 };
 constexpr int TOPK_MAX = 32; // candidates kept per main lm_head row when sampling
 constexpr int LM_RB = 16;    // rows per block in Bufs::blk_best: lm_head<16> (the deep and the 16-row batched passes)
@@ -533,7 +556,8 @@ static_assert(MAXD <= LM_RB && MAXT <= LM_RB, "blk_best rows");
 enum {
     PH_EMBED, PH_ATTN_PROJ, PH_ATTN_CORE, PH_ATTN_COMB, PH_RESID_O, PH_DN_PROJ, PH_DN_CORE, PH_RESID_SOUT, PH_FFN_GU,
     PH_FFN_DOWN, PH_LMHEAD, PH_MTP_M0, PH_MTP_EH, PH_MTP_ATTN_PROJ, PH_MTP_ATTN_CORE, PH_MTP_ATTN_COMB, PH_MTP_RESID_O,
-    PH_MTP_FFN_GU, PH_MTP_FFN_DOWN, PH_MTP_LMHEAD, PH_MTP_KV_M0, PH_MTP_KV_EH, PH_MTP_KV_PROJ, PH_COUNT
+    PH_MTP_FFN_GU, PH_MTP_FFN_DOWN, PH_MTP_LMHEAD, PH_MTP_KV_M0, PH_MTP_KV_EH, PH_MTP_KV_PROJ, PH_MTP_ROT,
+    PH_LM_ROT, PH_LM_SK, PH_COUNT
 };
 // the grid barrier's go word, cB.bar + GS_GO (gs_arrive_wait)
 constexpr int GS_GO = 32;
@@ -554,6 +578,52 @@ constexpr int mk_min_grid(int rows) {
 }
 static_assert(mk_min_grid(MAXT) <= MK_MAX_GRID, "grid size");
 constexpr int DQ4_RB = D / 256 * 144; // MK_DRAFT_Q4: bytes of one Q4_K lm_head row (ModelW::dq4)
+
+// The 1-bit sketches of output.weight (built by sketch.cu, read by sketch.cuh): signs of a row's turned values, 256 per block of it, and per
+// block the factor that makes their estimate of the logit right on average. Tiles of 16 rows, the signs in the 1-bit MMA's fragment
+// order (512 B per block).
+// The main head's (SK_*, the whole vocabulary, row = token id): a row less the mean row c and its parts along SK_J fixed directions
+// u_j, turned by one random rotation per 256 values. Behind the signs
+//   SK_G: half2 [8 row pairs (r, r + 8)][SK_NB], the factors g
+//   SK_C: int8 [16][SK_J], the rows' coefficients of the activation's parts along the directions, times SK_S's step
+//   SK_S: fp16 [4][16]: the coefficients' step, the error bound's row number rho (rounded up), the largest g, 0
+// Rotation table: per 256-block SK_ROT outputs of 256 fp16 each: the 256 turned values, then c and the directions; the inputs
+// in the activation buffers' order (QBuf: the A bytes of the block's 8 units, then the B bytes). At SK_GRAM fp32 [SK_NB][SK_J][SK_J]:
+// the directions' products with each other inside each block.
+constexpr int SK_NB = D / 256, SK_J = 8, SK_ROT = 256 + 1 + SK_J;
+constexpr int SK_G = SK_NB * 512, SK_C = SK_G + 16 * SK_NB * 2, SK_S = SK_C + 16 * SK_J, SK_TILE = SK_S + 4 * 16 * 2, SK_NT = VOCAB / 16;
+static_assert(SK_TILE % 128 == 0 && VOCAB % 16 == 0, "sketch tiles: whole lines, full tiles");
+constexpr int SK_GRAM = SK_NB * SK_ROT * 256, SK_ROTN = SK_GRAM + 2 * SK_NB * SK_J * SK_J; // (in fp16 words)
+// The bound (docs/SKETCH.md has the proof): logit <= estimate + H rho + small terms, all but a chance exp(-SK_Z^2 / 2) per row, H the
+// activation row's number. SK_CLIP: the turned values' range in standard deviations; SK_VDITH: their random rounding's share of a
+// block's variance, times 255 / g^2 (64 step^2 with step = SK_CLIP / (16 127), four times over for the parts along the directions);
+// SK_DET: the part of rho that is no multiple of SK_Z is at most this share of it; SK_RERR: the largest spectral norm of a rotation
+// table's rounding errors; SK_S1: the activation's parts along the directions sum to at most SK_S1 H
+constexpr float SK_CLIP = 5.f, SK_Z = 7.9f, SK_VDITH = 4.f * 255.f * 64.f * SK_CLIP * SK_CLIP / (256.f * 127.f * 127.f);
+constexpr float SK_RERR = 5e-4f, SK_S1 = 8.f, SK_DET = 0.05f;
+// a turned activation row (Bufs::skact): SK_NB x 8 bit planes of 256 values (uint2 [SK_NB][32], the MMA's B fragments), then per
+// 256-block 32 floats: the int sums of its 8 32-groups, what clipping cut off in each, the step, |h_b|^2, h_b's products with c
+// and the directions
+enum { SKA_X = 0, SKA_CL = 8, SKA_D = 16, SKA_SS = 17, SKA_P = 18, SKA_N = 32 };
+static_assert(SKA_P + 1 + SK_J <= SKA_N, "sketch: a block's activation scalars");
+constexpr int SK_PLB = SK_NB * 256, SK_ACT = SK_PLB + SK_NB * SKA_N * 4;
+// The draft head's (SD_*, the draft vocabulary's rows in its order; no bound, so half the signs do): of a row less c, per SD_K values, the parts
+// along 256 random orthonormal directions inside the subspace that holds most of the head's own rows. The factors half2 [8 row
+// pairs][SD_GN] behind the signs. Table: int8 [SD_NB][SD_ROT][SD_K], the directions, then c, inputs in the activation buffers' order;
+// at SD_STEP their steps, fp32 [SD_NB][SD_ROT]
+constexpr int SD_NB = 10, SD_K = D / SD_NB, SD_ROT = 256 + 1, SD_GN = (SD_NB + 3) / 4 * 4, SD_TILE = SD_NB * 512 + 8 * SD_GN * 4;
+static_assert(SD_K == 512 && SD_TILE % 128 == 0, "sd_rotate's items; whole lines");
+constexpr int SD_STEP = SD_NB * SD_ROT * SD_K, SD_TAB = SD_STEP + SD_NB * SD_ROT * 4; // (bytes)
+// its turned row: SD_NB x 8 bit planes, then per block 16 words: the sums of its 32-groups, the step, the product with c
+enum { SDA_X = 0, SDA_D = 8, SDA_C = 9, SDA_N = 16 };
+constexpr int SD_PLB = SD_NB * 256, SD_ACT = SD_PLB + SD_NB * SDA_N * 4;
+// counters at SKM_STAT of cB.skm: rows compared with the full pass (policy msk=2), those that differ, extra rounds, launches that took the
+// full pass; the rows scored (benches)
+enum { SKMT_ROWS, SKMT_BAD, SKMT_ROUNDS, SKMT_FULL, SKMT_SCORED, SKMT_N };
+// the main head's hand-over buffer, the least blocks it runs on, the tiles whose bounds a block can hold
+constexpr int SKM_BYTES = 80 << 10, SKM_STAT = SKM_BYTES - 64, SKM_GRID = 82, SKM_TILES = 190;
+static_assert(SKM_GRID * SKM_TILES >= SK_NT, "a block's bounds");
+constexpr int SKD_CAP = 4096; // the draft head's estimates per block (sk_draft_head's shared memory)
 // the slot rows of a lane verifying T tokens in a batched pass: T <= 5 as they are, else an 8-row slot (padding rows, as a
 // solo MAXT-row pass: the host keeps the slot's rows in one attention partition)
 __host__ __device__ constexpr int lane_slot(int T) { return T <= 5 ? T : MAXT; }
@@ -621,7 +691,7 @@ struct Out {
 constexpr unsigned long long mk_abi_sig() {
     const unsigned long long v[] = {sizeof(ModelW), sizeof(Bufs), sizeof(PBufs), sizeof(Launch), sizeof(Ctl), sizeof(pf::WMat),
                                     sizeof(pf::Out), NVIEW, MAXT, MAXD, RMAX, NSEQ, MK_SPEC_LOG, MK_TEST_NAN, MK_TEST_SLOTS_FAIL, MK_KV_EMU,
-                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE, MK_DEV, offsetof(Launch, view),
+                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE, MK_SK_DELAY, MK_DEV, offsetof(Launch, view),
 #ifdef __CUDA_ARCH_LIST__
                                     __CUDA_ARCH_LIST__, // (nvcc: the -arch list, e.g. 860)
 #endif

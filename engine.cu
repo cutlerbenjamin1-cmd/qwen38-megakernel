@@ -397,6 +397,7 @@ MKEngine::Impl::~Impl() {
     try { // (CK throws; a destructor must not)
         if (live >= 0) lane_out(); // (a slot the last slot call left live)
         print_profile();
+        if (hw.sk_main == 2 || (hw.sk_main && mk_verbose())) sk_report();
         mem_mark("at exit");
         ck_wait_restore();
     } catch (const std::exception & e) {
@@ -510,6 +511,15 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
 #endif
     L.gate_chain = pol.gate_chain;
     L.spec_smp = smp_temp > 0.f && pol.h1;
+    L.blk = L.spec_smp && pol.blk && live < 0;
+    L.reuse = L.blk && pol.reuse;
+    if (L.blk && pol.g7) {
+        for (int k = 0; k < MAXD - 1; k++) L.gate_drop[k] = L.gate_stop[k] = 0.f;
+        L.gate_stop[3] = pol.bstop >= 0.f ? pol.bstop : Policy::bstop_at(hctl.n);
+#if MK_MAXD > 8
+        for (int k = MAXT - 1; k < MAXD - 1; k++) L.gate_stop[k] = pol.dstop;
+#endif
+    }
     // chain=2 with sampled drafts: the chain holds the drafted token's own q' probability, so a drop gate on it would
     // pick which drafts get verified by their value (biased output: tests/spec_rng_sim.py); stop gates only
     if (L.gate_chain == 2 && L.spec_smp)
@@ -565,7 +575,8 @@ void MKEngine::Impl::launch_end(bool recorded) {
 static const char * const kPhName[PH_COUNT] = {
     "embed", "attn_proj", "attn_core", "attn_comb", "resid_o", "dn_proj", "dn_core", "resid_sout", "ffn_gu", "ffn_down",
     "lm_head", "mtp_m0", "mtp_eh", "mtp_attn_proj", "mtp_attn_core", "mtp_attn_comb", "mtp_resid_o", "mtp_ffn_gu",
-    "mtp_ffn_down", "mtp_lm_head", "mtp_kv_m0", "mtp_kv_eh", "mtp_kv_proj"};
+    "mtp_ffn_down", "mtp_lm_head", "mtp_kv_m0", "mtp_kv_eh", "mtp_kv_proj", "mtp_rot",
+    "lm_rot", "lm_sketch"};
 
 // MK_PROF_DUMP: one launch's raw stamps, times in ns (56-bit globaltimer, wrap-safe like prof_collect): per barrier its
 // phase, end (after the launch start), duration, fill mark and every block's arrival (after the phase start; -1: none,
@@ -656,8 +667,10 @@ void MKEngine::Impl::alt_next() {
 void MKEngine::Impl::alt_print() const {
     // The clocks drift during a run by more than the arms differ. So a launch counts by its neighbours: a phase's time over
     // the median of the launches with as many rows, less the median of that ratio over the launches around it, whatever
-    // their arm and rows (each arm runs once a round, so a window holds about as many of each).
-    constexpr int NEAR = 8;
+    // their arm and rows. Not over itself: it would be its own median once in 17 times, and those zeros pull a small
+    // difference towards 0. And each neighbour less its own arm's effect, since without the launch its arm is the rarer
+    // one around it; the effects come out of the pass before.
+    constexpr int NEAR = 8, PASSES = 4;
     const int n = (int) alt_seq.size();
     const auto med = [](std::vector<double> v) {
         std::sort(v.begin(), v.end());
@@ -665,9 +678,12 @@ void MKEngine::Impl::alt_print() const {
         return !k ? 0.0 : k % 2 ? v[k / 2] : 0.5 * (v[k / 2 - 1] + v[k / 2]);
     };
     const auto ms = [&](int i, int ph) {
-        if (ph < PH_COUNT) return (double) alt_seq[i].ms[ph];
+        const auto & m = alt_seq[i].ms;
         double x = 0;
-        for (int k = 0; k <= PH_LMHEAD; k++) x += alt_seq[i].ms[k];
+        for (int k = ph < PH_COUNT ? ph : 0; k <= (ph < PH_COUNT ? ph : (int) PH_LMHEAD); k++) x += m[k];
+        // (a head on the sketch has phases of its own: an arm with it and one without compare by the whole head)
+        if (ph == PH_LMHEAD || ph == PH_COUNT) x += m[PH_LM_ROT] + m[PH_LM_SK];
+        if (ph == PH_MTP_LMHEAD) x += m[PH_MTP_ROT];
         return x;
     };
     if (const char * f = getenv("MK_PROFILE_ALT_FILE"); f && *f) {
@@ -694,11 +710,23 @@ void MKEngine::Impl::alt_print() const {
         for (int i = 0; i < n; i++)
             if (const double m = mid[ph][alt_seq[i].T]; m > 0) r[i] = ms(i, ph) / m - 1;
         rel[ph].assign(n, NAN);
-        for (int i = 0; i < n; i++) {
-            std::vector<double> w;
-            for (int k = std::max(0, i - NEAR); k <= std::min(n - 1, i + NEAR); k++)
-                if (!std::isnan(r[k])) w.push_back(r[k]);
-            rel[ph][i] = r[i] - med(w);
+        std::vector<double> eff(alt.size(), 0.0);
+        for (int pass = 0; pass < PASSES; pass++) {
+            for (int i = 0; i < n; i++) {
+                std::vector<double> w;
+                for (int k = std::max(0, i - NEAR); k <= std::min(n - 1, i + NEAR); k++)
+                    if (k != i && !std::isnan(r[k])) w.push_back(r[k] - eff[alt_seq[k].arm]);
+                rel[ph][i] = w.empty() ? NAN : r[i] - med(w);
+            }
+            double mean = 0;
+            for (size_t a = 0; a < alt.size(); a++) {
+                std::vector<double> v;
+                for (int i = 0; i < n; i++)
+                    if (alt_seq[i].arm == (int) a && !std::isnan(rel[ph][i])) v.push_back(rel[ph][i]);
+                eff[a] = med(v);
+                mean += eff[a] / alt.size();
+            }
+            for (double & e : eff) e -= mean;
         }
     }
     const auto stat = [&](int ph, int T, int arm) { // (T 0: every launch)
@@ -1162,14 +1190,17 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 
 // "key=value,...": depth=0|1|2 (see Impl::Policy), dmin=N; on-device early stop (Launch::gate_*): drop=F,
 // stop=F (every draft), dropK=F / stopK=F (draft K = 1 .. MAXD - 1), chain=0|1; h1=0|1 (sampled drafts when
-// sampling); dq4=0|1 (MK_DRAFT_Q4=1 only: the draft head reads lm_head / its Q4_K copy; kept until changed);
+// sampling); dq4=0|1 (the draft head without the sketch reads lm_head / its Q4_K copy, made at the first 1; kept until changed);
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
-// g7=0|1 (the depth > 5 gates, Impl::Policy); dstop=F, tier=F (the deep chain's, Impl::Policy); blk=0 only (blk=1, block verification of sampled drafts, is refused);
+// g7=0|1 (the depth > 5 gates, Impl::Policy); dstop=F, tier=F (the deep chain's, Impl::Policy);
+// blk=0|1, bstop=F, reuse=0|1 (block verification of sampled drafts, its one gate, its rejected rows, Impl::Policy);
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
 // forms of the decode kernel with the same bits: tune=N (the sum of TUNE_* bits), mix8=N, mix5=N (all-q8 K / V layers past
 // position N run the low-bit layers' attention: 8-row launches, launches of up to 5 rows);
+// dsk=0|1, msk=0|1: the draft head, the main head without / with the 1-bit sketch of output.weight (other drafts, the same replies);
+// msk=2: the main head with it and without, every row compared (the counts to stderr when msk changes and at the end);
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
     int dq4 = -1; // (applied once every item is read)
@@ -1180,6 +1211,15 @@ void MKEngine::set_policy(const std::string & spec) {
 }
 
 void MKEngine::Impl::set_tune(const Policy & p) {
+    if (const int sd = sk_on(p); sd != hw.sk_draft) {
+        hw.sk_draft = sd;
+        CK(mkl::set_cW(&hw.sk_draft, sizeof(int), offsetof(ModelW, sk_draft)));
+    }
+    if (const int sm = sk_main_on(p); sm != hw.sk_main) {
+        if (hw.sk_main == 2) sk_report();
+        hw.sk_main = sm;
+        CK(mkl::set_cW(&hw.sk_main, sizeof(int), offsetof(ModelW, sk_main)));
+    }
     // (MK_ATT_I8's int8 queries give other bits than the low-bit layers' attention: there the default is off)
     const int mix8 = hb.att_i8 && p.mix8 == Policy{}.mix8 ? INT_MAX : p.mix8;
     if (hb.att_i8 && (mix8 != INT_MAX || p.mix5 != INT_MAX))
@@ -1232,12 +1272,11 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "dctx") pol.dctx = pol_int(k, v, 0, INT_MAX, "a position >= 0"); // from position dctx on: at most 4 drafts
         else if (k == "chain") pol.gate_chain = pol_int(k, v, 0, 2, "0, 1 or 2");
         else if (k == "h1") pol.h1 = pol_int(k, v, 0, 1, "0 or 1");
-        else if (k == "blk") {
-            if (pol_int(k, v, INT_MIN, INT_MAX, "an integer"))
-                throw std::runtime_error("policy blk=" + v + " was removed (block verification of sampled drafts; blk=0 is the only value)");
-        }
+        else if (k == "blk") pol.blk = pol_int(k, v, 0, 1, "0 or 1");
+        else if (k == "bstop") pol.bstop = gate(k, v);
+        else if (k == "reuse") pol.reuse = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "mtpq") throw std::runtime_error("policy mtpq was removed: the MTP block is always re-quantised to Q4_K");
-        else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // MK_DRAFT_Q4=1 only; from the next launch
+        else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // from the next launch
         else if (k == "copy") pol.copy = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "cmin") pol.cmin = pol_int(k, v, 4, 64, "an integer from 4 to 64");
         else if (k == "cmiss") pol.cmiss = pol_int(k, v, 0, 16, "an integer from 0 to 16");
@@ -1247,6 +1286,8 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "newest") pol.newest = pol_int(k, v, 0, 1, "0 or 1"); // (from the next prefill)
         else if (k == "feed") pol.feed = pol_int(k, v, 0, TOPK_MAX, "an integer from 0 to 32");
+        else if (k == "dsk") pol.dsk = pol_int(k, v, 0, 1, "0 or 1"); // (without a sketch, MK_DRAFT_SK=0 or no draft vocabulary: no effect)
+        else if (k == "msk") pol.msk = pol_int(k, v, 0, 2, "0, 1 or 2"); // (without MK_HEAD_SK=1: no effect)
         else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 3");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
@@ -2067,6 +2108,21 @@ std::vector<int> MKEngine::draft_vocab() {
     if (n > 0) CK(cudaMemcpy(v.data(), I.hw.draft_ids, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost));
     if (v != I.dv_ids || I.hw.head_d.N != n) throw std::runtime_error("draft vocabulary: the device's rows differ from the host's list");
     return v;
+}
+
+void MKEngine::last_cycle(int * info, float * conf, float * rows, float * props) {
+    p_->own_live();
+    p_->live_ok("last_cycle");
+    const Ctl & c = p_->hctl;
+    static_assert(MAXD <= 16, "info's and conf's room");
+    const int T = c.n_out > 0 && p_->wd_mode == MODE_DECODE ? p_->run.T : 0, nd = p_->nd_avail;
+    std::fill(info, info + 37, 0);
+    info[0] = T, info[1] = c.n_acc, info[2] = nd, info[3] = c.n, info[4] = c.dsmp;
+    std::copy(c.tok, c.tok + MAXD, info + 5);
+    std::copy(c.tgt, c.tgt + MAXD, info + 21);
+    if (conf) std::copy(c.dconf, c.dconf + MAXD, conf);
+    if (rows && T > 0) CK(cudaMemcpy(rows, p_->hb.cand, (size_t) T * TOPK_MAX * sizeof(float2), cudaMemcpyDeviceToHost));
+    if (props && nd > 0) CK(cudaMemcpy(props, p_->hb.dq, (size_t) nd * TOPK_MAX * sizeof(float2), cudaMemcpyDeviceToHost));
 }
 
 bool MKEngine::has_mtp() const { return p_->has_mtp; }

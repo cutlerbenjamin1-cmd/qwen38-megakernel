@@ -22,7 +22,8 @@ SCRIPT = os.path.join(ROOT, "scripts", "exactness.py")
 # depth / chunk / draft policy (a job's --policy, else MK_POLICY, as the engine takes it; at depths above 0), win/d<n> at that
 # depth with MK_KV_WIN_ALL; every prompt has STUB_PROMPT tokens (1275: the 12 ids pass position 1280); depths above
 # 0 report drafts unless STUB_NO_DRAFTS=1; with MK_VERBOSE the prefill chunk line (STUB_BREAK=pfcap: 2048 whatever
-# MK_PF_CAP asks; nopfline: none). Both stubs append the MK_* environment they were started with to STUB_ENV_LOG
+# MK_PF_CAP asks; nopfline: none); with MK_HEAD_SK=1 the line of the compared rows (sketchrows: one differs; nosketchline: none;
+# smallgpu: the refusal instead), sketchids changes the ids. Both stubs append the MK_* environment they were started with to STUB_ENV_LOG
 STUB_ENV = r'''
 import os
 if os.environ.get("STUB_ENV_LOG"):
@@ -49,6 +50,7 @@ def run(args, out, err):
     brk = os.environ.get("STUB_BREAK", "") in ("d" + depth, "cap" + os.environ.get("MK_PF_CAP", "-"),
                                                "policy " + policy if depth != "0" else "-",  # (a policy only chooses drafts)
                                                "win/d" + depth if os.environ.get("MK_KV_WIN_ALL") else "-",
+                                               "sketchids" if os.environ.get("MK_HEAD_SK") == "1" else "-",
                                                kv + "/d" + depth if kv else "-", kv + "/cap" + os.environ.get("MK_PF_CAP", "-") if kv else "-")
     h = hashlib.sha256((os.environ.get("STUB_SALT", "") + kv + prompt + ("s" if sampled else "")).encode()).digest()
     ids = [str(b) for b in h[:12]]
@@ -69,6 +71,12 @@ if os.environ.get("MK_KV_WIN") and os.environ.get("STUB_BREAK") != "nowindow":
 if os.environ.get("MK_VERBOSE", "") not in ("", "0") and os.environ.get("STUB_BREAK") != "nopfline":
     req = max(128, min(2048, int(os.environ.get("MK_PF_CAP") or 2048) // 128 * 128))
     sys.stderr.write("[mk] prefill chunk: %d tokens (MK_PF_CAP %d)\n" % (2048 if os.environ.get("STUB_BREAK") == "pfcap" else req, req))
+if os.environ.get("MK_HEAD_SK") == "1" and os.environ.get("STUB_BREAK") == "smallgpu":
+    sys.stderr.write("[mk] MK_HEAD_SK ignored: it needs a GPU with at least 82 SMs, this one has 28\\n")
+elif os.environ.get("MK_HEAD_SK") == "1" and os.environ.get("STUB_BREAK") != "nosketchline":
+    checked = os.environ.get("MK_POLICY") == "msk=2"
+    sys.stderr.write("[mk] output sketch: %d rows compared with the full pass, %d differ; 9 launches needed another round, 0 the full pass\\n"
+                     % (900 if checked else 0, os.environ.get("STUB_BREAK") == "sketchrows"))
 if "--no-mtp" in argv:
     sys.stderr.write("[mk] MTP layer off (--no-mtp / MK_NO_MTP=1): plain decoding, depth 0\n")
 if "--batch" in argv:
@@ -218,13 +226,13 @@ class ExactnessScriptTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         passes = [ln for ln in out.splitlines() if ln.startswith("PASS ")]
         self.assertEqual(len(passes), len(set(passes)), out)  # (no check twice)
-        # depth 2 + D, F; mtp 2 + D, F; long q8 2 + D, F; policy 1 + F; chunks 2 per cache; window 1 + 3; server 3 per cache;
+        # depth 2 + D, F; mtp 2 + D, F; sketch 2 greedy, sampled, the rows; long q8 2 + D, F; policy 1 + F; chunks 2 per cache; window 1 + 3; server 3 per cache;
         # per cache: park 3 + side 2, resume 3, deep 5; full 1; agents 1 + F; agents2 2 + F; agents3 3 + F; thinking 2
         # (image: skipped, no --mmproj)
         self.assertEqual(collections.Counter(re.match(r"PASS (\w+)", ln)[1] for ln in passes),
-                         {"depth": 4, "mtp": 4, "long": 4, "policy": 2, "chunks": 6, "window": 4, "server": 9, "park": 15,
+                         {"depth": 4, "mtp": 4, "sketch": 4, "long": 4, "policy": 2, "chunks": 6, "window": 4, "server": 9, "park": 15,
                           "resume": 9, "deep": 15, "full": 1, "agents": 2, "agents2": 4, "agents3": 6, "thinking": 2}, out)
-        self.assertIn("87 passed, 0 failed", out)
+        self.assertIn("91 passed, 0 failed", out)
         self.assertIn("SKIP image: no vision projector", out)
 
     def test_a_depth_that_changes_the_ids_fails(self) -> None:
@@ -322,6 +330,15 @@ class ExactnessScriptTests(unittest.TestCase):
         rc, out = self.run_script("long", "--legs", "long", "--presets", "q8", STUB_BREAK="d7")
         self.assertEqual(rc, 1, out)
         self.assertEqual(out.count("FAIL long, q8, "), 2, out)
+
+    def test_the_main_head_on_the_sketch_must_give_the_full_passs_rows(self) -> None:
+        legs = ("--legs", "depth,sketch", "--presets", "q8")
+        for brk, passed, failed, detail in (("sketchids", 3, 3, "sketch vs d7: first difference at output token 5"), ("sketchrows", 5, 1, "900 rows compared with the full pass, 1 differ"),
+                                            ("nosketchline", 5, 1, "the run did not report its comparison"), ("smallgpu", 2, 0, "too small for MK_HEAD_SK=1")):
+            rc, out = self.run_script(brk, *legs, STUB_BREAK=brk)
+            self.assertEqual(rc, int(failed > 0), out)
+            self.assertIn(f"exactness: {passed} passed, {failed} failed", out)
+            self.assertIn(detail, out)
 
     def test_a_long_run_that_stopped_early_fails(self) -> None:
         rc, out = self.run_script("short", "--legs", "long", "--presets", "q8", "--long-min", "1000")
