@@ -667,9 +667,12 @@ void MKEngine::Impl::alt_print() const {
         return !k ? 0.0 : k % 2 ? v[k / 2] : 0.5 * (v[k / 2 - 1] + v[k / 2]);
     };
     const auto ms = [&](int i, int ph) {
-        if (ph < PH_COUNT) return (double) alt_seq[i].ms[ph];
+        const auto & m = alt_seq[i].ms;
         double x = 0;
-        for (int k = 0; k <= PH_LMHEAD; k++) x += alt_seq[i].ms[k];
+        for (int k = ph < PH_COUNT ? ph : 0; k <= (ph < PH_COUNT ? ph : (int) PH_LMHEAD); k++) x += m[k];
+        // (a head on the sketch has phases of its own: an arm with it and one without compare by the whole head)
+        if (ph == PH_LMHEAD || ph == PH_COUNT) x += m[PH_LM_ROT] + m[PH_LM_SK];
+        if (ph == PH_MTP_LMHEAD) x += m[PH_MTP_ROT];
         return x;
     };
     if (const char * f = getenv("MK_PROFILE_ALT_FILE"); f && *f) {
