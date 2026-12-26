@@ -183,7 +183,11 @@ bool repack_iq3s(const uint8_t * src, uint8_t * q, uint8_t * meta, int nb, const
 } // namespace
 
 void MKEngine::Impl::set_draft_q4(int on) {
-    if (!dq4_rows) throw std::runtime_error("policy dq4 needs the draft head's Q4_K copy (MK_DRAFT_Q4, on by default) and a draft vocabulary");
+    if (on && !dq4_rows) { // (no copy from the load: the sketch is served, or MK_DRAFT_Q4=0)
+        if (dv_in.empty()) throw std::runtime_error("policy dq4=1 needs a draft vocabulary (--draft-vocab)");
+        dq4_place(std::vector<int>(dv_ids.begin(), dv_ids.begin() + dv_base), {});
+        CK(mkl::set_cW(&hw.dq4, sizeof(hw.dq4), offsetof(ModelW, dq4)));
+    }
     hw.dq4_n = on ? dq4_rows : 0;
     CK(mkl::set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n)));
 }
@@ -228,6 +232,58 @@ std::vector<float2> MKEngine::Impl::rope_table(int rows) {
     return rt;
 }
 
+void MKEngine::Impl::dq4_place(const std::vector<int> & ids, std::vector<uint8_t> q) {
+    if (q.empty()) {
+        q.resize((size_t) DQ4_RB * ids.size());
+        dq4_make(file.get("output.weight"), ids, q.data());
+    }
+    uint8_t * d = dalloc<uint8_t>(q.size(), false);
+    CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
+    hw.dq4 = d;
+    hw.dq4_n = dq4_rows = (int) ids.size();
+}
+
+// the sketches' buffers, before the KV cache is sized; the tables themselves once the head is on the device (sk_make)
+void MKEngine::Impl::sk_alloc() {
+    if (draft_sk) {
+        sk_rows = dv_base;
+        hw.sd = dalloc<uint8_t>((size_t) ((sk_rows + 15) / 16) * SD_TILE, false);
+        hw.sd_rot = dalloc<uint8_t>(SD_TAB, false);
+    }
+    if (head_sk) {
+        hw.sk = dalloc<uint8_t>((size_t) SK_NT * SK_TILE, false);
+        hw.sk_rot = reinterpret_cast<const __half *>(dalloc<uint16_t>(SK_ROTN, false));
+        hb.skm = dalloc<uint8_t>(SKM_BYTES);
+    }
+    hb.skact = dalloc<uint8_t>((size_t) RMAX * SK_ACT);
+}
+
+void MKEngine::Impl::sk_make() {
+    if (!hw.sd && !hw.sk) return;
+    auto _ = lc.scope("output sketch");
+    const auto t0 = lclk::now();
+    const SketchHost h = sk_bg.get();
+    const double t1 = lsec(t0);
+    if (hw.sd)
+        sd_build(&hw.head, h, std::vector<int>(dv_ids.begin(), dv_ids.begin() + sk_rows), const_cast<uint8_t *>(hw.sd_rot), const_cast<uint8_t *>(hw.sd));
+    if (hw.sk) {
+        hw.sk_gmax = sk_build(&hw.head, h, const_cast<__half *>(hw.sk_rot), const_cast<uint8_t *>(hw.sk));
+        CK(mkl::set_cW(&hw.sk_gmax, sizeof(float), offsetof(ModelW, sk_gmax)));
+    }
+    if (mk_verbose())
+        fprintf(stderr, "[mk] output layer: 1-bit sketches of %d draft words (%.1f MiB) and %d of all words (%.1f MiB) in %.2f s, %.2f s of it waiting for the host's part\n",
+                hw.sd ? sk_rows : 0, hw.sd ? (double) ((sk_rows + 15) / 16) * SD_TILE / 1048576.0 : 0.0, hw.sk ? VOCAB : 0,
+                hw.sk ? (double) SK_NT * SK_TILE / 1048576.0 : 0.0, lsec(t0), t1);
+}
+
+void MKEngine::Impl::sk_report() {
+    if (!hb.skm) return;
+    unsigned c[SKMT_N] = {};
+    if (cudaMemcpy(c, hb.skm + SKM_STAT, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    fprintf(stderr, "[mk] output sketch: %u rows compared with the full pass, %u differ; %u launches needed another round, %u the full pass\n", c[SKMT_ROWS],
+            c[SKMT_BAD], c[SKMT_ROUNDS], c[SKMT_FULL]);
+}
+
 void MKEngine::Impl::dq4_make(const gguf::Tensor & t, const std::vector<int> & ids, uint8_t * out) {
     const size_t rs_from = ggml_row_size((ggml_type) t.type, D), rs_to = ggml_row_size(GGML_TYPE_Q4_K, D);
     const auto * tr = ggml_get_type_traits((ggml_type) t.type);
@@ -237,6 +293,13 @@ void MKEngine::Impl::dq4_make(const gguf::Tensor & t, const std::vector<int> & i
         tr->to_float(t.data + (size_t) ids[r] * rs_from, f.data(), D);
         ggml_quantize_chunk(GGML_TYPE_Q4_K, f.data(), out + (size_t) r * rs_to, 0, 1, D, nullptr); // lossy by design
     });
+}
+
+// the model file's lm_head for what the load computes from it on the host beside the uploads; null: another shape, or a type without a
+// dequantisation (the load refuses it at the head, which up_mat checks)
+const gguf::Tensor * MKEngine::Impl::head_src() const {
+    const auto t = file.tensors.find("output.weight");
+    return t != file.tensors.end() && shape2(t->second.ne, D, VOCAB) && ggml_get_type_traits((ggml_type) t->second.type)->to_float ? &t->second : nullptr;
 }
 
 void MKEngine::Impl::rq_start(const std::vector<int> & dq4_ids) {
@@ -249,12 +312,7 @@ void MKEngine::Impl::rq_start(const std::vector<int> & dq4_ids) {
         const auto it = mf.tensors.find("blk." + std::to_string(NL) + "." + r);
         if (it != mf.tensors.end() && requant_type(it->second.type)) ts.push_back(&it->second);
     }
-    // the draft head's copy reads the model file's lm_head (another shape, or a type without a dequantisation: the load
-    // refuses it at the head, which up_mat checks)
-    const auto ht = file.tensors.find("output.weight");
-    const gguf::Tensor * head = ht != file.tensors.end() && shape2(ht->second.ne, D, VOCAB) &&
-                                        ggml_get_type_traits((ggml_type) ht->second.type)->to_float
-                                    ? &ht->second : nullptr;
+    const gguf::Tensor * head = head_src();
     rq_dq4_ids = head ? dq4_ids : std::vector<int>();
     rq_th.t = std::thread([this, ts, head] {
         auto t0 = lclk::now();
@@ -966,14 +1024,28 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         draft_q4 = *e == 1;
         draft_q4_env = true;
     }
+    // (a list whose share of a block passes the kernel's estimates in shared memory keeps the row-by-row head)
+    draft_sk = mkenv::env_ll("MK_DRAFT_SK", 1, 0, 1) != 0 && has_mtp && !dv_file.empty() &&
+               16 * (((int) dv_file.size() / 16 + 1) / nsm + 1) + 2 * (DV_EXTRA / 2 / nsm + 1) <= SKD_CAP;
+    const bool dq4_load = draft_q4 && (!draft_sk || draft_q4_env);
+    // (its bounds of 8 rows fill a block's shared memory at 190 tiles: a smaller GPU's blocks would hold more)
+    head_sk = mkenv::env_ll("MK_HEAD_SK", 0, 0, 1) != 0;
+    if (head_sk && nsm < SKM_GRID) {
+        fprintf(stderr, "[mk] MK_HEAD_SK ignored: it needs a GPU with at least %d SMs, this one has %d\n", SKM_GRID, nsm);
+        head_sk = false;
+    }
     {
         std::vector<int> dq4_ids; // (MK_DRAFT_Q4: the draft head's rows, padded as at the draft head below)
-        if (draft_q4 && !dv_file.empty()) {
+        if (dq4_load && !dv_file.empty()) {
             dq4_ids = dv_file;
             if (dq4_ids.size() & 1) dq4_ids.push_back(dq4_ids.back());
         }
         rq_start(dq4_ids);
     }
+    if (const gguf::Tensor * t = draft_sk || head_sk ? head_src() : nullptr)
+        sk_bg = std::async(std::launch::async, [t, ids = draft_sk ? dv_file : std::vector<int>(), all = head_sk] {
+            return sk_host(t->data, (int) t->type, ids, all);
+        });
     wrec_on = true; // (MK_WDIGEST: the weight allocations from here to token_embd, without the draft ids)
     for (int i = 0; i < (has_mtp ? NLA : NL); i++) { // (no MTP block: hw.L[NL] stays empty)
         LayerW & L = hw.L[i];
@@ -1202,7 +1274,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         if (mk_verbose()) fprintf(stderr, "[mk] MTP draft head restricted to %d tokens (%s)\n", m.N, draft_vocab.c_str());
         // MK_DRAFT_Q4: the rows' Q4_K copy (row r = lm_head row ids[r], dequantised from the file's tensor: the head's values in
         // every type the head check above accepts, as want()'s re-encodes to Q8_0 / Q6_K are exact)
-        if (draft_q4) {
+        if (dq4_load) {
             auto _ = lc.scope("draft head Q4_K copy (MK_DRAFT_Q4)");
             const auto & t = tget("output.weight");
             const size_t rs_to = ggml_row_size(GGML_TYPE_Q4_K, D);
@@ -1228,7 +1300,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     } else if (draft_q4 && draft_q4_env) {
         fprintf(stderr, "[mk] MK_DRAFT_Q4 ignored: it needs a draft vocabulary (--draft-vocab)\n");
     }
-    mem_mark("draft head copy");
+    if (draft_sk || head_sk) sk_alloc();
+    mem_mark("draft head copy, output sketch");
     wrec_on = true;
     {
         const auto & t = tget("token_embd.weight");
@@ -1265,6 +1338,11 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     mem_mark("token_embd");
     wv_dev_done();
     hw.tune = pol.tune, hw.mix8 = pol.mix8, hw.mix5 = pol.mix5; // (the defaults: set_policy changes them)
+    hw.sk_draft = sk_on(pol), hw.sk_main = sk_main_on(pol);
+#if MK_SK_DELAY
+    hw.sk_delay = mkenv::env_int("MK_SK_DELAY", 0);
+    fprintf(stderr, "[mk] MK_SK_DELAY=%d (a test build)\n", hw.sk_delay);
+#endif
     CK(mkl::set_cW(&hw, sizeof(ModelW)));
     mem_mark("cW symbol (module load)");
     if (n_conv && mk_verbose())
@@ -1705,6 +1783,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         upl.finish();
         lent_fill();
     }
+    sk_make();
     own_keep.clear();
     own_keep.shrink_to_fit();
     for (HSet & S : hs) S = HSet{};

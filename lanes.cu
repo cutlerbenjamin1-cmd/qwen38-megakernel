@@ -195,6 +195,12 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
         hb.lmscr = nullptr;
         mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr));
     }
+    if (dq4_slots) { // (the draft heads' Q4_K copy: likewise)
+        dq4_slots = false;
+        dq4_rows = hw.dq4_n = 0;
+        hw.dq4 = nullptr;
+        mkl::set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n));
+    }
     cudaGetLastError();
 }
 
@@ -304,10 +310,13 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // lm_head<16, true>'s logit lines, when some number of busy slots can fill a pass of more than MAXT rows
     bool scr = false;
     for (int k = 2; k <= n; k++) scr |= par_wide && !hb.lmscr && k * lanes_tcap(k) > MAXT;
+    // the batched draft heads read the Q4_K copy of their rows, which the load leaves out when the solo head has its sketch
+    const bool dq4 = draft_q4 && !dq4_rows && !dv_in.empty() && n >= 2;
     // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows when the engine's table does not serve them
     auto slots_need = [&](int c) {
         const size_t rope = rope_win.on || c + KV_PAD > hb.ctx ? (size_t) (c + KV_PAD) * 32 * sizeof(float2) + 16 : 0;
-        return (size_t) n * lane_bytes(c) + rope + (scr ? lmscr_n() * sizeof(float) + 16 : 0);
+        return (size_t) n * lane_bytes(c) + rope + (scr ? lmscr_n() * sizeof(float) + 16 : 0) +
+               (dq4 ? (size_t) DQ4_RB * dv_base + 16 : 0);
     };
     if (lctx <= 0) {
         size_t free_b = 0, total_b = 0;
@@ -353,6 +362,12 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     if (scr) { // (before the lanes copy hb)
         hb.lmscr = dalloc<float>(lmscr_n());
         CK(mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr)));
+    }
+    if (dq4) {
+        dq4_slots = true;
+        dq4_place(std::vector<int>(dv_ids.begin(), dv_ids.begin() + dv_base), {});
+        CK(mkl::set_cW(&hw.dq4, sizeof(hw.dq4), offsetof(ModelW, dq4)));
+        CK(mkl::set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n)));
     }
     // RoPE rows for the lanes (plain positions; the engine's own table when it is whole and long enough)
     float2 * rope = const_cast<float2 *>(hb.rope);

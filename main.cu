@@ -46,8 +46,8 @@ static void usage() {
             "                 [--state-dir dir]   (post-prefill state files: the first prompt's prefill is restored from\n"
             "                     dir when a file of the same prompt, binary, model and settings is there, else saved there)\n"
             "                 [--digest]   (print a hash of the sequence state after the first prefill: test runs)\n"
-            "                 [--policy spec]   (MKEngine::set_policy \"key=value,...\" before the job, e.g. dq4=0: the\n"
-            "                     draft head without its Q4_K copy; default: MK_POLICY; a batch job's setting stays for the jobs after it)\n"
+            "                 [--policy spec]   (MKEngine::set_policy \"key=value,...\" before the job, e.g. dsk=0: the\n"
+            "                     draft head without its sketch; default: MK_POLICY; a batch job's setting stays for the jobs after it)\n"
             "                 [--lookup]   (lookup (copy) drafts: copy=1 ahead of --policy's keys, or MK_POLICY's; as --policy, it\n"
             "                     stays for a batch's later jobs; docs/EXPERIMENTAL.md#lookup-drafts)\n"
             "                 [--batch jobs.txt]   (batch mode: one job per line, its arguments as on this command line\n"
@@ -224,9 +224,9 @@ static std::vector<int> read_ids(const std::string & path) {
     std::quick_exit(code);
 }
 
-// MK_PROFILE's tables print in the engine's destructor, which quick_exit skips: profile runs run it first.
+// MK_PROFILE's tables and the counters of MK_HEAD_SK print in the engine's destructor, which quick_exit skips: such runs run it first.
 [[noreturn]] static void leave(MKEngine & eng, int code) {
-    if (mkenv::env_int("MK_PROFILE", 0) != 0) eng.~MKEngine(); // (the load read the same value: no throw here)
+    if (mkenv::env_int("MK_PROFILE", 0) != 0 || mkenv::env_int("MK_HEAD_SK", 0) != 0) eng.~MKEngine(); // (the load read the same values: no throw here)
     leave(code);
 }
 

@@ -635,6 +635,19 @@ class LentScratch(unittest.TestCase):
             i += k
         self.assertTrue(Trace(out, fake(1), self.size).races(LENT_ST))
 
+    def test_every_launch_of_mk_cycle_comes_behind_lent_ready(self):
+        """mk_cycle reads the output layer (lm_head, the draft head, the sketches' exact rows)"""
+        ready, bare = [], []
+        for p in sorted(ROOT.glob("*.cu")):
+            s = _src(p.name)
+            for m in re.finditer(r"cudaLaunchCooperativeKernel\(mkl::k_mk_cycle", s):
+                fn = list(re.finditer(r"^[^\s#/}].*?\bMKEngine::(?:Impl::)?(~?\w+)\(", s[:m.start()], re.M))[-1]
+                (ready if "lent_ready();" in s[fn.start():m.start()] else bare).append(fn[1])
+        self.assertEqual(set(ready), {"launch_start", "bench", "lanes_step"})
+        self.assertEqual(bare, ["gsync_bench_host"])  # (bench calls it, behind its own lent_ready)
+        body = _cut("engine.cu", "void MKEngine::Impl::bench() {")
+        self.assertLess(body.index("lent_ready();"), body.index("gsync_bench_host("))
+
     def test_byte_ranges(self):
         rng, out = random.Random(1), (ctypes.c_int * 400)()
         for _ in range(300):

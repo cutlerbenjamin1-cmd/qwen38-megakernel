@@ -439,6 +439,7 @@ MKEngine::Impl::~Impl() {
     try { // (CK throws; a destructor must not)
         if (live >= 0) lane_out(); // (a slot the last slot call left live)
         print_profile();
+        if (hw.sk_main == 2 || (hw.sk_main && mk_verbose())) sk_report();
         mem_mark("at exit");
         ck_wait_restore();
     } catch (const std::exception & e) {
@@ -620,7 +621,8 @@ void MKEngine::Impl::launch_end(bool recorded) {
 static const char * const kPhName[PH_COUNT] = {
     "embed", "attn_proj", "attn_core", "attn_comb", "resid_o", "dn_proj", "dn_core", "resid_sout", "ffn_gu", "ffn_down",
     "lm_head", "mtp_m0", "mtp_eh", "mtp_attn_proj", "mtp_attn_core", "mtp_attn_comb", "mtp_resid_o", "mtp_ffn_gu",
-    "mtp_ffn_down", "mtp_lm_head", "mtp_kv_m0", "mtp_kv_eh", "mtp_kv_proj"};
+    "mtp_ffn_down", "mtp_lm_head", "mtp_kv_m0", "mtp_kv_eh", "mtp_kv_proj", "mtp_rot",
+    "lm_rot", "lm_sketch"};
 
 // MK_PROF_DUMP: one launch's raw stamps, times in ns (56-bit globaltimer, wrap-safe like prof_collect): per barrier its
 // phase, end (after the launch start), duration, fill mark and every block's arrival (after the phase start; -1: none,
@@ -722,9 +724,12 @@ void MKEngine::Impl::alt_print() const {
         return !k ? 0.0 : k % 2 ? v[k / 2] : 0.5 * (v[k / 2 - 1] + v[k / 2]);
     };
     const auto ms = [&](int i, int ph) {
-        if (ph < PH_COUNT) return (double) alt_seq[i].ms[ph];
+        const auto & m = alt_seq[i].ms;
         double x = 0;
-        for (int k = 0; k <= PH_LMHEAD; k++) x += alt_seq[i].ms[k];
+        for (int k = ph < PH_COUNT ? ph : 0; k <= (ph < PH_COUNT ? ph : (int) PH_LMHEAD); k++) x += m[k];
+        // (a head on the sketch has phases of its own: an arm with it and one without compare by the whole head)
+        if (ph == PH_LMHEAD || ph == PH_COUNT) x += m[PH_LM_ROT] + m[PH_LM_SK];
+        if (ph == PH_MTP_LMHEAD) x += m[PH_MTP_ROT];
         return x;
     };
     if (const char * f = getenv("MK_PROFILE_ALT_FILE"); f && *f) {
@@ -1232,7 +1237,7 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 
 // "key=value,...": depth=0|1|2 (see Impl::Policy), dmin=N; on-device early stop (Launch::gate_*): drop=F,
 // stop=F (every draft), dropK=F / stopK=F (draft K = 1 .. MAXD - 1), chain=0|1; h1=0|1 (sampled drafts when
-// sampling); dq4=0|1 (MK_DRAFT_Q4=1 only: the draft head reads lm_head / its Q4_K copy; kept until changed);
+// sampling); dq4=0|1 (the draft head without the sketch reads lm_head / its Q4_K copy, made at the first 1; kept until changed);
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
 // g7=0|1 (the depth > 5 gates, Impl::Policy); dstop=F, tier=F (the deep chain's, Impl::Policy);
@@ -1241,6 +1246,8 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
 // forms of the decode kernel with the same bits: tune=N (the sum of TUNE_* bits), mix8=N, mix5=N (all-q8 K / V layers past
 // position N run the low-bit layers' attention: 8-row launches, launches of up to 5 rows);
+// dsk=0|1, msk=0|1: the draft head, the main head without / with the 1-bit sketch of output.weight (other drafts, the same replies);
+// msk=2: the main head with it and without, every row compared (the counts to stderr when msk changes and at the end);
 // "" = defaults. A malformed or out-of-range value is refused, with nothing applied (dq4 too)
 void MKEngine::set_policy(const std::string & spec) {
     int dq4 = -1; // (applied once every item is read)
@@ -1251,6 +1258,15 @@ void MKEngine::set_policy(const std::string & spec) {
 }
 
 void MKEngine::Impl::set_tune(const Policy & p) {
+    if (const int sd = sk_on(p); sd != hw.sk_draft) {
+        hw.sk_draft = sd;
+        CK(mkl::set_cW(&hw.sk_draft, sizeof(int), offsetof(ModelW, sk_draft)));
+    }
+    if (const int sm = sk_main_on(p); sm != hw.sk_main) {
+        if (hw.sk_main == 2) sk_report();
+        hw.sk_main = sm;
+        CK(mkl::set_cW(&hw.sk_main, sizeof(int), offsetof(ModelW, sk_main)));
+    }
     // (MK_ATT_I8's int8 queries give other bits than the low-bit layers' attention: there the default is off)
     const int mix8 = hb.att_i8 && p.mix8 == Policy{}.mix8 ? INT_MAX : p.mix8;
     if (hb.att_i8 && (mix8 != INT_MAX || p.mix5 != INT_MAX))
@@ -1307,7 +1323,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "bstop") pol.bstop = gate(k, v);
         else if (k == "reuse") pol.reuse = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "mtpq") throw std::runtime_error("policy mtpq was removed: the MTP block is always re-quantised to Q4_K");
-        else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // MK_DRAFT_Q4=1 only; from the next launch
+        else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // from the next launch
         else if (k == "copy") pol.copy = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "cmin") pol.cmin = pol_int(k, v, 4, 64, "an integer from 4 to 64");
         else if (k == "cmiss") pol.cmiss = pol_int(k, v, 0, 16, "an integer from 0 to 16");
@@ -1317,6 +1333,8 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "cwide") pol.cwide = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "newest") pol.newest = pol_int(k, v, 0, 1, "0 or 1"); // (from the next prefill)
         else if (k == "feed") pol.feed = pol_int(k, v, 0, TOPK_MAX, "an integer from 0 to 32");
+        else if (k == "dsk") pol.dsk = pol_int(k, v, 0, 1, "0 or 1"); // (without a sketch, MK_DRAFT_SK=0 or no draft vocabulary: no effect)
+        else if (k == "msk") pol.msk = pol_int(k, v, 0, 2, "0, 1 or 2"); // (without MK_HEAD_SK=1: no effect)
         else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 3");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
