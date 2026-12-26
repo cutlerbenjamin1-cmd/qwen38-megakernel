@@ -5534,7 +5534,7 @@ __device__ __noinline__ int draft_sample_ol(int top_k, float temp, float top_p, 
 // draft k + 1, at least its last token and up to 3 tokens: a row for the same position or the one before or after (the old
 // draft had one token less or more); w: its weight by that length and the draft head's confidence (fitted on logged
 // replies). a: accepted drafts, T: the launch's rows, t: the new tokens [MAXD], then the launch's own
-constexpr unsigned long long REUSE_W = 0x9aaa19aa068aull; // (tenths, 4 bits each from the lowest: length 1 at confidence < .35, < .65, < .9, more; 2; 3)
+constexpr unsigned long long REUSE_W = 0x89aa289a0578ull; // (tenths, 4 bits each from the lowest: length 1 at confidence < .35, < .65, < .9, more; 2; 3)
 __device__ __forceinline__ int draft_reuse_row(int k, int a, int T, const volatile int * t, float conf, float & w) {
     int best = -1, len = 0;
     for (int s = 0; s < 3; s++) {
