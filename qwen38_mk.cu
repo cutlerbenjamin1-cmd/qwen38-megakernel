@@ -1381,15 +1381,11 @@ __device__ __noinline__ void resid32(const Mat W, const QBuf in, float * x, bool
     }
 }
 
+// the MTP block's eh, out and ffn_down (Q4_K or IQ4_XS after the load)
 template <int T, int IT>
-__device__ __forceinline__ void resid_any(const Mat & W, const QBuf & in, float * x, bool add, const float * wnext, uint8_t * sm) {
-    if constexpr (MK_DEV) resid32<T, IT, T_Q4K>(W, in, x, add, wnext, sm);
-    else switch (W.type) {
-        case T_Q4K: resid32<T, IT, T_Q4K>(W, in, x, add, wnext, sm); break;
-        case T_Q3K: resid32<T, IT, T_Q3K>(W, in, x, add, wnext, sm); break;
-        case T_IQ3S: resid32<T, IT, T_IQ3S>(W, in, x, add, wnext, sm); break;
-        default: resid32<T, IT, T_IQ4X>(W, in, x, add, wnext, sm); break;
-    }
+__device__ __forceinline__ void resid_mtp(const Mat & W, const QBuf & in, float * x, bool add, const float * wnext, uint8_t * sm) {
+    if (MK_DEV || W.type == T_Q4K) resid32<T, IT, T_Q4K>(W, in, x, add, wnext, sm);
+    else if constexpr (!MK_DEV) resid32<T, IT, T_IQ4X>(W, in, x, add, wnext, sm);
 }
 
 // FFN gate/up: warp item = 16 consecutive rows of both matrices (4 rows in flight sharing the
@@ -6171,7 +6167,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         bool c1;
         {
             const LayerW & W = ml_W();
-            c1 = WIDE || ((W.fg.fm || W.fu.fm) && W.fd.fm);
+            c1 = WIDE || W.fg.fm || W.fu.fm;
         }
         if (c1) {
             ffn_gu_wv<T>(ml_W(), true);
@@ -6179,20 +6175,12 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
             gsync_dry(PH_FFN_DOWN, 3 * 16 / 2, [&] { dry_proj_top<T>(ml_L() + 1); });
             continue;
         }
-        {
-            const LayerW & W = ml_W();
-            if constexpr (WIDE) ffn_gu_wv<T>(W);
-            else if (W.fg.fm || W.fu.fm) ffn_gu_wv<T>(W);
-            else ffn_gu<T>(W, sm);
+        if constexpr (!WIDE) {
+            ffn_gu<T>(ml_W(), sm);
+            gsync(epoch, PH_FFN_GU);
+            resid_wv<T, true, FF>(ml_W().fd, cB.qa, ml_wnext(), 1);
+            gsync_dry(PH_FFN_DOWN, 3 * 16 / 2, [&] { dry_proj_top<T>(ml_L() + 1); });
         }
-        gsync(epoch, PH_FFN_GU);
-        {
-            const LayerW & W = ml_W();
-            if constexpr (WIDE) resid_wv<T, true, FF>(W.fd, cB.qa, ml_wnext(), 1);
-            else if (W.fd.fm) resid_wv<T, true, FF>(W.fd, cB.qa, ml_wnext(), 1);
-            else resid_any<T, 17>(W.fd, cB.qa, cB.x, true, ml_wnext(), sm);
-        }
-        gsync_dry(PH_FFN_DOWN, 3 * 16 / 2, [&] { dry_proj_top<T>(ml_L() + 1); });
     }
     write_h_rows<T>(cB.x, cB.qn, cW.onorm, cB.h_hist, ml_n(), true, sm);
     if constexpr (T == MAXT && T > 5) { // (run_wide: the section below with the launch fields from s_mlp)
@@ -6561,7 +6549,7 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
     // eh's and ffn_down's barriers only the 4 blocks with one row item instead of two arrive early)
     gsync_dry(PH_MTP_M0, 16, [&] { mdry_resid<R, 10>(cW.eh, cB.qe, false, cW.L[NL].attn_norm); });
     const LayerW & W = cW.L[NL];
-    resid_any<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
+    resid_mtp<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
     mtp_pf_q(W);
     gsync_dry(PH_MTP_EH, 4, [&] { attn_proj<R>(W, mdry_neg(), 0, sm); });
     const bool one = RB == 1 && mtp_one_row();
@@ -6588,7 +6576,7 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
         attn_combine<R>(p0, mtp_ws(N_ATT_SLOTS - 1, p0), N_ATT_SLOTS - 1);
     }
     gsync_dry(PH_MTP_ATTN_COMB, 16, [&] { mdry_resid<RB, 6>(W.o, cB.qo, true, W.post_norm); });
-    resid_any<RB, 6>(W.o, cB.qo, cB.xm, true, W.post_norm, sm);
+    resid_mtp<RB, 6>(W.o, cB.qo, cB.xm, true, W.post_norm, sm);
     mtp_pf_gu(W);
     gsync(epoch, PH_MTP_RESID_O);
     ffn_gu<RB>(W, sm);
@@ -6597,7 +6585,7 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
         gsync_dry(PH_MTP_FFN_GU, 16, [&] { mdry_resid<RB, 17>(W.fd, cB.qa, true, cW.shnorm); });
     else
         gsync(epoch, PH_MTP_FFN_GU);
-    resid_any<RB, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
+    resid_mtp<RB, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
     // (read before the barrier: without logits this barrier ends the pass, and the next pass's thread 0 rewrites MS_LG)
     const bool lgt = s_mtp[MS_LG];
     if (lgt && !cW.sk_draft) mtp_pf_head();
@@ -6739,7 +6727,7 @@ __device__ __noinline__ void mtp_kv_pass(int row0, unsigned & epoch) {
     }
     gsync(epoch, PH_MTP_KV_M0);
     const LayerW & W = cW.L[NL];
-    resid_any<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
+    resid_mtp<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
     mtp_pf_kv(W);
     gsync(epoch, PH_MTP_KV_EH);
     {
@@ -7122,20 +7110,18 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
         } else
 #endif
         {
-            if (WIDE || ((W.fg.fm || W.fu.fm) && W.fd.fm)) {
+            if (WIDE || W.fg.fm || W.fu.fm) {
                 ffn_gu_wv<RT>(W, true);
                 resid_wv<RT, true, FF>(W.fd, cB.qa, wnext, 3);
                 gsync(epoch, PH_FFN_DOWN);
                 continue;
             }
-            if constexpr (WIDE) ffn_gu_wv<RT>(W);
-            else if (W.fg.fm || W.fu.fm) ffn_gu_wv<RT>(W);
-            else ffn_gu<RT>(W, sm);
-            gsync(epoch, PH_FFN_GU);
-            if constexpr (WIDE) resid_wv<RT, true, FF>(W.fd, cB.qa, wnext, 1);
-            else if (W.fd.fm) resid_wv<RT, true, FF>(W.fd, cB.qa, wnext, 1);
-            else resid_any<RT, 17>(W.fd, cB.qa, cB.x, true, wnext, sm);
-            gsync(epoch, PH_FFN_DOWN);
+            if constexpr (!WIDE) {
+                ffn_gu<RT>(W, sm);
+                gsync(epoch, PH_FFN_GU);
+                resid_wv<RT, true, FF>(W.fd, cB.qa, wnext, 1);
+                gsync(epoch, PH_FFN_DOWN);
+            }
         }
     }
     bool smp = false;
@@ -7237,8 +7223,7 @@ __device__ void bench_phase(int which, int layer, uint8_t * /*sm*/, unsigned & e
             if (W.fg.fm || W.fu.fm) ffn_gu_wv<T>(W);
             else ffn_gu<T>(W, sm);
         } else if (which == 1) {
-            if (W.fd.fm) resid_wv<T, true, FF>(W.fd, cB.qa, W.attn_norm, 1);
-            else resid_any<T, 17>(W.fd, cB.qa, cB.x, true, W.attn_norm, sm);
+            resid_wv<T, true, FF>(W.fd, cB.qa, W.attn_norm, 1);
         } else if (which == 2) {
             if (!W.attn) {
                 if (W.qkv.fm || W.gate.fm) dn_proj_wv<T>(L, 0, 0, 0);
@@ -7299,7 +7284,7 @@ __device__ __noinline__ void mtp_kv_pass_b(const MtpRows & mr, unsigned & epoch)
     mtp_m0_rows<R>(mr);
     gsync(epoch, PH_MTP_KV_M0);
     const LayerW & W = cW.L[NL];
-    resid_any<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
+    resid_mtp<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
     gsync(epoch, PH_MTP_KV_EH);
     {
         const SX sx = make_sx(sm, U_D);
@@ -7385,7 +7370,7 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
     }
     gsync(epoch, PH_MTP_M0);
     const LayerW & W = cW.L[NL];
-    resid_any<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
+    resid_mtp<R, 10>(cW.eh, cB.qe, cB.xm, false, W.attn_norm, sm);
     mtp_pf_q(W);
     gsync(epoch, PH_MTP_EH);
     attn_proj<R>(W, 16, 0, sm); // (position: L2 warm-up only)
@@ -7429,13 +7414,13 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
     }
     set_view(0);
     gsync(epoch, PH_MTP_ATTN_COMB);
-    resid_any<R, 6>(W.o, cB.qo, cB.xm, true, W.post_norm, sm);
+    resid_mtp<R, 6>(W.o, cB.qo, cB.xm, true, W.post_norm, sm);
     mtp_pf_gu(W);
     gsync(epoch, PH_MTP_RESID_O);
     ffn_gu<R>(W, sm);
     mtp_pf_resid(W.fd, 12);
     gsync(epoch, PH_MTP_FFN_GU);
-    resid_any<R, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
+    resid_mtp<R, 17>(W.fd, cB.qa, cB.xm, true, cW.shnorm, sm);
     const bool sk = cW.sk_draft && skd_entries_b(cW.sk_draft + DV_EXTRA, cW.sk_draft, gridDim.x) <= SKD_CAP_B; // (a longer list: every row)
     if (!sk) mtp_pf_head();
     gsync(epoch, PH_MTP_FFN_DOWN);

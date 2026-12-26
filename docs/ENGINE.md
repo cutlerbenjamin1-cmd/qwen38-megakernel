@@ -179,15 +179,15 @@ frees could hang on a failing driver).
 ### The GGUF
 
 The kernels take the weight type as a template argument and pick each matrix's reader from its type at run time (wide
-verify's tiles for most main-pass matrices, the dp4a GEMVs `gemv_pairs_any`, `resid_any` and `ffn_gu` for the rest and
+verify's tiles for most main-pass matrices, the dp4a GEMVs `gemv_pairs_any`, `resid_mtp` and `ffn_gu` for the rest and
 the MTP block, the prefill `gemm` for all), so every projection of the trunk and the MTP block can be any of:
 
 | type | how the kernels read it |
 |---|---|
-| Q4_K, Q5_K | the main-pass matrices re-laid-out at load into fragment-ordered tiles (values unchanged); the MTP block's as stored (Q5_K re-quantised to Q4_K) |
+| Q4_K, Q5_K | the main-pass matrices re-laid-out at load into fragment-ordered tiles (values unchanged); the MTP block's Q4_K as stored, its Q5_K re-quantized to Q4_K (below) |
 | Q6_K, Q8_0 | re-laid-out at load (values unchanged) |
 | IQ4_XS | re-laid-out at load in pairs of 256-weight blocks, 272 B per pair (both block headers, then each block's index bytes in Q4_K order); 4-bit indices mapped to int8 weights with `__byte_perm` |
-| Q3_K, IQ3_S | re-laid-out at load (values + scales streams, 114 / 112 B per 256 weights); the GEMV and the prefill GEMM feed exactly the integers and scales of a Q6_K re-encode of the same values: bit-identical results at ~0.54x its bytes |
+| Q3_K, IQ3_S | re-laid-out at load (values + scales streams, 114 / 112 B per 256 weights); the GEMV and the prefill GEMM feed exactly the integers and scales of a Q6_K re-encode of the same values: bit-identical results at ~0.54x its bytes; in the MTP block re-quantized to Q4_K (below) |
 | IQ4_NL | re-laid-out at load into 144-byte blocks of 256 weights (the eight fp16 scales, then the index bytes); bit-identical to a Q8_0 re-encode of the same values at 0.53x its bytes |
 | Q4_0 | re-encoded to Q8_0 at load (the same values, ~1.9x the bytes in VRAM), then read as Q8_0; in the MTP block re-quantized to Q4_K (below) |
 
@@ -228,10 +228,10 @@ ggml's GGUF reader, which checks the same sizes; the CPU encoder then checks eve
 projector's hyperparameters, and the hyperparameters and the types of the keys it reads (a crafted file is refused
 with an error rather than ending the process).
 
-The MTP draft block (`blk.64.*`, `nextn.eh_proj`) is the one lossy exception: its matrices stored wider than Q4_K
-(Q5_K, Q6_K, Q8_0: all of them in UD-Q4_K_XL, `eh_proj` / `attn_v` / `ffn_down` in Q4_K_M) are re-quantized to Q4_K at
-load (`ggml_quantize_chunk`, ~2.5 s of CPU for UD-Q4_K_XL, on a background thread during the load), so every MTP pass
-streams less (a Q4_0 MTP block too, and IQ4_NL). Only the drafts change: they are
+The MTP draft block (`blk.64.*`, `nextn.eh_proj`) is the one lossy exception: its matrices of any type but Q4_K and
+IQ4_XS (Q5_K, Q6_K, Q8_0: all of them in UD-Q4_K_XL, `eh_proj` / `attn_v` / `ffn_down` in Q4_K_M; Q4_0, IQ4_NL, and Q3_K and
+IQ3_S, which the load names) are re-quantized to Q4_K at load (`ggml_quantize_chunk`, ~2.5 s of CPU for UD-Q4_K_XL, on a
+background thread during the load). The file stays as it is, and only the drafts change: they are
 verified by the unchanged main model, so greedy output and the sampled output distribution stay exact. On
 UD-Q4_K_XL it saves 107 MiB of VRAM and moves acceptance by under a point. `MK_MTP_Q4=0` (the stored types), `ab` (both)
 and the policy key `mtpq` that switched between them are refused: every main-layer matrix of those types is in the tensor-core

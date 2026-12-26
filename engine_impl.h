@@ -592,9 +592,9 @@ struct MKEngine::Impl {
     static bool shape2(const std::vector<uint64_t> & ne, uint64_t k, uint64_t n) { return gguf::shape_is(ne, {k, n}); }
     int n_conv = 0;
     double conv_s = 0;
-    // The MTP draft block's (blk.64 + nextn.eh_proj) matrices stored wider than Q4_K (Q5_K, Q6_K, Q8_0, Q4_0, IQ4_NL;
-    // UD-Q4_K_XL: all of them, Q4_K_M: eh, v, ffn_down) are re-quantised to Q4_K at load (ggml_quantize_chunk, no
-    // imatrix): the dp4a kernels read none of those types. Lossy, but only the drafts can change: they are verified by
+    // The MTP draft block's (blk.64 + nextn.eh_proj) matrices of any type but Q4_K and IQ4_XS (UD-Q4_K_XL: all of them,
+    // Q4_K_M: eh, v, ffn_down) are re-quantised to Q4_K at load (ggml_quantize_chunk, no
+    // imatrix): the MTP block's kernels read none of those types. Lossy, but only the drafts can change: they are verified by
     // the exact main model, so the output (greedy ids, the sampled distribution) is unchanged and only acceptance moves.
     // Each MTP pass streams ~0.1 GB less.
     bool req_q4 = false; // want(): re-quantise the current tensor to Q4_K (set while the MTP block loads)
@@ -661,7 +661,7 @@ struct MKEngine::Impl {
     // the MTP block's re-quantisation of one tensor's rows to Q4_K (rs_to bytes per row into out)
     static void requant_q4k(const gguf::Tensor & t, uint8_t * out);
     static bool requant_type(uint32_t t) {
-        return t == gguf::Q5_K || t == gguf::Q6_K || t == gguf::Q8_0 || t == gguf::Q4_0 || t == gguf::IQ4_NL;
+        return t == gguf::Q5_K || t == gguf::Q6_K || t == gguf::Q8_0 || t == gguf::Q4_0 || t == gguf::IQ4_NL || t == gguf::Q3_K || t == gguf::IQ3_S;
     }
     // The MTP block's re-quantisation (~2.5 s of CPU on UD-Q4_K_XL) runs on a background thread from early in the load
     // (rq_start); want() takes its results (a tensor without one it re-quantises itself). Same rows, same calls, same bytes.

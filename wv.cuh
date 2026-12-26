@@ -894,16 +894,12 @@ __device__ __forceinline__ LaneT<T> rows16_dp(const Mat & m, int j) {
     }
 }
 
-// out / ssm_out not in the wv layout: dp4a resid32 (T <= 5: any type; T >= 6: only the hybrid types)
+// out / ssm_out not in the wv layout: dp4a resid32 of the hybrid types
 template <int T, int IT>
 __device__ __forceinline__ void resid_dp(const Mat & W, const QBuf & in, float * x, bool add, const float * wnext, uint8_t * sm) {
-    if constexpr (T <= 5) {
-        resid_any<T, IT>(W, in, x, add, wnext, sm);
-    } else {
-        switch (W.type) {
-            case T_Q3K: resid32<T, IT, T_Q3K>(W, in, x, add, wnext, sm); break;
-            default: resid32<T, IT, T_IQ3S>(W, in, x, add, wnext, sm); break;
-        }
+    switch (W.type) {
+        case T_Q3K: resid32<T, IT, T_Q3K>(W, in, x, add, wnext, sm); break;
+        default: resid32<T, IT, T_IQ3S>(W, in, x, add, wnext, sm); break;
     }
 }
 

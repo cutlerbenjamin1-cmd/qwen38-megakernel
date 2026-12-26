@@ -415,6 +415,9 @@ auto MKEngine::Impl::want(const std::string & name, int to) -> Src {
     s.nbytes = s.own.size();
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (to_q4) {
+        if (t.type == gguf::Q3_K || t.type == gguf::IQ3_S)
+            fprintf(stderr, "[mk] %s is %s: re-quantised to Q4_K for the draft layer (drafts only, the model's output stays the same)\n",
+                    name.c_str(), t.type == gguf::Q3_K ? "Q3_K" : "IQ3_S");
         n_req++;
         req_s += dt;
     } else {
@@ -1101,7 +1104,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     }
 
     // The kernels take the weight type as a template argument and dispatch on each matrix's
-    // type at run time (gemv_pairs_any, resid_any, ffn_gu), for Q4_K, Q5_K, Q6_K, Q8_0 and IQ4_XS (plus what want()
+    // type at run time (gemv_pairs_any, resid_mtp, ffn_gu), for Q4_K, Q5_K, Q6_K, Q8_0 and IQ4_XS (plus what want()
     // re-encodes into those). Check every role so that an unsupported type is refused at load.
     auto need = [&](const std::string & name, int got, std::initializer_list<int> ok) {
         for (int t : ok)
@@ -1268,7 +1271,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     }
     // Every matrix outside the wv layout must be of a type this build's dp4a dispatch keeps: main layers a hybrid type
     // (Q3_K / IQ3_S: wv.cuh gemv_pairs_dp), the MTP block (solo and batched passes: gemv_pairs_any,
-    // resid_any, rows16_any) after its re-quantisation also Q4_K / IQ4_XS. The loader above guarantees it for every file
+    // resid_mtp, rows16_any) after its re-quantisation Q4_K / IQ4_XS. The loader above guarantees it for every file
     // it accepts; anything else is refused here rather than mis-read.
     // Likewise every matrix in the wv layout must be of a type the wv phases decode (wv.cuh wv_tile_any, wv_tile_any_st,
     // wv_ck_x16_any: Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS; ffn_down also Q3_K / IQ3_S; they read any other type as
@@ -1312,7 +1315,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
 #endif
         auto dp4a_need = [&](const std::string & name, const Mat & m, bool mtp) {
             const int t = m.type;
-            if (m.fm || t == T_Q3K || t == T_IQ3S || (mtp && (t == T_Q4K || t == T_IQ4X))) return;
+            if (m.fm || (mtp ? t == T_Q4K || t == T_IQ4X : t == T_Q3K || t == T_IQ3S)) return;
             throw std::runtime_error(name + " is " + tname(t) + (mtp ? " in the MTP block" : " outside the wv layout") +
                                      ": this build's dp4a kernels do not read it");
         };
