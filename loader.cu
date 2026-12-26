@@ -1548,6 +1548,10 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             const int kb = hb.kvb[0][s], vb = hb.kvb[1][s];
             hb.kvrow[s] = on && q8 && ((kv_row >= 1 && (kb == 5 || kb == 6) && vb == 5) || (kv_row == 2 && kb == 8 && vb == 8));
             if (hb.kvrow[s]) hb.kvr[s] = hb.kvrv[s] = 1;
+#if !KV_OLD
+            else if (on && q8) // (no other kernel reads a quantized layer here, the draft head's slot 16 included)
+                throw std::runtime_error("KV slot " + std::to_string(s) + " is not in the row format, the only one this build's attention reads");
+#endif
         }
         // MK_KV_WIN (with MK_KV): the window's positions
         if (!want_kv && mkenv::env_ll("MK_KV_WIN", 0) > 0)
