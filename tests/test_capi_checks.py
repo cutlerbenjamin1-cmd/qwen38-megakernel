@@ -1,9 +1,10 @@
 """scripts/capi_checks.py's host-side helpers, without a GPU: the devoom cases' commit guard waits about its deadline (its
 message says how long it waited), make_sparse makes the model_values case's model-sized copy a sparse file, row_digests
-reads a state digest's rows."""
+reads a state digest's rows. And every export of the C API has a call in the script."""
 import ctypes
 import importlib.util
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -120,7 +121,16 @@ class SparseCopyTests(unittest.TestCase):
                 self.assertLess(allocated(path), 16 << 20, f"run {k}: the 1 GiB copy took its clusters on disk")
 
 
-class CaseListTests(unittest.TestCase):
+class CoverageTests(unittest.TestCase):
+    def test_every_export_is_called_by_a_check(self):
+        # (an export nothing calls can break without a gate seeing it: a new one needs a case)
+        header = re.sub(r"/\*.*?\*/", "", (ROOT / "qwen38_mk_c.h").read_text(encoding="utf-8"), flags=re.S)
+        exports = set(re.findall(r"\b(mk_\w+)\s*\(", header))
+        self.assertGreater(len(exports), 60)
+        script = (ROOT / "scripts" / "capi_checks.py").read_text(encoding="utf-8")
+        called = set(re.findall(r"\bL\.(mk_\w+)\b(?!\.(?:argtypes|restype))", script))
+        self.assertEqual(sorted(exports - called), [])
+
     def test_every_case_is_listed_and_exists(self):
         m = load()
         self.assertEqual(sorted(m.CASES), sorted(n[5:] for n in vars(m) if n.startswith("case_")))

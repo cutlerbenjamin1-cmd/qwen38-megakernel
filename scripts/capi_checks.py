@@ -34,7 +34,7 @@ CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit
          "park_step",
          "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list",
-         "rows_q8", "rows_F")
+         "rows_q8", "rows_F", "calls", "reuse_calls", "null_out")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -2142,6 +2142,265 @@ def case_rows_q8(L):
 
 def case_rows_F(L):
     return decoded_rows(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def declare(L):
+    """the types of the exports no case above uses"""
+    cp, llp = ctypes.c_char_p, ctypes.POINTER(ctypes.c_longlong)
+    L.mk_new.restype, L.mk_new.argtypes = vp, [cp, ctypes.c_int, ctypes.c_int, cp, ctypes.c_int]
+    L.mk_new_mtp.restype, L.mk_new_mtp.argtypes = vp, [cp, ctypes.c_int, ctypes.c_int, cp, ctypes.c_int, cp]
+    L.mk_has_mtp.argtypes = [vp]
+    L.mk_exact.argtypes = [vp]
+    L.mk_chat_template.argtypes = [vp, cp, ctypes.c_int]
+    L.mk_tokenize2.argtypes = [vp, cp, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    L.mk_token_attr.argtypes = [vp, ctypes.c_int]
+    L.mk_piece.argtypes = [vp, ctypes.c_int, cp, ctypes.c_int]
+    L.mk_is_eog.argtypes = [vp, ctypes.c_int]
+    L.mk_n_vocab.argtypes = [vp]
+    L.mk_prefill_ck.argtypes = [vp, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_prefill_progress.restype, L.mk_prefill_progress.argtypes = None, [vp, ip, ip]
+    L.mk_checkpoint_pos.argtypes = [vp]
+    L.mk_rewind_to_checkpoint.argtypes = [vp]
+    L.mk_ck_pin.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_ck_pinned.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_store_info.argtypes = [vp, llp, ctypes.c_int]
+    L.mk_side_begin.argtypes = [vp]
+    L.mk_side_end_park.argtypes = [vp, ctypes.c_int, ip]
+    L.mk_side_unpark.argtypes = [vp, ctypes.c_int]
+    L.mk_side_drop.argtypes = [vp]
+    L.mk_side_active.argtypes = [vp]
+    L.mk_park.argtypes = [vp, ctypes.c_int]
+    L.mk_unpark.argtypes = [vp, ctypes.c_int]
+    L.mk_park_drop.argtypes = [vp, ctypes.c_int]
+    L.mk_park_need.restype, L.mk_park_need.argtypes = ctypes.c_longlong, [vp, ctypes.c_int]
+    L.mk_slots_open.argtypes = [vp, ctypes.c_int, ctypes.c_int]
+    L.mk_slot_begin.argtypes = [vp, ctypes.c_int, ip, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float,
+                                ctypes.c_ulonglong]
+    L.mk_slot_stats.argtypes = [vp, ctypes.c_int] + [ctypes.POINTER(ctypes.c_long)] * 3
+    L.mk_keep_warm.restype, L.mk_keep_warm.argtypes = ctypes.c_double, [vp, ctypes.c_int]
+    L.mk_device_mem.argtypes = [vp, llp, llp]
+    L.mk_device_name.argtypes = [vp, cp, ctypes.c_int]
+    L.mk_step_ahead.argtypes = [vp, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_feed.argtypes = [vp, ctypes.c_int, ip, ctypes.c_int]
+    L.mk_slot_feed.argtypes = [vp, ctypes.c_int, ctypes.c_int, ip, ctypes.c_int]
+
+
+def case_calls(L):
+    """The tokenizer's calls (real ids, ids outside the vocabulary, a buffer that is too small), the GPU's name and memory,
+    keep-warm, open-jet's short forms of the slot calls against the full ones, and an engine without the MTP layer."""
+    declare(L)
+    os.environ["MK_KEEP_WARM_S"] = "3"
+    h = L.mk_new(MODEL.encode(), 4096, 7, DV.encode(), 1)
+    if not check(bool(h), "engine (mk_new)", L):
+        return False
+    ok = check(L.mk_has_mtp(h) == 1 and L.mk_exact(h) == 0, "it has the file's MTP layer, and MK_EXACT is off")
+    n = L.mk_chat_template(h, None, 0)
+    full, part = ctypes.create_string_buffer(max(n, 1)), ctypes.create_string_buffer(b"#" * 16, 16)
+    ok &= check(n > 0 and L.mk_chat_template(h, full, n) == n and b"<|im_start|>" in full.raw, f"the chat template: {n} bytes", L)
+    ok &= check(L.mk_chat_template(h, part, 8) == n and part.raw == full.raw[:8] + b"#" * 8, "a buffer of 8 gets 8 bytes and the whole length")
+    int_min = -2 ** 31
+    text = "<|im_start|>user\nna\u00efve caf\u00e9, \u65e5\u672c\u8a9e, 2 + 2 = 4\n\n\tif x:\U0001f600<|im_end|>\n".encode()
+
+    def tokens(*flags, cap=256):
+        out = (ctypes.c_int * 256)()
+        n = L.mk_tokenize2(h, text, len(text), out, cap, *flags) if flags else L.mk_tokenize(h, text, len(text), out, cap)
+        return list(out[:n]) if n >= 0 else n
+
+    def piece(t):
+        buf = ctypes.create_string_buffer(256)
+        n = L.mk_piece(h, t, buf, 256)
+        return buf.raw[:max(0, n)]
+    special, plain = tokens(), tokens(0, 0)
+    ok &= check(b"".join(map(piece, special)) == text and b"".join(map(piece, plain)) == text, "the pieces of a text's tokens are the text")
+    ok &= check(tokens(0, 1) == special and len(plain) > len(special), f"parse_special: {len(special)} tokens with it, {len(plain)} without")
+    ok &= check(tokens(0, 1, cap=3) == -len(special), "a buffer of 3 tokens: minus the count needed")
+    start, end, word = special[0], special[-2], special[1]
+    ok &= check([piece(t) for t in (start, end, word)] == [b"<|im_start|>", b"<|im_end|>", b"user"], f"tokens {start}, {end}, {word}")
+    ok &= check([L.mk_token_attr(h, t) & 8 for t in (start, end, word)] == [8, 8, 0] and not any(L.mk_token_attr(h, t) & 8 for t in plain),
+                "control tokens have the control bit, a word and the plain text's tokens do not")
+    ok &= check([L.mk_is_eog(h, t) for t in (start, end, word)] == [0, 1, 0], "<|im_end|> ends a reply, the others do not")
+    nv, small = L.mk_n_vocab(h), ctypes.create_string_buffer(b"#" * 16, 16)
+    ok &= check(max(special) < nv and L.mk_token_attr(h, nv - 1) >= 0 and [L.mk_token_attr(h, t) for t in (nv, -1)] == [-1, -1],
+                f"{nv} tokens: the last has attributes, ids outside give -1")
+    ok &= check([L.mk_piece(h, t, small, 16) for t in (nv, -1)] == [int_min] * 2 and L.mk_is_eog(h, nv) in (0, -1), "and no piece")
+    ok &= check(L.mk_piece(h, start, small, 4) == -12 and small.raw == b"#" * 16, "a piece's buffer of 4: minus the 12 bytes needed, nothing written")
+
+    name, short, D = ctypes.create_string_buffer(256), ctypes.create_string_buffer(b"#" * 16, 16), Drv()
+    want = subprocess.run(["nvidia-smi", "-i", "0", "--query-gpu=name", "--format=csv,noheader"], capture_output=True).stdout.strip()
+    n = L.mk_device_name(h, name, 256)
+    ok &= check(n > 0 and name.value == want and L.mk_device_name(h, short, 4) == n and short.raw == want[:4] + b"#" * 12, f"the GPU: {name.value.decode()}", L)
+    fr, tot = ctypes.c_longlong(-1), ctypes.c_longlong(-1)
+    ok &= check(L.mk_device_mem(h, ctypes.byref(fr), ctypes.byref(tot)) == 0 and abs(fr.value - D.free()) < 256 * MiB and fr.value < tot.value
+                and L.mk_device_mem(h, None, None) == 0, f"its memory: {fr.value // MiB:,} MiB free of {tot.value // MiB:,}, as the driver says", L)
+
+    # keep-warm: the window it was loaded with, and a load that is running changes no output
+    o = own_sequence(L, h)
+    toks, n = ids(L, h)
+    want = o.decode(o.feed(list(toks)), 48)
+    ok &= check(L.mk_keep_warm(h, 1) == 3.0, "keep-warm on: MK_KEEP_WARM_S's 3 s", L)
+    time.sleep(0.5)
+    o.reset()
+    ok &= check(o.decode(o.feed(list(toks)), 48) == want, "a prompt and 48 greedy ids while it runs: the same as before")
+    ok &= check(L.mk_keep_warm(h, 1) == 3.0 and L.mk_keep_warm(h, 0) == 3.0, "on and off again")
+
+    # open-jet's forms: the full calls with share_len, pin and seg_tokens 0
+    ok &= check(L.mk_slots_open(h, 2, 4096) == 4096, "mk_slots_open: 2 slots of 4,096", L)
+    for what, *s in (("greedy", 0.0, 1.0, 20, 0.0, 1), ("sampled", 1.0, 0.95, 20, 0.01, 7)):
+        got = []
+        for slot, begin_ in ((0, lambda: L.mk_slot_begin(h, 0, toks, n, *s)), (1, lambda: L.mk_slot_begin2(h, 1, toks, n, *s, 0, 0))):
+            ok &= check(begin_() >= 0 and L.mk_slot_prefill(h, slot, 1 << 30) == 0, f"slot {slot}, {what}: begin + prefill", L)
+            got.append(slot_ids(L, h, slot, 48))
+        ok &= check(got[0] is not None and got[0] == got[1] and (got[0] == want) == (what == "greedy"),
+                    f"mk_slot_begin's 48 {what} ids are mk_slot_begin2's")
+    L.mk_free(h)
+
+    h = L.mk_new_mtp(MODEL.encode(), 4096, 7, DV.encode(), 1, b"none")
+    if not check(bool(h), "engine (mk_new_mtp, no MTP layer)", L):
+        return False
+    o = own_sequence(L, h)
+    ok &= check(L.mk_has_mtp(h) == 0 and o.decode(o.feed(list(toks)), 48) == want and o.stats()[1:] == [0, 0], "no layer, no drafts, the same 48 ids")
+    ok &= check(L.mk_keep_warm(h, 0) == 3.0, "keep-warm off before it was ever on")
+    L.mk_free(h)
+    return ok
+
+
+def case_reuse_calls(L):
+    """The checkpoint, pin, park and side-request calls the server makes that no case above does, with MK_EXACT: one
+    checkpoint at a chosen position and back to it, pinned checkpoints that a full pool and a park keep, a parked
+    conversation dropped, a side request that parks its own conversation, continues it in a later one, or is dropped."""
+    declare(L)
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8"})
+    h = L.mk_new_mtp(MODEL.encode(), 16384, 7, DV.encode(), 1, None)
+    if not check(bool(h), "engine (mk_new_mtp, the file's own layer)", L):
+        return False
+    o = own_sequence(L, h)
+    L.mk_store_budget(h, 6 * GiB)
+    ok = check(L.mk_has_mtp(h) == 1 and L.mk_exact(h) == 1, "it has the MTP layer, and MK_EXACT is on")
+    ok &= check((L.mk_checkpoint_pos(h), L.mk_rewind_to_checkpoint(h), L.mk_side_active(h), L.mk_park_need(h, 2)) == (-1, -1, 0, 0),
+                "empty: no checkpoint to go back to, no side request, nothing to park", L)
+
+    def pinned():
+        a = (ctypes.c_int * 8)()
+        return list(a[:max(0, L.mk_ck_pinned(h, a, 8))])
+
+    def pin(*at):
+        return L.mk_ck_pin(h, (ctypes.c_int * max(len(at), 1))(*at), len(at))
+
+    def parked():  # (the store's entries, the bytes they use)
+        a = (ctypes.c_longlong * 10)()
+        L.mk_store_info(h, a, 10)
+        return a[3], a[2]
+    toks = o.tok(reuse_text(240))
+    N = len(toks)
+    first = L.mk_prefill_ck(h, (ctypes.c_int * N)(*toks), N, 1500)
+    done, total, at = ctypes.c_int(-1), ctypes.c_int(-1), L.mk_checkpoint_pos(h)
+    L.mk_prefill_progress(h, ctypes.byref(done), ctypes.byref(total))
+    ok &= check(first >= 0 and 1500 - 32 < at <= 1500 and o.cks() == [at], f"mk_prefill_ck at 1500 of {N}: one checkpoint, at {at}", L)
+    ok &= check(done.value == total.value == N - 1, f"mk_prefill_progress after it: {done.value} of {total.value}")
+    fresh, want = o.digest(), o.decode(first)
+    ok &= check(L.mk_rewind_to_checkpoint(h) == 0 and o.seq() == toks[:at], "back at the checkpoint", L)
+    ok &= check(o.feed(toks[at:]) == first and o.digest() == fresh and o.decode(first) == want, "the rest again: the same state and 64 ids")
+
+    # pins asked for before the prompt that saves them, with twice as many checkpoints asked for as the pool holds
+    o.reset()
+    ok &= check(pin(1024, 3000) == 0 and pinned() == [], "pins at 1024 and 3000 on an empty sequence: for the next prefill", L)
+    o.feed(toks, range(256, N, 256))
+    pins, cks = pinned(), o.cks()
+    ok &= check(len(pins) == 2 and pins[0] == 1024 and 3000 - 32 < pins[1] <= 3000 and set(pins) <= set(cks) and len(cks) <= 8,
+                f"after it: pinned {pins} among the {len(cks)} checkpoints {cks}")
+    other = next((c for c in cks if c not in pins), None)
+    ok &= check(pin(1030) == 1 and pinned() == pins, "a pin at 1030 is the checkpoint at 1024, pinned already")
+    ok &= check(other is not None and pin(other) == 1 and pinned() == sorted((1024, other)), f"a third at {other} releases the one asked for longest ago")
+    fresh, pins = o.digest(), pinned()
+    need, (n0, used0) = L.mk_park_need(h, 1), parked()
+    a, b = L.mk_park(h, 1), L.mk_park(h, 1)
+    n1, used1 = parked()
+    ok &= check(a > 0 and b > 0 and n1 == n0 + 2 and 0 < used1 - used0 <= 2 * need, f"parked twice: {used1 - used0:,} bytes, mk_park_need said {need:,} each", L)
+    ok &= check(L.mk_park_drop(h, b) == 0 and parked() == (n0 + 1, used0 + (used1 - used0) // 2), "one dropped: half of it is free again", L)
+    ok &= check(L.mk_park_drop(h, b) == -1 and L.mk_unpark(h, b) == -1 and f"no parked conversation {b}" in err(L), "it is gone: no drop, no unpark")
+    o.reset()
+    o.decode(o.feed(o.tok(reuse_text(60))), 16)
+    ok &= check(L.mk_unpark(h, a) == 0 and o.digest() == fresh and pinned() == pins, f"the other back: the same state, pinned {pinned()}", L)
+
+    # a side request's own conversation: parked when it ends, continued by the next one
+    title, more = o.tok(b"<|im_start|>user\nName three rivers.<|im_end|>\n<|im_start|>assistant\n"), o.tok(b"<|im_end|>\n<|im_start|>user\nAnd three lakes.<|im_end|>\n<|im_start|>assistant\n")
+    pid = ctypes.c_int(-1)
+    ok &= check(L.mk_side_end_park(h, 1, ctypes.byref(pid)) == -1 and "no side request is running" in err(L) and pid.value == 0, "mk_side_end_park without one: refused")
+    ok &= check(L.mk_side_unpark(h, a) == -1 and "no side request is running" in err(L), "mk_side_unpark without one: refused")
+    ok &= check(L.mk_side_begin(h) == 0 and L.mk_side_active(h) == 1 and o.seq() == [], "a side request: active, on an empty sequence", L)
+    o.decode(o.feed(title), 32)
+    beside = o.seq()
+    ok &= check(L.mk_side_end_park(h, 1, ctypes.byref(pid)) == 1 and pid.value > 0 and L.mk_side_active(h) == 0, f"ended, its conversation parked (id {pid.value})", L)
+    ok &= check(o.digest() == fresh and pinned() == pins, "the kept conversation: the same state and pins")
+    ok &= check(L.mk_side_begin(h) == 0 and L.mk_side_unpark(h, 1 << 30) == -1 and "no parked conversation" in err(L) and L.mk_side_active(h) == 1 and o.seq() == [],
+                "another, continuing a conversation that is not there: refused, still active and empty", L)
+    ok &= check(L.mk_side_unpark(h, pid.value) == 0 and o.seq() == beside, "continuing the parked one: its sequence", L)
+    cont = o.decode(o.feed(more), 32)
+    left = parked()[0]
+    ok &= check(L.mk_side_end_park(h, 1, None) == 1 and parked()[0] == left + 1, "ended with no id asked for: parked all the same", L)
+    ok &= check(o.digest() == fresh, "the kept conversation: the same state")
+    ok &= check(L.mk_side_begin(h) == 0 and o.feed(title) >= 0 and L.mk_side_drop(h) == 0 and L.mk_side_active(h) == 0 and o.seq() == [] and pinned() == [],
+                "a third, dropped: the kept conversation goes with it", L)
+    o.decode(o.feed(title), 32)
+    ok &= check(o.seq() == beside and o.decode(o.feed(more), 32) == cont, "the side requests' conversation in one go: the same ids")
+    L.mk_free(h)
+    return ok
+
+
+def case_null_out(L):
+    """A null output pointer is refused with the call's error value and a message, before anything runs: a caller's slip
+    does not end the process with the model in it. mk_stats, which returns nothing, fills the counters it is given. A null
+    model path is refused before anything loads."""
+    declare(L)
+    ok = True
+    for name, h in (("mk_new", L.mk_new(None, 4096, 7, DV.encode(), 1)), ("mk_new2", L.mk_new2(None, 4096, 7, DV.encode(), 1, 0)),
+                    ("mk_new_mtp", L.mk_new_mtp(None, 4096, 7, DV.encode(), 1, None))):
+        ok &= check(not h and "null" in err(L), f"{name}, no model path: refused ({err(L)})")
+    h = new(L)
+    if not check(bool(h), "engine", L):
+        return False
+    o = own_sequence(L, h)
+    toks, n = ids(L, h)
+    out, cnt, left, text, int_min = (ctypes.c_int * 64)(), (ctypes.c_int * 2)(), ctypes.c_int(-7), b"some text", -2 ** 31
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 2) and L.mk_slots_open2(h, 2, 4096, 0) > 0 and begin(L, h, 0, toks, n)
+                and slot_steps(L, h, [0], 2), "a sequence and a slot that decode", L)
+
+    def state():
+        return o.seq(), slot_seq(L, h, 0), o.stats()
+
+    def refused(what, call, fail=-1):
+        was = state()
+        r = call()
+        return check(r == fail and "null" in err(L) and state() == was, f"{what}: refused ({r}: {err(L)}), nothing ran")
+    sa, a = (ctypes.c_int * 1)(0), ctypes.c_long()
+    pa = ctypes.byref(a)
+    ok &= refused("mk_step, no buffer", lambda: L.mk_step(h, None, 16))
+    ok &= refused("mk_step_ahead, no buffer", lambda: L.mk_step_ahead(h, None, 16, 100))
+    ok &= refused("mk_feed, no tokens", lambda: L.mk_feed(h, len(o.seq()), None, 3))
+    ok &= refused("mk_slot_feed, no tokens", lambda: L.mk_slot_feed(h, 0, len(slot_seq(L, h, 0)), None, 3))
+    ok &= refused("mk_slots_step, no buffer", lambda: L.mk_slots_step(h, sa, 1, None, 16, cnt))
+    ok &= refused("mk_slots_step, no counts", lambda: L.mk_slots_step(h, sa, 1, out, 16, None))
+    ok &= refused("mk_slots_step_mixed, no buffer", lambda: L.mk_slots_step_mixed(h, 1, 64, sa, 1, None, 16, cnt, ctypes.byref(left)))
+    ok &= refused("mk_slots_step_mixed, no counts", lambda: L.mk_slots_step_mixed(h, 1, 64, sa, 1, out, 16, None, ctypes.byref(left)))
+    for k in range(3):
+        ok &= refused(f"mk_slot_stats, counter {k}", lambda: L.mk_slot_stats(h, 0, *[None if i == k else pa for i in range(3)]))
+    ok &= refused("mk_ck_pin, no positions", lambda: L.mk_ck_pin(h, None, 2))
+    ok &= refused("mk_prefill, no tokens", lambda: L.mk_prefill(h, None, 5))
+    ok &= refused("mk_tokenize, no text", lambda: L.mk_tokenize(h, None, 9, out, 64), int_min)
+    ok &= refused("mk_tokenize, no buffer", lambda: L.mk_tokenize(h, text, 9, None, 64), int_min)
+    ok &= refused("mk_tokenize2, no buffer", lambda: L.mk_tokenize2(h, text, 9, None, 64, 0, 1), int_min)
+    ok &= refused("mk_piece, no buffer", lambda: L.mk_piece(h, toks[0], None, 64), int_min)
+    want = o.stats()
+    for k in range(3):
+        c = [ctypes.c_long(-1) for _ in range(3)]
+        L.mk_stats(h, *[None if i == k else ctypes.byref(x) for i, x in enumerate(c)])
+        ok &= check([x.value for i, x in enumerate(c) if i != k] == want[:k] + want[k + 1:], f"mk_stats without counter {k}: the other two")
+    ok &= check(L.mk_tokenize(h, text, 9, None, 0) < 0 and L.mk_sequence(h, None, 0) == len(o.seq()) and L.mk_ck_pinned(h, None, 0) >= 0,
+                "no buffer with a size of 0 still asks how much there is")
+    ok &= check(main_steps(L, h, 2) and slot_steps(L, h, [0], 2), "both go on", L)
+    L.mk_free(h)
+    return ok
 
 
 def win_commit_free_gb():
