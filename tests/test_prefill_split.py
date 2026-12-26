@@ -48,8 +48,8 @@ struct MKEngine { struct Impl {
 @PART@
 @CAP@
     @PLAN_T@
-    std::map<std::tuple<int, int, size_t, size_t>, ExPlan> ex_memo;
-    ExPlan ex_plan(int T, int n0, std::pair<size_t, size_t> cap);
+    std::map<std::tuple<int, int, size_t, size_t, bool>, ExPlan> ex_memo;
+    ExPlan ex_plan(int T, int n0, std::pair<size_t, size_t> cap, bool late = false);
     int pf_bn_force = 0;
     int pf_nb(int ntok, int nrt) const;
     @PFPART@
@@ -61,13 +61,13 @@ struct MKEngine { struct Impl {
 @FUNCS@
 static MKEngine::Impl I;
 // the plan of T queries at n0 with `cap` chunk rows: out = {nfull, S, h, nA, slots of the first and the second buffer}
-EXPORT void mkt_plan(int nsm, int cap, int fused, int slots, int pieces, int T, int n0, int * out) {
+EXPORT void mkt_plan(int nsm, int cap, int fused, int slots, int pieces, int T, int n0, int late, int * out) {
     I.a2_slots = nsm, I.pf_slots = slots != 0;
     I.alloc(cap);
     I.hp.y1 = reinterpret_cast<float *>((uintptr_t) 2 << 40);
     I.y1_floats = (size_t) cap * (fused ? VD : FF);
     const auto c = I.ex_cap(pieces);
-    const auto p = I.ex_plan(T, n0, c);
+    const auto p = I.ex_plan(T, n0, c, late != 0);
     const int v[] = {p.nfull, p.S, p.h, p.nA, (int) c.first, (int) c.second};
     std::copy(v, v + 6, out);
 }
@@ -135,7 +135,7 @@ def _tu():
         "@CONST@": "\n".join([_line(SH, r"^constexpr int D = .*;$"), _line(SH, r"^constexpr int QKV = .*;$"),
                               f"constexpr int HD = {HD}, NKV = {NKV};", _line(SH, r"^constexpr int A2_Q = 16, .*;$").replace("A2_LD = HD + 8, ", ""),
                               _line(SH, r"^constexpr int A2_PART = .*$")]),
-        "@ALLOC@": "\n".join(_line(HOST, rf"^    hp\.{b} = .*;$") for b in ("xh2", "xh", "dq")),
+        "@ALLOC@": "\n".join(_line(HOST, rf"^        hp\.{b} = .*;$") for b in ("xh2", "xh", "dq")),
         "@PART@": _cut(IMPL, "    std::pair<float *, float *> ex_part(bool pieces) {"),
         "@CAP@": _cut(IMPL, "    std::pair<size_t, size_t> ex_cap(bool pieces) const {"),
         "@PLAN_T@": _line(IMPL, r"^    (struct ExPlan \{.*\};)$"),
@@ -165,15 +165,15 @@ class PrefillSplit(unittest.TestCase):
         cls.L = ctypes.CDLL(str(lib))
         cls.addClassCleanup(unload, cls.L)
 
-    def plan(self, nsm, cap, fused, slots, pieces, T, n0):
+    def plan(self, nsm, cap, fused, slots, pieces, T, n0, late=0):
         out = (ctypes.c_int * 6)()
-        self.L.mkt_plan(nsm, cap, fused, slots, pieces, T, n0, out)
+        self.L.mkt_plan(nsm, cap, fused, slots, pieces, T, n0, late, out)
         mem = (ctypes.c_longlong * 9)()
         self.L.mkt_mem(pieces, mem)
         return list(out), list(mem)
 
-    def check_plan(self, nsm, cap, fused, slots, pieces, T, n0):
-        (nfull, S, h, nA, c0, c1), (p0, p1, blk, blk_n, y1, y1_n, y1_free, xh, dq) = self.plan(nsm, cap, fused, slots, pieces, T, n0)
+    def check_plan(self, nsm, cap, fused, slots, pieces, T, n0, late=0):
+        (nfull, S, h, nA, c0, c1), (p0, p1, blk, blk_n, y1, y1_n, y1_free, xh, dq) = self.plan(nsm, cap, fused, slots, pieces, T, n0, late)
         nq = (T + A2_Q - 1) // A2_Q
         N = nq * NKV
         ns = N - nfull
@@ -208,7 +208,10 @@ class PrefillSplit(unittest.TestCase):
             if pieces:  # (a piece ends at the next multiple of ATT_BUCKET)
                 T = min(T, AB - n0 % AB)
             for slots in (0, 1):
-                most[slots] = max(most[slots], self.check_plan(nsm, cap, fused, slots, pieces, T, n0))
+                k = self.check_plan(nsm, cap, fused, slots, pieces, T, n0)
+                most[slots] = max(most[slots], k)
+                # (MK_PF_HEAD's last attention layer: slots cost bus time there, so its plan never takes more of them)
+                self.assertLessEqual(self.check_plan(nsm, cap, fused, slots, pieces, T, n0, late=1), k)
         self.assertGreater(most[1], most[0])
 
     def test_a_ring_slots_plan_is_not_cut_short_by_its_room(self):

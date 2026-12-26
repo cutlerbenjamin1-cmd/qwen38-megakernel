@@ -831,6 +831,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     const int kv_win = mkload::parse_kv_win(getenv("MK_KV_WIN"), want_kv);
     mkenv::opt_int("MK_PF_CAP");
     pf_switches();
+    pf_head = mkenv::env_int("MK_EXACT", exact) != 0 ? (int) mkenv::env_ll("MK_PF_HEAD", 1, 0, 2) : 0;
     rope_win.on = mkenv::env_ll("MK_ROPE_WIN", 1, 0, 1) != 0 && ctx + KV_PAD > 2 * RopeWin::ROWS;
     std::vector<int> dv_file; // (the draft vocabulary's ids: 2 .. VOCAB)
     if (!draft_vocab.empty() && has_mtp) { // (no MTP block: no draft head)
@@ -1501,18 +1502,29 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             // the chunk without MK_PF_CAP (pf_cap_fit: by what fits beside the cache), then the one pf_init allocates for
             // (exact checkpoints keep the rings when there are any: ck_pool's ring_bytes_ck > 0, which pf_init's cap reads)
             const bool cap_set = mkenv::opt_int("MK_PF_CAP").has_value();
-            pf_cap_def = pf_cap_fit(cap_set, ctx, ex, ring_b > 0, nsm,
-                                    [&](int c, long long more) { return avail - (long long) (fit_b + post_at(c)) >= margin + more; });
-            const int chunk = pf_cap_eff(ex && ring_b > 0, (int) rc);
+            int chunk = 0;
+            for (;; pf_head = 0) { // (a lent scratch takes page-locked memory; without it, device memory as with MK_PF_HEAD=0)
+                pf_cap_def = pf_cap_fit(cap_set, ctx, ex, ring_b > 0, nsm, [&](int c, long long more) {
+                    return avail - (long long) (fit_b + post_at(c)) >= margin + (pf_head ? 0 : more);
+                });
+                chunk = pf_cap_eff(ex && ring_b > 0, (int) rc);
+                if (!pf_head) break;
+                PBufs b{};
+                float * st = nullptr;
+                const size_t n = pf_carve(b, st, nullptr, chunk, ex);
+                if (n <= (size_t) hw.head.N * hw.head.rb && lent_pin(n)) break;
+                fprintf(stderr, "[mk] warning: no pinned host memory for the output layer's copy (MK_PF_HEAD, %zu MiB): the prefill "
+                                "scratch takes device memory\n", n >> 20);
+            }
             const size_t scr = pf_scratch_bytes(chunk, ex);
             const size_t post = post_at(chunk);
             const long long left = avail - (long long) (fit_b + post);
             if (!cap_set) fit_chunk = chunk;
             if (mk_verbose())
                 fprintf(stderr, "[mk] KV fit: %.1f MiB free (+ %.1f in the pool), the cache %.1f MiB (rings %.1f), after it "
-                                "%.1f (prefill scratch %.1f, chunk %d): %.1f MiB left, margin %.1f (MK_VRAM_MARGIN)\n",
-                        fr / MiB, (avail - (long long) fr) / MiB, fit_b / MiB, ring_b / MiB, post / MiB, scr / MiB, chunk, left / MiB,
-                        margin / MiB);
+                                "%.1f (prefill scratch %.1f%s, chunk %d): %.1f MiB left, margin %.1f (MK_VRAM_MARGIN)\n",
+                        fr / MiB, (avail - (long long) fr) / MiB, fit_b / MiB, ring_b / MiB, post / MiB, scr / MiB,
+                        pf_head ? (" + " + std::to_string(lent_n >> 20) + " in the output layer").c_str() : "", chunk, left / MiB, margin / MiB);
             if (left < margin) {
                 // the -c whose cache and RoPE table leave the margin (the table is allocated already, at this -c). Beside this
                 // chunk: MK_PF_CAP's, or the smallest, which pf_cap_fit falls back to at any -c
@@ -1691,6 +1703,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     {
         auto _ = lc.scope("upload tail (wait)");
         upl.finish();
+        lent_fill();
     }
     own_keep.clear();
     own_keep.shrink_to_fit();

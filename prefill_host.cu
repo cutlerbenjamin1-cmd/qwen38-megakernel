@@ -54,13 +54,50 @@ int MKEngine::Impl::pf_cap_eff(bool ring_ck, int kvrc) const {
 // pf_init's scratch in bytes at `cap` tokens (ex: MK_EXACT), dalloc's 16-byte pads included: keep in step with pf_init (the
 // loader compares the two after pf_init)
 size_t MKEngine::Impl::pf_scratch_bytes(int cap, bool ex) {
+    const size_t c = cap;
+    if (pf_head) return 4 * (c * 4 + 16); // (rs, tok, erow, amax)
+    size_t y0 = 0, y1 = 0;
+    pf_y_floats(cap, ex, y0, y1);
+    return c * D * 4 * 2 + c * 4 + c * (FF + 2 * D + QKV) * 2 + y0 * 4 + y1 * 4 + c * VD * 4 + c * 2 * NVH * 4 +
+           (size_t) 8 * c * 2 * NVH * 4 + (c + 1) * D * 4 + c * NH * HD * 2 + 3 * c * 4 + 14 * 16;
+}
+
+// y0: [cap][FF] for the two-GEMM gate / up path (gate's output); every pair fused: QG, the most its other users need.
+// y1: [cap][FF] for that path (up's fp32 output) and as a2_plan's tail-split partials (non-exact mode: its capacity bounds
+// the split count, i.e. the numerics, so it stays FF there). In MK_EXACT mode with every gate / up pair fused (same-type or
+// V2 mixed), y1's other users need VD floats per token (DeltaNet z; attention k / v, 2 KVD; EXA partials, whose split is
+// numerically free): 45 KB less per token. MK_PF_Y1=1: always FF.
+void MKEngine::Impl::pf_y_floats(int cap, bool ex, size_t & y0, size_t & y1) {
     bool all_fused = true;
     for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);
-    const bool y1full = mkenv::env_int("MK_PF_Y1", 0) == 1;
-    const size_t c = cap;
-    return c * D * 4 * 2 + c * 4 + c * (FF + 2 * D + QKV) * 2 + c * (all_fused ? QG : FF) * 4 +
-           c * (ex && all_fused && !y1full ? VD : FF) * 4 + c * VD * 4 + c * 2 * NVH * 4 + (size_t) 8 * c * 2 * NVH * 4 +
-           (c + 1) * D * 4 + c * NH * HD * 2 + 3 * c * 4 + 14 * 16;
+    y0 = (size_t) cap * (all_fused ? QG : FF);
+    y1 = (size_t) cap * (ex && all_fused && mkenv::env_int("MK_PF_Y1", 0) != 1 ? VD : FF);
+}
+
+size_t MKEngine::Impl::pf_carve(PBufs & b, float *& stg, uint8_t * base, int cap_, bool ex) {
+    const size_t cap = cap_;
+    size_t y0 = 0, y1 = 0, at = 0;
+    pf_y_floats(cap_, ex, y0, y1);
+    const auto take = [&](auto *& p, size_t n) {
+        p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(reinterpret_cast<uintptr_t>(base) + at);
+        at = (at + n * sizeof(*p) + 511) & ~(size_t) 511;
+    };
+    b.cap = cap_;
+    take(b.ab, (size_t) 8 * cap * 2 * NVH);
+    take(b.gb, cap * 2 * NVH);
+    take(stg, cap * D);
+    take(b.y0, y0);
+    take(b.y2, cap * VD);
+    take(b.qh, cap * NH * HD);
+    take(b.y1, y1);
+    take(b.xh2, cap * (FF + 2 * D + QKV));
+    b.xh = b.xh2 + cap * FF;
+    b.dq = b.xh + cap * 2 * D;
+    static_assert(129 * D * sizeof(float) <= 128 * FF * sizeof(__half), "cap + 1 rows of h in cap rows of xh2");
+    b.h = reinterpret_cast<float *>(b.xh2);
+    b.xm = b.h;
+    take(b.x, cap * D);
+    return at;
 }
 
 void MKEngine::Impl::pf_kernel_attrs() {
@@ -100,35 +137,33 @@ void MKEngine::Impl::pf_init() {
     if (mk_verbose()) fprintf(stderr, "[mk] prefill chunk: %d tokens (MK_PF_CAP %d)\n", cap, req);
     hp.cap = cap;
     mem_mark("before prefill scratch");
-    hp.x = dalloc<float>((size_t) cap * D);
-    hp.xm = dalloc<float>((size_t) cap * D);
+    pf_y_floats(cap, exact, y0_floats, y1_floats);
+    if (pf_head) {
+        pf_carve(hp, pf_stg, lent_dev(), cap, exact); // (its bytes: lent_n)
+        CK(cudaStreamCreateWithFlags(&lent_st, cudaStreamNonBlocking));
+        for (cudaEvent_t * e : {&lent_ev, &lent_done}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+        CK(cudaEventCreate(&lent_t));
+    } else {
+        hp.x = dalloc<float>((size_t) cap * D);
+        pf_stg = hp.xm = dalloc<float>((size_t) cap * D);
+        // one block, which takes the attention's partial sums as a whole (ex_part): xh2, the ffn_down input; xh, the other
+        // GEMMs' inputs, K = D, VD (attention / delta-net out) or 2 D (MTP eh); dq, a delta-net layer's q / k / v
+        hp.xh2 = dalloc<__half>((size_t) cap * (FF + 2 * D + QKV));
+        hp.xh = hp.xh2 + (size_t) cap * FF;
+        hp.dq = hp.xh + (size_t) cap * 2 * D;
+        hp.y0 = dalloc<float>(y0_floats);
+        hp.y1 = dalloc<float>(y1_floats);
+        hp.y2 = dalloc<float>((size_t) cap * VD);
+        hp.gb = dalloc<float>((size_t) cap * 2 * NVH);
+        hp.ab = dalloc<float>((size_t) 8 * cap * 2 * NVH);
+        hp.h = dalloc<float>((size_t) (cap + 1) * D);
+        hp.qh = dalloc<__half>((size_t) cap * NH * HD);
+    }
     hp.rs = dalloc<float>(cap);
-    // one block, which takes the attention's partial sums as a whole (ex_part): xh2, the ffn_down input; xh, the other GEMMs'
-    // inputs, K = D, VD (attention / delta-net out) or 2 D (MTP eh); dq, a delta-net layer's q / k / v
-    hp.xh2 = dalloc<__half>((size_t) cap * (FF + 2 * D + QKV));
-    hp.xh = hp.xh2 + (size_t) cap * FF;
-    hp.dq = hp.xh + (size_t) cap * 2 * D;
-    bool all_fused = true;
-    for (int L = 0; L < NL; L++) all_fused &= glu_fused(hw.L[L].fg, hw.L[L].fu) || glu_mix(hw.L[L].fg, hw.L[L].fu, 0);
-    // y0: [cap][FF] for the two-GEMM gate / up path (gate's output); every pair fused: QG, the most its other users need
-    y0_floats = (size_t) cap * (all_fused ? QG : FF);
-    hp.y0 = dalloc<float>(y0_floats);
-    // y1: [cap][FF] for the two-GEMM gate / up path (up's fp32 output) and as a2_plan's tail-split partials (non-exact
-    // mode: its capacity bounds the split count, i.e. the numerics, so it stays FF there). In MK_EXACT mode with every
-    // gate / up pair fused (same-type or V2 mixed), y1's other users need VD floats per token (DeltaNet z; attention
-    // k / v, 2 KVD; EXA partials, whose split is numerically free): 45 KB less per token. MK_PF_Y1=1: always FF.
-    const bool y1full = mkenv::env_int("MK_PF_Y1", 0) == 1;
-    y1_floats = (size_t) cap * (exact && all_fused && !y1full ? VD : FF);
-    hp.y1 = dalloc<float>(y1_floats);
-    hp.y2 = dalloc<float>((size_t) cap * VD);
-    hp.gb = dalloc<float>((size_t) cap * 2 * NVH);
-    hp.ab = dalloc<float>((size_t) 8 * cap * 2 * NVH);
-    hp.h = dalloc<float>((size_t) (cap + 1) * D);
-    hp.qh = dalloc<__half>((size_t) cap * NH * HD);
     hp.tok = dalloc<int>(cap);
     hp.erow = dalloc<int>(cap);
-    hp.emb = nullptr; // (emb_reserve)
     hp.amax = dalloc<int>(cap);
+    hp.emb = nullptr; // (emb_reserve)
     hp.wsrow = exact ? 1 : 0;
     mem_mark("prefill scratch");
     CK(mkl::set_cP(&hp, sizeof(PBufs)));
@@ -198,12 +233,13 @@ void MKEngine::Impl::pf_init() {
 void MKEngine::Impl::pf_switches() {
     pf_slots = mkenv::env_ll("MK_PF_SLOTS", 1, 0, 1) != 0;
     pf_part_lvl = (int) mkenv::env_ll("MK_PF_PARTS", 2, 0, 2);
+    pf_apart = pf_head && mkenv::env_ll("MK_PF_HEAD", 1, 0, 2) == 0;
 }
 
-auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap) -> ExPlan {
+auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap, bool late) -> ExPlan {
     const int nqt = (T + A2_Q - 1) / A2_Q, N = nqt * NKV, P = std::max(1, a2_slots), segt = ex_segt;
     if (!ex_split) return {N, 1, 0, 0};
-    const auto key = std::make_tuple(T, n0, cap.first, cap.second);
+    const auto key = std::make_tuple(T, n0, cap.first, cap.second, late);
     const auto f = ex_memo.find(key);
     if (f != ex_memo.end()) return f->second;
     if (ex_memo.size() > 4096) ex_memo.clear();
@@ -236,8 +272,10 @@ auto MKEngine::Impl::ex_plan(int T, int n0, std::pair<size_t, size_t> cap) -> Ex
                 const int e = std::min(t, k1 * segt);
                 run(e - k0 * segt + c0 + cw + (u == 0 ? cf * ((e - 1) / segt) : 0.0));
             }
-        // + pk_attn9_combx: one more launch, reads S partial slots per split item
-        return *std::max_element(fr.begin(), fr.end()) + (ns > 0 ? c0 + cc * ns * S : 0.0);
+        // + pk_attn9_combx: one more launch, reads S partial slots per split item. late: a slot's 99 KB take 1.5 tiles of the
+        // bus, and about 130 + T of them fit beside the kernels that follow
+        return *std::max_element(fr.begin(), fr.end()) + (ns > 0 ? c0 + cc * ns * S : 0.0) +
+               (late ? 1.5 * std::max(0, ns * S - (130 + T)) : 0.0);
     };
     ExPlan best{N, 1, 0, 0};
     double bt = sim(N, 1, 0);
@@ -262,8 +300,14 @@ void MKEngine::Impl::attn(int T, int n, int slot, int r0) {
     if (exact && hb.kvq8 && attn_s8 == 1) { // MK_EXACT: pk_attn9's EXA form
         const int N = (T + A2_Q - 1) / A2_Q * NKV;
         const bool pcs = hb.kvrp[0][slot] || hb.kvrp[1][slot]; // (the chunk runs in pieces: pf_run)
-        const ExPlan p = ex_plan(T, n, ex_cap(pcs));
+        const ExPlan p = ex_plan(T, n, ex_cap(pcs), pf_late);
         const auto pt = ex_part(pcs);
+        if (pf_lends()) {
+            size_t k[2];
+            ex_extent(p, T, k);
+            lent_write(pt.first, k[0]);
+            lent_write(pt.second, k[1]);
+        }
         const int grid = p.nfull + (N - p.nfull) * p.S;
         if (kv_k6v5(slot))
             mkl::pk_attn9<true, true, 6, 5>(grid, T, n, slot, p.nfull, p.S, pt.first, r0, ex_segt, p.h, pt.second, p.nA);
@@ -424,7 +468,7 @@ bool MKEngine::Impl::glu_fused(const Mat & g, const Mat & u) {
     return g.type == u.type && g.rb == u.rb && (g.type == T_Q4K || g.type == T_Q5K || g.type == T_IQ4X);
 }
 
-void MKEngine::Impl::gemm_glu(const Mat & g, const Mat & u, int ntok) {
+void MKEngine::Impl::gemm_glu(const Mat & g, const Mat & u, int ntok, int t0) {
     pf_shape_check(g, pf::BM / 2);
     pf_shape_check(u, pf::BM / 2);
 #if MK_PF_INFCHK
@@ -432,26 +476,27 @@ void MKEngine::Impl::gemm_glu(const Mat & g, const Mat & u, int ntok) {
 #endif
     const pf::WMat W{g.w, g.d, g.type, g.K, g.N, g.rb, g.nd};
     const pf::Out O{nullptr, g.N, pf::OUT_STORE, hp.xh2};
+    const __half * const X = hp.xh + (size_t) t0 * g.K;
     const int nrt = g.N / (pf::BM / 2);
     if (glu_fused(g, u) && g.fm) {
         switch (g.type) {
-            case T_Q4K: mmh_launch<pf::TQ4K, true, 1>(nrt, W, hp.xh, ntok, O, u.w); return;
-            case T_Q5K: mmh_launch<pf::TQ5K, true, 1>(nrt, W, hp.xh, ntok, O, u.w); return;
-            case T_IQ4X: mmh_launch<pf::TIQ4, true, 1>(nrt, W, hp.xh, ntok, O, u.w); return;
+            case T_Q4K: mmh_launch<pf::TQ4K, true, 1>(nrt, W, X, ntok, O, u.w); return;
+            case T_Q5K: mmh_launch<pf::TQ5K, true, 1>(nrt, W, X, ntok, O, u.w); return;
+            case T_IQ4X: mmh_launch<pf::TIQ4, true, 1>(nrt, W, X, ntok, O, u.w); return;
             default: break;
         }
     }
     if (glu_fused(g, u)) {
         switch (g.type) {
-            case T_Q4K: mmh_launch<pf::TQ4K, true>(nrt, W, hp.xh, ntok, O, u.w); return;
-            case T_Q5K: mmh_launch<pf::TQ5K, true>(nrt, W, hp.xh, ntok, O, u.w); return;
-            case T_IQ4X: mmh_launch<pf::TIQ4, true>(nrt, W, hp.xh, ntok, O, u.w); return;
+            case T_Q4K: mmh_launch<pf::TQ4K, true>(nrt, W, X, ntok, O, u.w); return;
+            case T_Q5K: mmh_launch<pf::TQ5K, true>(nrt, W, X, ntok, O, u.w); return;
+            case T_IQ4X: mmh_launch<pf::TIQ4, true>(nrt, W, X, ntok, O, u.w); return;
             default: break;
         }
     }
-    if (glu_mix(g, u, ntok)) return;
-    gemm(g, ntok, hp.y0, g.N, pf::OUT_STORE);
-    gemm(u, ntok, hp.y1, u.N, pf::OUT_STORE);
+    if (glu_mix(g, u, ntok, t0)) return;
+    gemm(g, ntok, hp.y0, g.N, pf::OUT_STORE, t0);
+    gemm(u, ntok, hp.y1, u.N, pf::OUT_STORE, t0);
     mkl::pk_glu(ntok, hp.y0, hp.y1, hp.xh2, g.N);
 }
 
@@ -461,19 +506,144 @@ void MKEngine::Impl::glu_mix_attr() {
 #undef MK_GLU_ATTR
 }
 
-bool MKEngine::Impl::glu_mix(const Mat & g, const Mat & u, int ntok) {
+bool MKEngine::Impl::glu_mix(const Mat & g, const Mat & u, int ntok, int t0) {
     if (glu_fused(g, u) || g.K != u.K || g.N != u.N) return false;
     const pf::WMat Wg{g.w, g.d, g.type, g.K, g.N, g.rb, g.nd}, Wu{u.w, u.d, u.type, u.K, u.N, u.rb, u.nd};
     const pf::Out O{nullptr, g.N, pf::OUT_STORE, hp.xh2};
     const int nrt = g.N / (pf::BM / 2), gl = g.fm, ul = u.fm;
 #define MK_GLU_GO(TG, LG, TU, LU)                                                                                          \
 if (g.type == TG && gl == LG && u.type == TU && ul == LU) {                                                            \
-    if (ntok > 0) mmh_launch_mix<TG, LG, TU, LU>(nrt, Wg, Wu, ntok, O);                                                \
+    if (ntok > 0) mmh_launch_mix<TG, LG, TU, LU>(nrt, Wg, Wu, hp.xh + (size_t) t0 * g.K, ntok, O);                         \
     return true;                                                                                                       \
 }
     MK_GLU_MIX_PAIRS(MK_GLU_GO)
 #undef MK_GLU_GO
     return false;
+}
+
+bool MKEngine::Impl::lent_pin(size_t n) {
+    if (lent_host && lent_n == n) return true;
+    if (lent_host) mk_host_free(lent_host);
+    lent_host = nullptr;
+    lent_n = 0;
+    if (mk_host_alloc(reinterpret_cast<void **>(&lent_host), n, cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        lent_host = nullptr;
+        return false;
+    }
+    lent_n = n;
+    return true;
+}
+
+void MKEngine::Impl::lent_fill() {
+    if (pf_head) CK(cudaMemcpy(lent_host, lent_dev(), lent_n, cudaMemcpyDeviceToHost));
+}
+
+void MKEngine::Impl::lent_after() {
+    CK(cudaEventRecord(lent_ev, 0));
+    CK(cudaStreamWaitEvent(lent_st, lent_ev, 0));
+}
+
+void MKEngine::Impl::lent_back(const void * p, size_t n) {
+    for (const auto & r : lent.within(lent_off(p), lent_off(p) + n)) {
+        lent_busy = true;
+        CK(cudaMemcpyAsync(lent_dev() + r.first, lent_host + r.first, r.second - r.first, cudaMemcpyHostToDevice, lent_st));
+        lent.cut(r.first, r.second);
+        lent_moved += r.second - r.first;
+    }
+}
+
+void MKEngine::Impl::lent_back_but(const ByteRanges & keep, const void * p, const void * end) {
+    for (const auto & g : keep.gaps(lent_off(p), lent_off(end))) lent_back(lent_dev() + g.first, g.second - g.first);
+}
+
+void MKEngine::Impl::lent_wait() {
+    if (!lent_busy) return;
+    CK(cudaEventRecord(lent_done, lent_st));
+    CK(cudaStreamWaitEvent(0, lent_done, 0));
+    lent_busy = false;
+}
+
+void MKEngine::Impl::lent_ready() {
+    if (lent.empty() && !lent_busy) return;
+    if (!lent.empty()) {
+        lent_after(); // (a prefill that was cancelled or failed: its kernels may still write)
+        lent_back(lent_dev(), lent_n);
+    }
+    lent_wait();
+    if (pf_head < 2) return;
+    std::vector<uint8_t> v(lent_n);
+    CK(cudaMemcpy(v.data(), lent_dev(), lent_n, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < lent_n; i++)
+        if (v[i] != lent_host[i])
+            throw std::runtime_error("MK_PF_HEAD=2: byte " + std::to_string(i) + " of the output layer is not back");
+}
+
+void MKEngine::Impl::lent_write(const void * p, size_t n) {
+    const size_t a = lent_off(p);
+    if (lent.gaps(a, a + n).empty()) return;
+    lent_wait(); // (copies on lent_st may still bring these bytes back)
+    lent.add(a, a + n);
+}
+
+void MKEngine::Impl::pf_use(bool own) {
+    if (!pf_head || own == pf_own) return;
+    if (own) lent_ready();
+    if (own && !hp_other.cap) {
+        PBufs b = hp; // (rs, tok, erow and amax are both's)
+        const size_t n = pf_carve(b, stg_other, nullptr, hp.cap, exact);
+        size_t fr = 0, tt = 0;
+        CK(cudaMemGetInfo(&fr, &tt));
+        if (n > fr) // (a driver with the CUDA sysmem fallback would put it in system memory)
+            throw std::runtime_error("scoring a text (or MK_PF_HEAD=0 after the load) needs " + std::to_string(n >> 20) +
+                                     " MiB of device memory beside the cache, " + std::to_string(fr >> 20) +
+                                     " are free: a smaller context (-c), or MK_PF_HEAD=0 at the load");
+        pf_carve(b, stg_other, dalloc<uint8_t>(n), hp.cap, exact);
+        hp_other = b;
+        mem_mark("prefill scratch of its own");
+    }
+    hp_other.emb = hp.emb;
+    std::swap(hp, hp_other);
+    std::swap(pf_stg, stg_other);
+    pf_own = own;
+    CK(mkl::set_cP(&hp, sizeof(PBufs)));
+}
+
+void MKEngine::Impl::ex_extent(const ExPlan & p, int T, size_t (&n)[2]) const {
+    const int ns = (T + A2_Q - 1) / A2_Q * NKV - p.nfull;
+    n[0] = (size_t) std::min(ns, p.nA) * p.S * A2_PART * sizeof(float);
+    n[1] = (size_t) std::max(0, ns - p.nA) * p.S * A2_PART * sizeof(float);
+}
+
+void MKEngine::Impl::lent_parts(ByteRanges & w, int T, int n, int slot, bool late) {
+    if (attn_s8 != 1 || !hb.kvq8) return; // (exact mode: only pk_attn9 splits)
+    const bool pcs = hb.kvrp[0][slot] || hb.kvrp[1][slot];
+    const auto pt = ex_part(pcs);
+    const size_t o[2] = {lent_off(pt.first), lent_off(pt.second)};
+    for (int a = 0, b; a < T; a = b) {
+        b = pcs ? pf_piece(n, a, T) : T;
+        size_t k[2];
+        ex_extent(ex_plan(b - a, n + a, ex_cap(pcs), late), b - a, k);
+        for (int i = 0; i < 2; i++) w.add(o[i], o[i] + k[i]);
+    }
+}
+
+ByteRanges MKEngine::Impl::lent_rows(int T, bool cks) const {
+    ByteRanges w;
+    const size_t cap = hp.cap, t = T, t32 = (t + 31) / 32 * 32; // (pk_dn_tri writes whole 32-row chunks into y0)
+    const auto add = [&](const void * p, size_t bytes) { w.add(lent_off(p), lent_off(p) + bytes); };
+    add(hp.x, t * D * 4);
+    add(hp.xh2, lent_xh2(T, T));
+    add(hp.xh, t * 2 * D * 2);
+    add(hp.dq, t * QKV * 2);
+    add(hp.y0, t32 * (y0_floats / cap) * 4);
+    add(hp.y1, t * (y1_floats / cap) * 4);
+    add(hp.y2, t * VD * 4);
+    add(hp.qh, t * NH * HD * 2);
+    add(hp.gb, t * 2 * NVH * 4);
+    add(hp.ab, (size_t) 8 * cap * 2 * NVH * 4);
+    if (cks) add(pf_stg, (size_t) stg_n * STG_F * 4);
+    return w;
 }
 
 void MKEngine::Impl::pf_norm_quant(const float * src, const float * w, int T) { mkl::pk_norm_quant1(T, src, w); }
@@ -534,7 +704,13 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             int first, const std::vector<Snap> * snaps, const int * erow) {
     pf_init();
     pf_switches();
-    pf_beside = false;
+    pf_use(pred || sink || pf_apart);
+    pf_beside = pf_late = false;
+    lent_moved = 0;
+    if (poison && pf_lends()) { // (the scratch starts as 0xFF bytes, as one of its own does)
+        lent_write(lent_dev(), lent_n);
+        CK(cudaMemsetAsync(lent_dev(), 0xff, lent_n, 0));
+    }
     const int kv_top0 = kv_top;
     sw_need(n0 + (int) toks.size()); // (side request)
     kv_note(n0, n0 + (int) toks.size()); // (park copies)
@@ -591,6 +767,29 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         ck_issue_restore(); // a due checkpoint restore streams in from here on (waited for per layer group below)
         ring_snap_guard();  // (MK_EXACT: a previous chunk's ring row copies, before this chunk's preps)
         const bool rsnap = sn > 0 && ring_bytes_ck > 0; // MK_EXACT + MK_KV_WIN: the checkpoints keep the rings
+        // a lent scratch: what this chunk's rows take of it; the run's last chunk gives each part back when it is done with it
+        // (a slot prompt's earlier chunk only if a reply of another slot runs: else such a chunk comes next)
+        const bool gives = pf_lends() && c0 + cap >= N &&
+                           (!pf_mid || std::any_of(lanes.begin(), lanes.end(), [&](const Lane & l) {
+                                return &l != &lanes[live] && l.pend.empty() && !l.seq.empty() && !l.dead;
+                            }));
+        const bool late = gives && T <= cap / 4 * 3; // (above that the partial sums lie in rows the chunk writes anyway)
+        bool stale = gives && !lent.empty();         // earlier chunks' partial sums and rows behind this chunk's
+        ByteRanges rows;
+        if (pf_lends()) {
+            rows = lent_rows(T, sn > 0);
+            for (const auto & r : rows.list()) lent_write(lent_dev() + r.first, r.second - r.first);
+            if (stale) {
+                lent_after();
+                lent_back_but(rows, lent_dev(), hp.y1);
+                lent_back_but(rows, hp.x, lent_dev() + lent_n);
+            }
+        }
+        // (the buffers from y1 to dq: `keep` and the partial sums of the attention slots from s on stay)
+        const auto give_mid = [&](ByteRanges keep, int s) {
+            for (; s < NL / 4; s++) lent_parts(keep, T, n, s, late && s == NL / 4 - 1);
+            lent_back_but(keep, hp.y1, hp.dq + (size_t) cap * QKV);
+        };
         for (int j = 0; j < sn; j++) ck[ss[j]].ring_ok = false;
         if (rsnap) ring_snap_begin(sn, ss);
         rope_cover(n, n + T);
@@ -613,6 +812,27 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
 #if MK_PF_INFCHK
             chk_set(L, -1); // (this layer's input stores; its GEMMs set their own site)
 #endif
+            const bool end = gives && L == NL - 1, two = end && !glu_fused(W.fg, W.fu) && !glu_mix(W.fg, W.fu, 0); // (gemm_glu)
+            // the last layer's FFN in two row ranges of whole tiles, the second one's ffn_down input in the first one's place: of
+            // xh2, which can only come back behind ffn_down, 2 / 5 come back earlier (as many waves of blocks as in one range)
+            const int cut = end && !two && T > 256 ? (T * 3 / 5 + 127) / 128 * 128 : T;
+            if (stale && W.attn && L >= 4) { // (the plans take a while: not before the GPU has work)
+                stale = false;
+                lent_after();
+                give_mid(rows, 0);
+            }
+            ByteRanges live_rows; // y1, xh2, xh: what the last layer and the MTP part use
+            const auto uses = [&](const void * p, size_t bytes) { live_rows.add(lent_off(p), lent_off(p) + bytes); };
+            if (end && W.attn) {
+                uses(hp.y1, (size_t) T * (two ? FF : 2 * KVD) * 4);
+                uses(hp.xh2, lent_xh2(T, cut));
+                uses(hp.xh, (size_t) T * 2 * D * 2);
+                lent_after();
+                if (stg_last >= 0) CK(cudaStreamWaitEvent(lent_st, stg_ev[stg_last], 0));
+                lent_back(lent_dev(), lent_off(hp.y0)); // (ab, gb, the staging slots)
+                give_mid(live_rows, L / 4);
+                pf_late = late;
+            }
             if (fault_now && L == NL / 2) fault_inject();
             pf_time("norm_quant", [&] { pf_norm_quant(hp.x, W.attn_norm, T); });
             const bool fk = pf_fork && !pf_prof; // (MK_PF_PROFILE times every launch in order on stream 0)
@@ -651,7 +871,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                     // (kvrc rows) still holds after the piece's own rows are stored; a whole chunk's rows would have
                     // overwritten the oldest window rows of its first queries
                     for (int a = 0; a < T;) {
-                        const int b = std::min(T, ((n + a) / ATT_BUCKET + 1) * ATT_BUCKET - n);
+                        const int b = pf_piece(n, a, T);
                         pf_time("attn_prep", [&] { mkl::pk_attn_prep(b - a, n, sl, W.qn, W.kn, 1, a); }, b - a);
                         pf_time("attn", [&] { attn(b - a, n + a, sl, a); }, b - a);
                         a = b;
@@ -661,7 +881,13 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                     pf_time("attn", [&] { attn(T, n, sl); });
                 }
                 if (rsnap) ring_snap_rows(sl, n, sn, sp, ss);
+                pf_late = false;
                 pf_time("attn_out", [&] { mkl::pk_attn_out(T, L / 4); });
+                if (end) {
+                    lent_after();
+                    lent_back(two ? hp.y2 : hp.y0, lent_off(hp.y1) - lent_off(two ? hp.y2 : hp.y0)); // (y0, y2, qh)
+                    give_mid(live_rows, NL / 4);
+                }
                 pf_time("gemm_attn_o", [&] { gemm(W.o, T, hp.x, D, pf::OUT_ADD); });
             } else {
                 // MK_K8 bit 1: pk_ab2 (reads x and rs, writes ab: only pk_dn_prep_t reads it) on pf_s2 next to the
@@ -742,9 +968,18 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             pf_time("norm_quant", [&] { pf_norm_quant(hp.x, W.post_norm, T); });
             // (profile: mixed-type fused gate / up pairs are reported as gemm_ffn_gum, pairs that run as two GEMMs +
             // pk_glu as gemm_ffn_gu2)
-            pf_time(glu_fused(W.fg, W.fu) ? "gemm_ffn_gu" : glu_mix(W.fg, W.fu, 0) ? "gemm_ffn_gum" : "gemm_ffn_gu2",
-                    [&] { gemm_glu(W.fg, W.fu, T); });
-            pf_time("gemm_ffn_down", [&] { gemm(W.fd, T, hp.x, D, pf::OUT_ADD, 0, hp.xh2); });
+            const char * const gu = glu_fused(W.fg, W.fu) ? "gemm_ffn_gu" : glu_mix(W.fg, W.fu, 0) ? "gemm_ffn_gum" : "gemm_ffn_gu2";
+            pf_time(gu, [&] { gemm_glu(W.fg, W.fu, cut); }, cut);
+            pf_time("gemm_ffn_down", [&] { gemm(W.fd, cut, hp.x, D, pf::OUT_ADD, 0, hp.xh2); }, cut);
+            if (cut < T) {
+                pf_time(gu, [&] { gemm_glu(W.fg, W.fu, T - cut, cut); }, T - cut);
+                pf_time("gemm_ffn_down", [&] { gemm(W.fd, T - cut, hp.x + (size_t) cut * D, D, pf::OUT_ADD, 0, hp.xh2); }, T - cut);
+            }
+            if (end) { // (behind h's rows)
+                lent_after();
+                const uint8_t * const h1 = reinterpret_cast<const uint8_t *>(hp.xh2) + (size_t) (T + 1) * D * 4;
+                lent_back(h1, reinterpret_cast<const uint8_t *>(hp.xh) - h1);
+            }
         }
         wd_T = T;
         wd_mode = MODE_PREFILL;
@@ -777,10 +1012,9 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             }
             continue;
         }
-        if (c0 == 0) { // hp.h row 0: the hidden state before the chunk, read only by pk_mtp_in (after every restore wait)
-            if (n0 == 0) CK(cudaMemsetAsync(hp.h, 0, D * sizeof(float), 0));
-            else CK(cudaMemcpyAsync(hp.h, hb.h_hist + (size_t) ((n0 - 1) % H_RING) * D, D * sizeof(float), cudaMemcpyDeviceToDevice, 0));
-        }
+        // hp.h row 0: the hidden state before the chunk, read only by pk_mtp_in (after every restore wait)
+        if (n == 0) CK(cudaMemsetAsync(hp.h, 0, D * sizeof(float), 0));
+        else CK(cudaMemcpyAsync(hp.h, hb.h_hist + (size_t) ((n - 1) % H_RING) * D, D * sizeof(float), cudaMemcpyDeviceToDevice, 0));
         stg_drain(); // (the MTP part writes hp.xm)
         for (int j = 0; j < sn; j++) { // h ring at each checkpoint: positions before the chunk, from the ring now
             if (ck[ss[j]].pending) CK(cudaStreamWaitEvent(0, ck[ss[j]].ev, 0)); // (an earlier save into the slot)
@@ -788,6 +1022,10 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         }
         pf_time("mtp", [&] {
             mkl::pk_final_h(T, n);
+            if (gives) {
+                lent_after();
+                lent_back(hp.x, (size_t) cap * D * 4);
+            }
             for (int j = 0; j < sn; j++) { // ... and positions of the chunk, from its h rows
                 const int lo = std::max(n, sp[j] - H_RING);
                 mkl::pk_ck_hist(sp[j] - lo, lo, n, 0, ck[ss[j]].hdev);
@@ -806,17 +1044,42 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
                 if (img) mkl::pk_mtp_in<true, T_Q4K>(T);
                 else mkl::pk_mtp_in<false, T_Q4K>(T);
             }
-            gemm(hw.eh, T, hp.xm, D, pf::OUT_STORE);
-            const LayerW & M = hw.L[NL];
-            pf_norm_quant(hp.xm, M.attn_norm, T);
-            gemm(M.k, T, hp.y1, 2 * KVD, pf::OUT_STORE);
-            gemm(M.v, T, hp.y1 + KVD, 2 * KVD, pf::OUT_STORE);
             if (rsnap) CK(cudaStreamWaitEvent(0, rs_ev[N_ATT_SLOTS - 1], 0));
-            attn_prep_rows(T, n, 16, M.qn, M.kn, 0, hb.kvrc);
+            const LayerW & M = hw.L[NL];
+            // a chunk that gives the scratch back runs in two row ranges of whole tiles, the second one in the first one's rows
+            // of xm, xh and y1: the other rows come back beside it (T rows of the three would be 48 KB per token behind eh)
+            const int half = gives && T > 256 ? ((T + 1) / 2 + 127) / 128 * 128 : T;
+            if (gives) {
+                const auto * const y = reinterpret_cast<const uint8_t *>(hp.y1 + (size_t) half * 2 * KVD);
+                lent_after();
+                lent_back(y, reinterpret_cast<const uint8_t *>(hp.xh2) - y);
+                lent_back(hp.h + (size_t) half * D, (size_t) (T + 1 - half) * D * 4);
+            }
+            for (int a = 0, b = half; a < T; a = b, b = T) {
+                const int nt = b - a;
+                gemm(hw.eh, nt, hp.xm, D, pf::OUT_STORE, a);
+                if (gives && a > 0) {
+                    lent_after();
+                    lent_back(hp.xh + (size_t) a * 2 * D, (size_t) nt * 2 * D * 2);
+                }
+                pf_norm_quant(hp.xm, M.attn_norm, nt);
+                if (gives) { // (from here on xh holds rows of D values, in the first half of range 0's)
+                    lent_after();
+                    if (a == 0) lent_back(hp.xh + (size_t) nt * D, (size_t) nt * D * 2);
+                    if (b == T) lent_back(hp.h, (size_t) (T + 1) * D * 4);
+                }
+                gemm(M.k, nt, hp.y1, 2 * KVD, pf::OUT_STORE);
+                gemm(M.v, nt, hp.y1 + KVD, 2 * KVD, pf::OUT_STORE);
+                attn_prep_rows(nt, n + a, 16, M.qn, M.kn, 0, hb.kvrc);
+            }
             if (rsnap) ring_snap_rows(N_ATT_SLOTS - 1, n, sn, sp, ss);
         });
-        CK(cudaMemcpyAsync(hp.h, hp.h + (size_t) T * D, D * sizeof(float), cudaMemcpyDeviceToDevice));
         gap_mark(ci, 3);
+        if (gives) {
+            lent_after();
+            lent_back(lent_dev(), lent_n);
+            if (pf_gaps) CK(cudaEventRecord(lent_t, lent_st));
+        }
         if (ahead) { // (the watchdog still covers every chunk, one behind)
             CK(cudaEventRecord(pf_cev[ci & 1], 0));
             if (ci > 0) wait_event(pf_cev[(ci - 1) & 1], "a prefill chunk", wd_long());
@@ -847,6 +1110,12 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         wall = ms;
         fprintf(stderr, "[mk] prefill gaps (%s): %d chunks, %.1f ms on the GPU; idle before chunks %.2f ms, before MTP parts %.2f ms\n",
                 ahead ? "ahead" : "MK_PF_SYNC", nch, wall, g0, g1);
+        if (lent_moved > 0 && lent.empty()) {
+            CK(cudaEventSynchronize(lent_t));
+            CK(cudaEventElapsedTime(&ms, pf_gev[4 * (nch - 1) + 3], lent_t));
+            fprintf(stderr, "[mk] output layer: %.1f MiB of scratch given back, the last %.2f ms after the prefill's last kernel\n",
+                    lent_moved / 1048576.0, ms);
+        }
     }
 #if MK_PF_INFCHK
     chk_report(N);

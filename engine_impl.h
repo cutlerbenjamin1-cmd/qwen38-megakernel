@@ -9,6 +9,7 @@
 #include "mk_shared.cuh"
 #include "mk_launch.h"
 #include "host_pin.h" // (every pinned host allocation: mk_host_alloc / mk_host_free)
+#include "byte_ranges.h"
 #include "copy_index.h"
 #include "watchdog.h" // (before loader.cuh, which uses it inside namespace mk)
 
@@ -282,7 +283,7 @@ struct MKEngine::Impl {
     int ck_rs_next = CK_NG;   // first restore group stream 0 has not waited for (CK_NG: no restore pending)
     struct CkChunk { char * dev; char * scr; size_t off, n; };
     std::vector<CkChunk> ck_plan; // end save: state -> prefill scratch (stream 0) -> slot byte offset off (ck_sv)
-    // staging slots of in-prefill saves in hp.xm: one DeltaNet layer's state + conv ring each
+    // staging slots of in-prefill saves (pf_stg): one DeltaNet layer's state + conv ring each
     static constexpr size_t STG_F = (CK_SL + CK_CL + 63) & ~(size_t) 63;
     static constexpr int STG_MAX = 16;
     int stg_n = 0, stg_next = 0, stg_last = -1;
@@ -362,12 +363,13 @@ struct MKEngine::Impl {
     // never dropped.
     std::vector<int> ck_assign(const std::vector<int> & want, int keep, int E, const std::vector<char> & wpin = {});
     // staging slot for one DeltaNet layer's piece of an in-prefill checkpoint (stream 0 waits for its previous copy)
-    float * stg_state(int s) { return hp.xm + (size_t) s * STG_F; }
+    float * pf_stg = nullptr; // (hp.xm, or a lent scratch's own buffer: pf_carve)
+    float * stg_state(int s) { return pf_stg + (size_t) s * STG_F; }
     float * stg_conv(int s) { return stg_state(s) + CK_SL; }
     int stg_take();
     // copies DeltaNet layer dl's staged pieces (staging slots sg[j] -> checkpoint slots ss[j]) on ck_sv
     void stg_flush(int dl, int sn, const int * sg, const int * ss);
-    // stream 0, before hp.xm is used again (a chunk's MTP part): every staged copy has finished (ck_sv is in order)
+    // stream 0, before pf_stg is used again (a chunk's MTP part): every staged copy has finished (ck_sv is in order)
     void stg_drain();
     // draft vocabulary: ids of head_d rows (base list + tokens added from the sequence)
     std::vector<int> dv_ids;
@@ -813,6 +815,55 @@ struct MKEngine::Impl {
     void pf_kernel_attrs();                   // the prefill GEMMs' attributes (pf_init; before the KV cache too)
     size_t pf_scratch_bytes(int cap, bool ex); // the device bytes pf_init's scratch takes (the KV fit check)
 
+    // MK_PF_HEAD (exact mode): the scratch lies in the first bytes of the output layer's rows (hw.head.w), which no prefill
+    // kernel reads but a scoring run's (pf_use), so it takes no device memory of its own; `lent_host` holds these bytes in
+    // page-locked memory. Exact mode only: an end-of-prompt checkpoint (ck_save_end, not made there) uses the scratch after
+    // the output layer was read. pf_run lists in `lent` what a chunk writes before it launches any of it, and its last chunk
+    // gives each buffer back once its kernels are done with it (lent_back, on lent_st), so nearly all copies run beside the
+    // prefill. Whatever launches mk_cycle calls lent_ready first: it gives back the rest, and stream 0 goes on behind the
+    // copies. 0: off, 2: on, and lent_ready compares the bytes on the device with lent_host (tests)
+    int pf_head = 0;
+    bool pf_own = false;            // hp is a scratch of its own (pf_use), hp_other the lent one
+    bool pf_apart = false;          // MK_PF_HEAD=0 as this prefill found it: one load can time both
+    PBufs hp_other{};               // (cap 0: not allocated)
+    float * stg_other = nullptr;    // (pf_stg that goes with it)
+    uint8_t * lent_host = nullptr;
+    size_t lent_n = 0;
+    ByteRanges lent;                // the bytes that hold scratch
+    size_t lent_moved = 0;          // (bytes given back since pf_run began: MK_PF_GAPS)
+    cudaStream_t lent_st = nullptr;
+    cudaEvent_t lent_ev = nullptr, lent_done = nullptr, lent_t = nullptr;
+    bool lent_busy = false;         // copies on lent_st that stream 0 has not waited for
+    uint8_t * lent_dev() const { return const_cast<uint8_t *>(hw.head.w); }
+    size_t lent_off(const void * p) const { return static_cast<const uint8_t *>(p) - lent_dev(); }
+    bool pf_lends() const { return pf_head && !pf_own; }
+    bool lent_pin(size_t n); // lent_host's page-locked memory (false: there is none)
+    void lent_fill();        // lent_host <- the device's bytes, once the weights are up
+    // stream 0's next kernels write the n bytes at p (call it before their launch)
+    void lent_write(const void * p, size_t n);
+    // nothing reads or writes the scratch in the n bytes at p any more once lent_st gets here: the weights come back
+    void lent_back(const void * p, size_t n);
+    void lent_back_but(const ByteRanges & keep, const void * p, const void * end); // ... in [p, end) except `keep`
+    void lent_after(); // lent_st goes on behind stream 0's work so far
+    void lent_wait();  // stream 0 goes on behind lent_st's copies
+    void lent_ready();
+    // the scratch's layout at base for chunks of cap tokens: its bytes. h (the MTP part's input) lies in xh2, which the last
+    // ffn_down has read by then, and xm in h, whose last reader is pk_mtp_in; the staging slots have memory of their own
+    size_t pf_carve(PBufs & b, float *& stg, uint8_t * base, int cap, bool ex);
+    void pf_y_floats(int cap, bool ex, size_t & y0, size_t & y1);
+    // own: pf_run works in a scratch of its own, allocated by the first run that needs it (a scoring run, whose GEMMs read
+    // the output layer; pf_apart)
+    void pf_use(bool own);
+    // what a chunk of T rows writes of the scratch, as bytes from lent_dev() (cks: it saves checkpoints), without the
+    // attention's partial sums; those of attention slot `slot` for a chunk at n (late: ex_plan's)
+    ByteRanges lent_rows(int T, bool cks) const;
+    // xh2 with rows rows of a T-row chunk, or h's T + 1 rows there
+    static size_t lent_xh2(int T, int rows) { return std::max((size_t) rows * FF * 2, (size_t) (T + 1) * D * 4); }
+    void lent_parts(ByteRanges & w, int T, int n, int slot, bool late);
+    int pf_piece(int n, int a, int T) const { // the end of the piece from row a of a chunk of T rows at n (rings: pf_run)
+        return std::min(T, ((n + a) / ATT_BUCKET + 1) * ATT_BUCKET - n);
+    }
+
     // causal attention of the chunk's T queries (positions n ..) over the cache of attention slot `slot` -> y2
     int a2_slots = 0;
     size_t y1_floats = 0; // hp.y1 in floats (pf_init: cap x FF, or cap x VD in MK_EXACT mode with every gate / up fused)
@@ -850,9 +901,13 @@ struct MKEngine::Impl {
     // nsplit in {the last partial wave, + one full wave} x h; memoised per (T, n0, capacity). The first nA split items'
     // slots go to the first partial buffer, the others to the second. MK_EXACT_SPLIT=0: whole items only.
     struct ExPlan { int nfull, S, h, nA; };
-    std::map<std::tuple<int, int, size_t, size_t>, ExPlan> ex_memo;
+    std::map<std::tuple<int, int, size_t, size_t, bool>, ExPlan> ex_memo;
     bool ex_split = true;
-    ExPlan ex_plan(int T, int n0, std::pair<size_t, size_t> cap);
+    // late: a lent scratch, the last attention layer: each partial slot also has to come back before the first launch, so a
+    // plan pays for the slots whose copies do not fit beside the layer's FFN and the MTP part
+    ExPlan ex_plan(int T, int n0, std::pair<size_t, size_t> cap, bool late = false);
+    bool pf_late = false; // (pf_run: the attention launched now is that one)
+    void ex_extent(const ExPlan & p, int T, size_t (&n)[2]) const; // a plan's partial sums for T queries: bytes in each buffer
     // (r0: the queries are chunk rows r0 .. r0 + T - 1 at positions n ..: MK_EXACT with KV window rings, see pf_run)
     void attn(int T, int n, int slot, int r0 = 0);
 
@@ -920,24 +975,24 @@ struct MKEngine::Impl {
     cudaStream_t pf_s3 = nullptr;
     cudaEvent_t pf_e2 = nullptr;
 
-    // xh2[t] = silu(Wg x_t) * (Wu x_t) for the first ntok rows of xh: one fused GEMM when gate and
+    // xh2[t] = silu(Wg x) * (Wu x), x = row t0 + t of xh, for t < ntok: one fused GEMM when gate and
     // up share a type with in-row scales, else two GEMMs into y0 / y1 and pk_glu
     static bool glu_fused(const Mat & g, const Mat & u);
-    void gemm_glu(const Mat & g, const Mat & u, int ntok);
+    void gemm_glu(const Mat & g, const Mat & u, int ntok, int t0 = 0);
     // V2: a gate / up pair of different types (or layouts) as one mixed-type fused launch, pf::mmh<TG, true, NB, LG, TU, LU>
     // (warps 0-3 gate rows, 4-7 up rows, each half its own type): the same products, sums and silu * up as the two GEMMs +
     // pk_glu, so bit-identical, without the fp32 y0 / y1 round trip (y1 can then shrink, pf_init).
     // The pairs of UD-Q4_K_XL (gate / up; main layers are in the wv layout except Q3_K); any other pair takes the two-GEMM
     // path.
     template <int TG, int LG, int TU, int LU> void mmh_attr_mix() { mkl::pf_mmh_mix_attr<TG, LG, TU, LU>(); }
-    template <int TG, int LG, int TU, int LU> void mmh_launch_mix(int nrt, const pf::WMat & Wg, const pf::WMat & Wu, int ntok, const pf::Out & O) {
+    template <int TG, int LG, int TU, int LU> void mmh_launch_mix(int nrt, const pf::WMat & Wg, const pf::WMat & Wu, const __half * X, int ntok, const pf::Out & O) {
         pf_part_run(ntok, nrt, O, 0, [&](const PfPart & p, int t0, const pf::Out & o) {
-            mkl::pf_mmh_mix<TG, LG, TU, LU>(p.nb, nrt, &Wg, &Wu, hp.xh + (size_t) t0 * Wg.K, p.rows, &o);
+            mkl::pf_mmh_mix<TG, LG, TU, LU>(p.nb, nrt, &Wg, &Wu, X + (size_t) t0 * Wg.K, p.rows, &o);
         });
     }
     void glu_mix_attr();
     // ntok > 0: launch it if the pair has an instantiation; ntok = 0: only whether it has one
-    bool glu_mix(const Mat & g, const Mat & u, int ntok);
+    bool glu_mix(const Mat & g, const Mat & u, int ntok, int t0 = 0);
 
     // MK_PF_PROFILE=1: per-category GPU time of the batched prefill (events around each launch, and the launch's rows)
     struct PfEv { const char * cat; cudaEvent_t a, b; int rows; };

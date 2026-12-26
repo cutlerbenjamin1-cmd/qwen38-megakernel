@@ -648,6 +648,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
             set_view_once(view_mtp(ks[i]), lane_main_view(l, ks[i]));
     }
     void * args[] = {&L};
+    lent_ready();
     ck_wait_restore();
     ck_guard_state();
     ring_snap_guard();

@@ -398,8 +398,8 @@ class FitCheck(unittest.TestCase):
         at = [src.find(s) for s in (
             "CK(cudaMemGetInfo(&fr, &tt));",
             "pf_cap_def = pf_cap_fit(cap_set, ctx, ex, ring_b > 0, nsm,",
-            "[&](int c, long long more) { return avail - (long long) (fit_b + post_at(c)) >= margin + more; });",
-            "const int chunk = pf_cap_eff(ex && ring_b > 0, (int) rc);",
+            "return avail - (long long) (fit_b + post_at(c)) >= margin + (pf_head ? 0 : more);",
+            "chunk = pf_cap_eff(ex && ring_b > 0, (int) rc);",
             "const size_t post = post_at(chunk);",
             "const long long left = avail - (long long) (fit_b + post);")]
         self.assertTrue(all(i >= 0 for i in at), f"loader.cu: a step of the fit check's chunk not found: {at}")

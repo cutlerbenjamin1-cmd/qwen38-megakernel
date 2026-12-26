@@ -346,7 +346,7 @@ void MKEngine::Impl::wait_event(cudaEvent_t ev, const char * what, double limit)
 void MKEngine::Impl::wait_all(const char * what, double limit) {
     if (limit > 0.0 && wd_ev) {
         wait_device(what, limit);
-        for (cudaStream_t s : {ck_sv, ck_st, pf_s2, pf_s3}) // (null: not made, e.g. pf_s3 without pf_fork)
+        for (cudaStream_t s : {ck_sv, ck_st, pf_s2, pf_s3, lent_st}) // (null: not made, e.g. pf_s3 without pf_fork)
             if (s) {
                 CK(cudaEventRecord(wd_ev, s));
                 wait_event(wd_ev, what, limit);
@@ -461,12 +461,12 @@ void MKEngine::Impl::release() noexcept {
     for (char * c : shadow.blob.chunks) mk_host_free(c);
     for (char * c : sw_blob.chunks) mk_host_free(c);
     for (char * c : hs_free) mk_host_free(c);
-    for (cudaStream_t s : {pf_s2, pf_s3}) // (MK_K8 bit 1, pf_fork)
+    for (cudaStream_t s : {pf_s2, pf_s3, lent_st}) // (MK_K8 bit 1, pf_fork, pf_head)
         if (s) {
             cudaStreamSynchronize(s);
             cudaStreamDestroy(s);
         }
-    for (cudaEvent_t e : {pf_e0, pf_e1, pf_e2, pf_cev[0], pf_cev[1], wd_ev, rope_win.ev[0], rope_win.ev[1]})
+    for (cudaEvent_t e : {pf_e0, pf_e1, pf_e2, pf_cev[0], pf_cev[1], wd_ev, lent_ev, lent_done, lent_t, rope_win.ev[0], rope_win.ev[1]})
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : pf_gev) cudaEventDestroy(e);
     for (void * p : allocs) use_pool ? cudaFreeAsync(p, 0) : cudaFree(p);
@@ -484,6 +484,7 @@ void MKEngine::Impl::release() noexcept {
     if (dv_pin) mk_host_free(dv_pin);
     if (cp_pin) mk_host_free(cp_pin);
     if (cand_pin) mk_host_free(cand_pin);
+    if (lent_host) mk_host_free(lent_host);
     if (rope_win.pin) mk_host_free(rope_win.pin);
 }
 
@@ -581,6 +582,7 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
         if (mode == MODE_DECODE) alt_next();
     }
     void * args[] = {&L};
+    lent_ready();      // (the output layer's rows are back: nothing to do unless a prefill ran since the last launch)
     ck_wait_restore(); // (cheap no-ops unless a checkpoint copy is pending on ck_st)
     ck_guard_state();
     ring_snap_guard();
@@ -967,6 +969,7 @@ void MKEngine::Impl::gsync_bench_host(int N) {
 
 void MKEngine::Impl::bench() {
     if (MK_DEV) throw std::runtime_error("the bench launches are not in a developer build (MK_DEV=1)");
+    lent_ready();
     bar_live = false; // (these launches zero the barrier words themselves and leave no BAR_BASE)
     if (const auto g = mkenv::opt_int("MK_GSB")) {
         gsync_bench_host(std::max(1, *g));
