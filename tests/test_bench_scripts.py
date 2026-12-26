@@ -371,7 +371,8 @@ class CopyClientTests(unittest.TestCase):
 # after its copies of the engine's helpers (bench/attn_copies.py), mmq_bench.cu prefill_gemm.cuh. An engine function that
 # such code calls and the bench's compiled text does not define stops `make check` from compiling, which only nvcc would
 # show (it happened when attn_core began to call attn_combine): these checks find it without a compiler.
-ENGINE_SRC = ("qwen38_mk.cu", "mk_shared.cuh", "prefill.cuh", "prefill_gemm.cuh", "prefill_attn.cuh", "wv.cuh", "wv_dev.cuh")
+ENGINE_SRC = ("qwen38_mk.cu", "mk_shared.cuh", "prefill.cuh", "prefill_gemm.cuh", "prefill_attn.cuh", "wv.cuh", "wv_dev.cuh",
+              "mtp_attn.cuh")
 _TPL = r"template\s*<[^;{}()]*?>\s*"
 # the engine's device functions: defined or declared at column 0; what a bench defines: any function, or a macro with
 # arguments; a call: a name, template arguments maybe, then "("
@@ -463,6 +464,10 @@ class BenchCutTests(unittest.TestCase):
     def test_every_engine_function_the_attention_cut_calls_is_cut_or_stubbed(self) -> None:
         cut = self.kvattn_cut()
         self.assertEqual(undefined_callees([cut], [cut, read("bench/kvattn_bench.cu"), read("mk_shared.cuh")]), [])
+
+    def test_the_draft_head_bench_defines_every_engine_function_its_kernels_call(self) -> None:
+        cut, ma = self.kvattn_cut(), read("mtp_attn.cuh")
+        self.assertEqual(undefined_callees([cut, ma], [cut, ma, read("bench/mtp_attn_bench.cu"), read("mk_shared.cuh")]), [])
 
     def test_a_callee_the_bench_lacks_is_found(self) -> None:
         cut, bench = self.kvattn_cut(), read("bench/kvattn_bench.cu")
