@@ -297,12 +297,12 @@ class GateScript(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # (it ran, with nothing to check)
         for f in ("mk_vision.cpp", "decode_limits.h"):
             src = os.path.join(vision, f)
-            was = os.stat(src).st_mtime
+            was = os.stat(src).st_mtime_ns  # (as a float it rounds, up to past the library's)
             os.utime(src, (2e9, 2e9))
             r = self.run_gate(os.path.join(self.tmp, "stale"))
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn(f"libqwen38vision.so is older than {f} - run make vision", r.stderr)
-            os.utime(src, (was, was))
+            os.utime(src, ns=(was, was))
 
     def test_out_takes_an_earlier_gate_run_and_a_new_directory(self):
         earlier = os.path.join(self.tmp, "gate-out")
