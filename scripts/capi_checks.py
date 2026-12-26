@@ -591,8 +591,17 @@ def slots_rollback(L, D, h, what, devoom=False):
     ok &= check(st["used_high"] >= 1024, f"it failed part way: {st['used_high']} MiB of it was allocated first (>= 1024: slot 0 built)")
     ok &= check(st["used"] == 0, f"roll-back: {st['used']} MiB of it still allocated (0)")
     D.trim()
-    f1 = D.free()
-    ok &= check((f0 - f1) // MiB < LEFT_MIB, f"roll-back: device free memory {(f0 - f1) // MiB} MiB below the value before the open (< {LEFT_MIB})")
+    lost = (f0 - D.free()) // MiB
+    for _ in range(2):  # (the desktop and the driver take memory too, at any moment; what the open keeps is gone after every open)
+        if lost < LEFT_MIB:
+            break
+        note(f"{lost} MiB less are free than before the open: once more")
+        f0 = D.free()
+        if L.mk_slots_open2(h, SLOT_N, SLOT_CTX, 0) > 0:
+            return None
+        D.trim()
+        lost = (f0 - D.free()) // MiB
+    ok &= check(lost < LEFT_MIB, f"roll-back: device free memory {lost} MiB below the value before the open (< {LEFT_MIB})")
     ok &= check(L.mk_slots_open2(h, 2, 4096, 0) > 0, "then slots_open 2 x 4096 succeeds", L)
     toks, n = ids(L, h)
     ok &= check(begin(L, h, 0, toks, n) and slot_steps(L, h, [0], 3), "slot 0: begin + prefill + 3 steps", L)
@@ -1150,10 +1159,8 @@ def shared_edges(L, env):
     talk = o.tok(b"<|im_start|>system\nTold twice.\n") + text[:2200] + turn[0]
     o.reset()
     talk += o.decode(o.feed(talk), 1300)[:-20]
-    pid = L.mk_park(h, 0)
-    o.reset()
-    o.feed((o.tok(b"<|im_start|>system\nA longer one.\n") + text * 3)[:6000])
-    ok &= check(pid >= 0 and L.mk_unpark(h, pid) == 0, "the own sequence: a reply of 1,300 tokens, parked, a longer prompt, back", L)
+    longer = (o.tok(b"<|im_start|>system\nA longer one.\n") + text * 3)[:6000]
+    ok &= check(o.around(lambda: (o.reset(), o.feed(longer))), "the own sequence: a reply of 1,300 tokens, parked, a longer prompt, back", L)
     fork, on = talk + turn[4], talk + turn[5]
     same = next(i for i, (a, b) in enumerate(zip(fork, on)) if a != b)
     at = max(p for p in (len(talk) // 32 * 32, (len(fork) - 1) // 32 * 32) if p <= same)  # (where it leaves the own sequence, or its own)
@@ -2633,6 +2640,8 @@ def own_sequence(L, h):
     L.mk_reset.argtypes = [vp]
     L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
     L.mk_stats.argtypes = [vp] + [ctypes.POINTER(ctypes.c_long)] * 3
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_park.argtypes = L.mk_unpark.argtypes = [vp, ctypes.c_int]
     L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)
 
     def read(call, ctype=ctypes.c_int):
@@ -2665,7 +2674,14 @@ def own_sequence(L, h):
         c = [ctypes.c_long() for _ in range(3)]
         L.mk_stats(h, *[ctypes.byref(x) for x in c])
         return [x.value for x in c]
-    return types.SimpleNamespace(tok=tok, feed=feed, decode=decode, stats=stats, reset=lambda: L.mk_reset(h),
+
+    def around(run):
+        """the sequence goes to the host's memory, run() takes its place, and it comes back: True when it did"""
+        L.mk_store_budget(h, 4 * GiB)  # (without a budget mk_park keeps nothing: -3, and no error text)
+        pid = L.mk_park(h, 0)
+        run()
+        return pid > 0 and L.mk_unpark(h, pid) == 0
+    return types.SimpleNamespace(tok=tok, feed=feed, decode=decode, stats=stats, around=around, reset=lambda: L.mk_reset(h),
                                  digest=lambda: read(L.mk_state_digest, ctypes.c_ulonglong), seq=lambda: read(L.mk_sequence),
                                  cks=lambda: read(L.mk_checkpoints))
 
