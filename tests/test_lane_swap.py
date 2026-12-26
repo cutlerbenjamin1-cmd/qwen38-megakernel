@@ -439,6 +439,7 @@ OWN_EXEMPT = {
     "slots_open": "a slot call (no slot is open before it)",
     "slot_begin": "a slot call", "slot_prefill": "a slot call", "slots_step": "a slot call",
     "slots_step_mixed": "a slot call", "slot_sequence": "a slot call", "slot_stats": "a slot's host counters",
+    "slot_digest": "a slot call", "slot_match": "reads every sequence where the swap left it (seq_ref)",
 }
 OWN_FIRST = ("p_->own_live();", "const Impl::OwnPeek own(*p_);", "return p_->own_seq();")
 

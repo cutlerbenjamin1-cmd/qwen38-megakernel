@@ -166,13 +166,20 @@ void MKEngine::Impl::slots_ok(const std::vector<int> & slots) {
     }
 }
 
+void MKEngine::Impl::ck_slot_free(CkSlot & s) noexcept {
+    if (s.ev) cudaEventDestroy(s.ev);
+    if (s.mem && !s.dmem) mk_host_free(s.mem); // (release: a live lane leaves the engine's own slots here)
+    if (s.ring) mk_host_free(s.ring);
+}
+
 void MKEngine::Impl::ck_slots_free(std::vector<CkSlot> & v) noexcept {
-    for (CkSlot & s : v) {
-        if (s.ev) cudaEventDestroy(s.ev);
-        if (s.mem && !s.dmem) mk_host_free(s.mem); // (release: a live lane leaves the engine's own slots here)
-        if (s.ring) mk_host_free(s.ring);
-    }
+    for (CkSlot & s : v) ck_slot_free(s);
     v.clear();
+}
+
+void MKEngine::Impl::shares_free() noexcept {
+    for (ShareCk & e : shares) ck_slot_free(e.s);
+    shares.clear();
 }
 
 void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
@@ -184,6 +191,7 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
         if (l.dv_pin) mk_host_free(l.dv_pin);
     }
     lanes.clear();
+    shares_free();
     for (size_t i = na; i < allocs.size(); i++) use_pool ? cudaFreeAsync(allocs[i], 0) : cudaFree(allocs[i]);
     allocs.resize(na);
     alloc_bytes = ab;
@@ -235,6 +243,182 @@ auto MKEngine::Impl::ck_new_slots(int n) -> std::vector<CkSlot> {
         v.push_back(s);
     }
     return v;
+}
+
+// ---- shared beginnings (ShareCk) ----
+
+auto MKEngine::Impl::seq_ref(int k) const -> SeqRef {
+    // (the live slot's state is in the Impl's members, the engine's own then in that slot's Lane)
+    const Lane * const l = k == live ? nullptr : &lanes[k >= 0 ? k : live];
+    const std::vector<int> & s = l ? l->seq : seq;
+    int rows = 0;
+    if (k >= 0) {
+        const Lane & p = lanes[k];
+        if (!p.dead && !p.prompt.empty()) rows = (int) std::min(s.size(), p.prompt.size() - 1);
+    } else if (!exact_off_grid) {
+        const std::vector<Span> & sp = l ? l->spans : spans;
+        rows = std::max(0, std::min((int) s.size(), (l ? l->resp0 : resp0) - 1));
+        if (!sp.empty()) rows = std::min(rows, sp[0].pos); // (a slot's prompt is text)
+    }
+    return {s, l ? l->ck : ck, l ? l->hb : hb, rows};
+}
+
+int MKEngine::Impl::slot_resume(int k, const std::vector<int> & toks) const {
+    const Lane & l = lanes[k];
+    if (l.dead) return 0;
+    const std::vector<int> & s = live == k ? seq : l.seq;
+    size_t c = 0;
+    while (c < s.size() && c < toks.size() && s[c] == toks[c]) c++;
+    // MK_EXACT: the last prompt's last row and every row after it came from the megakernel (they depend on the draft
+    // schedule): a prompt reaching them goes back into the last prompt, as slot_begin(slot, that prompt) first would
+    if (exact && !l.prompt.empty() && c >= l.prompt.size()) c = l.prompt.size() - 1;
+    if (c == s.size() && c < toks.size()) return (int) c;
+    // back to a position <= c from which at least the prompt's last token is fed: a truncate (emitted tokens past
+    // the committed position), else the newest checkpoint there, else from scratch
+    const int target = (int) std::min(c, toks.size() - 1);
+    if (target >= (live == k ? hctl : l.hctl).dn_c) return target;
+    int best = 0;
+    for (const CkSlot & q : live == k ? ck : l.ck)
+        if (q.pos <= target) best = std::max(best, q.pos);
+    return best;
+}
+
+auto MKEngine::Impl::share_pick(int k, const std::vector<int> & toks) const -> SharePick {
+    SharePick r;
+    if (shares.empty() || toks.empty()) return r;
+    const int nl = (int) lanes.size(), end = (int) toks.size() - 1, kvn = seq_ref(k).hb.kvn; // (the last token is always fed)
+    const auto same = [&](const std::vector<int> & v, int n) {
+        return (int) (std::mismatch(v.begin(), v.begin() + n, toks.begin()).first - v.begin());
+    };
+    std::vector<int> m(nl + 1);
+    for (int j = -1; j < nl; j++) {
+        const SeqRef q = seq_ref(j);
+        int n = same(q.seq, std::min(q.rows, end));
+        if (q.hb.kvn < kvn) n = std::min(n, q.hb.kvn); // (rows from there on are in its rings only: kv_main_rows)
+        m[j + 1] = n;
+        if (j == k) r.own = n;
+        if (n > r.most || (n == r.most && j == k)) r.most = n, r.src = j;
+    }
+    const auto take = [&](const CkSlot & s, int e) {
+        if (ring_bytes_ck > 0 && !s.ring_ok) return;
+        r.pos = s.pos;
+        r.s = &s;
+        r.e = e;
+    };
+    for (int j = -1; j < nl; j++)
+        if (j != k)
+            for (const CkSlot & s : seq_ref(j).ck)
+                if (s.pos > r.pos && s.pos <= m[j + 1]) take(s, -1);
+    for (int e = 0; e < (int) shares.size(); e++) {
+        const ShareCk & E = shares[e];
+        if (E.s.pos > r.pos && E.s.pos <= r.most && same(E.toks, E.s.pos) == E.s.pos) take(E.s, e);
+    }
+    return r;
+}
+
+void MKEngine::Impl::kv_copy(const Bufs & q, int a, int b) {
+    b = std::min(b, hb.kvn); // (rows past the main buffers are read from the rings)
+    if (a >= b) return;
+    const auto copy = [&](void * to, const void * from, size_t row) {
+        CK(cudaMemcpy2DAsync(static_cast<char *>(to) + a * row, hb.kvn * row, static_cast<const char *>(from) + a * row, q.kvn * row,
+                             (b - a) * row, NKV, cudaMemcpyDeviceToDevice, 0));
+    };
+    for (int s = 0; s < kv_slots; s++)
+        for (int w = 0; w < 2; w++) {
+            copy(hb.kvp[w][s], q.kvp[w][s], (size_t) HD * hb.kvb[w][s] / 8);
+            copy(hb.kvs[w][s], q.kvs[w][s], (HD / 32) * sizeof(__half));
+        }
+}
+
+void MKEngine::Impl::share_take(const SharePick & p, const std::vector<int> & toks) {
+    const CkSlot s = *p.s;
+    ck_rs_slot = -1; // (what reset ends: nothing earlier still writes or reads the slot's state and rings)
+    ck_wait_restore();
+    ck_guard_state();
+    stg_drain();
+    ring_snap_guard();
+    if (p.pos > p.own) kv_copy(seq_ref(p.src).hb, p.own, p.pos);
+    for (CkSlot & o : ck)
+        if (o.pos > p.own) o.pos = -1; // (of the slot's last sequence, past what the prompt shares with it)
+    seq.assign(toks.begin(), toks.begin() + p.pos);
+    cix.clear();
+    ck.push_back(s);
+    ck_restore((int) ck.size() - 1);
+    ck_issue_restore(); // (its copies read `s`; the next prefill waits for their events)
+    ck.pop_back();
+    kv_top = p.pos;
+    dv_rebuild(p.pos, spans);
+    if (p.e >= 0) shares[p.e].used = ++share_clock;
+    if (memlog) fprintf(stderr, "[mk-mem] slot %d starts at %d: rows from %d on copied from sequence %d\n", live, p.pos, p.own, p.src);
+}
+
+void MKEngine::Impl::share_plan(int k, int from, int len, int most) {
+    Lane & l = lanes[k];
+    l.save[0] = l.save[1] = 0;
+    if (shares.empty()) return;
+    const int end = ((int) l.prompt.size() - 1) / 32 * 32; // (the slot's own checkpoint of this prompt)
+    const int at[2] = {std::max(0, std::min(len, end)) / 32 * 32, most / 32 * 32};
+    int last = from;
+    for (int i : {at[1] < at[0] ? 1 : 0, at[1] < at[0] ? 0 : 1}) {
+        const int P = at[i];
+        if (P - last < SHARE_MIN || P >= end) continue;
+        last = P;
+        const auto held = [&](const ShareCk & e) { return e.s.pos == P && std::equal(e.toks.begin(), e.toks.end(), l.prompt.begin()); };
+        if (std::none_of(shares.begin(), shares.end(), held)) l.save[i] = P;
+    }
+}
+
+int MKEngine::Impl::share_place(const std::vector<int> & lent) const {
+    int keep = -1, best = -1;
+    const auto out = [&](int e) { return std::find(lent.begin(), lent.end(), e) != lent.end(); };
+    for (int e = 0; e < (int) shares.size(); e++) {
+        if (out(e)) continue;
+        if (shares[e].s.pos < 0) return e;
+        if (shares[e].named && (keep < 0 || shares[e].used > shares[keep].used)) keep = e;
+    }
+    for (int e = 0; e < (int) shares.size(); e++)
+        if (!out(e) && e != keep && (best < 0 || shares[e].used < shares[best].used)) best = e;
+    return best >= 0 ? best : keep;
+}
+
+MKEngine::Impl::ShareLend::ShareLend(Impl & i, const std::vector<int> & prompt, const int (&save)[2], int a, int b) : I(i) {
+    for (int k = 0; k < 2; k++) {
+        const int P = save[k];
+        if (P <= a || P > b || I.ck_find(P) >= 0) continue; // (the slot's own checkpoint there serves the others too)
+        const int e = I.share_place(ent);
+        if (e < 0) break;
+        ShareCk & E = I.shares[e];
+        E.s.pos = -1;
+        E.toks.assign(prompt.begin(), prompt.begin() + P);
+        E.named = k == 0;
+        at.push_back(P);
+        ent.push_back(e);
+    }
+    if (at.empty()) return;
+    I.pin_req = at;
+    I.pin_stamp = ++I.pin_clock;
+    I.ck.reserve(I.ck.size() + at.size());
+    for (int e : ent) I.ck.push_back(I.shares[e].s); // (from here on nothing throws: ~ShareLend takes them out again)
+}
+
+MKEngine::Impl::ShareLend::~ShareLend() {
+    for (size_t i = at.size(); i-- > 0;) {
+        // the place with the checkpoint, or a free one when the call did not save it (cancelled, failed). A place is only
+        // its host memory and event, so the slot may keep another than it had
+        const int f = I.ck_find(at[i]);
+        int k = f;
+        for (int j = 0; j < (int) I.ck.size() && k < 0; j++)
+            if (I.ck[j].pos < 0) k = j;
+        if (k >= 0) std::swap(I.ck[k], I.ck.back());
+        ShareCk & E = I.shares[ent[i]];
+        E.s = I.ck.back();
+        I.ck.pop_back();
+        E.s.pos = f >= 0 ? at[i] : -1;
+        E.s.pin = false;
+        E.s.ctl = Ctl{};
+        E.s.ctl.n = E.s.ctl.dn_c = E.s.ctl.mtp_valid = at[i];
+        E.used = ++I.share_clock;
+    }
 }
 
 size_t MKEngine::Impl::lane_kv_bytes(int lctx) const { // (+ dalloc's 16 B per buffer: kc, vc, ksc, vsc, 2 per ring)
@@ -482,6 +666,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
             CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&b.ctl_eg), ce, 0));
         }
         l.ck = ck_new_slots(nck);
+        l.ck.reserve(l.ck.size() + 2); // (ShareLend's)
         cbs_ok[view_main(k)] = cbs_ok[view_mtp(k)] = false; // (written here, not by set_view_once)
         CK(mkl::set_cBs(&b, sizeof(Bufs), view_full(k) * sizeof(Bufs)));
         CK(mkl::set_cBs(&b, sizeof(Bufs), view_main(k) * sizeof(Bufs)));
@@ -503,13 +688,20 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
 #endif
     }
     set_tune(pol); // (the draft head's list: its score table may end before a slot's context)
+    if (const int ns = std::max(0, std::min(16, mkenv::env_int("MK_SLOT_SHARE", 2))); exact && ns > 0) {
+        shares.reserve((size_t) ns);
+        for (const CkSlot & s : ck_new_slots(ns)) {
+            shares.emplace_back();
+            shares.back().s = s;
+        }
+    }
     undo.done = true;
     int ck_rings = 0;
     for (const CkSlot & c : lanes[0].ck) ck_rings += c.ring != nullptr;
     fprintf(stderr, "[mk] KV cache %s, %.2f GB for each of %d parallel slots of %s positions (%.2f GB with its state",
             kv_label().c_str(), lane_kv_bytes(lctx) / 1e9, n, grouped(lctx).c_str(), lane_bytes(lctx) / 1e9);
     if (mk_verbose()) {
-        fprintf(stderr, "; %zu checkpoints each", lanes[0].ck.size());
+        fprintf(stderr, "; %zu checkpoints each, %zu shared", lanes[0].ck.size(), shares.size());
         if (ring_bytes_ck > 0) fprintf(stderr, ", %d with the window rings, %.1f MiB pinned host each", ck_rings, ring_bytes_ck / 1048576.0);
     }
     fprintf(stderr, ")\n");
@@ -795,7 +987,7 @@ void MKEngine::Impl::slots_fit(const std::vector<int> & slots, int pslot, int bu
 int MKEngine::slots_open(int n, int ctx, int /*seg_tokens*/) { return p_->slots_open(n, ctx); }
 
 int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p,
-                         unsigned long long seed, int /*share_len*/, bool /*pin*/) {
+                         unsigned long long seed, int share_len, bool /*pin*/) {
     Impl & I = *p_;
     MK_LANE_OUT();
     if (toks.empty()) throw std::runtime_error("empty prompt");
@@ -814,27 +1006,25 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
             L.dead = false;
             L.dead_why.clear();
         }
-        size_t c = 0;
-        while (c < I.seq.size() && c < toks.size() && I.seq[c] == toks[c]) c++;
-        // MK_EXACT: the last prompt's last row and every row after it came from the megakernel (they depend on the draft
-        // schedule): a prompt reaching them goes back into the last prompt, as slot_begin(slot, that prompt) first would
-        if (I.exact && !L.prompt.empty() && c >= L.prompt.size()) c = L.prompt.size() - 1;
-        if (c < I.seq.size() || c == toks.size()) {
-            // back to a position <= c from which at least the prompt's last token is fed: a truncate (emitted tokens past
-            // the committed position), else the newest checkpoint there, else from scratch
-            const int target = (int) std::min(c, toks.size() - 1);
-            int best = -1;
-            for (const auto & k : I.ck)
-                if (k.pos >= 0 && k.pos <= target && k.pos > best) best = k.pos;
-            if (target >= I.hctl.dn_c) truncate(target);
-            else if (best >= 0 && rewind_to(best)) {
-            } else reset();
+        const int at = I.slot_resume(slot, toks);
+        const Impl::SharePick sh = I.share_pick(slot, toks);
+        if (sh.pos > at) I.share_take(sh, toks);
+        else if (at < (int) I.seq.size()) {
+            if (at >= I.hctl.dn_c) truncate(at);
+            else if (at == 0 || !rewind_to(at)) reset();
         }
         reused = (int) I.seq.size();
         L.prompt = toks;
+        I.share_plan(slot, reused, share_len, sh.most);
         L.pend.assign(toks.begin() + reused, toks.end());
     });
     return reused;
+}
+
+int MKEngine::slot_match(int slot, const std::vector<int> & toks) const {
+    if (slot < 0 || slot >= (int) p_->lanes.size()) throw std::runtime_error("no slot " + std::to_string(slot));
+    if (toks.empty()) throw std::runtime_error("empty prompt");
+    return std::max(p_->slot_resume(slot, toks), p_->share_pick(slot, toks).pos);
 }
 
 namespace mkfeed { // (engine.cu)
@@ -871,17 +1061,20 @@ int MKEngine::slot_prefill(int slot, int budget) {
         const size_t n = I.slot_chunk(slot, budget);
         const std::vector<int> chunk(L.pend.begin(), L.pend.begin() + n);
         L.pend.erase(L.pend.begin(), L.pend.begin() + n);
+        const int from = (int) I.seq.size(), end = from + (int) chunk.size();
+        Impl::ShareLend lend(I, L.prompt, L.save, from, L.pend.empty() ? end - 1 : end);
+        std::vector<int> cks = lend.at;
         try {
             if (L.pend.empty()) { // the prompt's last chunk: its first token, a checkpoint before the prompt's last token
-                const int end = (int) I.seq.size() + (int) chunk.size();
-                L.first = prefill(chunk, end - 1);
+                cks.push_back(end - 1);
+                L.first = prefill(chunk, cks, end - 1);
             } else { // a chunk before the last: batched rows only (with MK_PREFILL=mk its last row samples a token: dropped)
                 struct Mid {
                     Impl * p;
                     ~Mid() { p->pf_mid = false; }
                 } mid{p_};
                 I.pf_mid = true;
-                if (prefill(chunk) >= 0) truncate((int) I.seq.size() - 1);
+                if (prefill(chunk, cks, -1) >= 0) truncate((int) I.seq.size() - 1);
             }
         } catch (const MKCancelled &) {
             // the sequence keeps the chunks that were done (MK_EXACT), or went back to a checkpoint before this call or was
@@ -965,6 +1158,13 @@ std::vector<int> MKEngine::slot_sequence(int slot) {
     MK_LANE_OUT();
     p_->lane_in(slot, false); // (no device work)
     return p_->seq;
+}
+
+std::vector<unsigned long long> MKEngine::slot_digest(int slot) {
+    MK_LANE_OUT();
+    p_->lane_ok(slot);
+    p_->lane_in(slot, false); // (copies only)
+    return p_->digest();
 }
 
 MKStats MKEngine::slot_stats(int slot) const {

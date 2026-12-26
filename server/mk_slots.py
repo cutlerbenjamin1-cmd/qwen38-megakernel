@@ -120,6 +120,8 @@ def common_prefix(a, b):
 
 
 EDIT_TAIL = 32  # tokens right before a reply that tell which message it answers (SlotScheduler.answered)
+SHARE_COPY = 64  # what a copy from another slot costs, in tokens read: a slot that holds the prompt's rows itself goes first
+SHARE_MIN = 1024  # MKEngine's: a shared checkpoint lies at least this many tokens past what the slot reuses
 IDLE_HALF_S = 300  # when a slot is needed, a conversation idle this long counts half: an agent's waits minutes for its tools
 
 
@@ -145,8 +147,9 @@ class SlotJob:
 
     POLL_S = 0.05  # how often a request waiting for its tokens asks whether its client is still there
 
-    def __init__(self, sched, toks, sp, max_new, rid=0, think=None):
+    def __init__(self, sched, toks, sp, max_new, rid=0, think=None, share=0):
         self.sched, self.toks, self.sp, self.max_new, self.rid = sched, toks, sp, max_new, rid
+        self.share = share  # how many of its first tokens the client's other prompts begin with too (0: not known)
         self.think = think  # its thinking and the cap on it (mk_think.ThinkCap; None: never cut)
         self.q = queue.Queue()
         self.state, self.slot, self.reused, self.left, self.n = "queued", None, 0, len(toks), 0
@@ -228,12 +231,15 @@ class SlotScheduler:
     (mk_slots_step: one batched launch; a lone slot runs the solo megakernel); each request thread (Server._generate) gets
     the tokens of its cycles through its SlotJob. Requests wait for a free slot in arrival order and take the one that can
     start the prompt furthest in (restorable), less what that discards of the slot's last prompt (a conversation's next
-    turn goes back to its own slot and prefills only its new tokens; an empty slot goes before another conversation's, also
-    when the two share a long system prompt: a slot has no checkpoint inside it). A conversation whose client changed its
-    history stays in its slot too (answered): what it discards there is its own old copy. When every free slot holds
-    another conversation, the one that is cheapest to lose makes room: the tokens it would have to read again, counting
+    turn goes back to its own slot and prefills only its new tokens; an empty slot goes before another conversation's). A
+    conversation whose client changed its history stays in its slot too (answered): what it discards there is its own old
+    copy. When every free slot holds another conversation, the one that is cheapest to lose makes room: the tokens it would have to read again, counting
     less the longer it has been idle (IDLE_HALF_S), so a long one that waits for its tools outlasts short ones that
     just finished, and one nobody continues goes in the end.
+    With exact reuse a prompt also starts from what it shares with another slot (MK_SLOT_SHARE: the engine copies those rows
+    and takes the state from a checkpoint it saved where the client's system block ends, SlotJob.share, or where two prompts
+    parted; Engine.slot_match counts them for the slot choice). Agents started together wait for the first one to reach that
+    checkpoint (_awaits), instead of each reading the same system prompt.
     While slots decode, a waiting prompt is fed in chunks, one per cycle right before their step (a failed chunk fails
     only its own request: the step is a call of its own; MK_PF_MIX rows, default 256; MK_PF_MIX=0: MK_PF_CHUNK tokens
     between the cycles, default 512, 0: the whole prompt), so they keep decoding while a long prompt is read; while none decodes,
@@ -270,6 +276,8 @@ class SlotScheduler:
             CON.line(f"[mk] slot prefill chunk: {self.solo} tokens (MK_PF_SOLO {self.solo}"
                      f"{': the whole prompt in one call' if not self.solo else ''})")
         self.watch = getattr(eng, "cancel_when", None)
+        # a prompt can start from the beginning it shares with another slot's (the engine copies it: MK_SLOT_SHARE)
+        self.shares = self.exact and n > 0 and bool(getattr(eng, "slot_share", False)) and env_int("MK_SLOT_SHARE", 2, 0) > 0
         self.cv = threading.Condition()
         self.pending = collections.deque()  # jobs waiting for a slot (under cv)
         self.free = list(range(n))
@@ -289,10 +297,10 @@ class SlotScheduler:
         self.stats = eng.slot_stats if getattr(eng, "slot_stats_ok", False) else None  # (a slot's draft counters)
         threading.Thread(target=self.run, name="mk-slots", daemon=True).start()
 
-    def submit(self, toks, sp, max_new, rid=0, think=None):
-        """a request: toks, sp = (temp, top_p, top_k, min_p, seed), at most max_new tokens, think: its ThinkCap; returns its
-        SlotJob"""
-        job = SlotJob(self, toks, sp, max_new, rid, think)
+    def submit(self, toks, sp, max_new, rid=0, think=None, share=0):
+        """a request: toks, sp = (temp, top_p, top_k, min_p, seed), at most max_new tokens, think: its ThinkCap, share: the
+        end of its system block; returns its SlotJob"""
+        job = SlotJob(self, toks, sp, max_new, rid, think, share)
         with self.cv:
             self.pending.append(job)
             self.cv.notify()
@@ -329,6 +337,16 @@ class SlotScheduler:
             return match
         return max((p for p in self.cks[slot] if p <= match), default=0)
 
+    def shared(self, slot, toks):
+        """the prompt tokens the engine would not have to read in that slot, copies from other slots included (0: unknown)"""
+        if not self.shares:
+            return 0
+        try:
+            return self.eng.slot_match(slot, toks)
+        except Exception as e:  # (the slot choice goes on without it)
+            log(f"slot {slot}: {e}")
+            return 0
+
     def answered(self, slot, toks, match, replies):
         """where the prompt (its assistant messages at `replies`) has the reply to the last message of the slot's last
         prompt, 0: nowhere. With one the slot holds this conversation as it was before that reply, however early the
@@ -347,12 +365,58 @@ class SlotScheduler:
         goes before an empty slot (of two copies of it, the later one). A slot that discards more than it saves comes
         after all others, however long it is idle; among those the idle time discounts what is lost"""
         saved, own = self.restorable(slot, match), self.answered(slot, toks, match, replies)
+        saved = max(saved, self.shared(slot, toks) - SHARE_COPY)
         lost = self.held[slot] - saved
         if own:
             return True, 2 * saved, own
         if saved >= lost:  # (an empty slot too)
             return True, saved - lost, 0
         return False, saved - lost * IDLE_HALF_S / (IDLE_HALF_S + now - self.since[slot]), 0
+
+    def _awaits(self, slot):
+        """the prompt in the slot has not been read yet, and one that is being read (or goes before it) begins the same: (the
+        other's slot, the position of the checkpoint it will save there). None: nothing to wait for"""
+        job, best = self.filling[slot], None
+        if not self.shares or job.left < len(job.toks) - job.reused:
+            return None
+        before = True
+        for s, other in self.filling.items():
+            if s == slot:
+                before = False
+                continue
+            fed = len(other.toks) - other.left
+            if other.closed or (not before and fed == other.reused):
+                continue
+            at = [other.share // 32 * 32] if other.share // 32 * 32 - other.reused >= SHARE_MIN else []
+            at = [p for p in at + [(len(other.toks) - 1) // 32 * 32] if fed < p and p - job.reused >= SHARE_MIN]
+            if at and (best is None or max(at) > best[1]):
+                same = common_prefix(other.toks, job.toks[:-1])
+                p = max((p for p in at if p <= same), default=0)
+                if p and (best is None or p > best[1]):
+                    best = s, p
+        return best
+
+    def _begin(self, slot, job):
+        """the job's prompt goes into the slot: what of it is there already"""
+        more = (job.share,) if self.shares else ()
+        job.reused = self.eng.slot_begin(slot, job.toks, *job.sp, *more)
+        job.left = len(job.toks) - job.reused
+        # (the slot's later checkpoints went with their rows, those of its last conversation past a copied beginning too)
+        self.cks[slot] = [p for p in self.cks[slot] if p <= min(job.reused, job.match)]
+
+    def _again(self, slot):
+        """the slot's prompt, not read yet, takes what other slots have read of it since it got the slot. False: that failed,
+        and the request with it"""
+        job = self.filling[slot]
+        try:
+            if (self.shares and not job.closed and job.left == len(job.toks) - job.reused
+                    and self.shared(slot, job.toks) > job.reused):
+                self._begin(slot, job)
+        except Exception as e:
+            del self.filling[slot]
+            self._fail(slot, job, e)
+            return False
+        return True
 
     def _end(self, job):
         job.state = "done"
@@ -506,13 +570,12 @@ class SlotScheduler:
                 p = self.held[slot]
                 if self.exact and 0 < p < len(self.seq[slot]) and job.match >= p:
                     eng.slot_begin(slot, job.toks[:p], *job.sp)
-                job.reused = eng.slot_begin(slot, job.toks, *job.sp)
+                self._begin(slot, job)
             except Exception as e:  # (reported to the request; the others go on)
                 self._fail(slot, job, e)
                 continue
-            job.slot, job.left, job.t_begin, job.state = slot, len(job.toks) - job.reused, time.time(), "prefill"
+            job.slot, job.t_begin, job.state = slot, time.time(), "prefill"
             self.seq[slot], self.held[slot], self.last[slot] = list(job.toks), len(job.toks), job
-            self.cks[slot] = [p for p in self.cks[slot] if p <= job.reused]  # (the later ones went with their rows)
             self.filling[slot] = job
         for slot in [s for s, j in self.active.items() if j.closed]:
             self._finish(slot)
@@ -520,9 +583,17 @@ class SlotScheduler:
         if self.filling:  # one chunk of a waiting prompt: a closed one's slot is freed first; then the prompt with the
             # fewest tokens left (the oldest of those), unless one was passed over for as many tokens as it has left: the
             # oldest such, to its end. So no prompt waits longer than its own feed takes (MK_EXACT: the order changes no row)
+            # A prompt that begins as one being read waits for that one's checkpoint and copies what lies before it: that part
+            # is read for both, so it does not pass over the waiting one, whose turn goes to the other
+            waits = {s: w for s in self.filling for w in [self._awaits(s)] if w} if len(self.filling) > 1 else {}
             slot = next((s for s, j in self.filling.items() if j.closed), None)
-            slot = next((s for s, j in self.filling.items() if j.passed >= j.left), None) if slot is None else slot
-            slot = min(self.filling, key=lambda s: self.filling[s].left) if slot is None else slot
+            if slot is None:
+                due = next((s for s, j in self.filling.items() if j.passed >= j.left), None)
+                slot = due
+                while slot in waits:  # (it waits for one that is fed, or that got its slot before it: no circle)
+                    slot = waits[slot][0]
+            if slot is None:
+                slot = min((s for s in self.filling if s not in waits), key=lambda s: self.filling[s].left)
             job = self.filling[slot]
             try:
                 if job.closed:  # (the slot keeps what was fed)
@@ -533,12 +604,16 @@ class SlotScheduler:
                     # (a call of its own can hold the whole prompt: a watcher stops it once the job is closed; a mixed
                     # chunk of 256 rows is within one engine chunk, which a cancel does not split)
                     left = job.left
+                    rows = self.mix if mixed else (self.chunk if self.active else self.solo) or 1 << 30
+                    ends = [p - (len(job.toks) - left) for s, p in waits.values() if s == slot]
+                    rows = min([rows] + [k for k in ends if k > 0])
                     with self.watch(lambda: job.closed) if self.watch and not mixed else contextlib.nullcontext():
-                        job.left = eng.slot_prefill(slot, self.mix if mixed else (self.chunk if self.active else self.solo)
-                                                    or 1 << 30)
-                    for other in self.filling.values():  # (the prompts this chunk went before)
-                        if other is not job:
+                        job.left = eng.slot_prefill(slot, rows)
+                    for s, other in self.filling.items():  # (the prompts this chunk went before)
+                        if other is not job and waits.get(s, (None, 0))[0] != slot:
                             other.passed += left - job.left
+                    for s in [s for s, (at, p) in waits.items() if at == slot and len(job.toks) - job.left >= p]:
+                        self._again(s)
                     if job.left == 0:
                         self._prefilled(slot, job)
                         fed = slot

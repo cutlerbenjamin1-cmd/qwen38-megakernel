@@ -218,6 +218,10 @@ class Engine:
                                ("mk_slot_sequence", [vp, ci, ip, ci])):
                 f = getattr(L, name)
                 f.restype, f.argtypes = ci, args
+        # a beginning shared between slots (libraries before it: a slot reuses its own sequence only)
+        self.slot_share = self.slots and hasattr(L, "mk_slot_match")
+        if self.slot_share:
+            L.mk_slot_match.restype, L.mk_slot_match.argtypes = ctypes.c_int, [vp, ctypes.c_int, ip, ctypes.c_int]
         # each slot's decode cycles and drafts (the reply lines' draft acceptance; libraries before it: none)
         self.slot_stats_ok = self.slots and hasattr(L, "mk_slot_stats")
         if self.slot_stats_ok:
@@ -675,14 +679,22 @@ class Engine:
             raise self._err("parallel slots")
         return r
 
-    def slot_begin(self, slot, toks, temp, top_p, top_k, min_p, seed):
+    def slot_begin(self, slot, toks, temp, top_p, top_k, min_p, seed, share=0):
         """slot <- the prompt and its sampling, reusing what the slot's sequence has (truncated at the divergence, else
-        back to its newest checkpoint before it, else from scratch); returns the reused tokens: slot_prefill feeds the
-        rest"""
+        back to its newest checkpoint before it, else from scratch) or, further on, the beginning it shares with another
+        slot; returns the reused tokens: slot_prefill feeds the rest. share: how many of its first tokens other prompts
+        begin with too (0: not known), where that beginning's checkpoint is saved"""
         arr = c_ints(toks)
-        r = self.L.mk_slot_begin2(self.h, slot, arr, len(toks), temp, top_p, top_k, min_p, seed, 0, 0)
+        r = self.L.mk_slot_begin2(self.h, slot, arr, len(toks), temp, top_p, top_k, min_p, seed, share, 0)
         if r < 0:
             raise self._err("slot prompt")
+        return r
+
+    def slot_match(self, slot, toks):
+        """the tokens slot_begin would reuse at this moment (nothing changes)"""
+        r = self.L.mk_slot_match(self.h, slot, c_ints(toks), len(toks))
+        if r < 0:
+            raise self._err("slot match")
         return r
 
     def slot_prefill(self, slot, budget):

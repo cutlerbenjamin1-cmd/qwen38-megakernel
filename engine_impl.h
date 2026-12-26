@@ -1377,6 +1377,7 @@ struct MKEngine::Impl {
         std::vector<DvWord> dv_wait;
         std::vector<int> dv_fed;
         int * dv_dev = nullptr, * dv_nw = nullptr, * dv_pin = nullptr;
+        int save[2] = {0, 0};    // where slot_prefill saves shared checkpoints of the prompt: named, found (ShareCk; 0: none)
         int first = -1;          // the first token of the finished prefill: emitted by the next slots_step
         bool dead = false;       // a slot call on it failed (MKCudaError): state undefined until slot_begin resets it
         std::string dead_why;    // (that error, in the refusals)
@@ -1454,12 +1455,72 @@ struct MKEngine::Impl {
     void sticky_check() noexcept;
     // frees ck_new_slots' slots (events, pinned blocks, ring copies; nothing may still use them)
     void ck_slots_free(std::vector<CkSlot> & v) noexcept;
+    static void ck_slot_free(CkSlot & s) noexcept;
     // slots_open failing part way (allocs had na entries, alloc_bytes ab): its lanes and every device / pinned
     // allocation it made go, lanes stay empty, the engine's own sequence is live (never throws: results ignored, the last
     // error cleared)
     void slots_undo(size_t na, size_t ab) noexcept;
     // n pinned checkpoint slots (as ck_alloc's: the streams and events are the engine's)
     std::vector<CkSlot> ck_new_slots(int n);
+
+    // Shared checkpoints (MK_EXACT; MK_SLOT_SHARE of them, 0: slots share nothing): the state at the end of a beginning that
+    // several prompts have in common (a client's system prompt and tools), where no slot's own checkpoint lies: those sit at the
+    // ends of prompts. A prompt's row does not depend on who read it, so a slot whose prompt begins with the same tokens copies
+    // the rows on the device from any sequence that holds them, takes the state and the window rings from the checkpoint
+    // (the other sequence's live ones are further on) and prefills the rest as after a restore of its own. A slot's own
+    // checkpoint serves the others in the same way (a fork of its conversation).
+    struct ShareCk {
+        CkSlot s;              // (pos -1: free)
+        std::vector<int> toks; // the tokens before it
+        bool named = false;    // at the position a caller named (share_len), not at one found by comparing prompts
+        unsigned used = 0;     // share_clock when it was saved or last taken
+    };
+    std::vector<ShareCk> shares;
+    unsigned share_clock = 0;
+    // a shared checkpoint pays from this many tokens past the last one on (about 0.5 s of reading)
+    static constexpr int SHARE_MIN = 1024;
+    // sequence k (-1: the engine's own) wherever its state sits, and the positions whose rows a batched prefill made: a
+    // decoded row's bits depend on the drafts of its cycle, so no other sequence takes one
+    struct SeqRef {
+        const std::vector<int> & seq;
+        const std::vector<CkSlot> & ck;
+        const Bufs & hb;
+        int rows;
+    };
+    SeqRef seq_ref(int k) const;
+    std::vector<unsigned long long> digest(); // MKEngine::state_digest of the live sequence
+    // the position of slot k's own sequence where the prompt toks goes on: its end, a truncate's target, a checkpoint, or 0
+    int slot_resume(int k, const std::vector<int> & toks) const;
+    struct SharePick {
+        int pos = 0;                // where the prompt can go on (0: nothing to share)
+        const CkSlot * s = nullptr; // the checkpoint there
+        int e = -1;                 // ... of the pool (-1: another sequence's own)
+        int src = -1;               // the sequence whose rows are copied
+        int own = 0;                // the rows slot k holds of the prompt itself
+        int most = 0;               // the most rows of the prompt that a sequence holds
+    };
+    SharePick share_pick(int k, const std::vector<int> & toks) const;
+    // the live slot goes on at p.pos of the prompt toks: rows, rings and state on stream 0 and ck_st, its other checkpoints and
+    // its tokens as after a restore there
+    void share_take(const SharePick & p, const std::vector<int> & toks);
+    // rows a .. b - 1 of q's main buffers -> the live sequence's (the same formats, buffers of other lengths)
+    void kv_copy(const Bufs & q, int a, int b);
+    // the positions of slot k's prompt where slot_prefill saves shared checkpoints: the end of the beginning the caller
+    // names (len, 0: none) and the point where the prompt leaves the other sequences (most), past `from`
+    void share_plan(int k, int from, int len, int most);
+    // the pool's place for the next checkpoint: a free one, else the longest unused, but not one of `lent` nor, while there
+    // is another, the last used of the named ones (each prompt that a client edits would else push its system prompt out)
+    int share_place(const std::vector<int> & lent) const;
+    void shares_free() noexcept;
+    // the pool's places for one slot_prefill call: they join the live slot's checkpoints, prefill saves at `at` (pinned, so
+    // that nothing of its own makes room for them), and they go back with what was saved
+    struct ShareLend {
+        Impl & I;
+        std::vector<int> at, ent; // positions, places in the pool
+        // those of `save` in the chunk's rows a .. b - 1 (a checkpoint at b too)
+        ShareLend(Impl & i, const std::vector<int> & prompt, const int (&save)[2], int a, int b);
+        ~ShareLend();
+    };
     // device bytes of one lane's KV cache of lctx positions in the engine's format (MK_KV bits per slot and side, fp16 scales,
     // the MK_KV_WIN q8 rings of the sides that have one)
     size_t lane_kv_bytes(int lctx) const;

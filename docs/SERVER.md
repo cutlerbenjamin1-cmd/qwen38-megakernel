@@ -545,8 +545,10 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 - **Scheduling:** requests wait for a free slot in arrival order. A request takes the free slot that can reuse the most
   of its prompt, less what that discards of the slot's last prompt. A slot can reuse a prompt up to one of its
   checkpoints, which lie at the ends of its last prompts, so a conversation's next turn goes back to its own slot, and a
-  new conversation takes an empty slot before it evicts another one, however long the system prompt and tools they
-  share. A conversation whose client changed its earlier history (a tool result cleared, a block moved) keeps its slot
+  new conversation takes an empty slot before it evicts another one. A new conversation that begins like another slot's
+  (the same system prompt and tools, or a fork) does not read that part again: the engine copies the cache rows on the
+  GPU and takes the state from a checkpoint it saved there (`MK_SLOT_SHARE`). Agents that start at the same moment wait until
+  the first one has read the shared part. A conversation whose client changed its earlier history (a tool result cleared, a block moved) keeps its slot
   too, though it may start over there: the prompt still holds the slot's last message and a reply to it.
   When every free slot holds another conversation, the one that is cheapest to lose makes room: the tokens it would have
   to read again, times 300 / (300 + the seconds since its last reply). After five minutes a conversation counts half,
@@ -568,11 +570,12 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 - **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
   (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
   The single-conversation cache features are off: side requests, parked and saved conversations, pinned checkpoints and the
-  `--ck-*` checkpoints (each slot keeps `MK_SLOT_CK` [2] checkpoints of its own). The keep-warm window starts when every
+  `--ck-*` checkpoints (each slot keeps `MK_SLOT_CK` [2] checkpoints of its own, and all of them share
+  `MK_SLOT_SHARE` [2] at the ends of system prompts). The keep-warm window starts when every
   slot is idle. Prefill chunks are 1,024 tokens (`MK_PF_CAP`, unless set): more context for the slots.
 - **Monitoring:** each request logs the three lines of a request without `--agents`; its prompt line names its slot and
   what that slot shared with the prompt (`the prompt matches 9,126 of the 12,053 cached tok in slot 2: resumed at the
-  checkpoint at 9,056, after 1.30 s in the queue`), its reply line the draft acceptance of its own cycles (an engine
+  checkpoint at 9,056, after 1.30 s in the queue`, or `the first 12,032 tok copied from another slot`), its reply line the draft acceptance of its own cycles (an engine
   library before `mk_slot_stats`: tok/cycle only). There is no status line. `GET /slots` lists every slot with its state
   (`idle`, `prefill`, `decode`), its request, prompt, cached and decoded tokens and the prompt tokens left
   (`?fail_on_no_slot=1`: 503 when a new request would wait). `/props` has `total_slots` N and an `agents` block in

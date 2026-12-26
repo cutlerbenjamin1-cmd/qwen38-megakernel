@@ -212,9 +212,13 @@ int mk_keep_put(void * hp, const int * toks, int n, const int * spans, int nspan
 int mk_slots_open2(void * hp, int n, int ctx, int seg_tokens);
 /* open-jet's form: seg_tokens 0 */
 int mk_slots_open(void * hp, int n, int ctx);
-/* slot <- the prompt (temp 0: greedy), reusing what it can: the reused count (or -1); mk_slot_prefill feeds the rest */
+/* slot <- the prompt (temp 0: greedy), reusing what it can: the reused count (or -1); mk_slot_prefill feeds the rest.
+ * share_len: how many of its first tokens other prompts begin with too (a system prompt with its tools; 0: not known).
+ * With MK_EXACT the state is kept there, and a prompt that begins the same in another slot starts from it. pin: ignored */
 int mk_slot_begin2(void * hp, int slot, const int * toks, int n, float temp, float top_p, int top_k, float min_p,
                    unsigned long long seed, int share_len, int pin);
+/* the tokens of this prompt that mk_slot_begin2 would reuse in the slot at this moment (or -1); nothing changes */
+int mk_slot_match(void * hp, int slot, const int * toks, int n);
 /* open-jet's form: share_len 0, pin 0 */
 int mk_slot_begin(void * hp, int slot, const int * toks, int n, float temp, float top_p, int top_k, float min_p,
                   unsigned long long seed);
@@ -238,6 +242,8 @@ int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int
 int mk_slot_stats(void * hp, int slot, long * cycles, long * drafted, long * accepted);
 /* the slot's sequence (up to cap): its length */
 int mk_slot_sequence(void * hp, int slot, int * out, int cap);
+/* test helper: mk_state_digest of the slot's sequence (up to cap words): their count */
+int mk_slot_digest(void * hp, int slot, unsigned long long * out, int cap);
 
 /* ---- keep-warm, statistics ---- */
 /* the memory of the calling thread's GPU as the driver reports it, every program's use counted: 0, or -1 */
