@@ -1035,7 +1035,7 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
     if (tid == 32) mi[SKMS_CTR] = 0;
     __syncthreads();
     const auto put = [&](int t, float v, int key) { // (one lane)
-        sk_wait(SKW_PUT, blockIdx.x % 16 == 13);
+        sk_wait(SKW_PUT, true);
         const unsigned i = atomicAdd(&skm_hdr()->cnt[t], 1u);
         if (i < (unsigned) SKM_CAP) skm_ap(t)[i] = make_float2(v, __int_as_float(key));
     };

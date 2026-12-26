@@ -33,73 +33,107 @@ struct Rng {
     }
 };
 
-// a [n][k], full rank -> an orthonormal basis of its columns' span: Householder QR, the signs of R's diagonal moved into Q (so of
-// independent normals: drawn uniformly)
-void ortho(double * a, int n, int k) {
-    std::vector<double> q((size_t) n * k), beta(k), sgn(k), w(k);
-    for (int c = 0; c < k; c++) { // (column c below the diagonal becomes the reflector)
-        double n2 = 0.0;
-        for (int i = c; i < n; i++) n2 += a[i * k + c] * a[i * k + c];
-        const double x0 = a[c * k + c], nr = std::sqrt(n2), al = x0 >= 0.0 ? -nr : nr; // (R's diagonal entry)
-        sgn[c] = al >= 0.0 ? 1.0 : -1.0;
-        const double v0 = x0 - al;
-        a[c * k + c] = 1.0;
-        for (int i = c + 1; i < n; i++) a[i * k + c] /= v0;
-        beta[c] = -v0 / al;
-        for (int j = c + 1; j < k; j++) w[j] = 0.0;
-        for (int i = c; i < n; i++)
-            for (int j = c + 1; j < k; j++) w[j] += a[i * k + c] * a[i * k + j];
-        for (int i = c; i < n; i++)
-            for (int j = c + 1; j < k; j++) a[i * k + j] -= beta[c] * a[i * k + c] * w[j];
-    }
-    for (int i = 0; i < n; i++)
-        for (int j = 0; j < k; j++) q[i * k + j] = i == j ? 1.0 : 0.0;
-    for (int c = k - 1; c >= 0; c--) { // Q = H_0 H_1 ..
-        for (int j = 0; j < k; j++) w[j] = 0.0;
-        for (int i = c; i < n; i++)
-            for (int j = 0; j < k; j++) w[j] += a[i * k + c] * q[i * k + j];
-        for (int i = c; i < n; i++)
-            for (int j = 0; j < k; j++) q[i * k + j] -= beta[c] * a[i * k + c] * w[j];
-    }
-    for (int i = 0; i < n; i++)
-        for (int j = 0; j < k; j++) a[i * k + j] = q[i * k + j] * sgn[j];
-}
+// a: 256 x 256 independent normals (rows) -> q: a rotation drawn uniformly (Haar): Householder QR, the signs of R's diagonal moved into Q
 void haar256(uint64_t seed, double * q) {
+    constexpr int N = 256;
     Rng g{seed};
-    for (int i = 0; i < 65536; i++) q[i] = g.normal();
-    ortho(q, 256, 256);
+    std::vector<double> a(N * N), beta(N), sgn(N), w(N);
+    for (double & x : a) x = g.normal();
+    for (int k = 0; k < N; k++) { // (column k below the diagonal becomes the reflector)
+        double n2 = 0.0;
+        for (int i = k; i < N; i++) n2 += a[i * N + k] * a[i * N + k];
+        const double x0 = a[k * N + k], nr = std::sqrt(n2), al = x0 >= 0.0 ? -nr : nr; // (R's diagonal entry)
+        sgn[k] = al >= 0.0 ? 1.0 : -1.0;
+        const double v0 = x0 - al;
+        a[k * N + k] = 1.0;
+        for (int i = k + 1; i < N; i++) a[i * N + k] /= v0;
+        beta[k] = -v0 / al;
+        for (int j = k + 1; j < N; j++) w[j] = 0.0;
+        for (int i = k; i < N; i++)
+            for (int j = k + 1; j < N; j++) w[j] += a[i * N + k] * a[i * N + j];
+        for (int i = k; i < N; i++)
+            for (int j = k + 1; j < N; j++) a[i * N + j] -= beta[k] * a[i * N + k] * w[j];
+    }
+    for (int i = 0; i < N; i++)
+        for (int j = 0; j < N; j++) q[i * N + j] = i == j ? 1.0 : 0.0;
+    for (int k = N - 1; k >= 0; k--) { // Q = H_0 H_1 ..
+        for (int j = 0; j < N; j++) w[j] = 0.0;
+        for (int i = k; i < N; i++)
+            for (int j = 0; j < N; j++) w[j] += a[i * N + k] * q[i * N + j];
+        for (int i = k; i < N; i++)
+            for (int j = 0; j < N; j++) q[i * N + j] -= beta[k] * a[i * N + k] * w[j];
+    }
+    for (int i = 0; i < N; i++)
+        for (int j = 0; j < N; j++) q[i * N + j] *= sgn[j];
 }
-// out [n][k] += a [n][m] b [m][k]
-void matmul(const double * a, const double * b, int n, int m, int k, double * out) {
-    for (int i = 0; i < n; i++)
-        for (int l = 0; l < m; l++) {
-            const double x = a[i * m + l];
-            for (int j = 0; j < k; j++) out[i * k + j] += x * b[l * k + j];
+
+// v [n][256], full rank -> orthonormal columns of the same span: v L^-T with L L^T = v^T v, twice (once leaves the square of v's condition)
+void ortho256(std::vector<double> & v, int n) {
+    constexpr int K = 256;
+    std::vector<double> g(K * K);
+    for (int pass = 0; pass < 2; pass++) {
+        std::fill(g.begin(), g.end(), 0.0);
+        for (int r0 = 0; r0 < n; r0 += 64)
+            for (int i = 0; i < K; i++) {
+                double * const gi = g.data() + i * K;
+                for (int r = r0; r < std::min(n, r0 + 64); r++) {
+                    const double * const x = v.data() + (size_t) r * K;
+                    const double e = x[i];
+                    for (int j = i; j < K; j++) gi[j] += e * x[j];
+                }
+            }
+        for (int i = 0; i < K; i++) { // (the upper factor U = L^T, in place)
+            const double d = 1.0 / std::sqrt(g[i * K + i]);
+            for (int j = i; j < K; j++) g[i * K + j] *= d;
+            for (int k = i + 1; k < K; k++) {
+                const double e = g[i * K + k];
+                for (int j = k; j < K; j++) g[k * K + j] -= e * g[i * K + j];
+            }
         }
+        for (int r = 0; r < n; r++) { // x U = v
+            double * x = v.data() + (size_t) r * K;
+            for (int i = 0; i < K; i++) {
+                const double e = x[i] /= g[i * K + i];
+                for (int j = i + 1; j < K; j++) x[j] -= e * g[i * K + j];
+            }
+        }
+    }
 }
-// 256 random orthonormal directions p [n][256] inside the span in which the rows x [rows][n] have most of their energy: C = X^T X to
-// the 4th power on random directions (close to C's first 256 eigenvectors), turned at random
+// out [n][256] = a [n][m] b [m][256], in parts of b that stay in a core's cache
+void matmul256(const std::vector<double> & a, const std::vector<double> & b, int n, int m, std::vector<double> & out) {
+    out.assign((size_t) n * 256, 0.0);
+    for (int l0 = 0; l0 < m; l0 += 64)
+        for (int i = 0; i < n; i++)
+            for (int l = l0; l < std::min(m, l0 + 64); l++) {
+                const double x = a[(size_t) i * m + l], * const y = b.data() + (size_t) l * 256;
+                double * const o = out.data() + (size_t) i * 256;
+                for (int j = 0; j < 256; j++) o[j] += x * y[j];
+            }
+}
+// 256 random orthonormal directions p [n][256] inside the span in which the rows x [rows][n] have most of their energy: the square of
+// C = X^T X on random directions (close to C's first 256 eigenvectors), turned at random
 void subspace256(const float * x, int rows, int n, uint64_t seed, std::vector<double> & p) {
-    std::vector<double> c((size_t) n * n, 0.0), c2((size_t) n * n, 0.0), v((size_t) n * 256), t((size_t) n * 256, 0.0), h(65536);
+    std::vector<double> c((size_t) n * n, 0.0), v((size_t) n * 256), t, h(65536);
+    for (int r0 = 0; r0 < rows; r0 += 64)
+        for (int i = 0; i < n; i++)
+            for (int r = r0; r < std::min(rows, r0 + 64); r++) {
+                const float * y = x + (size_t) r * n;
+                const double e = y[i];
+                double * const o = c.data() + (size_t) i * n;
+                for (int j = i; j < n; j++) o[j] += e * y[j];
+            }
     double tr = 0.0;
-    for (int r = 0; r < rows; r++)
-        for (int i = 0; i < n; i++) {
-            const double xi = x[(size_t) r * n + i];
-            for (int j = 0; j < n; j++) c[i * n + j] += xi * x[(size_t) r * n + j];
-        }
-    for (int i = 0; i < n; i++) tr += c[i * n + i];
-    if (tr > 0.0)
-        for (double & e : c) e /= tr;
-    matmul(c.data(), c.data(), n, n, n, c2.data());
+    for (int i = 0; i < n; i++) tr += c[(size_t) i * n + i];
+    if (!(tr > 0.0)) tr = 1.0;
+    for (int i = 0; i < n; i++)
+        for (int j = i; j < n; j++) c[(size_t) j * n + i] = c[(size_t) i * n + j] = c[(size_t) i * n + j] / tr + (i == j ? 1e-9 : 0.0); // (full rank whatever x is)
     Rng g{seed};
     for (double & e : v) e = g.normal();
-    matmul(c2.data(), v.data(), n, n, 256, t.data());
-    std::fill(v.begin(), v.end(), 0.0);
-    matmul(c2.data(), t.data(), n, n, 256, v.data());
-    ortho(v.data(), n, 256);
+    matmul256(c, v, n, n, t);
+    matmul256(c, t, n, n, v);
+    ortho256(v, n);
     haar256(seed + 1, h.data());
-    p.assign((size_t) n * 256, 0.0);
-    matmul(v.data(), h.data(), n, 256, 256, p.data());
+    matmul256(v, h, n, 256, p);
 }
 
 // position of value j of a 256-block in the activation buffers' order (QBuf: unit 2 p + h holds A = [64 p + 16 h, + 16), B = 32 later)
@@ -209,8 +243,8 @@ __global__ void __launch_bounds__(BT) kd_build(const Mat m, const int * ids, int
 // A row's signs are those of its exact turned values: a value too close to 0 for the fp32 sum is taken again in fp64 (the bound's
 // proof needs signs that depend on the rotation only through the turned row).
 constexpr int BSM = 16 * 256 * 4 * 2 + 16 * (2 * SK_J + SK_NB * 2 + 4) * 4;
-__global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __half * rot, const double * r64, const float * ur, uint8_t * out, float * gmax) {
-    extern __shared__ float sm[];
+__global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __half * rot, const double * r64, const float4 * r32, const float * ur, uint8_t * out, float * gmax) {
+    extern __shared__ __align__(16) float sm[];
     float * const W = sm, * const Y = sm + 16 * 256;              // [16][256] a 256-block's rows, before and after the rotation
     float * const cf = Y + 16 * 256, * const kp = cf + 16 * SK_J; // [16][SK_J] parts along the directions; the estimate's own parts
     float * const n2 = kp + 16 * SK_J, * const l1 = n2 + 16 * SK_NB; // [16][SK_NB]
@@ -255,15 +289,20 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __ha
             W[i] = v;
         }
         __syncthreads();
-        for (int o = warp; o < 256; o += BT / 32) { // Y = W R_b
-            float R[8];
-            for (int k = 0; k < 8; k++) R[k] = (float) r64[((size_t) b * 256 + o) * 256 + 8 * lane + k];
-            for (int r = 0; r < 16; r++) {
-                float s = 0.f;
-                for (int k = 0; k < 8; k++) s += W[r * 256 + 8 * lane + k] * R[k];
-                s = warp_sum(s);
-                if (lane == 0) Y[r * 256 + o] = s;
+        { // Y = W R_b: a thread takes one output of 8 rows
+            const int o = tid & 255, r0 = tid >> 8;
+            const float4 * const x = r32 + ((size_t) b * 256 + o) * 64, * const w = reinterpret_cast<const float4 *>(W) + r0 * 64;
+            float4 s[8];
+            for (float4 & v : s) v = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int k = 0; k < 64; k++) {
+                const float4 e = x[k];
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const float4 v = w[128 * j + k];
+                    s[j].x += v.x * e.x, s[j].y += v.y * e.y, s[j].z += v.z * e.z, s[j].w += v.w * e.w;
+                }
             }
+            for (int j = 0; j < 8; j++) Y[(r0 + 2 * j) * 256 + o] = (s[j].x + s[j].y) + (s[j].z + s[j].w);
         }
         __syncthreads();
         if (warp < 16) { // warp r: row r's signs, factor and own parts along the directions
@@ -277,27 +316,25 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __ha
             }
             a2 = warp_sum(a2);
             a1 = warp_sum(a1);
-            const float lim = 1e-5f * sqrtf(a2); // (the fp32 value's error is below 3e-6 |w_b|)
+            const float lim = 1e-5f * sqrtf(a2); // (the fp32 value's error is below 5e-6 |w_b|: sums of 64 terms)
             for (int w = 0; w < 8; w++) {
                 const float y = Y[r * 256 + 32 * w + lane];
-                bool up = y >= 0.f;
-                if (fabsf(y) < lim) {
+                bits[w] = __ballot_sync(0xffffffffu, y >= 0.f);
+                for (unsigned near = __ballot_sync(0xffffffffu, fabsf(y) < lim); near; near &= near - 1) { // (one value over the whole warp)
+                    const int l = __ffs(near) - 1;
+                    const double * R = r64 + ((size_t) b * 256 + 32 * w + l) * 256 + 8 * lane;
+                    const Unit8 v = head8(m, row_of(r), b, lane);
                     double e = 0.0;
-                    const double * R = r64 + ((size_t) b * 256 + 32 * w + lane) * 256;
-                    for (int k = 0; k < 32; k++) {
-                        const Unit8 v = head8(m, row_of(r), b, k);
-                        for (int j = 0; j < 8; j++) {
-                            const int i = 8 * k + j;
-                            double x = (double) v.v[j] - (double) __half2float(rot[(size_t) (b * SK_ROT + 256) * 256 + i]);
-                            for (int d = 0; d < SK_J; d++)
-                                x -= (double) cf[r * SK_J + d] * (double) __half2float(rot[(size_t) (b * SK_ROT + 257 + d) * 256 + i]);
-                            e += x * R[i];
-                        }
+                    for (int j = 0; j < 8; j++) {
+                        const int i = 8 * lane + j;
+                        double x = (double) v.v[j] - (double) __half2float(rot[(size_t) (b * SK_ROT + 256) * 256 + i]);
+                        for (int d = 0; d < SK_J; d++) x -= (double) cf[r * SK_J + d] * (double) __half2float(rot[(size_t) (b * SK_ROT + 257 + d) * 256 + i]);
+                        e += x * R[j];
                     }
-                    up = e >= 0.0;
-                    if (fabs(e) < 1e-13 * (double) lim) zero[r] = 1;
+                    for (int o = 16; o > 0; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+                    bits[w] = (bits[w] & ~(1u << l)) | (unsigned) (e >= 0.0) << l;
+                    if (lane == 0 && fabs(e) < 1e-13 * (double) lim) zero[r] = 1;
                 }
-                bits[w] = __ballot_sync(0xffffffffu, up);
             }
             const __half gh = __float2half_rn(a1 > 0.f ? a2 / a1 : 0.f); // (the kept factor is the fp16 one: the parts below use it)
             const float g = __half2float(gh);
@@ -465,24 +502,27 @@ float sk_build(const void * head, const float * mean, void * rot, uint8_t * out)
     sk_tables(r, mean, sk_dirs().data(), tab, ur);
     CK(cudaMemcpy(rot, tab.data(), tab.size() * 2, cudaMemcpyHostToDevice));
     std::vector<double> t(r.size()); // (outputs first, inputs in unit order: as the fp16 tables)
+    std::vector<float> f(r.size());
     for (size_t b = 0; b < SK_NB; b++)
         for (int i = 0; i < 256; i++)
-            for (int o = 0; o < 256; o++) t[(b * 256 + o) * 256 + unit_pos(i)] = r[(b * 256 + i) * 256 + o];
+            for (int o = 0; o < 256; o++) f[(b * 256 + o) * 256 + unit_pos(i)] = (float) (t[(b * 256 + o) * 256 + unit_pos(i)] = r[(b * 256 + i) * 256 + o]);
     uint8_t * tmp = nullptr;
-    const size_t n1 = t.size() * 8, n2 = ur.size() * 4;
-    CK(cudaMalloc(&tmp, n1 + n2 + 16));
+    const size_t n1 = t.size() * 8, n2 = f.size() * 4, n3 = ur.size() * 4;
+    CK(cudaMalloc(&tmp, n1 + n2 + n3 + 16));
     float g = 0.f;
     const auto run = [&]() -> cudaError_t {
         cudaError_t e = cudaMemcpy(tmp, t.data(), n1, cudaMemcpyHostToDevice);
-        if (e == cudaSuccess) e = cudaMemcpy(tmp + n1, ur.data(), n2, cudaMemcpyHostToDevice);
-        if (e == cudaSuccess) e = cudaMemset(tmp + n1 + n2, 0, 16);
+        if (e == cudaSuccess) e = cudaMemcpy(tmp + n1, f.data(), n2, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemcpy(tmp + n1 + n2, ur.data(), n3, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemset(tmp + n1 + n2 + n3, 0, 16);
         if (e == cudaSuccess) e = cudaFuncSetAttribute(k_build, cudaFuncAttributeMaxDynamicSharedMemorySize, BSM);
         if (e != cudaSuccess) return e;
         for (int t0 = 0; t0 < SK_NT; t0 += 4096) // (short launches: the display driver shares the card on Windows)
             k_build<<<std::min(4096, SK_NT - t0), BT, BSM>>>(*static_cast<const Mat *>(head), t0, static_cast<const __half *>(rot), reinterpret_cast<const double *>(tmp),
-                                                             reinterpret_cast<const float *>(tmp + n1), out, reinterpret_cast<float *>(tmp + n1 + n2));
+                                                             reinterpret_cast<const float4 *>(tmp + n1), reinterpret_cast<const float *>(tmp + n1 + n2), out,
+                                                             reinterpret_cast<float *>(tmp + n1 + n2 + n3));
         e = cudaGetLastError();
-        return e == cudaSuccess ? cudaMemcpy(&g, tmp + n1 + n2, 4, cudaMemcpyDeviceToHost) : e;
+        return e == cudaSuccess ? cudaMemcpy(&g, tmp + n1 + n2 + n3, 4, cudaMemcpyDeviceToHost) : e;
     };
     const cudaError_t e = run();
     cudaFree(tmp);

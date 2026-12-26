@@ -88,7 +88,12 @@ EXPORT void mkt_subspace(int rows, int n, double * out, uint64_t * print) {
     Rng g{5};
     std::vector<double> b((size_t) n * n), p;
     for (double & x : b) x = g.normal();
-    ortho(b.data(), n, n);
+    for (int k = 0; k < n; k++) // (orthonormal rows)
+        for (int q = 0; q <= k; q++) {
+            double s = 0;
+            for (int i = 0; i < n; i++) s += b[k * n + i] * b[q * n + i];
+            for (int i = 0; i < n; i++) b[k * n + i] = q < k ? b[k * n + i] - s * b[q * n + i] : b[k * n + i] / std::sqrt(s);
+        }
     std::vector<float> x((size_t) rows * n, 0.f);
     double best = 0, all = 0, held = 0, off = 0;
     for (int r = 0; r < rows; r++) {
@@ -240,8 +245,8 @@ class Sketch(unittest.TestCase):
             src = Path(cls.dir, "sketch.cpp")
             tu = TU
             for name, head, path in (("@RNG@", "struct Rng {", "sketch.cu"), ("@HAAR@", "void haar256(uint64_t seed, double * q) {", "sketch.cu"),
-                                     ("@ORTHO@", "void ortho(double * a, int n, int k) {", "sketch.cu"),
-                                     ("@MATMUL@", "void matmul(", "sketch.cu"), ("@SUB@", "void subspace256(", "sketch.cu"),
+                                     ("@ORTHO@", "void ortho256(", "sketch.cu"),
+                                     ("@MATMUL@", "void matmul256(", "sketch.cu"), ("@SUB@", "void subspace256(", "sketch.cu"),
                                      ("@POS@", "int unit_pos(int j) {", "sketch.cu"),
                                      ("@THETA@", "__device__ __noinline__ float skm_theta(", "sketch.cuh"),
                                      ("@CLOSED@", "__device__ __noinline__ bool skm_closed(", "sketch.cuh"),
@@ -292,7 +297,7 @@ class Sketch(unittest.TestCase):
         self.lib.mkt_subspace(700, 512, o, ctypes.byref(h))
         self.assertLess(o[0], 1e-12)
         self.assertGreater(o[1], 0.97 * o[2])
-        self.assertEqual(f"{h.value:016x}", "714ed65727f753ff")
+        self.assertEqual(f"{h.value:016x}", "1d95f029da20c291")
 
     def test_the_tables_rounding_stays_below_the_bounds_allowance(self):
         src = (ROOT / "mk_shared.cuh").read_text(encoding="utf-8")

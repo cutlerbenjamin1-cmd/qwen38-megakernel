@@ -15,7 +15,7 @@ Switches: `MK_DRAFT_SK`, `MK_HEAD_SK`, policy keys `dsk`, `msk` ([CONFIGURATION.
 ## The draft head's table
 
 Per 512 weights of a row (less the mean row) the signs of 256 projections. The 256 directions lie in the part of the 512 dimensions in which the head's own
-rows have most of their energy (`subspace256`: the rows' second moments to the 4th power on random directions), turned at random. The estimate is
+rows have most of their energy (`subspace256`: the square of the rows' second-moment matrix on random directions), turned at random. The estimate is
 <c, h> + sum_b g_b <s_b, h_b P_b>, with g_b = |y|^2 / (sum of |y|) for the projections y. Its error is about 1.9 logits, against 1.65 with
 all 640 bytes of signs, and loses no drafts: the best 8 of each block's 400 rows hold 98.8% of the target's probability or more.
 
