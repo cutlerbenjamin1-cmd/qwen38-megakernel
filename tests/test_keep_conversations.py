@@ -659,6 +659,32 @@ class SaverTests(KeepCase):
         self.save(srv)
         self.assertEqual(self.log().count("more than --keep-mib"), 1)
 
+    def test_the_limit_counts_the_files_of_an_interrupted_save(self) -> None:
+        srv, http_ = self.server()
+        msgs = self.user(self.LONG)
+        msgs = self.follow_up(msgs, self.chat(http_, msgs), "more " * 100)
+        self.save(srv)
+        self.chat(http_, msgs)
+        put, n = srv.keep.put_file, []
+
+        def put_file(path, data):
+            n.append(len(data))
+            srv.keep.epoch += len(n) == 2  # (as a request between two files)
+            return put(path, data)
+        srv.keep.put_file = put_file
+        self.save(srv)
+        self.assertEqual((len(n), srv.keep.saves), (2, 1))
+        left = (max(srv.eng.checkpoints()) - srv.live_kept.hi) * KeepEngine.PT + KeepEngine.CK
+        srv.keep.max_bytes = srv.keep.total() + left + n[0]  # (room for one of the two files written)
+        self.save(srv)
+        self.assertLessEqual(srv.keep.total(), srv.keep.max_bytes)
+        self.assertEqual(srv.keep.saves, 1)
+        srv.keep.max_bytes += n[1]
+        srv.live_kept.left_at = None
+        srv.keep.epoch += 1
+        self.save(srv)
+        self.assertEqual((srv.keep.saves, srv.keep.total()), (2, srv.keep.max_bytes))
+
     def test_the_limit_spares_a_conversation_in_use_whose_files_are_the_oldest(self) -> None:
         srv, http_ = self.server()
         a, b, c = (self.user(f"{k}: " + self.LONG) for k in "abc")

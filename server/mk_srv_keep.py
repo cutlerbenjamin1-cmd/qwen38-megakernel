@@ -536,7 +536,9 @@ class Keeper:
     def room(self, conv, need, newer):
         """room for `need` more bytes of conv within the folder's limit: other conversations go, the oldest first, but none of
         `newer`; False: there is none without them (nothing is deleted then)"""
-        own = conv.saved.nbytes() if conv.saved else sum(s.n for s in conv.segs)
+        done = conv.saved.files() if conv.saved else ()
+        more = sum(s.n for s in conv.segs if s.file not in done)  # (an interrupted save's files: no manifest names them yet)
+        own = more + (conv.saved.nbytes() if conv.saved else 0)
         if own + need > self.max_bytes:
             self.srv.warn_once("keep-max", f"a conversation takes {mib(own + need)} on disk, more than --keep-mib "
                                            f"{self.max_bytes >> 20:,}: not saved")
@@ -544,7 +546,7 @@ class Keeper:
         stay = [conv, *newer]
         if own + need + sum(c.saved.nbytes() for c in newer if c is not None and c.saved) > self.max_bytes:
             return False
-        while self.total() + need + (0 if conv.saved else own) > self.max_bytes:
+        while self.total() + need + more > self.max_bytes:
             with self.m:
                 old = [(c.saved.t, p) for p, c in self.convs.items() if c is not self.loading and all(c is not x for x in stay)]
                 old += [(t, p) for p, (t, _) in self.others.items()]
