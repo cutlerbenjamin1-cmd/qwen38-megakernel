@@ -855,6 +855,17 @@ int mk_state_digest(void * hp, unsigned long long * out, int cap) {
     });
 }
 
+// test helper: the draft vocabulary the engine's next launch drafts from (MKEngine::draft_vocab, which fails when the
+// device's rows are not the host's), into out (up to cap ids); returns the id count (0: a full-vocabulary draft head)
+int mk_draft_vocab(void * hp, int * out, int cap) {
+    return guarded(hp, [&](MKEngine * e) {
+        const auto v = e->draft_vocab();
+        if (out)
+            for (int i = 0; i < std::min((int) v.size(), cap); i++) out[i] = v[i];
+        return (int) v.size();
+    });
+}
+
 // ---- conversation state in host memory (MKEngine::store_budget, side_begin, park; see qwen38_mk.h) ----
 // host store budget in bytes (0: off; the default); returns 0
 int mk_store_budget(void * hp, long long bytes) {

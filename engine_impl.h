@@ -95,6 +95,9 @@ struct MKEngine::Impl {
         // cmax; one accepting all steps it back down); ctail: the MTP drafts kept at the tail of a lookup cycle whose
         // source goes on; cwide 0: lookup cycles verify at most 8 rows
         int copy = 0, cmin = 16, cmiss = 4, cmax = 36, ctail = 0, cwide = 1;
+        // the draft vocabulary. newest: of a sequence with more than DV_WORDS words, those used last (0: the first); feed: in a
+        // sampled reply also the best `feed` words of each verified row (0: none)
+        int newest = 1, feed = 8;
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);
@@ -344,32 +347,48 @@ struct MKEngine::Impl {
     std::vector<int> dv_ids;
     std::vector<uint8_t> dv_in;
     int dv_base = 0;
-    // dv_ids is what a fresh prefill of seq[0, dv_n) builds (the base list, then ONE dv_add of its text tokens), or -1:
-    // not (step's additions). A rewind / truncate rebuilds it that way, and a prefill continuing at dv_n rebuilds it over
-    // the whole new sequence, so a reused prefix drafts (and samples) exactly as the same prompt sent fresh.
-    int dv_n = 0;
+    // A prefill, rewind or truncate builds the list from the sequence's text alone (dv_rebuild), so a reused prefix drafts
+    // (and samples) exactly as the same prompt sent fresh; a reply's tokens join it as they come (dv_reply). It has room for
+    // DV_WORDS words beside the base list: all of the sequence's, in the order of their first use, while they fit. Past
+    // that, those used last, DV_FREE short of full so that the reply's fit too; a reply that fills the list all the same
+    // has it picked again (Policy::newest 0: the first DV_WORDS words, and none after them)
+    static constexpr int DV_WORDS = DV_EXTRA - 1, DV_FREE = 512;
+    bool dv_told = false; // (the console line about a sequence past DV_WORDS)
+    // Policy::feed: the main model's best words in the rows of a sampled decode launch join the list too (dv_reply): a word
+    // it rated highly is often one it writes soon. Row i of a launch at position m was computed from the drafts of the
+    // positions up to m + i, and a position drafted again draws the same random number (draft_sample): a list that shows what
+    // came of the first draw would bias the reply. So a row's words wait in dv_wait until the next launch begins at an
+    // n >= m + i - 1: its drafts start at n + 2. They leave with the reply (dv_fed: those listed, in their order): the next
+    // prefill's list is the text's alone
+    struct DvWord { int at, id; };
+    std::vector<DvWord> dv_wait;
+    std::vector<int> dv_fed;
+    float2 * cand_pin = nullptr; // the last launch's rows of cB.cand, pinned; cand_rows: how many it has (0: not fetched)
+    int cand_rows = 0;
     int * dv_pin = nullptr; // dv_add's pinned staging: the ids (dv_base + DV_EXTRA), then [dv_base + DV_EXTRA] the row count
     // Every sequence has a draft vocabulary of its own (a parallel slot's: the base list, then its own conversation's
-    // tokens; dv_ids, dv_in, dv_dev, dv_nw and dv_pin go with lane_swap): dv_dev its ids on the device (the engine's own
+    // tokens; every dv_ member but dv_base and dv_told goes with lane_swap): dv_dev its ids on the device (the engine's own
     // sequence's: the load's draft id buffer), dv_nw the device word a batched launch reads its row count from (a slot's:
     // LANE_DV_OFF past its Ctl; the own sequence's: none). hw.draft_ids / hw.head_d.N mirror cW's, the list a solo
     // launch drafts from: dv_point makes it the live sequence's.
     int * dv_dev = nullptr;
     int * dv_nw = nullptr;
 
-    // Adds the tokens not yet in the draft head's vocabulary (appends their ids).
-    void dv_add(const int * toks, size_t n);
+    // Adds the tokens not yet in the draft head's vocabulary (appends their ids); false: the list is full, some are missing.
+    bool dv_add(const int * toks, size_t n);
+    // after a decode launch: its tokens, once they are in seq, and the words its T verify rows (cand; null: a greedy one's)
+    // and the ones before it have for the next launch's list
+    void dv_reply(const int * toks, size_t n, const float2 * cand, int T);
+    // behind a sampled decode launch, before the host waits for it: its rows' candidates
+    void cand_fetch(int rows);
     // before a solo launch: cW's draft list is the live sequence's (its ids, its row count); nothing to do while it is
     void dv_point();
     void dv_reset();
     // dv as a fresh prefill of seq[0, n) with image spans sp builds it (positions inside an image hold placeholder ids:
-    // skipped, as prefill skips them)
-    void dv_rebuild(int n, const std::vector<Span> & sp);
-    // back to the first n ids (n >= dv_base, even: the size after a dv_add; a cancelled prefill's additions)
+    // skipped, as prefill skips them). full: inside a reply, the newest dv_fed stay too, and DV_FREE rows are left
+    void dv_rebuild(int n, const std::vector<Span> & sp, bool full = false);
+    // back to the first n ids (n >= dv_base, even)
     void dv_truncate(size_t n);
-    // dv_truncate(n) to a list whose id n - 1 was `last` (a cancelled prefill's dv_add may have given that slot, a pad, to
-    // its first new id: the pad goes back)
-    void dv_back(size_t n, int last);
     Ctl hctl{};
 
     // Watchdog. The run-time waits for the device's work go through wait_device(), wait_event() or wait_all(), which
@@ -726,19 +745,26 @@ struct MKEngine::Impl {
     int pf_cap_req() const;                   // tokens per prefill chunk as requested (MK_PF_CAP), before pf_init's ring clamp
     int pf_cap_eff(bool ring_ck, int kvrc) const; // after it: what pf_init allocates for (and the fit check counts)
     int pf_cap_def = 2048; // pf_cap_req without MK_PF_CAP: what the KV fit check sets (pf_cap_fit)
-    // pf_cap_def as the KV fit check picks it (fits(c): c tokens' scratch leaves the margin beside the cache): 2048, but
-    // with MK_PF_CAP unset (!set; set, pf_cap_req reads it instead), an MK_KV_WIN window (win), MK_EXACT (ex) and more
-    // than 96k positions (where the launchers give q8_0 1024) 1280 when there are rings and it fits, else 1024 when it
-    // fits, else (rings) 640 when it fits, else 512, so that a cache that fits only beside the smallest scratch still
-    // loads (the check refuses when 512 does not fit either). MK_EXACT runs a ring cache's prefill attention in pieces that
-    // end at multiples of ATT_BUCKET: 1280 = 2 ATT_BUCKET reads a prompt from a bucket's start in whole ones (~2.4% faster
-    // prefill at 258k than 1024), and so does 640, where 512 cuts every bucket in two.
-    // MK_EXACT's rows do not depend on the chunk: no output changes with it
-    template <class Fits> static int pf_cap_fit(bool set, int ctx, bool win, bool ex, bool rings, Fits fits) {
-        if (set || !win || !ex || ctx <= 96000) return 2048;
-        if (rings && fits(1280)) return 1280;
-        if (fits(1024)) return 1024;
-        return rings && fits(640) ? 640 : 512;
+    // pf_cap_def as the KV fit check picks it (set: MK_PF_CAP, which pf_cap_req reads instead). fits(c, more): c tokens'
+    // scratch leaves the margin and `more` bytes beside the cache. The first that fits of 2048, 1024, 768, else 512, so
+    // that a cache that fits only beside the smallest scratch still loads (the check refuses when 512 does not fit either).
+    // 2048 reads a prompt 0.2 to 0.45% faster than 1024 on 82 SMs, 3% on 128, and takes 0.26 GB more: with MK_EXACT, whose
+    // rows do not depend on the chunk, it has to leave another GiB for the programs beside the engine.
+    // A window-ring cache above 96k positions fills the card, and MK_EXACT runs its prefill attention in pieces that end at
+    // multiples of ATT_BUCKET: 1280 = 2 ATT_BUCKET reads a prompt from a bucket's start in whole ones (~2.4% faster
+    // prefill at 258k than 1024), and so does 640, where 512 cuts every bucket in two. On 100 SMs or more 1920 = 3
+    // ATT_BUCKET: at 1280 the weight products' last wave of blocks is half empty there (by a model 5% slower than at 1024)
+    template <class Fits> static int pf_cap_fit(bool set, int ctx, bool ex, bool rings, int nsm, Fits fits) {
+        if (set) return 2048;
+        if (ex && rings && ctx > 96000) {
+            for (const int c : {nsm >= 100 ? 1920 : 1280, 1024, 640})
+                if (fits(c, 0)) return c;
+        } else {
+            if (fits(2048, ex && !rings ? 1ll << 30 : 0)) return 2048;
+            for (const int c : {1024, 768})
+                if (fits(c, 0)) return c;
+        }
+        return 512;
     }
     void pf_kernel_attrs();                   // the prefill GEMMs' attributes (pf_init; before the KV cache too)
     size_t pf_scratch_bytes(int cap, bool ex); // the device bytes pf_init's scratch takes (the KV fit check)
@@ -756,16 +782,21 @@ struct MKEngine::Impl {
     // MK_EXACT: key tiles per absolute attention segment (pk_attn9 EXA). 4096 positions (long-context prefills, fresh or
     // after a restore, are faster than with 8192 or 16384)
     int ex_segt = 128;
-    // EXA partials, two buffers: y1 (k, v of the layer, dead after pk_attn_prep) as for a2_plan, then xh (the attention
-    // input, dead after the q / k / v GEMMs until pk_attn_out). A slot with a KV window ring runs its chunk in pieces
-    // (pf_run), and a piece's partials in y1 would overwrite the k / v of the next pieces' rows: there xh2 (the ffn_down
-    // input, idle until the FFN, half y1's size), then xh.
+    // EXA partials: two buffers that hold nothing while an attention layer's queries run. First xh2 (the ffn_down input),
+    // xh (dead after the q / k / v GEMMs until pk_attn_out) and dq (delta-net layers only), one block (pf_init); then y1,
+    // whose k / v are dead after pk_attn_prep. A slot with a KV window ring runs its chunk in pieces (pf_run), and the next
+    // pieces still read their k / v there: only what lies behind the chunk's rows. MK_PF_SLOTS=0: y1 (pieces: xh2), then xh
     std::pair<float *, float *> ex_part(bool pieces) {
-        return {pieces ? reinterpret_cast<float *>(hp.xh2) : hp.y1, reinterpret_cast<float *>(hp.xh)};
+        if (!pf_slots) return {pieces ? reinterpret_cast<float *>(hp.xh2) : hp.y1, reinterpret_cast<float *>(hp.xh)};
+        return {reinterpret_cast<float *>(hp.xh2), hp.y1 + (pieces ? (size_t) hp.cap * 2 * KVD : 0)};
     }
     std::pair<size_t, size_t> ex_cap(bool pieces) const { // (partial slots)
-        return {(pieces ? (size_t) hp.cap * FF / 2 : y1_floats) / A2_PART, (size_t) hp.cap * D / A2_PART};
+        const size_t cap = hp.cap;
+        if (!pf_slots) return {(pieces ? cap * FF / 2 : y1_floats) / A2_PART, cap * D / A2_PART};
+        return {cap * (FF / 2 + D + QKV / 2) / A2_PART, (y1_floats - (pieces ? cap * 2 * KVD : 0)) / A2_PART};
     }
+    bool pf_slots = true; // MK_PF_SLOTS
+    void pf_switches();
     // MK_EXACT work split (pk_attn9 EXA): numerically free (every split gives the same rows), so this only balances.
     // The last N - nfull items (blockIdx order) are split into a head unit (segments 0 .. h - 1, folded in registers ->
     // partial slot 0) and single-segment units (segment h + u - 1 -> slot u), launched interleaved (every head, then
@@ -792,12 +823,33 @@ struct MKEngine::Impl {
     // mostly 128. Chunks of more than 384 tokens always use 128.
     int pf_bn_force = 0; // MK_PF_BN
     int pf_nb(int ntok, int nrt) const;
+    // MK_PF_PARTS: a GEMM as up to two launches. A chunk whose last token tile holds a few rows pays for a whole tile, and
+    // often for one more wave of CTAs that leaves most SMs idle; its first 128 m rows at NB 128 and the rest at a small NB
+    // do not. The parts write disjoint rows of the output, and every NB gives the same bits. 0: pf_nb's one launch; 1: the
+    // GEMMs that run alone; 2: also those with another GEMM beside them on a side stream (pf_beside), which itself always
+    // stays whole, so that the last kernel to finish is stream 0's
+    struct PfPart { int rows, nb; };
+    int pf_part_lvl = 2;
+    bool pf_beside = false; // (pf_run: a side stream's GEMM runs next to the ones launched now)
+    int pf_parts(int ntok, int nrt, bool whole, PfPart (&part)[2]) const; // the parts used
+    template <class F> void pf_part_run(int ntok, int nrt, const pf::Out & O, cudaStream_t st, F launch) {
+        PfPart part[2];
+        const int n = pf_parts(ntok, nrt, st != 0 || pf_part_lvl < (pf_beside ? 2 : 1), part);
+        for (int i = 0, t0 = 0; i < n; t0 += part[i++].rows) {
+            pf::Out o = O;
+            if (o.y) o.y += (size_t) t0 * o.ldy;
+            if (o.yh) o.yh += (size_t) t0 * o.ldy;
+            launch(part[i], t0, o);
+        }
+    }
     template <int TYPE, bool GLU, int LAY = 0> void mmh_attr() { mkl::pf_mmh_attr<TYPE, GLU, LAY>(); }
-    // nrt row tiles (CTAs along N) x token tiles of pf_nb tokens; LAY 1: the matrix is in the wv layout
+    // nrt row tiles (CTAs along N) x token tiles (pf_parts); LAY 1: the matrix is in the wv layout
     template <int TYPE, bool GLU, int LAY = 0>
     void mmh_launch(int nrt, const pf::WMat & W, const __half * X, int ntok, const pf::Out & O, const uint8_t * W2 = nullptr,
                     cudaStream_t st = 0) {
-        mkl::pf_mmh<TYPE, GLU, LAY>(pf_nb(ntok, nrt), nrt, &W, X, ntok, &O, W2, st);
+        pf_part_run(ntok, nrt, O, st, [&](const PfPart & p, int t0, const pf::Out & o) {
+            mkl::pf_mmh<TYPE, GLU, LAY>(p.nb, nrt, &W, X + (size_t) t0 * W.K, p.rows, &o, W2, st);
+        });
     }
 
     // pf::mmh's shapes: K in pairs of BK-wide stages (the pipelined loop steps two stages; fp16 sums span two), N in whole
@@ -835,7 +887,9 @@ struct MKEngine::Impl {
     // path.
     template <int TG, int LG, int TU, int LU> void mmh_attr_mix() { mkl::pf_mmh_mix_attr<TG, LG, TU, LU>(); }
     template <int TG, int LG, int TU, int LU> void mmh_launch_mix(int nrt, const pf::WMat & Wg, const pf::WMat & Wu, int ntok, const pf::Out & O) {
-        mkl::pf_mmh_mix<TG, LG, TU, LU>(pf_nb(ntok, nrt), nrt, &Wg, &Wu, hp.xh, ntok, &O);
+        pf_part_run(ntok, nrt, O, 0, [&](const PfPart & p, int t0, const pf::Out & o) {
+            mkl::pf_mmh_mix<TG, LG, TU, LU>(p.nb, nrt, &Wg, &Wu, hp.xh + (size_t) t0 * Wg.K, p.rows, &o);
+        });
     }
     void glu_mix_attr();
     // ntok > 0: launch it if the pair has an instantiation; ntok = 0: only whether it has one
@@ -1024,7 +1078,7 @@ struct MKEngine::Impl {
         std::vector<int> seq, dv;
         Ctl ctl{};
         std::vector<Span> spans;
-        int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0, dv_n = 0;
+        int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0;
         bool all_acc = true;
     };
     Book book_get() const;
@@ -1146,7 +1200,7 @@ struct MKEngine::Impl {
         std::vector<int> seq;
         CopyIndex cix; // (swapped with seq; a lane never proposes lookup drafts)
         Ctl hctl{};
-        int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0, dv_n = 0;
+        int kv_top = 0, nd_avail = 0, ndraft = 0, last_acc = 0, demoted = 0;
         bool all_acc = true;
         bool stale_replay = false, stale_pcnt = false, live_void = false; // (never set for a lane: swapped so the own
                                                                           // sequence keeps its)
@@ -1164,6 +1218,8 @@ struct MKEngine::Impl {
         std::vector<int> pend;   // prompt tokens slot_begin queued, not prefilled yet
         std::vector<int> dv_ids; // its draft vocabulary (swapped with Impl's dv_* by lane_swap, as hb)
         std::vector<uint8_t> dv_in;
+        std::vector<DvWord> dv_wait;
+        std::vector<int> dv_fed;
         int * dv_dev = nullptr, * dv_nw = nullptr, * dv_pin = nullptr;
         int first = -1;          // the first token of the finished prefill: emitted by the next slots_step
         bool dead = false;       // a slot call on it failed (MKCudaError): state undefined until slot_begin resets it
@@ -1203,8 +1259,8 @@ struct MKEngine::Impl {
     // token, no checkpoint at the chunk's end), so in MK_EXACT mode the rows are those of the whole prompt's prefill
     bool pf_mid = false;
     void lane_swap(Lane & l);
-    // dv_add on lane l's draft vocabulary while another sequence is live (a batched launch's tokens)
-    void dv_lane_add(Lane & l, const int * toks, size_t n);
+    // dv_reply of lane l while another sequence is live (after a batched launch)
+    void dv_lane_reply(Lane & l, const int * toks, size_t n, const float2 * cand, int T);
     void set_cview(int v);
     // lane k live. view false: cView stays as it is, for a caller that launches mk_cycle alone (a lone step: Launch::view)
     // or nothing; every other kernel reads cView

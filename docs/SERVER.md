@@ -60,7 +60,7 @@ python3 server/mk_server.py -m Qwen3.8-27B-UD-Q4_K_XL.gguf -c 120000 --kv q8 -d 
 | KV cache | q8_0 up to 176k context, preset F above unless `MK_KV` is set; a low-bit preset with `MK_KV` / `MK_KV_WIN` | `--kv auto`: fp16 when it fits, else q8_0 |
 | MTP drafts per cycle | 7 (`MK_DRAFT`) | 4 (`-d`) |
 | exact reuse | on (`MK_EXACT_REUSE=0` turns it off) | off (`--exact-reuse` turns it on) |
-| prefill chunk | 1,024 tokens above 96k context, else 2,048 (`MK_PF_CAP`); above 96k with a window preset and exact reuse the engine's pick (1,280 when it fits beside the cache); otherwise `serve.bat` 512 above 240k with your own `MK_KV` | 2,048 |
+| prefill chunk | the engine's pick by the memory left beside the cache (`MK_PF_CAP`): 2,048 tokens when a GiB stays free, else 1,024, 768 or 512; above 96k with a window preset 1,280 when it fits (1,920 on a GPU of 100 SMs or more). Without exact reuse 1,024 above 96k | the same pick |
 | images | on when the mmproj file and the vision library are found | `--mmproj FILE` |
 | listen address | 127.0.0.1 (`MK_HOST`) | 127.0.0.1 (`--host`) |
 
@@ -129,8 +129,8 @@ moves that state around (to host memory and back) without touching its bits.
 | side request, and the conversation kept beside it | each of them alone on a fresh server | `scripts/exactness.py`, q8_0, D and F; the state digest; by hand on each release (not in the scripts), 5 side-request scenarios and 40 titles beside two conversations |
 | a prefill stopped because the client left | a server that never saw that request | by hand on each release (not in the scripts): the requests after a stopped prefill |
 
-Sampled replies are identical too when the request sets a `seed`: the draft vocabulary the MTP head uses is rebuilt
-after a rewind exactly as a fresh prefill builds it. Without a `seed`, each request draws a random one.
+Sampled replies are identical too when the request sets a `seed`: every prompt builds the draft vocabulary the MTP head
+uses from its text alone, as a fresh prefill does. Without a `seed`, each request draws a random one.
 `scripts/exactness.py` runs on Linux and on the native Windows build (`scripts/gate.sh` on Linux / WSL2), and the two
 builds give the same replies (two runs compared with `--compare`: [BENCHMARKS.md](BENCHMARKS.md#windows-and-linux)).
 
@@ -1387,7 +1387,7 @@ reading the code:
 | decode counters, `/props` `pinned_host_mib` | `mk_stats2` (a library before it: `mk_stats`, no pinned total) | `MKEngine::stats`, `host_pin.h` |
 | the C API's version | `mk_api_version` (another version: the server refuses the library at startup) | - |
 | special-token text as text | `mk_tokenize2`, `mk_token_attr` | - |
-| the reuse probe of the GPU checks (the server does not call it) | `mk_state_digest` | - |
+| the reuse probes of the GPU checks (the server does not call them) | `mk_state_digest`, `mk_draft_vocab` | `MKEngine::state_digest`, `MKEngine::draft_vocab` |
 
 A library built before one of these existed lacks the export: the server then turns that feature off with a startup
 line that says to rebuild (with `--mmproj`, a library without `mk_prefill_img` stops it from starting). A library of

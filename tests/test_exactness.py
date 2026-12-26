@@ -414,7 +414,7 @@ class ExactnessScriptTests(unittest.TestCase):
     def test_the_deep_and_full_checks_name_the_chunk_the_engine_picked(self) -> None:
         rc, out = self.run_script("picked", "--legs", "deep,full", "--presets", "q8,F")
         self.assertEqual(rc, 0, out)
-        for leg, chunk in (("deep q8", 1024), ("deep F", 1280), ("full F", 1280)):
+        for leg, chunk in (("deep q8", 1280), ("deep F", 1280), ("full F", 1280)):
             self.assertRegex(out, rf"\({leg}: ~\d+ tokens, prefill chunk {chunk}\)")
         rc, out = self.run_script("nochunk", "--legs", "deep", "--presets", "F", STUB_BREAK="nochunkline")
         self.assertEqual(rc, 1, out)

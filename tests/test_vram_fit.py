@@ -4,10 +4,13 @@ library (a C++ compiler on PATH) whose device allocations fail once the KV cache
 the CUDA sysmem fallback, Linux): the request allocates nothing, so it succeeds. And the fit check counts the scoring
 launches' logits buffer, the one the first scoring launch allocates (logits_alloc), before reading the free memory.
 The prefill chunk the fit check picks without MK_PF_CAP (engine_impl.h's pf_cap_fit, prefill_host.cu's pf_cap_req and
-pf_cap_eff, cut out the same way): 1280 for an MK_EXACT window cache above 96k when it fits, else 1024, else 640,
-else 512; 2048 elsewhere; MK_PF_CAP as set whatever fits, and the ring clamp after either. The load's MK_KV_WIN rings
+pf_cap_eff, cut out the same way): 2048 when it fits (with MK_EXACT on a cache without rings: and leaves 1 GiB more), else
+1024, 768 or 512; for an MK_EXACT ring cache above 96k 1280 (1920 from 100 SMs on), 1024, 640 or 512; MK_PF_CAP as set
+whatever fits, and the ring clamp after either. A refusal names a context that the engine and the launchers then load
+(load_checks.h's ctx_hint). The load's MK_KV_WIN rings
 (loader.cu, cut out the same way): a window whose every side has 8 bits makes none and is no window."""
 import ctypes
+import itertools
 import os
 import re
 import shutil
@@ -151,7 +154,7 @@ struct MKEngine { struct Impl {
 }; };
 @REQ@
 @EFF@
-static int asked = 0; // (fits' calls: a bit per chunk asked, 1280 / 1024 / 640 / other)
+static std::string asked; // (fits' calls: "chunk", "chunk+" for one that must leave another GiB)
 EXPORT int mkt_setenv(const char * name, const char * value) { // (the library's own environment: a static runtime has one)
 #ifdef _WIN32
     return _putenv_s(name, value ? value : "");
@@ -159,23 +162,27 @@ EXPORT int mkt_setenv(const char * name, const char * value) { // (the library's
     return value ? setenv(name, value, 1) : unsetenv(name);
 #endif
 }
-EXPORT int mkt_asked() { return asked; }
-// the fit check's steps (loader.cu): pf_cap_def from pf_cap_fit, whose fits(c) holds for chunks up to `room` tokens of
-// scratch, then the chunk pf_init allocates for (pf_cap_eff); -1: an error (an MK_PF_CAP that is not a number)
-EXPORT int mkt_chunk(int ctx, int win, int ex, int rings, int room, int kvrc) {
-    asked = 0;
+EXPORT const char * mkt_asked() { return asked.c_str(); }
+// the fit check's steps (loader.cu): pf_cap_def from pf_cap_fit, where the margin leaves scratch for `room` tokens (a GiB:
+// 4,200 tokens' scratch), then the chunk pf_init allocates for (pf_cap_eff); -1: an error (an MK_PF_CAP that is no number)
+EXPORT int mkt_chunk(int ctx, int ex, int rings, int nsm, int room, int kvrc) {
+    asked.clear();
     try {
         MKEngine::Impl I;
-        I.pf_cap_def = MKEngine::Impl::pf_cap_fit(mkenv::opt_int("MK_PF_CAP").has_value(), ctx, win != 0, ex != 0, rings != 0,
-                                                  [&](int c) {
-                                                      asked |= c == 1280 ? 1 : c == 1024 ? 2 : c == 640 ? 4 : 8;
-                                                      return c <= room;
+        I.pf_cap_def = MKEngine::Impl::pf_cap_fit(mkenv::opt_int("MK_PF_CAP").has_value(), ctx, ex != 0, rings != 0, nsm,
+                                                  [&](int c, long long more) {
+                                                      asked += (asked.empty() ? "" : " ") + std::to_string(c) + (more ? "+" : "");
+                                                      return c + (more == 1ll << 30 ? 4200 : more ? 1 << 30 : 0) <= room;
                                                   });
         return I.pf_cap_eff(ex && rings, kvrc);
     } catch (const std::exception &) {
         return -1;
     }
 }
+@HINT@
+static std::string hint;
+EXPORT const char * mkt_hint(long long ctx, const char * kv, const char * win) { return (hint = ctx_hint(ctx, kv, win)).c_str(); }
+EXPORT const char * mkt_drafts(int sms, int few, int drafts) { return (hint = draft_hint(sms, few, drafts)).c_str(); }
 '''
 
 
@@ -185,12 +192,13 @@ def _cap_tu():
         raise LookupError(f"engine_impl.h: {len(defs)} declarations of pf_cap_def: update tests/test_vram_fit.py")
     return (CAP_TU.replace("@ENV@", _src("env_num.h").replace("#pragma once", ""))
             .replace("@DEF@", defs[0])
+            .replace("@HINT@", _cut("load_checks.h", "inline std::string ctx_hint(") + "\n" + _cut("load_checks.h", "inline std::string draft_hint("))
             .replace("@FIT@", _cut("engine_impl.h", "    template <class Fits> static int pf_cap_fit("))
             .replace("@REQ@", _cut("prefill_host.cu", "int MKEngine::Impl::pf_cap_req() const {"))
             .replace("@EFF@", _cut("prefill_host.cu", "int MKEngine::Impl::pf_cap_eff(bool ring_ck, int kvrc) const {")))
 
 
-F262K = dict(ctx=262144, win=1, ex=1, rings=1, kvrc=3232)  # (preset F / D at the full context: window 2048, 3232 ring rows)
+F262K = dict(ctx=262144, ex=1, rings=1, nsm=82, kvrc=3232)  # (preset F / D at the full context: window 2048, 3232 ring rows)
 
 
 class PfCapChoice(unittest.TestCase):
@@ -209,6 +217,9 @@ class PfCapChoice(unittest.TestCase):
                 raise RuntimeError(f"{' '.join(cmd(src.name, lib.name))} failed:\n{r.stdout}{r.stderr}")
             cls.L = ctypes.CDLL(str(lib))
             cls.L.mkt_setenv.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            cls.L.mkt_hint.argtypes = [ctypes.c_longlong, ctypes.c_char_p, ctypes.c_char_p]
+            for f in (cls.L.mkt_asked, cls.L.mkt_hint, cls.L.mkt_drafts):
+                f.restype = ctypes.c_char_p
         except BaseException:
             shutil.rmtree(cls.dir, ignore_errors=True)
             raise
@@ -223,44 +234,80 @@ class PfCapChoice(unittest.TestCase):
         a = {**F262K, **kw}
         self.assertEqual(self.L.mkt_setenv(b"MK_PF_CAP", None if cap is None else cap.encode()), 0)
         try:
-            return self.L.mkt_chunk(a["ctx"], a["win"], a["ex"], a["rings"], room, a["kvrc"]), self.L.mkt_asked()
+            c = self.L.mkt_chunk(a["ctx"], a["ex"], a["rings"], a["nsm"], room, a["kvrc"])
+            return c, self.L.mkt_asked().decode()
         finally:
             self.L.mkt_setenv(b"MK_PF_CAP", None)
 
-    def test_1280_when_it_fits(self):
+    def test_a_ring_cache_above_96k(self):
         for room in (2048, 1280):
-            self.assertEqual(self.chunk(room=room), (1280, 1), room)
-        self.assertEqual(self.chunk(ctx=96001), (1280, 1))
-        self.assertEqual(self.chunk(cap=""), (1280, 1))  # (empty: unset, as the launchers and env_num.h read it)
+            self.assertEqual(self.chunk(room=room), (1280, "1280"), room)
+        self.assertEqual(self.chunk(ctx=96001), (1280, "1280"))
+        self.assertEqual(self.chunk(cap=""), (1280, "1280"))  # (empty: unset, as the launchers and env_num.h read it)
+        self.assertEqual(self.chunk(room=1279), (1024, "1280 1024"))
+        self.assertEqual(self.chunk(room=1024), (1024, "1280 1024"))
+        self.assertEqual(self.chunk(room=1023), (640, "1280 1024 640"))
+        self.assertEqual(self.chunk(room=640), (640, "1280 1024 640"))
+        self.assertEqual(self.chunk(room=639), (512, "1280 1024 640"))
+        self.assertEqual(self.chunk(room=0), (512, "1280 1024 640"))  # (nothing fits: the check refuses at 512)
 
-    def test_else_1024_else_640_else_512(self):
-        self.assertEqual(self.chunk(room=1279), (1024, 3))
-        self.assertEqual(self.chunk(room=1024), (1024, 3))
-        self.assertEqual(self.chunk(room=1023), (640, 7))
-        self.assertEqual(self.chunk(room=640), (640, 7))
-        self.assertEqual(self.chunk(room=639), (512, 7))
-        self.assertEqual(self.chunk(room=0), (512, 7))  # (nothing fits: the check refuses at 512, the -c hint is 512's)
-        # a window but no ring (every side q8_0): no pieces to keep whole, so 1024 first and no 640
-        self.assertEqual(self.chunk(rings=0), (1024, 2))
-        self.assertEqual(self.chunk(rings=0, room=600), (512, 2))
+    def test_a_ring_cache_above_96k_on_a_wider_gpu(self):
+        self.assertEqual(self.chunk(nsm=99), (1280, "1280"))
+        for nsm in (100, 128):
+            self.assertEqual(self.chunk(nsm=nsm), (1920, "1920"))
+            self.assertEqual(self.chunk(nsm=nsm, room=1919), (1024, "1920 1024"))
+            self.assertEqual(self.chunk(nsm=nsm, room=700), (640, "1920 1024 640"))
+        self.assertEqual(self.chunk(nsm=128, kvrc=1312), (1280, "1920"))  # (the ring clamp)
 
-    def test_2048_elsewhere(self):
-        # q8_0 or no window, MK_EXACT off (rows that depend on the chunk), up to 96k positions: today's default, nothing asked
-        for kw in (dict(win=0, rings=0), dict(ex=0), dict(ctx=96000), dict(ctx=4096)):
-            self.assertEqual(self.chunk(room=0, **kw), (2048, 0), kw)
+    def test_a_cache_without_rings(self):
+        for ctx in (4096, 96000, 120000, 176000, 262144):
+            for nsm in (82, 128):
+                kw = dict(ctx=ctx, rings=0, nsm=nsm)
+                self.assertEqual(self.chunk(room=6248, **kw), (2048, "2048+"), kw)
+                self.assertEqual(self.chunk(room=6247, **kw), (1024, "2048+ 1024"), kw)  # (it fits, but takes the last free GiB)
+                self.assertEqual(self.chunk(room=1023, **kw), (768, "2048+ 1024 768"), kw)
+                self.assertEqual(self.chunk(room=767, **kw), (512, "2048+ 1024 768"), kw)
+                self.assertEqual(self.chunk(room=0, **kw), (512, "2048+ 1024 768"), kw)
+
+    def test_2048_whenever_it_fits_elsewhere(self):
+        # (MK_EXACT off, whose rows depend on the chunk; a ring cache of up to 96k positions, which has the room)
+        for kw in (dict(ex=0), dict(ex=0, rings=0), dict(ex=0, ctx=4096), dict(ctx=96000), dict(ctx=4096)):
+            self.assertEqual(self.chunk(room=2048, **kw), (2048, "2048"), kw)
+            self.assertEqual(self.chunk(room=2047, **kw), (1024, "2048 1024"), kw)
+            self.assertEqual(self.chunk(room=0, **kw), (512, "2048 1024 768"), kw)
+
+    def test_the_smallest_chunk_is_the_same_everywhere(self):
+        """a refusal's context is computed beside the chunk that did not fit: the one any smaller context can fall back to"""
+        for ctx, ex, rings, nsm in itertools.product((4096, 96000, 96001, 262144), (0, 1), (0, 1), (82, 128)):
+            self.assertEqual(self.chunk(room=0, ctx=ctx, ex=ex, rings=rings, nsm=nsm)[0], 512)
+
+    def test_the_advice_names_the_launchers_argument(self):
+        sh = "scripts\\serve.bat" if os.name == "nt" else "scripts/serve.sh"
+        hint = lambda *a: self.L.mkt_hint(*a).decode()  # noqa: E731
+        self.assertEqual(hint(88064, b"", b""), f"-c 88064 fits (with the launcher: {sh} 8080 88064)")
+        self.assertEqual(hint(210944, b"K*=5r,V*=5", b"2048"), f"-c 210944 fits (with the launcher: {sh} 8080 210944)")
+        self.assertEqual(hint(160768, b"K*=5r,V*=5", b"2048"),  # (where the launchers would take q8_0, which needs more)
+                         f"-c 160768 fits (with the launcher: {sh} 8080 160768, with MK_KV=K*=5r,V*=5 and MK_KV_WIN=2048 set)")
+        self.assertEqual(hint(160768, b"V*=5", b""), f"-c 160768 fits (with the launcher: {sh} 8080 160768, with MK_KV=V*=5 set)")
+        self.assertEqual(hint(0, b"", b""), "no context fits next to the weights")
+        self.assertEqual(self.L.mkt_drafts(72, 50, 4).decode(),
+                         ". With up to 4 drafts it runs on this GPU: -d 4, or MK_DRAFT=4 for the launchers")
+        self.assertEqual(self.L.mkt_drafts(46, 50, 4).decode(), "; with up to 4 drafts it needs 50")
+        for name in ("serve.sh", "serve.bat"):  # (from where on they pick a preset themselves)
+            self.assertRegex(_src(f"scripts/{name}"), r"(-gt|GTR) 176000\b")
 
     def test_an_explicit_cap_keeps_its_meaning(self):
         for cap, want in (("1024", 1024), ("2048", 2048), ("640", 640), ("1300", 1280), ("64", 128), ("4096", 2048)):
             for room in (2048, 0):
-                self.assertEqual(self.chunk(cap=cap, room=room), (want, 0), (cap, room))
-        self.assertEqual(self.chunk(cap="abc"), (-1, 0))  # (env_num.h's error, as before)
+                self.assertEqual(self.chunk(cap=cap, room=room), (want, ""), (cap, room))
+        self.assertEqual(self.chunk(cap="abc"), (-1, ""))  # (env_num.h's error, as before)
 
     def test_the_ring_clamp_applies_after(self):
         # a window of up to 640 positions: rings of 1312 rows, which an MK_EXACT chunk must not pass (pf_cap_eff)
-        self.assertEqual(self.chunk(cap="2048", kvrc=1312), (1280, 0))
-        self.assertEqual(self.chunk(ctx=32768, kvrc=1312), (1280, 0))  # (the default 2048, clamped as before)
-        self.assertEqual(self.chunk(kvrc=1312), (1280, 1))
-        self.assertEqual(self.chunk(cap="2048", kvrc=1312, ex=0), (2048, 0))
+        self.assertEqual(self.chunk(cap="2048", kvrc=1312), (1280, ""))
+        self.assertEqual(self.chunk(ctx=32768, kvrc=1312), (1280, "2048"))  # (the default 2048, clamped as before)
+        self.assertEqual(self.chunk(kvrc=1312), (1280, "1280"))
+        self.assertEqual(self.chunk(cap="2048", kvrc=1312, ex=0), (2048, ""))
 
 
 RING_TU = EXPORT + r'''
@@ -350,8 +397,8 @@ class FitCheck(unittest.TestCase):
         src = _src("loader.cu")
         at = [src.find(s) for s in (
             "CK(cudaMemGetInfo(&fr, &tt));",
-            'pf_cap_def = pf_cap_fit(mkenv::opt_int("MK_PF_CAP").has_value(), ctx, kv_win > 0, ex, ring_b > 0,',
-            "[&](int c) { return avail - (long long) (fit_b + post_at(c)) >= margin; });",
+            "pf_cap_def = pf_cap_fit(cap_set, ctx, ex, ring_b > 0, nsm,",
+            "[&](int c, long long more) { return avail - (long long) (fit_b + post_at(c)) >= margin + more; });",
             "const int chunk = pf_cap_eff(ex && ring_b > 0, (int) rc);",
             "const size_t post = post_at(chunk);",
             "const long long left = avail - (long long) (fit_b + post);")]

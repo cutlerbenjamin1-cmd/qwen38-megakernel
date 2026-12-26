@@ -47,7 +47,7 @@ TU = EXPORT + r'''
 typedef uint32_t u32;
 typedef uint64_t u64;
 constexpr int MAXD = 8, MAXT = 8, MAXT_PF = 5, D = 8, NVH = 48, VOCAB = @VOCAB@, N_ATT_SLOTS = 2, NKV = 1, HD = 32, H_RING = 16, CONV_RING = 16,
-              QKV = 2, DV_EXTRA = 4096, MODE_PREFILL = 1, CTX = @CTX@;
+              QKV = 2, DV_EXTRA = 4096, TOPK_MAX = 32, MODE_PREFILL = 1, CTX = @CTX@;
 typedef unsigned short __half;
 struct float2 { float x, y; };
 struct Ctl { int n, tok[MAXD], dn_c, mtp_valid, n_out, out[MAXD], n_acc, nd_prod; };
@@ -171,13 +171,19 @@ struct MKEngine {
         void sw_need(int, bool = false) {}
         std::vector<int> dv_ids;
         std::vector<uint8_t> dv_in;
-        int dv_base = 0, dv_n = 0;
+        static constexpr int DV_WORDS = DV_EXTRA - 1, DV_FREE = 512;
+        struct { int newest = 1, feed = 0; } pol;
+        struct DvWord { int at, id; };
+        std::vector<DvWord> dv_wait;
+        std::vector<int> dv_fed;
+        int dv_base = 0;
+        bool dv_told = false;
         int *dv_pin = nullptr, *dv_dev = nullptr, *dv_nw = nullptr;
-        void dv_add(const int * toks, size_t n);
+        bool dv_add(const int * toks, size_t n);
+        void dv_reply(const int * toks, size_t n, const float2 * cand, int T);
         void dv_reset();
-        void dv_rebuild(int n, const std::vector<Span> & sp);
+        void dv_rebuild(int n, const std::vector<Span> & sp, bool full = false);
         void dv_truncate(size_t n);
-        void dv_back(size_t n, int last);
         std::atomic<int> pf_cancel{0}, pf_from{0}, pf_to{0}, pf_pos{0};
         bool pf_cancelled = false, pf_dirty = false, pf_mid = false;
         int pf_stop = 0;
@@ -420,9 +426,9 @@ EXPORT void mkt_reply(int n) { // (n tokens emitted and processed by the decode 
         CTL.tok[0] = I->seq.back();
         I->launch(MODE_PREFILL, 1, 1);
         I->seq.push_back(CTL.out[0]);
+        I->dv_reply(&I->seq.back(), 1, nullptr, 1);
     }
     I->hctl = CTL;
-    I->dv_n = -1;
 }
 EXPORT int mkt_n() { return I->hctl.n == CTL.n ? CTL.n : -1; } // (a step needs the sequence to end one past it)
 EXPORT int mkt_seq(int * out) { return std::copy(I->seq.begin(), I->seq.end(), out), (int) I->seq.size(); }
@@ -464,7 +470,7 @@ EXPORT const char * mkt_state() {
          "rope " + h(ROPE.data(), ROPE.size() * sizeof(float2)) + "images";
     for (const auto & q : I->spans) s += " " + std::to_string(q.pos) + ":" + std::to_string(q.nx) + "x" + std::to_string(q.ny);
     const int nd = cWdev.head_d.N;
-    s += " dv " + std::to_string(I->dv_n) + " " + std::to_string(nd) + " " + h(DV.data(), (size_t) nd * 4) +
+    s += " dv " + std::to_string(nd) + " " + h(DV.data(), (size_t) nd * 4) +
          (nd == (int) I->dv_ids.size() && std::equal(I->dv_ids.begin(), I->dv_ids.end(), DV.begin()) ? "" : "host list differs");
     return s.c_str();
 }
@@ -511,9 +517,11 @@ POOL = ("void MKEngine::Impl::ck_scr_guard() {", "void MKEngine::Impl::ck_guard_
         "int MKEngine::Impl::pin_slot(int P) const {", "void MKEngine::Impl::pin_set(int si, unsigned t) {",
         "std::vector<int> MKEngine::Impl::ck_assign(")
 CORE = ("void MKEngine::Impl::rope_sync() {", "void MKEngine::Impl::spans_cut(int len) {",
-        "void MKEngine::Impl::dv_add(const int * toks, size_t n) {", "void MKEngine::Impl::dv_reset() {",
-        "void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp) {", "void MKEngine::Impl::dv_truncate(size_t n) {",
-        "void MKEngine::Impl::dv_back(size_t n, int last) {", "void MKEngine::Impl::reset() {", "void MKEngine::reset() {",
+        "bool MKEngine::Impl::dv_add(const int * toks, size_t n) {",
+        "void MKEngine::Impl::dv_reply(const int * toks, size_t n, const float2 * cand, int T) {",
+        "void MKEngine::Impl::dv_reset() {", "static bool dv_pick(std::vector<int> & text, ",
+        "void MKEngine::Impl::dv_rebuild(int n, const std::vector<Span> & sp, bool full) {",
+        "void MKEngine::Impl::dv_truncate(size_t n) {", "void MKEngine::Impl::reset() {", "void MKEngine::reset() {",
         "bool MKEngine::rewind_to(int pos) {")
 
 

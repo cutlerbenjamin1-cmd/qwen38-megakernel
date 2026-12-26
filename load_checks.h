@@ -1,7 +1,8 @@
 // The model load's checks of what a file declares that are not tensor shapes (gguf.h's File::get / shape_is): the
 // vocabulary's size, an f32 key, an f32 vector's count, a draft vocabulary file, F32 alpha / beta rows that are bf16; and
-// of MK_KV's and MK_KV_WIN's text. CPU only, so tests/gguf_fuzz.cpp runs them on crafted files (tests/test_ab_bf16.py: the
-// alpha / beta rows; tests/test_load_settings.py: MK_KV); loader.cu calls them with the compiled sizes.
+// of MK_KV's and MK_KV_WIN's text; and what two refusals advise (ctx_hint, draft_hint). CPU only, so tests/gguf_fuzz.cpp
+// runs them on crafted files (tests/test_ab_bf16.py: the alpha / beta rows; tests/test_load_settings.py: MK_KV;
+// tests/test_vram_fit.py: the advice); loader.cu calls them with the compiled sizes.
 #pragma once
 
 #include "env_num.h"
@@ -110,6 +111,29 @@ inline int parse_kv_win(const char * win, bool want_kv) {
     if (!want_kv || v <= 0) return 0;
     if (v > (1L << 30)) throw std::runtime_error(std::string("MK_KV_WIN=") + win + ": at most " + std::to_string(1L << 30) + " positions");
     return (int) v;
+}
+
+// The advice in two refusals, for both ways in: -c / -d of the server and the CLI, and the launchers, which take the context
+// as their second argument and the drafts from MK_DRAFT.
+// The KV cache does not fit: the context that does. kv, win: MK_KV and MK_KV_WIN as this load had them; a launcher sets a
+// preset itself only above 176,000 positions, so at a smaller context it must be told the same cache
+inline std::string ctx_hint(long long ctx, const std::string & kv, const std::string & win) {
+    if (ctx < 1024) return "no context fits next to the weights";
+#ifdef _WIN32
+    const std::string launcher = "scripts\\serve.bat";
+#else
+    const std::string launcher = "scripts/serve.sh";
+#endif
+    const std::string n = std::to_string(ctx);
+    return "-c " + n + " fits (with the launcher: " + launcher + " 8080 " + n +
+           (kv.empty() || ctx > 176000 ? "" : ", with MK_KV=" + kv + (win.empty() ? "" : " and MK_KV_WIN=" + win) + " set") + ")";
+}
+
+// The GPU has fewer SMs than the drafts' launches need: whether it runs with up to `drafts` drafts, which need `few`
+inline std::string draft_hint(int sms, int few, int drafts) {
+    const std::string d = std::to_string(drafts);
+    if (sms < few) return "; with up to " + d + " drafts it needs " + std::to_string(few);
+    return ". With up to " + d + " drafts it runs on this GPU: -d " + d + ", or MK_DRAFT=" + d + " for the launchers";
 }
 
 // F32 ssm_alpha / ssm_beta whose every value is bf16-exact (its low 16 bits 0; Qwen3.8's are): their bf16 halves, the
