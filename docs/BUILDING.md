@@ -303,6 +303,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   the engine's layouts) against a scalar fp64 reference (relative error at most 3e-3), and every form the engine
   launches (each type and layout, the fused and the mixed gate / up pairs) at token tiles of 64 and 32 bit for bit
   against its 128-token tile.
+  `bench/mtp_attn_bench check` tests the draft head's one-row attention (`mtp_attn.cuh`) against the decode attention, bit
+  for bit, on every cache format, and the list of context blocks it reads against a host sort.
   `bench/kvrow_bench check` tests the decode attention of the row format (`attn_row.cuh`, presets D and F) on rows its own
   writer stored: against fp64 attention on their decoded values, and row by row bit for bit against 1-row launches.
   `bench/attn_bench` tests the engine's prefill attention kernels (`prefill_attn.cuh`, `prefill_row.cuh`, on random

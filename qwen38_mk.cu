@@ -6291,7 +6291,7 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
     if (one) {
         // a draft pass reads the list's tiles when there is one, the pass before the first draft step weighs them all
         const int pos = s_mtp[MS_POS0] + R - 1, t0 = mtp_list_t0(), np = draft_row && t0 ? cW.dl_n : 0;
-        mtp_attn_pf(pos, np, np ? t0 : 0, cW.mtp1 == 1 ? 7 : 4);
+        mtp_attn_pf(pos, np, np ? t0 : 0);
         gsync(epoch, PH_MTP_ATTN_PROJ);
         const bool rec = t0 && !draft_row && s_mtp[MS_LG];
         mtp_attn_pass(W, pos, R, np, np ? t0 : 0, rec);

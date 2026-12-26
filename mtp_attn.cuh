@@ -346,13 +346,13 @@ __device__ __forceinline__ void mtp_attn_pass(const LayerW & W, int pos, int R, 
 }
 
 // the tiles a block's first intervals wait for (K 0 .. 3, V 0 .. 2), to L2 from the end of the phase before mtp_attn
-__device__ __noinline__ void mtp_attn_pf(int pos, int np, int t0, int sides) {
+__device__ __noinline__ void mtp_attn_pf(int pos, int np, int t0) {
     constexpr int LN = 8 * 8 + ATP * (HD / 32) * 2 / 128; // 128-byte lines of a q8 tile side and its scales
     const int tid = threadIdx.x, s = tid / LN, i = tid - s * LN, t = s >> 1, w = s & 1;
     const int lc = pos + 1, nt = ma_tiles(np, t0, lc), item = blockIdx.x;
     int nch, cs;
     attn_dims(nt * ATP, nch, cs);
-    if (item >= NKV * nch || s >= sides) return;
+    if (item >= NKV * nch || s >= 7) return;
     const int g = item / nch, idx = (item - g * nch) * (cs / ATP) + t;
     if (t >= cs / ATP || idx >= nt) return;
     const int p0 = (idx < np ? __ldcg(cB.da_ls + idx) : t0 + idx - np) * ATP;

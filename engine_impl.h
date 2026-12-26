@@ -105,7 +105,7 @@ struct MKEngine::Impl {
         // (ModelW::mtp1). With it, dlist: the draft steps after a launch's first read this many blocks of 32 positions, those that
         // weighed most in the first one, and the newest 1,024 positions (0: every position); 266 fill the attention's 80 items
         // evenly. Below about 11k positions the list costs more than it saves
-        int mtp1 = 0, dlist = 0, dlfrom = 12288;
+        int mtp1 = 1, dlist = 266, dlfrom = 12288;
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);

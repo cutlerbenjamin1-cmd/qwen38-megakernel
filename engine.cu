@@ -1257,7 +1257,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 3");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
-        else if (k == "mtp1") pol.mtp1 = pol_int(k, v, 0, 2, "0, 1 or 2");
+        else if (k == "mtp1") pol.mtp1 = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "dlist") pol.dlist = pol_int(k, v, 0, MA_PICK, "an integer from 0 to 606");
         else if (k == "dlfrom") pol.dlfrom = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else throw std::runtime_error("policy: unknown key " + k);
