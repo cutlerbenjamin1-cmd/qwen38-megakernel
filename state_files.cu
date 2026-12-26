@@ -312,9 +312,9 @@ std::string MKEngine::Impl::file_ident(const std::string & p, const gguf::File &
     return k.str();
 }
 
-// ---- a conversation's state in the caller's buffers; Impl "keep" ----
-std::string MKEngine::Impl::keep_desc(MKEngine & e) {
-    const Impl & I = *e.p_;
+// ---- a conversation's state in the caller's buffers ----
+std::string MKEngine::keep_desc() const {
+    const Impl & I = *p_;
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, I.cuda_dev));
     std::ostringstream k;
@@ -346,17 +346,17 @@ char * MKEngine::Impl::keep_stage(size_t n) {
     return keep_buf.p;
 }
 
-int MKEngine::Impl::keep_rows(MKEngine & e, int id, int a, int b, char * buf, int cap) {
-    Impl & I = *e.p_;
-    I.own_live();
-    Parked * const pk = I.keep_entry(id);
+int MKEngine::keep_rows(int id, int a, int b, char * buf, int cap) {
+    p_->own_live();
+    Impl & I = *p_;
+    Impl::Parked * const pk = I.keep_entry(id);
     const int top = pk ? pk->top : I.seq_top();
     if (a < 0 || b <= a || b > top)
         throw std::runtime_error("keep: rows " + std::to_string(a) + " .. " + std::to_string(b) + " of " + std::to_string(top));
     const size_t n = I.kv_token_bytes() * (size_t) (b - a);
     if (!buf || cap < 0 || n > (size_t) cap) throw std::runtime_error("keep: the rows take " + std::to_string(n) + " bytes");
     if (pk) {
-        for (const KvRange & r : pk->kv) {
+        for (const Impl::KvRange & r : pk->kv) {
             const int x = std::max(a, r.a), y = std::min(b, r.b);
             if (x >= y) continue;
             const auto from = I.kv_pieces({r}, x, y), to = I.kv_pieces({{a, b, 0}}, x, y);
@@ -365,18 +365,18 @@ int MKEngine::Impl::keep_rows(MKEngine & e, int id, int a, int b, char * buf, in
         return (int) n;
     }
     char * const st = I.keep_stage(n);
-    for (const HsPiece & p : I.kv_pieces({{a, b, 0}}, a, b))
+    for (const Impl::HsPiece & p : I.kv_pieces({{a, b, 0}}, a, b))
         CK(cudaMemcpyAsync((st ? st : buf) + p.off, p.p, p.n, cudaMemcpyDeviceToHost, 0));
     I.wait_device("a conversation's copies", I.wd_long());
     if (st) memcpy(buf, st, n);
     return (int) n;
 }
 
-int MKEngine::Impl::keep_ck(MKEngine & e, int id, int pos, char * buf, int cap, int * mtp_valid) {
-    Impl & I = *e.p_;
-    I.own_live();
-    Parked * const pk = I.keep_entry(id);
-    const Parked::Ck * c = nullptr;
+int MKEngine::keep_ck(int id, int pos, char * buf, int cap, int * mtp_valid) {
+    p_->own_live();
+    Impl & I = *p_;
+    Impl::Parked * const pk = I.keep_entry(id);
+    const Impl::Parked::Ck * c = nullptr;
     if (pk)
         for (const auto & k : pk->cks)
             if (k.pos == pos) c = &k;
@@ -388,7 +388,7 @@ int MKEngine::Impl::keep_ck(MKEngine & e, int id, int pos, char * buf, int cap, 
     if (pk) {
         I.blob_at(pk->blob, c->off, buf, n, false, true);
     } else {
-        const CkSlot & s = I.ck[si];
+        const Impl::CkSlot & s = I.ck[si];
         I.wait_device("a checkpoint's rows", I.wd_long()); // (its h rows are written by kernels of stream 0)
         if (s.pending) I.wait_event(s.ev, "a checkpoint's copies", I.wd_long());
         if (s.dmem) CK(cudaMemcpy(buf, s.mem, nb, cudaMemcpyDeviceToHost));
@@ -399,17 +399,17 @@ int MKEngine::Impl::keep_ck(MKEngine & e, int id, int pos, char * buf, int cap, 
     return (int) n;
 }
 
-std::vector<int> MKEngine::Impl::keep_spans(MKEngine & e, int id) {
-    const OwnPeek own(*e.p_);
-    const Parked * const pk = e.p_->keep_entry(id);
+std::vector<int> MKEngine::keep_spans(int id) const {
+    const Impl::OwnPeek own(*p_);
+    const Impl::Parked * const pk = p_->keep_entry(id);
     std::vector<int> v;
-    for (const Span & s : pk ? pk->book.spans : e.p_->spans) v.insert(v.end(), {s.pos, s.nx, s.ny});
+    for (const Impl::Span & s : pk ? pk->book.spans : p_->spans) v.insert(v.end(), {s.pos, s.nx, s.ny});
     return v;
 }
 
-void MKEngine::Impl::keep_put_rows(MKEngine & e, int a, int b, int upto, const char * buf, int n) {
-    Impl & I = *e.p_;
-    I.own_live();
+void MKEngine::keep_put_rows(int a, int b, int upto, const char * buf, int n) {
+    p_->own_live();
+    Impl & I = *p_;
     I.keep_entry(0);
     if (!I.seq.empty()) throw std::runtime_error("keep: the engine has a sequence (mk_reset first)");
     if (a < 0 || b <= a || upto <= a || upto > b || upto > I.ctx || a != (a ? I.keep_hi : 0))
@@ -420,16 +420,15 @@ void MKEngine::Impl::keep_put_rows(MKEngine & e, int a, int b, int upto, const c
     I.kv_note(a, upto); // (park copies)
     char * const st = I.keep_stage((size_t) n);
     if (st) memcpy(st, buf, (size_t) n);
-    for (const HsPiece & p : I.kv_pieces({{a, b, 0}}, a, upto))
+    for (const Impl::HsPiece & p : I.kv_pieces({{a, b, 0}}, a, upto))
         CK(cudaMemcpyAsync(p.p, (st ? st : buf) + p.off, p.n, cudaMemcpyHostToDevice, 0));
     I.wait_device("a conversation's copies", I.wd_long());
     I.keep_hi = upto;
 }
 
-void MKEngine::Impl::keep_put(MKEngine & e, const std::vector<int> & toks, const std::vector<int> & grids, int mtp_valid,
-                              const char * block, int n) {
-    Impl & I = *e.p_;
-    I.own_live();
+void MKEngine::keep_put(const std::vector<int> & toks, const std::vector<int> & grids, int mtp_valid, const char * block, int n) {
+    p_->own_live();
+    Impl & I = *p_;
     I.keep_entry(0);
     // everything the caller read from a file is checked before anything changes
     const int P = (int) std::min<size_t>(toks.size(), INT_MAX);
@@ -440,10 +439,10 @@ void MKEngine::Impl::keep_put(MKEngine & e, const std::vector<int> & toks, const
     if (mtp_valid < 0 || mtp_valid > P) throw std::runtime_error("keep: MTP rows to " + std::to_string(mtp_valid));
     check_ids(toks, 0);
     if (grids.size() % 3) throw std::runtime_error("keep: image positions come as (position, nx, ny)");
-    std::vector<Span> sp;
+    std::vector<Impl::Span> sp;
     long long end = 0;
     for (size_t k = 0; k < grids.size(); k += 3) {
-        const Span s{grids[k], grids[k + 1], grids[k + 2]};
+        const Impl::Span s{grids[k], grids[k + 1], grids[k + 2]};
         if (s.pos < end || s.pos >= P || s.nx <= 0 || s.ny <= 0 || (long long) s.nx * s.ny > I.ctx - s.pos)
             throw std::runtime_error("keep: an image outside the tokens, or images that overlap");
         end = s.pos + (long long) s.nx * s.ny;
@@ -457,8 +456,8 @@ void MKEngine::Impl::keep_put(MKEngine & e, const std::vector<int> & toks, const
     I.hs_quiesce();
     const int si = I.ck_assign({P}, P, P)[0];
     if (si < 0) throw std::runtime_error("keep: no checkpoint slot");
-    CkSlot & s = I.ck[si];
-    after_launch([&] {
+    Impl::CkSlot & s = I.ck[si];
+    Impl::after_launch([&] {
         if (s.dmem) CK(cudaMemcpy(s.mem, block, nb, cudaMemcpyHostToDevice));
         else memcpy(s.mem, block, nb);
         if (rings) memcpy(s.ring, block + nb, I.ring_bytes_ck);
@@ -478,27 +477,3 @@ void MKEngine::Impl::keep_put(MKEngine & e, const std::vector<int> & toks, const
     }, "a conversation's restore");
     I.keep_hi = 0;
 }
-
-namespace {
-struct KeepCalls { // (addresses of Impl's private members, which only its own scope can name)
-    std::string (*desc)(MKEngine &);
-    int (*rows)(MKEngine &, int, int, int, char *, int);
-    int (*ck)(MKEngine &, int, int, char *, int, int *);
-    std::vector<int> (*spans)(MKEngine &, int);
-    void (*put_rows)(MKEngine &, int, int, int, const char *, int);
-    void (*put)(MKEngine &, const std::vector<int> &, const std::vector<int> &, int, const char *, int);
-} keep_calls;
-} // namespace
-
-const bool MKEngine::Impl::keep_set = (keep_calls = {keep_desc, keep_rows, keep_ck, keep_spans, keep_put_rows, keep_put}, true);
-
-namespace mkkeep { // capi.cpp's declarations
-std::string desc(MKEngine & e) { return keep_calls.desc(e); }
-int rows(MKEngine & e, int id, int a, int b, char * buf, int cap) { return keep_calls.rows(e, id, a, b, buf, cap); }
-int ck(MKEngine & e, int id, int pos, char * buf, int cap, int * mtp_valid) { return keep_calls.ck(e, id, pos, buf, cap, mtp_valid); }
-std::vector<int> spans(MKEngine & e, int id) { return keep_calls.spans(e, id); }
-void put_rows(MKEngine & e, int a, int b, int upto, const char * buf, int n) { keep_calls.put_rows(e, a, b, upto, buf, n); }
-void put(MKEngine & e, const std::vector<int> & toks, const std::vector<int> & grids, int mtp_valid, const char * block, int n) {
-    keep_calls.put(e, toks, grids, mtp_valid, block, n);
-}
-} // namespace mkkeep

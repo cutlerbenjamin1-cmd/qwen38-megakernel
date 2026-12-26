@@ -101,6 +101,9 @@ struct MKEngine {
     bool park_drop(int id);
     size_t park_need(int max_checkpoints) const;
     void store_budget(size_t bytes);
+    int keep_rows(int id, int a, int b, char * buf, int cap);
+    int keep_ck(int id, int pos, char * buf, int cap, int * mtp_valid);
+    void keep_put_rows(int a, int b, int upto, const char * buf, int n);
 };
 struct MKEngine::Impl {
 @AFTER@
@@ -227,9 +230,6 @@ struct MKEngine::Impl {
             if (ck[i].pos == pos) return i;
         return -1;
     }
-    static int keep_rows(MKEngine & e, int id, int a, int b, char * buf, int cap);
-    static int keep_ck(MKEngine & e, int id, int pos, char * buf, int cap, int * mtp_valid);
-    static void keep_put_rows(MKEngine & e, int a, int b, int upto, const char * buf, int n);
     Parked * keep_entry(int id);
 @PINBUF@
     char * keep_stage(size_t n);
@@ -354,9 +354,9 @@ static bool keep_ok(int id) {
     const int cap = (int) want.size();
     for (int k : {id, 0}) {
         std::fill(buf.begin(), buf.end(), 'x');
-        if (I.keep_rows(E, k, a, b, &buf[0], cap) != cap || buf != want + "x") return ERR = "keep_rows: other bytes", false;
-        if (!throws([&] { I.keep_rows(E, k, a, b, &buf[0], cap - 1); }) || !throws([&] { I.keep_rows(E, k, a, e.top + 1, &buf[0], INT_MAX); }) ||
-            !throws([&] { I.keep_rows(E, k, -1, b, &buf[0], INT_MAX); }) || !throws([&] { I.keep_rows(E, k, b, b, &buf[0], INT_MAX); }))
+        if (E.keep_rows(k, a, b, &buf[0], cap) != cap || buf != want + "x") return ERR = "keep_rows: other bytes", false;
+        if (!throws([&] { E.keep_rows(k, a, b, &buf[0], cap - 1); }) || !throws([&] { E.keep_rows(k, a, e.top + 1, &buf[0], INT_MAX); }) ||
+            !throws([&] { E.keep_rows(k, -1, b, &buf[0], INT_MAX); }) || !throws([&] { E.keep_rows(k, b, b, &buf[0], INT_MAX); }))
             return ERR = "keep_rows: a range or a buffer that does not fit was taken", false;
     }
     for (const auto & c : e.cks) {
@@ -367,9 +367,9 @@ static bool keep_ok(int id) {
             for (const auto & o : e.cks) n += o.pos == c.pos;
             for (const auto & o : I.ck) n += o.pos == c.pos;
             if (n != 2) continue; // (the harness saves two at one position: which one is asked for is not defined)
-            if (I.keep_ck(E, k, c.pos, &got[0], (int) ck.size(), &mtp) != (int) ck.size() || got != ck + "x")
+            if (E.keep_ck(k, c.pos, &got[0], (int) ck.size(), &mtp) != (int) ck.size() || got != ck + "x")
                 return ERR = "keep_ck: other bytes", false;
-            if (!throws([&] { I.keep_ck(E, k, c.pos, &got[0], (int) ck.size() - 1, &mtp); }) || !throws([&] { I.keep_ck(E, k, -1, &got[0], INT_MAX, &mtp); }))
+            if (!throws([&] { E.keep_ck(k, c.pos, &got[0], (int) ck.size() - 1, &mtp); }) || !throws([&] { E.keep_ck(k, -1, &got[0], INT_MAX, &mtp); }))
                 return ERR = "keep_ck: a position or a buffer that does not fit was taken", false;
         }
     }
@@ -381,16 +381,16 @@ static bool keep_ok(int id) {
     const size_t past = (size_t) (I.hb.ctx - T);
     const std::string rest = past ? rows(T, I.hb.ctx) : "";
     if (!on) {
-        if (!throws([&] { I.keep_put_rows(E, 0, m, m, one.data(), (int) one.size()); })) return ERR = "keep_put_rows over a sequence", false;
+        if (!throws([&] { E.keep_put_rows(0, m, m, one.data(), (int) one.size()); })) return ERR = "keep_put_rows over a sequence", false;
         I.seq.clear();
         for (const Arr & x : arrays()) memset(x.row0, 0, (size_t) T * x.rb);
-        I.keep_put_rows(E, 0, m, cut, one.data(), (int) one.size());
-        if (!throws([&] { I.keep_put_rows(E, cut + 1, T + 1, T + 1, two.data(), (int) two.size()); }) ||
-            !throws([&] { I.keep_put_rows(E, 0, m, m + 1, one.data(), (int) one.size()); }) ||
-            !throws([&] { I.keep_put_rows(E, 0, m, m, one.data(), (int) one.size() - 1); }) ||
-            !throws([&] { I.keep_put_rows(E, 0, I.ctx + 1, I.ctx + 1, one.data(), (int) (ktb * (size_t) (I.ctx + 1))); }))
+        E.keep_put_rows(0, m, cut, one.data(), (int) one.size());
+        if (!throws([&] { E.keep_put_rows(cut + 1, T + 1, T + 1, two.data(), (int) two.size()); }) ||
+            !throws([&] { E.keep_put_rows(0, m, m + 1, one.data(), (int) one.size()); }) ||
+            !throws([&] { E.keep_put_rows(0, m, m, one.data(), (int) one.size() - 1); }) ||
+            !throws([&] { E.keep_put_rows(0, I.ctx + 1, I.ctx + 1, one.data(), (int) (ktb * (size_t) (I.ctx + 1))); }))
             return ERR = "keep_put_rows: rows that do not fit were taken", false;
-        if (cut < T) I.keep_put_rows(E, cut, T, T, two.data(), (int) two.size());
+        if (cut < T) E.keep_put_rows(cut, T, T, two.data(), (int) two.size());
         if (I.keep_hi != T || rows(0, T) != all || (past && rows(T, I.hb.ctx) != rest)) return ERR = "keep_put_rows: other bytes", false;
         if (I.kw_lo != 0 || I.kw_hi < T) return ERR = "keep_put_rows: rows written and not noted", false;
         I.seq = seq, I.kw_lo = lo, I.kw_hi = hi; // (the same bytes as before)
@@ -788,7 +788,7 @@ STORE = ("char * MKEngine::Impl::hs_take() {", "char * MKEngine::Impl::hs_new() 
 
 
 KEEP = ("auto MKEngine::Impl::keep_entry(int id) -> Parked * {", "char * MKEngine::Impl::keep_stage(size_t n) {",
-        "int MKEngine::Impl::keep_rows(", "int MKEngine::Impl::keep_ck(", "void MKEngine::Impl::keep_put_rows(")
+        "int MKEngine::keep_rows(", "int MKEngine::keep_ck(", "void MKEngine::keep_put_rows(")
 
 
 def _tu():

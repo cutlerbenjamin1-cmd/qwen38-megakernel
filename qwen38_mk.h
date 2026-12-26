@@ -223,6 +223,19 @@ class MKEngine {
     bool park_drop(int id);
     size_t park_need(int max_checkpoints) const;
 
+    // A conversation's state in the caller's buffers (the C API's mk_keep_*, whose header says what each takes; the server's
+    // saved conversations): what a prefill resumed at a checkpoint at P reads, the KV rows before P and the checkpoint.
+    // id 0: the engine's own sequence, else a parked entry. The reads wait for the launch stream and that checkpoint's
+    // copies, not for the device: the keep-warm load goes on beside them.
+    std::string keep_desc() const;
+    int keep_rows(int id, int a, int b, char * buf, int cap);
+    int keep_ck(int id, int pos, char * buf, int cap, int * mtp_valid);
+    std::vector<int> keep_spans(int id) const;
+    // the way back, into an engine without a sequence: rows from 0 on in order (upto: the end of those taken from a buffer
+    // of rows a .. b - 1), then the tokens with the checkpoint after them, which leaves the engine as rewind_to(P) does
+    void keep_put_rows(int a, int b, int upto, const char * buf, int n);
+    void keep_put(const std::vector<int> & toks, const std::vector<int> & grids, int mtp_valid, const char * block, int n);
+
     // Draft depth for the following prefills and steps, 0 .. the n_draft given at construction (CLI batch mode: an engine
     // built for the deepest job runs each job at its own depth; the same launches as an engine built for that depth).
     // Without an MTP layer any depth becomes 0 (a notice, not an error). Steps at depth 0 skip the MTP passes, so the
