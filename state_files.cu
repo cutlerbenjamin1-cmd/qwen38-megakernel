@@ -79,7 +79,7 @@ void MKEngine::Impl::st_name(const std::vector<int> & head, std::string & path, 
     k << " mtp " << mtp_desc; // (the MTP block's weights decide its KV slot; none: no slot)
     k << " ctx " << ctx << " kvq8 " << hb.kvq8 << " kvb";
     for (int w = 0; w < 2; w++)
-        for (int s = 0; s < N_ATT_SLOTS; s++) k << " " << hb.kvb[w][s] << (w ? hb.kvrv[s] : hb.kvr[s]);
+        for (int s = 0; s < N_ATT_SLOTS; s++) k << " " << hb.kvb[w][s] << (w ? hb.kvrv[s] : hb.kvr[s]) << (hb.kvrow[s] ? "w" : "");
     k << " win " << hb.kvwin << " " << hb.kvrc << " exact " << exact << " cap " << hp.cap << " slots " << N_ATT_SLOTS << " nkv " << NKV
       << " hring " << H_RING << " conv " << CONV_RING;
     // environment: every MK_* setting except those that only change decode, logging, timing or the load path, and no

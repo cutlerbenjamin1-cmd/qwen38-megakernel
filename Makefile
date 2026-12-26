@@ -100,8 +100,8 @@ build/nvflags: FORCE
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log
-GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh
-qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.cuh wv_dev.cuh build/nvflags
+GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh kvrow.cuh attn_row.cuh
+qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.cuh prefill_row.cuh wv_dev.cuh build/nvflags
 	$(NVCC) $(NVFLAGS) $(MK_RDC) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_mk.cu -o $@ 2> ptxas.log || (cat ptxas.log; false)
 
 # its second module: the decode kernel for launches of one sequence (ptxas_solo.log). After the first (order only): two
