@@ -46,9 +46,6 @@ struct Warmer {
     bool on() { return true; }
     double seconds() const { return 5.0; }
 };
-namespace mkslots {
-static int & per() { static int v = INT_MAX; return v; }
-}
 @OPS@
 @FEED@
 constexpr int MAXT = 8;

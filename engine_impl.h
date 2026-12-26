@@ -1387,8 +1387,8 @@ struct MKEngine::Impl {
     // the tokens of slot k's queued prompt that slot_prefill(k, budget) feeds (some are queued, budget > 0)
     size_t slot_chunk(int k, int budget) const;
     // refused (std::runtime_error, nothing changed) when one of these slots can emit more tokens in the step that comes next
-    // than the C API caller's buffer takes (lanes.cu's mkslots::per); pslot (-1: none) gets a chunk of budget tokens first
-    void slots_fit(const std::vector<int> & slots, int pslot, int budget) const;
+    // than the C API caller's buffer takes (per); pslot (-1: none) gets a chunk of budget tokens first
+    void slots_fit(const std::vector<int> & slots, int pslot, int budget, int per) const;
     // one solo decode step of the live sequence: appends the emitted tokens to out and returns the launch's rows. Its two
     // halves are the launch, which throws std::runtime_error only before anything of the sequence or the device changed,
     // and the wait with the host's bookkeeping

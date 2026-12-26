@@ -1,6 +1,7 @@
 // Qwen3.8-27B (llama.cpp arch "qwen35", shared with Qwen3.5/3.6) single-launch-per-cycle CUDA megakernel decoder.
 #pragma once
 
+#include <climits>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -263,8 +264,10 @@ class MKEngine {
     int slot_begin(int slot, const std::vector<int> & toks, float temp, float top_p, int top_k, float min_p, unsigned long long seed,
                    int share_len = 0, bool pin = false);
     int slot_prefill(int slot, int budget);
-    std::vector<std::vector<int>> slots_step(const std::vector<int> & slots);
-    std::vector<std::vector<int>> slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain);
+    // per (both): the tokens per slot the caller's buffer takes. A step that could emit more is refused (std::runtime_error)
+    // before anything runs; 1 + the drafts per slot are always enough
+    std::vector<std::vector<int>> slots_step(const std::vector<int> & slots, int per = INT_MAX);
+    std::vector<std::vector<int>> slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain, int per = INT_MAX);
     int slot_segment(int) const { return 0; } // (no shared segments)
     std::vector<int> slot_sequence(int slot);
     MKStats slot_stats(int slot) const; // the slot's decode cycles, drafted and accepted tokens since slots_open

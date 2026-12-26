@@ -36,7 +36,6 @@ constexpr int MAXT = @MAXT@, MAXD = MK_MAXD, RMAX = @RMAX@, ATT_BUCKET = @BUCKET
 @CAP@
 struct Ctl { int n = 0, dn_c = 0, n_acc = 0, dsmp = 0; float dconf[MAXD] = {}; };
 struct MKStats { long long cycles = 0, drafted = 0, accepted = 0; };
-@PER@
 struct MKEngine {
     struct Impl {
         struct Lane {
@@ -57,7 +56,7 @@ struct MKEngine {
         static int lane_T(int n, int nda, int tcap);
         int lanes_tcap(int nl) const;
         size_t slot_chunk(int k, int budget) const;
-        void slots_fit(const std::vector<int> & slots, int pslot, int budget) const;
+        void slots_fit(const std::vector<int> & slots, int pslot, int budget, int per) const;
         void lane_fed(int k) const;
         void lane_ok(int k) const { if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot"); }
         void slots_ok(const std::vector<int> & s) const { for (int k : s) lane_ok(k); }
@@ -119,8 +118,8 @@ struct MKEngine {
         if (L.pend.empty()) L.first = 5, I.seq.push_back(5);
         return (int) L.pend.size();
     }
-    std::vector<std::vector<int>> slots_step(const std::vector<int> & slots);
-    std::vector<std::vector<int>> slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain);
+    std::vector<std::vector<int>> slots_step(const std::vector<int> & slots, int per);
+    std::vector<std::vector<int>> slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain, int per);
 };
 @FUNCS@
 static MKEngine::Impl I;
@@ -158,16 +157,14 @@ EXPORT const char * mkt_state() {
 // slots_step (pslot < 0) or slots_step_mixed with room for per tokens a slot: counts[i] <- slot i's; 0, or 1 an error (msg)
 EXPORT int mkt_step(int pslot, int budget, const int * slots, int n, int per, int * counts, int * remain) {
     *remain = -1;
-    mkslots::per() = per;
     int r = 0;
     try {
         const std::vector<int> s(slots, slots + n);
-        const auto em = pslot < 0 ? E.slots_step(s) : E.slots_step_mixed(pslot, budget, s, *remain);
+        const auto em = pslot < 0 ? E.slots_step(s, per) : E.slots_step_mixed(pslot, budget, s, *remain, per);
         for (int i = 0; i < n; i++) counts[i] = (int) em[i].size();
     } catch (const std::runtime_error & e) {
         msg = e.what(), r = 1;
     }
-    mkslots::per() = INT_MAX;
     return r;
 }
 EXPORT const char * mkt_msg() { return msg.c_str(); }
@@ -210,7 +207,6 @@ def _tu(maxd):
     funcs += [_macro("lanes.cu", "#define MK_LANE_OUT()"), _cut("lanes.cu", STEP), _cut("lanes.cu", MIXED)]
     return (TU.replace("@MAXD@", str(maxd)).replace("@MAXT@", str(MAXT)).replace("@RMAX@", str(RMAX)).replace("@BUCKET@", str(BUCKET))
             .replace("@CAP@", _cut("mk_shared.cuh", "inline int att_cap_T("))
-            .replace("@PER@", _cut("lanes.cu", "namespace mkslots {"))
             .replace("@POL@", _cut("engine_impl.h", "    struct Policy {"))
             .replace("@FUNCS@", "\n".join(funcs)))
 

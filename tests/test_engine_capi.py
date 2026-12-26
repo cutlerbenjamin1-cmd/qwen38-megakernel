@@ -574,12 +574,6 @@ struct llama_model;
 struct llama_vocab;
 struct Warmer { double pause() { return 0.0; } };
 static int flag = 0, ran = 0, held = 0; // (the cancel flag; the engine's calls; the buffer the last slot step saw)
-namespace mkslots {
-static int & per() {
-    static int v = INT_MAX;
-    return v;
-}
-}
 namespace mkstep {
 enum { STEP, START, DRAIN };
 static int & op() {
@@ -607,12 +601,12 @@ struct MKEngine {
     int prefill(const std::vector<int> &, const std::vector<int> &, int) { return done(); }
     int prefill(const std::vector<int> &, const std::vector<int> &, int, const std::vector<MKImage> &) { return done(); }
     // (the chunk, which clears the flag; another thread sets it again, for the next chunk; the step fails)
-    std::vector<std::vector<int>> slots_step_mixed(int, int, const std::vector<int> &, int & remain) {
-        remain = 3, done(), flag = 1, held = mkslots::per();
+    std::vector<std::vector<int>> slots_step_mixed(int, int, const std::vector<int> &, int & remain, int per) {
+        remain = 3, done(), flag = 1, held = per;
         throw std::runtime_error("the step");
     }
-    std::vector<std::vector<int>> slots_step(const std::vector<int> & s) {
-        held = mkslots::per();
+    std::vector<std::vector<int>> slots_step(const std::vector<int> & s, int per) {
+        held = per;
         return std::vector<std::vector<int>>(s.size(), std::vector<int>(2, 7)); // (two tokens each, whatever the buffer)
     }
     void cancel(bool on) { flag = on; }
@@ -647,11 +641,11 @@ int main() {
     printf("%d %d %d\n", r, mk_feed(&h, 8, t, 0), mk_slot_feed(&h, 0, 8, nullptr, 2));
     printf("%d %d\n", e.cut, mkfeed::toks() == nullptr);
     flag = 1, ran = 0;
-    // the engine sees each slot step's buffer, and only during that call; slots_out holds what the engine let through
-    printf("%d %d\n", held, mkslots::per() == INT_MAX);
+    // the engine sees each slot step's buffer; slots_out holds what the engine let through
+    printf("%d\n", held);
     for (int per : {5, 1}) {
         const int r = mk_slots_step(&h, t, 1, out, per, counts);
-        printf("%d %d %d\n", r, held, mkslots::per() == INT_MAX);
+        printf("%d %d\n", r, held);
     }
 }
 '''
@@ -681,7 +675,7 @@ class CancelFlagTests(unittest.TestCase):
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         # (null arrays: refused, the engine not called, no flag left for the next prompt; then a prefill that runs, and a
         # mixed step that fails after its chunk: the flag set meanwhile stays)
-        self.assertEqual(r.stdout.splitlines(), ["-1 0 0"] * 5 + ["5 0 1", "-1 1 1", "5 9 1", "900 -1 -1", "9 1", "8 1", "0 5 1", "-1 1 1"], r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["-1 0 0"] * 5 + ["5 0 1", "-1 1 1", "5 9 1", "900 -1 -1", "9 1", "8", "0 5", "-1 1"], r.stderr)
 
 
 # the calls that fill a caller's arrays (@CALLS@), each with a null one, over an engine that counts its runs
@@ -702,12 +696,6 @@ struct llama_model;
 struct llama_vocab;
 struct Warmer { double pause() { return 0.0; } };
 static int ran = 0; // (the engine's and libllama's calls)
-namespace mkslots {
-static int & per() {
-    static int v = INT_MAX;
-    return v;
-}
-}
 namespace mkstep {
 enum { STEP, START, DRAIN };
 static int & op() {
@@ -730,8 +718,8 @@ struct MKEngine {
     MKStats slot_stats(int) const { return stats; }
     int n_draft() const { return 7; }
     void step(std::vector<int> & v) { ran++, v = {11, 12}; }
-    std::vector<std::vector<int>> slots_step_mixed(int, int, const std::vector<int> & s, int & remain) { return remain = 3, slots_step(s); }
-    std::vector<std::vector<int>> slots_step(const std::vector<int> & s) {
+    std::vector<std::vector<int>> slots_step_mixed(int, int, const std::vector<int> & s, int & remain, int per) { return remain = 3, slots_step(s, per); }
+    std::vector<std::vector<int>> slots_step(const std::vector<int> & s, int) {
         ran++;
         return std::vector<std::vector<int>>(s.size(), std::vector<int>(2, 7));
     }

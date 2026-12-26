@@ -689,16 +689,6 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     return out;
 }
 
-// The tokens per slot that the running C API call's buffer takes (mk_slots_step's per; INT_MAX: a C++ caller, whose vectors
-// take any number). capi.cpp declares it too: as an argument of slots_step it would be in qwen38_mk.h, which the device
-// object is built from
-namespace mkslots {
-int & per() {
-    thread_local int v = INT_MAX;
-    return v;
-}
-} // namespace mkslots
-
 size_t MKEngine::Impl::slot_chunk(int k, int budget) const {
     const Lane & l = lanes[k];
     const bool on = live == k; // (then its state is the Impl's members)
@@ -716,8 +706,7 @@ size_t MKEngine::Impl::slot_chunk(int k, int budget) const {
     return n;
 }
 
-void MKEngine::Impl::slots_fit(const std::vector<int> & slots, int pslot, int budget) const {
-    const int per = mkslots::per();
+void MKEngine::Impl::slots_fit(const std::vector<int> & slots, int pslot, int budget, int per) const {
     if (per >= MAXD) return; // (no step emits more)
     int most = 0;
     std::vector<int> ks; // the slots that decode, as slots_step hands them on
@@ -871,7 +860,7 @@ int MKEngine::slot_prefill(int slot, int budget) {
     return left;
 }
 
-std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slots) {
+std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slots, int per) {
     Impl & I = *p_;
     MK_LANE_OUT();
     I.slots_ok(slots); // (every slot before any of them changes)
@@ -888,7 +877,7 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
         ks.push_back(slots[i]);
         at.push_back((int) i);
     }
-    I.slots_fit(slots, -1, 0);
+    I.slots_fit(slots, -1, 0, per);
     I.lanes_call(ks, [&] {
         if (ks.size() == 1) {
             I.lane_in(ks[0], false); // (step_live launches mk_cycle alone, on its Launch::view)
@@ -917,19 +906,19 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
 // the next chunk of slot pslot's prompt, then the step (separate launches; the chunk first: a failure in it leaves the
 // decoding slots unstepped, so no emitted token is lost with the call's error). pslot listed in slots steps too once its
 // prompt is fed, and emits nothing before that. remain is set as soon as the chunk is in
-std::vector<std::vector<int>> MKEngine::slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain) {
+std::vector<std::vector<int>> MKEngine::slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain, int per) {
     p_->lane_ok(pslot); // (a dead slot, or one listed twice, fails the call before anything changes)
     p_->slots_ok(slots);
     for (int s : slots) // (another listed slot whose prompt is not fed fails it before pslot's chunk too)
         if (s != pslot && p_->lanes[s].first < 0) p_->lane_fed(s);
-    p_->slots_fit(slots, pslot, budget);
+    p_->slots_fit(slots, pslot, budget, per);
     remain = slot_prefill(pslot, budget);
     const size_t at = std::find(slots.begin(), slots.end(), pslot) - slots.begin();
-    if (remain == 0 || at == slots.size()) return slots_step(slots);
+    if (remain == 0 || at == slots.size()) return slots_step(slots, per);
     std::vector<std::vector<int>> out(slots.size());
     std::vector<int> rest = slots;
     rest.erase(rest.begin() + at);
-    std::vector<std::vector<int>> r = slots_step(rest);
+    std::vector<std::vector<int>> r = slots_step(rest, per);
     for (size_t i = 0; i < r.size(); i++) out[i + (i >= at)] = std::move(r[i]);
     return out;
 }

@@ -40,9 +40,6 @@
 #define MK_STR2(...) #__VA_ARGS__
 #define MK_STR(...) MK_STR2(__VA_ARGS__)
 
-namespace mkslots {
-int & per(); // (lanes.cu: the tokens per slot that the buffer of this thread's slot call takes)
-}
 namespace mkstep { // (engine.cu: which part of a step this thread's MKEngine::step call runs)
 enum { STEP, START, DRAIN };
 int & op();
@@ -416,12 +413,6 @@ void need(const void * p, int n, const char * what) {
     if (n > 0 && !p) throw std::runtime_error(std::string("a null array for ") + what);
 }
 
-// a slot step's buffer of n tokens per slot, for the engine's check before anything runs
-struct SlotsPer {
-    explicit SlotsPer(int n) { mkslots::per() = n; }
-    ~SlotsPer() { mkslots::per() = INT_MAX; }
-};
-
 // tokens fed into a running reply, from position len on, for the engine's prefill
 struct Feed {
     Feed(const std::vector<int> & v, int len) {
@@ -604,8 +595,7 @@ int mk_slots_step(void * hp, const int * slots, int n, int * out, int per, int *
     try {
         need(out, n, "the slots' tokens");
         need(counts, n, "the slots' counts");
-        const SlotsPer limit(per);
-        slots_out(gpu_engine(hp)->slots_step(vec(slots, n)), n, out, per, counts);
+        slots_out(gpu_engine(hp)->slots_step(vec(slots, n), per), n, out, per, counts);
         return 0;
     } catch (...) {
         set_err();
@@ -621,8 +611,7 @@ int mk_slots_step_mixed(void * hp, int pslot, int budget, const int * slots, int
     try {
         need(out, n, "the slots' tokens");
         need(counts, n, "the slots' counts");
-        const SlotsPer limit(per);
-        slots_out(gpu_engine(hp)->slots_step_mixed(pslot, budget, vec(slots, n), rem), n, out, per, counts);
+        slots_out(gpu_engine(hp)->slots_step_mixed(pslot, budget, vec(slots, n), rem, per), n, out, per, counts);
     } catch (...) {
         set_err();
         r = -1;

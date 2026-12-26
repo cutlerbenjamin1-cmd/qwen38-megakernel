@@ -38,7 +38,7 @@ struct MKEngine { struct Impl {
     void lane_fed(int k) const;
     void lane_ok(int k) const { if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot"); }
     void slots_ok(const std::vector<int> & s) const { for (int k : s) lane_ok(k); }
-    void slots_fit(const std::vector<int> &, int, int) const {} // (tests/test_slot_buffers.py)
+    void slots_fit(const std::vector<int> &, int, int, int) const {} // (tests/test_slot_buffers.py)
     std::vector<int> stepped; // (slots_step's slots)
     int fail = 0;             // (its calls throw)
 };
@@ -52,7 +52,7 @@ struct MKEngine { struct Impl {
         if (n && l.pend.empty()) l.first = 5;
         return (int) l.pend.size();
     }
-    std::vector<std::vector<int>> slots_step(const std::vector<int> & slots) {
+    std::vector<std::vector<int>> slots_step(const std::vector<int> & slots, int) {
         if (p_->fail) throw std::runtime_error("the step");
         std::vector<std::vector<int>> out;
         for (int k : slots) {
@@ -62,7 +62,7 @@ struct MKEngine { struct Impl {
         }
         return out;
     }
-    std::vector<std::vector<int>> slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain);
+    std::vector<std::vector<int>> slots_step_mixed(int pslot, int budget, const std::vector<int> & slots, int & remain, int per = 8);
 };
 @FED@
 @MIXED@
@@ -251,11 +251,11 @@ class GuardsAtEntry(unittest.TestCase):
 
     def test_slots_step(self):
         self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step(", "I.lane_fed(", "I.lanes_call(")
-        self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step(", "I.slots_fit(slots, -1, 0);", "I.lanes_call(")
+        self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step(", "I.slots_fit(slots, -1, 0, per);", "I.lanes_call(")
 
     def test_slots_step_mixed(self):
         self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step_mixed(", "p_->lane_fed(", "slot_prefill(")
-        self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step_mixed(", "p_->slots_fit(slots, pslot, budget);",
+        self.order("lanes.cu", "std::vector<std::vector<int>> MKEngine::slots_step_mixed(", "p_->slots_fit(slots, pslot, budget, per);",
                    "slot_prefill(")
 
     def test_prefill_images(self):
