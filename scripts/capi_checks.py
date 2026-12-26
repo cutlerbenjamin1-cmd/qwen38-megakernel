@@ -1775,7 +1775,7 @@ def feed_depths(L, env, win=0):
             L.mk_set_penalty(E.h, pen, pen)
             ids = [E.prefill(toks, (1024, 2048))]
             cks = E.cks()
-            while len(ids) < keep + 3:
+            while len(ids) <= keep:  # (the cut lies in the last cycle: nothing before it can be dropped)
                 ids += E.step()
             dropped = len(ids) - keep
             ids = ids[:keep] + line + [E.feed(N + keep, line)]
@@ -1819,7 +1819,7 @@ def case_feed_q8(L):
     N, keep = len(toks), 30
     L.mk_set_sampling(E.h, 0.0, 1.0, 0, 0.0, 0)
     want = [E.prefill(toks)]
-    while len(want) < keep + 3:
+    while len(want) <= keep:
         want += E.step()
     want = want[:keep] + line + [E.feed(N + keep, line)]
     while len(want) < keep + 60:
