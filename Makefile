@@ -7,7 +7,6 @@ override ARCH := sm_$(patsubst sm_%,%,$(ARCH))
 # the engine's extra -D flags: none for the served build; debug / experiment builds, e.g. MKFLAGS=-DMK_SPEC_LOG=1; the
 # opt-in builds in development: MKFLAGS=-DMK_MAXD=16 (the deep pass), -DMK_ATT_I8=1 (int8 decode attention),
 # -DMK_L2_TUNE=1 (the L2 prefetch budgets from the environment).
-# ptxas peaks at ~27 GiB of RAM (~35 GiB with -DMK_KV_OLD=1 and in the builds that imply it).
 MKFLAGS ?=
 # DEV=1 (make dev): the developer build, for a kernel change's first tests. One device module, the one-sequence decode
 # kernel and the prefill kernels, with the weight types of UD-Q4_K_XL v3.1 only: no parallel slots, other model files
@@ -39,7 +38,7 @@ NVFLAGS = -O3 -std=c++17 $(NVARCH) $(LINETAB) -Xptxas=-dlcm=cg,-v -Xcompiler=-fP
 # hashes `nvcc -E`, which is only the device-side preprocessing, without the -D flags: a -D that changes only host-side
 # code (#ifndef __CUDA_ARCH__, e.g. in the CUDA headers) would get the other build's object back. No effect without ccache.
 export CCACHE_DEPEND ?= 1
-# Most of the build is ptxas on the megakernel (one thread, ~27 GiB heap). It runs ~20% faster when glibc's malloc asks
+# Most of the build is ptxas on the two decode kernels (one thread each). It runs ~20% faster when glibc's malloc asks
 # for transparent huge pages, which this tunable does (glibc 2.35+; nothing changes where THP is off). Same machine code.
 export GLIBC_TUNABLES ?= glibc.malloc.hugetlb=1
 # g++ writes llama.cpp's header paths (asserts' __FILE__) as llama.cpp/..., not the tree's absolute path under the
@@ -105,9 +104,16 @@ build/nvflags: FORCE
 GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh sketch.cuh kvrow.cuh attn_row.cuh mtp_attn.cuh
 qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.cuh prefill_row.cuh wv_dev.cuh build/nvflags
 	$(NVCC) $(NVFLAGS) $(MK_RDC) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_mk.cu -o $@ 2> ptxas.log || (cat ptxas.log; false)
+# the second device module: the decode kernel of the parallel slots (its report: ptxas_slots.log). A developer build has none
+MK_OBJ = qwen38_mk.o $(if $(filter 1 bits,$(DEV)),,qwen38_slots.o)
+qwen38_slots.o: qwen38_slots.cu qwen38_mk.cu $(GPU_HDR) build/nvflags
+	$(NVCC) $(NVFLAGS) $(MK_RDC) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_slots.cu -o $@ 2> ptxas_slots.log || (cat ptxas_slots.log; false)
+# relocatable device code (MK_RDC) is device-linked per module: the constants of both do not fit into one module's bank
+MK_DLINK = $(if $(MK_RDC),$(MK_OBJ:.o=_dl.o))
+%_dl.o: %.o
+	$(NVCC) $(LINKARCH) -Xcompiler=-fPIC -dlink $< -o $@
 
-
-# the host side (no device code but sketch.cu's small load-time kernels: a change here does not rebuild qwen38_mk.o); the same
+# the host side (no device code but sketch.cu's small load-time kernels: a change here rebuilds no device module); the same
 # flags, so the shared definitions agree
 HOST_SRC = engine.cu ck_pool.cu loader.cu prefill_host.cu state_files.cu host_store.cu lanes.cu sketch.cu
 HOST_HDR = sketch.h engine_impl.h env_num.h mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h load_checks.h loader.cuh wv_host.cuh host_pin.h \
@@ -116,8 +122,8 @@ HOST_OBJ = $(HOST_SRC:.cu=.o)
 $(HOST_OBJ): %.o: %.cu $(HOST_HDR) build/nvflags
 	$(NVCC) $(NVFLAGS) -I$(LLAMA)/ggml/include -MD -MF $@.d -c $< -o $@
 
-qwen38_mk: qwen38_mk.o $(HOST_OBJ) main.cu env_num.h logit_stats.h
-	$(NVCC) -O3 -std=c++17 $(LINKARCH) -I$(LLAMA)/include -I$(LLAMA)/ggml/include main.cu qwen38_mk.o $(HOST_OBJ) \
+qwen38_mk: $(MK_OBJ) $(MK_DLINK) $(HOST_OBJ) main.cu env_num.h logit_stats.h
+	$(NVCC) -O3 -std=c++17 $(LINKARCH) -I$(LLAMA)/include -I$(LLAMA)/ggml/include main.cu $(MK_OBJ) $(if $(MK_RDC),-nodlink $(MK_DLINK)) $(HOST_OBJ) \
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
 
 # the build's commit and engine flags (capi.cpp mk_build_info, the server's /props); rewritten only when they change
@@ -131,8 +137,8 @@ build/mk_build_info.h: FORCE
 # libqwen38mk.so exports the C API's mk_* functions and nothing else (libqwen38mk.map, a linker version script)
 libqwen38mk.so: libqwen38mk.map
 # engine + tokenizer as a shared library with a C API (capi.cpp), used by server/mk_server.py
-libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp env_num.h watchdog.h qwen38_mk.h qwen38_mk_c.h host_pin.h card_mem.h build/mk_build_info.h
-	$(NVCC) -O3 -std=c++17 $(LINKARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp qwen38_mk.o $(HOST_OBJ) \
+libqwen38mk.so: $(MK_OBJ) $(MK_DLINK) $(HOST_OBJ) capi.cpp env_num.h watchdog.h qwen38_mk.h qwen38_mk_c.h host_pin.h card_mem.h build/mk_build_info.h
+	$(NVCC) -O3 -std=c++17 $(LINKARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp $(MK_OBJ) $(if $(MK_RDC),-nodlink $(MK_DLINK)) $(HOST_OBJ) \
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) \
 		-Xlinker --version-script=libqwen38mk.map -o $@
 
@@ -233,7 +239,7 @@ gate: qwen38_mk libqwen38mk.so
 	scripts/gate.sh $(if $(MK_MODEL),-m $(MK_MODEL)) $(GATE_ARGS)
 
 clean:
-	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o $(HOST_OBJ) qwen38_mk.o.d $(HOST_OBJ:=.d) ptxas.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check tools/mkv_test vision/vit_cpu.o tests/gguf_fuzz \
+	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o qwen38_slots.o qwen38_mk_dl.o qwen38_slots_dl.o $(HOST_OBJ) qwen38_mk.o.d qwen38_slots.o.d $(HOST_OBJ:=.d) ptxas.log ptxas_slots.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check tools/mkv_test vision/vit_cpu.o tests/gguf_fuzz \
 		bench/wvgemm_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/kvrow_bench bench/mtp_attn_bench bench/wv_ref.cuh.tmp build/nvflags build/mk_build_info.h
 	rm -rf build/kvattn
 

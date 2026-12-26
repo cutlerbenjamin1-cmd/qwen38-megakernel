@@ -1379,6 +1379,7 @@ __device__ __forceinline__ void c1_wait(int kc) {
 __device__ __forceinline__ int c1_t0(const WvChunk & ch) { return C1_NJC * ch.kc + C1_NJC * ch.bi / ch.G; }
 __device__ __forceinline__ int c1_t1(const WvChunk & ch) { return C1_NJC * ch.kc + C1_NJC * (ch.bi + 1) / ch.G; }
 
+#if !MK_SLOTS_TU
 // the init check of cDeal (mkl::wv_deal_init, one launch of nsm blocks): every entry against the device formulas
 __global__ void k_deal_check() {
     if (threadIdx.x != 0) return;
@@ -1392,6 +1393,7 @@ __global__ void k_deal_check() {
                     d.qk == pk(NQ * b / nb, NQ * (b + 1) / nb) && d.ab == pk(n_ab * b / nb, n_ab * (b + 1) / nb);
     if (!ok) atomicAdd(&g_deal_bad, 1);
 }
+#endif
 
 // this block's ffn_down chunk and tile count in the c1 dealing (cDeal at a fresh read of the block index, ctaid_x):
 // read after the phase's tile calls instead of kept live across them; then its c1 arrival

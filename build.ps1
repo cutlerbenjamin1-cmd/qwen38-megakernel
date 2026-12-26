@@ -8,7 +8,8 @@
 # -Llama: llama.cpp built with CMake (BUILD_SHARED_LIBS=ON; default ..\llama.cpp). -Cuda: the CUDA toolkit (default
 # $env:CUDA_PATH). -Arch: e.g. sm_86 (default: the first GPU's compute capability). -Release: the engine's machine code
 # only, as the Makefile's RELEASE=1 (no PTX copy of the device code, which names this folder's files), and source file names
-# (__FILE__, asserts) without this folder or llama.cpp's (/d1trimfile). -LineInfo: the Makefile's LINEINFO=1.
+# (__FILE__, asserts) without this folder or llama.cpp's (/d1trimfile). -LineInfo: the Makefile's LINEINFO=1. -Serial: the two
+# device modules one after the other, for a machine without the RAM for both (docs/BUILDING.md).
 param(
     [string] $Llama = (Join-Path $PSScriptRoot "..\llama.cpp"),
     [string] $Cuda = $env:CUDA_PATH,
@@ -17,7 +18,8 @@ param(
     [ValidateSet("all", "engine", "vision", "tools")] [string[]] $Targets = @("all"),
     [switch] $Release,
     [switch] $Dev,
-    [switch] $LineInfo
+    [switch] $LineInfo,
+    [switch] $Serial
 )
 if ($Dev) { $MkFlags = "$MkFlags -DMK_DEV=1".Trim() }
 $ErrorActionPreference = "Stop"
@@ -122,9 +124,10 @@ if (& $want "engine") {
               @("-Xcudafe", "--diag_suppress=177", "-Xcudafe", "--diag_suppress=550") +
               ($MkFlags -split "\s+" | Where-Object { $_ }) + $llInc
     # an object is rebuilt unless it is newer than its sources (the Makefile's lists) and was built with these flags by this
-    # nvcc: a change on the host side does not redo the device TU's 20-minute compile
+    # nvcc: a change on the host side does not redo the device modules' compiles
     $nvVersion = & $nvcc --version | Select-Object -Last 1
-    function Build-Cu([string] $src, [string[]] $deps, [string] $log) {
+    # -Behind: nvcc runs beside this script, whose Wait-Cu takes the result; its stderr (ptxas -v) goes to $log, its stdout to $log.out
+    function Build-Cu([string] $src, [string[]] $deps, [string] $log, [switch] $Behind) {
         $name = [IO.Path]::GetFileNameWithoutExtension($src)
         $obj, $stamp = "build_win\$name.obj", "build_win\$name.flags"
         $nv = $nvBase + @("-c", $src, "-o", $obj)
@@ -138,19 +141,44 @@ if (& $want "engine") {
         }
         Remove-Item $stamp -ErrorAction SilentlyContinue
         $t0 = Get-Date
+        if ($Behind) {
+            Write-Host "> $nvcc $($nv -join ' ')" -ForegroundColor DarkGray
+            $quoted = $nv | ForEach-Object { if ($_ -match "\s") { "`"$_`"" } else { $_ } }
+            $p = Start-Process $nvcc $quoted -NoNewWindow -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.out"
+            $null = $p.Handle # (without it ExitCode stays empty)
+            return @{ Process = $p; Src = $src; Log = $log; Stamp = $stamp; Built = $built; T0 = $t0 }
+        }
         Run $nvcc $nv $log
         Set-Content -Encoding ascii $stamp $built
         Write-Host ("$src compiled in {0:n0} s" -f ((Get-Date) - $t0).TotalSeconds)
     }
-    # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log (as with make)
+    function Wait-Cu($c) {
+        if (-not $c) { return } # (its object was up to date)
+        $c.Process.WaitForExit()
+        if ($c.Process.ExitCode -ne 0) {
+            Get-Content -Encoding UTF8 $c.Log, "$($c.Log).out" | Where-Object { $_ -match "error" } | Select-Object -First 20
+            throw "$($c.Src) failed ($($c.Process.ExitCode)), see $($c.Log) and $($c.Log).out"
+        }
+        Set-Content -Encoding ascii $c.Stamp $c.Built
+        Write-Host ("$($c.Src) compiled in {0:n0} s" -f ((Get-Date) - $c.T0).TotalSeconds)
+    }
+    # the device code and its launchers, and the parallel slots' decode kernel, a module of its own that a developer build does not
+    # have; ptxas register / spill reports for every phase function go to ptxas.log and ptxas_slots.log (as with make)
     $gpuHdr = @("mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "compat_win32.h", "wv.cuh", "sketch.cuh", "kvrow.cuh", "attn_row.cuh", "mtp_attn.cuh")
-    Build-Cu "qwen38_mk.cu" ($gpuHdr + @("prefill.cuh", "prefill_gemm.cuh", "prefill_attn.cuh", "prefill_row.cuh", "wv_dev.cuh")) "ptxas.log"
+    $slots = if (-not $Dev) { Build-Cu "qwen38_slots.cu" ($gpuHdr + "qwen38_mk.cu") "ptxas_slots.log" -Behind }
+    try {
+        if ($Serial) { Wait-Cu $slots; $slots = $null }
+        Build-Cu "qwen38_mk.cu" ($gpuHdr + @("prefill.cuh", "prefill_gemm.cuh", "prefill_attn.cuh", "prefill_row.cuh", "wv_dev.cuh")) "ptxas.log"
+        Wait-Cu $slots
+    } finally {
+        if ($slots -and -not $slots.Process.HasExited) { taskkill /T /F /PID $slots.Process.Id | Out-Null } # (nvcc's children too)
+    }
     # the host side, same flags (the shared definitions must agree)
     $hostSrc = @("engine.cu", "ck_pool.cu", "loader.cu", "prefill_host.cu", "state_files.cu", "host_store.cu", "lanes.cu", "sketch.cu")
     $hostHdr = @("engine_impl.h", "sketch.h", "env_num.h", "mk_shared.cuh", "mk_launch.h", "qwen38_mk.h", "gguf.h", "load_checks.h", "compat_win32.h", "loader.cuh", "wv_host.cuh", "host_pin.h",
                  "byte_ranges.h", "copy_index.h", "watchdog.h", "card_mem.h")
     foreach ($s in $hostSrc) { Build-Cu $s $hostHdr "" }
-    $engineObj = @("build_win\qwen38_mk.obj") + ($hostSrc | ForEach-Object { "build_win\" + [IO.Path]::GetFileNameWithoutExtension($_) + ".obj" })
+    $engineObj = @("build_win\qwen38_mk.obj") + $(if (-not $Dev) { "build_win\qwen38_slots.obj" }) + ($hostSrc | ForEach-Object { "build_win\" + [IO.Path]::GetFileNameWithoutExtension($_) + ".obj" })
     Write-Def "capi.cpp" "mk_" "qwen38mk.dll" "build_win\qwen38mk.def"
     # the build's commit and engine flags for capi.cpp's mk_build_info (the server's /props)
     $commit = "unknown"

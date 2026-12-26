@@ -63,6 +63,24 @@ class MakefileFlags(unittest.TestCase):
             for l in compiles:
                 self.assertEqual("-lineinfo" in l, want, (args, l))
 
+    def test_the_slots_kernel_is_a_module_of_its_own(self):
+        for args, two in (((), True), (("RELEASE=1",), True), (("DEV=1",), False), (("DEV=bits",), False)):
+            out = self.make_all(*args)
+            self.assertEqual(len(re.findall(r"nvcc .* -c qwen38_slots\.cu -o qwen38_slots\.o 2> ptxas_slots\.log", out)), int(two), args)
+            for src in ("main.cu", "capi.cpp"):
+                objs = re.search(r"nvcc .* " + re.escape(src) + r" ([^\n]*)", out)[1].split()
+                self.assertEqual([o for o in objs if o in ("qwen38_mk.o", "qwen38_slots.o")],
+                                 ["qwen38_mk.o", "qwen38_slots.o"] if two else ["qwen38_mk.o"], (args, src))
+
+    def test_relocatable_modules_are_device_linked_one_by_one(self):
+        # (the constants of both modules together pass the 64 KB of one module's bank)
+        out = self.make_all("MK_RDC=-rdc=true")
+        self.assertEqual(sorted(re.findall(r"nvcc .* -dlink (\S+) -o (\S+)", out)),
+                         [("qwen38_mk.o", "qwen38_mk_dl.o"), ("qwen38_slots.o", "qwen38_slots_dl.o")])
+        for src in ("main.cu", "capi.cpp"):
+            self.assertRegex(out, re.escape(src) + r" qwen38_mk\.o qwen38_slots\.o -nodlink qwen38_mk_dl\.o qwen38_slots_dl\.o ")
+        self.assertNotIn("dlink", self.make_all())
+
     def test_release_build_is_machine_code_only(self):
         for l in self.make_n("ARCH=sm_86", "RELEASE=1"):
             self.assertIn(" -gencode arch=compute_86,code=sm_86 ", l)
@@ -226,6 +244,11 @@ class PowerShellBuildLog(unittest.TestCase):
         # the compile stops with "too many arguments on command line"; -Xcompiler's list of host flags means it)
         values = re.findall(r'"-X(\w+)", ("[^"]*"|\$\w+)', m[1])
         self.assertEqual([v for tool, v in values if tool != "compiler" and "," in v], [], values)
+
+    def test_the_slots_kernel_is_a_module_of_its_own(self):
+        s = self.read()
+        self.assertRegex(s, r"\$slots = if \(-not \$Dev\) \{ Build-Cu \"qwen38_slots\.cu\" .*\"ptxas_slots\.log\" -Behind \}")
+        self.assertRegex(s, r"\$engineObj = @\(\"build_win\\qwen38_mk\.obj\"\) \+ \$\(if \(-not \$Dev\) \{ \"build_win\\qwen38_slots\.obj\" \}\)")
 
     def run_function(self):
         run = re.search(r"(?ms)^function Run\(.*?^}\r?$", self.read())

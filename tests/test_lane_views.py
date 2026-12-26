@@ -41,7 +41,9 @@ static int set_cBs_async(const void * src, size_t n, size_t off, int, int) {
     sent.push_back(b);
     return 0;
 }
+static int set_slot_view_async(const void * src, size_t n, size_t off, int) { return set_cBs_async(src, n, off, cudaMemcpyHostToDevice, 0); }
 }
+static int view_hi() { return NVIEW; }
 struct MKEngine { struct Impl {
     Bufs cbs_last[NVIEW];
     bool cbs_ok[NVIEW] = {};

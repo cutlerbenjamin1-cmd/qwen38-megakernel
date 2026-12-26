@@ -408,7 +408,7 @@ second or two of the start.
 | `MK_KV` | empty: q8_0 everywhere | per-layer K / V formats on top of the q8_0 cache ([presets, syntax](#kv-cache-presets)) | changes (lossy, KL-gated) | opt-in |
 | `MK_KV_WIN` | `0`: no window | with `MK_KV`: the most recent W positions of every low-bit side also kept as q8_0 in a ring (W up to 2^30, a bound of the ring arithmetic; without `MK_KV`, or when every side of it has 8 bits, the load says it is ignored) | changes (closer to q8_0) | opt-in |
 | `MK_KV_ROW` | `2` | which layers of the q8 cache are stored in the row format, both sides Hadamard-rotated with one scale per row ([presets](#kv-cache-presets)), read by integer kernels. `2`: those with 8-bit K and V (the q8 cache without `MK_KV`) and those with K at 5 or 6 bits and V at 5; `1`: the latter only, 8-bit layers are llama.cpp's q8_0 (a scale per 32 values), as they are in a deep-pass build and with `MK_ATT_I8`; `0`: none. `1` and `0` need a [`-DMK_KV_OLD=1`](#engine--d-flags) build, any other stops the load | changes | served |
-| `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 35: the window starts on a 32-position tile, for all of a pass's rows). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s | drafts only | slower |
+| `MK_MTP_WIN` | `0`: off | the MTP layer's decode attention sees only the first 32 positions and the last N (up to N + 35: the window starts on a 32-position tile, for all of a pass's rows). Draft acceptance falls from 97% to 88-90% at 101.6k context for any window of 1k-16k, 5-7% fewer tok/s. For the engine's own sequence: two and more parallel slots draft over the whole cache (a console line says so) | drafts only | slower |
 
 ### Exact reuse and checkpoints
 
@@ -590,8 +590,8 @@ and experiment flags below and the opt-in deep-pass build's `MK_MAXD=16`. A runn
 
 The engine always runs wide verify (the verify pass on int8 tensor cores, up to 7 drafts; up to 15 with `MK_MAXD=16`),
 every main-layer Q6_K matrix fragment-ordered on the tensor-core path (ms per cycle -1.5% at 101.6k and -2.6% at 38k
-on q8_0), the split DeltaNet barrier, the per-chunk ffn_down waits and the host egress ([ENGINE.md](ENGINE.md)). ptxas
-needs about 27 GiB of RAM for it on Linux / WSL2 ([BUILDING.md](BUILDING.md#requirements)).
+on q8_0), the split DeltaNet barrier, the per-chunk ffn_down waits and the host egress ([ENGINE.md](ENGINE.md)). What
+it takes to compile: [BUILDING.md](BUILDING.md#requirements).
 
 Wide verify measured against a dp4a verify pass of at most 4 drafts (another summation order, not in the source):
 [BENCHMARKS.md](BENCHMARKS.md#wide-verify-2026-10-13).
@@ -659,7 +659,7 @@ of them stops the build with an error that names it.
 | `MK_SK_DELAY` | `0` | `0` | test build: with the environment's `MK_SK_DELAY=BITS` one warp waits 40 us right before the writes of a hand-over point of the output layer's sketch ([SKETCH.md](SKETCH.md)); the replies must not change | - | debug |
 | `MK_TEST_SLOTS_FAIL` | `0` | `0` | test build: `MK_TEST_SLOTS_FAIL_AT=k` makes `slots_open` fail (an `MKCudaError`) once slot k is built, so its roll-back runs over real slots (an out-of-memory failure cannot be forced where allocations spill past the VRAM); the next open must succeed | - | debug |
 | `MK_TEST_PARK_FLIP` | `0` | `0` | test build: a park that keeps KV rows of the conversation an unpark brought back flips one byte of such a row in its host copy, an unpark that leaves rows on the device one byte of such a row there; `scripts/capi_checks.py`'s park and digest cases must then FAIL, which shows the copies the store skips are skipped (a normal build passes them) | - | debug |
-| `MK_KV_OLD` | `0` | `0` | comparison build: also has the attention for K / V with a scale per 32 values, which `MK_KV_ROW=0` or `1` and every `MK_KV` width other than 8 / 8, 6 / 5 and 5 / 5 need (presets C and E). ptxas then takes about 35 GiB. Deep-pass, `MK_ATT_I8` and `MK_KV_EMU` builds have it too | same | debug |
+| `MK_KV_OLD` | `0` | `0` | comparison build: also has the attention for K / V with a scale per 32 values, which `MK_KV_ROW=0` or `1` and every `MK_KV` width other than 8 / 8, 6 / 5 and 5 / 5 need (presets C and E). ptxas then takes about a third more time and RAM. Deep-pass, `MK_ATT_I8` and `MK_KV_EMU` builds have it too | same | debug |
 | `MK_KV_EMU` | `0` | `0` | accuracy build: `MK_KV_EMU_SPEC` rounds chosen KV layers to a lower-bit grid inside the q8_0 layout, so formats can be scored per layer before kernels exist (CLI `--kld-specs`) | changes | debug |
 | `MKV_NO_VIT` | unset | unset on x86-64 | vision library without the AVX2 / FMA encoder (libmtmd only); the Makefile sets it on other CPUs | changes (image rows) | option |
 
@@ -671,6 +671,7 @@ of them stops the build with an error that names it.
 | `DEV=1` (make; `make dev`) / `-Dev` (build.ps1) | off | the developer build, [`MK_DEV`](#engine--d-flags): it compiles in about a third of the time |
 | `DEV=bits` (make; `make dev-bits`) | off | the developer build as relocatable device code (`-DMK_DEV_BITS=1`): the same tokens after 40 s of ptxas, at a speed that says nothing |
 | `LINEINFO=1` (make) / `-LineInfo` (build.ps1) | off | line tables in the device code, for a profiler's source view (ncu); they cost compile time. Not in a release build |
+| `-Serial` (build.ps1) | off | the two device modules one after the other, for less RAM at a time (make: without `-j`; [BUILDING.md](BUILDING.md#requirements)) |
 | `ARCH` (make) / `-Arch` (build.ps1) | the first GPU's compute capability from nvidia-smi, else `sm_86` | the CUDA architecture, `sm_89` or `89` |
 | `LLAMA` (make) / `-Llama` (build.ps1) | `../llama.cpp` | the llama.cpp checkout and build (tokenizer, libmtmd, reference tools) |
 | `NVCC` (make) | `/usr/local/cuda/bin/nvcc` | the CUDA compiler |
@@ -853,6 +854,7 @@ code:
 | `MK_BAR_LT`, `MK_EPOCH`, `MK_C1E` | helper macros of the barrier counters that run on across launches (egress, C1) |
 | `MK_GLU_MIX_PAIRS`, `MK_GLU_ATTR`, `MK_GLU_GO` | macro lists of the fused gate / up weight-type pairs |
 | `MK_SHARED_NS` | the namespace `mk_shared.cuh` puts its definitions in: `mk` in the host files, anonymous in `qwen38_mk.cu` (which defines it empty) |
+| `MK_SLOTS_TU` | set by `qwen38_slots.cu`: this compile of `qwen38_mk.cu` is the module of batched launches |
 | `MK_VIEW_INIT` | macro at the entry of every device kernel but the megakernel (which takes it from its launch): the block reads which buffer view (`cView`) it runs on |
 | `MK_LANE_OUT` | macro in `lanes.cu`: a slot call's scope guard (its slot stays live for the next call on it; a failed call puts it away at once) |
 | `MK_STR`, `MK_STR2` | stringify helpers |

@@ -41,6 +41,7 @@ void MKEngine::Impl::launch_failed() {
         err_mtp_warned = true;
         fprintf(stderr, "[mk] warning: MTP catch-up out of range near position %d (drafts only, output unaffected)\n", hctl.n);
     }
+    if (bad == ERR_KERNEL) throw MKCudaError("a decode launch reached the kernel of the other kind (one sequence / parallel slots): an engine bug; the sequence is reset");
     if (bad) {
         // a batched pass also computes the rows that no slot owns, from the activations (qo, and qn in front of the output head)
         // an earlier pass left there: they go back to zero, or a NaN of this launch would fail the next ones with it
@@ -1177,7 +1178,7 @@ MKEngine::MKEngine(const std::string & path, int ctx, int n_draft, const std::st
     if (n_draft < 0 || n_draft > MAXD - 1) throw std::runtime_error("n_draft must be in [0, " + std::to_string(MAXD - 1) + "]");
     if (ctx < 1) throw std::runtime_error("context of " + std::to_string(ctx) + " positions (-c): expected at least 1");
     if (mkl::abi_sig() != mk_abi_sig())
-        throw std::runtime_error("engine build: the device object (qwen38_mk.cu) was compiled with other settings than the host files: rebuild both");
+        throw std::runtime_error("engine build: a device object (qwen38_mk.cu, qwen38_slots.cu) was compiled with other settings than the host files: rebuild all");
     const char * pol = getenv("MK_POLICY");
     int dq4 = -1;
     try { // (a typing error is refused here, before the weights load)
@@ -1269,9 +1270,9 @@ void MKEngine::set_policy(const std::string & spec) {
 void MKEngine::Impl::set_tune(const Policy & p) {
     // mtp_attn reads the quantized cache with fp16 queries, whole or by its list; the score table holds MA_TILES tiles, and a
     // list needs its tiles in front of the newest MA_NEW positions
-    const int mtp1 = p.mtp1 && hb.kvq8 && !hb.att_i8 && hb.mtp_win <= 0 && !MK_KV_EMU;
-    int rows = hb.ctx; // (a slot alone in a launch drafts by the list too)
-    for (const Lane & l : lanes) rows = std::max(rows, l.hb.ctx);
+    int rows = hb.ctx, win = hb.mtp_win; // (a slot alone in a launch drafts by the list too; the window: the own sequence's)
+    for (const Lane & l : lanes) rows = std::max(rows, l.hb.ctx), win = std::max(win, l.hb.mtp_win);
+    const int mtp1 = p.mtp1 && hb.kvq8 && !hb.att_i8 && win <= 0 && !MK_KV_EMU;
     const int dl_n = mtp1 && rows <= MA_TILES * ATP ? p.dlist : 0, dl_from = std::max(p.dlfrom, dl_n ? dl_n * ATP + MA_NEW : 0);
     if (const int sd = sk_on(p); sd != hw.sk_draft) {
         hw.sk_draft = sd;

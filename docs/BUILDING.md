@@ -84,12 +84,14 @@ MSVC, `/arch:AVX2` brings FMA and F16C (`GGML_FMA` and `GGML_F16C` are options o
 - **CUDA:** 13.2; older 12.x versions are untested. The Windows build needs a driver that supports
   CUDA 13.2; it links the CUDA runtime statically, so at run time only the driver is needed.
 - **OS:** Linux, WSL2, or Windows 10 / 11 x64.
-- **RAM to compile:** most of the build is ptxas on the megakernel (`qwen38_mk.cu`, the device code), one thread with a
-  large heap. For the served configuration it peaks at about 27 GiB on Linux / WSL2 (15 to 22
-  minutes). Builds that also have the attention kernels for a scale per 32 values (`-DMK_KV_OLD=1`, the
+- **RAM to compile:** most of the build is ptxas on the two decode kernels, one thread each: the one for one sequence
+  (`qwen38_mk.cu`, 9.5 minutes, 18.5 GiB) and the parallel slots' (`qwen38_slots.cu`, 7 minutes, 11.5 GiB; served
+  configuration, Linux / WSL2). `make -j2` compiles them side by side: about 11 minutes and 30 GiB. Plain `make` takes one
+  after the other: about 19 minutes and 18.5 GiB (Windows: `build.ps1`, and `build.ps1 -Serial`; expect about the same).
+  Builds that also have the attention kernels for a scale per 32 values (`-DMK_KV_OLD=1`, the
   [deep-pass build](EXPERIMENTAL.md#the-deep-pass), [int8 decode attention](EXPERIMENTAL.md#int8-decode-attention)) need
-  about 35 GiB; natively on Windows expect about the same. A change to the host side alone (`engine.cu`, `engine_impl.h` and the other host files)
-  does not recompile it: `make -j2` rebuilds and links in about 10 s for one host file and 30 s for `engine_impl.h` (all
+  about a third more. A change to the host side alone (`engine.cu`, `engine_impl.h` and the other host files)
+  recompiles neither: `make -j2` rebuilds and links in about 10 s for one host file and 30 s for `engine_impl.h` (all
   seven), with under 0.5 GB per compile.
 - **RAM at run time:** parked conversations and side requests use page-locked host memory, up to `--park-mib` /
   `MK_PARK_MIB` (default 8192 MiB; 1024 MiB for side requests alone when parking is off), allocated as it is needed and
@@ -159,7 +161,7 @@ Build settings:
   huge pages and runs it ~20% faster with the same machine code (glibc 2.35+; it needs THP in `madvise` or `always`
   mode, `/sys/kernel/mm/transparent_hugepage/enabled`; nothing changes where THP is off).
 - **Line tables:** `LINEINFO=1` (`build.ps1 -LineInfo`) adds them for a profiler's source view (ncu); they cost compile time.
-- **Reports:** `ptxas.log` lists registers and spills for every function. `build/mk_build_info.h` records the commit and
+- **Reports:** `ptxas.log` and `ptxas_slots.log` list registers and spills for every function. `build/mk_build_info.h` records the commit and
   the engine flags, which the server reports in `/props`.
 
 Under WSL2, keep the model on the Linux filesystem: GGUF files on `/mnt/c` (or any Windows drive) load several times
@@ -192,7 +194,7 @@ python -m venv .venv; .venv\Scripts\pip install -r requirements.txt huggingface_
   RemoteSigned`, for a git clone) `.\build.ps1` runs as it is.
 - **llama.cpp:** a CPU-only build is enough here: the engine uses only its tokenizer and, for images, libmtmd.
 - **What `build.ps1` builds:** `qwen38mk.dll` (the server's engine), `qwen38_mk.exe` (CLI), `qwen38vision.dll` and
-  `tools\*.exe`, with the Makefile's nvcc flags and `MKFLAGS`. It writes `ptxas.log` and copies llama.cpp's DLLs next
+  `tools\*.exe`, with the Makefile's nvcc flags and `MKFLAGS`. It writes `ptxas.log` and `ptxas_slots.log` and copies llama.cpp's DLLs next
   to the outputs. It finds Visual Studio 2022 itself (vswhere) and sets up its environment.
 - **The executables' manifest:** `qwen38_mk.exe` and `tools\*.exe` run in the UTF-8 code page (Windows 10 1903 or
   later), so that model and image paths, `-p` prompts and other arguments with any characters reach them intact, and
@@ -270,7 +272,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   0 and 7 drafts (with a presence penalty and a draft-chain policy), the four bench prompts' greedy ids at 0, 4 and 7
   drafts (the drafted runs must draft; with `--model2` on it too), parallel slots against solo runs
   (`bench/slots_bench.py`: 4 and 2 slots with a prefix reuse that must reuse, 4 slots as `--agents` runs them on
-  3.8k-5.7k-token prompts with the MTP window engaged, a 5.7k-token prompt prefilled in 256-token chunks between the
+  3.8k-5.7k-token prompts with `MK_MTP_WIN` set, a 5.7k-token prompt prefilled in 256-token chunks between the
   others' steps on q8_0 and on preset F, 2 slots on preset F with its window as `--agents 2` serves it) and their
   sampled outputs, the C API
   checks (`scripts/capi_checks.py`: errors, roll-backs, a prefill stopped by `mk_cancel` (the engine's own, text and an
@@ -380,7 +382,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 
 ## Files
 
-- `qwen38_mk.cu`, `prefill*.cuh`, `wv.cuh`, `wv_dev.cuh`: the engine's device code; `engine.cu`, `engine_impl.h` and
+- `qwen38_mk.cu`, `qwen38_slots.cu`, `prefill*.cuh`, `wv.cuh`, `wv_dev.cuh`: the engine's device code; `engine.cu`, `engine_impl.h` and
   the other host files of the Makefile's `HOST_SRC`, `loader.cuh`, `wv_host.cuh`: its host side; `mk_shared.cuh`,
   `mk_launch.h`, `qwen38_mk.h` (the API), `gguf.h`: shared ([ENGINE.md](ENGINE.md#files) has what each file holds)
 - `capi.cpp`: the C API of `libqwen38mk.so` / `qwen38mk.dll` (and the keep-warm thread); `qwen38_mk_c.h`: its public

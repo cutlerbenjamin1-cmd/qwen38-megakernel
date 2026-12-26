@@ -598,6 +598,10 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
 - `qwen38_mk.h` - the `MKEngine` API
 - `qwen38_mk.cu` - the device code (the megakernel, its phases and the other kernels) and, at its end, the launchers
   and symbol copies the host side calls through `mk_launch.h`
+- `qwen38_slots.cu` - the same source compiled as a second device module with one kernel, the megakernel of batched
+  launches (two and more parallel slots); `qwen38_mk.cu`'s serves every launch of one sequence. ptxas's time and memory
+  grow faster than the size of one kernel's call tree, so two kernels compile sooner than one with both. The module loads
+  when slots open, and `mkl::` keeps its constants equal to the first one's from then on
 - `mk_shared.cuh` - the structs, constants and build settings both sides use; the engine refuses a device object built
   with other settings, or for other GPU architectures, than its host files
 - `engine_impl.h` - `MKEngine::Impl`, the engine's host-side state and methods, defined in `engine.cu` (launches,

@@ -65,6 +65,7 @@ static cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned) 
 static const char * cudaGetErrorString(cudaError_t) { return "unknown"; }
 static cudaError_t cudaMemset(void * p, int v, size_t n) { return memset(p, v, n), cudaSuccess; }
 #define CK(x) do { if ((x) != 0) throw MKCudaError("a failed call"); } while (0)
+@ERRS@
 struct Exit { int code; };
 [[noreturn]] static void mkt_exit(int code) { throw Exit{code}; }
 static void check_ids(const std::vector<int> &, size_t) {}
@@ -362,6 +363,7 @@ def _tu():
         "@FEED@": _cut("engine.cu", "namespace mkfeed {"),
         "@DEAD@": _cut("lanes.cu", "void MKEngine::Impl::lane_dead("),
         "@FAILED@": _cut("engine.cu", "void MKEngine::Impl::launch_failed() {"),
+        "@ERRS@": _line("mk_shared.cuh", r"^enum \{ ERR_LOGIT = .*$"),
         # (noexcept in the engine: the stand-in for the process's end is an exception)
         "@STICKY@": "#define _exit mkt_exit\n" + _cut("lanes.cu", "void MKEngine::Impl::sticky_check() ").replace(" noexcept {", " {", 1),
         "@GUARD@": _macro("lanes.cu", "#define MK_LANE_OUT()"),
@@ -473,6 +475,12 @@ class StepErrors(unittest.TestCase):
         self.assertEqual(left.value, 0)
         self.assertEqual(self.L.mkt_failed(0, 1, ctypes.byref(left)), 0)  # (the MTP's flag alone: a warning)
         self.assertEqual(left.value, 2 * 16 * (12 + 5))
+
+    def test_a_launch_that_reached_the_other_kernel_is_named(self):
+        left = ctypes.c_int()
+        self.assertEqual(self.L.mkt_failed(2, 0, ctypes.byref(left)), CUDA)
+        self.assertIn(b"the kernel of the other kind", self.L.mkt_msg())
+        self.assertEqual(left.value, 2 * 16 * (12 + 5))  # (it ran nothing: nothing to clear)
 
     def test_the_scales_start_at_zero(self):
         # (MK_POISON fills every buffer with NaNs but those whose zeros are their initial value)

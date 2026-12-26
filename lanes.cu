@@ -193,6 +193,7 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
         if (l.dv_pin) mk_host_free(l.dv_pin);
     }
     lanes.clear();
+    mkl::slots_unload();
     shares_free();
     for (size_t i = na; i < allocs.size(); i++) use_pool ? cudaFreeAsync(allocs[i], 0) : cudaFree(allocs[i]);
     allocs.resize(na);
@@ -512,6 +513,8 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     }
 #endif
     wait_all("the work before the slots open", wd_long());
+    CK(mkl::slots_load(stack_res)); // (its code and stack are taken before the free memory is counted)
+    if (n > 1 && hb.mtp_win > 0) fprintf(stderr, "[mk] parallel slots draft over the whole MTP cache: MK_MTP_WIN is for the engine's own sequence\n");
     // lm_head<16, true>'s logit lines: the passes of more than MAXT rows (two slots' too: the policy can change later)
     const bool scr = par_wide && !hb.lmscr && n >= 2;
     // without such passes, with the output layer's sketch: room for a batched pass's bounds (skb_open)
@@ -599,6 +602,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         l.ctx = lctx;
         l.hb = hb;
         Bufs & b = l.hb;
+        if (n > 1) b.mtp_win = 0; // (a window starts at its pass's first row, and the slots' rows share a pass)
         b.ctx = kv_rows(lctx);
         b.kvn = kv_ringed ? kv_main_rows(b.ctx, hb.kvwin) : b.ctx;
         // the KV cache in the engine's layout (the constructor's): per slot and side its MK_KV bits (kvb, kvr / kvrv rotation
@@ -767,7 +771,8 @@ void MKEngine::Impl::set_view_hi() {
 void MKEngine::Impl::set_view_once(int view, const Bufs & v) {
     if (cbs_ok[view] && memcmp(&cbs_last[view], &v, sizeof(Bufs)) == 0) return; // (cBs[view] holds these bytes)
     cbs_ok[view] = false;
-    CK(mkl::set_cBs_async(&v, sizeof(Bufs), view * sizeof(Bufs), cudaMemcpyHostToDevice, 0));
+    CK(view == view_hi() ? mkl::set_cBs_async(&v, sizeof(Bufs), view * sizeof(Bufs), cudaMemcpyHostToDevice, 0)
+                         : mkl::set_slot_view_async(&v, sizeof(Bufs), view * sizeof(Bufs), 0));
     memcpy(&cbs_last[view], &v, sizeof(Bufs));
     cbs_ok[view] = true;
 }
@@ -918,8 +923,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         return out;
     }
     L.T = rows <= 5 ? rows : rows <= MAXT ? MAXT : RMAX;
-    // (MK_MTP_WIN: the window start follows the pass's first row; an MK_KV_EMU build has no batched MTP pass, mtp_batch)
-    L.mtpb = hb.mtp_win <= 0 && !MK_KV_EMU;
+    L.mtpb = !MK_KV_EMU; // (such a build has no batched MTP pass, mtp_batch)
     // (without mtpb the lanes' MTP passes run one after the other through the solo draft head, which reads cW's list: its
     // first dv_base rows, the base list every slot's list starts with; the next solo launch's dv_point restores it)
     if (!L.mtpb && !dv_in.empty() && hw.head_d.N != dv_base) {
@@ -954,7 +958,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         bar_live = true;
     }
     if (profiling) CK(cudaMemsetAsync(hb.prof, 0, (4096 + 1024 * 128) * 8));
-    CK(cudaLaunchCooperativeKernel(mkl::k_mk_cycle, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
+    CK(cudaLaunchCooperativeKernel(mkl::k_mk_slots, dim3(nsm), dim3(NT), args, SM_TOTAL, 0));
     cand_rows = 0;
     if (std::any_of(L.ln, L.ln + L.nl, [](const Launch::Lane & q) { return q.temp > 0.f; })) cand_fetch(rows);
     wd_T = L.T;

@@ -313,8 +313,8 @@ leg_tinv() {
 }
 
 # parallel slots over the C API (bench/slots_bench.py): batched == solo and prefix reuse (the repeat must reuse) at 4 and
-# 2 slots; at 4 slots as `--agents` runs them (MK_EXACT=1, MK_PF_CAP=1024) on the 3.8k-5.7k-token prompts with an MTP
-# window of 1024 positions, which they pass; a slot's 5.7k-token prompt prefilled in 256-token chunks between the others'
+# 2 slots; at 4 slots as `--agents` runs them (MK_EXACT=1, MK_PF_CAP=1024) on the 3.8k-5.7k-token prompts, with
+# MK_MTP_WIN set, whose window slots do without; a slot's 5.7k-token prompt prefilled in 256-token chunks between the others'
 # steps (MK_EXACT=1; the served MK_PF_MIX chunk), on q8_0 and on preset F; 2 slots on preset F with its 2048-position
 # window, as `--agents 2` serves it, on the long prompts (past the window: low-bit rows; the engine must report the
 # window); sampled 4 / 2-slot outputs (reference checks)

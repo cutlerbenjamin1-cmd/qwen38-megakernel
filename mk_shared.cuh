@@ -99,6 +99,11 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_DEV_BITS
 #define MK_DEV_BITS 0
 #endif
+// MK_SLOTS_TU=1 (qwen38_slots.cu alone): this device module has the decode kernel of batched launches (parallel slots).
+// qwen38_mk.cu's has the one for launches of one sequence, and every other kernel
+#ifndef MK_SLOTS_TU
+#define MK_SLOTS_TU 0
+#endif
 // Not compile-time switches (the served behaviour is built in): a -D for one of these names stops the build.
 #if defined(MK_WV)
 #error "MK_WV is built in (its served value): drop -DMK_WV"
@@ -346,6 +351,7 @@ constexpr bool mk_dev_types(int role, int t) {
                                : role != DEV_DP && t == T_Q4K;
 }
 enum { MODE_PREFILL = 0, MODE_DECODE = 1, MODE_BENCH = 2 };
+enum { ERR_LOGIT = 1, ERR_KERNEL = 2 }; // Bufs::err[0]
 
 struct Mat {
     const uint8_t * w;
@@ -506,8 +512,8 @@ struct Bufs {
     int * da_ls;            // [MA_PICK] the tiles its later passes read, ascending (mtp_pick)
     float * wvpart;  // wv split-K partial sums [WV_S][RMAX][D] (resid_wv)
     unsigned * wvcnt; // [2][D / 32] arrivals per 32-row group (out, ffn_down); the last arrival resets it to 0
-    int * err; // mapped host words, set only on failure: [0] no finite main logit (tested on the best one) / invalid token,
-               // [1] MTP catch-up out of range
+    int * err; // mapped host words, set only on failure: [0] ERR_LOGIT, no finite main logit (tested on the best one) / invalid
+               // token; ERR_KERNEL, a launch that the other decode kernel serves; [1] MTP catch-up out of range
     Ctl * ctl_eg; // mapped host copy of ctl, written by block 0 at the end of every launch (mk_egress)
 };
 
@@ -557,7 +563,7 @@ struct Launch {
     // with its rows r0 .. r0 + T - 1 of the pass (Launch::T = the pass's rows, at least their sum), the drafts its MTP
     // passes produce for the next launch, and its sampling
     int nl;
-    int mtpb; // batched launch: the lanes' MTP passes shared (mtp_batch; 0: one lane after the other, mtp_tail)
+    int mtpb; // batched launch: the lanes' MTP passes shared (mtp_batch; 0 in an MK_KV_EMU build: one lane after the other, mtp_tail)
     struct Lane {
         int lane, T, r0, nd, top_k, spec_smp;
         float temp, top_p, min_p;
@@ -714,7 +720,7 @@ struct Out {
 } // namespace pf
 
 // What the two sides exchange as bytes or must agree on (struct sizes, build settings, GPU architectures): the host
-// refuses a device object built with other settings (mkl::abi_sig) instead of reading garbage.
+// refuses device objects built with other settings (mkl::abi_sig) instead of reading garbage.
 constexpr unsigned long long mk_abi_sig() {
     const unsigned long long v[] = {sizeof(ModelW), sizeof(Bufs), sizeof(PBufs), sizeof(Launch), sizeof(Ctl), sizeof(pf::WMat),
                                     sizeof(pf::Out), NVIEW, MAXT, MAXD, RMAX, NSEQ, MK_SPEC_LOG, MK_TEST_NAN, MK_TEST_SLOTS_FAIL, MK_KV_EMU,
