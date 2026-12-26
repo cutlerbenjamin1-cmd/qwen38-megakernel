@@ -312,10 +312,12 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     for (int k = 2; k <= n; k++) scr |= par_wide && !hb.lmscr && k * lanes_tcap(k) > MAXT;
     // the batched draft heads read the Q4_K copy of their rows, which the load leaves out when the solo head has its sketch
     const bool dq4 = draft_q4 && !dq4_rows && !dv_in.empty() && n >= 2;
-    // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows when the engine's table does not serve them
+    // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows and the draft head's record when the
+    // engine's own do not serve them
     auto slots_need = [&](int c) {
         const size_t rope = rope_win.on || kv_rows(c) > hb.ctx ? (size_t) kv_rows(c) * 32 * sizeof(float2) + 16 : 0;
-        return (size_t) n * lane_bytes(c) + rope + (scr ? lmscr_n() * sizeof(float) + 16 : 0) +
+        const size_t rec = kv_rows(c) > hb.ctx ? da_rec_n(kv_rows(c)) * sizeof(float) + 16 : 0;
+        return (size_t) n * lane_bytes(c) + rope + rec + (scr ? lmscr_n() * sizeof(float) + 16 : 0) +
                (dq4 ? (size_t) DQ4_RB * dv_base + 16 : 0);
     };
     if (head_auto && sk_mem) { // (the slots come first: the main head keeps its table only where the largest of them fit beside it)
@@ -384,6 +386,9 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         rope = dalloc<float2>(rt.size(), false);
         CK(cudaMemcpy(rope, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
     }
+    // the draft head's record over a slot's positions, one for all slots: only a launch of one sequence records (mtp_one_row), and
+    // that launch is the one that reads it
+    float * const rec = kv_rows(lctx) > hb.ctx ? dalloc<float>(da_rec_n(kv_rows(lctx))) : hb.da_rec;
     const int nck = std::max(1, std::min(64, mkenv::env_int("MK_SLOT_CK", 2))); // (1-64, as MK_CK_SLOTS)
     lanes.resize(n);
     for (int k = 0; k < n; k++) {
@@ -460,6 +465,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         b.pcnt = nullptr;
         b.logits = nullptr;
         b.rope = rope;
+        b.da_rec = rec;
         {
             Ctl * ce = nullptr;
             CK(mk_host_alloc(reinterpret_cast<void **>(&ce), sizeof(Ctl), cudaHostAllocMapped));
@@ -488,6 +494,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         }
 #endif
     }
+    set_tune(pol); // (the draft head's list: its score table may end before a slot's context)
     undo.done = true;
     int ck_rings = 0;
     for (const CkSlot & c : lanes[0].ck) ck_rings += c.ring != nullptr;

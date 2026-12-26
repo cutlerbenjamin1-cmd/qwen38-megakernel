@@ -44,6 +44,9 @@ enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost, cudaMe
 #define CK(x) (void) (x)
 #define MK_PF_INFCHK 0
 #define MK_KV_EMU 0
+// (attn launches pk_attn9r for a slot in the row format and, in a build with the older kernels, pk_attn9 for any other: half the
+// slots each here. A build without them refuses to load a slot in another format)
+#define KV_OLD 1
 @CONST@
 constexpr int NLA = NL + 1, N_ATT_SLOTS = 17, ATT_BUCKET = 640, NVH = 48, H_RING = 16, CONV_RING = 16, MAXD = 8, MODE_PREFILL = 0, T_Q4K = 12, T_Q6K = 14, T_Q8_0 = 8;
 namespace pf { enum { OUT_STORE = 0, OUT_ADD = 1 }; }

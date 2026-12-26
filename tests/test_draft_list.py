@@ -39,6 +39,7 @@ TU = "#include <cstring>\n" + EXPORT + r"""
 #include <climits>
 #include <cstddef>
 #include <stdexcept>
+#include <vector>
 using std::max;
 using std::min;
 #define __device__
@@ -57,6 +58,9 @@ struct MKEngine { struct Impl {
     struct Policy { int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX, mtp1 = 0, dlist = 0, dlfrom = 12288; };
     ModelW hw{};
     Bufs hb{1, 0, 0, 0};
+    struct Lane { Bufs hb; };
+    std::vector<Lane> lanes; // (the parallel slots)
+@REC@
     int sk_on(const Policy &) const { return 0; } // (the sketches: none here)
     int sk_main_on(const Policy &) const { return 0; }
     void sk_report() {}
@@ -70,6 +74,12 @@ EXPORT void mkt_set(int kvq8, int att_i8, int win, int ctx, int mtp1, int dlist,
     p.mtp1 = mtp1, p.dlist = dlist, p.dlfrom = dlfrom;
     I.set_tune(p);
     out[0] = cW.mtp1, out[1] = cW.dl_n, out[2] = cW.dl_from, out[3] = ups;
+}
+EXPORT void mkt_slots(int n, int ctx) { I.lanes.assign(n, {Bufs{1, 0, 0, ctx}}); }
+// Bufs::da_rec's floats for a context of `rows` rows, and those that a recording pass at position P writes
+EXPORT long long mkt_rec(int rows, int P, long long * writes) {
+    *writes = (long long) ma_tiles(0, 0, P + 1) * NH;
+    return (long long) MKEngine::Impl::da_rec_n(rows);
 }
 // a launch whose last catch-up row is at position P: the list's end (0: no list), and over its draft steps the most tiles read,
 // the most chunks per kv head and the most tiles of a chunk
@@ -101,7 +111,8 @@ class DraftList(unittest.TestCase):
                         cut(mk, "__device__ __forceinline__ bool mtp_one_row()"), cut(mk, "__device__ __forceinline__ int mtp_list_t0()"),
                         cut(read("engine.cu"), "void MKEngine::Impl::set_tune(")])
         src = Path(cls.tmp.name, "dl.cpp")
-        src.write_text(TU.replace("@CONST@", "\n".join(const(n) for n in ("ATP", "ATT_NCH", "ATT_BUCKET", "MA_NEW")))
+        src.write_text(TU.replace("@CONST@", "\n".join(const(n) for n in ("ATP", "ATT_NCH", "ATT_BUCKET", "MA_NEW", "NH")))
+                       .replace("@REC@", re.search(r"^    static size_t da_rec_n\(int rows\) .*$", read("engine_impl.h"), re.M).group(0))
                        .replace("@CUT@", text), encoding="utf-8")
         lib = Path(cls.tmp.name, "dl" + (".dll" if os.name == "nt" else ".so"))
         r = subprocess.run(cmd(src.name, lib.name), cwd=cls.tmp.name, capture_output=True, text=True)
@@ -132,6 +143,29 @@ class DraftList(unittest.TestCase):
         self.assertEqual(self.set(ctx=16384 * 32 + 1)[:2], (1, 0))  # (the score table's end)
         n = self.set()[3]
         self.assertEqual(self.set()[3], n)  # (nothing changed: no upload)
+
+    def test_slots_longer_than_the_score_table_switch_the_list_off(self):
+        """a slot alone in a launch drafts by the list, over its own context"""
+        for ctx, n in ((20000, 266), (16384 * 32, 266), (16384 * 32 + 64, 0)):
+            self.L.mkt_slots(2, ctx)
+            self.assertEqual(self.set(ctx=1088)[1], n, ctx)
+        self.L.mkt_slots(0, 0)
+        self.assertEqual(self.set(ctx=1088)[1], 266)
+
+    def test_the_record_holds_every_tile_of_its_context(self):
+        self.L.mkt_rec.restype = ctypes.c_longlong
+        w = ctypes.c_longlong()
+        for rows in (1088, 12288, 20032, 232064, 1 << 20):
+            for P in (0, 31, 32, rows - 33, rows - 1):
+                have = self.L.mkt_rec(rows, P, ctypes.byref(w))
+                self.assertGreaterEqual(w.value, 24)
+                self.assertLessEqual(w.value, have, (rows, P))
+        s = read("lanes.cu")
+        s = s[s.index("int MKEngine::Impl::slots_open("):]
+        # (the slots' own when they are longer than the engine's context: allocated, counted before, handed to each)
+        self.assertIn("kv_rows(c) > hb.ctx ? da_rec_n(kv_rows(c)) * sizeof(float) + 16 : 0", s[:s.index("auto slots_need") + 700])
+        self.assertIn("float * const rec = kv_rows(lctx) > hb.ctx ? dalloc<float>(da_rec_n(kv_rows(lctx))) : hb.da_rec;", s)
+        self.assertLess(s.index("l.hb = hb;"), s.index("b.da_rec = rec;"))
 
     def test_no_list_below_its_context_for_one_draft_or_in_a_slot(self):
         self.set(dlfrom=12000)

@@ -574,10 +574,10 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
         L.freq = pen_freq;
         pcnt_dirty = true;
     }
-#if MK_MAXD > 8
-    if (mode == MODE_DECODE && T > MAXT) set_view_hi();
-#endif
     rope_cover(std::min(hctl.n, hctl.mtp_valid), hctl.n + 2 * MAXD); // (the MTP's catch-up rows .. its draft rows)
+#if MK_MAXD > 8
+    if (mode == MODE_DECODE && T > MAXT) set_view_hi(); // (behind rope_cover: the view has a copy of hb.rope)
+#endif
     dv_point(); // (the draft head drafts from the live sequence's vocabulary: a host compare unless parallel slots switch it)
     if (!alt.empty()) {
         alt_i = -1;
@@ -1264,7 +1264,9 @@ void MKEngine::Impl::set_tune(const Policy & p) {
     // mtp_attn reads the quantized cache with fp16 queries, whole or by its list; the score table holds MA_TILES tiles, and a
     // list needs its tiles in front of the newest MA_NEW positions
     const int mtp1 = p.mtp1 && hb.kvq8 && !hb.att_i8 && hb.mtp_win <= 0 && !MK_KV_EMU;
-    const int dl_n = mtp1 && hb.ctx <= MA_TILES * ATP ? p.dlist : 0, dl_from = std::max(p.dlfrom, dl_n ? dl_n * ATP + MA_NEW : 0);
+    int rows = hb.ctx; // (a slot alone in a launch drafts by the list too)
+    for (const Lane & l : lanes) rows = std::max(rows, l.hb.ctx);
+    const int dl_n = mtp1 && rows <= MA_TILES * ATP ? p.dlist : 0, dl_from = std::max(p.dlfrom, dl_n ? dl_n * ATP + MA_NEW : 0);
     if (const int sd = sk_on(p); sd != hw.sk_draft) {
         hw.sk_draft = sd;
         CK(mkl::set_cW(&hw.sk_draft, sizeof(int), offsetof(ModelW, sk_draft)));
