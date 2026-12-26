@@ -33,7 +33,7 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "slots_reserve_q8", "slots_reserve_F", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
-         "slots_deep", "slots_sketch", "slots_share_q8", "slots_share_D", "slots_share_F",
+         "slots_deep", "slots_sketch", "slots_stale", "slots_share_q8", "slots_share_D", "slots_share_F",
          "slots_edges_q8", "slots_edges_F", "slots_rows", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list", "block_rule",
          "rows_q8", "rows_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
@@ -1297,6 +1297,62 @@ def case_slots_sketch(L):
                 + (m[0] if m else f"no counts in {log[-200:]!r}"))
     L.mk_free(h)
     os.close(keep)
+    return ok
+
+
+def case_slots_stale(L):
+    """A batched pass of 2 to 5 rows runs as 8, so the output layer's pass over every row (policy msk=2) also computes rows that no slot owns,
+    from what is left there: NaNs that no launch wrote over (MK_POISON), and those of a launch without a finite logit (a
+    -DMK_TEST_NAN=1 build). Both leave the replies of a fresh engine"""
+    os.environ["MK_HEAD_SK"] = "1"
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+
+    def engine(drafts, **env):
+        os.environ.update(env)
+        h = L.mk_new2(MODEL.encode(), 2048, drafts, DV.encode(), 1, 0)
+        for k in env:
+            del os.environ[k]
+        return h if h and L.mk_slots_open2(h, 2, 2048, 0) > 0 else None
+
+    def replies(h, policy):
+        """60 steps of a greedy and a sampled slot, or the error"""
+        assert L.mk_set_policy(h, policy) == 0, err(L)
+        toks, n = ids(L, h)
+        for s, t in enumerate((0.0, 0.8)):
+            assert L.mk_slot_begin2(h, s, toks, n, t, 0.95, 20, 0.0, 7, 0, 0) >= 0 and L.mk_slot_prefill(h, s, 1 << 30) == 0, err(L)
+        sa, out, cnt, got = (ctypes.c_int * 2)(0, 1), (ctypes.c_int * 32)(), (ctypes.c_int * 2)(), []
+        for k in range(60):
+            if L.mk_slots_step(h, sa, 2, out, 16, cnt) != 0:
+                return f"step {k}: {err(L)}"
+            got.append([tuple(out[16 * i:16 * i + cnt[i]]) for i in range(2)])
+        return got
+
+    ok, got = True, []
+    for env in ({}, {"MK_POISON": "1"}):
+        h = engine(1, **env)
+        if not check(bool(h), f"two slots, one draft each {env}", L):
+            return False
+        got.append(replies(h, b"msk=2"))
+        L.mk_free(h)
+    ok &= check(isinstance(got[0], list), f"60 steps, every row beside the full pass{'' if isinstance(got[0], list) else ': ' + got[0]}")
+    ok &= check(got[0] == got[1], f"the same with NaNs in what nothing wrote{': ' + got[1] if isinstance(got[1], str) else ''}")
+    got = []
+    for env in ({}, {"MK_TEST_NAN_AT": "4"}):
+        h = engine(7, **env)
+        if not check(bool(h), f"two slots, seven drafts {env}", L):
+            return False
+        if env:
+            assert L.mk_set_policy(h, b"depth=1,drop=0,stop=0,droplast=0,g7=0") == 0, err(L)  # (every draft is verified: 8 rows)
+            toks, n = ids(L, h)
+            assert begin(L, h, 0, toks, n), err(L)
+            if slot_steps(L, h, [0], 12):
+                note("no launch failed: not a -DMK_TEST_NAN=1 build, the second part is not tried")
+                L.mk_free(h)
+                return ok
+            ok &= check("no finite logit" in err(L), f"a launch fails ({err(L)[:60]})")
+        got.append(replies(h, b"msk=2,depth=2,dmin=1"))  # (few drafts behind a reject: launches of 2 to 5 rows)
+        L.mk_free(h)
+    ok &= check(isinstance(got[0], list) and got[0] == got[1], f"then both slots reply as in a fresh engine{': ' + got[1] if isinstance(got[1], str) else ''}")
     return ok
 
 
