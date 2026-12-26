@@ -14,6 +14,7 @@ import ctypes
 import json
 import math
 import os
+import signal
 import struct
 import sys
 
@@ -174,9 +175,10 @@ def check(prev, cur, seed, smp):
 
 
 def play(L, h, tap, seed, smp, tokens):
-    """decodes a reply behind the prefill the caller has done, every cycle checked: (its cycles as (made by, verified in) pairs of
+    """decodes a reply (to its end token at the latest) behind the prefill the caller has done, every cycle checked: (its cycles as (made by, verified in) pairs of
     Tap.read, what differs [(position, text)], cycles too close to call)"""
     out = (ctypes.c_int * (MAXD + 1))()
+    L.mk_is_eog.argtypes = [ctypes.c_void_p, ctypes.c_int]
     prev, got, cycles, wrong, close = tap.read(), 1, [], [], 0
     while got < tokens:
         n = L.mk_step(h, out, len(out))
@@ -191,6 +193,8 @@ def play(L, h, tap, seed, smp, tokens):
             close += 1
         cycles.append((prev, cur))
         got, prev = got + n, cur
+        if any(L.mk_is_eog(h, t) for t in out[:n]):
+            break
     return cycles, wrong, close
 
 
@@ -225,7 +229,7 @@ def main():
     smp = sampler(a.temp, a.top_k, a.top_p, a.min_p)
     ids = [int(x) for x in open(a.ids).read().split()] if a.ids else None
     ctx = a.ctx or ((len(ids) if ids else 64) + a.tokens + 1024 + 1023) // 1024 * 1024
-    eng = mk_engine.Engine(a.lib, a.model, ctx, a.drafts, a.draft_vocab, -1)
+    eng = mk_engine.Engine(a.lib, a.model, ctx, a.drafts, a.draft_vocab, 1)  # (q8_0, unless MK_KV says otherwise)
     L, h = eng.L, eng.h
     if ids is None:
         ids = list(eng.tokenize("Write a short story about a lighthouse keeper who finds a message in a bottle.\n\n"))
@@ -247,8 +251,18 @@ def main():
             at = 0
         rest = (ctypes.c_int * (len(ids) - at))(*ids[at:])
         ok(L.mk_prefill_ck(h, rest, len(rest), (len(ids) - 1) // 16 * 16))
-    bad = runs = 0
     saved = []
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:  # (a run that is stopped keeps the replies it has finished)
+        return 1 if replies(a, L, h, tap, smp, prompt, ok, saved) else 0
+    finally:
+        if a.save:
+            save(a.save, saved, len(ids))
+
+
+def replies(a, L, h, tap, smp, prompt, ok, saved):
+    """the runs --policy, --seeds and --tokens ask for, their cycles into saved: how many cycles differ"""
+    bad = runs = 0
     for pol in a.policy or ["blk=0", "blk=1"]:
         ok(L.mk_set_policy(h, pol.encode()))
         cyc = tok = made = near = differ = 0
@@ -268,9 +282,7 @@ def main():
         bad += differ
         print(f"{'FAIL' if differ else 'PASS'} policy {pol!r}: {cyc} cycles, {differ} differ, {near} too close to call; "
               f"{tok / max(cyc, 1):.3f} tokens and {made / max(cyc, 1):.2f} drafts per cycle", flush=True)
-    if a.save:
-        save(a.save, saved, len(ids))
-    return 1 if bad else 0
+    return bad
 
 
 def save(path, cycles, prompt):
