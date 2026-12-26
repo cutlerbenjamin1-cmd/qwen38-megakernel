@@ -124,6 +124,18 @@ before a launch at n only when m + i <= n + 1, that is when its drafts, from n +
 off with n + 2). One opt-in `MK_POLICY` setting needs a restriction: `chain=2` with sampled drafts runs without drop
 gates (dropping a draft on its own probability selects which drafts get verified: biased).
 
+The policy key `blk=1` verifies a cycle's sampled drafts together instead of one by one (block verification,
+[arXiv 2403.10444](https://arxiv.org/abs/2403.10444)): draft i has the weight w_i = min(1, w_(i-1) p / q'), and the last
+draft whose number lies below its threshold ends the accepted block, so a draft that p / q' alone would have rejected
+stays when the ones around it have weight to spare. The output keeps its distribution, and no rule that sees one chain
+accepts more of it. It reads numbers and drafts behind the point where it stops, and those positions are drafted and
+verified again, so its numbers and its drafts' carry the cycle's start position besides the seed and their own. With
+that, everything a later cycle takes from an earlier one is independent of its numbers: the draft vocabulary's new
+words, the gates, and with `reuse=1` the main model's own distributions behind a rejected draft, which are mixed into
+the next drafts where their text comes back to the same word. `tests/test_spec_block.py` runs the kernel's code in a small
+model whose law is known (exact; far off without the start position), `scripts/spec_cycles.py` compares every cycle of
+real replies with a second copy of both rules.
+
 **unsloth UD-Q4_K_XL** (`Qwen3.8-27B-UD-Q4_K_XL.gguf`, 17.6 GB: Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_XS per tensor plus a
 few Q3_K, IQ3_S and IQ4_NL) puts its extra bits where the decode spends its time: its FFN gate / up average 5.1 bits
 per weight against Q4_K's 4.5, so a cycle reads more weight bytes than with the plain Q4_K_M. Its MTP block (Q6_K in

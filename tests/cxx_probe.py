@@ -38,8 +38,9 @@ def compiler(d):
         def cmd(src, out, shared=True, cxx=cxx, exe=exe):
             if cxx == "cl":
                 return [exe, "/nologo", "/O1", "/EHsc", "/std:c++17"] + (["/LD"] if shared else []) + [str(src), "/Fe" + str(out)]
-            # (MinGW: its runtime linked in, so that the library loads without it on PATH)
-            link = (["-shared"] + (["-static"] if os.name == "nt" else ["-fPIC"])) if shared else []
+            # (MinGW: its runtime linked in, so that the output runs without it on PATH and a harness's operator new is the
+            # one std::string calls)
+            link = (["-static"] if os.name == "nt" else ["-fPIC"] if shared else []) + (["-shared"] if shared else [])
             return [exe, "-O1", "-std=c++17", "-pthread"] + link + [str(src), "-o", str(out)]
 
         src, lib = Path(d, f"probe_{cxx}.cpp"), Path(d, f"probe_{cxx}" + (".dll" if os.name == "nt" else ".so"))

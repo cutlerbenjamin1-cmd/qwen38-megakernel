@@ -381,8 +381,6 @@ Profile Inspector, for every CUDA program started afterwards. Under WSL2 the clo
 |---|---|---|---|
 | short prompt, q8_0, 4 drafts | 23.10 ms per cycle | 22.59 | -2.2% |
 | the same, 7 drafts | 25.22 ms | 24.68 | -2.1% |
-| 97k context, preset F, 4 drafts | 32.99 ms | 32.85 | -0.4% |
-| the same, 7 drafts | 37.58 ms | 36.98 | -1.6% |
 
 - **How:** two runs per cell, in the order full, lower, lower, full clock.
 - **Output:** `scripts/exactness.py` passed 91 of 91 checks in 65 minutes at 10,101 MHz, with the greedy results of a run

@@ -49,7 +49,8 @@ EXPORT int mkt_sample(int top_k, float temp, unsigned long long seed, int n, con
     cB.ctl = &c, cB.err[0] = 0;
     Launch P;
     P.mode = MODE_DECODE, P.top_k = top_k, P.temp = temp, P.seed = seed;
-    sample_targets(P, T, T, tg, reinterpret_cast<const float2 *>(cand), reinterpret_cast<const float2 *>(dq));
+    float p[TOPK_MAX];
+    sample_targets(P, T, T, tg, reinterpret_cast<const float2 *>(cand), reinterpret_cast<const float2 *>(dq), p);
     return cB.err[0];
 }
 // the first seed from `from` on whose acceptance uniform at counter ctr fails u q < 1 (in the device's float arithmetic)
