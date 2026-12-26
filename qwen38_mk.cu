@@ -5421,7 +5421,10 @@ __device__ __forceinline__ float urand(unsigned long long seed, unsigned long lo
 }
 // Keys: a row's acceptance / residual uniforms by its position, a draft's by its absolute position. The per-token rule
 // uses each once (a position is decided once), and a draft drawn again at a position (after a rejection before it) is
-// independent of everything that decided its prefix: exact as is.
+// independent of everything that decided its prefix: exact as is. The block rule (sample_block) reads numbers and drafts
+// past the row where it stops, and the next launch verifies those positions again: a number used twice would be known from
+// the first use, a bias (tests/spec_rng_sim.py). So its numbers and its drafts' carry the launch's start position too.
+__device__ __forceinline__ unsigned long long launch_salt(int n) { return ((unsigned long long) n + 1) * 0xD6E8FEB86659FD93ull; }
 
 // sampling distribution over one row's candidates (descending), llama.cpp order: top_k, top_p, min_p,
 // temperature; returns the number kept, p[0..K) normalised. 0 when the best logit is not finite (an unfilled list: no
@@ -5530,10 +5533,11 @@ __device__ __noinline__ int draft_sample_ol(int top_k, float temp, float top_p, 
 // row, the last prompt row) are drawn from p_i.  tg then drives the greedy acceptance logic of
 // main_control unchanged.  cand: the rows' candidates (cB.cand, here the shared-memory copy lm_head leaves at
 // SM_CAND), dq: the drafts' proposals (cB.dq, staged at SM_DQ): single-thread code, so every load is latency.
-__device__ __forceinline__ void sample_targets(const Launch & P, int T, int tl, int * tg, const float2 * cand, const float2 * dq) {
+// p: the caller's scratch (local memory), one for both rules.
+__device__ __forceinline__ void sample_targets(const Launch & P, int T, int tl, int * tg, const float2 * cand, const float2 * dq,
+                                               float (&p)[TOPK_MAX]) {
     const Ctl * c = cB.ctl;
     const unsigned long long n = (unsigned long long) c->n;
-    float p[TOPK_MAX];
     for (int i = 0; i < tl; i++) {
         const float2 * cd = cand + i * TOPK_MAX;
         const int K = cand_probs(cd, P, p);
@@ -5588,19 +5592,102 @@ __device__ __forceinline__ void sample_targets(const Launch & P, int T, int tl, 
     }
 }
 
-// sample_targets out of line, the launch's sampling fields as values: its p / r arrays (dynamically indexed, 256 B of
-// local memory) get a frame of their own beside the main pass's call chain, and a caller's Launch copy (a lane's) none
-__device__ __noinline__ void sample_targets_ol(int mode, int top_k, float temp, float top_p, float min_p,
+// Block verification (Sun et al., arXiv 2403.10444, Algorithm 2) of the g = T - 1 sampled drafts: the output has the same
+// distribution as with the per-token rule, and no rule that sees one chain accepts more drafts on average. It judges the
+// drafts together: a later one can save an earlier one that the per-token rule would reject. Row i verifies draft
+// d_i = tok[i + 1], target p_i, proposal q_i. Weights w_0 = 1, w_(i+1) = min(1, w_i p_i(d_i) / q_i(d_i)); row i ends the
+// block when its number is below h_i = r_i / (r_i + 1 - w_i), r_i = sum over x of max(0, w_i p_i(x) - q_i(x)), h_g = w_g; the
+// last such row counts (tau; none: 0). Rows before tau keep their drafts, row tau draws from max(0, w p - q), or from p_g
+// when tau = g.
+// A weight of 1 ends the block at its row without a number, a weight of 0 ends the search: no later row can win. Every
+// row read has to have a distribution (cand_probs), as in sample_targets.
+// What later launches read of this one (the words of rejected rows, the gates) may depend on any of its numbers: theirs are
+// new. How far a chain is drafted may depend on the drafts already in it, not on these numbers.
+__device__ __forceinline__ void sample_block(const Launch & P, int T, int tl, int * tg, const float2 * cand, const float2 * dq,
+                                             float (&p)[TOPK_MAX]) {
+    const Ctl * c = cB.ctl;
+    const unsigned long long n = (unsigned long long) c->n;
+    const unsigned long long es = P.seed ^ launch_salt(c->n);
+    const int g = T - 1;
+    const auto fail = [&](int i) {
+        cB.err[0] = 1;
+        for (int j = i; j < tl; j++) tg[j] = 0;
+    };
+    float w = 1.f, wt = 1.f; // w_i; w_tau
+    int tau = 0, K = 0, at = -1; // (p holds row at's K probabilities)
+    for (int i = 0; i < g && w > 0.f; i++) {
+        const float2 * cd = cand + i * TOPK_MAX;
+        const float2 * q = dq + i * TOPK_MAX;
+        K = cand_probs(cd, P, p);
+        if (K == 0) return fail(0);
+        at = i;
+        bool end = w >= 1.f;
+        if (!end) {
+            float r = 0.f; // (q_i's words outside p_i's list add nothing: max(0, 0 - q))
+            for (int j = 0; j < K; j++) r += fmaxf(0.f, w * p[j] - dq_prob(q, __float_as_int(cd[j].y)));
+            end = urand(es, 2 * (n + i - 1)) * (r + 1.f - w) < r;
+        }
+        if (end) {
+            tau = i;
+            wt = w;
+        }
+        const int d = c->tok[i + 1];
+        float pd = 0.f;
+        for (int j = 0; j < K; j++)
+            if (__float_as_int(cd[j].y) == d) pd += p[j];
+        const float qd = dq_prob(q, d);
+        w = qd > 0.f ? fminf(w * pd / qd, 1.f) : 0.f;
+    }
+    if (w > 0.f && urand(es, 2 * (n + g - 1)) < w) tau = g;
+    for (int i = 0; i < tau; i++) tg[i] = c->tok[i + 1];
+    const float2 * cd = cand + tau * TOPK_MAX;
+    if (at != tau) K = cand_probs(cd, P, p);
+    if (K == 0) return fail(tau);
+    float rs = 0.f;
+    const float2 * q = dq + tau * TOPK_MAX;
+    if (tau < g)
+        for (int j = 0; j < K; j++) rs += fmaxf(0.f, wt * p[j] - dq_prob(q, __float_as_int(cd[j].y)));
+    const float u = urand(P.seed, 2 * (n + tau) + 1);
+    if (rs > 0.f) {
+        float x = u * rs;
+        int pick = -1;
+        for (int j = 0; j < K; j++) {
+            const float rj = fmaxf(0.f, wt * p[j] - dq_prob(q, __float_as_int(cd[j].y)));
+            if (rj <= 0.f) continue;
+            pick = __float_as_int(cd[j].y);
+            x -= rj;
+            if (x < 0.f) break;
+        }
+        tg[tau] = pick; // (never d_tau: a residual there means a weight of 1 behind it)
+        return;
+    }
+    // the last row (no draft to compare with), or p = q but for rounding: p itself. A word that is the row's draft then
+    // counts as accepted (main_control), and the next row is drawn from its own p
+    tg[tau] = cand_draw(cd, p, K, -1, u);
+    for (int i = tau + 1; i < tl && tg[i - 1] == c->tok[i]; i++) {
+        cd = cand + i * TOPK_MAX;
+        K = cand_probs(cd, P, p);
+        if (K == 0) return fail(i);
+        tg[i] = cand_draw(cd, p, K, -1, urand(P.seed, 2 * (n + i) + 1));
+    }
+}
+
+// sample_targets / sample_block out of line, the launch's sampling fields as values: the p / r arrays (dynamically indexed,
+// 256 B of local memory) get a frame of their own beside the main pass's call chain, and a caller's Launch copy (a lane's)
+// none. blk: Launch::blk; drafts made without the salt (a policy switched inside a reply) keep the per-token rule
+__device__ __noinline__ void sample_targets_ol(int mode, int blk, int top_k, float temp, float top_p, float min_p,
                                                unsigned long long seed, int T, int tl, int * tg, const float2 * cand,
                                                const float2 * dq) {
-    Launch S{}; // (the fields sample_targets and cand_probs read)
+    Launch S{}; // (the fields the two rules and cand_probs read)
     S.mode = mode;
     S.top_k = top_k;
     S.temp = temp;
     S.top_p = top_p;
     S.min_p = min_p;
     S.seed = seed;
-    sample_targets(S, T, tl, tg, cand, dq);
+    float p[TOPK_MAX];
+    if (blk && mode == MODE_DECODE && T > 1 && cB.ctl->dsmp == 2) sample_block(S, T, tl, tg, cand, dq, p);
+    else sample_targets(S, T, tl, tg, cand, dq, p);
 }
 
 // ---- main-model control (single thread) ----
@@ -5796,7 +5883,7 @@ __device__ __forceinline__ void main_lm_lp(const Launch & P, uint8_t * sm, unsig
         int tg[MAXT];
         for (int i = 0; i < tl; i++) tg[i] = s_tok[i];
         if (sampling) // lm_head left the candidates at SM_CAND and the drafts' q' at SM_DQ
-            sample_targets_ol(mode, P.top_k, mlp_f(MLP_TEMP), P.top_p, P.min_p, P.seed, Tr, tl, tg,
+            sample_targets_ol(mode, P.blk, P.top_k, mlp_f(MLP_TEMP), P.top_p, P.min_p, P.seed, Tr, tl, tg,
                               reinterpret_cast<const float2 *>(sm + SM_CAND), reinterpret_cast<const float2 *>(sm + SM_DQ));
 #if MK_PROFILE
         sub_stamp(2);
@@ -5947,7 +6034,7 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         int tg[MAXT];
         for (int i = 0; i < tl; i++) tg[i] = s_tok[i];
         if (sampling) // lm_head left the candidates at SM_CAND and the drafts' q' at SM_DQ
-            sample_targets_ol(P.mode, P.top_k, P.temp, P.top_p, P.min_p, P.seed, Tr, tl, tg,
+            sample_targets_ol(P.mode, P.blk, P.top_k, P.temp, P.top_p, P.min_p, P.seed, Tr, tl, tg,
                               reinterpret_cast<const float2 *>(sm + SM_CAND), reinterpret_cast<const float2 *>(sm + SM_DQ));
 #if MK_PROFILE
         sub_stamp(2);
@@ -6316,9 +6403,11 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
                 const Launch & PL = *s_mtp_pl;
                 const int li = s_mtp[MS_LI];
                 const Launch P = li < 0 ? PL : lane_launch(PL, li);
-                dt = draft_sample_ol(P.top_k, P.temp, P.top_p, P.min_p, P.seed,
+                const int mp = c->mtp_P; // (the drafts' launch starts there)
+                if (li < 0 && PL.blk) smp = 2;
+                dt = draft_sample_ol(P.top_k, P.temp, P.top_p, P.min_p, smp == 2 ? P.seed ^ launch_salt(mp) : P.seed,
                                      reinterpret_cast<const float2 *>(sm + SM_CAND), cB.dq + k * TOPK_MAX,
-                                     (unsigned long long) c->mtp_P + 1 + k);
+                                     (unsigned long long) mp + 1 + k);
             } else {
                 dt = s_tok[0];
             }
@@ -6705,7 +6794,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
                 s_view = view_main(P.ln[i].lane);
                 int tg[MAXT];
                 if (Q.temp > 0.f)
-                    sample_targets_ol(Q.mode, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
+                    sample_targets_ol(Q.mode, 0, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
                 else if (smp)
                     for (int t = 0; t < T; t++) tg[t] = cand_argmax(cand + (r0 + t) * TOPK_MAX);
                 else
@@ -6728,7 +6817,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             s_view = view_main(P.ln[i].lane);
             int tg[MAXT];
             if (Q.temp > 0.f)
-                sample_targets_ol(Q.mode, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
+                sample_targets_ol(Q.mode, 0, Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed, T, T, tg, cand + r0 * TOPK_MAX, cB.dq);
             else if (smp)
                 for (int t = 0; t < T; t++) tg[t] = cand_argmax(cand + (r0 + t) * TOPK_MAX);
             else
@@ -6815,7 +6904,7 @@ __device__ __noinline__ void main_forward_d(const Launch & P, unsigned & epoch) 
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const int Tr = P.T;
         int tg[MAXD];
-        if (smp) sample_targets_ol(P.mode, P.top_k, P.temp, P.top_p, P.min_p, P.seed, Tr, Tr, tg, cB.cand, cB.dq);
+        if (smp) sample_targets_ol(P.mode, P.blk, P.top_k, P.temp, P.top_p, P.min_p, P.seed, Tr, Tr, tg, cB.cand, cB.dq);
         else
             for (int t = 0; t < Tr; t++) tg[t] = __float_as_int(cB.cand[t * TOPK_MAX].y);
         for (int t = 0; t < Tr; t++) cB.ctl->tgt[t] = tg[t];

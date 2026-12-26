@@ -90,6 +90,13 @@ struct MKEngine::Impl {
         float dstop = 0.5f, tier = 3.0f; // deep chain: g7's stop past draft 7; drafts 8.. verified if their chain sum >= tier
         int gate_chain = 1;
         int h1 = 1; // sampling: sampled drafts (Launch::spec_smp)
+        // blk: sampled drafts of the engine's own sequence are verified as one block (Launch::blk). A late draft can then save
+        // an earlier one, so chains pay longer than g7 lets them run, and two row counts are enough: 4 drafts always (5 rows),
+        // and all n_draft (the 8-row pass) when the chain's confidence after draft 4 is bstop or more. A parallel
+        // slot keeps the per-token rule: its launches alone and beside others alternate, and those beside others number
+        // their drafts by position
+        int blk = 0;
+        float bstop = 0.3f;
         // lookup (copy) drafts (step_live, cp_plan): copy 1 proposes the tokens that followed the newest earlier occurrence
         // of the sequence's last cmin tokens (a lookup cycle accepting fewer than cmiss of them doubles that length, up to
         // cmax; one accepting all steps it back down); ctail: the MTP drafts kept at the tail of a lookup cycle whose
