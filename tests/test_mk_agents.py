@@ -1,6 +1,7 @@
 """Tests of server/mk_server.py's --agents mode (SlotServer, SlotScheduler) without a GPU, against a fake engine with the
 slot API whose replies depend on the prompt and its sampling only, as the real engine's do (a slot decodes as it does
 alone), while how many tokens each cycle emits depends on how many slots decode together (as the real depth policy)."""
+import collections
 import http.client
 import io
 import json
@@ -282,6 +283,30 @@ class _ShareSlotEngine(_CkSlotEngine):
         p = self.share[slot]
         if p - self.start[slot] >= 1024 and a < p <= len(self._rows(slot)) and self.full[slot][:p] not in self.shared:
             self.shared.append(self.full[slot][:p])
+        return left
+
+
+class _ShareStopEngine(_ShareSlotEngine):
+    """_ShareSlotEngine whose prompt calls run in chunks of 64 tokens and stop between two of them once mk_cancel was called,
+    where the slot stays, as under MK_EXACT"""
+
+    def __init__(self, mk, chunk_s=0.002, **kw):
+        super().__init__(**kw)
+        self.mk, self.chunk_s, self.flag = mk, chunk_s, 0
+        self._cancel, self.h = True, None
+        self.L = types.SimpleNamespace(mk_cancel=lambda h, on: setattr(self, "flag", on) or 0)
+
+    def cancel_when(self, gone, every=0.01):
+        return self.mk.Engine.cancel_when(self, gone, every)
+
+    def slot_prefill(self, slot, budget):
+        left = len(self.pend[slot])
+        for k in range(0, max(1, min(budget, left)), 64):
+            if k and self.flag:
+                self.calls.append(("cancelled", slot))
+                raise self.mk.PrefillCancelled("test")
+            time.sleep(self.chunk_s)
+            left = super().slot_prefill(slot, min(budget - k, 64))
         return left
 
 
@@ -1329,6 +1354,92 @@ class AgentsTests(unittest.TestCase):
         got = [j.prompt(lambda: False)[1] for j in (b, c)]
         self.assertEqual(got, [0, 3000 // 32 * 32])
         for job in (b, c):
+            job.close()
+        self.idle(srv)
+
+    def three_agents(self, eng):
+        """three prompts behind one system block of 3,000 tokens, sent together: (the jobs, the scheduler, idle())"""
+        srv = _slot_server(self.mk, eng, n=3, ctx=8192)
+        sched = srv.sched
+        with sched.cv:
+            jobs = [sched.submit(list(range(1000, 4000)) + [9000 + k] * 100, (0.0, 1.0, 32, 0.0, 1), 4, k, None, 3000) for k in range(3)]
+        return jobs, sched, lambda: self.idle(srv)
+
+    def test_the_first_agents_client_leaves_inside_its_call(self) -> None:
+        """a disconnect while the engine reads the shared part in one call: the call stops at its next chunk, and the very next call
+        reads the second agent's prompt; the third starts from the second one's checkpoint"""
+        eng = _ShareStopEngine(self.mk, ctx=8192)
+        (a, b, c), sched, idle = self.three_agents(eng)
+        t0 = time.time()
+        with self.assertRaises(self.mk.PrefillCancelled):  # (as a request's thread asks whether its client is there)
+            a.prompt(lambda: len(eng.seqs.get(a.slot) or []) > 500)
+        got = [j.prompt(lambda: False)[1] for j in (b, c)]
+        self.assertEqual(got, [0, 3000 // 32 * 32])
+        self.assertLess(time.time() - t0, 5)
+        calls = [x for x in eng.calls if x[0] in ("cancelled", "prefill")]
+        at = calls.index(("cancelled", a.slot))
+        self.assertLess(sum(x[2] for x in calls[:at]), 2976)  # (inside the shared part)
+        self.assertEqual({x[1] for x in calls[at + 1:at + 40]}, {b.slot})
+        for job in (b, c):
+            job.close()
+        idle()
+
+    def test_the_first_agents_prompt_fails(self) -> None:
+        """an engine error in the shared part: that request gets it, the others go on by themselves"""
+        eng = _ShareSlotEngine(ctx=8192, delay=0.0)
+        eng.fail_feeds = 1
+        (a, b, c), sched, idle = self.three_agents(eng)
+        with self.assertRaisesRegex(RuntimeError, "out of memory"):
+            a.prompt(lambda: False)
+        self.assertEqual([j.prompt(lambda: False)[1] for j in (b, c)], [0, 3000 // 32 * 32])
+        for job in (b, c):
+            job.close()
+        idle()
+
+    def test_a_start_that_fails_after_the_wait_fails_its_own_request(self) -> None:
+        """the second agent's start from the new checkpoint fails: the first and the third are served"""
+        eng = _ShareSlotEngine(ctx=8192, delay=0.0)
+        begin, begun = eng.slot_begin, collections.Counter()
+
+        def fails(slot, toks, *sp):
+            begun[toks[-1]] += 1
+            if toks[-1] == 9001 and begun[9001] == 2:
+                raise RuntimeError("the copy failed (test)")
+            return begin(slot, toks, *sp)
+        eng.slot_begin = fails
+        (a, b, c), sched, idle = self.three_agents(eng)
+        with self.assertRaisesRegex(RuntimeError, "the copy failed"):
+            b.prompt(lambda: False)
+        self.assertEqual([j.prompt(lambda: False)[1] for j in (a, c)], [0, 3000 // 32 * 32])
+        for job in (a, c):
+            job.close()
+        idle()
+
+    def test_the_source_is_overwritten_between_the_slot_choice_and_the_start(self) -> None:
+        """two requests get their slots in one pass: the first one's takes the slot whose rows the second one counted on. The second
+        reads its whole prompt, and its reply is the right one"""
+        eng = _ShareSlotEngine(ctx=8192, delay=0.0)
+        srv = _slot_server(self.mk, eng, n=2, ctx=8192)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+
+        def run(toks, share=0):
+            job = sched.submit(toks, sp, 4, 0, None, share)
+            job.prompt(lambda: False)
+            job.close()
+            self.idle(srv)
+            return job
+        system = list(range(1000, 4000))
+        source = run(system + [7] * 100, 3000)
+        other = run(list(range(20000, 26000)))
+        self.assertNotEqual(source.slot, other.slot)
+        prompt = system + [8] * 100
+        self.assertEqual(eng.slot_match(other.slot, prompt), 3000 // 32 * 32)
+        with sched.cv:
+            p, q = sched.submit(list(range(30000, 31000)), sp, 4), sched.submit(prompt, sp, 4, 0, None, 3000)
+        self.assertEqual([j.prompt(lambda: False)[1] for j in (p, q)], [0, 0])
+        self.assertEqual((p.slot, q.slot), (source.slot, other.slot))
+        self.assertEqual(eng.seqs[q.slot][:len(prompt)], prompt)
+        for job in (p, q):
             job.close()
         self.idle(srv)
 
