@@ -1,6 +1,6 @@
-// mk_launch.h: the device TUs' kernel launchers, kernel handles and __constant__ / __device__ symbol copies for the host
-// files (engine.cu and the Makefile's other HOST_SRC files): namespace mkl = qwen38_mk.cu, mks = qwen38_solo.cu. Only types
-// with external linkage cross it: engine structs go as const void *.
+// mk_launch.h: the device TU's (qwen38_mk.cu) kernel launchers, kernel handles and __constant__ / __device__ symbol copies
+// for the host files (engine.cu and the Makefile's other HOST_SRC files). Only types with external linkage cross it:
+// engine structs go as const void *.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -13,30 +13,24 @@
     X(pf::TQ6K, 1, pf::TQ6K, 1) X(pf::TIQ4, 1, pf::TQ3K, 0) X(pf::TQ6K, 1, pf::TQ5K, 1) X(pf::TQ3K, 0, pf::TIQ4, 1)      \
     X(pf::TIQ4NL, 1, pf::TIQ4, 1) X(pf::TIQ4NL, 1, pf::TQ5K, 1) X(pf::TQ5K, 1, pf::TIQ4NL, 1)
 
-// What both modules have, each on symbols of its own: mk_abi_sig() as the module computes it (MKEngine refuses an object
-// built with other settings), its mk_cycle, the weight table, its buffer sets (mkl: NVIEW views, mks: one), the prefetch
-// budgets (-DMK_L2_TUNE=1), the wv phase tops' per-block dealing table (checked), IQ3_S's grid
-#define MK_CYCLE_MODULE(NS)                                                                                          \
-    namespace NS {                                                                                                   \
-    unsigned long long abi_sig();                                                                                    \
-    extern const void * const k_mk_cycle;                                                                            \
-    cudaError_t set_cW(const void * src, size_t count, size_t offset = 0);                                           \
-    cudaError_t set_cW_async(const void * src, size_t count, size_t offset, cudaMemcpyKind kind, cudaStream_t st);   \
-    cudaError_t get_cW(void * dst, size_t count, size_t offset = 0);                                                 \
-    cudaError_t set_cBs(const void * src, size_t count, size_t offset = 0);                                          \
-    cudaError_t set_cBs_async(const void * src, size_t count, size_t offset, cudaMemcpyKind kind, cudaStream_t st);  \
-    cudaError_t set_cL2(const void * src, size_t count, size_t offset = 0);                                          \
-    cudaError_t wv_deal_init(int nsm);                                                                               \
-    cudaError_t set_g_iq3s_grid(const void * src, size_t count, size_t offset = 0);                                  \
-    }
-MK_CYCLE_MODULE(mkl)
-MK_CYCLE_MODULE(mks)
-#undef MK_CYCLE_MODULE
-
 namespace mkl {
 
+// mk_abi_sig() as the device TU computes it (MKEngine refuses an object built with other settings)
+unsigned long long abi_sig();
+extern const void * const k_mk_cycle;
+
+cudaError_t set_cW(const void * src, size_t count, size_t offset = 0);
+cudaError_t set_cW_async(const void * src, size_t count, size_t offset, cudaMemcpyKind kind, cudaStream_t st);
+cudaError_t get_cW(void * dst, size_t count, size_t offset = 0);
+cudaError_t set_cBs(const void * src, size_t count, size_t offset = 0);
+cudaError_t set_cBs_async(const void * src, size_t count, size_t offset, cudaMemcpyKind kind, cudaStream_t st);
 cudaError_t set_cView(const void * src, size_t count, size_t offset = 0);
+#if MK_L2_TUNE
+cudaError_t set_cL2(const void * src, size_t count, size_t offset = 0);
+#endif
+cudaError_t wv_deal_init(int nsm); // (the wv phase tops' per-block dealing table, checked)
 cudaError_t set_cP(const void * src, size_t count, size_t offset = 0);
+cudaError_t set_g_iq3s_grid(const void * src, size_t count, size_t offset = 0);
 cudaError_t set_chk_layer_async(const void * src, size_t count, size_t offset, cudaMemcpyKind kind, cudaStream_t st);
 cudaError_t set_chk_site_async(const void * src, size_t count, size_t offset, cudaMemcpyKind kind, cudaStream_t st);
 cudaError_t set_chk_cnt(const void * src, size_t count, size_t offset = 0);

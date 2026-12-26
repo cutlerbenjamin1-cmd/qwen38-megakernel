@@ -104,13 +104,8 @@ GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh sketch.cuh
 qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.cuh wv_dev.cuh build/nvflags
 	$(NVCC) $(NVFLAGS) $(MK_RDC) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_mk.cu -o $@ 2> ptxas.log || (cat ptxas.log; false)
 
-# its second module: the decode kernel for launches of one sequence (ptxas_solo.log). After the first (order only): two
-# ptxas runs at once would take twice the RAM. A developer build has no second module, its one is this kernel
-MK_OBJ = qwen38_mk.o $(if $(filter 1 bits,$(DEV)),,qwen38_solo.o)
-qwen38_solo.o: qwen38_solo.cu qwen38_mk.cu $(GPU_HDR) build/nvflags | qwen38_mk.o
-	$(NVCC) $(NVFLAGS) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_solo.cu -o $@ 2> ptxas_solo.log || (cat ptxas_solo.log; false)
 
-# the host side (no device code but sketch.cu's small load-time kernels: a change here does not rebuild the device modules); the same flags, so the shared definitions agree
+# the host side (no device code but sketch.cu's small load-time kernels: a change here does not rebuild qwen38_mk.o); the same flags, so the shared definitions agree
 HOST_SRC = engine.cu ck_pool.cu loader.cu prefill_host.cu state_files.cu host_store.cu lanes.cu sketch.cu
 HOST_HDR = sketch.h engine_impl.h env_num.h mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h load_checks.h loader.cuh wv_host.cuh host_pin.h \
            copy_index.h watchdog.h
@@ -118,8 +113,8 @@ HOST_OBJ = $(HOST_SRC:.cu=.o)
 $(HOST_OBJ): %.o: %.cu $(HOST_HDR) build/nvflags
 	$(NVCC) $(NVFLAGS) -I$(LLAMA)/ggml/include -MD -MF $@.d -c $< -o $@
 
-qwen38_mk: $(MK_OBJ) $(HOST_OBJ) main.cu env_num.h logit_stats.h
-	$(NVCC) -O3 -std=c++17 $(LINKARCH) -I$(LLAMA)/include -I$(LLAMA)/ggml/include main.cu $(MK_OBJ) $(HOST_OBJ) \
+qwen38_mk: qwen38_mk.o $(HOST_OBJ) main.cu env_num.h logit_stats.h
+	$(NVCC) -O3 -std=c++17 $(LINKARCH) -I$(LLAMA)/include -I$(LLAMA)/ggml/include main.cu qwen38_mk.o $(HOST_OBJ) \
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) -o $@
 
 # the build's commit and engine flags (capi.cpp mk_build_info, the server's /props); rewritten only when they change
@@ -133,8 +128,8 @@ build/mk_build_info.h: FORCE
 # libqwen38mk.so exports the C API's mk_* functions and nothing else (libqwen38mk.map, a linker version script)
 libqwen38mk.so: libqwen38mk.map
 # engine + tokenizer as a shared library with a C API (capi.cpp), used by server/mk_server.py
-libqwen38mk.so: $(MK_OBJ) $(HOST_OBJ) capi.cpp env_num.h watchdog.h qwen38_mk.h qwen38_mk_c.h host_pin.h build/mk_build_info.h
-	$(NVCC) -O3 -std=c++17 $(LINKARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp $(MK_OBJ) $(HOST_OBJ) \
+libqwen38mk.so: qwen38_mk.o $(HOST_OBJ) capi.cpp env_num.h watchdog.h qwen38_mk.h qwen38_mk_c.h host_pin.h build/mk_build_info.h
+	$(NVCC) -O3 -std=c++17 $(LINKARCH) -shared -Xcompiler -fPIC -Ibuild -I$(LLAMA)/include -I$(LLAMA)/ggml/include capi.cpp qwen38_mk.o $(HOST_OBJ) \
 		-Xlinker -L$(LLAMA)/build/bin -lllama -lggml-base -Xlinker -rpath -Xlinker $(abspath $(LLAMA)/build/bin) \
 		-Xlinker --version-script=libqwen38mk.map -o $@
 
@@ -220,7 +215,7 @@ gate: qwen38_mk libqwen38mk.so
 	scripts/gate.sh $(if $(MK_MODEL),-m $(MK_MODEL)) $(GATE_ARGS)
 
 clean:
-	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o qwen38_solo.o $(HOST_OBJ) qwen38_mk.o.d qwen38_solo.o.d $(HOST_OBJ:=.d) ptxas.log ptxas_solo.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check tools/mkv_test vision/vit_cpu.o tests/gguf_fuzz \
+	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o $(HOST_OBJ) qwen38_mk.o.d $(HOST_OBJ:=.d) ptxas.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check tools/mkv_test vision/vit_cpu.o tests/gguf_fuzz \
 		bench/wvgemm_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/wv_ref.cuh.tmp build/nvflags build/mk_build_info.h
 	rm -rf build/kvattn
 

@@ -139,10 +139,7 @@ What `make` builds:
 Build settings:
 - **The served configuration** needs no flags: `MKFLAGS` is empty by default and takes the debug and experiment flags
   of [CONFIGURATION.md](CONFIGURATION.md#engine--d-flags), e.g. `make MKFLAGS=-DMK_SPEC_LOG=1`.
-- **Two device modules:** `qwen38_mk.cu` (the decode kernel with the parallel slots' passes, and prefill) and
-  `qwen38_solo.cu` (the decode kernel for one sequence). `make` compiles them one after the other also with `-j`: two
-  ptxas runs at once would take twice the RAM.
-- **Developer build:** `make dev` (or `DEV=1` on any target; Windows: `build.ps1 -Dev`) compiles one module, decode for
+- **Developer build:** `make dev` (or `DEV=1` on any target; Windows: `build.ps1 -Dev`) compiles decode for
   one sequence and prefill, with the weight types of `Qwen3.8-27B-UD-Q4_K_XL` v3.1 only. It is for the first tests of a kernel change: no parallel slots, other model files are refused at load, and the package
   scripts refuse it. On a quiet machine ptxas takes 3.5 minutes and 8 GiB for it.
 - **Developer build for bits only:** `make dev-bits` (Linux / WSL2) compiles the same source as relocatable device code:
@@ -161,7 +158,7 @@ Build settings:
 - **Huge pages:** the Makefile sets `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, which lets ptxas's heap use transparent
   huge pages and runs it ~20% faster with the same machine code (glibc 2.35+; it needs THP in `madvise` or `always`
   mode, `/sys/kernel/mm/transparent_hugepage/enabled`; nothing changes where THP is off).
-- **Reports:** `ptxas.log` (`ptxas_solo.log` for the second module) lists registers and spills for every function. `build/mk_build_info.h` records the commit and
+- **Reports:** `ptxas.log` lists registers and spills for every function. `build/mk_build_info.h` records the commit and
   the engine flags, which the server reports in `/props`.
 
 Under WSL2, keep the model on the Linux filesystem: GGUF files on `/mnt/c` (or any Windows drive) load several times
@@ -331,9 +328,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   AddressSanitizer and UBSan (CPU only, Linux; the CI runs it as the `gguf-fuzz` job).
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
   `python scripts\exactness.py -m <gguf>`) checks the README's [exact output](../README.md#exact-output) claims on the
-  GPU: greedy ids identical at 0, 4 and 7 drafts, on the parallel slots' decode kernel
-  (`MK_SOLO=0`, with the same draft counts), without the MTP
-  layer and with the main head on the sketch of the output layer (`MK_HEAD_SK=1`, every decoded row beside the full pass), over up to 2,048 tokens at no drafts and 7, and under fifteen draft policies (the defaults, with `MK_POLICY`
+  GPU: greedy ids identical at 0, 4 and 7 drafts, without the MTP
+  layer and with the main head on the sketch of the output layer (`MK_HEAD_SK=1`, every decoded row beside the full
+  pass), over up to 2,048 tokens at no drafts and 7, and under fifteen draft policies (the defaults, with `MK_POLICY`
   empty whatever the caller set, and fourteen `MK_POLICY` settings); the exact-reuse state digest and ids
   independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a window of 8-bit
   rows beside the 8-bit cache (`MK_KV_WIN_ALL=1`: the presets' ring paths, on rows that make no difference) giving the
@@ -378,7 +375,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 
 ## Files
 
-- `qwen38_mk.cu`, `qwen38_solo.cu`, `prefill*.cuh`, `wv.cuh`, `wv_dev.cuh`: the engine's device code; `engine.cu`, `engine_impl.h` and
+- `qwen38_mk.cu`, `prefill*.cuh`, `wv.cuh`, `wv_dev.cuh`: the engine's device code; `engine.cu`, `engine_impl.h` and
   the other host files of the Makefile's `HOST_SRC`, `loader.cuh`, `wv_host.cuh`: its host side; `mk_shared.cuh`,
   `mk_launch.h`, `qwen38_mk.h` (the API), `gguf.h`: shared ([ENGINE.md](ENGINE.md#files) has what each file holds)
 - `capi.cpp`: the C API of `libqwen38mk.so` / `qwen38mk.dll` (and the keep-warm thread); `qwen38_mk_c.h`: its public

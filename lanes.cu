@@ -307,7 +307,6 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     }
 #endif
     wait_all("the work before the slots open", wd_long());
-    cycle_load(mkl::k_mk_cycle); // (the batched launches', before the free memory is read)
     // lm_head<16, true>'s logit lines, when some number of busy slots can fill a pass of more than MAXT rows
     bool scr = false;
     for (int k = 2; k <= n; k++) scr |= par_wide && !hb.lmscr && k * lanes_tcap(k) > MAXT;
@@ -643,9 +642,8 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     // (MK_MTP_WIN: the window start follows the pass's first row; an MK_KV_EMU build has no batched MTP pass, mtp_batch)
     L.mtpb = hb.mtp_win <= 0 && !MK_KV_EMU;
     // (without mtpb the lanes' MTP passes run one after the other through the solo draft head, which reads cW's list: its
-    // first dv_base rows, the base list every slot's list starts with; the next solo launch's dv_point restores it. With
-    // qwen38_solo.cu's module cW is that module's, and qwen38_mk.cu's keeps the load's: the base list)
-    if (!L.mtpb && !dv_in.empty() && !solo && hw.head_d.N != dv_base) {
+    // first dv_base rows, the base list every slot's list starts with; the next solo launch's dv_point restores it)
+    if (!L.mtpb && !dv_in.empty() && hw.head_d.N != dv_base) {
         hw.head_d.N = dv_base;
         CK(mkl::set_cW(&hw.head_d.N, sizeof(int), offsetof(ModelW, head_d) + offsetof(Mat, N)));
     }

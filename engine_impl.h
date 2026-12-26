@@ -433,30 +433,6 @@ struct MKEngine::Impl {
     // lazy loads before the KV cache is sized, which is then checked against what is really left (it refuses with the -c
     // that fits); vram_check warns at load end and after the first launch if the device is full
     size_t stack_res = 0;
-    // The device module of the launches of one sequence, the own one's or a slot's lone step: qwen38_solo.cu's (solo), else
-    // qwen38_mk.cu's, which also runs the batched launches and the bench's. MK_SOLO=0 and a build without the module
-    // (MK_SOLO_MOD) leave every launch to qwen38_mk.cu's. hw.draft_ids / hw.head_d.N mirror this module's weight table
-    bool solo = false;
-    Bufs one_cb; // the buffer set qwen38_solo.cu's module holds (one_ok): one_kernel uploads hb when it differs
-    bool one_ok = false;
-    const void * one_cycle() const; // its mk_cycle
-    const void * one_kernel();      // the same, reading the live sequence's buffers (hb): what a launch takes
-    cudaError_t one_cW(const void * src, size_t n, size_t off);
-    cudaError_t one_cW_async(const void * src, size_t n, size_t off); // (on stream 0)
-    cudaError_t one_cW_get(void * dst, size_t n, size_t off) const;
-    // MK_BOTH(f(args)): mk_launch.h's f on qwen38_mk.cu's module, then on qwen38_solo.cu's if this engine uses it
-#if MK_SOLO_MOD
-#define MK_BOTH(...) both([&] { return mkl::__VA_ARGS__; }, [&] { return mks::__VA_ARGS__; })
-    template <class F, class G> cudaError_t both(F f, G g) {
-        const cudaError_t e = f();
-        return e == cudaSuccess && solo ? g() : e;
-    }
-#else
-#define MK_BOTH(...) mkl::__VA_ARGS__
-#endif
-    // k, one of the two mk_cycles, ready to launch: its code on the device (a kernel's loads at its first use), the stack
-    // limit at least its frame. A server without slots never loads qwen38_mk.cu's (11 MB, and the larger frame)
-    void cycle_load(const void * k);
     void vram_check(const char * where);
 
     size_t wbytes = 0;
@@ -478,11 +454,9 @@ struct MKEngine::Impl {
     };
     std::map<std::pair<int, int>, ProfMin> best_min;
     // MK_PROFILE_ALT (with MK_PROFILE): decode launches of one sequence run these arms in turns, each round in a new random
-    // order: qwen38_mk.cu's kernel (main) or the engine's own, with an arm's tune, mix8 and mix5. alt_seq: the launches in
-    // their order; print_profile compares the arms (alt_print)
+    // order: an arm's tune, mix8 and mix5. alt_seq: the launches in their order; print_profile compares the arms (alt_print)
     struct ProfArm {
         std::string name;
-        bool main = false;
         Policy pol;
     };
     std::vector<ProfArm> alt;
