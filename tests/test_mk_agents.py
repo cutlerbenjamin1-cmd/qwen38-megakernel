@@ -2,6 +2,7 @@
 slot API whose replies depend on the prompt and its sampling only, as the real engine's do (a slot decodes as it does
 alone), while how many tokens each cycle emits depends on how many slots decode together (as the real depth policy)."""
 import collections
+import gc
 import http.client
 import io
 import json
@@ -12,6 +13,7 @@ import time
 import types
 import unittest
 import unittest.mock
+import weakref
 import zlib
 
 from server_modules import load as _load_mk_server
@@ -1346,6 +1348,49 @@ class AgentsTests(unittest.TestCase):
                 alone.slot_prefill(0, 1 << 30)
                 self.assertEqual(alone.script[0], r)
 
+    def shared_turns(self):
+        """two slots of an engine that shares beginnings: run(tokens, time, end of the system block) -> (slot, tokens reused)"""
+        eng, now = _ShareSlotEngine(ctx=16384, delay=0.0), [0.0]
+        srv = _slot_server(self.mk, eng, n=2, ctx=16384)
+        srv.sched.clock = lambda: now[0]
+
+        def run(toks, at, share=0):
+            now[0] = at
+            job = srv.sched.submit(toks, (0.0, 1.0, 32, 0.0, 1), 4, 0, None, share)
+            reused = job.prompt(lambda: False)[1]
+            job.close()
+            self.idle(srv)
+            return job.slot, reused
+        return run
+
+    def test_a_beginning_that_every_slot_can_copy_does_not_choose_the_slot(self) -> None:
+        """a new agent behind a system block of 3,000 tokens, every slot taken by a finished agent behind the same block and by a chat:
+        the one that is cheaper to lose makes room, as without copies. A chat shorter than the block is not free, and an agent
+        between two of its turns does not go before a chat that nobody has come back to for an hour"""
+        system = list(range(1000, 4000))
+        for own, idle, chat, chat_idle, goes in ((60, 3600, 500, 5, "agent"), (60, 3600, 1500, 5, "agent"), (60, 3600, 2900, 5, "agent"),
+                                                 (60, 5, 2900, 5, "agent"), (2000, 2, 800, 3600, "chat"), (9000, 5, 800, 5, "chat")):
+            with self.subTest(own=own, idle=idle, chat=chat, chat_idle=chat_idle):
+                run = self.shared_turns()
+                first = [(system + list(range(20000, 20000 + own)), 10000.0 - idle, 3000), (list(range(40000, 40000 + chat)), 10000.0 - chat_idle)]
+                slots = {len(a[0]): run(*a)[0] for a in sorted(first, key=lambda a: a[1])}
+                self.assertEqual(sorted(slots.values()), [0, 1])
+                want = slots[3000 + own if goes == "agent" else chat]
+                self.assertEqual(run(system + [9000] * 100, 10000.0, 3000), (want, 3000 // 32 * 32))
+
+    def test_a_fork_of_a_long_conversation_leaves_it_its_slot(self) -> None:
+        """a prompt that leaves a conversation at an earlier turn starts from that turn's checkpoint in any slot: a chat nobody came back
+        to makes room, not the conversation. Its own next turn goes back to its slot although another one is empty"""
+        run = self.shared_turns()
+        first = list(range(1000, 7600))
+        both = first + list(range(20000, 25400))
+        slot, _ = run(first, 6000.0)
+        self.assertEqual(run(both, 6100.0), (slot, 6592))
+        self.assertEqual(run(list(range(40000, 40500)), 6400.0), (1 - slot, 0))
+        self.assertEqual(run(both, 9995.0), (slot, 11968))
+        self.assertEqual(run(both[:7500] + [9000] * 100, 10000.0), (1 - slot, 6592))
+        self.assertEqual(run(both + [9001] * 100, 10001.0), (slot, 11968))
+
     def test_no_prompt_waits_for_a_beginning_that_is_not_kept(self) -> None:
         """MK_SLOT_SHARE=0, an engine without mk_slot_match, reuse that is not exact: every prompt is read on its own"""
         class Old(_ShareSlotEngine):
@@ -1378,6 +1423,56 @@ class AgentsTests(unittest.TestCase):
         for job in (b, c):
             job.close()
         self.idle(srv)
+
+    def test_a_prompt_that_waits_for_the_end_of_one_that_is_closed(self) -> None:
+        """it begins as another one's whole prompt; that one's client leaves behind the end of the system block: the waiting one starts there"""
+        eng = _ShareSlotEngine(ctx=8192, prefill_delay=0.002)
+        srv = _slot_server(self.mk, eng, n=2, ctx=8192)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        sched.solo = 64
+        first = list(range(1000, 6000))
+        with sched.cv:
+            a, b = (sched.submit(t, sp, 4, k, None, 3000) for k, t in enumerate((first, first + [9000] * 100)))
+        t0 = time.time()
+        while a.left > 1500 or a.state != "prefill":
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.001)
+        self.assertEqual(b.left, 5100)
+        a.close()
+        self.assertEqual(b.prompt(lambda: False)[1], 3000 // 32 * 32)
+        b.close()
+        self.idle(srv)
+
+    def test_a_finished_job_does_not_keep_the_prompts_it_was_read_beside(self) -> None:
+        """each prompt comes while the one before it is being read: in the end only every slot's latest job is left"""
+        eng = _ShareSlotEngine(ctx=8192, prefill_delay=0.002)
+        srv = _slot_server(self.mk, eng, n=2, ctx=8192)
+        sched, compared, alive = srv.sched, [], []
+        sched.solo = 64
+
+        def submit(k):
+            job = sched.submit(list(range(1000, 4000)) + list(range(10000 * k, 10000 * k + 2000)), (0.0, 1.0, 32, 0.0, 1), 4, k, None, 3000)
+            alive.append(weakref.ref(job))
+            return job
+        job = submit(1)
+        for k in range(2, 9):
+            t0 = time.time()
+            while job.state != "prefill" or job.left == len(job.toks) - job.reused:
+                self.assertLess(time.time() - t0, 5)
+                time.sleep(0.001)
+            after = submit(k)
+            while after.state != "prefill" or after.left == len(after.toks) - after.reused and not len(after.same):
+                self.assertLess(time.time() - t0, 5)
+                time.sleep(0.001)
+            compared.append(len(after.same))
+            job.close()
+            job = after
+        job.close()
+        self.idle(srv)
+        del job, after
+        gc.collect()
+        self.assertGreater(sum(compared), 0)
+        self.assertLessEqual({r() for r in alive} - {None}, set(sched.last))
 
     def three_agents(self, eng):
         """three prompts behind one system block of 3,000 tokens, sent together: (the jobs, the scheduler, idle())"""
@@ -1417,6 +1512,31 @@ class AgentsTests(unittest.TestCase):
         for job in (b, c):
             job.close()
         idle()
+
+    def test_a_fault_while_a_request_is_admitted_reaches_it(self) -> None:
+        """before it has a slot (the slot choice fails) and with one that is not in use yet (the keep-warm load does not stop): the
+        request gets the error, its slot serves the next one"""
+        for where in ("choice", "warm"):
+            eng = _SlotEngine(delay=0.0)
+            srv = _slot_server(self.mk, eng, n=1)
+            sched, sp, faults = srv.sched, (0.0, 1.0, 32, 0.0, 1), [MemoryError("no memory (test)")]
+            self.idle(srv)
+            obj, name = (sched, "score") if where == "choice" else (eng, "keep_warm")
+            call = getattr(obj, name)
+
+            def once(*a, call=call, faults=faults):
+                if faults and a[0] is not True:
+                    raise faults.pop()
+                return call(*a)
+            setattr(obj, name, once)
+            end = time.time() + 3
+            with self.assertRaises(MemoryError, msg=where):
+                sched.submit([5] * 40, sp, 4).prompt(lambda end=end: time.time() > end)
+            job = sched.submit([6] * 40, sp, 4)
+            self.assertEqual(job.prompt(lambda end=end: time.time() > end)[1], 0, where)
+            job.close()
+            self.idle(srv)
+            self.assertEqual((sched.free, sched.admit), ([0], {}), where)
 
     def test_a_start_that_fails_after_the_wait_fails_its_own_request(self) -> None:
         """the second agent's start from the new checkpoint fails: the first and the third are served"""

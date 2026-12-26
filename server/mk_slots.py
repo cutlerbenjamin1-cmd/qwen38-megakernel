@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 import traceback
+import weakref
 
 import mk_log
 from mk_errors import ContextOverflow, PrefillCancelled
@@ -156,6 +157,9 @@ class SlotJob:
         self.state, self.slot, self.reused, self.left, self.n = "queued", None, 0, len(toks), 0
         self.passed = 0  # prompt tokens fed to other slots while this prompt waited to be fed (SlotScheduler.cycle)
         self.match = self.held = 0  # the prompt's common prefix with its slot's sequence, that sequence's length
+        # its common prefix with other jobs' prompts, which SlotScheduler._awaits asks for in every cycle (weak: a job outlives its
+        # request as its slot's latest, and must not keep the prompts it was read beside)
+        self.same = weakref.WeakKeyDictionary()
         # the slot's (cycles, drafted, accepted) when the job began decoding, the job's own since (None: unknown), and
         # those as of the last cycle the request took from q (they travel with each cycle's tokens: the scheduler may
         # have run further cycles by the time the request stops)
@@ -283,6 +287,7 @@ class SlotScheduler:
         self.pending = collections.deque()  # jobs waiting for a slot (under cv)
         self.free = list(range(n))
         self.filling, self.active = {}, {}  # slot -> job: its prompt is fed (the oldest first) / it decodes
+        self.admit = {}  # job -> slot (None: not chosen yet): out of pending, not in filling yet
         self.seq = [[] for _ in range(n)]  # each slot's tokens as the engine holds them (prompt, reply): the slot choice
         self.held = [0] * n  # the length of each slot's last prompt (what another conversation's prompt would discard)
         # each slot's checkpoints as the slot choice sees them: the one each completed prompt saves before its last token,
@@ -364,13 +369,15 @@ class SlotScheduler:
         """the slot choice takes the highest: the tokens the slot saves less those of its last prompt that another
         conversation's prompt discards. Its own conversation discards nothing anyone comes back for: no charge, and it
         goes before an empty slot (of two copies of it, the later one). A slot that discards more than it saves comes
-        after all others, however long it is idle; among those the idle time discounts what is lost"""
-        saved, own = self.restorable(slot, match), self.answered(slot, toks, match, replies)
-        saved = max(saved, self.shared(slot, toks) - SHARE_COPY)
-        lost = self.held[slot] - saved
+        after all others, however long it is idle; among those the idle time discounts what is lost. What a slot holds can be
+        copied into every other one: with a copy on offer only a slot that discards next to nothing goes first"""
+        here, own = self.restorable(slot, match), self.answered(slot, toks, match, replies)
+        copy = self.shared(slot, toks) - SHARE_COPY
+        saved = max(here, copy)
+        lost = self.held[slot] - min(match, saved)
         if own:
             return True, 2 * saved, own
-        if saved >= lost:  # (an empty slot too)
+        if lost <= SHARE_COPY if copy > 0 else here >= lost:  # (an empty slot too)
             return True, saved - lost, 0
         return False, saved - lost * IDLE_HALF_S / (IDLE_HALF_S + now - self.since[slot]), 0
 
@@ -391,7 +398,9 @@ class SlotScheduler:
             at = [other.share // 32 * 32] if other.share // 32 * 32 - other.reused >= SHARE_MIN else []
             at = [p for p in at + [(len(other.toks) - 1) // 32 * 32] if fed < p and p - job.reused >= SHARE_MIN]
             if at and (best is None or max(at) > best[1]):
-                same = common_prefix(other.toks, job.toks[:-1])
+                same = job.same.get(other)
+                if same is None:
+                    same = job.same[other] = common_prefix(other.toks, job.toks[:-1])
                 p = max((p for p in at if p <= same), default=0)
                 if p and (best is None or p > best[1]):
                     best = s, p
@@ -435,9 +444,11 @@ class SlotScheduler:
 
     def _fail(self, slot, job, e):
         """the engine failed on the job's slot: the request gets the error; the slot's state is unknown (its next prompt
-        is matched against nothing)"""
+        is matched against nothing). slot None: the job had none yet"""
         job.state = "done"
         job.q.put(e)
+        if slot is None:
+            return
         self.seq[slot], self.held[slot], self.cks[slot] = [], 0, []
         self._release(slot)
 
@@ -532,6 +543,8 @@ class SlotScheduler:
                     self._fail(s, self.filling.pop(s), e)
                 for s in list(self.active):
                     self._fail(s, self.active.pop(s), e)
+                for job in list(self.admit):
+                    self._fail(self.admit.pop(job), job, e)
 
     def cycle(self):
         """admits waiting requests to free slots, feeds one prompt chunk, runs one engine cycle of the decoding slots"""
@@ -548,9 +561,10 @@ class SlotScheduler:
                     self.idle()
                     eng.keep_warm(True)
                 self.cv.wait()
-            admit, now = [], self.clock()
+            now = self.clock()
             while self.pending and self.free:
                 job = self.pending.popleft()
+                self.admit[job] = None
                 # the slot holding this conversation; else the one whose loss costs least (an empty one before evicting
                 # another conversation whose shared tokens no checkpoint covers): reused - discarded tokens of the slot's
                 # last prompt (open-jet counts its reply too, which the conversation's own next turn re-renders: then a
@@ -559,12 +573,12 @@ class SlotScheduler:
                 replies = reply_starts(job.toks, self.asst)
                 slot = max(self.free, key=lambda s: self.score(s, job.toks, match[s], replies, now))
                 self.free.remove(slot)
-                admit.append((slot, job, match[slot]))
+                self.admit[job], job.match = slot, match[slot]
         if self.warm:
             self.warm = False
             eng.keep_warm(False)
-        for slot, job, match in admit:
-            job.match, job.held = match, len(self.seq[slot])
+        for job, slot in list(self.admit.items()):
+            job.held = len(self.seq[slot])
             try:
                 # (exact reuse: see the class; a slot holding nothing past its last prompt, one whose prompt was
                 # abandoned, is kept whole: from its end the first call could only go back to an earlier checkpoint)
@@ -573,11 +587,13 @@ class SlotScheduler:
                     eng.slot_begin(slot, job.toks[:p], *job.sp)
                 self._begin(slot, job)
             except Exception as e:  # (reported to the request; the others go on)
+                del self.admit[job]
                 self._fail(slot, job, e)
                 continue
             job.slot, job.t_begin, job.state = slot, time.time(), "prefill"
             self.seq[slot], self.held[slot], self.last[slot] = list(job.toks), len(job.toks), job
             self.filling[slot] = job
+            del self.admit[job]
         for slot in [s for s, j in self.active.items() if j.closed]:
             self._finish(slot)
         fed = None  # (the slot whose prompt this cycle completes)
@@ -596,8 +612,11 @@ class SlotScheduler:
             if slot is None:
                 slot = min((s for s in self.filling if s not in waits), key=lambda s: self.filling[s].left)
             job = self.filling[slot]
+            there = self._again(slot)  # (the prompt it waited for may have ended early, behind a checkpoint that serves it)
             try:
-                if job.closed:  # (the slot keeps what was fed)
+                if not there:
+                    pass
+                elif job.closed:  # (the slot keeps what was fed)
                     eng.slot_prefill(slot, 0)
                     self._abandon(slot, job, job.toks[:len(job.toks) - job.left])
                 else:
