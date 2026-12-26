@@ -194,11 +194,6 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
     }
     lanes.clear();
     shares_free();
-    if (std::find(allocs.begin() + na, allocs.end(), (const void *) hw.dq4) != allocs.end()) { // (policy dq4=1 made it while the slots were open)
-        dq4_rows = hw.dq4_n = 0;
-        hw.dq4 = nullptr;
-        mkl::set_cW(&hw.dq4_n, sizeof(int), offsetof(ModelW, dq4_n));
-    }
     for (size_t i = na; i < allocs.size(); i++) use_pool ? cudaFreeAsync(allocs[i], 0) : cudaFree(allocs[i]);
     allocs.resize(na);
     alloc_bytes = ab;
