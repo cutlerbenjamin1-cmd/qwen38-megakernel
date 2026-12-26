@@ -3270,10 +3270,9 @@ __device__ __forceinline__ void aqx_conv(float (&acc)[MTA][4][4], const uint8_t 
         a[2 * (ks & 1) + 1] = __uint_as_float(aq_q8x2(*reinterpret_cast<const unsigned short *>(krow + 16 * ks + 2 * tig + 8), dd, kxm, ksub));
     }
 }
-// S = Q K^T from the fragments above (the same MMAs in the same order: k-step ks, then row tile i). The Q loads go out AQX_LA MMAs
-// ahead in the program text: a small module keeps that, in the engine ptxas moves each load back in front of its MMA (no effect
-// there; the stall is ~30% of the S warps' samples at 101k). KS: k-step ks + 1's Q loads before k-step ks's MMAs,
-// two k-steps of fragments. How far ahead the loads really go is ptxas's choice in each build (the register budget decides).
+// S = Q K^T from the fragments above (the same MMAs in the same order: k-step ks, then row tile i). The Q loads stand AQX_LA MMAs
+// ahead in the program text; how far ahead they run is ptxas's choice in each build (the register budget decides). KS: k-step
+// ks + 1's Q loads before k-step ks's MMAs, two k-steps of fragments.
 constexpr int AQX_LA = 4;
 template <int MT, int MTA, int LDH, bool KS = false>
 __device__ __forceinline__ void aqx_mma(float (&s)[MT][4], const float (&acc)[MTA][4][4], unsigned qaddr) {
@@ -5569,8 +5568,8 @@ __device__ __noinline__ int draft_sample_ol(int top_k, float temp, float top_p, 
 // depend on drafts and numbers of positions that are drafted again: only with the block rule's numbers (launch_salt).
 // draft_reuse_row: the row (index into the launch's rows, -1: none) whose context has the longest common end with that of
 // draft k + 1, at least its last token and up to 3 tokens: a row for the same position or the one before or after (the old
-// draft had one token less or more); w: its weight by that length and the draft head's confidence (fitted on logged
-// replies). a: accepted drafts, T: the launch's rows, t: the new tokens [MAXD], then the launch's own
+// draft had one token less or more); w: its weight by that length and the draft head's confidence (REUSE_W,
+// empirical). a: accepted drafts, T: the launch's rows, t: the new tokens [MAXD], then the launch's own
 constexpr unsigned long long REUSE_W = 0x89aa289a0578ull; // (tenths, 4 bits each from the lowest: length 1 at confidence < .35, < .65, < .9, more; 2; 3)
 __device__ __forceinline__ int draft_reuse_row(int k, int a, int T, const volatile int * t, float conf, float & w) {
     int best = -1, len = 0;

@@ -223,8 +223,8 @@ class MKEngine {
     bool park_drop(int id);
     size_t park_need(int max_checkpoints) const;
 
-    // A conversation's state in the caller's buffers (the C API's mk_keep_*, whose header says what each takes; the server's
-    // saved conversations): what a prefill resumed at a checkpoint at P reads, the KV rows before P and the checkpoint.
+    // A conversation's state in the caller's buffers (the C API's mk_keep_*, whose header says what each takes):
+    // what a prefill resumed at a checkpoint at P reads, the KV rows before P and the checkpoint.
     // id 0: the engine's own sequence, else a parked entry. The reads wait for the launch stream and that checkpoint's
     // copies, not for the device: the keep-warm load goes on beside them.
     std::string keep_desc() const;

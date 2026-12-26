@@ -64,9 +64,6 @@ __device__ __forceinline__ void kvr_t4(const unsigned (&x)[4], unsigned (&y)[4])
     y[2] = __byte_perm(t2, t3, 0x5410), y[3] = __byte_perm(t2, t3, 0x7632);
 }
 
-// One row, one warp: lane l holds the rotated values 8 l .. 8 l + 7. w: 0 K, 1 V. Stored at bits (5, 6 or 8) in q / meta (null: only in the
-// ring) and, with a window ring (rq), at 8 bits in rq / rmeta. r is rounded up, so nothing is clipped, and S is scaled by <v, v> / <v, stored v>: the rounding
-// shrinks a row by about 0.2%. The approximate reciprocals only pick the grid, S is what the codes were made with
 __device__ __forceinline__ unsigned kvr_sbits(int lane, float S) { // S's bytes in words 0 and 1 of the 16 B (lanes 0 and 8)
     const unsigned s = __half_as_ushort(__float2half_rn(S));
     return lane == 0 ? s << 24 : lane == 8 ? (s >> 8) << 24 : 0u;
@@ -86,6 +83,9 @@ __device__ __forceinline__ void kvr_store8(int w, int8_t * q, __half * meta, con
     *reinterpret_cast<uint2 *>(q + lane * 8) = make_uint2(x[0], x[1]);
     if ((lane & 7) == 0) reinterpret_cast<unsigned *>(meta)[lane >> 3] = kvr_sbits(lane, S);
 }
+// One row, one warp: lane l holds the rotated values 8 l .. 8 l + 7. w: 0 K, 1 V. Stored at bits (5, 6 or 8) in q / meta (null: only in
+// the ring) and, with a window ring (rq), at 8 bits in rq / rmeta. r is rounded up, so nothing is clipped, and S is scaled by
+// <v, v> / <v, stored v>: the rounding shrinks a row by about 0.2%. The approximate reciprocals only pick the grid, S is the codes' own
 __device__ __forceinline__ void kvr_store(int w, int8_t * q, __half * meta, int8_t * rq, __half * rmeta, const float (&v)[8], int bits) {
     const int lane = threadIdx.x & 31;
     float hi = 0.f, lo = 0.f;

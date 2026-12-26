@@ -4,7 +4,8 @@
 // attn_core_row: split-K decode attention over (kv head, chunk) items on the row format, every row count and context. attn_core_t's
 // partition (attn_dims, attn_chunk), item prologue and results (partials, (m, l) in natural units), its own arithmetic: Q int8 with
 // one scale per row, a score = one int32 sum x Q's scale x K's scale + log2 of V's scale, P rounded to u8 against the row's largest
-// value in the tile (8 / 8 slots: to 16 bits, two products), P V in int32 per tile. Each of a row's floats depends on its own position and the keys before it alone, never on T.
+// value in the tile (8 / 8 slots: to 16 bits, two products), P V in int32 per tile. Each of a row's floats
+// depends on its own position and the keys before it alone, never on T.
 //
 // One block barrier per interval; tile t of the chunk goes through the intervals
 //   t - NSK        K(t) and V(t)'s 16 B per row are issued (t + 3 - NSV: V(t)'s codes)
@@ -51,9 +52,8 @@ __device__ __forceinline__ void kvr_cp_meta(int lane, const __half * s, unsigned
 
 // FINE: the 8 / 8 slots' instance, P in 16 bits (pk_attn9r's note)
 // The draft head's forms (T 1; mtp_attn.cuh has what they are for; DA 1: everything, np and t0 are 0; 2: a list, one row to store and
-// nothing to record): the query row at position n, the K / V rows of positions
-// n - r, r < R, stored from rows r of kbuf / vbuf; the np tiles of Bufs::da_ls, then those from tile t0 on; rec: the log of every
-// tile's softmax sum to Bufs::da_rec
+// nothing to record): the query row at position n, the K / V rows of positions n - r, r < R, stored from rows r of kbuf / vbuf; the
+// np tiles of Bufs::da_ls, then those from tile t0 on; rec: the log of every tile's softmax sum to Bufs::da_rec
 struct RowDA { int R, np, t0; bool rec; };
 template <int T, bool FINE, int DA = 0>
 __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, int b0, RowDA da = {1, 0, 0, false}) { // b0: att_rank
