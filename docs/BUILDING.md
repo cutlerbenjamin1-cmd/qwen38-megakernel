@@ -332,8 +332,8 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Exactness:** `python3 scripts/exactness.py -m <gguf>` (or `make exactness MK_MODEL=<gguf>`; Windows:
   `python scripts\exactness.py -m <gguf>`) checks the README's [exact output](../README.md#exact-output) claims on the
   GPU: greedy ids identical at 0, 4 and 7 drafts, on the parallel slots' decode kernel
-  (`MK_SOLO=0`, with the same draft counts) and without the MTP
-  layer, over up to 2,048 tokens at no drafts and 7, and under fifteen draft policies (the defaults, with `MK_POLICY`
+  (`MK_SOLO=0`, with the same draft counts), without the MTP
+  layer and with the main head on the sketch of the output layer (`MK_HEAD_SK=1`, every decoded row beside the full pass), over up to 2,048 tokens at no drafts and 7, and under fifteen draft policies (the defaults, with `MK_POLICY`
   empty whatever the caller set, and fourteen `MK_POLICY` settings); the exact-reuse state digest and ids
   independent of the prefill chunk size (the engine's `MK_VERBOSE` line must name each size it runs); a window of 8-bit
   rows beside the 8-bit cache (`MK_KV_WIN_ALL=1`: the presets' ring paths, on rows that make no difference) giving the

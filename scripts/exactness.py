@@ -18,7 +18,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN = os.name == "nt"
-LEGS = ("depth", "mtp", "long", "policy", "chunks", "window", "server", "park", "resume", "deep", "full", "agents", "agents2",
+LEGS = ("depth", "mtp", "sketch", "long", "policy", "chunks", "window", "server", "park", "resume", "deep", "full", "agents", "agents2",
         "agents3", "thinking", "image")
 # the KV caches the launchers offer (scripts/serve.sh and serve.bat use F above 176k); a prompt inside the 8-bit window
 # never reads a low-bit row.
@@ -692,6 +692,27 @@ class Check:
             else:
                 self.same(what, got)
 
+    def sketch(self):
+        """the main head on the sketch of the output layer (MK_HEAD_SK=1), every row beside the full pass (policy msk=2)"""
+        top = f"d{max(self.a.depths)}"
+        jobs = [(f"sketch_{p}", ["-p", t, "-d", top[1:]]) for p, t in PROMPTS.items()]
+        jobs += [("sketch_sampled", ["-p", PROMPTS["story"], "-d", top[1:]] + SAMPLED),
+                 ("sketch_top_p", ["-p", PROMPTS["story"], "-d", top[1:], "--temp", "1", "--top-p", "0.95", "--top-k", "0", "--seed", "7"]),
+                 ("sketch_top_k", ["-p", PROMPTS["story"], "-d", top[1:], "--temp", "1", "--top-p", "1", "--top-k", "20", "--seed", "7"]),
+                 ("sketch_penalty", ["-p", PROMPTS["story"], "-d", top[1:], "--presence-penalty", "0.5", "--frequency-penalty", "0.3"] + SAMPLED)]
+        self.batch("sketch", jobs, env={"MK_HEAD_SK": "1", "MK_POLICY": "msk=2"})
+        if self.err_has("sketch", r"MK_HEAD_SK ignored"):
+            print("     (this GPU is too small for MK_HEAD_SK=1: not compared)", flush=True)
+            return
+        for p in PROMPTS:
+            self.same(f"sketch, {p} prompt: greedy ids of the main head on the sketch (MK_HEAD_SK=1) equal those of the full pass",
+                      {top: self.rec.get(f"cli/{p}/{top}"), "sketch": self.ran(f"cli/{p}/sketch", f"sketch_{p}")})
+        self.same("sketch, sampled: the reply on the sketch equals the full pass's of the same seed",
+                  {top: self.rec.get("cli/story/sampled"), "sketch": self.ran("cli/story/sketch_sampled", "sketch_sampled")})
+        what = "sketch: every decoded row keeps the candidates of the full pass, bit for bit (greedy, sampled, top_k off, top_p off, penalties)"
+        m = re.search(r"output sketch: (\d+) rows compared with the full pass, (\d+) differ", tail(self.path("sketch", "err"), 200))
+        self.verdict(m is not None and int(m[1]) > 0 and int(m[2]) == 0, what, m[0] if m else "the run did not report its comparison")
+
     def long(self):
         # ("code": past a preset's window, and with an essay to write: asked about the functions, the model stops near 600 tokens)
         top, sources = max(self.a.depths), {"code": ["-f", self.long_file(ESSAY)], "essay": ["-p", ESSAY]}
@@ -1162,6 +1183,8 @@ def main():
         ap.error(f"--legs: some of {', '.join(LEGS)}")
     if "depth" in a.legs and len(a.depths) < 2:
         ap.error("--depths: the depth check compares two depths or more")
+    if "sketch" in a.legs and "depth" not in a.legs:
+        ap.error("--legs: sketch compares with the depth check's runs")
     if "mtp" in a.legs and "depth" not in a.legs:
         ap.error("--legs: mtp compares against the depth check's ids, so it needs depth too")
     if "policy" in a.legs and "long" not in a.legs:
