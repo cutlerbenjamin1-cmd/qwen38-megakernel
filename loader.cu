@@ -1132,7 +1132,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     // (a list whose share of a block passes the kernel's estimates in shared memory keeps the row-by-row head)
     draft_sk = mkenv::env_ll("MK_DRAFT_SK", 1, 0, 1) != 0 && has_mtp && !dv_file.empty() &&
                16 * (((int) dv_file.size() / 16 + 1) / nsm + 1) + 2 * (DV_EXTRA / 2 / nsm + 1) <= SKD_CAP;
-    const bool dq4_load = draft_q4 && !draft_sk; // (with the sketch only the slots' batched heads read it: slots_open makes it)
+    const bool dq4_load = draft_q4 && !draft_sk; // (with the sketch only batched draft heads can need it: slots_open makes it)
     // (its bounds of 8 rows fill a block's shared memory at 190 tiles: a smaller GPU's blocks would hold more)
     const auto want_sk = mkenv::opt_ll("MK_HEAD_SK", 0, 1);
     head_sk = want_sk && *want_sk == 1;

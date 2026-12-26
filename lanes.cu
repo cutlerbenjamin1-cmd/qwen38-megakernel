@@ -554,8 +554,8 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         if (lctx < 2 * ATT_BUCKET) throw std::runtime_error("parallel slots: not enough free device memory");
     }
     // the slots' device memory and the reserve against the free memory, before any of it is allocated: past it a driver with the
-    // CUDA sysmem fallback (Windows and WSL2, on by default) does not fail but puts the rest in system memory, charged to Windows commit, and the KV cache is then read over PCIe (4 x 200000
-    // positions beside a ctx 8192 engine on a 24 GB GPU: ~26 GB of it, Windows commit down to 0 free).
+    // CUDA sysmem fallback (Windows and WSL2, on by default) does not fail but puts the rest in system memory, charged to
+    // Windows commit, and the KV cache is then read over PCIe.
     // MK_SLOT_SPILL=1: no check (the driver decides).
     if (mkenv::env_int("MK_SLOT_SPILL", 0) == 0) {
         const size_t need = slots_need(lctx), reserve = slot_reserve(), free_b = free_mem();
@@ -569,7 +569,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
             throw std::runtime_error(msg);
         }
     }
-    if (scr || (skb && sk_mem)) { // (before the lanes copy hb; the table may be gone by now)
+    if (scr || (skb && sk_mem)) { // (before the lanes copy hb; sk_mem: the table may have made room for the slots)
         hb.lmscr = dalloc<float>(scr ? lmscr_n() : LMSCR_SK);
         CK(mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr)));
     }
@@ -828,7 +828,7 @@ std::vector<int> MKEngine::Impl::lanes_T(const std::vector<int> & ks) const {
         return p;
     };
     int rows = 0;
-    float gain = 0.f; // the tokens that drafts behind the third bring (fitted on logged cycles: 3 p^2, p the first three's chance)
+    float gain = 0.f; // the tokens that drafts behind the third bring (about 3 p^2, p the first three's chance)
     for (int i = 0; i < nl; i++) {
         const Lane & l = lanes[ks[i]];
         const bool on = live == ks[i];

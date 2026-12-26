@@ -109,8 +109,8 @@ struct MKEngine::Impl {
         // the draft vocabulary. newest: of a sequence with more than DV_WORDS words, those used last (0: the first); feed: in a
         // sampled reply also the best `feed` words of each verified row (0: none)
         int newest = 1, feed = 8;
-        // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5). mix8: 8-row launches gain
-        // from about 27k positions on (attn_core -3% at 45k, -5.8% at 109k), launches of up to 5 rows at no context
+        // forms of the decode kernel's phases that give the same bits (ModelW::tune, mix8, mix5). 8-row launches gain from
+        // about 27k positions on, launches of up to 5 rows at no context
         int tune = TUNE_ALL, mix8 = 28672, mix5 = INT_MAX;
         // mtp1: in contexts of dlfrom positions and more the draft head's passes run one row from the attention on, the same drafts
         // (ModelW::mtp1). With it, dlist: the draft steps after a launch's first read this many blocks of 32 positions, those that
@@ -618,16 +618,16 @@ struct MKEngine::Impl {
     bool dq4_slots = false; // slots_open made the copy: it goes with the slots
     void dq4_place(const std::vector<int> & ids, std::vector<uint8_t> q); // the copy (empty: made here) on the device, hw's
 
-    // MK_DRAFT_SK (default 1): the draft head of one sequence screens the draft vocabulary with a 1-bit sketch of its rows
-    // (sketch.cu, sketch.cuh; 11 MiB) and scores the best 8 rows of each block with lm_head's own, an eighth of the Q4_K
-    // copy's bytes per draft. Only the drafts can change. The batched launches' draft heads read the Q4_K copy: with the
-    // sketch, slots_open makes it (or policy dq4=1). Policy key dsk=0|1 switches it.
     // the loud channel (LayerW::hmix, hffn; MK_LOUD): the residual channel that the file's norms name, -1: none; per layer the split's
     // {dattn, dpost, hmix, hffn}, which set_loud puts into cW
     int loud_channel();
     void loud_layer(int i);
     bool set_loud(bool on); // (hw only) true: it changed
     std::vector<std::array<const float *, 4>> loud_p;
+    // MK_DRAFT_SK (default 1): the draft head screens the draft vocabulary with a 1-bit sketch of its rows (sketch.cu, sketch.cuh;
+    // 11 MiB) and scores the best 8 rows of each block with lm_head's own, an eighth of the Q4_K copy's bytes per draft. Only the
+    // drafts can change. Batched draft heads that cannot run on it (sk_lanes_on) read the Q4_K copy, which slots_open makes.
+    // Policy key dsk=0|1 switches it.
     bool draft_sk = true;
     int sk_rows = 0; // rows of the table the draft head screens (0: none)
     // MK_HEAD_SK: the main head of decode launches reads the sketch of the whole output layer (165 MiB; the draft
@@ -856,7 +856,7 @@ struct MKEngine::Impl {
     // A window-ring cache above 96k positions fills the card, and MK_EXACT runs its prefill attention in pieces that end at
     // multiples of ATT_BUCKET: 1280 = 2 ATT_BUCKET reads a prompt from a bucket's start in whole ones (~2.4% faster
     // prefill at 258k than 1024), and so does 640, where 512 cuts every bucket in two. On 100 SMs or more 1920 = 3
-    // ATT_BUCKET: at 1280 the weight products' last wave of blocks is half empty there (by a model 5% slower than at 1024)
+    // ATT_BUCKET: at 1280 the weight products' last wave of blocks is half empty there (an estimated 5% slower than at 1024)
     template <class Fits> static int pf_cap_fit(bool set, int ctx, bool ex, bool rings, int nsm, Fits fits) {
         if (set) return 2048;
         if (ex && rings && ctx > 96000) {
@@ -881,13 +881,13 @@ struct MKEngine::Impl {
     // copies. 0: off, 2: on, and lent_ready compares the bytes on the device with lent_host (tests)
     int pf_head = 0;
     bool pf_own = false;            // hp is a scratch of its own (pf_use), hp_other the lent one
-    bool pf_apart = false;          // MK_PF_HEAD=0 as this prefill found it: one load can time both
+    bool pf_apart = false;          // MK_PF_HEAD=0, read at every prefill: one load can time both
     PBufs hp_other{};               // (cap 0: not allocated)
     float * stg_other = nullptr;    // (pf_stg that goes with it)
     uint8_t * lent_host = nullptr;
     size_t lent_n = 0;
     ByteRanges lent;                // the bytes that hold scratch
-    size_t lent_moved = 0;          // (bytes given back since pf_run began: MK_PF_GAPS)
+    size_t lent_moved = 0;          // (the bytes this pf_run gave back: MK_PF_GAPS)
     cudaStream_t lent_st = nullptr;
     cudaEvent_t lent_ev = nullptr, lent_done = nullptr, lent_t = nullptr;
     bool lent_busy = false;         // copies on lent_st that stream 0 has not waited for
@@ -967,7 +967,7 @@ struct MKEngine::Impl {
     // late: a lent scratch, the last attention layer: each partial slot also has to come back before the first launch, so a
     // plan pays for the slots whose copies do not fit beside the layer's FFN and the MTP part
     ExPlan ex_plan(int T, int n0, std::pair<size_t, size_t> cap, bool late = false);
-    bool pf_late = false; // (pf_run: the attention launched now is that one)
+    bool pf_late = false; // (pf_run: the attention it launches is that one)
     void ex_extent(const ExPlan & p, int T, size_t (&n)[2]) const; // a plan's partial sums for T queries: bytes in each buffer
     // (r0: the queries are chunk rows r0 .. r0 + T - 1 at positions n ..: MK_EXACT with KV window rings, see pf_run)
     void attn(int T, int n, int slot, int r0 = 0);
@@ -990,7 +990,7 @@ struct MKEngine::Impl {
     // stays whole, so that the last kernel to finish is stream 0's
     struct PfPart { int rows, nb; };
     int pf_part_lvl = 2;
-    bool pf_beside = false; // (pf_run: a side stream's GEMM runs next to the ones launched now)
+    bool pf_beside = false; // (pf_run: a side stream's GEMM runs next to the ones it launches)
     int pf_parts(int ntok, int nrt, bool whole, PfPart (&part)[2]) const; // the parts used
     template <class F> void pf_part_run(int ntok, int nrt, const pf::Out & O, cudaStream_t st, F launch) {
         PfPart part[2];
