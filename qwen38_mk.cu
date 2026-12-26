@@ -5525,6 +5525,82 @@ __device__ __noinline__ int draft_sample_ol(int top_k, float temp, float top_p, 
     return draft_sample(S, src, dst, pos);
 }
 
+// The rows behind a rejection, used again by the drafts that follow (Launch::reuse): a launch that rejects draft a + 1 has the
+// main model's distributions behind the rejected tokens too. Where the new chain comes back to one of those tokens, that row
+// answers the same question from almost the same text, better than the draft head does. The draft is then drawn from
+// (1 - w) q' + w p_old, which is written to dq as the proposal it is, so the output keeps its distribution. The old rows
+// depend on drafts and numbers of positions that are drafted again: only with the block rule's numbers (launch_salt).
+// draft_reuse_row: the row (index into the launch's rows, -1: none) whose context has the longest common end with that of
+// draft k + 1, at least its last token and up to 3 tokens: a row for the same position or the one before or after (the old
+// draft had one token less or more); w: its weight by that length and the draft head's confidence (fitted on logged
+// replies). a: accepted drafts, T: the launch's rows, t: the new tokens [MAXD], then the launch's own
+constexpr unsigned long long REUSE_W = 0x999678047ull; // (tenths, 4 bits each from the lowest: length 1 at confidence < .5, < .85, more; 2; 3)
+__device__ __forceinline__ int draft_reuse_row(int k, int a, int T, const volatile int * t, float conf, float & w) {
+    int best = -1, len = 0;
+    for (int s = 0; s < 3; s++) {
+        const int j = a + 1 + k + (s == 0 ? 0 : s == 1 ? -1 : 1);
+        if (j <= a || j >= T) continue;
+        int l = 0;
+        // (the new context: the new tokens, before them the accepted ones, old[.. a])
+        while (l < 3 && j - l >= 0 && a + 1 + k - l >= 0 && (l <= k ? t[k - l] : t[MAXD + a + 1 + k - l]) == t[MAXD + j - l]) l++;
+        if (l > len) {
+            len = l;
+            best = j;
+        }
+    }
+    w = best < 0 ? 0.f : (float) ((REUSE_W >> (4 * ((len - 1) * 3 + (conf >= .5f) + (conf >= .85f)))) & 15) * .1f;
+    return best;
+}
+// the draft drawn from the mix, as draft_sample from q'; -1: one of the two has no finite best logit, nothing is written.
+// c: the draft head's candidates in shared memory with room for 3 more rows (SM_CAND, whose rows 1 .. a draft head leaves
+// unused); j: the old row in cB.cand; lse, conf: the draft head's log-sum-exp and confidence. c[REUSE_CONF].x: the mix's
+// largest probability, the confidence for the gates
+constexpr int REUSE_CONF = 4 * TOPK_MAX - 1;
+__device__ __noinline__ int draft_reuse_ol(int top_k, float temp, float top_p, float min_p, unsigned long long seed, float2 * c,
+                                           int j, float w, float lse, float conf, float2 * dst, unsigned long long pos) {
+    Launch S{}; // (the fields cand_probs reads)
+    S.top_k = top_k;
+    S.temp = temp;
+    S.top_p = top_p;
+    S.min_p = min_p;
+    float2 * const old = c + TOPK_MAX, * const mix = c + 2 * TOPK_MAX;
+    float (&p)[TOPK_MAX] = *reinterpret_cast<float (*)[TOPK_MAX]>(c + 3 * TOPK_MAX);
+    for (int i = 0; i < TOPK_MAX; i++) old[i] = cB.cand[j * TOPK_MAX + i];
+    int n = cand_probs(c, S, p);
+    if (n == 0 || !(fabsf(old[0].x) < INFINITY)) return -1;
+    for (int i = 0; i < n; i++) mix[i] = make_float2((1.f - w) * p[i], c[i].y);
+    const int K = cand_probs(old, S, p);
+    float top = 0.f; // (over the old row's words and the draft head's first)
+    for (int i = 0; i < K; i++) {
+        const int id = __float_as_int(old[i].y);
+        int m = 0;
+        while (m < n && __float_as_int(mix[m].y) != id) m++;
+        if (m == n) {
+            if (n == TOPK_MAX) break; // (a full list: the old row's rarest words stay out)
+            mix[n++] = make_float2(0.f, old[i].y);
+        }
+        mix[m].x += w * p[i];
+        float raw = 0.f; // (the word under the draft head's own softmax, as conf)
+        for (int q = 0; q < TOPK_MAX; q++)
+            if (__float_as_int(c[q].y) == id) raw = expf(c[q].x - lse);
+        top = fmaxf(top, (1.f - w) * raw + w * p[i]);
+    }
+    c[REUSE_CONF].x = fminf(fmaxf(top, (1.f - w) * conf), 1.f);
+    float s = 0.f;
+    for (int i = 0; i < n; i++) s += mix[i].x;
+    float x = urand(seed ^ 0xD1B54A32D192ED03ull, pos) * s;
+    int pick = -1;
+    for (int i = 0; i < n; i++) {
+        if (pick < 0) {
+            x -= mix[i].x;
+            if (x < 0.f) pick = __float_as_int(mix[i].y);
+        }
+        dst[i] = make_float2(mix[i].x / s, mix[i].y);
+    }
+    if (n < TOPK_MAX) dst[n] = make_float2(0.f, __int_as_float(-1));
+    return pick >= 0 ? pick : __float_as_int(mix[n - 1].y);
+}
+
 // Sampled targets for the verified rows.  Point-mass drafts (argmax of the MTP): draft token d at row
 // i is accepted with probability p_i(d); on rejection the row's token is drawn from p_i without d.
 // Sampled drafts (Ctl::dsmp, d ~ q'_i): accepted with probability min(1, p_i(d) / q'_i(d)); on
@@ -5743,10 +5819,14 @@ __device__ void main_control(int mode, int last, int T, const int * tgt, bool pe
         nout = a + 1;
         c->n_acc = a;
         c->dn_c = n + 1;
+        c->old_T = T;
+#pragma unroll
+        for (int i = 0; i < MAXD; i++) c->old[i] = tk[i]; // (draft_reuse: the new drafts take their place)
     } else {
         a = T - 1;
         c->dn_c = n + T;
         c->n_acc = 0;
+        c->old_T = 0;
         if (last) {
             bonus = tgt[0];
             c->out[0] = bonus;
@@ -6260,6 +6340,7 @@ enum {
     MS_LI, MS_ND, MS_SMP, MS_PRES, MS_FREQ, MS_P, MS_I, MS_POS0, MS_K, MS_LG,
     MS_GCH, // the launch's gate_chain (mtp_tail)
     MS_RT, MS_DONE, MS_WANT, // mtp_tail's catch-up rows, those done, the last catch-up pass's logits
+    MS_ACC, MS_OLD, // draft_reuse: the launch's accepted drafts and its rows (0: no row behind a rejection, or not asked for)
     MS_N
 };
 __shared__ volatile int s_mtp[MS_N];
@@ -6268,10 +6349,13 @@ __shared__ const Launch * volatile s_mtp_pl;
 // gate_chain and spec_smp (s_mtp) and the chain so far (LM_DCH) from shared memory: read from the launch's parameter
 // buffer and ctl after lm_head returns, they would add an L2 round trip to the serial path of every draft step
 __shared__ volatile float s_mtpg[2][MAXD - 1];
+// draft_reuse: the last token and the drafts so far, then the tokens of the launch's own rows; warp 1 of every block copies
+// them while the pass's first phase runs
+__shared__ volatile int s_mtpt[2 * MAXD];
 // mk_cycle's static shared memory: every __shared__ variable above, here and in wv.cuh, s_view as 4 bytes (s_mtp_pl's 8-byte
 // alignment pads at most 4). A block gets 99 KB of a 128 KB SM's L1: a new variable goes into this sum
 constexpr int SM_STATIC = 4 /* s_view */ + sizeof(s_bar_k) + sizeof(s_bar0) + sizeof(s_c1b) + sizeof(s_k5h) + sizeof(s_k5e) +
-                          sizeof(s_c1n) + sizeof(s_mlw) + sizeof(s_mlb) + sizeof(s_mlp) + sizeof(s_mtp) + sizeof(s_mtp_pl) + sizeof(s_mtpg);
+                          sizeof(s_c1n) + sizeof(s_mlw) + sizeof(s_mlb) + sizeof(s_mlp) + sizeof(s_mtp) + sizeof(s_mtp_pl) + sizeof(s_mtpg) + sizeof(s_mtpt);
 static_assert(SM_TOTAL + SM_STATIC + 4 <= 99 * 1024, "mk_cycle's dynamic + static shared memory");
 
 // one MTP pass over R consecutive positions; rows read from ctl (catch-up: row0) or a draft row (draft_idx; dtok: its
@@ -6317,6 +6401,10 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
         s_mtp[MS_POS0] = pos0;
         s_mtp[MS_K] = draft_row ? draft_idx : 0; // this pass produces draft k + 1 (tok[k + 1])
         s_mtp[MS_LG] = logits;
+    }
+    if (logits && threadIdx.x >= 32 && threadIdx.x < 32 + 2 * MAXD && s_mtp[MS_OLD]) {
+        const int i = threadIdx.x - 32;
+        s_mtpt[i] = i < MAXD ? vc->tok[i] : vc->old[i - MAXD];
     }
 
     // M0: concat(enorm(embed(tok)), hnorm(h_prev)) -> qe (mtp_m0_block, M0_NB blocks per row)
@@ -6405,9 +6493,19 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
                 const Launch P = li < 0 ? PL : lane_launch(PL, li);
                 const int mp = c->mtp_P; // (the drafts' launch starts there)
                 if (li < 0 && PL.blk) smp = 2;
-                dt = draft_sample_ol(P.top_k, P.temp, P.top_p, P.min_p, smp == 2 ? P.seed ^ launch_salt(mp) : P.seed,
-                                     reinterpret_cast<const float2 *>(sm + SM_CAND), cB.dq + k * TOPK_MAX,
-                                     (unsigned long long) mp + 1 + k);
+                const unsigned long long seed = smp == 2 ? P.seed ^ launch_salt(mp) : P.seed;
+                float w = 0.f; // (the weight of the old row j)
+                const int j = s_mtp[MS_OLD] ? draft_reuse_row(k, s_mtp[MS_ACC], s_mtp[MS_OLD], s_mtpt, conf, w) : -1;
+                float2 * const cd = reinterpret_cast<float2 *>(sm + SM_CAND);
+                dt = -1;
+                if (w > 0.f) {
+                    dt = draft_reuse_ol(P.top_k, P.temp, P.top_p, P.min_p, seed, cd, j, w, mm[LM_LSE], conf, cB.dq + k * TOPK_MAX,
+                                        (unsigned long long) mp + 1 + k);
+                    if (dt >= 0) conf = cd[REUSE_CONF].x;
+                }
+                if (dt < 0)
+                    dt = draft_sample_ol(P.top_k, P.temp, P.top_p, P.min_p, seed, cd, cB.dq + k * TOPK_MAX,
+                                         (unsigned long long) mp + 1 + k);
             } else {
                 dt = s_tok[0];
             }
@@ -6536,6 +6634,7 @@ __device__ __noinline__ void mtp_tail(const Launch & PL, int li, unsigned & epoc
         const int smp = li < 0 ? PL.spec_smp : PL.ln[li].spec_smp; // (lane_launch's spec_smp)
         const int pres = __float_as_int(PL.pres), freq = __float_as_int(PL.freq);
         const int gch = PL.gate_chain; // (the gates: the launch's, lane_launch keeps them)
+        const int acc = vc->n_acc, old = li < 0 && PL.blk && PL.reuse ? vc->old_T : 0;
         float gd[MAXD - 1], gs[MAXD - 1];
 #pragma unroll
         for (int k = 0; k < MAXD - 1; k++) {
@@ -6554,6 +6653,8 @@ __device__ __noinline__ void mtp_tail(const Launch & PL, int li, unsigned & epoc
         s_mtp[MS_WANT] = lgv && nd > 0; // (the last catch-up pass computes the draft head's logits)
         s_mtp_pl = &PL;
         s_mtp[MS_GCH] = gch;
+        s_mtp[MS_ACC] = acc;
+        s_mtp[MS_OLD] = old > acc + 1 ? old : 0;
 #pragma unroll
         for (int k = 0; k < MAXD - 1; k++) {
             s_mtpg[0][k] = gd[k];

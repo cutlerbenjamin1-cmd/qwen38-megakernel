@@ -97,6 +97,7 @@ struct MKEngine::Impl {
         // their drafts by position
         int blk = 0;
         float bstop = 0.3f;
+        int reuse = 0; // with blk: the rows behind a rejection help the next drafts (Launch::reuse)
         // lookup (copy) drafts (step_live, cp_plan): copy 1 proposes the tokens that followed the newest earlier occurrence
         // of the sequence's last cmin tokens (a lookup cycle accepting fewer than cmiss of them doubles that length, up to
         // cmax; one accepting all steps it back down); ctail: the MTP drafts kept at the tail of a lookup cycle whose

@@ -402,7 +402,8 @@ struct Ctl {
     int nd_prod, nd_stop;
     int dsmp; // the drafts in tok[1..] were sampled from q' (cB.dq; speculative sampling with sampled drafts): 1, or 2 when
               // their random numbers carried the launch's salt (Launch::blk). 0: point masses
-    int pad[4];
+    int old_T, old[MAXD]; // the last decode launch's rows and their tokens (tok before the new drafts overwrite it); 0: none
+    int pad[3];
 };
 static_assert(sizeof(Ctl) % 4 == 0 && sizeof(Ctl) / 4 <= NT, "the ctl egress copies Ctl one 4-byte word per thread of a block");
 
@@ -519,6 +520,9 @@ struct Launch {
     // sampled drafts of a solo launch: 1: the verify rows judge them as one block (sample_block), and the random numbers of
     // the drafts and of that test carry the launch's start position (launch_salt); 0: the per-token rule, numbers by position
     int blk;
+    // with blk: a draft step whose context ends like that of a row behind the last rejection mixes this row's distribution
+    // into its own (draft_reuse)
+    int reuse;
 };
 constexpr int TOPK_MAX = 32; // candidates kept per main lm_head row when sampling
 constexpr int LM_RB = 16;    // rows per block in Bufs::blk_best: lm_head<16> (the deep and the 16-row batched passes)

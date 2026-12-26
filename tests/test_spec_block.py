@@ -10,6 +10,7 @@ import ctypes
 import math
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -21,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 from cxx_probe import EXPORT, NO_CXX, compiler, unload  # noqa: E402
-from test_lane_dv import _cut  # noqa: E402
+from test_lane_dv import ROOT, _cut  # noqa: E402
 
 import spec_cycles  # noqa: E402
 
@@ -30,7 +31,8 @@ TOPK_MAX = 32
 SALT = "((unsigned long long) n + 1) * 0xD6E8FEB86659FD93ull"
 FUNCS = ("__device__ __forceinline__ float urand(", "__device__ __forceinline__ unsigned long long launch_salt(",
          "__device__ int cand_probs(", "__device__ int cand_draw(", "__device__ __forceinline__ float dq_prob(",
-         "__device__ __forceinline__ int draft_sample(", "__device__ __forceinline__ void sample_targets(",
+         "__device__ __forceinline__ int draft_sample(", "__device__ __forceinline__ int draft_reuse_row(",
+         "__device__ __noinline__ int draft_reuse_ol(", "__device__ __forceinline__ void sample_targets(",
          "__device__ __forceinline__ void sample_block(", "__device__ __noinline__ void sample_targets_ol(")
 
 TU = EXPORT + r"""
@@ -44,14 +46,15 @@ TU = EXPORT + r"""
 using std::min;
 using std::max;
 struct float2 { float x, y; };
+constexpr int TOPK_MAX = 32, MAXD = 8, V = 6, REUSE_CONF = 4 * TOPK_MAX - 1;
 static float2 make_float2(float x, float y) { return {x, y}; }
 static int __float_as_int(float x) { int i; memcpy(&i, &x, 4); return i; }
 static float __int_as_float(int x) { float f; memcpy(&f, &x, 4); return f; }
-constexpr int TOPK_MAX = 32, MAXD = 8, V = 6;
 enum { MODE_PREFILL = 0, MODE_DECODE = 1 };
 struct Launch { int mode, top_k; float temp, top_p, min_p; unsigned long long seed; };
 struct Ctl { int n, tok[MAXD], dsmp; };
-static struct { Ctl * ctl; int err[2]; } cB;
+static struct { Ctl * ctl; int err[2]; float2 * cand; } cB;
+@WEIGHTS@
 @FUNCS@
 static Ctl C;
 static float2 DQ[MAXD * TOPK_MAX], CAND[MAXD * TOPK_MAX];
@@ -76,37 +79,40 @@ EXPORT int mkt_rule(int blk, int top_k, float temp, float top_p, float min_p, un
 // after the tokens a, b. rule: 0 per token, 1 block, 2 alternating launch by launch (a slot alone and beside others: a launch
 // makes its drafts, and the next one verifies them, by its own rule's keys). gate: the running confidence after draft 2 below
 // which the chain stops (chain2: of the drafted words instead of the best ones). edge: rows of one launch end at multiples of
-// it. old: the weight of a rejected row in the next chain's proposal at its position. cnt: how often each reply came
+// it. reuse: rows behind a rejection mixed into the next chain's proposals (made: those). cnt: how often each reply came
 EXPORT long long mkt_run(const double * pt, const double * qt, long long replies, int K, int rule, double gate, int chain2, int edge,
-                         double old, unsigned long long seed0, long long * cnt) {
+                         int reuse, unsigned long long seed0, long long * cnt, long long * made) {
     constexpr int OUT = 3;
     cB.ctl = &C;
+    cB.cand = CAND;
     cB.err[0] = 0;
-    long long launches = 0;
+    made[1] = 0;
+    long long launches = 0, drafts = 0;
     unsigned long long s = seed0;
     for (long long r = 0; r < replies; r++) {
         s = s * 6364136223846793005ull + 1442695040888963407ull;
         const unsigned long long seed = s ^ (s >> 29);
         int seq[64] = {0, 1};
         int len = 2, k_made = 0, l = 0;
-        double rej[MAXD + 1][V];
-        int rej0 = 0, rejn = 0; // (the last launch's rows behind its rejection: row i's position rej0 + i, target)
+        int old_T = 0, acc = 0, t[2 * MAXD]; // (the last launch's rows, its accepted drafts; the new tokens, then its own)
         Launch P{MODE_DECODE, 0, 1.f, 1.f, 0.f, seed};
         const auto chain = [&](int blk) { // the drafts of the launch that starts at the sequence's last token
             C.n = len - 1, C.tok[0] = seq[len - 1], C.dsmp = 1 + blk;
             int a = seq[len - 2], b = seq[len - 1];
             double ch = 1;
             for (k_made = 0; k_made < K;) {
-                double q[V], m = 0, sum = 0;
-                const double * q0 = qt + (a * V + b) * V;
-                const int pos = len + k_made, i = pos - rej0;
-                for (int x = 0; x < V; x++) q[x] = old > 0 && i >= 0 && i < rejn ? (1 - old) * q0[x] + old * rej[i][x] : q0[x];
-                for (int x = 0; x < V; x++) sum += q[x], m = max(m, q[x]);
-                float2 c[TOPK_MAX];
+                const double * q = qt + (a * V + b) * V;
+                const unsigned long long pos = len + k_made;
+                float2 c[4 * TOPK_MAX], * const dq = DQ + k_made * TOPK_MAX;
                 row(c, q);
-                const int d = draft_sample(P, c, DQ + k_made * TOPK_MAX, (unsigned long long) pos);
+                float conf = (float) *std::max_element(q, q + V), w = 0;
+                for (int i = 0; i < MAXD; i++) t[i] = C.tok[i];
+                const int j = reuse && old_T > acc + 1 ? draft_reuse_row(k_made, acc, old_T, t, conf, w) : -1;
+                int d = w > 0 ? draft_reuse_ol(0, 1.f, 1.f, 0.f, P.seed, c, j, w, 0.f, conf, dq, pos) : -1;
+                if (d >= 0) made[1]++, conf = c[REUSE_CONF].x;
+                else d = draft_sample(P, c, dq, pos);
                 C.tok[1 + k_made++] = d;
-                ch *= (chain2 ? q[d] : m) / sum;
+                ch *= chain2 ? dq_prob(dq, d) : conf;
                 if (k_made == 2 && ch < gate) break;
                 a = b, b = d;
             }
@@ -116,23 +122,21 @@ EXPORT long long mkt_run(const double * pt, const double * qt, long long replies
         keyed(blk);
         chain(blk);
         while (len < 2 + OUT) {
-            launches++, l++;
-            const int n = len - 1;
+            launches++, l++, drafts += k_made;
             int T = 1 + k_made;
-            if (edge) T = min(T, edge - n % edge);
+            if (edge) T = min(T, edge - (len - 1) % edge);
             int a = seq[len - 2], b = seq[len - 1];
-            const double * pr[MAXD];
             for (int i = 0; i < T; i++) {
-                row(CAND + i * TOPK_MAX, pr[i] = pt + (a * V + b) * V);
+                row(CAND + i * TOPK_MAX, pt + (a * V + b) * V);
                 if (i + 1 < T) a = b, b = C.tok[i + 1];
             }
             int tg[MAXD];
             sample_targets_ol(MODE_DECODE, C.dsmp == 2, 0, 1.f, 1.f, 0.f, seed, T, T, tg, CAND, DQ);
-            int acc = 0;
+            acc = 0;
             while (acc < T - 1 && tg[acc] == C.tok[acc + 1]) acc++;
             for (int i = 0; i <= acc; i++) seq[len++] = tg[i];
-            rej0 = n + 1, rejn = T;
-            for (int i = 0; i < T; i++) memcpy(rej[i], pr[i], sizeof(rej[i]));
+            old_T = T;
+            for (int i = 0; i < T; i++) t[MAXD + i] = C.tok[i];
             if (rule == 2) blk = l & 1;
             keyed(blk);
             chain(blk);
@@ -141,12 +145,13 @@ EXPORT long long mkt_run(const double * pt, const double * qt, long long replies
         for (int i = 0; i < OUT; i++) h = h * V + seq[2 + i];
         cnt[h]++;
     }
+    made[0] = drafts;
     return cB.err[0] ? -1 : launches;
 }
 """
 
 
-def tables(seed, alpha=0.3, mix=0.5):
+def tables(seed, alpha=0.08, mix=0.3):
     """random target and drafter: [a][b][x], the chance of token x after the tokens a, b"""
     rng = random.Random(seed)
 
@@ -174,7 +179,8 @@ def build(d, salt=SALT, name="rules", flags=()):
     if funcs.count(SALT) != 1:
         raise LookupError("launch_salt changed: update tests/test_spec_block.py")
     src, lib = Path(d, name + ".cpp"), Path(d, name + (".dll" if os.name == "nt" else ".so"))
-    src.write_text(TU.replace("@FUNCS@", funcs.replace(SALT, salt)), encoding="utf-8")
+    w = re.search(r"^constexpr unsigned long long REUSE_W = .*$", Path(ROOT, "qwen38_mk.cu").read_text(encoding="utf-8"), re.M)
+    src.write_text(TU.replace("@WEIGHTS@", w.group(0)).replace("@FUNCS@", funcs.replace(SALT, salt)), encoding="utf-8")
     line = cmd(src.name, lib.name) + list(flags)
     r = subprocess.run(line, cwd=d, capture_output=True, text=True, timeout=300)
     if r.returncode:
@@ -182,21 +188,23 @@ def build(d, salt=SALT, name="rules", flags=()):
     L = ctypes.CDLL(str(lib))
     c_int, c_float, c_ull, c_ll, pd = ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong, ctypes.c_longlong, ctypes.POINTER(ctypes.c_double)
     L.mkt_run.restype = c_ll
-    L.mkt_run.argtypes = [pd, pd, c_ll, c_int, c_int, ctypes.c_double, c_int, c_int, ctypes.c_double, c_ull, ctypes.POINTER(c_ll)]
+    L.mkt_run.argtypes = [pd, pd, c_ll, c_int, c_int, ctypes.c_double, c_int, c_int, c_int, c_ull, ctypes.POINTER(c_ll),
+                          ctypes.POINTER(c_ll)]
     L.mkt_rule.argtypes = [c_int, c_int, c_float, c_float, c_float, c_ull, c_int, c_int, ctypes.POINTER(c_int), ctypes.c_char_p,
                            ctypes.c_char_p, ctypes.POINTER(c_int)]
     return L
 
 
-def run(L, seed, replies, drafts, rule, gate=0.0, chain2=0, edge=0, old=0.0, start=0, **kw):
-    """(how many standard deviations the replies' chi-square lies above its mean, launches per reply)"""
+def run(L, seed, replies, drafts, rule, gate=0.0, chain2=0, edge=0, reuse=0, start=0, **kw):
+    """(how many standard deviations the replies' chi-square lies above its mean, launches per reply, drafts per launch, drafts from a
+    mix with a rejected row per launch)"""
     p, q = tables(seed, **kw)
     flat = [(ctypes.c_double * V ** 3)(*sum(t, [])) for t in (p, q)]
-    cnt = (ctypes.c_longlong * V ** OUT)()
-    n = L.mkt_run(*flat, replies, drafts, rule, gate, chain2, edge, old, 1000003 * seed + start, cnt)
+    cnt, made = (ctypes.c_longlong * V ** OUT)(), (ctypes.c_longlong * 2)()
+    n = L.mkt_run(*flat, replies, drafts, rule, gate, chain2, edge, reuse, 1000003 * seed + start, cnt, made)
     if n < 0:
         raise RuntimeError("a row without a distribution")
-    return z_of(cnt, law(p), replies), n / replies
+    return z_of(cnt, law(p), replies), n / replies, made[0] / n, made[1] / n
 
 
 def z_of(cnt, probs, replies):
@@ -213,8 +221,8 @@ def z_of(cnt, probs, replies):
 
 
 REPLIES = 400000
-# (drafts, gate, chain2, edge, old)
-SHAPES = ((4, 0.0, 0, 0, 0.0), (7, 0.5, 0, 0, 0.0), (7, 0.3, 1, 0, 0.0), (5, 0.0, 0, 4, 0.0), (4, 0.0, 0, 0, 0.7), (7, 0.5, 0, 5, 0.7))
+# (drafts, gate, chain2, edge, reuse)
+SHAPES = ((4, 0.0, 0, 0, 0), (7, 0.4, 0, 0, 0), (7, 0.25, 1, 0, 0), (5, 0.0, 0, 4, 0), (4, 0.0, 0, 0, 1), (7, 0.35, 0, 5, 1))
 
 
 class SpecBlock(unittest.TestCase):
@@ -231,10 +239,13 @@ class SpecBlock(unittest.TestCase):
         for seed in (1, 2):
             for shape in SHAPES:
                 with self.subTest(seed=seed, shape=shape):
-                    self.assertLess(abs(run(self.L, seed, REPLIES, shape[0], 1, *shape[1:])[0]), 5)
+                    z, _, made, mixed = run(self.L, seed, REPLIES, shape[0], 1, *shape[1:])
+                    self.assertLess(abs(z), 5)
+                    self.assertEqual(2.2 < made < 6.8, shape[1] > 0 or shape[0] < 7)  # (the gate stops some chains, not all)
+                    self.assertEqual(mixed > 0.02, shape[4] == 1)
 
     def test_a_policy_switched_inside_a_reply_follows_the_target(self):
-        for drafts, gate in ((4, 0.0), (7, 0.5)):
+        for drafts, gate in ((4, 0.0), (7, 0.35)):
             with self.subTest(drafts=drafts):
                 self.assertLess(abs(run(self.L, 4, REPLIES, drafts, 2, gate)[0]), 5)
 
@@ -244,9 +255,8 @@ class SpecBlock(unittest.TestCase):
                 self.assertLess(abs(run(self.L, 3, REPLIES, shape[0], 0, *shape[1:])[0]), 5)
 
     def test_the_block_rule_needs_fewer_launches(self):
-        for seed in (1, 2, 3, 4):
-            with self.subTest(seed=seed):
-                self.assertLess(run(self.L, seed, 50000, 7, 1)[1], run(self.L, seed, 50000, 7, 0)[1])
+        block, token = (sum(run(self.L, seed, 100000, 7, rule)[1] for seed in (1, 2, 3, 4)) for rule in (1, 0))
+        self.assertLess(block, 0.99 * token)
 
     def test_numbers_by_position_alone_bias_the_block_rule(self):
         L = build(self.dir, salt="0ull * (unsigned long long) n", name="nosalt")

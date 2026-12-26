@@ -511,6 +511,7 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
     L.gate_chain = pol.gate_chain;
     L.spec_smp = smp_temp > 0.f && pol.h1;
     L.blk = L.spec_smp && pol.blk && live < 0;
+    L.reuse = L.blk && pol.reuse;
     if (L.blk && pol.g7) {
         for (int k = 0; k < MAXD - 1; k++) L.gate_drop[k] = L.gate_stop[k] = 0.f;
         L.gate_stop[3] = pol.bstop;
@@ -1174,7 +1175,7 @@ static float pol_num(const std::string & k, const std::string & v, float lo, flo
 // droplast=F (the deepest draft), dctx=N (from position N on at most 4 drafts),
 // chain=2 (sampled drafts: the chain multiplies each drafted token's probability under q' instead of the top-1's);
 // g7=0|1 (the depth > 5 gates, Impl::Policy); dstop=F, tier=F (the deep chain's, Impl::Policy);
-// blk=0|1, bstop=F (block verification of sampled drafts and its one gate, Impl::Policy);
+// blk=0|1, bstop=F, reuse=0|1 (block verification of sampled drafts, its one gate, its rejected rows, Impl::Policy);
 // lookup drafts: copy=0|1, cmin=N (4 .. 64), cmiss=N (0 .. 16), cmax=N (4 .. 256), ctail=N (0 .. MAXD - 1), cwide=0|1;
 // draft vocabulary: newest=0|1, feed=N (0 .. 32), see Impl::Policy;
 // forms of the decode kernel with the same bits: tune=N (the sum of TUNE_* bits), mix8=N, mix5=N (all-q8 K / V layers past
@@ -1243,6 +1244,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "h1") pol.h1 = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "blk") pol.blk = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "bstop") pol.bstop = gate(k, v);
+        else if (k == "reuse") pol.reuse = pol_int(k, v, 0, 1, "0 or 1");
         else if (k == "mtpq") throw std::runtime_error("policy mtpq was removed: the MTP block is always re-quantised to Q4_K");
         else if (k == "dq4") dq4 = pol_int(k, v, 0, 1, "0 or 1"); // MK_DRAFT_Q4=1 only; from the next launch
         else if (k == "copy") pol.copy = pol_int(k, v, 0, 1, "0 or 1");
