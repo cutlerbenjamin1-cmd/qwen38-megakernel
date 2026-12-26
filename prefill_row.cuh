@@ -255,16 +255,16 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
             am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
             am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
             const float inv = am > 0.f ? 127.f / am : 0.f;
-            int sq = 0;
+            unsigned su = 0; // (mod 2^32)
 #pragma unroll
             for (int b = 0; b < 8; b++) {
                 int w[8]; // low byte of 1.5 * 2^23 + round(v / scale) = the int8 value
 #pragma unroll
-                for (int k = 0; k < 8; k++) w[k] = __float_as_int(fmaf(v[b][k], inv, KVR_MAGIC)), sq += w[k];
+                for (int k = 0; k < 8; k++) w[k] = __float_as_int(fmaf(v[b][k], inv, KVR_MAGIC)), su += (unsigned) w[k];
                 qf[b][rr] = __byte_perm(__byte_perm(w[0], w[1], 0x0040), __byte_perm(w[2], w[3], 0x0040), 0x5410);
                 qf[b][2 + rr] = __byte_perm(__byte_perm(w[4], w[5], 0x0040), __byte_perm(w[6], w[7], 0x0040), 0x5410);
             }
-            sq -= 64 * KVR_MAGIC_I;
+            int sq = (int) (su - 64u * (unsigned) KVR_MAGIC_I);
             sq += __shfl_xor_sync(0xffffffffu, sq, 1);
             sq += __shfl_xor_sync(0xffffffffu, sq, 2);
             qs[rr] = am * (KVR_L2E / 127.f);
