@@ -1,7 +1,8 @@
 """A batched launch's draft gates without a GPU: lanes.cu's lanes_gates (with engine_impl.h's Policy and its defaults), cut
 out of the sources into a small library (a C++ compiler on PATH). Two lanes decode with no gates (their slots take the
-8-row pass whether gated or not); three or four take the policy's stop / drop gates and droplast on the deepest draft, as
-before; and lanes_step sets them from the lanes it was asked for, before the sampled-chain rule clears the drop gates."""
+8-row pass whether gated or not) but for deeper drafts (lwide: g7's); from Policy::lgate lanes on they take the policy's stop /
+drop gates and droplast on the deepest draft, unless the rows are dealt (ldeal); and lanes_step sets them from the lanes it
+was asked for, before the sampled-chain rule clears the drop gates."""
 import ctypes
 import os
 import shutil
@@ -21,12 +22,15 @@ TU = EXPORT + r'''
 #include <algorithm>
 #include <array>
 #include <climits>
-constexpr int MAXD = @MAXD@;
+constexpr int MAXD = @MAXD@, MAXT = 8, RMAX = 16;
 enum { TUNE_FDISC = 1, TUNE_ADISC = 2, TUNE_ALL = 7 }; // (Policy's default names them)
 struct Launch { float gate_drop[MAXD - 1], gate_stop[MAXD - 1]; };
 struct MKEngine { struct Impl {
 @POL@ pol;
+    bool par_wide = true;
     void lanes_gates(Launch & L, int nl, int top) const;
+    static void gates_deep(Launch & L);
+    int lanes_tcap(int nl) const;
 }; };
 @GATES@
 static MKEngine::Impl I;
@@ -36,6 +40,8 @@ EXPORT void mkt_pol(float stop, float drop, float droplast) {
     for (float & x : I.pol.gate_drop) x = drop;
     I.pol.drop_last = droplast;
 }
+EXPORT void mkt_rows(int lgate, int ldeal, int lwide) { I.pol.lgate = lgate, I.pol.ldeal = ldeal, I.pol.lwide = lwide; }
+EXPORT void mkt_g7(int on) { I.pol.g7 = on; }
 EXPORT void mkt_gates(int nl, int top, float * drop, float * stop) {
     Launch L;
     for (int k = 0; k < MAXD - 1; k++) L.gate_drop[k] = L.gate_stop[k] = -1.f; // (each one must be written)
@@ -65,7 +71,9 @@ def _cut(path, head):
 def _tu():
     return (TU.replace("@MAXD@", str(MAXD))
             .replace("@POL@", _cut("engine_impl.h", "    struct Policy {"))
-            .replace("@GATES@", _cut("lanes.cu", "void MKEngine::Impl::lanes_gates(Launch & L, int nl, int top) const {")))
+            .replace("@GATES@", "\n".join(_cut("lanes.cu", h) for h in (
+                "void MKEngine::Impl::lanes_gates(Launch & L, int nl, int top) const {", "void MKEngine::Impl::gates_deep(Launch & L) {",
+                "int MKEngine::Impl::lanes_tcap(int nl) const {"))))
 
 
 class LaneGates(unittest.TestCase):
@@ -109,7 +117,27 @@ class LaneGates(unittest.TestCase):
         self.L.mkt_pol(0.3, 0.2, 0.5)  # (an explicit MK_POLICY's gates: off too)
         self.assertEqual(self.gates(2, 3), (off, off))
 
+    def test_two_lanes_with_deep_drafts(self):
+        self.L.mkt_rows(4, 0, 1)
+        g7 = ([0, 0, 0, 0, 0.3, 0, 0], [0, 0.25, 0.25, 0.25, 0.3, 0.3, 0.4])
+        self.assertEqual(self.gates(2, 7), g7)
+        self.assertEqual(self.gates(2, 3), ([0.0] * 7, [0.0] * 7))  # (a depth of 3: as without lwide)
+        self.assertEqual(self.gates(2, 4), ([0, 0, 0, 0.4, 0, 0, 0], [0.0] + [0.4] * 6))  # (as a slot alone at that depth)
+        self.L.mkt_pol(0.3, 0.2, 0.5)
+        self.L.mkt_g7(0)  # (as an explicit MK_POLICY leaves it)
+        self.assertEqual(self.gates(2, 7), ([0.2] * 6 + [0.5], [0.3] * 7))
+
+    def test_from_which_number_of_lanes_on(self):
+        off, on = ([0.0] * 7, [0.0] * 7), ([0, 0, 0.4, 0, 0, 0, 0], [0.0] + [0.4] * 6)
+        self.assertEqual((self.gates(3, 3), self.gates(4, 3)), (off, on))  # (the default)
+        for lgate, want in ((3, (on, on)), (4, (off, on)), (5, (off, off))):
+            self.L.mkt_rows(lgate, 0, 0)
+            self.assertEqual((self.gates(3, 3), self.gates(4, 3)), want, lgate)
+        self.L.mkt_rows(3, 1, 0)  # (four slots' rows are dealt: every draft is made; three have rows for all of theirs)
+        self.assertEqual((self.gates(3, 3), self.gates(4, 4)), (on, off))
+
     def test_more_lanes_the_policy(self):
+        self.L.mkt_rows(3, 0, 0)
         stop = [0.0] + [0.4] * (MAXD - 2)  # (the defaults: stop from draft 2 on, droplast 0.4 on the deepest)
         for nl in (3, 4):
             for top in (1, 2, 4):
@@ -120,6 +148,7 @@ class LaneGates(unittest.TestCase):
         self.assertEqual(self.gates(3, 0), ([0.0] * (MAXD - 1), stop))  # (no draft: no droplast)
 
     def test_more_lanes_explicit_policy(self):
+        self.L.mkt_rows(3, 0, 0)
         self.L.mkt_pol(0.3, 0.2, 0.5)
         drop = [0.2] * (MAXD - 1)
         drop[2] = 0.5  # (droplast above the drop gate on the deepest draft)

@@ -32,7 +32,7 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
-         "slots_deep", "slots_share_q8", "slots_share_D", "slots_share_F", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
+         "slots_deep", "slots_share_q8", "slots_share_D", "slots_share_F", "slots_rows", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list", "block_rule",
          "rows_q8", "rows_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -1104,6 +1104,58 @@ def case_slots_share_D(L):
 
 def case_slots_share_F(L):
     return shared_beginning(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+def case_slots_rows(L):
+    """the policies that hand out a batched launch's rows (lgate, ldeal, lwide): greedy ids of two, three and four slots are the
+    ones of each prompt alone, whatever they verify, and each policy does what it is for (the drafts verified per cycle)"""
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+    L.mk_slot_stats.argtypes = [vp, ctypes.c_int] + [ctypes.POINTER(ctypes.c_long)] * 3
+    h = new(L, 1024)
+    if not check(bool(h), "engine", L):
+        return False
+    o = own_sequence(L, h)
+    ok = check(L.mk_slots_open2(h, 4, 4096, 0) > 0, "slots_open 4 x 4096", L)
+    prompts = [o.tok(b"<|im_start|>user\n" + t + b"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") for t in (
+        b"Write a Python class for an LRU cache with unit tests.", b"Tell a story about a lighthouse keeper.",
+        reuse_text(40), b"List the planets with one fact about each.")]
+    N = 120
+
+    def run(slots):
+        """the first N ids of prompts[s] in each slot s of the batch, and the drafts verified per slot and cycle"""
+        n, got = len(slots), {s: [] for s in slots}
+        for s in slots:
+            p = prompts[s]
+            assert begin(L, h, s, (ctypes.c_int * len(p))(*p), len(p)), err(L)
+        sa, out, cnt = (ctypes.c_int * n)(*slots), (ctypes.c_int * (16 * n))(), (ctypes.c_int * n)()
+        c0 = stats(slots)
+        while min(map(len, got.values())) < N:
+            assert L.mk_slots_step(h, sa, n, out, 16, cnt) == 0 and all(cnt[i] > 0 for i in range(n)), err(L)
+            for i, s in enumerate(slots):
+                got[s] += out[16 * i:16 * i + cnt[i]]
+        c1 = stats(slots)
+        return [got[s][:N] for s in slots], (c1[1] - c0[1]) / (c1[0] - c0[0])
+
+    def stats(slots):
+        tot = [0, 0]
+        for s in slots:
+            c = [ctypes.c_long() for _ in range(3)]
+            L.mk_slot_stats(h, s, *[ctypes.byref(x) for x in c])
+            tot = [tot[0] + c[0].value, tot[1] + c[1].value]
+        return tot
+    alone = [run([s])[0][0] for s in range(4)]
+    seen = {}
+    for n, policies in ((2, ("", "lwide=1", "lwide=2")), (3, ("lgate=3", "", "ldeal=1")), (4, ("", "lgate=5", "ldeal=1"))):
+        for p in policies:
+            if not check(L.mk_set_policy(h, p.encode()) == 0, f"policy {p!r}", L):
+                return False
+            ids_, seen[n, p] = run(list(range(n)))
+            ok &= check(ids_ == alone[:n], f"{n} slots, policy {p!r}: the {N} greedy ids of each prompt alone ({seen[n, p]:.2f} drafts verified per cycle)")
+    ok &= check(seen[2, ""] <= 3.0 < 4.0 < seen[2, "lwide=2"] and seen[2, "lwide=1"] <= seen[2, "lwide=2"] + 0.5, "two slots: more than 3 drafts only with lwide")
+    ok &= check(seen[3, "lgate=3"] < seen[3, ""] and seen[4, ""] < seen[4, "lgate=5"], "the gates drop drafts where they run")
+    for p in ("lgate=2", "lgate=6", "ldeal=2", "lwide=3", "lwmin=-1"):
+        ok &= check(L.mk_set_policy(h, p.encode()) < 0, f"policy {p!r}: refused")
+    L.mk_free(h)
+    return ok
 
 
 def case_api_guards(L):

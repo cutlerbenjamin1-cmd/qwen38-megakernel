@@ -491,9 +491,8 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     }
 #endif
     wait_all("the work before the slots open", wd_long());
-    // lm_head<16, true>'s logit lines, when some number of busy slots can fill a pass of more than MAXT rows
-    bool scr = false;
-    for (int k = 2; k <= n; k++) scr |= par_wide && !hb.lmscr && k * lanes_tcap(k) > MAXT;
+    // lm_head<16, true>'s logit lines: the passes of more than MAXT rows (two slots' too: the policy can change later)
+    const bool scr = par_wide && !hb.lmscr && n >= 2;
     // the batched draft heads read the Q4_K copy of their rows, which the load leaves out when the solo head has its sketch
     const bool dq4 = draft_q4 && !dq4_rows && !dv_in.empty() && n >= 2;
     // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows and the draft head's record when the
@@ -775,20 +774,66 @@ Bufs MKEngine::Impl::rows_view(const Bufs & b, int r0) {
 }
 
 void MKEngine::Impl::lanes_gates(Launch & L, int nl, int top) const {
-    const bool on = nl != 2;
+    const bool deep = nl == 2 && top >= MAXT / 2; // (lwide)
+    const bool on = deep || (nl > 2 && nl >= pol.lgate && !(pol.ldeal && nl * lanes_tcap(nl) > RMAX));
     for (int k = 0; k < MAXD - 1; k++) {
         L.gate_drop[k] = on ? pol.gate_drop[k] : 0.f;
         L.gate_stop[k] = on ? pol.gate_stop[k] : 0.f;
     }
-    if (on && top >= 1) L.gate_drop[top - 1] = std::max(L.gate_drop[top - 1], pol.drop_last);
+    if (deep && pol.g7 && top > 5) gates_deep(L);
+    else if (on && top >= 1) L.gate_drop[top - 1] = std::max(L.gate_drop[top - 1], pol.drop_last);
+}
+
+void MKEngine::Impl::gates_deep(Launch & L) {
+    for (int k = 1; k <= 3; k++) L.gate_stop[k] = 0.25f;
+    L.gate_stop[4] = L.gate_stop[5] = 0.3f;
+    L.gate_drop[4] = 0.3f;
 }
 
 int MKEngine::Impl::lanes_tcap(int nl) const {
     // rows per lane: the lanes' slots (lane_slot: T <= 5, or 8 rows) share RMAX rows (par_wide) or MAXT. Two lanes: both in
-    // one MAXT-row pass (3 drafts each) are faster than a wide pass with deeper drafts (the wide passes are faster at 3 and
-    // 4 lanes)
+    // one MAXT-row pass (3 drafts each), or deeper drafts in the wide one (lwide). More than the pass holds: lanes_T deals
     const int rmax = par_wide ? RMAX : MAXT;
-    return nl == 2 ? MAXT / 2 : rmax / nl >= MAXT ? MAXT : std::min(5, rmax / nl);
+    if (nl == 2) return par_wide && pol.lwide ? MAXT : MAXT / 2;
+    return rmax / nl >= MAXT ? MAXT : par_wide && pol.ldeal ? 5 : std::min(5, rmax / nl);
+}
+
+std::vector<int> MKEngine::Impl::lanes_T(const std::vector<int> & ks) const {
+    const int nl = (int) ks.size(), tcap = lanes_tcap(nl);
+    std::vector<int> T(nl, 0);
+    std::vector<const Ctl *> c(nl);
+    const auto at = [&](int i, int cap) { return lane_T(c[i]->n, ks[i] == live ? nd_avail : lanes[ks[i]].nd_avail, cap); };
+    const auto chance = [&](int i, int k) { // that slot i's first k drafts are all accepted, as its draft head sees it
+        float p = 1.f;
+        for (int j = 0; j < k; j++) p *= c[i]->dconf[j];
+        return p;
+    };
+    int rows = 0;
+    float gain = 0.f; // the tokens that drafts behind the third bring (fitted on logged cycles: 3 p^2, p the first three's chance)
+    for (int i = 0; i < nl; i++) {
+        const Lane & l = lanes[ks[i]];
+        const bool on = live == ks[i];
+        c[i] = on ? &hctl : &l.hctl;
+        if (c[i]->n + MAXD + 2 >= (on ? ctx : l.ctx)) continue; // (context full: no tokens; step_live's test, for the one lane left)
+        T[i] = at(i, tcap);
+        rows += lane_slot(T[i]);
+        if (T[i] > MAXT / 2) gain += 3.f * chance(i, 3) * chance(i, 3);
+    }
+    if (nl == 2 && pol.lwide == 1 && gain < pol.lwmin)
+        for (int i = 0; i < nl; i++)
+            if (T[i] > MAXT / 2) T[i] = at(i, MAXT / 2);
+    if (nl > 2)
+        for (const int most = par_wide ? RMAX : MAXT; rows > most; rows--) { // (slots of up to 5 rows: the least likely draft goes)
+            int d = -1;
+            float p = 0.f;
+            for (int i = 0; i < nl; i++)
+                if (T[i] > 1) {
+                    const float q = chance(i, T[i] - 1);
+                    if (d < 0 || q < p || (q == p && T[i] > T[d])) d = i, p = q;
+                }
+            T[d]--;
+        }
+    return T;
 }
 
 int MKEngine::Impl::lane_T(int n, int nda, int tcap) {
@@ -801,16 +846,17 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     const int nl = (int) ks.size();
     std::vector<std::vector<int>> out(nl);
     const int tcap = lanes_tcap(nl);
+    const std::vector<int> Ti = lanes_T(ks);
     Launch L{};
     L.mode = MODE_DECODE;
     L.nl = 0;
     int rows = 0, top = 0;
-    std::vector<int> li(nl, -1), nd(nl, 0), Ti(nl, 0);
+    std::vector<int> li(nl, -1), nd(nl, 0);
     for (int i = 0; i < nl; i++) {
         Lane & l = lanes[ks[i]];
         const Ctl & c = l.hctl;
-        if (c.n + MAXD + 2 >= l.ctx) continue; // (context full: no tokens; step_live's test, for the one lane left below)
-        const int T = lane_T(c.n, l.nd_avail, tcap);
+        const int T = Ti[i];
+        if (T == 0) continue; // (context full)
         int d = std::min(depth_top(c.n), tcap - 1);
         if (pol.depth == 0) d = (!l.all_acc && d > 3) ? d - 1 : d;
         else if (pol.depth == 2) d = std::min(d, std::max(std::min(pol.dmin, d), 1 + l.last_acc));
@@ -827,7 +873,6 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         q.seed = l.smp_seed;
         li[i] = L.nl++;
         nd[i] = d;
-        Ti[i] = T;
         rows += lane_slot(T);
         top = std::max(top, d);
     }
@@ -945,15 +990,16 @@ void MKEngine::Impl::slots_fit(const std::vector<int> & slots, int pslot, int bu
     }
     // one slot alone, or the one of several whose context is not full, steps solo; else each takes its share of a batch
     const auto full = [&](int k) { return (live == k ? hctl.n : lanes[k].hctl.n) + MAXD + 2 >= (live == k ? ctx : lanes[k].ctx); };
-    const int nl = (int) ks.size(), run = nl - (int) std::count_if(ks.begin(), ks.end(), full);
+    const int run = (int) ks.size() - (int) std::count_if(ks.begin(), ks.end(), full);
+    if (run > 1)
+        for (int T : lanes_T(ks)) most = std::max(most, T);
     for (int k : ks) {
-        if (full(k)) continue; // (no tokens)
+        if (run > 1 || full(k)) continue; // (full: no tokens)
         const Lane & l = lanes[k];
         const bool on = live == k;
         const Ctl & c = on ? hctl : l.hctl;
         const int nda = on ? nd_avail : l.nd_avail;
-        most = std::max(most, run > 1 ? lane_T(c.n, nda, lanes_tcap(nl))
-                                      : solo_T(c, nda, true, on ? ndraft : l.ndraft, on ? smp_temp : l.smp_temp));
+        most = std::max(most, solo_T(c, nda, true, on ? ndraft : l.ndraft, on ? smp_temp : l.smp_temp));
     }
     if (most > per)
         throw std::runtime_error("a slot can emit " + std::to_string(most) + " tokens in this step, the buffer holds " +
