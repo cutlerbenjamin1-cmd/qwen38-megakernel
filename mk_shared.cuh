@@ -573,6 +573,9 @@ struct Launch {
     // with blk: a draft step whose context ends like that of a row behind the last rejection mixes this row's distribution
     // into its own (draft_reuse)
     int reuse;
+    // batched launches with gate_chain 1: drafts past the third only while the slots that still draft and may go on promise enough for the wide
+    // pass: the sum over them of 3 dchain^2 after draft 3 is at least this (mtp_batch; 0: no such stop)
+    float wide_min;
 };
 constexpr int TOPK_MAX = 32; // candidates kept per main lm_head row when sampling
 constexpr int LM_RB = 16;    // rows per block in Bufs::blk_best: lm_head<16> (the deep and the 16-row batched passes)

@@ -7616,6 +7616,16 @@ __device__ __noinline__ void mtp_batch(const Launch & P, unsigned & epoch) {
         mtp_kv_pass_b<NSEQ>(mr, epoch);
     }
     for (int k = 0; k < maxnd; k++) {
+        if (k == 3 && P.wide_min > 0.f) { // (from confidences 1 to 3 alone: no later draft's token decides. Every block reads the same values)
+            float sum = 0.f;
+            for (int s = 0; s < NSEQ; s++) {
+                const volatile Ctl * c = cBs[view_full(s)].ctl;
+                if (li[s] < 0 || P.ln[li[s]].nd <= 3 || !c->mtp_logits || c->nd_stop) continue;
+                const float ch = c->dchain;
+                sum += 3.f * ch * ch;
+            }
+            if (sum < P.wide_min) break;
+        }
         bool any = false;
         for (int s = 0; s < NSEQ; s++) {
             const Bufs & V = cBs[view_full(s)];
