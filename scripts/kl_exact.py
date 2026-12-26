@@ -14,16 +14,17 @@ from array import array
 import exactness as ex  # (the presets, a run's environment, the build's and the model file's ids)
 
 DESCRIPTION = """\
-Mean KL divergence of the engine's paths from its batched prefill on the q8_0 cache, over the tokens of replies.
+Mean KL divergence of the engine's paths from its batched prefill on the fp16 KV cache, over the tokens of replies.
 That path keeps the activations of every matrix product in fp16, where decode, like llama.cpp, first rounds them to 8
-bits: it is the closest to exact arithmetic the engine has, and the reference here. One run:
+bits: it is the closest to exact arithmetic the engine has, and the reference here. (A reference on an 8-bit cache would
+favour whatever reads the same rounded rows.) One run:
   1. the engine writes a sampled reply (temperature 1.0, top_p 0.95, top_k 20) to each prompt of TEXTS, all from this
      repository: short ones, and questions behind 4k to 38k tokens of code
   2. the reference path scores every reply token (exact.ref: the 256 most likely tokens of each position)
   3. each path of --runs scores the same tokens: decode:<cache> (the prompt read by prefill, the reply's rows by the
-     decode kernel, as a server runs) or prefill:<cache>, on q8, D, F or E; kl.json keeps every row's KL
+     decode kernel, as a server runs) or prefill:<cache>, on q8, D or F; kl.json keeps every row's KL
 The intervals are 95% bootstraps over blocks of 32 rows. On the short texts every position is inside the presets' 8-bit
-window: D reads q8_0's rows there, F the same precision with K rotated, so other bits at the same distance.
+window: D and F read the same 8-bit rows there, q8's.
 Two builds are compared on one text against one reference, never against each other: --ref DIR takes both from an
 earlier run's --out and adds the difference of each path to that run's, row by row. Needs the GPU to itself."""
 
@@ -138,15 +139,18 @@ def nats(x, sign=""):
     return f"{round(x, 6) + 0.0:{sign}.6f}"  # (+ 0.0: a KL a rounding error below 0 is not "-0.000000")
 
 
+REFERENCE = "prefill:f16"  # (path:cache; a kl.json that names none was scored against prefill on q8_0 rows, prefill:q8)
+
+
 def score(a, name, ref, path, preset, out):
     """one CLI run: the rows of ref scored by a path on a cache, its records to out; the mean KL it reports"""
-    cmd = [a.bin, "-m", a.model, "-c", str(a.ctx), "--kv", "q8", "--kld", ref, "--ref-out", out, "--score-path", path]
+    cmd = [a.bin, "-m", a.model, "-c", str(a.ctx), "--kv", "f16" if preset == "f16" else "q8", "--kld", ref, "--ref-out", out, "--score-path", path]
     log = os.path.join(a.out, re.sub(r"\W+", "_", name))
     with open(log + ".out", "wb") as o, open(log + ".err", "wb") as e:
-        rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=o, stderr=e, env={**ex.run_env(), "MK_VERBOSE": "1", **ex.PRESETS[preset]}).returncode
+        rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=o, stderr=e, env={**ex.run_env(), "MK_VERBOSE": "1", **ex.PRESETS["q8" if preset == "f16" else preset]}).returncode
     with open(log + ".err", encoding="utf-8", errors="replace") as f:
         err = f.read()
-    if rc or (preset != "q8" and not re.search(ex.WINDOW_ON, err)):
+    if rc or (preset not in ("q8", "f16") and not re.search(ex.WINDOW_ON, err)):
         raise SystemExit(f"FAIL {name}: exit {rc}" + ("" if rc else ", and no KV window in its log") + f"\n{ex.tail(log + '.err')}")
     with open(log + ".out", encoding="utf-8", errors="replace") as f:
         return float(re.search(r"^KL\(ref \|\| this\) +mean (\S+)", f.read(), re.M)[1])
@@ -171,7 +175,7 @@ def main():
     ap.add_argument("-m", "--model", default=os.environ.get("MK_MODEL"), help="the GGUF (default: MK_MODEL)")
     ap.add_argument("--out", default="kl-out", help="output directory (default kl-out)")
     ap.add_argument("--ref", metavar="DIR", help="an earlier run's --out: its replies, its exact.ref, and a comparison with it")
-    ap.add_argument("--runs", default="decode:q8,decode:D,decode:F,prefill:D,prefill:F", help="paths and caches to score (default %(default)s)")
+    ap.add_argument("--runs", default="decode:q8,decode:D,decode:F,prefill:q8,prefill:D,prefill:F", help="paths and caches to score (default %(default)s)")
     ap.add_argument("-n", type=int, default=384, help="tokens per reply, at most (default 384)")
     ap.add_argument("--bin", default=os.path.join(ex.HERE, dll[0]), help="the CLI")
     ap.add_argument("--lib", default=os.path.join(ex.HERE, dll[1]), help="the library that writes the replies")
@@ -209,16 +213,18 @@ def main():
     seqs = d["seqs"]
     a.ctx = max(len(s["prompt"]) + len(s["reply"]) for s in seqs) // 1024 * 1024 + 2048
     if not a.ref:
-        print("== the reference: prefill on q8_0", flush=True)
+        print("== the reference: " + REFERENCE, flush=True)
         ask = os.path.join(a.out, "ask.ref")
         write_ref(ask, d["n_vocab"], seqs)
-        score(a, "reference", ask, "prefill", "q8", exact_ref)
+        score(a, "reference", ask, *REFERENCE.split(":"), exact_ref)
         os.remove(ask)
     exact = read_ref(exact_ref)
-    result = {"model": os.path.basename(a.model), "model_id": ex.file_id(a.model), "build": ex.build_info(), "platform": sys.platform,
+    reference = old.get("reference", "prefill:q8") if a.ref else REFERENCE
+    result = {"reference": reference, "model": os.path.basename(a.model), "model_id": ex.file_id(a.model), "build": ex.build_info(), "platform": sys.platform,
               "names": [s["name"] for s in seqs], "rows": [len(s["reply"]) for s in seqs], "kl": {}, "top": {}}
     if a.ref:  # (this build's own reference path against the earlier run's: 0 while the prefill kernels are the same)
-        runs = [("prefill", "q8")] + [r for r in runs if r != ("prefill", "q8")]
+        own = tuple(reference.split(":"))
+        runs = [own] + [r for r in runs if r != own]
     for path, cache in runs:
         name = f"{path}:{cache}"
         print(f"== {name}", flush=True)
@@ -238,7 +244,7 @@ def show(result, old=None, ref=None):
     group = {t[0]: g for g, (_, member) in enumerate(GROUPS) for t in TEXTS if member(t)}
     picks = [[i for i, n in enumerate(result["names"]) if group.get(n, 0) == g] for g in range(len(GROUPS))]
     rows = [sum(result["rows"][i] for i in p) for p in picks]
-    print(f"\n{result['model']}, {result['build']}, {result['platform']}: KL to prefill on q8_0, nats")
+    print(f"\n{result['model']}, {result['build']}, {result['platform']}: KL to {result['reference']}, nats")
     print("| path | " + " | ".join(f"{name}, {n:,} rows" for (name, _), n in zip(GROUPS, rows)) + " | top token agrees |")
     print("|---" * (len(GROUPS) + 2) + "|")
     for name, kls in result["kl"].items():
@@ -252,7 +258,7 @@ def show(result, old=None, ref=None):
         return
     print(f"\nagainst {ref} ({old['build']}, {old['platform']}): the difference on the same rows")
     for name, kls in result["kl"].items():
-        was = old["kl"].get(name) or ([[0.0] * n for n in old["rows"]] if name == "prefill:q8" else None)
+        was = old["kl"].get(name) or ([[0.0] * n for n in old["rows"]] if name == result["reference"] else None)
         if was is None:
             print(f"| {name} | not in it |")
             continue

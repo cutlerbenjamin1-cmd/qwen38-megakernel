@@ -512,6 +512,8 @@ listed.
 
 ### C, D and E side by side
 
+C and E need a `-DMK_KV_OLD=1` build; the served one has D and F ([presets](CONFIGURATION.md#kv-cache-presets)).
+
 One session on 2026-10-13 (1ed60cd, 4 drafts, A-B-A against q8_0; KL against llama.cpp's reference, relative to
 q8_0's own). Memory is compared at 120k, the launchers' default context: the third column is how much context fits in
 the VRAM q8_0 uses at 120k, not how far a preset was tested.
@@ -794,6 +796,12 @@ sequence (2026-10-15, 7d67c5d), and 99.121% / 0.00217 over 4,095 positions of on
 more in [100k and 160k context](#100k-and-160k-context)).
 
 ### Against the engine's own exact path
+
+**The table below was measured before the row format, against prefill on q8_0 rows.** Since then `scripts/kl_exact.py` takes
+prefill on the fp16 cache as its reference: one on 8-bit rows favours whatever reads the same rounded rows, so it read
+the row format's `decode:q8` as 0.00007 worse (0.00025 against 0.00018 behind the long prompts) where fp16 finds no
+difference. Against fp16, q8_0 to the row format (2026-12-26): `decode:q8` 0.00022 to 0.00021 on the short prompts and
+0.00018 to 0.00018 behind 4k to 38k tokens, `prefill:q8` 0.00002 to 0.00002 and 0.00005 to 0.00006.
 
 The comparison with llama.cpp adds up the rounding of two engines: llama.cpp too rounds the activations of its matrix
 products to 8 bits, as this engine's decode does, so its distributions are not exact ones, and an engine that gets

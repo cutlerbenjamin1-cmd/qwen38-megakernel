@@ -22,8 +22,8 @@ import cxx_probe  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 NV = 300
 
-# --kld IN --ref-out OUT --score-path P: a row's logits are the same on every path but for noise: none by prefill on q8,
-# FAKE_NOISE (1) times 0.05 by decode, 0.02 more on a cache with a window. FAKE_LIE: a report of ten times the KL
+# --kld IN --ref-out OUT --score-path P: a row's logits are the same on every path but for noise: none by prefill on fp16,
+# FAKE_NOISE (1) times 0.05 by decode, 0.01 more on q8, 0.02 on a cache with a window. FAKE_LIE: a report of ten times the KL
 CLI = r'''
 #include "logit_stats.h"
 #include <cstdlib>
@@ -34,7 +34,7 @@ int main(int argc, char ** argv) {
     for (int i = 1; i + 1 < argc; i += 2) o[argv[i]] = argv[i + 1];
     const char *win = getenv("MK_KV_WIN"), *noise = getenv("FAKE_NOISE");
     const bool low = win && *win;
-    const double eps = (o["--score-path"] == "mixed" ? 0.05 * (noise ? atof(noise) : 1.0) : 0.0) + (low ? 0.02 : 0.0);
+    const double eps = (o["--score-path"] == "mixed" ? 0.05 * (noise ? atof(noise) : 1.0) : 0.0) + (low ? 0.02 : o["--kv"] == "q8" ? 0.01 : 0.0);
     if (low && !getenv("FAKE_NO_WINDOW")) fprintf(stderr, "[mk] KV recent window: the last 1409..2048 positions\n");
     ls::Session ses(o["--kld"], o["--ref-out"], {}, 300);
     for (int s = 0; s < (int) ses.seqs().size(); s++) {
@@ -109,15 +109,16 @@ class KlExactTests(unittest.TestCase):
         with open(os.path.join(self.dir, out, "kl.json"), encoding="utf-8") as f:
             return json.load(f)
 
-    def test_each_path_is_scored_on_every_reply_row_against_prefill_on_q8(self) -> None:
+    def test_each_path_is_scored_on_every_reply_row_against_prefill_on_fp16(self) -> None:
         rc, out = self.run_script("a")
         self.assertEqual(rc, 0, out)
         r = self.result("a")
-        self.assertEqual(list(r["kl"]), ["decode:q8", "decode:D", "decode:F", "prefill:D", "prefill:F"])
+        self.assertEqual(list(r["kl"]), ["decode:q8", "decode:D", "decode:F", "prefill:q8", "prefill:D", "prefill:F"])
+        self.assertEqual(r["reference"], "prefill:f16")
         self.assertEqual([len(s) for s in r["kl"]["decode:q8"]], [70] * len(self.m.TEXTS))
         mean = {k: self.m.mean(v) for k, v in r["kl"].items()}
         self.assertEqual(mean["decode:D"], mean["decode:F"])
-        self.assertTrue(0 < mean["prefill:F"] < mean["decode:q8"] < mean["decode:F"], mean)
+        self.assertTrue(0 < mean["prefill:q8"] < mean["prefill:F"] < mean["decode:q8"] < mean["decode:F"], mean)
         self.assertIn("| path | short prompts, 420 rows | behind 4k to 38k tokens, 280 rows | top token agrees |", out)
 
     def test_a_rows_kl_is_the_engines_own_over_the_full_vocabulary(self) -> None:

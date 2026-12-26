@@ -893,7 +893,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         const int k = kv_spec.bits[0][s], v = kv_spec.bits[1][s];
         if (want_kv && !((k == 8 && v == 8) || ((k == 5 || k == 6) && v == 5)))
             throw std::runtime_error("MK_KV: K / V at " + std::to_string(k) + " / " + std::to_string(v) + " bits (slot " + std::to_string(s) +
-                                     ") needs a build with -DMK_KV_OLD=1; this one has 8 / 8, 6 / 5 (preset D) and 5 / 5 (preset F)");
+                                     ") needs a build with -DMK_KV_OLD=1. Use " + (v == 4 ? "preset F, MK_KV='K*=5r,V*=5'" : "preset D, MK_KV='K*=6,V*=5'") +
+                                     " with MK_KV_WIN=2048 instead");
     }
 #endif
     mkenv::opt_int("MK_PF_CAP");

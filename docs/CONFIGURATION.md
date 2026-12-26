@@ -139,11 +139,14 @@ plain q8_0 cache (the deep pass is in active development; low-bit support is on 
 
 | Preset | Settings | K / V bits |
 |---|---|---|
-| C | `MK_KV='V*=5' MK_KV_WIN=2048` | 8 / 5; only in a [`-DMK_KV_OLD=1`](#engine--d-flags) build |
 | **D** | `MK_KV='K*=6,V*=5' MK_KV_WIN=2048` | 6 / 5, row format |
 | D' | `MK_KV='K*=6,V*=5,*16=8' MK_KV_WIN=2048` | 6 / 5, row format; the MTP layer at 8 / 8 |
-| E | `MK_KV='K*=6r,V*=4r' MK_KV_WIN=2048` | 6 / 4, both stored Hadamard-rotated; only in a `-DMK_KV_OLD=1` build |
 | F | `MK_KV='K*=5r,V*=5' MK_KV_WIN=2048` | 5 / 5, row format; the launchers above 176k |
+
+Two earlier presets need a [`-DMK_KV_OLD=1`](#engine--d-flags) build; the served one refuses them:
+
+- C, `MK_KV='V*=5'`: use D, `MK_KV='K*=6,V*=5' MK_KV_WIN=2048`.
+- E, `MK_KV='K*=6r,V*=4r'`: use F, `MK_KV='K*=5r,V*=5' MK_KV_WIN=2048`.
 
 The row format (`MK_KV_ROW`) is what the 8-bit cache and D's and F's layers use: both sides Hadamard-rotated,
 one scale per row of 256 values and a whole-number ratio per 8 of them, in the bytes the other widths use. Its
@@ -208,7 +211,7 @@ noise floor of the 32k test set; at 1,024 they were still near-lossless, but mea
 
 - **The ring is small and does not grow with the context.** With preset D (K and V low-bit in the 16 attention layers
   and the MTP layer: 34 rings) it takes 46 / 69 / 114 / 182 MiB at `MK_KV_WIN` 512 / 1024 / 2048 / 4096, at 32k context
-  or at 262k; preset C (V only) half of that. The presets' savings
+  or at 262k. The presets' savings
   ([BENCHMARKS.md](BENCHMARKS.md#c-d-and-e-side-by-side)) are net of it. A smaller window saves tens of MiB at a
   measurable cost in accuracy. Larger windows gain nothing: at 2,048 preset D already read at the noise floor of
   the 32k set in the emulator, and F reads the same from 2,048 to
@@ -223,7 +226,7 @@ noise floor of the 32k test set; at 1,024 they were still near-lossless, but mea
 - **Rotation (`r`)** spreads each block's outliers over the block before rounding, so the one scale per 32 values fits
   the rest of the block better. Without a window it halved 6-bit K's extra KL, and it helped V on short prompts but not
   at 32k. Under the 2,048 window it made no measurable difference, so preset D stores K and V unrotated (no rotation of
-  the queries, no rotating back of the attention output). It earns its place when going lower: preset E stores V at 4
+  the queries, no rotating back of the attention output). It earns its place when going lower: the former preset E stores V at 4
   bits, rotated.
 
 ## Launchers: scripts/serve.sh and scripts/serve.bat
@@ -762,7 +765,7 @@ These are for measuring and checking, not for serving. Each one's usage text is 
 | `scripts/exactness.py` (the exact-output checks: [checking a build](BUILDING.md#checking-a-build)) | `-m GGUF` (default `MK_MODEL`), `--bin FILE` (the CLI), `--draft-vocab FILE`, `--depths LIST` (default `0,4,7`; two or more for the depth leg), `--legs LIST` (default every leg: `depth,mtp,sketch,long,policy,chunks,window,server,park,resume,deep,full,agents,agents2,agents3,thinking,image`), `--presets LIST` (default `q8,D,F`; also `E`), `--long-tokens N` (2048), `--long-min N` (1000), `--deep-tokens N` (100000), `--full-tokens N` (258000), `--out DIR` (default `exactness-out`), `--compare DIR` (another run's results and draft counts must be identical, on the same model file and draft word list by content), `--new-drafts` (with it the draft counts are named, not judged, and seeded sampled replies are left out: for a build that drafts differently on purpose), `--port N` (18190), `--python PY` (the server's, with jinja2), `--mmproj FILE` (the image leg's vision projector; `''`: none, a SKIP; default as `scripts/serve.sh` finds it), `--vision-lib FILE` (default the build's vision library), `--timeout S` (1800, per run, server start or request); every run starts from the q8_0 cache's `MK_KV` / `MK_KV_WIN` (empty) unless its preset sets them, and without the shell's `MK_*` settings that change results, drafts, the prefill / checkpoint / slot path, the server's prompt or reply, or inject faults (`ENV_RESET` in the script: `MK_EXACT`, `MK_PF_CAP`, `MK_POLICY`, `MK_NO_MTP`, `MK_LOOKUP`, `MK_AGENTS`, `MK_THINK_CAP`, `MK_CHAT_TEMPLATE_KWARGS`, ...; a check sets those it tests); `exactness.json` records the shell's `MK_*` settings (secrets left out, the home folder as `~`) and lists the ones no run takes (`env_reset`); exit 1 on a FAIL |
 | `bench/slots_bench.py` (parallel slots over the C API: speed and exactness; the gate's slots leg) | `MODEL`, `speed\|exact\|stagger\|all` (default `speed`), `--lib FILE`, `--draft-vocab FILE` (`''`: none), `--n N` (slots, default 4), `--nmin N` (speed: the fewest, 1), `--gen N` (tokens per slot, 256), `--draft N` (7), `--ctx N` (positions per slot, 8192), `--temp T` (speed, 0.6), `--reps N` (1), `--long` (3.8k-5.7k-token prompts, past the presets' window), `--budget N` (stagger: the late slot's chunk, 1024), `--lead N` (stagger: steps before it, 8), `--ref-chunked`; exit 1 when an exactness check differs, the repeat reuses no prompt token or the late prompt is fed in fewer than 2 chunks beside the others' steps |
 | `scripts/capi_checks.py` (the C API: engine errors and roll-backs, out-of-memory inside the free VRAM, penalties, policies, a slot listed twice, a model's values the kernel does not have, the state after a resume, a park and a side request against a fresh prefill, a conversation copied to buffers and back, a step right after a restore, an `MK_EXACT` slot's checkpoint, the engine's own sequence between a slot's steps, the rows decoded at 0, 4 and 7 drafts, null pointers, the server's piecewise tokenizing with the model's vocabulary (needs jinja2, else SKIP), and every other export at least once) | `LIB MODEL DRAFT_VOCAB [CASE ...]`: the given cases (default: all), each in its own process, PASS / FAIL / SKIP, exit 1 on a FAIL and 2 for an unknown case; env `CAPI_DEVOOM=0` (skip the device out-of-memory cases), `CAPI_COMMIT_MIN_GB` (Windows commit those wait for, default 45) |
-| `scripts/kl_exact.py` (mean KL of decode and of the KV presets against the engine's own prefill on q8_0, on replies it writes: [what the numbers mean](BENCHMARKS.md#against-the-engines-own-exact-path)) | `-m GGUF` (default `MK_MODEL`), `--out DIR` (default `kl-out`: the replies, the reference, every row's KL), `--ref DIR` (an earlier run's `--out`: its replies and reference, and the difference to it), `--runs LIST` (default `decode:q8,decode:D,decode:F,prefill:D,prefill:F`; also `E`), `-n N` (tokens per reply, 384), `--bin FILE`, `--lib FILE`, `--draft-vocab FILE` |
+| `scripts/kl_exact.py` (mean KL of decode and of the KV presets against the engine's own prefill on the fp16 cache, on replies it writes: [what the numbers mean](BENCHMARKS.md#against-the-engines-own-exact-path)) | `-m GGUF` (default `MK_MODEL`), `--out DIR` (default `kl-out`: the replies, the reference, every row's KL), `--ref DIR` (an earlier run's `--out`: its replies and reference, and the difference to it), `--runs LIST` (default `decode:q8,decode:D,decode:F,prefill:D,prefill:F`; also `E`), `-n N` (tokens per reply, 384), `--bin FILE`, `--lib FILE`, `--draft-vocab FILE` |
 | `bench/suite/fetch.py` (downloads the benchmark items and checks each against `bench/suite/items.json`) | `--data DIR` (default `bench/suite/data`), `--sets NAME ...` (default all, and `pf101k`), `--check` (check the files already there, download nothing) |
 | `bench/suite/speed_client.py` (decode, prefill, first token, follow-up turns, prompt edits, VRAM; one server) | `--label L`, `--out FILE` (JSON lines, appended), `--url URL` (default `http://127.0.0.1:8080`), `--mode all\|edit` (default all; edit: the warm-up and the edit scenarios only), `--data DIR`, `--gpu N\|none` (nvidia-smi GPU for the VRAM and clock records, default 0) |
 | `bench/suite/qa_client.py` (the 282 questions) | `--label`, `--out`, `--url`, `--data`, `--limit N` (the first N items of each set only), then set names (default all) |

@@ -346,13 +346,13 @@ but smaller than the 5-bit rows' own; layers with 8 bits on both sides take P in
 treats both alike. Decode: `attn_row.cuh`, one kernel for every row count and context; prefill: `prefill_row.cuh`, two
 tiles per step.
 
-When every side has a window ring (D, E, F, not C and D'), the main buffers end where the window of a full context
+When every side has a window ring (D and F, not D'), the main buffers end where the window of a full context
 starts (`Bufs::kvn`, 2,624 to 3,200 rows per KV head before the cache's end with W = 2048): a launch never reads the rows
 after it from them. Parking, side requests, state files and saved conversations leave those rows out; a conversation saved
 that close to the end of its context does not load into an engine with a larger one, which would read them.
 
-With exact reuse, each checkpoint also holds the window rings as of its position. The `MK_KV` syntax and the presets C, D,
-D', E and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accuracy, VRAM and speed:
+With exact reuse, each checkpoint also holds the window rings as of its position. The `MK_KV` syntax and the presets D,
+D' and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accuracy, VRAM and speed:
 [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
 Before the cache is allocated, the engine checks it against the free device memory: its bytes, the window rings, the
