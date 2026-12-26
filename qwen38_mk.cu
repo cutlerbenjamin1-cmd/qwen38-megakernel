@@ -6994,7 +6994,7 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
             const int * lvp = in && cW.draft_ids ? reinterpret_cast<const int *>(reinterpret_cast<const uint8_t *>(V.ctl) + LANE_DV_OFF)
                                                  : nullptr;
             const int nv = lvp ? __ldg(lvp) : 0;
-            lr->n[t] = !in ? 0 : nv ? nv : cW.head_d.N;
+            lr->n[t] = !in ? 0 : lvp ? nv : cW.head_d.N; // (the count and the ids of one list)
             lr->ids[t] = lvp ? lvp + 1 : nullptr;
     #if MK_SPEC_LOG
             lr->cand[t] = in ? V.dlog + k * (TOPK_MAX + 1) : nullptr;
