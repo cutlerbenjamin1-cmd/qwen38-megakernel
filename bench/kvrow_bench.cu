@@ -189,7 +189,7 @@ void setup(int positions) {
         g_q[w] = dalloc<int8_t>(rows * HD), g_s[w] = dalloc<__half>(rows * (HD / 32));
         g_rq[w] = dalloc<int8_t>(rr * HD), g_rs[w] = dalloc<__half>(rr * (HD / 32));
     }
-    hb.ctx = g_ctx;
+    hb.ctx = hb.kvn = g_ctx;
     hb.kvq8 = 1;
     h_q = floats((size_t) MAXD * QG + 64, 9);
     hb.qbuf = up(h_q);

@@ -280,6 +280,13 @@ constexpr int ATT_NCH = 20;                // max split-K chunks per kv head (4 
 constexpr int ATT_BUCKET = ATT_NCH * ATP;  // the chunk size steps by one tile every ATT_BUCKET positions
 constexpr int MAX_CH = ATT_NCH + 1;        // apart / aml chunks per kv head: attn_dims' <= ATT_NCH + the MTP window's sink chunk
 static_assert(MAX_CH <= 32, "attn_combine: one chunk's (m, l) per lane");
+// The main buffers' rows per kv head when every side of the cache keeps a window ring of win positions, for a cache of rows positions: a
+// launch reads a position from a main buffer only below its window's start (kv_ws, which grows with its context), so none from the start at
+// the longest context on is ever read, by k_ring_refill neither (rows below kv_top - kvrc)
+constexpr int kv_main_rows(int rows, int win) {
+    const int ws = ((rows + ATT_BUCKET - 1) / ATT_BUCKET - 1 - (win + ATT_BUCKET - 1) / ATT_BUCKET) * ATT_BUCKET;
+    return ws > ATT_BUCKET ? ws : rows < ATT_BUCKET ? rows : ATT_BUCKET;
+}
 // The L2 prefetch budgets, sized for the 6 MB of an RTX 3090 (hints only: no value depends on them)
 constexpr int DN_PF_ITEM = 4096; // dn_commit: bytes of resid_sout per (tile, chunk) item, the phase-top unit included
 constexpr int ATT_PFO_L = 8;     // attn_idle_pf: 128-B lines of resid_o per item, past the phase-top unit
@@ -442,6 +449,7 @@ struct Bufs {
     int8_t * kvrp[2][N_ATT_SLOTS];
     __half * kvrs[2][N_ATT_SLOTS];
     int kvwin, kvrc;
+    int kvn; // rows per kv head of the q8 cache's main buffers: ctx, or kv_main_rows when every side has a window ring
     float * apart;
     float2 * aml;
     float *h_hist, *hm;

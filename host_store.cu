@@ -107,9 +107,9 @@ void MKEngine::Impl::blob_at(Blob & b, size_t off, char * p, size_t n, bool put,
 
 auto MKEngine::Impl::kv_pieces(const std::vector<KvRange> & kv, int x, int y) const -> std::vector<HsPiece> {
     std::vector<HsPiece> v;
-    const size_t cx = (size_t) hb.ctx;
+    const size_t cx = (size_t) (hb.kvq8 ? hb.kvn : hb.ctx);
     for (const KvRange & r : kv) {
-        const int x0 = std::max(x, r.a), y0 = std::min(y, r.b);
+        const int x0 = std::max(x, r.a), y0 = std::min({y, r.b, (int) cx}); // (what is read of the rows past them is in the rings)
         size_t off = r.off;
         auto add = [&](char * row0, size_t rb) { // (one kv_put item: rows r.a .. r.b - 1 of an array, row0 its row 0)
             if (x0 < y0) v.push_back({row0 + (size_t) x0 * rb, off + (size_t) (x0 - r.a) * rb, (size_t) (y0 - x0) * rb});
@@ -177,8 +177,10 @@ void MKEngine::Impl::kv_fold() {
 }
 
 bool MKEngine::Impl::kv_put(Blob & bl, int a, int b) {
+    const size_t cx = (size_t) (hb.kvq8 ? hb.kvn : hb.ctx);
+    b = std::min(b, (int) cx);
     if (b <= a) return true;
-    const size_t cx = (size_t) hb.ctx, n = (size_t) (b - a);
+    const size_t n = (size_t) (b - a);
     for (int s = 0; s < kv_slots; s++)
         for (int w = 0; w < 2; w++)
             for (int g = 0; g < NKV; g++) {
@@ -422,7 +424,7 @@ int MKEngine::Impl::park_entry(int max_cks) {
             int p = 0;
             for (const auto & r : rows)
                 if (r.first <= p) p = std::max(p, r.second);
-            if (p < e.top) {
+            if (p < std::min(e.top, hb.kvq8 ? hb.kvn : hb.ctx)) {
                 const HsPiece q = kv_pieces(e.kv, p, p + 1)[0];
                 char b;
                 blob_at(e.blob, q.off, &b, 1, false, true);
@@ -545,7 +547,7 @@ size_t MKEngine::Impl::entry_get(Parked & e) {
     wait_device("unpark copies", wd_long());
     if constexpr (MK_TEST_PARK_FLIP != 0) {
         const int p = x > 0 ? 0 : y < e.top ? y : -1; // (test build: a row left on the device, one byte of it flipped there)
-        if (p >= 0) {
+        if (p >= 0 && p < (hb.kvq8 ? hb.kvn : hb.ctx)) {
             const HsPiece q = kv_pieces(e.kv, p, p + 1)[0];
             char b;
             CK(cudaMemcpy(&b, q.p, 1, cudaMemcpyDeviceToHost));

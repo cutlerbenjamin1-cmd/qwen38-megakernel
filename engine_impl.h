@@ -604,6 +604,7 @@ struct MKEngine::Impl {
     bool has_mtp = true;
     std::string mtp_desc = "model"; // (state-file key) "model", "none" or the --mtp file's identity
     int kv_slots = N_ATT_SLOTS;     // KV slots allocated (N_ATT_SLOTS - 1 without the MTP block: its slot is the last)
+    bool kv_ringed = false;         // every side of them has a window ring: the main buffers end where the last window starts (Bufs::kvn)
     static bool is_mtp_name(const std::string & n);
     const gguf::File & src_of(const std::string & name) const { return mtpf && is_mtp_name(name) ? *mtpf : file; }
 

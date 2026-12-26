@@ -232,7 +232,7 @@ auto MKEngine::Impl::ck_new_slots(int n) -> std::vector<CkSlot> {
 }
 
 size_t MKEngine::Impl::lane_kv_bytes(int lctx) const { // (+ dalloc's 16 B per buffer: kc, vc, ksc, vsc, 2 per ring)
-    const size_t srows = (size_t) NKV * kv_rows(lctx);
+    const size_t srows = (size_t) NKV * (kv_ringed ? kv_main_rows(kv_rows(lctx), hb.kvwin) : kv_rows(lctx));
     size_t b = 4 * 16;
     for (int w = 0; w < 2; w++)
         for (int sl = 0; sl < kv_slots; sl++) {
@@ -370,10 +370,11 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         l.hb = hb;
         Bufs & b = l.hb;
         b.ctx = kv_rows(lctx);
+        b.kvn = kv_ringed ? kv_main_rows(b.ctx, hb.kvwin) : b.ctx;
         // the KV cache in the engine's layout (the constructor's): per slot and side its MK_KV bits (kvb, kvr / kvrv rotation
         // as hb's), slots packed in order (all-q8: [slot][kv head][ctx][HD]), fp16 scales [slot][kv head][ctx][HD / 32];
         // a q8 window ring of its own for every side the engine keeps one for (MK_KV_WIN, kvwin / kvrc as hb's)
-        const size_t srows = (size_t) NKV * b.ctx;
+        const size_t srows = (size_t) NKV * b.kvn;
         size_t vbytes[2] = {0, 0};
         for (int w = 0; w < 2; w++)
             for (int sl = 0; sl < kv_slots; sl++) vbytes[w] += srows * HD * hb.kvb[w][sl] / 8;

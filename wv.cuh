@@ -1259,7 +1259,7 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
     pf_block(cB.rope + (size_t) n * 32, T * 32 * 8);
     int nch, CS;
     attn_dims(n + T, nch, CS);
-    const size_t ctx = cB.ctx;
+    const size_t ctx = cB.kvq8 ? cB.kvn : cB.ctx;
     const int rk = cB.kvq8 ? HD * cB.kvb[0][slot] / 8 : HD * 2, rv = cB.kvq8 ? HD * cB.kvb[1][slot] / 8 : HD * 2;
     const int lk = rk / 128, lv = rv / 128, lines = max(lk, lv);
     const uint8_t * Kc = cB.kvq8 ? reinterpret_cast<const uint8_t *>(cB.kvp[0][slot])
@@ -1267,7 +1267,7 @@ __device__ __noinline__ void attn_proj_wv(int li, int slot, int n, bool pf = tru
     const uint8_t * Vc = cB.kvq8 ? reinterpret_cast<const uint8_t *>(cB.kvp[1][slot])
                                  : static_cast<const uint8_t *>(cB.vc) + (size_t) slot * NKV * ctx * rv;
     for (int item = blockIdx.x; item < NKV * nch; item += gridDim.x) {
-        const int g = item / nch, c0 = (item % nch) * CS, c1 = min(n, min(c0 + CS, c0 + 64));
+        const int g = item / nch, c0 = (item % nch) * CS, c1 = min(min(n, (int) ctx), min(c0 + CS, c0 + 64));
         for (int i = threadIdx.x; i < (c1 - c0) * lines; i += NT) {
             const size_t pos = (size_t) g * ctx + c0 + i / lines;
             const int l = i % lines;

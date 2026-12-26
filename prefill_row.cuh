@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9r(int T, int n0, int slot, i
     const char *kps[NSK], *vps[NSV]; // (step 0's source; step ip: + ip x the chunk kind's bytes per step, one wide multiply-add)
     unsigned kpd[NSK], vpd[NSV];
     {
-        const size_t row0 = (size_t) g * cB.ctx;
+        const size_t row0 = (size_t) g * cB.kvn;
         const char * kq = reinterpret_cast<const char *>(cB.kvp[0][slot]) + row0 * (16 * CKR), * vq = reinterpret_cast<const char *>(cB.kvp[1][slot]) + row0 * (16 * CVR);
         const char * km = reinterpret_cast<const char *>(cB.kvs[0][slot] + row0 * (HD / 32)), * vm = reinterpret_cast<const char *>(cB.kvs[1][slot] + row0 * (HD / 32));
 #pragma unroll

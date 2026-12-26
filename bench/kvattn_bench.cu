@@ -407,7 +407,7 @@ void setup(int ctx_positions) {
     fill_bytes(g_vrq, rr * HD, 6, tmp);
     fill_scales(g_krs, rr * (HD / 32), 7);
     fill_scales(g_vrs, rr * (HD / 32), 8);
-    hb.ctx = g_ctx;
+    hb.ctx = hb.kvn = g_ctx;
     hb.kvq8 = 1;
     hb.qbuf = dalloc<float>((size_t) MAXD * QG + 64);
     hb.kbuf = dalloc<float>((size_t) MAXD * KVD + 64);

@@ -181,7 +181,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
         // ---- the tiles of this chunk: jt < jtr_* from the main buffers (kbm / vbm bits), the others from the 8-bit rings
         const int ntl = (c1 - c0 + TP - 1) / TP;
         const int jtr_k = kv_ring_tile(cB.kvrp[0][slot] != nullptr, wsr, c0, TP), jtr_v = kv_ring_tile(cB.kvrp[1][slot] != nullptr, wsr, c0, TP);
-        const unsigned rowb = (unsigned) g * (unsigned) cB.ctx + (unsigned) c0;
+        const unsigned rowb = (unsigned) g * (unsigned) cB.kvn + (unsigned) c0;
         auto rrow = [&](int t) { // (kv_tile_src's ring row)
             int r0 = wsm + (c0 + t * TP - wsr);
             if (r0 >= cB.kvrc) r0 -= cB.kvrc;

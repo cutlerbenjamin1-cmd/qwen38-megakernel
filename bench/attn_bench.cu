@@ -120,7 +120,7 @@ __device__ __forceinline__ void kv_tile_src(int w, int slot, int g, int p0, int 
         q = cB.kvrp[w][slot] + rr * HD;
         s = cB.kvrs[w][slot] + rr * (HD / 32);
     } else {
-        const size_t row = (size_t) g * cB.ctx + p0;
+        const size_t row = (size_t) g * cB.kvn + p0;
         q = cB.kvp[w][slot] + row * (HD * bits / 8);
         s = cB.kvs[w][slot] + row * (HD / 32);
     }
@@ -771,7 +771,7 @@ int main(int argc, char ** argv) {
     Bufs b;
     memset(static_cast<void *>(&b), 0, sizeof b);
     b.kvq8 = f16 ? 0 : 1; // (f16: kc / vc hold the fp16 rows)
-    b.ctx = ctx;
+    b.ctx = b.kvn = ctx;
     Side sk = make_side(rng, kb, ctx, rf ? 0 : -1), sv = make_side(rng, vb, ctx, rf ? 1 : -1), srk, srv; // main buffers, q8 rings (MK_KV_WIN)
     b.kvp[0][0] = sk.q, b.kvs[0][0] = sk.s, b.kvb[0][0] = kb;
     b.kvp[1][0] = sv.q, b.kvs[1][0] = sv.s, b.kvb[1][0] = vb;
