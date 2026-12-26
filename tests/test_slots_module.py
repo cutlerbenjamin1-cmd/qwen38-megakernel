@@ -221,7 +221,9 @@ class SlotsModule(unittest.TestCase):
         self.assertEqual(re.findall(r"^.*slots_load\(.*?;", lanes, re.M), ["    if (n > 1) CK(mkl::slots_load(stack_res));"])
         s = (ROOT / "engine.cu").read_text(encoding="utf-8")
         a = s.index("void MKEngine::Impl::release() noexcept {")
-        self.assertIn("mkl::slots_unload();", s[a:s.index("\n}\n", a)])
+        f = s[a:s.index("\n}\n", a)]
+        self.assertIn("    if (lanes.size() > 1) mkl::slots_unload();", f)  # (release also runs for a load that failed, which has no lanes)
+        self.assertNotIn("lanes.clear", f)
 
     def test_two_slots_have_no_mtp_window(self):
         # (their kernel has the shared MTP passes alone, whose rows start at each slot's own position)
