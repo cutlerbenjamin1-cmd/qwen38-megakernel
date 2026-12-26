@@ -505,7 +505,7 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 
 - **Context:** with `--agents`, `-c` is each slot's context, and its default is 0: the most that fits next to
   `MK_SLOT_RESERVE_MIB` of free memory (1,024 on Windows and WSL2, where the desktop shares the card, else 768). On an
-  RTX 3090 (24 GB) with 1,536 kept free, 2026-10-28:
+  RTX 3090 (24 GB) with 1,536 kept free:
 
   | model | KV cache | `--agents 2` | `--agents 4` |
   |---|---|---|---|
@@ -528,9 +528,9 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   fed in chunks beside their cycles; with `MK_EXACT` its rows are those of the same prompt fed in one go (the engine
   computes every chunk but the prompt's last with the batched prefill kernels and ends it on their 32-token scan grid,
   so its rows do not depend on where the prompt is cut; a last chunk of 32 tokens or fewer joins the one before, so
-  the prompt keeps its checkpoint). How many drafts a cycle verified does not change the rows it writes: a 400-token
-  reply leaves the same ones at 0, 4 and 7 drafts, on q8_0 and on preset F (`scripts/capi_checks.py`, one conversation
-  by itself; rows decoded beside other slots were not compared).
+  the prompt keeps its checkpoint). How many drafts a cycle verified does not change the rows it writes
+  (`scripts/capi_checks.py` compares those of a 400-token reply at 0, 4 and 7 drafts, on q8_0 and on preset F, for one
+  conversation by itself, not for slots side by side).
   Sampled replies (temperature above 0 with a `seed`) are reproducible alone, and beside other
   requests keep their distribution but not their tokens: speculative sampling's tokens depend on the draft schedule,
   and a slot's drafts depend on how many slots share the cycle (an engine limitation). Tested with Q4_K_M across
@@ -874,10 +874,10 @@ one it is without a cap, token for token. Where the line would leave no room for
 same with `--agents`. A `presence_penalty` or `frequency_penalty` holds from the first token after the cut, and
 counts the line's tokens as the reply's.
 
-Which number: on 1,890 logged replies of a coding agent with `max_tokens` 32768, 8 thought until the limit and returned
-nothing. After a cut at 16,384 or 8,192 tokens each of those thoughts went on with its tool call. 16,384 also cut 6
-replies that would have ended by themselves, 8,192 cut 24. Hard questions can need more: good thoughts of 17,000 and
-30,000 tokens have been reported, so the default waits for the reply's own limit.
+Which number: of 1,890 replies of a coding agent with `max_tokens` 32768, 8 think until the limit and return nothing.
+Cut at 16,384 or 8,192 tokens, each of them goes on with its tool call; 16,384 also cuts 6 replies that would end by
+themselves, 8,192 cuts 24. Hard questions can need 17,000 to 30,000 tokens of thinking, so the default waits for the
+reply's own limit.
 
 ### Stop strings
 
@@ -985,7 +985,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   its working memory for the next image: about 1.07 GB of RAM after one of 4,096 tokens, less with a lower limit.
 - **Transparent areas** of a PNG, GIF or WebP become white, each pixel blended by its alpha, as Qwen's own
   preprocessing, Hugging Face's and vLLM's have it; llama-server drops the alpha channel, which shows the colour under
-  it, mostly black: a dark diagram drawn on a clear background was black on black. When what is visible is itself nearly
+  it, mostly black: a dark diagram on a clear background comes out black on black. When what is visible is itself nearly
   white (a mean brightness over 215 of 255: a white icon), the background is black. Pictures without transparent pixels
   keep their pixels. `MK_IMAGE_ALPHA=drop` gives llama-server's.
 - **Image formats:** PNG, JPEG, GIF (its first frame) and BMP, and WebP where the server has an ffmpeg (the one for

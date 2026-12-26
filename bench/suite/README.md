@@ -169,7 +169,7 @@ first 11.6k tokens of the story and behind the same length of the Federal Reserv
 the drafts accepted (q8_0, 7 drafts, greedy, 2026-12-26).
 
 The rows "one reply about code" (`dec11k`, `dec38k`, `dec101k`; the "code context" rows of the published tables up to
-2026-12-15) come from older requests that stay as they were: one greedy reply of 200 to 256 tokens that explains the code in
+2026-12-15) are one greedy reply of 200 to 256 tokens that explains the code in
 the context. They compare with earlier runs, not with the two lines.
 
 ### HumanEval executes model-written code

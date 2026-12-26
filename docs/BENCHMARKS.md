@@ -256,7 +256,7 @@ Notes:
   tokens) and a follow-up question; the whole 38k-token document, then a 101.6k-token one, each with a 256-token answer
   (greedy, no thinking). In the main pass the 101.6k prompt reuses the 38k one's prefix; the from-scratch row is the
   separate server described above. These are the "code context" rows: each is one reply, and it explains the code.
-- **The code line and the prose line** (in the client since the 2026-12-15 run, whose tables have no such rows): at
+- **The code line and the prose line** (the 2026-12-15 tables have no such rows): at
   11.6k, 38k and 101.6k tokens, three coding tasks behind the same code (the replies are one code block each) and three
   writing tasks behind a story cut to the same number of tokens within 1% (the replies are continuous prose), 512 tokens
   each, greedy, and at 38k and 101.6k also sampled (temperature 1.0, top_p 0.95, top_k 20, seed 11). Thinking is off,
