@@ -38,7 +38,7 @@ def cap_for(setting, limit, own, budget=None):
         cap, why = limit - limit // 8, "an eighth of the reply's limit was left"
     if setting == "auto":
         if cap is not None and not own and cap > CAP_AUTO_MOST:
-            cap, why = CAP_AUTO_MOST, "the request sets no limit"
+            cap, why = CAP_AUTO_MOST, "only the context limits the reply"
     elif cap is None or setting < cap:
         cap, why = setting, f"--think-cap {setting}"
     if budget is not None and (cap is None or budget < cap):
