@@ -73,18 +73,9 @@ class MakefileFlags(unittest.TestCase):
             for l in self.make_n(path=d + os.pathsep + os.environ.get("PATH", "")):
                 self.assertIn(" -arch=sm_86 ", l)
 
-    def test_the_second_module_is_compiled_after_the_first_and_linked(self):
-        # (-j: two ptxas runs at once would take twice the RAM the README asks for)
-        out = self.make_all("-j8")
-        objs = re.findall(r"nvcc .* -c (qwen38_\w+)\.cu ", out)
-        self.assertEqual(objs, ["qwen38_mk", "qwen38_solo"], out)
-        for src in ("main.cu", "capi.cpp"):
-            self.assertRegex(out, r"nvcc .*" + re.escape(src) + r" qwen38_mk\.o qwen38_solo\.o ")
-
-    def test_a_developer_build_is_one_module_and_says_so(self):
+    def test_a_developer_build_says_so(self):
         for args in (("dev",), ("DEV=1", "qwen38_mk", "libqwen38mk.so"), ("dev", "MKFLAGS=-DMK_SPEC_LOG=1")):
             out = self.make_all(*args, targets=())
-            self.assertNotIn("qwen38_solo", out)
             for src in ("-c qwen38_mk.cu", "-c engine.cu", "-c loader.cu"):  # (both sides: mk_abi_sig compares them)
                 self.assertRegex(out, r"nvcc .* -DMK_DEV=1 .*" + re.escape(src))
             self.assertEqual("-DMK_SPEC_LOG=1 -DMK_DEV=1" in out, len(args) > 1 and args[0] == "dev", args)
@@ -95,7 +86,6 @@ class MakefileFlags(unittest.TestCase):
         out = self.make_all("dev-bits", targets=())
         self.assertRegex(out, r"nvcc .* -DMK_DEV=1 -DMK_DEV_BITS=1 .*-rdc=true .*-c qwen38_mk\.cu")
         self.assertRegex(out, r"nvcc .* -DMK_DEV=1 -DMK_DEV_BITS=1 .*-c engine\.cu")
-        self.assertNotIn("qwen38_solo", out)
 
     def make_all(self, *args, targets=("qwen38_mk", "libqwen38mk.so")):
         r = subprocess.run([MAKE, "-n", "-B", "ARCH=sm_86", *args, *targets], cwd=ROOT, env=clean_env(), capture_output=True,

@@ -35,7 +35,7 @@ MK_ATTN_S8 MK_ATT_I8 MK_EMBD_DEVICE MK_EXACT MK_EXACT_SEG MK_EXACT_SPLIT MK_K8 M
 MK_PF_CAP MK_PF_PARTS MK_PF_SLOTS MK_PF_SYNC MK_PF_Y1 MK_PREFILL
 MK_COPY_ORACLE MK_DRAFT MK_DRAFT_Q4 MK_LOOKUP MK_MTP MK_MTP_KVC MK_MTP_Q4 MK_MTP_WIN MK_NO_MTP MK_POLICY
 MK_AGENTS MK_CK_DEVICE MK_CK_EVERY MK_CK_SLOTS MK_PARK_MIB MK_PAR_RMAX MK_PF_CHUNK MK_PF_MIX MK_PF_SOLO MK_SIDE_MAX
-MK_KEEP_CONVERSATIONS MK_KEEP_IDLE_S MK_KEEP_MIB MK_SLOT_CK MK_SLOT_SPILL MK_SOLO MK_STORE_LIVE
+MK_KEEP_CONVERSATIONS MK_KEEP_IDLE_S MK_KEEP_MIB MK_SLOT_CK MK_SLOT_SPILL MK_STORE_LIVE
 MK_CHAT_TEMPLATE_KWARGS MK_CONTENT_SPECIALS MK_IMAGE_ALPHA MK_REASONING_FORMAT MK_STEP_AHEAD MK_THINK_CAP
 MK_FAULT MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT
 """.split()))
@@ -47,7 +47,7 @@ POLICIES = (("default", ""), ("no gates", "depth=0,drop=0,stop=0,chain=0,h1=0"),
             ("no depth > 5 gates, deepest dropped below 0.9", "g7=0,droplast=0.9"), ("per-draft gates", "stop2=0.6,drop4=0.5"),
             ("own top-1 gates", "chain=0"), ("lookup drafts", "copy=1,cmin=4"),
             ("lookup drafts at 8 rows, 2 MTP drafts after them", "copy=1,cmin=4,cwide=0,ctail=2"),
-            ("partial sums kept in L2", "tune=0"), ("lm_head drafts", "dq4=0"))
+            ("the kernel's other forms", "tune=0,mix8=0,mix5=0"), ("lm_head drafts", "dq4=0"))
 # the deep pass's keys (a -DMK_MAXD=16 build at --depths above 7), placed before dq4
 DEEP_POLICIES = (("16-row pass every cycle", "stop=0,drop=0,droplast=0,tier=0"), ("16-row pass from a chain sum of 1", "tier=1"),
                  ("stop after draft 7 below 0.3", "dstop=0.3"))
@@ -628,7 +628,6 @@ class Check:
             else:
                 self.same(what, got)
         self.ran("cli/story/sampled", "sampled_story")  # (--compare only: across depths only the distribution is kept)
-        self.slots_kernel(max(d))
         for preset in self.a.presets:
             if preset == "q8":
                 continue
@@ -642,27 +641,6 @@ class Check:
                 self.verdict(False, what, f"{', '.join(undrafted)} made no drafts, so depth independence is untested")
             else:
                 self.same(what, got)
-
-    def slots_kernel(self, top):
-        """the depth check's prompts on the parallel slots' decode kernel (MK_SOLO=0): the ids and the drafts of the kernel
-        that one sequence runs on"""
-        self.batch("depth_slots", [(f"depth_{p}_slots", ["-p", t, "-d", str(top)]) for p, t in PROMPTS.items()], env={"MK_SOLO": "0"})
-        if not self.err_has("depth_slots", r"MK_SOLO=0: every decode launch"):
-            what = "depth: greedy ids of the parallel slots' decode kernel equal those of the kernel for one sequence"
-            if top > 7 or self.err_has("depth_slots", r"\[mk\] developer build"):
-                print("     (this build has one decode kernel: MK_SOLO=0 is not compared)", flush=True)
-            else:
-                self.verdict(False, what, "the MK_SOLO=0 run did not report it, so both ran on the same kernel: nothing is compared")
-            return
-        for p in PROMPTS:
-            key, one = f"cli/{p}/slots", f"cli/{p}/d{top}"
-            what = f"depth, {p} prompt: greedy ids and draft counts at {top} drafts identical on the parallel slots' decode kernel"
-            self.ran(key, f"depth_{p}_slots")
-            if self.counts.get(key) != self.counts.get(one):
-                self.verdict(False, what, f"[tokens, cycles, accepted, drafted]: {self.counts.get(one)} on one sequence's kernel, "
-                                          f"{self.counts.get(key)} on the slots'")
-            else:
-                self.same(what, {f"d{top}": self.rec.get(one), "slots' kernel": self.rec[key]})
 
     def mtp(self):
         top = f"d{max(self.a.depths)}"

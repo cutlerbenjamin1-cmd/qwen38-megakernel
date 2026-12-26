@@ -45,7 +45,6 @@ using std::min;
 #define __forceinline__ inline
 #define MK_KV_EMU 0
 #define CK(x) (x)
-#define MK_BOTH(x) (x)
 @CONST@
 enum { MS_LI, MS_ND, MS_P, MS_N };
 static int s_mtp[MS_N];
@@ -53,7 +52,7 @@ struct ModelW { const void * w; int tune, mix8, mix5, mtp1, dl_n, dl_from; };
 struct Bufs { int kvq8, att_i8, mtp_win, ctx; };
 static ModelW cW;
 static int ups;
-static int set_cW(const void * s, size_t n, size_t o) { return ups++, memcpy((char *) &cW + o, s, n), 0; }
+namespace mkl { static int set_cW(const void * s, size_t n, size_t o) { return ups++, memcpy((char *) &cW + o, s, n), 0; } }
 struct MKEngine { struct Impl {
     struct Policy { int tune = 0, mix8 = INT_MAX, mix5 = INT_MAX, mtp1 = 0, dlist = 0, dlfrom = 0; };
     ModelW hw{};

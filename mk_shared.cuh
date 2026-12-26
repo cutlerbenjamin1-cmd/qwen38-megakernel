@@ -95,11 +95,6 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_DEV_BITS
 #define MK_DEV_BITS 0
 #endif
-// MK_SOLO_TU=1 (set by qwen38_solo.cu alone): this device module is the second one, the decode kernel for launches of one
-// sequence. Its buffers sit at fixed constant addresses; qwen38_mk.cu's kernel finds them through its launch's view index
-#ifndef MK_SOLO_TU
-#define MK_SOLO_TU 0
-#endif
 // Not compile-time switches (the served behaviour is built in): a -D for one of these names stops the build.
 #if defined(MK_WV)
 #error "MK_WV is built in (its served value): drop -DMK_WV"
@@ -232,8 +227,6 @@ constexpr int MAXT = 8;
 #define MK_MAXD 8 // 16: the deep build (T 9 .. 16 run as one 16-row pass, main_forward_d)
 #endif
 constexpr int MAXD = MK_MAXD; // the most tokens of one decode verify pass
-// the build has qwen38_solo.cu's module (the deep pass switches views within a launch of one sequence: none there)
-#define MK_SOLO_MOD (!MK_DEV && MK_MAXD <= 8)
 #if MK_DEV && MK_MAXD > 8
 #error "MK_DEV=1 has no deep pass (MK_MAXD=16)"
 #endif
@@ -391,8 +384,7 @@ struct ModelW {
 enum {
     TUNE_FDISC = 1, // resid_wv, ffn_down at 5 rows and more: the split-K partial lines discarded once they are summed
     TUNE_ADISC = 2, // attn_combine: the attention's partial lines discarded once they are summed
-    TUNE_PFO = 4,   // the normed phase tops: the first unit's prefetch after the activation copies are issued, not before
-    TUNE_ALL = 7
+    TUNE_ALL = 3
 };
 
 // Quantised activation vector(s) in the "unit" layout consumed by the GEMV:
@@ -635,11 +627,10 @@ struct Out {
 
 // What the two sides exchange as bytes or must agree on (struct sizes, build settings, GPU architectures): the host
 // refuses a device object built with other settings (mkl::abi_sig) instead of reading garbage.
-// solo: qwen38_solo.cu's module (mks::abi_sig), else qwen38_mk.cu's
-constexpr unsigned long long mk_abi_sig(bool solo) {
+constexpr unsigned long long mk_abi_sig() {
     const unsigned long long v[] = {sizeof(ModelW), sizeof(Bufs), sizeof(PBufs), sizeof(Launch), sizeof(Ctl), sizeof(pf::WMat),
                                     sizeof(pf::Out), NVIEW, MAXT, MAXD, RMAX, NSEQ, MK_SPEC_LOG, MK_TEST_NAN, MK_TEST_SLOTS_FAIL, MK_KV_EMU,
-                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE, MK_DEV, solo, offsetof(Launch, view),
+                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE, MK_DEV, offsetof(Launch, view),
 #ifdef __CUDA_ARCH_LIST__
                                     __CUDA_ARCH_LIST__, // (nvcc: the -arch list, e.g. 860)
 #endif
