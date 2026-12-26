@@ -542,10 +542,11 @@ __device__ __noinline__ bool sk_draft_head(int row, int * s_tok, float2 * cand, 
 //     arithmetic, so the values have lm_head's bits) and hands over the values that do. The last block merges them. If the kept
 //     count of a sampled row is not settled by what is known, it publishes a lower threshold and all blocks run another round.
 // Ties keep lm_head's order through a key: sampled, the place in which lm_head's merge meets a row; greedy, the token id.
+constexpr int SKM_ROUNDS = 4; // further rounds before the full pass
 constexpr int SKM_CAP = 512, SKM_PB = 3; // values handed over per hidden row; a block's best ones published ahead of the threshold
 struct SkHdr {                       // cB.skm
     float th[RMAX], prev[RMAX];      // this round's thresholds; the last one's (values at or above it are handed over already)
-    int again, full;                 // another round; lm_head's full pass instead (no finite best logit, a full list)
+    int again, full;                 // > 0: another round, the n-th; lm_head's full pass instead (no finite best logit, a full list, rounds that do not end)
     unsigned cnt[RMAX];              // values handed over per hidden row
 };
 // the known best (value, key); [RMAX][SKM_CAP] handed over; the full pass's candidates of a checked launch (sk_check)
@@ -1031,8 +1032,9 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
             }
         }
         if (tid == 0) {
-            h->again = 1;
-            h->full = full;
+            const int n = __ldcg(&h->again) + 1;
+            h->again = n;
+            h->full = full || n > SKM_ROUNDS;
             *cB.cnt = 0;
         }
         __syncthreads();

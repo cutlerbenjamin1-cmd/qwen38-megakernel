@@ -158,7 +158,7 @@ EXPORT int mkt_rounds(unsigned seed, int n, int shape, int kn, int top_k, float 
         for (int i = 0; i < n; i++) known[i] |= all[i] >= th;
         list();
         if (skm_closed(v, e, th, K, top_p, min_p)) break;
-        if (rounds == 40) return -2;
+        if (rounds > 4) return 100; // (SKM_ROUNDS: the full pass)
         th = min(skm_theta(v, e, K, top_p, min_p), th - 0.05f);
     }
     *scored = 0;
@@ -267,7 +267,8 @@ class Sketch(unittest.TestCase):
         self.assertLess(o[2], 6.0)
 
     def test_the_thresholds_settle_what_the_sampler_keeps(self):
-        n, more = 0, 0
+        n, more, full = 0, 0, 0
+        self.assertIn("SKM_ROUNDS = 4;", (ROOT / "sketch.cuh").read_text(encoding="utf-8"))
         scored = ctypes.c_int()
         for shape in range(3):
             for kn in (0, 5, 50, 95):
@@ -276,9 +277,10 @@ class Sketch(unittest.TestCase):
                     for seed in range(40):
                         r = self.lib.mkt_rounds(seed, 300, shape, kn, top_k, top_p, min_p, 0.7, ctypes.byref(scored))
                         self.assertGreater(r, 0, (r, seed, shape, kn, top_k, top_p, min_p))
-                        n, more = n + 1, more + (r > 1)
+                        n, more, full = n + 1, more + (r > 1), full + (r == 100 and kn > 0)
         self.assertGreater(more, n // 100)  # (the further rounds were tried)
         self.assertLess(more, n // 2)
+        self.assertLess(full, n // 500)
 
     def test_the_tables_inputs_are_in_the_activation_buffers_order(self):
         src = (ROOT / "qwen38_mk.cu").read_text(encoding="utf-8")  # (value 32 j + lane of a row, q32_store)
