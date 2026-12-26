@@ -348,6 +348,9 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
 - **Accuracy against llama.cpp:** `tools/llama_ref` writes a reference file, and
   `./qwen38_mk -m <gguf> --kld <ref> --score-path mixed --kv q8` scores the engine against it
   ([BENCHMARKS.md](BENCHMARKS.md#against-llamacpp) has the full recipe and the expected numbers).
+- **Accuracy against the engine's own exact path:** `python3 scripts/kl_exact.py -m <gguf>` scores decode and the presets'
+  caches on replies against the batched prefill on q8_0; with `--ref <an earlier run>` a build is compared with another
+  row by row ([what the numbers mean](BENCHMARKS.md#against-the-engines-own-exact-path)).
 - **Images:** `make tools/mkv_test && tools/mkv_test` checks the vision library's C API on the CPU with a tiny tower it
   writes itself (no model files): sizes refused before a decode, frames, rows the same at any thread count.
   `tools/mkv_cli` encodes images and writes their rows. `tools/vision_ref` writes llama.cpp's reference for

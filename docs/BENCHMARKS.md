@@ -777,6 +777,31 @@ disagreements are near-ties: the median lead of llama.cpp's token over the engin
 sequence (2026-10-15, 7d67c5d), and 99.121% / 0.00217 over 4,095 positions of one 100k sequence (2026-10-25, 0278d09;
 more in [100k and 160k context](#100k-and-160k-context)).
 
+### Against the engine's own exact path
+
+The comparison with llama.cpp adds up the rounding of two engines: llama.cpp too rounds the activations of its matrix
+products to 8 bits, as this engine's decode does, so its distributions are not exact ones, and an engine that gets
+closer to exact arithmetic can move away from it. The closest to exact here is the batched prefill path on the q8_0
+cache, which keeps the activations in fp16. Against the Transformers implementation on the same weights it reads 0.00003
+to 0.00005 nats (2026-12-25, 1,000 to 2,000 tokens). `scripts/kl_exact.py` takes that path as the reference and scores
+the others on replies: the engine writes a sampled reply (temperature 1.0, top_p 0.95, top_k 20) to ten prompts of this
+repository, six short ones and four questions behind 4k to 38k tokens of code, and only the replies' tokens count.
+
+| path | what the number is | short prompts | behind 4k to 38k tokens |
+|---|---|---|---|
+| `decode:q8` | what decoding a reply costs: its 8-bit activations, nothing else | TBD | TBD |
+| `decode:D`, `decode:F` | the same on the preset's cache, so the difference to `decode:q8` is the price of its low-bit rows | TBD | TBD |
+| `prefill:D`, `prefill:F` | the low-bit rows alone, as a prompt reads them | TBD | TBD |
+
+- **Mean KL in nats, lower is better,** each with a 95% interval from blocks of 32 rows. On the short prompts every
+  position is inside the presets' 8-bit window: D reads q8_0's number there, F another one at the same distance (its
+  8-bit rows are rotated too). One undecided token can carry a tenth of a nat, so the intervals say more than the means.
+- **Compare builds against this reference, never with each other:** two paths can be equally far from exact arithmetic
+  and still differ from one another. `--ref` scores another build on the same replies against the same reference and
+  gives the difference row by row, which resolves about 0.0001 nats.
+- **The llama.cpp number stays the second yardstick:** it is the only one that would show an error both of the engine's
+  paths share.
+
 ### Windows and Linux
 
 The Windows build (MSVC + nvcc) against the Linux build (g++ + nvcc) of the same source (fdad907), on the same model
@@ -1033,6 +1058,13 @@ Preset F at 262,144 tokens: the 260,896-token prompt in 279 s, decode at that de
   # long context: one sequence of N tokens, its last 4,096 positions scored (here N = 100,352)
   tools/llama_ref -m model.gguf -f pf101k.txt --chunk 100352 --max-chunks 1 --score-from 96256 -b 512 --ref-out long.ref
   MK_KV='K*=5r,V*=5' MK_KV_WIN=2048 ./qwen38_mk -m model.gguf --kld long.ref --score-path mixed --kv q8   # preset F
+  ```
+
+- **Accuracy against the engine's own exact path:** about 5 minutes, the GPU to itself.
+
+  ```sh
+  python3 scripts/kl_exact.py -m model.gguf --out kl-old              # writes the replies and the reference, scores the paths
+  python3 scripts/kl_exact.py -m model.gguf --out kl-new --ref kl-old # another build: the same replies, and the difference
   ```
 
 - **Draft-depth independence:** `./qwen38_mk -m <gguf> -p "..." -n 256 -d 7 --kv q8 --draft-vocab draft_vocab_32k.bin
