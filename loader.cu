@@ -831,6 +831,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     const int kv_win = mkload::parse_kv_win(getenv("MK_KV_WIN"), want_kv);
     mkenv::opt_int("MK_PF_CAP");
     pf_switches();
+    rope_win.on = mkenv::env_ll("MK_ROPE_WIN", 1, 0, 1) != 0 && ctx + KV_PAD > 2 * RopeWin::ROWS;
     std::vector<int> dv_file; // (the draft vocabulary's ids: 2 .. VOCAB)
     if (!draft_vocab.empty() && has_mtp) { // (no MTP block: no draft head)
         std::unique_ptr<FILE, int (*)(FILE *)> f(ggml_fopen(draft_vocab.c_str(), "rb"), fclose); // (a UTF-8 path on Windows too)
@@ -1348,7 +1349,12 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
 #endif
         hb.h_hist = dalloc<float>((size_t) H_RING * D);
         mem_mark("attn partials, h ring");
-        {
+        if (rope_win.on) {
+            rope_base = rope_table(hb.ctx);
+            hb.rope = rope_win.dev = dalloc<float2>((size_t) RopeWin::ROWS * 32);
+            CK(mk_host_alloc(&rope_win.pin, (size_t) 2 * RopeWin::ROWS * 32 * sizeof(float2), cudaHostAllocDefault));
+            for (cudaEvent_t & e : rope_win.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        } else {
             const std::vector<float2> rt = rope_table(hb.ctx); // (rows past ctx: the MTP draft rows, KV_PAD)
             float2 * d = dalloc<float2>(rt.size(), false);
             CK(cudaMemcpy(d, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
@@ -1465,8 +1471,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                         if (hb.kvb[w][s] != 8 || all) ring_b += (size_t) NKV * rc * (HD + HD / 16) + 32;
             }
             // bytes per position: the cache's rows (every slot's K and V, the q8 scales) and the RoPE table's (32 float2)
+            const size_t rope_b = rope_win.on ? 0 : 32 * sizeof(float2);
             const size_t row_b = (q8 ? (vbytes[0] + vbytes[1]) / hb.ctx + (size_t) kv_slots * NKV * (HD / 32) * 4
-                                     : (size_t) kv_slots * NKV * HD * 4) + 32 * sizeof(float2);
+                                     : (size_t) kv_slots * NKV * HD * 4) + rope_b;
             fit_b = (q8 ? vbytes[0] + vbytes[1] + (size_t) 2 * rows * (HD / 32) * 2 + 64 : rows * HD * 4 + 32) + ring_b;
             const bool ex = mkenv::env_int("MK_EXACT", exact) != 0;
             const bool ckd = mkenv::env_int("MK_CK_DEVICE", 0) != 0 || !ck_pin_first(); // (ck_alloc's device slot)
@@ -1509,7 +1516,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
             if (left < margin) {
                 // the -c whose cache and RoPE table leave the margin (the table is allocated already, at this -c). Beside this
                 // chunk: MK_PF_CAP's, or the smallest, which pf_cap_fit falls back to at any -c
-                const long long room = avail + (long long) ((size_t) hb.ctx * 32 * sizeof(float2)) - (long long) (ring_b + post + 64) - margin;
+                const long long room = avail + (long long) (hb.ctx * rope_b) - (long long) (ring_b + post + 64) - margin;
                 const long long cf = std::max(0LL, (room > 0 ? room / (long long) row_b : 0) - KV_PAD) / 1024 * 1024;
                 const char * win = getenv("MK_KV_WIN");
                 const std::string fits = mkload::ctx_hint(cf, want_kv ? kv_env : "", win ? win : "");

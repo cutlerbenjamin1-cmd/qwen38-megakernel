@@ -593,6 +593,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         const bool rsnap = sn > 0 && ring_bytes_ck > 0; // MK_EXACT + MK_KV_WIN: the checkpoints keep the rings
         for (int j = 0; j < sn; j++) ck[ss[j]].ring_ok = false;
         if (rsnap) ring_snap_begin(sn, ss);
+        rope_cover(n, n + T);
         gap_mark(ci, 0); // (after the token upload: MK_PF_SYNC's idle is before it)
         pf_time("embed", [&] { // (token_embd's type)
             if (hw.embd_t == T_Q6K) {

@@ -395,13 +395,15 @@ def case_slots_dup(L):
     ok &= check(L.mk_slot_begin2(h, 2, toks, n, 0.5, 1.0, 0, 0.0, 1, 0, 0) == -1 and "top_k" in err(L), "slot 2: top_k 0: refused", L)
     got = [slot_ids(L, h, s, 16) for s in (2, 3)]
     ok &= check(got[0] is not None and got[0] == got[1], f"slots 2 and 3: the same 16 greedy ids after it ({got[0]} / {got[1]})", L)
-    # the slots (4 x 4096 positions) read the engine's RoPE table (8192): an image on the engine's own sequence would
-    # rewrite it under them, so it is refused before anything changes; the own sequence prefills as before
+    # the slots have a RoPE table of their own (MK_ROPE_WIN): an image on the engine's own sequence changes none of their
+    # rows, so slot 3 goes on after it as slot 2 did before it; the own sequence prefills as before
+    ref = slot_ids(L, h, 2, 16)
     rows = (ctypes.c_float * (4 * L.mk_n_embd()))()
     embd = (ctypes.POINTER(ctypes.c_float) * 1)(ctypes.cast(rows, ctypes.POINTER(ctypes.c_float)))
     two = (ctypes.c_int * 1)(2)  # (the image's position, width and height)
-    ok &= check(L.mk_prefill_img(h, toks, n, None, 0, -1, two, two, two, embd, 1) == -1 and "RoPE table" in err(L),
-                "own sequence: a 2 x 2 image beside the slots: refused", L)
+    ok &= check(L.mk_prefill_img(h, toks, n, None, 0, -1, two, two, two, embd, 1) >= 0, "own sequence: a 2 x 2 image beside the slots", L)
+    got = slot_ids(L, h, 3, 16)
+    ok &= check(got is not None and got == ref, f"slot 3 after it: the 16 greedy ids of slot 2 before it ({got} / {ref})", L)
     ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 2), "own sequence: prefill + 2 steps", L)
     L.mk_free(h)
     return ok

@@ -60,6 +60,11 @@ void MKEngine::Impl::rope_sync() {
     if (k < spans.size()) from = std::min(from, spans[k].pos);
     if (k < rope_spans.size()) from = std::min(from, rope_spans[k].pos);
     for (size_t j = 0; j < k; j++) shift += spans[j].n() - std::max(spans[j].nx, spans[j].ny);
+    if (rope_win.on && live < 0) { // (rope_cover brings the rows from there on)
+        rope_win.hi = std::max(rope_win.lo, std::min(rope_win.hi, from));
+        rope_spans = spans;
+        return;
+    }
     float2 * dst = const_cast<float2 *>(hb.rope);
     // while the copies run, rope_spans ends in an empty span at `from` (equal to no image): one that fails leaves it there,
     // and the next rope_sync rewrites the rows from there on
@@ -87,6 +92,43 @@ void MKEngine::Impl::rope_sync() {
         p += s.n();
     }
     rope_spans = spans;
+}
+
+void MKEngine::Impl::rope_rows(int a, int n, float2 * out) const {
+    size_t j = 0;
+    int shift = 0;
+    for (int p = a; p < a + n;) {
+        for (; j < spans.size() && spans[j].pos + spans[j].n() <= p; j++) shift += spans[j].n() - std::max(spans[j].nx, spans[j].ny);
+        float2 * const o = out + (size_t) (p - a) * 32;
+        if (j == spans.size() || p < spans[j].pos) { // text up to the next image
+            const int e = j == spans.size() ? a + n : std::min(a + n, spans[j].pos);
+            memcpy(o, rope_base.data() + (size_t) (p - shift) * 32, (size_t) (e - p) * 32 * sizeof(float2));
+            p = e;
+            continue;
+        }
+        const Span & s = spans[j];
+        const int r = s.pos - shift, q = p - s.pos, pos3[3] = {r, r + q / s.nx, r + q % s.nx};
+        for (int i = 0; i < 32; i++) o[i] = rope_base[(size_t) pos3[i % 3] * 32 + i];
+        p++;
+    }
+}
+
+void MKEngine::Impl::rope_cover(int a, int b) {
+    RopeWin & w = rope_win;
+    b = std::min(b, hb.ctx);
+    if (!w.on || live >= 0 || (a >= w.lo && b <= w.hi)) return;
+    a = std::max(0, std::max(a, b - RopeWin::ROWS));
+    const int n = std::min(RopeWin::ROWS, hb.ctx - a), h = w.turn;
+    float2 * const p = w.pin + (size_t) h * RopeWin::ROWS * 32;
+    wait_event(w.ev[h], "a copy of RoPE rows", wd_long());
+    rope_rows(a, n, p);
+    w.lo = w.hi = 0;
+    CK(cudaMemcpyAsync(w.dev, p, (size_t) n * 32 * sizeof(float2), cudaMemcpyHostToDevice, 0));
+    CK(cudaEventRecord(w.ev[h], 0));
+    w.turn = 1 - h;
+    hb.rope = reinterpret_cast<const float2 *>(reinterpret_cast<uintptr_t>(w.dev) - (size_t) a * 32 * sizeof(float2));
+    CK(mkl::set_cBs_async(&hb.rope, sizeof(hb.rope), offsetof(Bufs, rope), cudaMemcpyHostToDevice, 0));
+    w.lo = a, w.hi = a + n;
 }
 
 void MKEngine::Impl::spans_cut(int len) {
@@ -424,7 +466,7 @@ void MKEngine::Impl::release() noexcept {
             cudaStreamSynchronize(s);
             cudaStreamDestroy(s);
         }
-    for (cudaEvent_t e : {pf_e0, pf_e1, pf_e2, pf_cev[0], pf_cev[1], wd_ev})
+    for (cudaEvent_t e : {pf_e0, pf_e1, pf_e2, pf_cev[0], pf_cev[1], wd_ev, rope_win.ev[0], rope_win.ev[1]})
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : pf_gev) cudaEventDestroy(e);
     for (void * p : allocs) use_pool ? cudaFreeAsync(p, 0) : cudaFree(p);
@@ -442,6 +484,7 @@ void MKEngine::Impl::release() noexcept {
     if (dv_pin) mk_host_free(dv_pin);
     if (cp_pin) mk_host_free(cp_pin);
     if (cand_pin) mk_host_free(cand_pin);
+    if (rope_win.pin) mk_host_free(rope_win.pin);
 }
 
 void MKEngine::Impl::pool_trim() noexcept {
@@ -531,6 +574,7 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
 #if MK_MAXD > 8
     if (mode == MODE_DECODE && T > MAXT) set_view_hi();
 #endif
+    rope_cover(std::min(hctl.n, hctl.mtp_valid), hctl.n + 2 * MAXD); // (the MTP's catch-up rows .. its draft rows)
     dv_point(); // (the draft head drafts from the live sequence's vocabulary: a host compare unless parallel slots switch it)
     if (!alt.empty()) {
         alt_i = -1;

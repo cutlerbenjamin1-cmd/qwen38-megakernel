@@ -344,6 +344,11 @@ the CUDA sysmem fallback (Windows, WSL2) puts the rest in system memory, read ov
 the fallback (Linux) the allocation fails with an error that names the cache's size, the free memory and what fits.
 `--agents`' slots have their own check (`MK_SLOT_SPILL`).
 
+Of the RoPE table the device holds a window of 4,096 rows (1 MiB; the whole table takes 256 bytes per position): only
+the rows of new positions are ever read, since keys are stored rotated. `Bufs::rope` points as far before the window as
+row 0 would lie, so the kernels index it by position, and a launch whose rows lie outside brings the window along first
+(`rope_cover`, a copy on the launch stream every few thousand tokens). `MK_ROPE_WIN=0`: the whole table.
+
 Each layer's cache and the RoPE table hold 2 x MAXD rows (`KV_PAD`: 16, ~0.6 MB in all; 32 in the deep-pass build)
 past the context: with more than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to
 4 positions past it (the deep-pass build: with more than 9 drafts, up to 12).

@@ -159,6 +159,20 @@ struct MKEngine::Impl {
     // the plain RoPE table of `rows` positions: row p, pair i = (cos, sin) of the double angle p * ROPE_BASE^(-2i / 64).
     // The 32 frequencies once (pow at run time, as per element), the rows on the loader's threads: the same values.
     static std::vector<float2> rope_table(int rows);
+    // MK_ROPE_WIN: the device holds only ROWS rows of the table, from row lo on (1 MiB; the whole table takes 256 bytes per
+    // position of the context), and hb.rope points as far before them as row 0 would lie. The engine's own sequence only (a
+    // parallel slot reads a table of its own). rope_base stays on the host
+    struct RopeWin {
+        static constexpr int ROWS = 4096;
+        bool on = false;
+        float2 * dev = nullptr, * pin = nullptr; // (pin: two staging copies of the window, used in turns)
+        int lo = 0, hi = 0;                      // the rows the device holds
+        int turn = 0;
+        cudaEvent_t ev[2] = {};                  // the copy out of a staging half is done
+    } rope_win;
+    // before a launch whose new rows lie at positions a .. b - 1: hb.rope has their rows (behind stream 0's work so far)
+    void rope_cover(int a, int b);
+    void rope_rows(int a, int n, float2 * out) const; // rows a .. a + n - 1 as `spans` have them
     float * emb_host = nullptr;   // the prefill's image rows: pinned, mapped (cP.emb = its device alias), a ring of two
                                   // chunks' rows (emb_reserve): pf_run stages each chunk's rows from emb_src
     size_t emb_cap = 0;           // (floats)
@@ -180,7 +194,7 @@ struct MKEngine::Impl {
     // images on the engine's own sequence (a prefill, score_logits, an unpark): refused before anything changes while the
     // parallel slots read the engine's table (slots_open: their positions fit it), since rope_sync writes them into it
     void rope_own_check() const {
-        if (!lanes.empty() && lanes[0].hb.rope == hb.rope)
+        if (!rope_win.on && !lanes.empty() && lanes[0].hb.rope == hb.rope)
             throw std::runtime_error("images on the engine's own sequence: the parallel slots read its RoPE table, which images "
                                      "rewrite (slots of more positions than the engine's own context have a table of their own)");
     }

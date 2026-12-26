@@ -304,9 +304,9 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // lm_head<16, true>'s logit lines, when some number of busy slots can fill a pass of more than MAXT rows
     bool scr = false;
     for (int k = 2; k <= n; k++) scr |= par_wide && !hb.lmscr && k * lanes_tcap(k) > MAXT;
-    // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows when the engine's table is too short
+    // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows when the engine's table does not serve them
     auto slots_need = [&](int c) {
-        const size_t rope = c + KV_PAD > hb.ctx ? (size_t) (c + KV_PAD) * 32 * sizeof(float2) + 16 : 0;
+        const size_t rope = rope_win.on || c + KV_PAD > hb.ctx ? (size_t) (c + KV_PAD) * 32 * sizeof(float2) + 16 : 0;
         return (size_t) n * lane_bytes(c) + rope + (scr ? lmscr_n() * sizeof(float) + 16 : 0);
     };
     if (lctx <= 0) {
@@ -354,9 +354,9 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         hb.lmscr = dalloc<float>(lmscr_n());
         CK(mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr)));
     }
-    // RoPE rows for the lanes (plain positions; the engine's own table when it is long enough)
+    // RoPE rows for the lanes (plain positions; the engine's own table when it is whole and long enough)
     float2 * rope = const_cast<float2 *>(hb.rope);
-    if (lctx + KV_PAD > hb.ctx) {
+    if (rope_win.on || lctx + KV_PAD > hb.ctx) {
         const std::vector<float2> rt = rope_table(lctx + KV_PAD);
         rope = dalloc<float2>(rt.size(), false);
         CK(cudaMemcpy(rope, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));

@@ -34,6 +34,7 @@ struct MKEngine { struct Impl {
     Bufs hb{};
     Ctl hctl{};
     std::vector<int> seq;
+    struct { bool on = false; } rope_win; // (MK_ROPE_WIN=0)
 @ROPE@
     void lane_fed(int k) const;
     void lane_ok(int k) const { if (k < 0 || k >= (int) lanes.size()) throw std::runtime_error("no slot"); }
