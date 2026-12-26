@@ -243,8 +243,8 @@ every row from it and scores the best 8 of each block with lm_head's rows, an ei
 Tokens added to the draft vocabulary on the fly are scored from lm_head as they stream. Greedy output and the sampled
 distribution are unchanged (the main head verifies); the policy key `dsk=0|1` switches it at run time. Without it
 (`MK_DRAFT_SK=0`), and in the parallel slots' batched draft passes, the draft head reads a Q4_K copy of its rows
-(`MK_DRAFT_Q4`, 91 MiB, 0.8 s to make; `0`: lm_head itself). `MK_HEAD_SK=1` lets the main head use a table of one bit per
-weight of the whole output layer.
+(`MK_DRAFT_Q4`, 91 MiB, 0.8 s to make; `0`: lm_head itself). The main head uses a table of one bit per weight of the
+whole output layer where 165 MiB are left for it (`MK_HEAD_SK`).
 
 Gate and up projections of different types (25 of the 65 layers of UD-Q4_K_XL) are read each in its own type over the
 shared activations in decode. In prefill one mixed-type fused GEMM computes both (warps 0-3 gate rows, warps 4-7 up
