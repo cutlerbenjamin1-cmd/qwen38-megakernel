@@ -2844,6 +2844,7 @@ __device__ __forceinline__ void aq_i8_s(float (&s)[MT][4], const int8_t * q8, co
 template <int T, bool Q8, bool I8 = false>
 __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, int b0 = 0) { // b0: att_rank
     static_assert(!I8 || Q8, "int8 Q.K^T reads the q8 stage");
+    static_assert(T <= 5, "its shared memory holds 32 query rows");
     uint8_t * const sm = smem;
     constexpr int R = 6 * T;
     constexpr int MT = (R + 15) / 16; // 16-row MMA tiles of query rows
@@ -5697,7 +5698,6 @@ __device__ void main_control(int mode, int last, int T, const int * tgt, bool pe
 // Per pass, written by thread 0 before the pass's first grid barrier, read after it: n, dn_c, n_commit, the pass's view.
 __shared__ volatile int s_mlw[NW][2];
 __shared__ volatile int s_mlb[4];
-static_assert(SM_TOTAL + 192 <= 99 * 1024, "mk_cycle's dynamic + static shared memory (s_bar0 .., s_c1n, s_mlw, s_mlb)");
 __device__ __forceinline__ void ml_begin(int n_commit) {
     if (threadIdx.x == 0) {
         volatile Ctl * vc = cB.ctl;
@@ -5743,7 +5743,6 @@ __device__ __forceinline__ void ml_next_dl() {
 // a call.
 enum { MLP_MODE, MLP_T, MLP_LAST, MLP_SCORE, MLP_TEMP, MLP_PRES, MLP_FREQ, MLP_N };
 __shared__ volatile int s_mlp[MLP_N];
-static_assert(SM_TOTAL + 192 + 4 * MLP_N <= 99 * 1024, "mk_cycle's dynamic + static shared memory (+ s_mlp)");
 __device__ __forceinline__ void mlp_put(const Launch & P) {
     if (threadIdx.x == 0) {
         s_mlp[MLP_MODE] = P.mode;
@@ -6164,12 +6163,15 @@ enum {
 };
 __shared__ volatile int s_mtp[MS_N];
 __shared__ const Launch * volatile s_mtp_pl;
-static_assert(SM_TOTAL + 192 + 4 * MS_N + 8 <= 99 * 1024, "mk_cycle's dynamic + static shared memory (+ s_mtp, s_mtp_pl)");
 // The draft steps' gates (gate_drop[k], gate_stop[k]; mtp_tail, per call): mtp_pass's control section reads them, the
 // gate_chain and spec_smp (s_mtp) and the chain so far (LM_DCH) from shared memory: read from the launch's parameter
 // buffer and ctl after lm_head returns, they would add an L2 round trip to the serial path of every draft step
 __shared__ volatile float s_mtpg[2][MAXD - 1];
-static_assert(SM_TOTAL + 192 + 4 * MS_N + 8 + 8 * (MAXD - 1) <= 99 * 1024, "mk_cycle's shared memory (+ s_mtpg)");
+// mk_cycle's static shared memory: every __shared__ variable above, here and in wv.cuh, s_view as 4 bytes (s_mtp_pl's 8-byte
+// alignment pads at most 4). A block gets 99 KB of a 128 KB SM's L1: a new variable goes into this sum
+constexpr int SM_STATIC = 4 /* s_view */ + sizeof(s_bar_k) + sizeof(s_bar0) + sizeof(s_c1b) + sizeof(s_k5h) + sizeof(s_k5e) +
+                          sizeof(s_c1n) + sizeof(s_mlw) + sizeof(s_mlb) + sizeof(s_mlp) + sizeof(s_mtp) + sizeof(s_mtp_pl) + sizeof(s_mtpg);
+static_assert(SM_TOTAL + SM_STATIC + 4 <= 99 * 1024, "mk_cycle's dynamic + static shared memory");
 
 // one MTP pass over R consecutive positions; rows read from ctl (catch-up: row0) or a draft row (draft_idx; dtok: its
 // token, read by mtp_tail, on the M0 blocks). The launch the drafts are for: s_mtp (mtp_tail).

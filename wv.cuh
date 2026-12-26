@@ -1299,7 +1299,6 @@ __device__ __forceinline__ WvChunk wv_chunk(unsigned b, unsigned nb) {
 // producers have all arrived.
 static_assert((FF / 16) % WV_S == 0, "gate / up tiles per ffn_down chunk");
 constexpr int C1_NJC = FF / 16 / WV_S; // gate / up tiles per ffn_down chunk (the C1 counters count them)
-static_assert(SM_TOTAL + 32 <= 99 * 1024, "mk_cycle's dynamic + static shared memory (+ s_c1n)");
 __shared__ unsigned s_c1n;
 #define MK_C1E(x) (s_c1b + (x))
 __device__ __forceinline__ void c1_arrive(int kc, int ntiles) {
