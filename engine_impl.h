@@ -438,7 +438,7 @@ struct MKEngine::Impl {
     const void * one_kernel();      // the same, reading the live sequence's buffers (hb): what a launch takes
     cudaError_t one_cW(const void * src, size_t n, size_t off);
     cudaError_t one_cW_async(const void * src, size_t n, size_t off); // (on stream 0)
-    cudaError_t one_cW_get(void * dst, size_t n, size_t off);
+    cudaError_t one_cW_get(void * dst, size_t n, size_t off) const;
     // MK_BOTH(f(args)): mk_launch.h's f on qwen38_mk.cu's module, then on qwen38_solo.cu's if this engine uses it
 #if MK_SOLO_MOD
 #define MK_BOTH(...) both([&] { return mkl::__VA_ARGS__; }, [&] { return mks::__VA_ARGS__; })

@@ -736,6 +736,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     } upl_halt{upl};
     model_path = path;
     solo = MK_SOLO_MOD && mkenv::env_int("MK_SOLO", 1) != 0;
+    if (MK_DEV)
+        fprintf(stderr, "[mk] developer build%s: one model file's weight types, no parallel slots\n",
+                MK_DEV_BITS ? " for bits only (its speed means nothing)" : "");
     if (file.strs["general.architecture"] != "qwen35") throw std::runtime_error("expected qwen35 architecture");
     // block_count NLA: the 64 layers + the MTP layer; NL: a conversion without the MTP layer
     if ((file.ints["qwen35.block_count"] != NLA && file.ints["qwen35.block_count"] != NL) || file.ints["qwen35.embedding_length"] != D)
@@ -1122,7 +1125,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         }
         if (has_mtp) {
             const LayerW & L = hw.L[NL];
-            for (const Mat * m : {&L.q, &L.k, &L.v, &L.o, &L.fg, &L.fu, &L.fd, &hw.eh}) dev_need("a matrix of the MTP block", *m, DEV_MTP);
+            for (const Mat * m : std::initializer_list<const Mat *>{&L.q, &L.k, &L.v, &L.o, &L.fg, &L.fu, &L.fd, &hw.eh}) dev_need("a matrix of the MTP block", *m, DEV_MTP);
         }
 #endif
         auto dp4a_need = [&](const std::string & name, const Mat & m, bool mtp) {
