@@ -1,10 +1,12 @@
 """Parallel-agents client: several requests at once on one server, as open-jet's bench/parallel_bench.py measures them.
 usage: python -I bench/suite/parallel_client.py --label L --out parallel.jsonl [--url URL] [--n 4] [--max 512]
-                                                [--tests short,ctx,stagger] [--data DIR] [--gpu N|none]
+                                                [--tests short,ctx,prose,stagger] [--data DIR] [--gpu N|none]
   short    N concurrent coding requests with short prompts, twice
   ctx      N concurrent requests, each with its own ~23k-token context (oj100k.txt behind a header that differs per
            request and per run) sent once first (1 token), then again with a coding task: decode per request and time to
            first token (a server that keeps each conversation answers at once)
+  prose    the same with prose: the first 100,000 characters of prompts/a_tolerable_winter.txt (~24k tokens) and a writing
+           task (this suite's own test, not one of open-jet's)
   stagger  one request decodes a long answer (up to 3,000 tokens, greedy); 4 s in, another sends a ~20k-token prompt
            (oj100k.txt's first 88,000 characters, greedy, 32 tokens): the first request's speed while that prompt is
            processed, and the prompt's time to first token
@@ -34,6 +36,13 @@ TASKS = ["Write a Python module implementing an LRU cache with TTL expiry, threa
          "Write a Rust command-line tool that counts word frequencies in files, with argument parsing and error handling.",
          "Write a TypeScript Express server with JWT authentication, a users CRUD API and input validation.",
          "Write a C++ class for a thread pool with a task queue, futures and graceful shutdown, plus an example main."]
+STORIES = ["Write one more scene for this story, in the same voice: the town council has to decide who gets the lamp that Mr. Pim "
+           "left behind.",
+           "Write the letter that the goose would send to the Complaints Department if it could write, and then the answer.",
+           "Write the eulogy that Mayor Thripp gives at the funeral of the steel filing cabinet that was labeled Hedge.",
+           "Write the diary that Mr. Pim keeps in his first week at the lighthouse."]
+PROSE_FORM = "At least 800 words, in full paragraphs, without headings or lists."
+CTX_CHARS = 100000  # (oj100k's length; the prose context gets the same)
 STAGGER_CHARS = 88000  # open-jet's stagger context (~20k tokens); ctx sends all 100,000 characters (~23k tokens)
 
 
@@ -114,12 +123,12 @@ def main():
     C.add_common_args(ap)
     ap.add_argument("--n", type=int, default=4, help="concurrent requests (the server's agents / parallel slots)")
     ap.add_argument("--max", type=int, default=512, help="max_tokens of the short and ctx requests")
-    ap.add_argument("--tests", default="short,ctx,stagger")
+    ap.add_argument("--tests", default="short,ctx,prose,stagger")
     a = ap.parse_args()
     tests = a.tests.split(",")
-    bad = [t for t in tests if t not in ("short", "ctx", "stagger")]
+    bad = [t for t in tests if t not in ("short", "ctx", "prose", "stagger")]
     if bad:
-        raise SystemExit(f"unknown test(s) {bad}: short, ctx, stagger")
+        raise SystemExit(f"unknown test(s) {bad}: short, ctx, prose, stagger")
     ctx = C.load_prompt(a.data, "oj100k") if "ctx" in tests or "stagger" in tests else None
     url, out, stamp = C.chat_url(a.url), Out(a), time.time()
     out.gpu_state("start")
@@ -129,14 +138,16 @@ def main():
             out.per_request("short", rep, res)
             print(f"{a.label}: short x{a.n}: decode per request " + ", ".join(f"{r[0] / r[1]:.0f}" for r in res) +
                   f" tok/s (total {sum(r[0] / r[1] for r in res):.0f}; over the span {span(res)[0] or 0:.0f})", flush=True)
-    if "ctx" in tests:
-        prompts = [f"[session {i} {stamp}]\n{ctx}\n\n{TASKS[i % 4]} Output only code." for i in range(a.n)]
+    for test in [t for t in ("ctx", "prose") if t in tests]:
+        text = ctx if test == "ctx" else C.load_prompt(a.data, "prose101k")[:CTX_CHARS]
+        tasks = [f"{x} Output only code." for x in TASKS] if test == "ctx" else [f"{x} {PROSE_FORM}" for x in STORIES]
+        prompts = [f"[session {i} {stamp}]\n{text}\n\n{tasks[i % 4]}" for i in range(a.n)]
         for p in prompts:  # (each context processed once first)
             request(url, p, 1)
         res = concurrent(url, prompts, a.max)
-        out.per_request("ctx", 0, res)
-        out.gpu_state("after_ctx")
-        print(f"{a.label}: ctx x{a.n}: decode per request " + ", ".join(f"{r[0] / r[1]:.0f}" for r in res) +
+        out.per_request(test, 0, res)
+        out.gpu_state(f"after_{test}")
+        print(f"{a.label}: {test} x{a.n}: decode per request " + ", ".join(f"{r[0] / r[1]:.0f}" for r in res) +
               f" tok/s (total {sum(r[0] / r[1] for r in res):.0f}; over the span {span(res)[0] or 0:.0f}); first token " +
               ", ".join(f"{r[2]:.1f}" for r in res) + " s", flush=True)
     if "stagger" in tests:

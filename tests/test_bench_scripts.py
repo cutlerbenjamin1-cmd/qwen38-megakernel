@@ -230,6 +230,130 @@ class ParallelClientTests(unittest.TestCase):
         self.assertIn("| short prompts, tokens over the concurrent span, 2 at once (tok/s) |", table.getvalue())
 
 
+class ChatStub(BaseHTTPRequestHandler):
+    """a chat completion server that keeps the request bodies: 100 tokens in 1 s for a prompt behind code, in 2 s behind the
+    story, 60 of 120 drafts accepted; the reply is half code with thinking off, thinking alone with it on"""
+    bodies = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.bodies.append(body)
+        off = body.get("chat_template_kwargs", {}).get("enable_thinking") is False
+        msg = {"content": "ab\n```\ncd\n```"} if off else {"content": "", "reasoning_content": "hm"}
+        ms = 2000.0 if body["messages"][0]["content"].startswith("A TOLERABLE WINTER") else 1000.0
+        data = json.dumps({"choices": [{"message": msg, "finish_reason": "length"}],
+                           "usage": {"prompt_tokens": 10, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 5}},
+                           "timings": {"prompt_ms": 1.0, "predicted_n": 100, "predicted_ms": ms, "draft_n": 120,
+                                       "draft_n_accepted": 60}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class SpeedClientTests(unittest.TestCase):
+    """the code and prose lines of speed_client.py and their rows in summarize.py"""
+
+    def run_client(self, d, mode):
+        sc, sm = load("bench/suite/speed_client.py", "speed_client"), load("bench/suite/summarize.py", "suite_summarize")
+        os.makedirs(os.path.join(d, "prompts"))
+        man = sc.C.load_manifest()
+        # (small stand-ins: the built code prompt is a download, and these tests do not depend on the story's text)
+        story = "A TOLERABLE WINTER\n\n" + "\n\n".join(f"Paragraph {i} of the story." for i in range(9)) + "\n"
+        for name, text, cut in (("pf101k", sc.C.load_prompt(d, "pf38k") + "more code", None), ("prose11k", story, 60),
+                                ("prose38k", story, 120), ("prose101k", story, None)):
+            fn = "story.txt" if name.startswith("prose") else name + ".txt"
+            with open(os.path.join(d, "prompts", fn), "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            man["prompts"][name] = {"where": "data", "file": "prompts/" + fn, "cut": cut, "sha256": sc.C.text_sha(text[:cut])}
+        ChatStub.bodies = []
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ChatStub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        out = os.path.join(d, "speed.jsonl")
+        try:
+            with unittest.mock.patch.object(sc.C, "load_manifest", lambda: man), contextlib.redirect_stdout(io.StringIO()), \
+                    unittest.mock.patch.object(sys, "argv", ["speed_client.py", "--url", f"http://127.0.0.1:{srv.server_address[1]}",
+                                                             "--label", "L", "--out", out, "--data", d, "--gpu", "none", "--mode", mode]):
+                sc.main()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        with open(out, encoding="utf-8") as f:
+            recs = [json.loads(ln) for ln in f]
+        with unittest.mock.patch.object(sys, "argv", ["summarize.py", out, "--col", "L"]), \
+                contextlib.redirect_stdout(io.StringIO()) as table:
+            sm.main()
+        return sc, [r for r in recs if "prompt_tokens" in r], list(ChatStub.bodies), table.getvalue()
+
+    def test_every_depth_has_a_code_line_and_a_prose_line(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            sc, recs, bodies, table = self.run_client(d, "all")
+        self.assertEqual(len(recs), len(bodies))
+        by = {r["test"]: (r, b) for r, b in zip(recs, bodies)}
+        lines = [r["test"] for r in recs if r["test"].startswith("line_")]
+        want = {f"line_{k}_{dep}_{m}_q{i}" for k in ("code", "prose") for dep, m in
+                (("11k", "greedy"), ("38k", "greedy"), ("38k", "sampled"), ("101k", "greedy"), ("101k", "sampled")) for i in range(3)}
+        self.assertEqual((len(lines), set(lines)), (30, want))
+        for t in lines:
+            _, kind, depth, mode, q = t.split("_")
+            r, b = by[t]
+            self.assertEqual(b["max_tokens"], 512)
+            self.assertEqual((b["temperature"], b.get("seed")), (0.0, None) if mode == "greedy" else (1.0, 11))
+            self.assertEqual(b["chat_template_kwargs"], {"enable_thinking": False})
+            # a line's requests differ behind their document only, and a deeper one begins with the document before it
+            text, task = b["messages"][0]["content"], sc.LINES[kind][int(q[1])] + sc.LINE_FORM[kind]
+            self.assertTrue(text.endswith("\n\n" + task))
+            doc = text[:-len(task) - 2]
+            self.assertTrue(by[f"line_{kind}_101k_greedy_q0"][1]["messages"][0]["content"].startswith(doc))
+            self.assertEqual(r["tok_per_cycle"], 2.54)  # (99 tokens after the prompt's in 39 cycles)
+            self.assertEqual((r["think_share"], r["code_share"]), (0.0, 0.5))
+        # the code lines run behind the older request that has read their context
+        names = [r["test"] for r in recs]
+        for old, line in (("followup_turn2", "code_11k"), ("long_pf38k", "code_38k"), ("long_pf101k", "code_101k")):
+            self.assertEqual(names[names.index(old) + 1], f"line_{line}_greedy_q0")
+        self.assertIn("| decode at 101.6k context, code, greedy (tok/s) | 100.0 |", table)
+        self.assertIn("| decode at 101.6k context, prose, greedy (tok/s) | 50.0 |", table)
+        self.assertIn("| decode at 38k context, prose, sampled (tok/s) | 50.0 |", table)
+        self.assertIn("| decode at 38k context, code, greedy | 2.54, 50.0%; 50% |", table)
+
+    def test_the_lines_alone_and_a_file_without_them(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            _, recs, _, _ = self.run_client(d, "lines")
+        self.assertEqual({r["test"].split("_")[0] for r in recs}, {"warmup", "line"})
+        self.assertEqual(sum(r["test"].startswith("line_") for r in recs), 30)
+        with tempfile.TemporaryDirectory() as d:
+            _, _, _, table = self.run_client(d, "edit")
+        self.assertIn("| decode at 38k context, one reply about code (tok/s) | - |", table)
+        self.assertNotIn("prose", table)
+
+    def test_the_contexts_of_a_depth_have_the_same_number_of_tokens(self) -> None:
+        C = load("bench/suite/common.py", "suite_common")
+        man = C.load_manifest()["prompts"]
+        if not man["prose101k"]["sha256"]:
+            self.skipTest("the story is not in the manifest yet")
+        for depth, code in (("11k", 11516), ("38k", 38049), ("101k", 101247)):
+            self.assertLess(abs(man[f"prose{depth}"]["tokens"] / code - 1), 0.01, depth)
+            C.load_prompt(C.DATA, f"prose{depth}")  # (its hash)
+        text = C.load_prompt(C.DATA, "prose101k")
+        self.assertTrue(text.isascii())
+        paras = [p for p in text.split("\n\n") if len(p) > 60]
+        self.assertEqual(len(paras), len(set(paras)))  # (nothing a copy draft could take from an earlier place)
+
+
+class DocGapTests(unittest.TestCase):
+    def test_no_doc_has_a_gap_left(self) -> None:
+        """@NAME@ marks a number that a full run fills in: a skip here, so a failure in the CI (MK_TESTS_NO_SKIP=1)"""
+        gaps = []
+        for rel in ("README.md", "docs/BENCHMARKS.md", "bench/suite/README.md"):
+            with open(os.path.join(ROOT, *rel.split("/")), encoding="utf-8") as f:
+                gaps += [f"{rel}: {g}" for g in re.findall(r"@[A-Z_]{3,}@", f.read())]
+        if gaps:
+            self.skipTest("; ".join(gaps))
+
+
 class SuiteQuestionTests(unittest.TestCase):
     def test_each_set_asks_for_its_answer_length(self) -> None:
         C = load("bench/suite/common.py", "suite_common")

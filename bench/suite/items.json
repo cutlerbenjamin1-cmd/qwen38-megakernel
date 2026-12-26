@@ -123,6 +123,30 @@
    "sha256": "b5500e3e2d08788294aad456f60cd02c4db9d3a798521ec8c46cec6da730fd54",
    "parts": ["open-jet:src/__init__.py", "open-jet:src/agent.py", "open-jet:src/agent_setup.py", "open-jet:src/airgap.py", "open-jet:src/api_auth.py", "open-jet:src/app.py"],
    "note": "open-jet f246ff0's src/**/*.py concatenated in sorted order (as its parallel_bench.py reads them), cut to 100,000 characters: parallel_client.py's ctx test, ~23k tokens; its stagger test sends the first 88,000 characters, ~20k tokens"
+  },
+  "prose11k": {
+   "where": "repo",
+   "file": "prompts/a_tolerable_winter.txt",
+   "cut": null,
+   "tokens": 0,
+   "sha256": "",
+   "note": "A Tolerable Winter, a story written for this benchmark: the text and its hash are not in the tree yet"
+  },
+  "prose38k": {
+   "where": "repo",
+   "file": "prompts/a_tolerable_winter.txt",
+   "cut": null,
+   "tokens": 0,
+   "sha256": "",
+   "note": "A Tolerable Winter, a story written for this benchmark: the text and its hash are not in the tree yet"
+  },
+  "prose101k": {
+   "where": "repo",
+   "file": "prompts/a_tolerable_winter.txt",
+   "cut": null,
+   "tokens": 0,
+   "sha256": "",
+   "note": "A Tolerable Winter, a story written for this benchmark: the text and its hash are not in the tree yet"
   }
  },
  "sets": {

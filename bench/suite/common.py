@@ -60,17 +60,24 @@ def load_set(data, name, manifest=None):
 
 
 def load_prompt(data, name, manifest=None):
-    """pf38k (committed under prompts/) or pf101k / oj100k (built by fetch.py in the data directory), hash-checked."""
+    """A prompt of the manifest, hash-checked: pf38k and the prose11k / 38k / 101k cuts of the story (under prompts/), or
+    pf101k / oj100k (built by fetch.py in the data directory)."""
     m = manifest or load_manifest()
     spec = m["prompts"][name]
     p = os.path.join(HERE if spec["where"] == "repo" else data, *spec["file"].split("/"))
     if not os.path.exists(p):
         raise SystemExit(f"{p} is missing" + ("" if spec["where"] == "repo" else f": run fetch.py --data {data} first"))
-    text = read_text(p)
+    text = read_text(p)[:spec.get("cut")]
     if text_sha(text) != spec["sha256"]:
         raise SystemExit(f"{p} differs from the manifest (sha256): " +
                          ("restore it from git" if spec["where"] == "repo" else "run fetch.py again"))
     return text
+
+
+def tok_per_cycle(n, accepted):
+    """Tokens a decode cycle gives, from a reply's tokens and accepted drafts: its first token is the prompt's, and every
+    cycle gives its accepted drafts and one token more. None without drafts."""
+    return round((n - 1) / max(1, n - 1 - accepted), 2) if n and n > 1 and accepted is not None else None
 
 
 def chat_url(base):
