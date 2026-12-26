@@ -554,8 +554,8 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
 #endif
     L.gate_chain = pol.gate_chain;
     L.spec_smp = smp_temp > 0.f && pol.h1;
-    L.blk = L.spec_smp && pol.blk && live < 0;
-    L.reuse = L.blk && pol.reuse;
+    L.blk = L.spec_smp && pol.blk && (live < 0 || (pol.lnf & LNF_BLOCK)); // (a lone slot: as its batched launches)
+    L.reuse = L.blk && pol.reuse && live < 0;
     if (L.blk && pol.g7) {
         for (int k = 0; k < MAXD - 1; k++) L.gate_drop[k] = L.gate_stop[k] = 0.f;
         L.gate_stop[3] = pol.bstop >= 0.f ? pol.bstop : Policy::bstop_at(hctl.n);
@@ -1353,7 +1353,7 @@ auto MKEngine::Impl::policy_parse(const std::string & spec, int & dq4) -> Policy
         else if (k == "lwmin") pol.lwmin = gate(k, v);
         else if (k == "dsk") pol.dsk = pol_int(k, v, 0, 1, "0 or 1"); // (without a sketch, MK_DRAFT_SK=0 or no draft vocabulary: no effect)
         else if (k == "msk") pol.msk = pol_int(k, v, 0, 2, "0, 1 or 2"); // (no effect while the head has no table)
-        else if (k == "lanes") pol.lnf = pol_int(k, v, 0, LNF_ALL, "an integer from 0 to 7");
+        else if (k == "lanes") pol.lnf = pol_int(k, v, 0, LNF_ALL, "an integer from 0 to 63");
         else if (k == "tune") pol.tune = pol_int(k, v, 0, TUNE_ALL, "an integer from 0 to 7");
         else if (k == "mix8") pol.mix8 = pol_int(k, v, 0, INT_MAX, "a position >= 0");
         else if (k == "mix5") pol.mix5 = pol_int(k, v, 0, INT_MAX, "a position >= 0");

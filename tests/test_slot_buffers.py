@@ -34,7 +34,7 @@ TU = EXPORT + r'''
 #include <vector>
 #define MK_MAXD @MAXD@
 constexpr int MAXT = @MAXT@, MAXD = MK_MAXD, RMAX = @RMAX@, ATT_BUCKET = @BUCKET@;
-enum { TUNE_FDISC = 1, TUNE_ADISC = 2, TUNE_ALL = 7, LNF_ALL = 7 }; // (Policy's default names them)
+enum { TUNE_FDISC = 1, TUNE_ADISC = 2, TUNE_ALL = 7, LNF_BLOCK = 32, LNF_ALL = 63 }; // (Policy's default names them)
 @CAP@
 #define __host__
 #define __device__

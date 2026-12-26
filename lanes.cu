@@ -925,6 +925,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     L.gate_chain = pol.gate_chain;
     L.spec_smp = 0;
     for (int i = 0; i < L.nl; i++) L.spec_smp |= L.ln[i].spec_smp;
+    L.blk = L.spec_smp && pol.blk && (pol.lnf & LNF_BLOCK);
     if (L.gate_chain == 2 && L.spec_smp)
         for (int k = 0; k < MAXD - 1; k++) L.gate_drop[k] = 0.f;
     for (int i = 0; i < nl; i++) {

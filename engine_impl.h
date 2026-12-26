@@ -96,7 +96,7 @@ struct MKEngine::Impl {
         // blk: sampled drafts of the engine's own sequence are verified as one block (Launch::blk). A late draft can then save
         // an earlier one, so chains pay longer than g7 lets them run, and two row counts are enough: 4 drafts always (5 rows),
         // and all n_draft (the 8-row pass) when the chain's confidence after draft 4 is bstop or more (-1: bstop_at, the
-        // deeper the context the more a wide pass costs). A parallel slot keeps the per-token rule and its numbers
+        // deeper the context the more a wide pass costs). Parallel slots: with LNF_BLOCK, at the batched launches' own row counts
         int blk = 1;
         float bstop = -1.f;
         static float bstop_at(int pos) { return std::min(0.1f + 1.5e-6f * (float) pos, 0.45f); }
@@ -126,7 +126,7 @@ struct MKEngine::Impl {
         float lwmin = 1.f;
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
         int msk = 1; // the main head on it (MK_HEAD_SK); 2: beside the full pass, every row compared
-        int lnf = LNF_ALL; // forms of a batched launch's phases (ModelW::lnf)
+        int lnf = LNF_ALL & ~LNF_BLOCK; // forms of a batched launch's phases (ModelW::lnf)
     } pol;
     // set_policy's text -> the policy, and dq4 (-1: not named); a malformed or out-of-range value throws
     static Policy policy_parse(const std::string & spec, int & dq4);

@@ -6654,7 +6654,7 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
                 const int li = s_mtp[MS_LI];
                 const Launch P = li < 0 ? PL : lane_launch(PL, li);
                 const int mp = c->mtp_P; // (the drafts' launch starts there)
-                if (li < 0 && PL.blk) smp = 2;
+                if (PL.blk) smp = 2;
                 const unsigned long long seed = smp == 2 ? P.seed ^ launch_salt(mp) : P.seed;
                 float w = 0.f; // (the weight of the old row j)
                 const int j = s_mtp[MS_OLD] ? draft_reuse_row(k, s_mtp[MS_ACC], s_mtp[MS_OLD], s_mtpt, conf, w) : -1;
@@ -7021,6 +7021,20 @@ __device__ __noinline__ void main_lm_lanes(const Launch & P, bool smp, unsigned 
     if (blockIdx.x < P.nl && threadIdx.x == 0) lane_control(P, blockIdx.x, smp);
     gsync(epoch, PH_LMHEAD);
 }
+// the first tiles of this block's attention item in a lane's call (attn_core_row<T> on n + T positions from block b0 on) to L2, ahead of its
+// prologue: 3 of K and 1 of V, what the item issues before its first interval. Not from the 8-bit window ring
+__device__ __noinline__ void attn_lane_pf(int slot, int n, int T, int b0) {
+    if (!cB.kvrow[slot]) return;
+    int nch, cs, c0, c1;
+    attn_dims(n + T, nch, cs); // (a trunk slot: ws 0)
+    const int item = att_rank(b0), side = threadIdx.x >= 384, t = side ? 0 : threadIdx.x >> 7, line = threadIdx.x & 127;
+    if (item >= NKV * nch) return;
+    attn_chunk(item % nch, 0, cs, n + T, c0, c1);
+    const unsigned rb = 32 * cB.kvb[side][slot];
+    if (c0 + (t + 1) * ATP > n || 128u * line >= ATP * rb) return;
+    if (cB.kvrp[side][slot] && c0 + (t + 1) * ATP > kv_ws(n + T)) return;
+    pf_l2s(cB.kvp[side][slot] + (size_t) ((unsigned) (item / nch) * (unsigned) cB.kvn + c0 + t * ATP) * rb + 128 * line);
+}
 // the main pass of a batched launch: RT rows (the lanes' slots, then padding rows up to RT). RT > MAXT (MK_PAR_WIDE): the
 // weight phases in K sub-chunk fills (the _ck phases), lm_head in 16-row passes (8 when RT is not a multiple of 16) with
 // the candidates / argmax in cB.cand
@@ -7028,6 +7042,7 @@ template <int RT>
 __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) {
     uint8_t * const sm = smem;
     constexpr bool CK = RT > MAXT;
+    const bool apf = cW.lnf & LNF_APF, wpf = CK && (cW.lnf & LNF_WPF);
     embed_prologue<RT, true>(row_tab(P));
     gsync(epoch, PH_EMBED);
     int dl = 0;
@@ -7041,11 +7056,17 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             else
 #endif
                 attn_proj_wv<RT>(L, L / 4, 0, false);
+            if (apf) {
+                set_view(view_main(P.ln[0].lane));
+                attn_lane_pf(L / 4, ((volatile Ctl *) cB.ctl)->n, lane_slot(P.ln[0].T), 0);
+                set_view(0);
+            }
             gsync(epoch, PH_ATTN_PROJ);
             int ab0 = 0; // lane i's items start on the block after lane i - 1's last one (att_rank)
             for (int i = 0; i < P.nl; i++) {
                 set_view(view_main(P.ln[i].lane));
                 const int Ti = lane_slot(P.ln[i].T), ni = ((volatile Ctl *) cB.ctl)->n;
+                if (apf && i > 0) attn_lane_pf(L / 4, ni, Ti, ab0);
                 attn_core_n(Ti, W, L / 4, ni, ab0);
                 int nch, cs;
                 attn_dims(ni + Ti, nch, cs); // (attn_core<Ti>'s partition: trunk slots have ws = 0)
@@ -7061,6 +7082,9 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
                 ab0 += NH * Ti / 4; // (attn_combine: four items per block)
             }
             set_view(0);
+#if MK_PAR_WIDE
+            if (wpf) ck_pf_out(W.o);
+#endif
             gsync(epoch, PH_ATTN_COMB);
 #if MK_PAR_WIDE
             if constexpr (CK) resid_wv_ck<RT, false, VD>(W.o, cB.qo, W.post_norm, 0); // (out in the wv layout: host check)
@@ -7068,6 +7092,9 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
 #endif
             if (W.o.fm) resid_out_wv<RT>(W.o, W.post_norm);
             else resid_dp<RT, 6>(W.o, cB.qo, cB.x, true, W.post_norm, sm);
+#if MK_PAR_WIDE
+            if (wpf) ck_pf_ffn(W);
+#endif
             gsync(epoch, PH_RESID_O);
         } else {
 #if MK_PAR_WIDE
@@ -7090,6 +7117,9 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
 #endif
             if (W.sout.fm) resid_out_wv<RT>(W.sout, W.post_norm);
             else resid_dp<RT, 6>(W.sout, cB.qo, cB.x, true, W.post_norm, sm);
+#if MK_PAR_WIDE
+            if (wpf) ck_pf_ffn(W);
+#endif
             gsync(epoch, PH_RESID_SOUT);
             dl++;
         }
@@ -7097,6 +7127,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
         if constexpr (CK) {
             ffn_gu_ck<RT>(W);
             resid_wv_ck<RT, true, FF>(W.fd, cB.qa, wnext, 3);
+            if (wpf && L + 1 < NL) ck_pf_proj(cW.L[L + 1]);
             gsync(epoch, PH_FFN_DOWN);
         } else
 #endif
@@ -7537,12 +7568,13 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
                 Ctl * c = V.ctl;
                 const Launch::Lane & ln = P.ln[li[w]]; // (the lane's sampling fields: lane_launch's)
                 const float conf = __expf(mm[LM_LVB + w] - mm[LM_LVL + w]);
+                const int smp = !ln.spec_smp ? 0 : P.blk ? 2 : 1;
     #if MK_SPEC_LOG
                 V.dlog[k * (TOPK_MAX + 1) + TOPK_MAX] = make_float2(mm[LM_LVL + w], mm[LM_LVB + w]);
     #endif
                 // (draft_sample reads lm_head's shared-memory copy of the row's list: the same values, without the L2 round
                 // trips)
-                int dt = ln.spec_smp ? draft_sample_ol(ln.top_k, ln.temp, ln.top_p, ln.min_p, ln.seed,
+                int dt = ln.spec_smp ? draft_sample_ol(ln.top_k, ln.temp, ln.top_p, ln.min_p, smp == 2 ? ln.seed ^ launch_salt(c->mtp_P) : ln.seed,
                                                        reinterpret_cast<const float2 *>(sm + SM_CAND) + w * TOPK_MAX,
                                                        V.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
                                      : s_tok[w];
@@ -7555,7 +7587,7 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
                 // under q' (the distribution it was drawn from) instead of the draft head's top-1 probability
                 const float chain = (k == 0 ? 1.f : c->dchain) * (P.gate_chain == 2 && ln.spec_smp ? dq_prob(V.dq + k * TOPK_MAX, dt) : conf);
                 const float f = P.gate_chain ? chain : conf;
-                c->dsmp = ln.spec_smp;
+                c->dsmp = smp;
                 c->dconf[k] = conf;
                 c->dchain = chain;
                 // (the gates and gate_chain are the launch's: lane_launch keeps them; !(f >= g) as mtp_pass's)

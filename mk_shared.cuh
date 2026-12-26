@@ -406,7 +406,10 @@ enum {
     LNF_HEAD = 1,  // the output layer on its sketch, all rows in one pass (main_lm_lanes)
     LNF_DRAFT = 2, // the draft heads on theirs, all lanes in one pass (sk_draft_heads)
     LNF_DLIST = 4, // their attention over each lane's own list of tiles, as a launch of one sequence has it (mtp1, dl_n, dl_from)
-    LNF_ALL = 7
+    LNF_APF = 8,   // a slot's attention: its items' first tiles on the way to L2 before their prologue (attn_lane_pf)
+    LNF_WPF = 16,  // 16-row passes: the next phase's first weights on the way before the phase's barrier (ck_pf_*)
+    LNF_BLOCK = 32, // sampled drafts of the slots, also a lone one's, are verified as one block (Launch::blk)
+    LNF_ALL = 63
 };
 // ModelW::tune
 enum {
@@ -567,7 +570,7 @@ struct Launch {
         float temp, top_p, min_p;
         unsigned long long seed;
     } ln[NSEQ];
-    // the sampled drafts a solo launch makes: 1: the next launch judges them as one block (sample_block), and the random numbers
+    // the sampled drafts a launch makes: 1: the next launch judges them as one block (sample_block), and the random numbers
     // of the drafts and of that test carry its start position (launch_salt); 0: the per-token rule, numbers by position
     int blk;
     // with blk: a draft step whose context ends like that of a row behind the last rejection mixes this row's distribution
