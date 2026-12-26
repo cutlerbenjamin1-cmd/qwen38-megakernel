@@ -478,7 +478,7 @@ void MKEngine::Impl::emb_reserve() {
 
 const void * MKEngine::Impl::one_cycle() const {
 #if MK_SOLO_MOD
-    if (solo) return mks::k_mk_cycle;
+    if (solo && !(alt_i >= 0 && alt[alt_i].main)) return mks::k_mk_cycle;
 #endif
     return mkl::k_mk_cycle;
 }
@@ -497,6 +497,7 @@ const void * MKEngine::Impl::one_kernel() {
 
 cudaError_t MKEngine::Impl::one_cW(const void * src, size_t n, size_t off) {
 #if MK_SOLO_MOD
+    if (solo && !alt.empty()) return MK_BOTH(set_cW(src, n, off));
     if (solo) return mks::set_cW(src, n, off);
 #endif
     return mkl::set_cW(src, n, off);
@@ -504,6 +505,7 @@ cudaError_t MKEngine::Impl::one_cW(const void * src, size_t n, size_t off) {
 
 cudaError_t MKEngine::Impl::one_cW_async(const void * src, size_t n, size_t off) {
 #if MK_SOLO_MOD
+    if (solo && !alt.empty()) return MK_BOTH(set_cW_async(src, n, off, cudaMemcpyHostToDevice, 0));
     if (solo) return mks::set_cW_async(src, n, off, cudaMemcpyHostToDevice, 0);
 #endif
     return mkl::set_cW_async(src, n, off, cudaMemcpyHostToDevice, 0);
@@ -572,6 +574,10 @@ void MKEngine::Impl::launch_start(int mode, int T, int last, int score, bool mtp
     if (mode == MODE_DECODE && T > MAXT) set_view_hi();
 #endif
     dv_point(); // (the draft head drafts from the live sequence's vocabulary: a host compare unless parallel slots switch it)
+    if (!alt.empty()) {
+        alt_i = -1;
+        if (mode == MODE_DECODE) alt_next();
+    }
     void * args[] = {&L};
     const void * const kernel = one_kernel();
     ck_wait_restore(); // (cheap no-ops unless a checkpoint copy is pending on ck_st)
@@ -672,6 +678,89 @@ static double g_sub[MAXD + 1][PH_COUNT][4];
 static long g_sub_n[MAXD + 1][PH_COUNT];
 #endif
 
+// "arm;arm;...": an arm is a list of main, tune=N, mix8=N, mix5=N (the policy keys), "" the engine as it runs without it
+void MKEngine::Impl::alt_parse(const char * s) {
+    std::istringstream in(std::string(s) + ";");
+    for (std::string a; std::getline(in, a, ';');) {
+        ProfArm arm;
+        arm.name = a.empty() ? "served" : a;
+        std::istringstream it(a);
+        std::string keys;
+        for (std::string k; std::getline(it, k, ',');) {
+            if (k == "main") arm.main = true;
+            else keys += k + ",";
+        }
+        int dq4 = -1;
+        arm.pol = policy_parse(keys, dq4);
+        alt.push_back(arm);
+    }
+    if (std::any_of(alt.begin(), alt.end(), [](const ProfArm & a) { return a.main; })) {
+        if (!solo) throw std::runtime_error("MK_PROFILE_ALT: main needs an engine that runs qwen38_solo.cu's kernel");
+        cycle_load(mkl::k_mk_cycle);
+    }
+}
+
+void MKEngine::Impl::alt_next() {
+    if (alt_order.empty()) {
+        for (int i = 0; i < (int) alt.size(); i++) alt_order.push_back(i);
+        for (size_t i = alt_order.size(); i > 1; i--) {
+            alt_rng = alt_rng * 1664525u + 1013904223u;
+            std::swap(alt_order[i - 1], alt_order[(alt_rng >> 8) % i]);
+        }
+    }
+    alt_i = alt_order.back();
+    alt_order.pop_back();
+    set_tune(alt[alt_i].pol);
+}
+
+// per T: the arms' medians over the launches, main pass and phase by phase, as differences to the first arm (us per launch,
+// +- one standard error from the quartiles)
+void MKEngine::Impl::alt_print() const {
+    const auto stat = [](std::vector<float> v) {
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        const double med = n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+        return std::pair<double, double>(med, 1.2533 * (v[n * 3 / 4] - v[n / 4]) / 1.349 / std::sqrt((double) n));
+    };
+    const auto name = [&](int ph) { return ph < PH_COUNT ? kPhName[ph] : "main pass"; };
+    const auto col = [&](const std::vector<std::vector<float>> & ls, int ph) {
+        std::vector<float> v;
+        for (const auto & l : ls) {
+            float x = 0.f;
+            if (ph < PH_COUNT) x = l[ph];
+            else for (int i = 0; i <= PH_LMHEAD; i++) x += l[i];
+            v.push_back(x);
+        }
+        return stat(v);
+    };
+    for (int T = 1; T <= MAXD; T++) {
+        const auto base = alt_ph.find({T, 0});
+        if (base == alt_ph.end() || base->second.size() < 8) continue;
+        fprintf(stderr, "[mk-alt] T=%d: ms per launch of \"%s\" (%zu launches), the other arms' difference in us\n", T, alt[0].name.c_str(),
+                base->second.size());
+        std::string head = "  phase                 ms  +-us";
+        char b[64];
+        for (size_t a = 1; a < alt.size(); a++) snprintf(b, sizeof b, "  %16.16s", alt[a].name.c_str()), head += b;
+        fprintf(stderr, "%s\n", head.c_str());
+        for (int ph = PH_COUNT; ph >= 0; ph--) {
+            const int p = ph == PH_COUNT ? PH_COUNT : PH_COUNT - 1 - ph;
+            const auto s0 = col(base->second, p);
+            if (s0.first == 0.0) continue;
+            fprintf(stderr, "  %-16s %8.3f %5.1f", name(p), s0.first, s0.second * 1e3);
+            for (size_t a = 1; a < alt.size(); a++) {
+                const auto it = alt_ph.find({T, (int) a});
+                if (it == alt_ph.end() || it->second.size() < 8) {
+                    fprintf(stderr, "  %16s", "-");
+                    continue;
+                }
+                const auto s = col(it->second, p);
+                fprintf(stderr, "  %+9.1f +-%4.1f", (s.first - s0.first) * 1e3, std::hypot(s.second, s0.second) * 1e3);
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+}
+
 void MKEngine::Impl::prof_collect(int T) {
     std::vector<unsigned long long> pr(4096 + 1024 * 128);
     CK(cudaMemcpy(pr.data(), hb.prof, pr.size() * 8, cudaMemcpyDeviceToHost));
@@ -679,6 +768,7 @@ void MKEngine::Impl::prof_collect(int T) {
         prof_dump(pr, launches_seen, T, nsm, prof_dump_n > 1);
     unsigned long long prev = pr[0] >> 8;
     const int B = T > 0 && cp_k > 0 ? T + MAXD + 1 : T; // (a lookup cycle's tables)
+    std::vector<float> ph_ms(alt_i >= 0 ? PH_COUNT : 0, 0.f);
     int nbar = 0; // (stamps in pr[0, 2048), each one's fill mark 2048 further on: prof_dump's layout)
     while (nbar + 1 < 2048 && pr[nbar + 1]) nbar++;
     ProfMin & pm = best_min[{B, nbar}];
@@ -696,6 +786,7 @@ void MKEngine::Impl::prof_collect(int T) {
         const double dt = (double) (t - prev);
         ph_ns[tag] += dt;
         ph_n[tag]++;
+        if (alt_i >= 0) ph_ms[tag] += (float) (dt / 1e6);
         launch_ns += dt;
         prev = t;
         const unsigned long long mark = pr[2048 + k] & ((1ull << 56) - 1);
@@ -731,12 +822,14 @@ void MKEngine::Impl::prof_collect(int T) {
         if (bt[k - 1] != tag) { bt[k - 1] = tag; bn[k - 1] = dt; bf[k - 1] = fill; } // sequence changed
         else if (dt < bn[k - 1]) { bn[k - 1] = dt; bf[k - 1] = fill; }
     }
+    if (alt_i >= 0) alt_ph[{T > 5 && T <= MAXT ? MAXT : T, alt_i}].push_back(std::move(ph_ms));
     launches++;
 }
 
 void MKEngine::Impl::print_profile() {
     if (!profiling || !launches) return;
     const char * const * names = kPhName;
+    alt_print();
     fprintf(stderr, "[mk-profile] %ld decode launches, mean %.3f ms in barriers-to-barrier phases\n", launches,
             launch_ns / launches / 1e6);
     for (int i = 0; i < PH_COUNT; i++) {

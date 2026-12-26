@@ -472,6 +472,22 @@ struct MKEngine::Impl {
         long n = 0; // (launches)
     };
     std::map<std::pair<int, int>, ProfMin> best_min;
+    // MK_PROFILE_ALT (with MK_PROFILE): decode launches of one sequence run these arms in turns, each round in a new random
+    // order: qwen38_mk.cu's kernel (main) or the engine's own, with an arm's tune, mix8 and mix5. alt_ph: per arm and T the
+    // launches' time in each phase; print_profile compares the arms' medians
+    struct ProfArm {
+        std::string name;
+        bool main = false;
+        Policy pol;
+    };
+    std::vector<ProfArm> alt;
+    std::vector<int> alt_order; // the arms left of this round
+    int alt_i = -1;             // the running launch's arm (-1: none)
+    unsigned alt_rng = 1;
+    std::map<std::pair<int, int>, std::vector<std::vector<float>>> alt_ph; // {T, arm} -> launches of [PH_COUNT] ms
+    void alt_parse(const char * s);
+    void alt_next();
+    void alt_print() const;
     std::vector<double> arr_first = std::vector<double>(PH_COUNT, 0.0), arr_med = std::vector<double>(PH_COUNT, 0.0),
                         arr_last = std::vector<double>(PH_COUNT, 0.0);
     std::vector<long> arr_n = std::vector<long>(PH_COUNT, 0);
