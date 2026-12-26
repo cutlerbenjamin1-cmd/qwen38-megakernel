@@ -370,8 +370,7 @@ struct ModelW {
 enum {
     TUNE_FDISC = 1, // resid_wv, ffn_down at 5 rows and more: the split-K partial lines discarded once they are summed
     TUNE_ADISC = 2, // attn_combine: the attention's partial lines discarded once they are summed
-    TUNE_PFO = 4,   // the normed phase tops: the first unit's prefetch after the activation copies are issued, not before
-    TUNE_ALL = 7
+    TUNE_ALL = 3
 };
 
 // Quantised activation vector(s) in the "unit" layout consumed by the GEMV:
