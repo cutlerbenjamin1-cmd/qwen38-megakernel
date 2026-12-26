@@ -458,4 +458,6 @@ class GenerateMixin:
                  "completion_tokens_details": {"reasoning_tokens": phase["thinking"]}}
         timings = {"prompt_n": len(toks) - reused, "prompt_ms": (t1 - t0) * 1e3, "predicted_n": n_gen,
                    "predicted_ms": (t2 - t1) * 1e3, "predicted_per_second": n_gen / max(t2 - t1, 1e-9)}
+        if drafted > 0:  # (llama-server's fields, absent without drafts as there)
+            timings.update(draft_n=drafted, draft_n_accepted=accepted)
         return finish, calls, usage, timings
