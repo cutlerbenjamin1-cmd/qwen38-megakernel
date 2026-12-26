@@ -5954,7 +5954,7 @@ __device__ __noinline__ void sk_check(const Launch & P, int Tr, bool smp, const 
         if (smp) {
             const int k = cand_probs(a + t * TOPK_MAX, P, p), l = cand_probs(b + t * TOPK_MAX, P, p);
             bad = k != l;
-            for (int j = 0; j < k && !bad; j++) {
+            for (int j = 0; j < max(k, SKM_FEED) && !bad; j++) { // (and what the draft vocabulary is fed)
                 const float2 x = a[t * TOPK_MAX + j], y = b[t * TOPK_MAX + j];
                 bad = __float_as_int(x.x) != __float_as_int(y.x) || __float_as_int(x.y) != __float_as_int(y.y);
             }

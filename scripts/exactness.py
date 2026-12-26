@@ -674,9 +674,10 @@ class Check:
     def sketch(self):
         """the main head on the sketch of the output layer (MK_HEAD_SK=1), every row beside the full pass (policy msk=2)"""
         top = f"d{max(self.a.depths)}"
-        jobs = [(f"sketch_{p}", ["-p", t, "-d", top[1:]]) for p, t in PROMPTS.items()]
-        jobs += [(f"full_{p}", ["-p", t, "-d", top[1:], "--policy", "msk=0"]) for p, t in PROMPTS.items()]
+        # (a job's policy stays for the jobs after it; the counters are printed at the end if the last job compares)
+        jobs = [(f"full_{p}", ["-p", t, "-d", top[1:], "--policy", "msk=0"]) for p, t in PROMPTS.items()]
         jobs.append(("full_sampled", ["-p", PROMPTS["story"], "-d", top[1:], "--policy", "msk=0"] + SAMPLED))
+        jobs += [(f"sketch_{p}", ["-p", t, "-d", top[1:], "--policy", "msk=2"]) for p, t in PROMPTS.items()]
         jobs += [("sketch_sampled", ["-p", PROMPTS["story"], "-d", top[1:]] + SAMPLED),
                  ("sketch_top_p", ["-p", PROMPTS["story"], "-d", top[1:], "--temp", "1", "--top-p", "0.95", "--top-k", "32", "--seed", "7"]),
                  ("sketch_top_k", ["-p", PROMPTS["story"], "-d", top[1:], "--temp", "1", "--top-p", "1", "--top-k", "20", "--seed", "7"]),

@@ -206,7 +206,7 @@ EXPORT int mkt_rounds(unsigned seed, int n, int shape, int kn, int top_k, float 
         for (; m < TOPK_MAX; m++) c[m].x = v[m] = -INFINITY, c[m].y = -1.f;
     };
     list();
-    float th = skm_theta(v, e, K, top_p, min_p);
+    float th = min(skm_theta(v, e, K, top_p, min_p), v[7]); // (SKM_FEED)
     int rounds = 0;
     for (;;) {
         rounds++;
@@ -223,6 +223,8 @@ EXPORT int mkt_rounds(unsigned seed, int n, int shape, int kn, int top_k, float 
     if (a != b) return -1;
     for (int j = 0; j < a; j++)
         if (c[j].y != r[j].y || p[j] != q[j]) return -1;
+    for (int j = 0; j < 8; j++)
+        if (c[j].y != r[j].y) return -3;
     return rounds;
 }
 '''
@@ -337,6 +339,7 @@ class Sketch(unittest.TestCase):
 
     def test_the_thresholds_settle_what_the_sampler_keeps(self):
         n, more, full = 0, 0, 0
+        self.assertIn("P.top_p, P.min_p), vl[SKM_FEED - 1]) : v;", (ROOT / "sketch.cuh").read_text(encoding="utf-8"))
         self.assertIn("SKM_ROUNDS = 4;", (ROOT / "sketch.cuh").read_text(encoding="utf-8"))
         scored = ctypes.c_int()
         for shape in range(3):
@@ -347,7 +350,7 @@ class Sketch(unittest.TestCase):
                         r = self.lib.mkt_rounds(seed, 300, shape, kn, top_k, top_p, min_p, 0.7, ctypes.byref(scored))
                         self.assertGreater(r, 0, (r, seed, shape, kn, top_k, top_p, min_p))
                         n, more, full = n + 1, more + (r > 1), full + (r == 100 and kn > 0)
-        self.assertGreater(more, n // 100)  # (the further rounds were tried)
+        self.assertGreater(more, 10)  # (the further rounds were tried)
         self.assertLess(more, n // 2)
         self.assertLess(full, n // 500)
 
