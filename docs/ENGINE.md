@@ -42,6 +42,11 @@ barrier; the host only reads back the accepted tokens. Prompts go through batche
   MTP head's own top-1 probabilities falls below a threshold (0.25-0.4, by draft index; at depth > 5 the deeper drafts
   have their own gates). With sampling, the drafts are sampled too. `MK_POLICY` overrides the defaults (a
   `key=value,...` list, documented at `MKEngine::set_policy`; the keys: [CONFIGURATION.md](CONFIGURATION.md)).
+- **Draft steps read the context that matters** (`mtp_attn.cuh`): from 12,288 positions on, the first draft pass of a cycle
+  reads the whole context and records how much of each head's attention falls on every block of 32 positions. The later
+  steps read the 266 blocks that weighed most and the newest 1,024 positions. A plain window loses 3% of the accepted
+  tokens, since the MTP head looks far back; the list loses none that a test could show, because where it looks hardly
+  changes within a cycle. Only drafts depend on it.
 - **Greedy output does not depend on the draft depth:** the attention split-K partition depends only on the context
   length, and the verify GEMMs compute every row the same way at any T. With sampling, the token distribution is the
   one of sampling without drafts.
@@ -238,8 +243,8 @@ every row from it and scores the best 8 of each block with lm_head's rows, an ei
 Tokens added to the draft vocabulary on the fly are scored from lm_head as they stream. Greedy output and the sampled
 distribution are unchanged (the main head verifies); the policy key `dsk=0|1` switches it at run time. Without it
 (`MK_DRAFT_SK=0`), and in the parallel slots' batched draft passes, the draft head reads a Q4_K copy of its rows
-(`MK_DRAFT_Q4`, 91 MiB, 0.8 s to make; `0`: lm_head itself). `MK_HEAD_SK=1` lets the main head use a table of one bit per
-weight of the whole output layer.
+(`MK_DRAFT_Q4`, 91 MiB, 0.8 s to make; `0`: lm_head itself). The main head uses a table of one bit per weight of the
+whole output layer where 165 MiB are left for it (`MK_HEAD_SK`).
 
 Gate and up projections of different types (25 of the 65 layers of UD-Q4_K_XL) are read each in its own type over the
 shared activations in decode. In prefill one mixed-type fused GEMM computes both (warps 0-3 gate rows, warps 4-7 up

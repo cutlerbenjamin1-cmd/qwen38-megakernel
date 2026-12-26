@@ -100,7 +100,7 @@ build/nvflags: FORCE
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # the device code and its launchers; ptxas register / spill report for every phase function goes to ptxas.log
-GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh sketch.cuh kvrow.cuh attn_row.cuh
+GPU_HDR = mk_shared.cuh mk_launch.h qwen38_mk.h gguf.h wv.cuh sketch.cuh kvrow.cuh attn_row.cuh mtp_attn.cuh
 qwen38_mk.o: qwen38_mk.cu $(GPU_HDR) prefill.cuh prefill_gemm.cuh prefill_attn.cuh prefill_row.cuh wv_dev.cuh build/nvflags
 	$(NVCC) $(NVFLAGS) $(MK_RDC) -I$(LLAMA)/ggml/include -MD -MF $@.d -c qwen38_mk.cu -o $@ 2> ptxas.log || (cat ptxas.log; false)
 
@@ -183,6 +183,11 @@ build/kvattn/kvattn_old.inc: build/kvattn/kvattn_new.inc
 bench/kvattn_tinv: bench/kvattn_bench.cu build/kvattn/kvattn_new.inc build/kvattn/kvattn_old.inc mk_shared.cuh
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -I. -Ibench/stub -Ibuild/kvattn $< -o $@
 
+# mtp_attn_bench check: the draft head's one-row attention (mtp_attn.cuh) against the decode attention above, bit for bit, and
+# its list of tiles against a host sort
+bench/mtp_attn_bench: bench/mtp_attn_bench.cu mtp_attn.cuh kvrow.cuh attn_row.cuh build/kvattn/kvattn_new.inc mk_shared.cuh
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -DMK_KV_OLD=1 -I. -Ibench/stub -Ibuild/kvattn $< -o $@
+
 # mmq_bench check: the prefill GEMM kernels (prefill_gemm.cuh) against a scalar reference on the engine's layouts
 bench/mmq_bench: bench/mmq_bench.cu prefill_gemm.cuh mk_shared.cuh mk_launch.h wv_host.cuh
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas=-dlcm=cg -Ibench/stub $(MMQFLAGS) $< -o $@
@@ -202,11 +207,12 @@ bench/attn_bench: bench/attn_bench.cu prefill_attn.cuh prefill_row.cuh kvrow.cuh
 bench/kvrow_bench: bench/kvrow_bench.cu build/kvattn/kvattn_new.inc kvrow.cuh attn_row.cuh mk_shared.cuh
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-dlcm=cg -DKVB_NOOLD -I. -Ibench/stub -Ibuild/kvattn $< -o $@
 
-check: bench/wvgemm_bench bench/kvattn_tinv bench/kvrow_bench bench/mmq_bench bench/attn_bench
+check: bench/wvgemm_bench bench/kvattn_tinv bench/kvrow_bench bench/mtp_attn_bench bench/mmq_bench bench/attn_bench
 	bench/wvgemm_bench check
 	bench/mmq_bench check
 	bench/kvattn_tinv tinv
 	bench/kvrow_bench check
+	bench/mtp_attn_bench check
 	for f in F D q8 Vl any45 RF RD R8; do bench/attn_bench $$f 16384 0 1024:0 17:2040 777:2047 1024:2600 1024:6000 || exit 1; done
 	EXA=1 bench/attn_bench F 16384 0 1024:6000
 	EXA=2 bench/attn_bench D 16384 0 1024:6000
@@ -225,7 +231,7 @@ gate: qwen38_mk libqwen38mk.so
 
 clean:
 	rm -f qwen38_mk libqwen38mk.so qwen38_mk.o $(HOST_OBJ) qwen38_mk.o.d $(HOST_OBJ:=.d) ptxas.log tools/vocab_freq tools/llama_ref libqwen38vision.so tools/mkv_cli tools/vision_ref tools/vit_check tools/mkv_test vision/vit_cpu.o tests/gguf_fuzz \
-		bench/wvgemm_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/kvrow_bench bench/wv_ref.cuh.tmp build/nvflags build/mk_build_info.h
+		bench/wvgemm_bench bench/mmq_bench bench/attn_bench bench/kvattn_tinv bench/kvrow_bench bench/mtp_attn_bench bench/wv_ref.cuh.tmp build/nvflags build/mk_build_info.h
 	rm -rf build/kvattn
 
 .PHONY: all dev dev-bits vision clean exactness check gate FORCE

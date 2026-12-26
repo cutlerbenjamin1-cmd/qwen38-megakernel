@@ -50,7 +50,7 @@ def run(args, out, err):
     brk = os.environ.get("STUB_BREAK", "") in ("d" + depth, "cap" + os.environ.get("MK_PF_CAP", "-"),
                                                "policy " + policy if depth != "0" else "-",  # (a policy only chooses drafts)
                                                "win/d" + depth if os.environ.get("MK_KV_WIN_ALL") else "-",
-                                               "sketchids" if os.environ.get("MK_HEAD_SK") == "1" else "-",
+                                               "sketchids" if os.environ.get("MK_HEAD_SK") == "1" and policy == "msk=2" else "-",
                                                kv + "/d" + depth if kv else "-", kv + "/cap" + os.environ.get("MK_PF_CAP", "-") if kv else "-")
     h = hashlib.sha256((os.environ.get("STUB_SALT", "") + kv + prompt + ("s" if sampled else "")).encode()).digest()
     ids = [str(b) for b in h[:12]]

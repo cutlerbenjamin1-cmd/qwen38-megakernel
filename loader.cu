@@ -250,16 +250,27 @@ void MKEngine::Impl::sk_alloc() {
         hw.sd = dalloc<uint8_t>((size_t) ((sk_rows + 15) / 16) * SD_TILE, false);
         hw.sd_rot = dalloc<uint8_t>(SD_TAB, false);
     }
-    if (head_sk) {
-        hw.sk = dalloc<uint8_t>((size_t) SK_NT * SK_TILE, false);
-        hw.sk_rot = reinterpret_cast<const __half *>(dalloc<uint16_t>(SK_ROTN, false));
-        hb.skm = dalloc<uint8_t>(SKM_BYTES);
-    }
+    if (head_sk) sk_main_alloc();
     hb.skact = dalloc<uint8_t>((size_t) RMAX * SK_ACT);
+}
+void MKEngine::Impl::sk_main_alloc() {
+    CK(cudaMalloc(&sk_mem, SK_MAIN_B));
+    CK(cudaMemset(sk_mem, 0, SK_MAIN_B));
+    hw.sk = sk_mem;
+    hb.skm = sk_mem + (size_t) SK_NT * SK_TILE;
+    hw.sk_rot = reinterpret_cast<const __half *>(hb.skm + SKM_BYTES);
+}
+void MKEngine::Impl::sk_main_drop() {
+    head_sk = false;
+    hw.sk_main = 0;
+    CK(mkl::set_cW(&hw.sk_main, sizeof(int), offsetof(ModelW, sk_main)));
+    CK(cudaFree(sk_mem));
+    sk_mem = nullptr;
+    hw.sk = nullptr, hw.sk_rot = nullptr, hb.skm = nullptr;
 }
 
 void MKEngine::Impl::sk_make() {
-    if (!hw.sd && !hw.sk) return;
+    if (!sk_bg.valid()) return;
     auto _ = lc.scope("output sketch");
     const auto t0 = lclk::now();
     const SketchHost h = sk_bg.get();
@@ -1029,7 +1040,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                16 * (((int) dv_file.size() / 16 + 1) / nsm + 1) + 2 * (DV_EXTRA / 2 / nsm + 1) <= SKD_CAP;
     const bool dq4_load = draft_q4 && (!draft_sk || draft_q4_env);
     // (its bounds of 8 rows fill a block's shared memory at 190 tiles: a smaller GPU's blocks would hold more)
-    head_sk = mkenv::env_ll("MK_HEAD_SK", 0, 0, 1) != 0;
+    const auto want_sk = mkenv::opt_ll("MK_HEAD_SK", 0, 1);
+    head_sk = want_sk && *want_sk == 1;
+    head_auto = !want_sk && nsm >= SKM_GRID;
     if (head_sk && nsm < SKM_GRID) {
         fprintf(stderr, "[mk] MK_HEAD_SK ignored: it needs a GPU with at least %d SMs, this one has %d\n", SKM_GRID, nsm);
         head_sk = false;
@@ -1042,8 +1055,8 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         }
         rq_start(dq4_ids);
     }
-    if (const gguf::Tensor * t = draft_sk || head_sk ? head_src() : nullptr)
-        sk_bg = std::async(std::launch::async, [t, ids = draft_sk ? dv_file : std::vector<int>(), all = head_sk] {
+    if (const gguf::Tensor * t = draft_sk || head_sk || head_auto ? head_src() : nullptr)
+        sk_bg = std::async(std::launch::async, [t, ids = draft_sk ? dv_file : std::vector<int>(), all = head_sk || head_auto] {
             return sk_host(t->data, (int) t->type, ids, all);
         });
     wrec_on = true; // (MK_WDIGEST: the weight allocations from here to token_embd, without the draft ids)
@@ -1300,7 +1313,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     } else if (draft_q4 && draft_q4_env) {
         fprintf(stderr, "[mk] MK_DRAFT_Q4 ignored: it needs a draft vocabulary (--draft-vocab)\n");
     }
-    if (draft_sk || head_sk) sk_alloc();
+    if (draft_sk || head_sk || head_auto) sk_alloc();
     mem_mark("draft head copy, output sketch");
     wrec_on = true;
     {
@@ -1420,6 +1433,9 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     auto dev_bufs = [&] {
         hb.apart = dalloc<float>((size_t) NKV * MAX_CH * AR * 256);
         hb.aml = dalloc<float2>((size_t) NKV * MAX_CH * AR);
+        hb.da_rec = dalloc<float>((size_t) (hb.ctx / ATP + 1) * NH); // (3 bytes per position)
+        hb.da_sc = dalloc<unsigned short>(MA_TILES);
+        hb.da_ls = dalloc<int>(MA_PICK);
 #if MK_MAXD > 8
         if (n_draft_cap > MAXT - 1) {
             apart_hi = dalloc<float>((size_t) NKV * MAX_CH * AR * 256);
@@ -1511,6 +1527,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         if (hb.mtp_win > 0) fprintf(stderr, "[mk] MTP decode attention window %d positions (MK_MTP_WIN)\n", hb.mtp_win);
         // the catch-up rows before the last 5 run K / V only (same drafts; not in MK_KV_EMU builds); env MK_MTP_KVC=0: off
         hb.mtp_kvc = mkenv::env_int("MK_MTP_KVC", 1) != 0;
+        set_tune(pol); // (again: what the draft head's one-row passes may do depends on the cache)
         // MK_KV (q8 cache): per attention slot and K / V, q8_0 (default), q4 (kv_store_q4) or q5 / q6 / q7
         // (kv_store_qn), e.g. "V*=6r,K16=4r": comma-separated <K|V|*><slot>=<4..8>[r], slot 0..15 = attention layer
         // 4 slot + 3, 16 = MTP block, * or empty = all slots; r: stored Hadamard-rotated (K: the queries get the same
@@ -1631,6 +1648,15 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
                          avail / MiB, ctx, fit_b / MiB, chunk, post / MiB, (margin - left) / MiB, margin / MiB, fits.c_str());
                 if (mkenv::env_int("MK_VRAM_OVERCOMMIT", 0) == 0) throw std::runtime_error(msg);
                 fprintf(stderr, "[mk] warning: %s\n", msg);
+            }
+            if (head_auto && sk_fits(left, margin)) {
+                head_sk = true;
+                sk_main_alloc();
+                hw.sk_main = sk_main_on(pol);
+                CK(mkl::set_cW(&hw, sizeof(ModelW)));
+            } else if (head_auto) {
+                fprintf(stderr, "[mk] output layer: without its sketch (decode 3%% to 4%% slower), whose %zu MiB would leave %.0f MiB free of the %.0f MiB margin. "
+                                "MK_HEAD_SK=1 takes them anyway; a smaller -c makes room\n", SK_MAIN_B >> 20, (left - (double) SK_MAIN_B) / MiB, margin / MiB);
             }
         }
         const size_t ab0 = alloc_bytes; // (alloc_bytes - ab0: the cache's device bytes, rings included)

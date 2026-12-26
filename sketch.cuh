@@ -748,6 +748,9 @@ constexpr float SKM_SL = 1e-4f;
 #ifndef SKM_SLACK
 #define SKM_SLACK 0.3f // skm_theta's distance below the highest threshold that would do: a word still unknown shifts it
 #endif
+// A sampled row's best SKM_FEED words are complete too, whatever the sampler keeps: the host feeds them to the draft vocabulary (policy
+// feed, 8), so the drafts, and with them a seed's reply, are those of the full pass
+constexpr int SKM_FEED = 8;
 __device__ __forceinline__ int skm_K(const Launch & P) { return P.top_k > 0 ? min(P.top_k, TOPK_MAX) : TOPK_MAX; }
 // H's factor for a row whose result hangs on K values: rho holds SK_Z standard deviations, sqrt(2 ln(K 1e12)) are enough for a chance of
 // 1e-12 that one of the K breaks its bound (K = 32: 7.893); rho's other part, at most SK_DET of it, stays whole
@@ -835,7 +838,7 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
             B = in ? fmaxf(B, 0.f) + 1e-5f * ss : 0.f;
             const float ra = wmax(B > 0.f ? ss / B : 0.f); // (SK_VDITH counts on at most 4)
             float H = sqrtf(sqrtf(wsum(B * B)));
-            H = fmaxf(H * fmaxf(1.f, 0.5f * sqrtf(ra)), s1 * (1.f / SK_S1)) * skm_zf(smp ? skm_K(P) : 1) * 1.00001f;
+            H = fmaxf(H * fmaxf(1.f, 0.5f * sqrtf(ra)), s1 * (1.f / SK_S1)) * skm_zf(smp ? max(skm_K(P), SKM_FEED) : 1) * 1.00001f;
             cl = wsum(in ? cl : 0.f);
             sk_wait(SKW_SUM, warp == T - 1 && blockIdx.x % 16 == 3);
             if (lane == 0) {
@@ -985,7 +988,7 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
         __syncwarp();
         if (lane == 0) {
             SkHdr * const h = skm_hdr();
-            const float th = !(fabsf(v) < INFINITY) ? -INFINITY : smp ? skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p) : v;
+            const float th = !(fabsf(v) < INFINITY) ? -INFINITY : smp ? fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), vl[SKM_FEED - 1]) : v;
             sk_wait(SKW_TH, t == tl - 1);
             h->th[t] = th;
             h->prev[t] = INFINITY;

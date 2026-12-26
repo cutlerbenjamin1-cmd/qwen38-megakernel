@@ -99,4 +99,6 @@ Each step adds to the bound or is taken away exactly. rho is per row of the laye
 - **No finite logit** (NaN activations), more than 512 values at or above a threshold, or a 5th further round: the full pass, which reports an error as before.
 - **top_p 1 without min_p** needs the K best values: the threshold is the K-th best known value. More rows are scored, nothing else changes.
 - **Scoring, prompts, parallel slots**: the full pass.
+- **The draft vocabulary** is fed the best 8 words of each sampled row (policy `feed`): the threshold is at most the 8th best known value, so these are complete too and a
+  seed's reply is the same with and without the sketch.
 - **Ties**: equal logits keep the order of the full pass, through a key that says where that pass would meet the row.
