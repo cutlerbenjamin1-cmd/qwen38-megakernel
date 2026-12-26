@@ -1208,9 +1208,7 @@ __device__ __forceinline__ SkbRow skb_row(const Launch & P, int t) {
     }
     return r;
 }
-#ifndef SKB_BB
-#define SKB_BB 4 // rows a block scores per hidden row ahead of the threshold (2: more launches need a second round)
-#endif
+constexpr int SKB_BB = 2;        // rows a block scores per hidden row ahead of the threshold (4: fewer second rounds, but every launch pays for them)
 constexpr float SKB_EPS = 1e-3f; // a greedy row's threshold lies this far below the best known value
 template <int T> struct SkB {
     static_assert(T == MAXT || T == LM_RB, "SkB: 8 or 16 rows");
@@ -1447,9 +1445,7 @@ __device__ __noinline__ void skb_open(const Launch & P) {
         if (lane < 4) w2[(tb + i) * NW + warp] = (unsigned) __half_as_ushort(__float2half_rn(bv[i])) << 16 | (unsigned) bi[i];
     }
     __syncthreads();
-    int id[SKB_BB];
-#pragma unroll
-    for (int k = 0; k < SKB_BB; k++) id[k] = -1;
+    int id[2] = {-1, -1};
     if (warp < T && rw.K >= 0) {
         const unsigned e = lane < NW ? w2[warp * NW + lane] : 0u;
         int rank = 0;
@@ -1466,34 +1462,18 @@ __device__ __noinline__ void skb_open(const Launch & P) {
     skb_fill<T>();
     int * const mi = reinterpret_cast<int *>(misc(sm));
     if (warp < T) {
-        float v = -INFINITY; // lane k: the k-th row's value
-        int o = -1;
+        float v[2] = {-INFINITY, -INFINITY};
         if (rw.K >= 0) {
-#pragma unroll 1
-            for (int q = 0; q < SKB_BB; q += 2) {
-                int sc[2] = {0, 0};
+            const int sc[2] = {max(id[0], 0), max(id[1], 0)};
+            const float x = skb_score<T>(sc);
 #pragma unroll
-                for (int k = 0; k < SKB_BB; k += 2) // (a select: the array stays in registers)
-                    if (k == q) {
-                        sc[0] = id[k];
-                        sc[1] = id[k + 1];
-                    }
-                const int on[2] = {sc[0], sc[1]};
-                sc[0] = max(sc[0], 0);
-                sc[1] = max(sc[1], 0);
-                const float x = skb_score<T>(sc);
-#pragma unroll
-                for (int k = 0; k < 2; k++) {
-                    const float y = __shfl_sync(0xffffffffu, x, 2 * warp + k);
-                    if (lane == q + k && on[k] >= 0 && y > -INFINITY) { // (NaN: as no value)
-                        v = y;
-                        o = on[k];
-                    }
-                }
+            for (int k = 0; k < 2; k++) {
+                const float y = __shfl_sync(0xffffffffu, x, 2 * warp + k);
+                if (id[k] >= 0 && y > -INFINITY) v[k] = y; // (NaN: as no value)
             }
         }
         sk_wait(SKW_BEST, warp == T - 1 && blockIdx.x % 16 == 11);
-        if (lane < SKB_BB) cB.blk_best[((size_t) blockIdx.x * T + warp) * SKB_BB + lane] = make_float2(v, __int_as_float(o));
+        if (lane < SKB_BB) cB.blk_best[((size_t) blockIdx.x * T + warp) * SKB_BB + lane] = make_float2(v[lane & 1], __int_as_float(id[lane & 1]));
         if (lane == 0) {
             mi[SKBS_K + warp] = rw.K;
             misc(sm)[SKBS_P + warp] = rw.top_p;

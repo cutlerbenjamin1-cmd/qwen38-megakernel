@@ -403,12 +403,10 @@ struct ModelW {
 };
 // ModelW::lnf
 enum {
-    LNF_DN = 1,    // the delta-net core: heads dealt by the order of arrival, the next state fetched during the present one (dn_lanes)
-    LNF_LAZY = 2,  // with it: the state written back only when the next launch's replay would not hold (dnb_commits)
-    LNF_HEAD = 4,  // the output layer on its sketch, all rows in one pass (main_lm_lanes)
-    LNF_DRAFT = 8, // the draft heads on theirs, all lanes in one pass (sk_draft_heads)
-    LNF_DLIST = 16, // their attention over each lane's own list of tiles, as a launch of one sequence has it (mtp1, dl_n, dl_from)
-    LNF_ALL = 31
+    LNF_HEAD = 1,  // the output layer on its sketch, all rows in one pass (main_lm_lanes)
+    LNF_DRAFT = 2, // the draft heads on theirs, all lanes in one pass (sk_draft_heads)
+    LNF_DLIST = 4, // their attention over each lane's own list of tiles, as a launch of one sequence has it (mtp1, dl_n, dl_from)
+    LNF_ALL = 7
 };
 // ModelW::tune
 enum {

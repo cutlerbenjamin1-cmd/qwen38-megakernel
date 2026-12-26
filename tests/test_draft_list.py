@@ -49,7 +49,7 @@ using std::min;
 @CONST@
 enum { MS_LI, MS_ND, MS_P, MS_N };
 static int s_mtp[MS_N];
-enum { LNF_DRAFT = 8 };
+enum { LNF_DRAFT = 2 };
 struct ModelW { const void * w; int tune, mix8, mix5, mtp1, dl_n, dl_from, lnf, sk_draft, sk_main; };
 struct Bufs { int kvq8, att_i8, mtp_win, ctx; };
 static ModelW cW;
