@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include "card_mem.h"
 #include "host_pin.h" // (the pinned host allocations: cudaHostAlloc / cudaFreeHost, counted)
 
 #include "compat_win32.h" // (mk_win_sleep_us)
@@ -1154,12 +1155,13 @@ int mk_keep_put(void * hp, const int * toks, int n, const int * spans, int nspan
     });
 }
 
-// the GPU's memory as the driver reports it, every program's use counted: 0, or -1
+// the GPU's memory, every program's use counted: 0, or -1
 int mk_device_mem(void * hp, long long * free_bytes, long long * total_bytes) {
     (void) hp;
     return caught(-1, [&] {
         size_t fr = 0, tot = 0;
-        const cudaError_t e = cudaMemGetInfo(&fr, &tot);
+        bool nvml = false;
+        const cudaError_t e = mkmem::device_free(fr, tot, nvml);
         if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
         if (free_bytes) *free_bytes = (long long) fr;
         if (total_bytes) *total_bytes = (long long) tot;

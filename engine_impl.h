@@ -1558,10 +1558,10 @@ struct MKEngine::Impl {
     }
     // MKEngine::slots_open: n lanes of lctx positions each (0: the most that fit beside slot_reserve()); returns lctx
     int slots_open(int n, int lctx);
-    // the device memory that slots leave free, in bytes: MK_SLOT_RESERVE_MIB, else 768 MiB, of which the engine takes about 260
-    // later (kernels, the runtime), and 1,024 where a Windows desktop shares the card (WSL2 too): it takes and gives back
-    // 500 MiB within an hour, and a card that runs over into system memory decodes many times slower
-    static size_t slot_reserve();
+    // the device memory that slots leave unoccupied, in bytes: MK_SLOT_RESERVE_MIB, else mkmem::slot_reserve_mib (nvml: NVML told what is
+    // free). A Windows desktop that shares the card takes and
+    // gives back 500 MiB within an hour, and a card that runs over into system memory decodes many times slower
+    static size_t slot_reserve(bool nvml);
     // the main view of lane k for a batched launch: its rows start at row r0 of the pass
     Bufs lane_main_view(const Lane & l, int r0) const;
     static Bufs rows_view(const Bufs & b, int r0); // b with its row buffers from row r0

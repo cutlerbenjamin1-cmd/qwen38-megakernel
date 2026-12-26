@@ -246,7 +246,8 @@ int mk_slot_sequence(void * hp, int slot, int * out, int cap);
 int mk_slot_digest(void * hp, int slot, unsigned long long * out, int cap);
 
 /* ---- keep-warm, statistics ---- */
-/* the memory of the calling thread's GPU as the driver reports it, every program's use counted: 0, or -1 */
+/* the memory of the calling thread's GPU, every program's use counted (free: the smaller of CUDA's and NVML's number, as CUDA's takes
+ * memory that a Windows desktop is using for free): 0, or -1 */
 int mk_device_mem(void * hp, long long * free_bytes, long long * total_bytes);
 /* that GPU's name: its length, up to cap bytes copied (-1: error) */
 int mk_device_name(void * hp, char * buf, int cap);

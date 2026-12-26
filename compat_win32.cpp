@@ -6,6 +6,7 @@
 
 #include <io.h>
 
+#include "card_mem.h"
 #include "compat_win32.h"
 
 void * mk_win_mmap_ro(int fd, size_t len, long long off) {
@@ -38,6 +39,12 @@ bool mk_win_module_path(const void * addr, char * out, size_t cap) {
         return false;
     const DWORD n = GetModuleFileNameA(hm, out, static_cast<DWORD>(cap));
     return n > 0 && n < cap;
+}
+
+void * mk_win_driver_fn(const char * dll, const char * name) {
+    // (System32 alone: a DLL of that name beside the program or in its folder is not the driver's. It stays loaded)
+    const HMODULE h = LoadLibraryExA(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return h ? reinterpret_cast<void *>(GetProcAddress(h, name)) : nullptr;
 }
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION

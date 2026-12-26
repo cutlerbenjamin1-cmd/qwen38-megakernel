@@ -1,6 +1,7 @@
 // MKEngine::Impl: lanes, sequences of their own decoded together by batched launches, and the slot API over them.
 
 #include "engine_impl.h"
+#include "card_mem.h"
 
 void MKEngine::Impl::lane_swap(Lane & l) {
     std::swap(ctx, l.ctx);
@@ -459,13 +460,8 @@ size_t MKEngine::Impl::lane_bytes(int lctx) const { // (slots_open's device buff
            (size_t) H_RING * D + D) + sizeof(float2) * (size_t) MAXD * (2 * TOPK_MAX + 1) + lane_ctl_bytes() + 10 * 16;
 }
 
-size_t MKEngine::Impl::slot_reserve() {
-#ifdef _WIN32
-    const bool desktop = true;
-#else
-    const bool desktop = access("/dev/dxg", F_OK) == 0; // (WSL2's GPU device)
-#endif
-    return (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", desktop ? 1024 : 768, 0, 1 << 24) << 20; // (2^24 MiB: past any device)
+size_t MKEngine::Impl::slot_reserve(bool nvml) {
+    return (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", mkmem::slot_reserve_mib(nvml, mkmem::with_desktop()), 0, 1 << 24) << 20; // (2^24 MiB: past any device)
 }
 
 int MKEngine::Impl::slots_open(int n, int lctx) {
@@ -534,10 +530,11 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         const size_t lm = scr ? lmscr_n() : skb ? LMSCR_SK : 0;
         return (size_t) n * lane_bytes(c) + rope + rec + (lm ? lm * sizeof(float) + 16 : 0);
     };
-    // the device's free memory + what the allocation pool holds unused
+    // the device's free memory (card_mem.h) + what the allocation pool holds unused
+    bool nvml = false;
     auto free_mem = [&] {
         size_t free_b = 0, total_b = 0;
-        CK(cudaMemGetInfo(&free_b, &total_b));
+        CK(mkmem::device_free(free_b, total_b, nvml));
         if (use_pool) {
             cudaMemPool_t pool;
             unsigned long long res = 0, used = 0;
@@ -552,16 +549,18 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // The output layer's sketch stays beside the slots (their launches read it too), also when their size is the most that fits. It goes only
     // for a size given by hand that has no room beside it and has some without
     if (head_auto && sk_mem && lctx > 0) {
-        const size_t need = slots_need(lctx) + slot_reserve(), free_b = free_mem();
+        const size_t free_b = free_mem(), need = slots_need(lctx) + slot_reserve(nvml);
         if (need > free_b && need <= free_b + SK_MAIN_B) {
             sk_main_drop();
             fprintf(stderr, "[mk] parallel slots: they take the memory of the output layer's sketch (MK_HEAD_SK=1 keeps it)\n");
         }
     }
+    const size_t free_b = free_mem(), reserve = slot_reserve(nvml); // (one reading for the size and the check: a second one could refuse the size)
+    if (mk_verbose())
+        fprintf(stderr, "[mk] parallel slots: %zu MiB of device memory are free by %s, %zu MiB of them stay free (MK_SLOT_RESERVE_MIB)\n", free_b >> 20,
+                nvml ? "the smaller of CUDA's and NVML's number" : "CUDA's number (NVML does not answer)", reserve >> 20);
     if (lctx <= 0) {
-        size_t free_b = 0, total_b = 0;
-        CK(cudaMemGetInfo(&free_b, &total_b));
-        const size_t reserve = slot_reserve(), avail = free_b > reserve ? free_b - reserve : 0;
+        const size_t avail = free_b > reserve ? free_b - reserve : 0;
         int lo = 0, hi = lmax;
         while (lo < hi) {
             const int mid = (lo + hi + 1) / 2;
@@ -576,7 +575,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // Windows commit, and the KV cache is then read over PCIe.
     // MK_SLOT_SPILL=1: no check (the driver decides).
     if (mkenv::env_int("MK_SLOT_SPILL", 0) == 0) {
-        const size_t need = slots_need(lctx), reserve = slot_reserve(), free_b = free_mem();
+        const size_t need = slots_need(lctx);
         if (need + reserve > free_b) {
             char msg[512];
             snprintf(msg, sizeof msg,

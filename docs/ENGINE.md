@@ -615,7 +615,7 @@ next); on Windows those waits use a high-resolution waitable timer, since a plai
 - `env_num.h` - the one reader of the numeric `MK_*` settings (whole parses, blanks taken, anything else refused);
   `load_checks.h` - the load's checks of what a model file declares besides tensor shapes; `copy_index.h` - lookup
   drafts' index of the sequence's tokens ([EXPERIMENTAL.md](EXPERIMENTAL.md)); `watchdog.h` - the watchdog's limits and
-  clock
+  clock; `card_mem.h` - a GPU's free memory as nvidia-smi shows it
 - `server/mk_server.py` - the HTTP server's entry point: options and startup ([SERVER.md](SERVER.md));
   `scripts/serve.sh` / `scripts/serve.bat` - the launchers
 - `server/mk_core.py` - `Server` (setup and state) and `SlotServer`; `mk_srv_cache.py`, `mk_srv_info.py`,

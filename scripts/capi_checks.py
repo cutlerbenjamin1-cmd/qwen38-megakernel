@@ -30,7 +30,7 @@ import time
 import types
 
 LIB, MODEL, DV = sys.argv[1:4]
-CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "slots_reserve", "ctor_oom", "slots_devoom", "ctor_devoom",
+CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "slots_reserve_q8", "slots_reserve_F", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
          "slots_deep", "slots_sketch", "slots_share_q8", "slots_share_D", "slots_share_F",
@@ -670,36 +670,50 @@ def case_slots_fit(L):
     return ok
 
 
-def case_slots_reserve(L):
-    """the device memory that stays free beside the slots (MK_SLOT_RESERVE_MIB): "the most that fit" leaves it, a size given by hand is
-    refused past exactly that size, and what the engine takes afterwards comes out of it"""
-    D, want = Drv(), 1024 if os.name == "nt" or os.path.exists("/dev/dxg") else 768
+def slots_reserve(L, env):
+    """the card's memory that stays free beside 2 and 4 slots (MK_SLOT_RESERVE_MIB, as nvidia-smi shows it): "the most that fit" leaves it,
+    prompts and steps take nothing more of it, and so does a size given by hand: a little more takes the place of the output layer's
+    sketch (SK_MAIN_B, 167 MiB), much more is refused"""
+    os.environ.update(env)
     os.environ.pop("MK_SLOT_RESERVE_MIB", None)
-    h = new(L, 1024)
-    if not check(bool(h), "engine", L):
-        return False
-    os.environ["MK_SLOT_RESERVE_MIB"] = str(D.free() // MiB)
-    ok = check(L.mk_slots_open2(h, 2, 4096, 0) < 0 and "MK_SLOT_RESERVE_MIB" in err(L), "2 x 4096 with all the free memory reserved: refused", L)
-    del os.environ["MK_SLOT_RESERVE_MIB"]
-    n = L.mk_slots_open2(h, 2, 0, 0)
-    left = D.free() // MiB
-    ok &= check(n > 4096, f"slots_open 2 x 0: {n:,} positions each", L)
-    # (a step of 640 positions of two slots is under 50 MiB, and a buffer's rounding a few)
-    ok &= check(want - LEFT_MIB <= left <= want + 128, f"{left} MiB stay free, {want} asked for")
-    toks, k = ids(L, h)
-    long = (ctypes.c_int * 6000)(*(list(toks) * (6000 // k + 1))[:6000])
-    ok &= check(begin(L, h, 0, long, 6000) and begin(L, h, 1, toks, k) and slot_steps(L, h, [0, 1], 20) and slot_steps(L, h, [1], 20),
-                "both slots: a prompt, then steps together and alone", L)
-    now = D.free() // MiB
-    ok &= check(now > want // 3, f"{now} MiB are free after that ({left - now} taken)")
-    L.mk_free(h)
+    want, ok = 768, True
+    for slots in (2, 4):
+        h = new(L, 1024)
+        if not check(bool(h), "engine", L):
+            return False
+        os.environ["MK_SLOT_RESERVE_MIB"] = str(Drv().free() // MiB)
+        ok &= check(L.mk_slots_open2(h, slots, 4096, 0) < 0 and "MK_SLOT_RESERVE_MIB" in err(L), f"{slots} x 4096 with all the free memory reserved: refused", L)
+        del os.environ["MK_SLOT_RESERVE_MIB"]
+        n = L.mk_slots_open2(h, slots, 0, 0)
+        left = smi("memory.free")
+        ok &= check(n > 4096, f"slots_open {slots} x 0: {n:,} positions each", L)
+        # (a step of 640 positions of four slots is under 100 MiB, a buffer's rounding a few; the desktop's share moves meanwhile)
+        ok &= check(want - 2 * LEFT_MIB <= left <= want + 256, f"{left} MiB stay free, {want} asked for (CUDA says {Drv().free() // MiB})")
+        toks, k = ids(L, h)
+        long = (ctypes.c_int * 6000)(*(list(toks) * (6000 // k + 1))[:6000])
+        every = list(range(slots))
+        ok &= check(begin(L, h, 0, long, 6000) and all(begin(L, h, s, toks, k) for s in every[1:]) and slot_steps(L, h, every, 20) and
+                    slot_steps(L, h, [1], 20), "a prompt in each slot, then steps together and alone", L)
+        now = smi("memory.free")
+        ok &= check(now >= left - 2 * LEFT_MIB, f"{now} MiB are free after that ({left - now} taken)")
+        L.mk_free(h)
     h = new(L, 1024)
     if not check(bool(h), "engine again", L):
         return False
-    ok &= check(L.mk_slots_open2(h, 2, n + 640, 0) < 0 and "kept free" in err(L), f"2 x {n + 640:,} by hand: refused ({err(L)})")
-    ok &= check(L.mk_slots_open2(h, 2, n - 640, 0) == n - 640, f"2 x {n - 640:,} by hand: opened", L)
+    ok &= check(L.mk_slots_open2(h, slots, n + 3840, 0) < 0 and "kept free" in err(L), f"{slots} x {n + 3840:,} by hand: refused ({err(L)})")
+    ok &= check(L.mk_slots_open2(h, slots, n + 640, 0) == n + 640, f"{slots} x {n + 640:,} by hand: opened", L)
+    left = smi("memory.free")
+    ok &= check(left >= want - 2 * LEFT_MIB, f"{left} MiB stay free")
     L.mk_free(h)
     return ok
+
+
+def case_slots_reserve_q8(L):
+    return slots_reserve(L, {})
+
+
+def case_slots_reserve_F(L):
+    return slots_reserve(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
 def ctor_rollback(L, D, v0, h1, what, devoom=False, fill=None):
@@ -2847,8 +2861,9 @@ def case_calls(L):
     n = L.mk_device_name(h, name, 256)
     ok &= check(n > 0 and name.value == want and L.mk_device_name(h, short, 4) == n and short.raw == want[:4] + b"#" * 12, f"the GPU: {name.value.decode()}", L)
     fr, tot = ctypes.c_longlong(-1), ctypes.c_longlong(-1)
-    ok &= check(L.mk_device_mem(h, ctypes.byref(fr), ctypes.byref(tot)) == 0 and abs(fr.value - D.free()) < 256 * MiB and fr.value < tot.value
-                and L.mk_device_mem(h, None, None) == 0, f"its memory: {fr.value // MiB:,} MiB free of {tot.value // MiB:,}, as the driver says", L)
+    ok &= check(L.mk_device_mem(h, ctypes.byref(fr), ctypes.byref(tot)) == 0 and abs(fr.value - min(D.free(), smi("memory.free") * MiB)) < 256 * MiB
+                and fr.value < tot.value and L.mk_device_mem(h, None, None) == 0,
+                f"its memory: {fr.value // MiB:,} MiB free of {tot.value // MiB:,}, as nvidia-smi says (CUDA: {D.free() // MiB:,})", L)
 
     # keep-warm: the window it was loaded with, and a load that is running changes no output
     o = own_sequence(L, h)

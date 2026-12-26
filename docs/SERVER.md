@@ -504,7 +504,7 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 `-c 131072 -np 4` is `-c 32768 -np 4` here.
 
 - **Context:** with `--agents`, `-c` is each slot's context, and its default is 0: the most that fits next to
-  `MK_SLOT_RESERVE_MIB` of free memory (1,024 on Windows and WSL2, where the desktop shares the card, else 768). On an
+  `MK_SLOT_RESERVE_MIB` (768) of memory that nothing on the card occupies, as `nvidia-smi` shows it. On an
   RTX 3090 (24 GB) with 1,536 kept free:
 
   | model | KV cache | `--agents 2` | `--agents 4` |
