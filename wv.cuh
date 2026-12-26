@@ -2378,6 +2378,14 @@ __device__ __noinline__ void resid_ck_last(int tile, const float * wnext, int ro
     for (int tb = 0; tb < NB * TB; tb += TB) k2_combine<TB>(x, tb, jj, row, wn);
     if constexpr (TL > 0) k2_combine<TL>(x, NB * TB, jj, row, wn);
     if (lane == 0) cnt[jj] = 0;
+    if ((role & 1) && (cW.tune & TUNE_FDISC) && (reinterpret_cast<size_t>(cB.wvpart) & 127) == 0) { // ffn_down: as resid_wv's
+        __syncwarp(); // (every lane's partial loads above before any lane's discard)
+#pragma unroll
+        for (int i = lane; i < WV_S * T; i += 32) { // (chunk i % WV_S, token i / WV_S)
+            const float * const pl = cB.wvpart + ((size_t) (i % WV_S) * RMAX + i / WV_S) * D + 32 * jj;
+            asm volatile("discard.global.L2 [%0], 128;" ::"l"(pl) : "memory");
+        }
+    }
 }
 
 // ffn_down's (X16) split-K chunk kc of tile `tile` in one out-of-line function per weight type: the sub-chunk fills, the
