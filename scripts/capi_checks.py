@@ -32,7 +32,8 @@ LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom",
          "policy", "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_q8", "park_D", "park_F", "park_ck_q8", "park_ck_F",
          "park_step", "keep_q8", "keep_F",
-         "slots_deep", "slots_share_q8", "slots_share_D", "slots_share_F", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
+         "slots_deep", "slots_share_q8", "slots_share_D", "slots_share_F",
+         "slots_edges_q8", "slots_edges_F", "slots_rows", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list", "block_rule",
          "rows_q8", "rows_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -1017,29 +1018,18 @@ def case_slots_deep(L):
     L.mk_free(h)
     return ok
 
-def shared_beginning(L, env):
-    """MK_EXACT: a slot whose prompt begins as another slot's did copies those rows on the device and goes on from a shared
-    checkpoint: every K / V row, window-ring row and DeltaNet / conv / h state bitwise the ones the engine's own sequence
-    computes for the same prompt from its first token on, and the same 48 greedy ids (so the same next-token logits: the h
-    ring's last row makes them)."""
-    os.environ.update({"MK_EXACT": "1", "MK_SLOT_SHARE": "2", **env})
+def slot_starts(L, h, o):
+    """for the cases below: start(slot, tokens, share, budget, beside) feeds a prompt and gives the tokens the slot reused, after
+    mk_slot_match said the same; verify() compares every start's state and its next 48 greedy ids with the ones the engine's own
+    sequence computes for that prompt from its first token on; seen, the starts (what, tokens, digest, ids); arr, a C array"""
     L.mk_slot_match.argtypes = [vp, ctypes.c_int, ip, ctypes.c_int]
     L.mk_slot_digest.argtypes = [vp, ctypes.c_int, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
-    h = new(L, 16384)
-    if not check(bool(h), "engine", L):
-        return False
-    o = own_sequence(L, h)
-    if not check(L.mk_slots_open2(h, 3, 16384, 0) > 0, "slots_open 3 x 16384", L):
-        return False
-    system = o.tok(b"<|im_start|>system\n" + reuse_text(130))
-    turn = [o.tok(b"<|im_end|>\n<|im_start|>user\nWhat does step_%d(3, 4) return?<|im_end|>\n<|im_start|>assistant\n<think>\n\n"
-                  b"</think>\n\n" % k) for k in range(1, 9)]
-    S = len(system) // 32 * 32
-    seen = []  # (prompt, digest, ids) of each slot's start, compared at the end with the own sequence's
-    arr = lambda t: (ctypes.c_int * len(t))(*t)
+    seen = []
+
+    def arr(t):
+        return (ctypes.c_int * len(t))(*t)
 
     def start(slot, toks, share=0, budget=1 << 30, beside=()):
-        """the tokens the slot reuses, after mk_slot_match said the same; its state and ids go to `seen`"""
         a, n = arr(toks), len(toks)
         m = L.mk_slot_match(h, slot, a, n)
         got = L.mk_slot_begin2(h, slot, a, n, 0.0, 1.0, 20, 0.0, 1, share, 0)
@@ -1057,6 +1047,89 @@ def shared_beginning(L, env):
         seen.append((f"slot {slot}, {got} of {n} tokens reused", toks, list(d), slot_ids(L, h, slot, 48)))
         return got
 
+    def verify():
+        ok = True
+        for what, toks, dig, got in seen:
+            o.reset()
+            first = o.feed(toks)
+            ref = o.digest()
+            diff = sum(x != y for x, y in zip(dig, ref)) + abs(len(dig) - len(ref))
+            ok &= check(diff == 0 and got == o.decode(first, 48),
+                        f"{what}: state ({diff} of {len(ref):,} words differ) and 48 greedy ids as from its first token on")
+        return ok
+    return start, verify, seen, arr
+
+
+def shared_edges(L, env):
+    """slots_share_*'s starts at the edges: two system prompts that differ in one token, with the last common position around the
+    window (2,048) and the next attention partition (2,560), so that the rows behind the cut come from the window's ring; a
+    source that is overwritten between mk_slot_match and mk_slot_begin2; and slots that took 1, 2 or 3 batched launches before
+    the next prompt or a fork of theirs"""
+    os.environ.update({"MK_EXACT": "1", "MK_SLOT_SHARE": "2", **env})
+    h = new(L, 8192)
+    if not check(bool(h), "engine", L):
+        return False
+    o = own_sequence(L, h)
+    if not check(L.mk_slots_open2(h, 3, 8192, 0) > 0, "slots_open 3 x 8192", L):
+        return False
+    start, verify, seen, arr = slot_starts(L, h, o)
+    text = o.tok(reuse_text(110))
+    turn = [o.tok(b"<|im_end|>\n<|im_start|>user\nWhat does step_%d(3, 4) return?<|im_end|>\n<|im_start|>assistant\n<think>\n\n"
+                  b"</think>\n\n" % k) for k in range(1, 9)]
+    odd = [o.tok(w)[0] for w in (b" seven", b" green", b" north")]
+    ok = check(len(text) > 2700 and len(set(odd)) == 3, "the texts")
+    for i, common in enumerate((2047, 2048, 2049, 2080, 2559, 2560, 2561)):
+        head = o.tok(b"<|im_start|>system\nCase %d.\n" % i)
+        base = (head + text)[:common]
+        tail = text[common:common + 90]
+        system = [base + [x] + tail for x in odd]  # (the client's system prompts: one token apart, their ends named)
+        cut, end = common // 32 * 32, len(system[0])
+        ok &= check(start(0, system[0] + turn[0], end) < 32, f"common part of {common} tokens: the first prompt is read whole")
+        ok &= check(start(1, system[1] + turn[1], end) < 32, "one with another token there: no checkpoint in front of it yet")
+        ok &= check(start(2, system[2] + turn[2], end) == cut, f"a third: copied up to {cut}")
+        ok &= check(start(0, system[1] + turn[3], end) >= cut, "slot 0 with the second one's: its own rows, a shared state")
+    # the source goes between the question and the start: the start finds what is left, nothing
+    base = o.tok(b"<|im_start|>system\nThe source.\n") + text[:2300]
+    ok &= check(start(0, base + turn[0], len(base)) < 32, "slot 0 reads another beginning")
+    a = arr(base + turn[1])
+    ok &= check(L.mk_slot_match(h, 1, a, len(a)) == len(base) // 32 * 32, "slot 1 could start from it", L)
+    ok &= check(start(0, text[500:2100] + turn[2]) < 32, "slot 0 takes another conversation meanwhile")
+    ok &= check(start(1, base + turn[1], len(base)) < 32, "slot 1 then reads the prompt from its first token")
+
+    def fill(slot, toks):
+        assert L.mk_slot_begin2(h, slot, arr(toks), len(toks), 0.0, 1.0, 20, 0.0, 1, len(base), 0) >= 0 and L.mk_slot_prefill(h, slot, 1 << 30) == 0, err(L)
+    for k in (1, 2, 3):
+        prompts = [base + turn[k + s] for s in range(3)]
+        for s in range(3):
+            fill(s, prompts[s])
+        ok &= check(slot_steps(L, h, [0, 1, 2], 1 + k), f"three slots: the prompts' first tokens and {k} batched launches", L)
+        reply = slot_seq(L, h, 0)[len(prompts[0]):]
+        own = (len(prompts[0]) - 1) // 32 * 32
+        ok &= check(start(1, prompts[0] + reply + turn[6]) == own, f"slot 1, a fork of slot 0 after {k} launches: at {own}")
+        ok &= check(start(0, prompts[0] + reply + turn[7]) == own, f"slot 0, its next turn: at {own}")
+        ok &= check(start(2, base + turn[5]) == len(base) // 32 * 32, "slot 2, back to the shared beginning")
+    ok &= verify()
+    L.mk_free(h)
+    return ok
+
+
+def shared_beginning(L, env):
+    """MK_EXACT: a slot whose prompt begins as another slot's did copies those rows on the device and goes on from a shared
+    checkpoint: every K / V row, window-ring row and DeltaNet / conv / h state bitwise the ones the engine's own sequence
+    computes for the same prompt from its first token on, and the same 48 greedy ids (so the same next-token logits: the h
+    ring's last row makes them)."""
+    os.environ.update({"MK_EXACT": "1", "MK_SLOT_SHARE": "2", **env})
+    h = new(L, 16384)
+    if not check(bool(h), "engine", L):
+        return False
+    o = own_sequence(L, h)
+    if not check(L.mk_slots_open2(h, 3, 16384, 0) > 0, "slots_open 3 x 16384", L):
+        return False
+    system = o.tok(b"<|im_start|>system\n" + reuse_text(130))
+    turn = [o.tok(b"<|im_end|>\n<|im_start|>user\nWhat does step_%d(3, 4) return?<|im_end|>\n<|im_start|>assistant\n<think>\n\n"
+                  b"</think>\n\n" % k) for k in range(1, 9)]
+    S = len(system) // 32 * 32
+    start, verify, seen, arr = slot_starts(L, h, o)
     note(f"a shared beginning of {len(system)} tokens")
     ok = check(S > 3000 and start(0, system + turn[0], len(system)) == 0, "slot 0 reads its whole prompt")
     ok &= check(start(1, system + turn[1], len(system)) == S, f"slot 1 starts at {S}")
@@ -1083,13 +1156,7 @@ def shared_beginning(L, env):
     ok &= check(start(0, system + turn[1], 0) == S, f"after the own sequence read it: slot 0 at {S}")
     cks = o.cks()
     ok &= check(cks == [S], f"the own sequence keeps its checkpoint ({cks})")
-    for what, toks, dig, got in seen:
-        o.reset()
-        first = o.feed(toks)
-        ref = o.digest()
-        diff = sum(x != y for x, y in zip(dig, ref)) + abs(len(dig) - len(ref))
-        ids_ = o.decode(first, 48)
-        ok &= check(diff == 0 and got == ids_, f"{what}: state ({diff} of {len(ref):,} words differ) and 48 greedy ids as from its first token on")
+    ok &= verify()
     L.mk_free(h)
     return ok
 
@@ -1104,6 +1171,66 @@ def case_slots_share_D(L):
 
 def case_slots_share_F(L):
     return shared_beginning(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def case_slots_edges_q8(L):
+    return shared_edges(L, {})
+
+
+def case_slots_edges_F(L):
+    return shared_edges(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+def case_slots_rows(L):
+    """the policies that hand out a batched launch's rows (lgate, ldeal, lwide): greedy ids of two, three and four slots are the
+    ones of each prompt alone, whatever they verify, and each policy does what it is for (the drafts verified per cycle)"""
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+    L.mk_slot_stats.argtypes = [vp, ctypes.c_int] + [ctypes.POINTER(ctypes.c_long)] * 3
+    h = new(L, 1024)
+    if not check(bool(h), "engine", L):
+        return False
+    o = own_sequence(L, h)
+    ok = check(L.mk_slots_open2(h, 4, 4096, 0) > 0, "slots_open 4 x 4096", L)
+    prompts = [o.tok(b"<|im_start|>user\n" + t + b"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") for t in (
+        b"Write a Python class for an LRU cache with unit tests.", b"Tell a story about a lighthouse keeper.",
+        reuse_text(40), b"List the planets with one fact about each.")]
+    N = 120
+
+    def run(slots):
+        """the first N ids of prompts[s] in each slot s of the batch, and the drafts verified per slot and cycle"""
+        n, got = len(slots), {s: [] for s in slots}
+        for s in slots:
+            p = prompts[s]
+            assert begin(L, h, s, (ctypes.c_int * len(p))(*p), len(p)), err(L)
+        sa, out, cnt = (ctypes.c_int * n)(*slots), (ctypes.c_int * (16 * n))(), (ctypes.c_int * n)()
+        c0 = stats(slots)
+        while min(map(len, got.values())) < N:
+            assert L.mk_slots_step(h, sa, n, out, 16, cnt) == 0 and all(cnt[i] > 0 for i in range(n)), err(L)
+            for i, s in enumerate(slots):
+                got[s] += out[16 * i:16 * i + cnt[i]]
+        c1 = stats(slots)
+        return [got[s][:N] for s in slots], (c1[1] - c0[1]) / (c1[0] - c0[0])
+
+    def stats(slots):
+        tot = [0, 0]
+        for s in slots:
+            c = [ctypes.c_long() for _ in range(3)]
+            L.mk_slot_stats(h, s, *[ctypes.byref(x) for x in c])
+            tot = [tot[0] + c[0].value, tot[1] + c[1].value]
+        return tot
+    alone = [run([s])[0][0] for s in range(4)]
+    seen = {}
+    for n, policies in ((2, ("", "lwide=1", "lwide=2")), (3, ("lgate=3", "", "ldeal=1")), (4, ("", "lgate=5", "ldeal=1"))):
+        for p in policies:
+            if not check(L.mk_set_policy(h, p.encode()) == 0, f"policy {p!r}", L):
+                return False
+            ids_, seen[n, p] = run(list(range(n)))
+            ok &= check(ids_ == alone[:n], f"{n} slots, policy {p!r}: the {N} greedy ids of each prompt alone ({seen[n, p]:.2f} drafts verified per cycle)")
+    ok &= check(seen[2, ""] <= 3.0 < 4.0 < seen[2, "lwide=2"] and seen[2, "lwide=1"] <= seen[2, "lwide=2"] + 0.5, "two slots: more than 3 drafts only with lwide")
+    ok &= check(seen[3, "lgate=3"] < seen[3, ""] and seen[4, ""] < seen[4, "lgate=5"], "the gates drop drafts where they run")
+    for p in ("lgate=2", "lgate=6", "ldeal=2", "lwide=3", "lwmin=-1"):
+        ok &= check(L.mk_set_policy(h, p.encode()) < 0, f"policy {p!r}: refused")
+    L.mk_free(h)
+    return ok
 
 
 def case_api_guards(L):

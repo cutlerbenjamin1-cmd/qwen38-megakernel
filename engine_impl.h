@@ -117,6 +117,13 @@ struct MKEngine::Impl {
         // weighed most in the first one, and the newest 1,024 positions (0: every position); 266 fill the attention's 80 items
         // evenly. Below about 11k positions the list costs more than it saves
         int mtp1 = 1, dlist = 266, dlfrom = 12288;
+        // parallel slots, batched launches (lanes_T, lanes_gates; more drafts verified or others, the same distribution).
+        // lgate: the stop and drop gates run from this many slots on (5: never). Three slots have rows for all their drafts, so a
+        // gate only removes some; ldeal: four slots draft 4 each, and the pass's 12 draft rows go to the drafts with the
+        // highest products of confidences (0: 3 each); lwide: two slots draft up to n_draft under g7's gates and take the wide
+        // pass when their first three confidences promise lwmin tokens more there than at 4 rows each (2: always, 0: never)
+        int lgate = 4, ldeal = 0, lwide = 0;
+        float lwmin = 1.f;
         int dsk = 1; // the draft head on the 1-bit sketch (0: on the rows themselves or their Q4_K copy)
         int msk = 1; // the main head on it (MK_HEAD_SK); 2: beside the full pass, every row compared
         int lnf = LNF_ALL; // forms of a batched launch's phases (ModelW::lnf)
@@ -1558,13 +1565,13 @@ struct MKEngine::Impl {
     bool cbs_ok[NVIEW] = {};
     void set_view_once(int view, const Bufs & v);
     // one batched decode launch of lanes ks (>= 2, none live, every one past its prefill): returns each lane's tokens
-    // (empty: its context is full). Rows: lane i verifies T_i <= Tcap tokens (MAXT / 2 for two lanes; else MAXT if the
-    // pass's rows / nl allow it, else at most 5; its drafts beyond are dropped, as att_cap_T drops them) and drafts
-    // up to Tcap - 1 for the next launch.
+    // (empty: its context is full). Rows: lane i verifies T_i <= Tcap tokens (lanes_T; its drafts beyond are dropped, as
+    // att_cap_T drops them) and drafts up to Tcap - 1 (lanes_tcap) for the next launch.
     std::vector<std::vector<int>> lanes_step(const std::vector<int> & ks);
-    // its draft gates for nl lanes (pol's stop / drop, droplast on draft top - 1): none for two lanes, whose slots (up to
-    // 3 drafts each) take the 8-row pass as soon as they hold 6 rows, which the default gates' 2 drafts a lane already
-    // make: a gate there only removes drafts the pass verifies for nothing
+    // its draft gates for nl lanes (from pol.lgate lanes on pol's stop / drop, droplast on draft top - 1). None for two lanes of
+    // up to 3 drafts each, which take the 8-row pass as soon as they hold 6 rows, as the default gates' 2 drafts a lane already
+    // make: a gate there only removes drafts the pass verifies for nothing. None either where the rows are dealt: every
+    // draft is made, the best are verified
     void lanes_gates(Launch & L, int nl, int top) const;
     // The rows T that a decode step verifies on a sequence: its last token and the drafts made for it, fewer near a
     // partition boundary. The step emits at most T tokens (every draft accepted), and T is known before the launch
@@ -1574,6 +1581,12 @@ struct MKEngine::Impl {
     int solo_T(const Ctl & c, int drafts, bool mtp, int made, float temp) const;
     static int lane_T(int n, int nda, int tcap);
     int lanes_tcap(int nl) const;
+    // the rows of every slot of the batch ks (0: its context is full). Which drafts are verified may depend on a draft's
+    // confidence, the head's best probability given the drafts before it, never on one behind it: that one knows the draft's
+    // token, and choosing by it would favour some tokens (Policy: ldeal, lwide)
+    std::vector<int> lanes_T(const std::vector<int> & ks) const;
+    // Policy::g7's gates (depths above 5)
+    static void gates_deep(Launch & L);
     // the tokens of slot k's queued prompt that slot_prefill(k, budget) feeds (some are queued, budget > 0)
     size_t slot_chunk(int k, int budget) const;
     // refused (std::runtime_error, nothing changed) when one of these slots can emit more tokens in the step that comes next

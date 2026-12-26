@@ -1,11 +1,12 @@
 """The slot steps' check of the caller's buffer without a GPU: lanes.cu's slots_fit (mk_slots_step's per) with slots_step,
-slots_step_mixed, slot_chunk, lane_fed and the rows a step verifies (lanes_tcap, lane_T, engine.cu's solo_T), cut out of the
+slots_step_mixed, slot_chunk, lane_fed and the rows a step verifies (lanes_T, lanes_tcap, lane_T, engine.cu's solo_T), cut out of the
 sources into a small library (a C++ compiler on PATH) around the Impl members they read and a stand-in launch that accepts
 every draft, the most a step can emit. A step is refused exactly when its buffer is smaller than that, before anything
 changes, and the same call with a larger buffer then gives what it would have given: over random slots (drafts left,
 partition boundaries, full contexts, first tokens still to come, a slot's state in the engine or in its lane, the deep
 build), alone, batched and with a prompt chunk before the step. The rows are the ones the step rules give (the model here)."""
 import ctypes
+import math
 import os
 import random
 import shutil
@@ -35,6 +36,9 @@ TU = EXPORT + r'''
 constexpr int MAXT = @MAXT@, MAXD = MK_MAXD, RMAX = @RMAX@, ATT_BUCKET = @BUCKET@;
 enum { TUNE_FDISC = 1, TUNE_ADISC = 2, TUNE_ALL = 7, LNF_ALL = 7 }; // (Policy's default names them)
 @CAP@
+#define __host__
+#define __device__
+@SLOT@
 struct Ctl { int n = 0, dn_c = 0, n_acc = 0, dsmp = 0; float dconf[MAXD] = {}; };
 struct MKStats { long long cycles = 0, drafted = 0, accepted = 0; };
 struct MKEngine {
@@ -56,6 +60,7 @@ struct MKEngine {
         int solo_T(const Ctl & c, int drafts, bool mtp, int made, float temp) const;
         static int lane_T(int n, int nda, int tcap);
         int lanes_tcap(int nl) const;
+        std::vector<int> lanes_T(const std::vector<int> & ks) const;
         size_t slot_chunk(int k, int budget) const;
         void slots_fit(const std::vector<int> & slots, int pslot, int budget, int per) const;
         void lane_fed(int k) const;
@@ -98,9 +103,13 @@ struct MKEngine {
                 step_live(out[go[0]]);
                 return out;
             }
+            const std::vector<int> T = lanes_T(ks);
+            int rows = 0;
+            for (int t : T) rows += lane_slot(t);
+            if (rows > (par_wide ? RMAX : MAXT)) abort(); // (more than the pass holds)
             for (size_t i : go) {
                 Lane & l = lanes[ks[i]];
-                out[i] = emit(l.hctl, l.seq, lane_T(l.hctl.n, l.nd_avail, lanes_tcap((int) ks.size())));
+                out[i] = emit(l.hctl, l.seq, T[i]);
             }
             return out;
         }
@@ -141,6 +150,7 @@ EXPORT void mkt_slot(int k, int n, int ctx, int nda, int nd, int first, int pend
     l.seq.assign((size_t) n + (pend ? 0 : 1), 3);
     l.pend.assign((size_t) pend, 4);
 }
+EXPORT void mkt_rows(int ldeal, int lwide, float lwmin) { I.pol.ldeal = ldeal, I.pol.lwide = lwide, I.pol.lwmin = lwmin; }
 EXPORT void mkt_live(int k) { k < 0 ? I.lane_out_nothrow() : I.lane_in(k); }
 // every slot's state, wherever it is now
 EXPORT const char * mkt_state() {
@@ -203,11 +213,13 @@ MIXED = "std::vector<std::vector<int>> MKEngine::slots_step_mixed("
 
 def _tu(maxd):
     funcs = [_cut("engine.cu", "int MKEngine::Impl::solo_T(")]
-    funcs += [_cut("lanes.cu", h) for h in ("int MKEngine::Impl::lanes_tcap(", "int MKEngine::Impl::lane_T(", "void MKEngine::Impl::lane_fed(",
+    funcs += [_cut("lanes.cu", h) for h in ("int MKEngine::Impl::lanes_tcap(", "int MKEngine::Impl::lane_T(",
+                                            "std::vector<int> MKEngine::Impl::lanes_T(", "void MKEngine::Impl::lane_fed(",
                                             "size_t MKEngine::Impl::slot_chunk(", "void MKEngine::Impl::slots_fit(")]
     funcs += [_macro("lanes.cu", "#define MK_LANE_OUT()"), _cut("lanes.cu", STEP), _cut("lanes.cu", MIXED)]
     return (TU.replace("@MAXD@", str(maxd)).replace("@MAXT@", str(MAXT)).replace("@RMAX@", str(RMAX)).replace("@BUCKET@", str(BUCKET))
             .replace("@CAP@", _cut("mk_shared.cuh", "inline int att_cap_T("))
+            .replace("@SLOT@", _cut("mk_shared.cuh", "__host__ __device__ constexpr int lane_slot("))
             .replace("@POL@", _cut("engine_impl.h", "    struct Policy {"))
             .replace("@FUNCS@", "\n".join(funcs)))
 
@@ -237,8 +249,9 @@ def solo_rows(maxd, tier, s):
     return 5 if t > 5 and cap(s["n"], MAXT) < MAXT else t
 
 
-def tokens(maxd, wide, tier, slots, listed):
-    """{slot: the most tokens it can emit} of a step of the listed slots (none with prompt tokens queued)"""
+def tokens(maxd, wide, tier, slots, listed, deal=0, deep=0, least=1.0):
+    """{slot: the most tokens it can emit} of a step of the listed slots (none with prompt tokens queued). deal, deep, least:
+    the policy's ldeal, lwide, lwmin"""
     out = {k: 1 for k in listed if slots[k]["first"] >= 0}
     dec = [k for k in listed if slots[k]["first"] < 0]
     go = [k for k in dec if slots[k]["n"] + maxd + 2 < slots[k]["ctx"]]
@@ -247,9 +260,24 @@ def tokens(maxd, wide, tier, slots, listed):
     elif go:
         rmax, nl = RMAX if wide else MAXT, len(dec)
         share = MAXT // 2 if nl == 2 else MAXT if rmax // nl >= MAXT else min(5, rmax // nl)
-        for k in go:
+
+        def fit(k, share):
             t = cap(slots[k]["n"], min(share, 1 + slots[k]["nda"]))
-            out[k] = 5 if t > 5 and cap(slots[k]["n"], MAXT) < MAXT else t
+            return 5 if t > 5 and cap(slots[k]["n"], MAXT) < MAXT else t
+
+        def chance(k, drafts):
+            return math.prod(slots[k]["dconf"][:drafts])
+        rows = {k: fit(k, share) for k in go}
+        if nl == 2 and wide and deep:
+            big = {k: fit(k, MAXT) for k in go}
+            if deep == 2 or sum(3 * chance(k, 3) ** 2 for k in go if big[k] > 4) >= least:
+                rows = big
+        elif nl > 2 and wide and deal:  # (the drafts by falling chance, as many as the pass has rows left)
+            drafts = sorted((-chance(k, d), d, -i) for i, k in enumerate(go) for d in range(1, fit(k, 5)))
+            rows = {k: 1 for k in go}
+            for _, d, i in drafts[:rmax - len(go)]:
+                rows[go[-i]] += 1
+        out.update(rows)
     return [out.get(k, 0) for k in listed]
 
 
@@ -273,11 +301,13 @@ class SlotBuffers(unittest.TestCase):
             cls.addClassCleanup(unload, L)
             L.mkt_state.restype = L.mkt_msg.restype = ctypes.c_char_p
             L.mkt_open.argtypes = [ctypes.c_int] * 3 + [ctypes.c_float]
+            L.mkt_rows.argtypes = [ctypes.c_int] * 2 + [ctypes.c_float]
             L.mkt_slot.argtypes = [ctypes.c_int] * 7 + [ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
 
-    def setup(self, maxd, slots, live=-1, wide=1, exact=0, tier=3.0):
+    def setup(self, maxd, slots, live=-1, wide=1, exact=0, tier=3.0, deal=0, deep=0, least=1.0):
         self.L, self.maxd = self.libs[maxd], maxd
         self.L.mkt_open(len(slots), wide, exact, tier)
+        self.L.mkt_rows(deal, deep, least)
         for k, s in enumerate(slots):
             self.L.mkt_slot(k, s["n"], s["ctx"], s["nda"], s["nd"], s["first"], s["pend"], s["temp"], s["dsmp"],
                             (ctypes.c_float * maxd)(*s["dconf"][:maxd]))
@@ -326,6 +356,45 @@ class SlotBuffers(unittest.TestCase):
         self.check(8, [s, full], [1, 0], [0, 8])
         self.check(8, [full, full], [0, 1], [0, 0])
 
+    def test_four_slots_with_the_rows_dealt(self):
+        sure, half = self.slot(nda=4), self.slot(nda=4, dconf=[1.0, 0.5, 0.5] + [1.0] * 13)
+        self.check(8, [sure] * 4, [0, 1, 2, 3], [4, 4, 4, 4], deal=1)  # (12 of 16 equal ones)
+        self.check(8, [half, sure, half, sure], [0, 1, 2, 3], [3, 5, 3, 5], deal=1)
+        self.check(8, [half, sure, half, sure], [0, 1, 2, 3], [4, 4, 4, 4])
+        self.check(8, [half, sure, half, sure], [0, 1, 2, 3], [2] * 4, wide=0, deal=1)
+        few = self.slot(nda=1)
+        self.check(8, [sure, few, few, sure], [0, 1, 2, 3], [5, 2, 2, 5], deal=1)
+        self.check(8, [sure] * 4, [0, 1, 2], [5, 5, 5], deal=1)  # (three slots have rows for all of them)
+        self.check(8, [sure] * 4, [0, 1], [4, 4], deal=1)
+
+    def test_two_slots_that_take_the_wide_pass(self):
+        sure, half = self.slot(nda=7), self.slot(nda=7, dconf=[0.5] * 16)
+        self.check(8, [sure, sure], [0, 1], [8, 8], deep=1)
+        self.check(8, [half, half], [0, 1], [4, 4], deep=1)
+        self.check(8, [half, half], [0, 1], [8, 8], deep=2)
+        self.check(8, [half, sure], [0, 1], [8, 8], deep=1)  # (one of them pays for it)
+        self.check(8, [half, sure], [0, 1], [4, 4], deep=1, least=3.5)
+        self.check(8, [half, self.slot(nda=3)], [0, 1], [4, 4], deep=1)  # (the sure one has no more drafts)
+        self.check(8, [sure, sure], [0, 1], [4, 4], deep=1, wide=0)
+        self.check(8, [sure] * 4, [0, 1, 2], [5, 5, 5], deep=1)
+
+    def test_the_rows_never_depend_on_a_later_confidence(self):
+        """a draft's row may hang on its own confidence (it knows the drafts before it) and on the other slots', not on one behind it:
+        that one knows the draft's token"""
+        rng = random.Random(3)
+        for deal, deep, n in ((1, 0, 4), (0, 1, 2)):
+            for _ in range(1500):
+                slots = [self.slot(n=rng.randint(0, 119), nda=rng.randint(0, 7), dconf=[rng.random() for _ in range(16)]) for _ in range(n)]
+                k, d = rng.randrange(n), rng.randint(1, 7)
+
+                def rows():
+                    self.setup(8, slots, deal=deal, deep=deep, least=0.7)
+                    return self.step(list(range(n)))[0][k]
+                a = rows()
+                slots[k]["dconf"][d:] = [rng.random() for _ in range(16 - d)]  # (draft d + 1 and later: another token at d)
+                b = rows()
+                self.assertEqual(min(a, d + 1), min(b, d + 1), (deal, deep, slots, k, d))
+
     def random_slot(self, rng, maxd):
         nd = rng.randint(0, maxd - 1)
         # (confidences whose products and sums are exact in fp32)
@@ -339,7 +408,8 @@ class SlotBuffers(unittest.TestCase):
                 slots = [self.random_slot(rng, maxd) for _ in range(4)]
                 listed = rng.sample(range(4), rng.randint(1, 4))
                 kw = dict(live=rng.randint(-1, 3), wide=rng.randint(0, 1), tier=rng.choice((0.0, 0.5, 3.0)))
-                self.check(maxd, slots, listed, tokens(maxd, kw["wide"], kw["tier"], slots, listed), **kw)
+                rule = dict(deal=rng.randint(0, 1), deep=rng.randint(0, 2), least=rng.choice((0.5, 1.0, 3.5)))
+                self.check(maxd, slots, listed, tokens(maxd, kw["wide"], kw["tier"], slots, listed, **rule), **kw, **rule)
 
     def test_random_mixed_steps(self):
         # (a chunk of slot p's prompt first. Listed too, p emits its first token when the chunk ends the prompt; MK_EXACT's
@@ -378,8 +448,9 @@ class Wiring(unittest.TestCase):
         self.assertIn("const int T = solo_T(c, lk.k > 0 ? lk.k : nd_avail, lk.k == 0, ndraft, smp_temp);", solo)
         self.assertLess(solo.index("solo_T("), solo.index("ndraft = nd;"))  # (the last launch's depth, not this one's)
         batch = _cut("lanes.cu", "std::vector<std::vector<int>> MKEngine::Impl::lanes_step(")
-        self.assertIn("const int tcap = lanes_tcap(nl);", batch)
-        self.assertIn("const int T = lane_T(c.n, l.nd_avail, tcap);", batch)
+        self.assertIn("const std::vector<int> Ti = lanes_T(ks);", batch)
+        self.assertIn("const int T = Ti[i];", batch)
+        self.assertIn("lanes_T(ks)", _cut("lanes.cu", "void MKEngine::Impl::slots_fit("))
         for body in (solo, batch):
             self.assertNotIn("att_cap_T(", body)
         self.assertIn("const size_t n = I.slot_chunk(slot, budget);", _cut("lanes.cu", "int MKEngine::slot_prefill("))

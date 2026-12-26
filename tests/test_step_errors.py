@@ -71,6 +71,7 @@ static void check_ids(const std::vector<int> &, size_t) {}
 @FEED@
 struct MKEngine {
     struct Impl {
+        struct CkSlot { int pos = -1; };
         struct Lane {
             std::vector<int> seq, prompt, pend;
             Ctl hctl{};
@@ -78,10 +79,11 @@ struct MKEngine {
             Ctl * ctl_eg_host = nullptr;
             int nd_avail = 0, ndraft = 0, last_acc = 0, first = -1;
             bool all_acc = false, dead = false;
+            int save[2] = {0, 0};
+            std::vector<CkSlot> ck;
             std::string dead_why;
             MKStats stats;
         };
-        struct CkSlot { int pos = -1; };
         std::vector<Lane> lanes;
         std::vector<CkSlot> ck;
         std::vector<int> seq;
@@ -113,6 +115,15 @@ struct MKEngine {
         bool pf_mid = false;
         int live = -1; // (every slot's state is in its Lane here)
         size_t slot_chunk(int k, int budget) const;
+        int slot_resume(int k, const std::vector<int> & toks) const;
+        struct SharePick { int pos = 0, most = 0; }; // (nothing to share here: tests/test_slot_share.py)
+        SharePick share_pick(int, const std::vector<int> &) const { return {}; }
+        void share_take(const SharePick &, const std::vector<int> &) {}
+        void share_plan(int, int, int, int) {}
+        struct ShareLend {
+            std::vector<int> at;
+            ShareLend(Impl &, const std::vector<int> &, const int (&)[2], int, int) {}
+        };
         void lane_fed(int k) const {
             if (!lanes[k].pend.empty()) throw std::runtime_error("its prompt is not fully prefilled");
         }
@@ -155,6 +166,7 @@ struct MKEngine {
                    int share_len, bool pin);
     int slot_prefill(int slot, int budget);
     int prefill(const std::vector<int> & toks, int = -1) { return p_->seq.insert(p_->seq.end(), toks.begin(), toks.end()), 5; }
+    int prefill(const std::vector<int> & toks, const std::vector<int> &, int ck_exact) { return prefill(toks, ck_exact); }
     void set_sampling(float temp, float, int top_k, float, unsigned long long) {
         if (temp > 0.f && top_k <= 0) throw std::runtime_error("sampling needs 1 <= top_k");
         p_->temp = temp;
@@ -336,7 +348,7 @@ def _tu():
         # (noexcept in the engine: the stand-in for the process's end is an exception)
         "@STICKY@": "#define _exit mkt_exit\n" + _cut("lanes.cu", "void MKEngine::Impl::sticky_check() ").replace(" noexcept {", " {", 1),
         "@GUARD@": _macro("lanes.cu", "#define MK_LANE_OUT()"),
-        "@BEGIN@": _cut("lanes.cu", "int MKEngine::slot_begin("),
+        "@BEGIN@": _cut("lanes.cu", "int MKEngine::Impl::slot_resume(") + "\n" + _cut("lanes.cu", "int MKEngine::slot_begin("),
         "@FILL@": (_cut("lanes.cu", "size_t MKEngine::Impl::slot_chunk(") + "\n" + _cut("lanes.cu", "int MKEngine::slot_prefill(")),
     }
     t = TU
@@ -402,7 +414,7 @@ class StepErrors(unittest.TestCase):
             self.assertEqual(self.lane(1), before)
         self.L.mkt_open(2)
         self.assertEqual(self.L.mkt_begin(1, 92, 0.5, 4), 0)  # (the longest prompt that fits)
-        self.assertEqual(self.lane(1), {"dead": 0, "first": -1, "pend": 92 - 9, "seq": 11, "n": 10, "temp": 50})
+        self.assertEqual(self.lane(1), {"dead": 0, "first": -1, "pend": 92, "seq": 11, "n": 10, "temp": 50})
 
     # ---- slot_prefill ----
     def test_a_cancel_ends_with_a_slot_prefill_that_feeds_nothing(self):
