@@ -7,7 +7,9 @@ q8 and fp16 KV, window rings, checkpoints with rings, device checkpoints and sma
 note is caught by the same checks, and an MK_KV_EMU build (writers it does not note) copies every row. A host allocation
 that fails anywhere in a park or a side request's start loses no chunk, and no later entry takes rows it does not hold;
 one that fails in the copies a side request makes is a full store, and one in an unpark leaves an empty sequence.
-Without the live state in the copies (MK_STORE_LIVE=0) the KV rows and the checkpoints come back as before."""
+Without the live state in the copies (MK_STORE_LIVE=0) the KV rows and the checkpoints come back as before. After every park
+state_files.cu's keep_rows / keep_ck read the same bytes from the entry as from the device, and keep_put_rows puts them back;
+rows, sizes and checkpoints that are not there are refused."""
 import ctypes
 import os
 import re
@@ -122,6 +124,7 @@ struct MKEngine::Impl {
         int pos = -1;
         bool pending = false;
         char * ring = nullptr;
+        int ev = 0;
         bool ring_ok = false, pin = false;
         unsigned pin_t = 0;
         unsigned long long wgen = 0;
@@ -217,6 +220,20 @@ struct MKEngine::Impl {
     size_t hs_park_bytes = 0;
     int park_entry(int max_cks);
     void side_restore();
+    int ctx = 0;
+    void wait_event(int, const char *, double) {}
+    int ck_find(int pos) const {
+        for (int i = 0; i < (int) ck.size(); i++)
+            if (ck[i].pos == pos) return i;
+        return -1;
+    }
+    static int keep_rows(MKEngine & e, int id, int a, int b, char * buf, int cap);
+    static int keep_ck(MKEngine & e, int id, int pos, char * buf, int cap, int * mtp_valid);
+    static void keep_put_rows(MKEngine & e, int a, int b, int upto, const char * buf, int n);
+    Parked * keep_entry(int id);
+@PINBUF@
+    char * keep_stage(size_t n);
+    int keep_hi = 0;
 };
 void MKEngine::reset() { // (engine.cu's: the recurrent state and the bookkeeping, no KV row)
     Impl & I = *p_;
@@ -319,6 +336,68 @@ static bool same(const Snap & s, const char * what) { // the device holds s (its
         if (I.ck[c.first].pos >= 0 && ck_bytes(c.first) != c.second) return ERR = std::string(what) + ": checkpoint block differs", false;
     return true;
 }
+template <class F> static bool throws(F f) {
+    try {
+        f();
+    } catch (const std::runtime_error &) {
+        return true;
+    }
+    return false;
+}
+// the C API's copies of an entry just parked and of the live sequence it was made from, and the rows' way back
+static bool keep_ok(int id) {
+    const MKEngine::Impl::Parked & e = I.parked.at(id);
+    const size_t d2h = D2H, h2d = H2D, ktb = I.kv_token_bytes(); // (the copies the other checks count: not these)
+    const int a = (int) (RNG() % (unsigned) e.top), b = a + 1 + (int) (RNG() % (unsigned) (e.top - a));
+    const std::string want = rows(a, b);
+    std::string buf(want.size() + 1, 'x');
+    const int cap = (int) want.size();
+    for (int k : {id, 0}) {
+        std::fill(buf.begin(), buf.end(), 'x');
+        if (I.keep_rows(E, k, a, b, &buf[0], cap) != cap || buf != want + "x") return ERR = "keep_rows: other bytes", false;
+        if (!throws([&] { I.keep_rows(E, k, a, b, &buf[0], cap - 1); }) || !throws([&] { I.keep_rows(E, k, a, e.top + 1, &buf[0], INT_MAX); }) ||
+            !throws([&] { I.keep_rows(E, k, -1, b, &buf[0], INT_MAX); }) || !throws([&] { I.keep_rows(E, k, b, b, &buf[0], INT_MAX); }))
+            return ERR = "keep_rows: a range or a buffer that does not fit was taken", false;
+    }
+    for (const auto & c : e.cks) {
+        const std::string ck = ck_bytes(c.slot);
+        for (int k : {id, 0}) {
+            std::string got(ck.size() + 1, 'x');
+            int n = 0, mtp = -1;
+            for (const auto & o : e.cks) n += o.pos == c.pos;
+            for (const auto & o : I.ck) n += o.pos == c.pos;
+            if (n != 2) continue; // (the harness saves two at one position: which one is asked for is not defined)
+            if (I.keep_ck(E, k, c.pos, &got[0], (int) ck.size(), &mtp) != (int) ck.size() || got != ck + "x")
+                return ERR = "keep_ck: other bytes", false;
+            if (!throws([&] { I.keep_ck(E, k, c.pos, &got[0], (int) ck.size() - 1, &mtp); }) || !throws([&] { I.keep_ck(E, k, -1, &got[0], INT_MAX, &mtp); }))
+                return ERR = "keep_ck: a position or a buffer that does not fit was taken", false;
+        }
+    }
+    // back into an engine without a sequence, in two files of which the first counts to `cut` only
+    const int T = e.top, m = 1 + (int) (RNG() % (unsigned) T), cut = 1 + (int) (RNG() % (unsigned) m);
+    const std::string all = rows(0, T), one = rows(0, m), two = rows(cut, T);
+    const std::vector<int> seq = I.seq;
+    const int lo = I.kw_lo, hi = I.kw_hi, on = I.sw_on;
+    const size_t past = (size_t) (I.hb.ctx - T);
+    const std::string rest = past ? rows(T, I.hb.ctx) : "";
+    if (!on) {
+        if (!throws([&] { I.keep_put_rows(E, 0, m, m, one.data(), (int) one.size()); })) return ERR = "keep_put_rows over a sequence", false;
+        I.seq.clear();
+        for (const Arr & x : arrays()) memset(x.row0, 0, (size_t) T * x.rb);
+        I.keep_put_rows(E, 0, m, cut, one.data(), (int) one.size());
+        if (!throws([&] { I.keep_put_rows(E, cut + 1, T + 1, T + 1, two.data(), (int) two.size()); }) ||
+            !throws([&] { I.keep_put_rows(E, 0, m, m + 1, one.data(), (int) one.size()); }) ||
+            !throws([&] { I.keep_put_rows(E, 0, m, m, one.data(), (int) one.size() - 1); }) ||
+            !throws([&] { I.keep_put_rows(E, 0, I.ctx + 1, I.ctx + 1, one.data(), (int) (ktb * (size_t) (I.ctx + 1))); }))
+            return ERR = "keep_put_rows: rows that do not fit were taken", false;
+        if (cut < T) I.keep_put_rows(E, cut, T, T, two.data(), (int) two.size());
+        if (I.keep_hi != T || rows(0, T) != all || (past && rows(T, I.hb.ctx) != rest)) return ERR = "keep_put_rows: other bytes", false;
+        if (I.kw_lo != 0 || I.kw_hi < T) return ERR = "keep_put_rows: rows written and not noted", false;
+        I.seq = seq, I.kw_lo = lo, I.kw_hi = hi; // (the same bytes as before)
+    }
+    D2H = d2h, H2D = h2d;
+    return true;
+}
 // an entry just parked holds the device's bytes, piece by piece through its own layout
 static bool entry_ok(int id) {
     MKEngine::Impl::Parked & e = I.parked.at(id);
@@ -341,7 +420,7 @@ static bool entry_ok(int id) {
     for (const auto & r : e.kv) end = std::max(end, r.off + I.kv_token_bytes() * (size_t) (r.b - r.a));
     for (const auto & c : e.cks) end = std::max(end, c.off + I.ck_item_bytes(c.ring_ok));
     if (end > e.blob.chunks.size() * I.hs_chunk) return ERR = "entry: a piece past its chunks", false;
-    return true;
+    return I.sw_on || keep_ok(id);
 }
 static bool store_ok() { // every allocated chunk is a parked entry's, the side request's, the shadow's or free
     size_t n = I.hs_used() / I.hs_chunk + I.hs_free.size() + (I.shadow_on ? I.shadow.blob.chunks.size() : 0);
@@ -366,7 +445,7 @@ EXPORT void mkt_init(int q8, int ctx, int chunk, int budget, int kvrc, int exact
     D2H = H2D = 0;
     NOTE = CKGEN = true;
     I.hs_chunk = (size_t) chunk, I.hs_budget = (size_t) chunk * budget;
-    I.hb.ctx = ctx, I.hb.kvq8 = q8;
+    I.hb.ctx = I.ctx = ctx, I.hb.kvq8 = q8;
     const int bits[2][N_ATT_SLOTS] = {{8, 5, 4}, {8, 6, 4}};
     if (q8) {
         size_t vb[2] = {0, 0};
@@ -708,8 +787,13 @@ STORE = ("char * MKEngine::Impl::hs_take() {", "char * MKEngine::Impl::hs_new() 
          "bool MKEngine::park_drop(int id) {", "size_t MKEngine::park_need(int max_checkpoints) const {")
 
 
+KEEP = ("auto MKEngine::Impl::keep_entry(int id) -> Parked * {", "char * MKEngine::Impl::keep_stage(size_t n) {",
+        "int MKEngine::Impl::keep_rows(", "int MKEngine::Impl::keep_ck(", "void MKEngine::Impl::keep_put_rows(")
+
+
 def _tu():
     store = (ROOT / "host_store.cu").read_text(encoding="utf-8")
+    state = (ROOT / "state_files.cu").read_text(encoding="utf-8")
     impl = (ROOT / "engine_impl.h").read_text(encoding="utf-8")
     parts = {
         "@RINGVB@": _one(impl, r"^ *size_t ring_vb\(\) const \{[^\n]*\}$", "ring_vb"),
@@ -734,7 +818,9 @@ def _tu():
         "@SEQTOP@": _one(impl, r"^ *int seq_top\(\) const \{[^\n]*\}$", "seq_top"),
         "@CKBLOCK@": _one(impl, r"^ *size_t ck_block_bytes\(\) const \{[^\n]*\}$", "ck_block_bytes"),
         "@AFTER@": _one(impl, r"^(( *)template <class F> static void after_launch\([^\n]*\{\n.*?^\2\})", "after_launch"),
-        "@STORE@": "\n".join(_cut(store, head, "host_store.cu") for head in STORE),
+        "@PINBUF@": _one(impl, r"^(( *)struct PinBuf \{\n.*?^\2\} keep_buf;)", "struct PinBuf"),
+        "@STORE@": "\n".join([_cut(store, head, "host_store.cu") for head in STORE] +
+                             [_cut(state, head, "state_files.cu") for head in KEEP]),
     }
     tu = TU
     for k, v in parts.items():
