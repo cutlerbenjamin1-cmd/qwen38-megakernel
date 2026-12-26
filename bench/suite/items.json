@@ -127,26 +127,26 @@
   "prose11k": {
    "where": "repo",
    "file": "prompts/a_tolerable_winter.txt",
-   "cut": null,
-   "tokens": 0,
-   "sha256": "",
-   "note": "A Tolerable Winter, a story written for this benchmark: the text and its hash are not in the tree yet"
+   "cut": 48713,
+   "tokens": 11532,
+   "sha256": "67bd2a388ab07dc56286d18655997cca0f21036698ff6e37c52ba4758d29d9a6",
+   "note": "the beginning of A Tolerable Winter, a story written for this benchmark: 11,532 tokens"
   },
   "prose38k": {
    "where": "repo",
    "file": "prompts/a_tolerable_winter.txt",
-   "cut": null,
-   "tokens": 0,
-   "sha256": "",
-   "note": "A Tolerable Winter, a story written for this benchmark: the text and its hash are not in the tree yet"
+   "cut": 159788,
+   "tokens": 38054,
+   "sha256": "89c04d7beda874468df0b91aee400a63c16c37fc3a4f0c006b87379aa48bc7e5",
+   "note": "the beginning of A Tolerable Winter, a story written for this benchmark: 38,054 tokens"
   },
   "prose101k": {
    "where": "repo",
    "file": "prompts/a_tolerable_winter.txt",
-   "cut": null,
-   "tokens": 0,
-   "sha256": "",
-   "note": "A Tolerable Winter, a story written for this benchmark: the text and its hash are not in the tree yet"
+   "cut": 419707,
+   "tokens": 102194,
+   "sha256": "25f84de7e751e250b8b9ad72dfb76c79199a16f5281ec5297f6875658b21b6b6",
+   "note": "A Tolerable Winter, a story written for this benchmark: 102,194 tokens"
   }
  },
  "sets": {
