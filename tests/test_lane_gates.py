@@ -23,7 +23,7 @@ TU = EXPORT + r'''
 #include <array>
 #include <climits>
 constexpr int MAXD = @MAXD@, MAXT = 8, RMAX = 16;
-enum { TUNE_FDISC = 1, TUNE_ADISC = 2, TUNE_ALL = 7, LNF_BLOCK = 32, LNF_ALL = 63 }; // (Policy's default names them)
+enum { TUNE_FDISC = 1, TUNE_ADISC = 2, TUNE_ALL = 7, LNF_BLOCK = 8, LNF_ALL = 15 }; // (Policy's default names them)
 struct Launch { float gate_drop[MAXD - 1], gate_stop[MAXD - 1]; };
 struct MKEngine { struct Impl {
 @POL@ pol;

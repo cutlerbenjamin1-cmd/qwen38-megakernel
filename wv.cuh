@@ -2500,40 +2500,4 @@ __device__ __noinline__ void resid_wv_ck(const Mat & Wm, const QBuf & in, const 
         resid_ck_last<T>(tile, wnext, role);
     }
 }
-
-// The next _ck phase's first weights to L2 (hints), from a block that is through with the present phase: its warps wait for the grid's last
-// block and then for the phase's first fill, and DRAM would be idle under both. Each deals the tiles as its phase does.
-__device__ __forceinline__ void ck_pf(const Mat & m, int tile, int sb) {
-    wv_pf_unit(m, tile, sb);
-    wv_pf_next<false>(m, tile, sb);
-}
-__device__ __noinline__ void ck_pf_ffn(const LayerW & W) { // ffn_gu_ck
-    const WvChunk ch = wv_chunk(blockIdx.x, gridDim.x);
-    const int j = c1_t0(ch) + (NW - 1 - (int) (threadIdx.x >> 5));
-    if (j >= c1_t1(ch)) return;
-    if (W.fg.fm) ck_pf(W.fg, j, 0);
-    if (W.fu.fm) ck_pf(W.fu, j, 0);
-}
-__device__ __noinline__ void ck_pf_out(const Mat & m) { // resid_wv_ck<T, false, VD>
-    const WvChunk ch = wv_chunk(blockIdx.x, gridDim.x);
-    constexpr int NTILE = D / 16;
-    const int tile = NTILE * ch.bi / ch.G + (NW - 1 - (int) (threadIdx.x >> 5));
-    if (tile < NTILE * (ch.bi + 1) / ch.G) ck_pf(m, tile, VD / 256 / WV_S * ch.kc);
-}
-__device__ __noinline__ void ck_pf_proj(const LayerW & W) { // attn_proj_ck, dn_proj_ck
-    const int warp = threadIdx.x >> 5, G = gridDim.x;
-    if (W.attn) {
-        const int nq = QG / 16, nk = KVD / 16 * (W.k.type == T_Q8_0 ? 2 : 1), it = blockIdx.x + G * (NW - 1 - warp);
-        if (it < nq) ck_pf(W.q, it, 0);
-        else if (it < nq + nk) ck_pf(W.k, (it - nq) / (W.k.type == T_Q8_0 ? 2 : 1), 0);
-        else if (it < nq + nk + KVD / 16 * (W.v.type == T_Q8_0 ? 2 : 1)) ck_pf(W.v, (it - nq - nk) / (W.v.type == T_Q8_0 ? 2 : 1), 0);
-        return;
-    }
-    constexpr int NTL = QKV / 16 + VD / 16;
-    const int tile = NTL * blockIdx.x / G + (NW - 1 - warp);
-    if (tile >= NTL * ((int) blockIdx.x + 1) / G) return;
-    int lt;
-    const bool isq = dn_tile(tile, -1, lt);
-    ck_pf(isq ? W.qkv : W.gate, lt, 0);
-}
 #endif // MK_PAR_WIDE
