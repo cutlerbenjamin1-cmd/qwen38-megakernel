@@ -245,8 +245,8 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn2(int T, int n0, int slot, in
             const float p1 = mn0 == -INFINITY ? 0.f : expf(s[ni][1] - mn0);
             const float p2 = mn1 == -INFINITY ? 0.f : expf(s[ni][2] - mn1);
             const float p3 = mn1 == -INFINITY ? 0.f : expf(s[ni][3] - mn1);
-            x0[ni] = p0 + p1;
-            x1[ni] = p2 + p3;
+            x0[ni] = __fadd_rn(p0, p1);
+            x1[ni] = __fadd_rn(p2, p3);
             __half2 h01 = __floats2half2_rn(p0, p1), h23 = __floats2half2_rn(p2, p3);
             pa[ni][0] = *reinterpret_cast<unsigned *>(&h01);
             pa[ni][1] = *reinterpret_cast<unsigned *>(&h23);
@@ -1094,8 +1094,8 @@ __global__ void __launch_bounds__(A2_NT, 1) pk_attn9(int T, int n0, int slot, in
 #pragma unroll
         for (int ni = 0; ni < 2; ni++) {
             const float p0 = pv[ni][0], p1 = pv[ni][1], p2 = pv[ni][2], p3 = pv[ni][3];
-            x0[ni] = p0 + p1;
-            x1[ni] = p2 + p3;
+            x0[ni] = __fadd_rn(p0, p1);
+            x1[ni] = __fadd_rn(p2, p3);
             __half2 h01 = __floats2half2_rn(p0, p1), h23 = __floats2half2_rn(p2, p3);
             pa[ni][0] = *reinterpret_cast<unsigned *>(&h01);
             pa[ni][1] = *reinterpret_cast<unsigned *>(&h23);

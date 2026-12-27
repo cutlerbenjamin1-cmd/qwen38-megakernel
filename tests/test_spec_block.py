@@ -50,6 +50,9 @@ constexpr int TOPK_MAX = @TOPK@, MAXD = 8, V = 6, REUSE_CONF = 4 * TOPK_MAX - 1;
 static float2 make_float2(float x, float y) { return {x, y}; }
 static int __float_as_int(float x) { int i; memcpy(&i, &x, 4); return i; }
 static float __int_as_float(int x) { float f; memcpy(&f, &x, 4); return f; }
+static float __fadd_rn(float a, float b) { return a + b; }
+static float __fmul_rn(float a, float b) { return a * b; }
+static float __fmaf_rn(float a, float b, float c) { return std::fmaf(a, b, c); }
 enum { MODE_PREFILL = 0, MODE_DECODE = 1 };
 struct Launch { int mode, top_k; float temp, top_p, min_p; unsigned long long seed; };
 struct Ctl { int n, tok[MAXD], dsmp; };

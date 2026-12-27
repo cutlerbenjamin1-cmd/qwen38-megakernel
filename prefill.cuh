@@ -27,7 +27,7 @@ __device__ __forceinline__ float dequant_q4k_ldg(const uint8_t * row, int e) {
     }
     const uint8_t qb = __ldg(blk + 16 + 32 * (sb >> 1) + l);
     const int qv = (sb & 1) ? (qb >> 4) : (qb & 0xF);
-    return d * (float) s * (float) qv - dmin * (float) m;
+    return fms2(d * (float) s, (float) qv, dmin, (float) m);
 }
 
 // lane i holds element i of a 32-block starting at dst: store it as fp16 in GEMM order (saturating)

@@ -32,6 +32,8 @@ static inline float2 make_float2(float x, float y) { return float2{x, y}; }
 static inline int __float_as_int(float f) { int i; std::memcpy(&i, &f, 4); return i; }
 static inline float __int_as_float(int i) { float f; std::memcpy(&f, &i, 4); return f; }
 static inline int min(int a, int b) { return a < b ? a : b; }
+static inline float __fadd_rn(float a, float b) { return a + b; }
+static inline float __fmul_rn(float a, float b) { return a * b; }
 @SHARED@
 struct Launch { int mode = 0, top_k = 0; float temp = 1.f, top_p = 1.f, min_p = 0.f; unsigned long long seed = 0; };
 struct Ctl { int n = 0, dsmp = 0, tok[16] = {}; };

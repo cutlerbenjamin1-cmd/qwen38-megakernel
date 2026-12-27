@@ -211,6 +211,7 @@ using std::min;
 #define __logf mkt_logf
 static float mkt_expf(float x) { return expf(x); }
 static float mkt_logf(float x) { return logf(x); }
+static float __fadd_rn(float a, float b) { return a + b; }
 @THETA@
 @CLOSED@
 @PROBS@

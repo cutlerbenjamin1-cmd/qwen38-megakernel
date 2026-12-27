@@ -217,7 +217,7 @@ __device__ __forceinline__ void kv_tile_expand(uint8_t * st, int bits, int np, i
 #include "../prefill_attn.cuh"
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o)); // (v may come in as a product)
     return v;
 }
 __device__ __forceinline__ float wmax(float v) {

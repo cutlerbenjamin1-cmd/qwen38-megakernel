@@ -156,7 +156,7 @@ __device__ __forceinline__ float dot4(const float4 & a, const float4 & b) {
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o)); // (v may come in as a product)
     return v;
 }
 __device__ __forceinline__ float wmax(float v) {
@@ -2141,9 +2141,9 @@ __device__ __forceinline__ void fwht256(float (&v)[8]) {
 #pragma unroll
         for (int k = 0; k < 8; k++)
             if (!(k & m)) {
-                const float a = v[k], b = v[k | m];
-                v[k] = a + b;
-                v[k | m] = a - b;
+                const float a = v[k], b = v[k | m]; // (products on some paths)
+                v[k] = __fadd_rn(a, b);
+                v[k | m] = __fsub_rn(a, b);
             }
     const int lane = threadIdx.x & 31;
 #pragma unroll
@@ -5179,7 +5179,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * lv, int * s_t
         if constexpr (LSE) {
             const float v0 = pen ? a[0][0] : __fmul_rn(a[0][0], m[0]), v1 = pen ? a[1][0] : __fmul_rn(a[1][0], m[0]);
             const float mx = fmaxf(lm_m, fmaxf(v0, v1));
-            lm_s = lm_s * __expf(lm_m - mx) + __expf(v0 - mx) + __expf(v1 - mx);
+            lm_s = lm_s * __expf(__fsub_rn(lm_m, mx)) + __expf(__fsub_rn(v0, mx)) + __expf(__fsub_rn(v1, mx));
             lm_m = mx;
         }
         if constexpr (FULL) {
@@ -5467,7 +5467,7 @@ __device__ __forceinline__ float urand(unsigned long long seed, unsigned long lo
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
     z ^= z >> 31;
-    return (float) (z >> 40) * (1.0f / 16777216.0f);
+    return __fmul_rn((float) (z >> 40), 1.0f / 16777216.0f);
 }
 // Keys: a row's acceptance / residual uniforms by its position, a draft's by its absolute position. The per-token rule
 // uses each once (a position is decided once), and a draft drawn again at a position (after a rejection before it) is
@@ -5485,7 +5485,7 @@ __device__ int cand_probs(const float2 * c, const Launch & P, float (&p)[TOPK_MA
     const float mx = c[0].x;
     if (!(fabsf(mx) < INFINITY)) return 0;
     float s = 0.f;
-    for (int j = 0; j < K; j++) s += (p[j] = expf(c[j].x - mx));
+    for (int j = 0; j < K; j++) s = __fadd_rn(s, p[j] = expf(c[j].x - mx));
     if (P.top_p < 1.0f) {
         float cum = 0.f;
         for (int j = 0; j < K; j++) {
@@ -5499,7 +5499,7 @@ __device__ int cand_probs(const float2 * c, const Launch & P, float (&p)[TOPK_MA
         K = k;
     }
     s = 0.f;
-    for (int j = 0; j < K; j++) s += (p[j] = expf((c[j].x - mx) / P.temp));
+    for (int j = 0; j < K; j++) s = __fadd_rn(s, p[j] = expf((c[j].x - mx) / P.temp));
     for (int j = 0; j < K; j++) p[j] /= s;
     return K;
 }
@@ -5509,7 +5509,7 @@ __device__ int cand_draw(const float2 * c, const float (&p)[TOPK_MAX], int K, in
     float s = 0.f;
     for (int j = 0; j < K; j++)
         if (__float_as_int(c[j].y) != excl) s += p[j];
-    float x = u * s;
+    float x = __fmul_rn(u, s);
     int last = __float_as_int(c[0].y);
     for (int j = 0; j < K; j++) {
         const int id = __float_as_int(c[j].y);
@@ -5640,7 +5640,7 @@ __device__ __noinline__ int draft_reuse_ol(int top_k, float temp, float top_p, f
     float s = 0.f;
     for (int i = 0; i < n; i++) s += mix[i].x;
     if (!(s > 0.f)) return -1;
-    float x = urand(seed ^ 0xD1B54A32D192ED03ull, pos) * s;
+    float x = __fmul_rn(urand(seed ^ 0xD1B54A32D192ED03ull, pos), s);
     int pick = -1;
     for (int i = 0; i < n; i++) {
         if (pick < 0) {
@@ -5692,7 +5692,7 @@ __device__ __forceinline__ void sample_targets(const Launch & P, int T, int tl, 
                 if (tg[i] == d) continue; // (p(d) = 1, rejected by rounding alone: accepted, the next row is verified)
                 return;
             }
-            float x = u * rs;
+            float x = __fmul_rn(u, rs);
             int pick = -1;
             for (int j = 0; j < K; j++) {
                 if (r[j] <= 0.f) continue;
@@ -5752,7 +5752,7 @@ __device__ __forceinline__ void sample_block(const Launch & P, int T, int tl, in
         bool end = w >= 1.f;
         if (!end) {
             float r = 0.f; // (q_i's words outside p_i's list add nothing: max(0, 0 - q))
-            for (int j = 0; j < K; j++) r += fmaxf(0.f, w * p[j] - dq_prob(q, __float_as_int(cd[j].y)));
+            for (int j = 0; j < K; j++) r += fmaxf(0.f, __fmaf_rn(w, p[j], -dq_prob(q, __float_as_int(cd[j].y))));
             end = urand(es, 2 * (n + i - 1)) * (r + 1.f - w) < r;
         }
         if (end) {
@@ -5774,13 +5774,13 @@ __device__ __forceinline__ void sample_block(const Launch & P, int T, int tl, in
     float rs = 0.f;
     const float2 * q = dq + tau * TOPK_MAX;
     if (tau < g)
-        for (int j = 0; j < K; j++) rs += fmaxf(0.f, wt * p[j] - dq_prob(q, __float_as_int(cd[j].y)));
+        for (int j = 0; j < K; j++) rs += fmaxf(0.f, __fmaf_rn(wt, p[j], -dq_prob(q, __float_as_int(cd[j].y))));
     const float u = urand(P.seed, 2 * (n + tau) + 1);
     if (rs > 0.f) {
-        float x = u * rs;
+        float x = __fmul_rn(u, rs);
         int pick = -1;
         for (int j = 0; j < K; j++) {
-            const float rj = fmaxf(0.f, wt * p[j] - dq_prob(q, __float_as_int(cd[j].y)));
+            const float rj = fmaxf(0.f, __fmaf_rn(wt, p[j], -dq_prob(q, __float_as_int(cd[j].y))));
             if (rj <= 0.f) continue;
             pick = __float_as_int(cd[j].y);
             x -= rj;
