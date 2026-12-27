@@ -425,7 +425,7 @@ def slot_ids(L, h, slot, k):
 def case_slot_ck(L):
     # MK_EXACT: a slot prompt fed in chunks whose last chunk would be <= 32 tokens past a grid point (it would save no
     # checkpoint, so a repeat of the prompt would reuse nothing): the chunk before it takes them, which changes no row
-    os.environ["MK_EXACT"] = "1"
+    os.environ.update({"MK_EXACT": "1", "MK_SLOT_SHARE": "0"})  # (each slot reads its prompt itself)
     h = new(L)
     if not check(bool(h), "engine", L):
         return False
@@ -2241,7 +2241,8 @@ def cancel_keeps(L, env, cap=1024):
     position, and the rest fed again, from the live state or from that checkpoint, gives the fresh prefill's state, bitwise,
     and its next 64 greedy ids (MK_PF_CAP cap: the stopped part spans several chunks). The same with an image that the
     boundary cuts, passed again with the rest. A slot's prefill (mk_slot_prefill -2, the --agents path; no images there)
-    likewise: fed on, its next 64 greedy ids are those of a slot fed whole."""
+    likewise: fed on, its state and its next 64 greedy ids are those of a slot fed whole. Where another slot has read the
+    whole prompt, the stopped slot goes on from that one's checkpoint, to the same state and ids."""
     os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_PF_CAP": str(cap), **env})
     L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
     L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
@@ -2338,21 +2339,42 @@ def cancel_keeps(L, env, cap=1024):
             ok &= check(first >= 0 and decode(first) == ids0, "and the next 64 greedy ids equal")
     L.mk_reset(h)
     ok &= check(L.mk_slots_open2(h, 2, 16384, 0) > 0, "slots_open 2 x 16384", L)
-    arr = (ctypes.c_int * N)(*toks)
+    L.mk_slot_digest.argtypes = [vp, ctypes.c_int, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+
+    def begin_(s, t):
+        return L.mk_slot_begin2(h, s, (ctypes.c_int * len(t))(*t), len(t), 0.0, 1.0, 20, 0.0, 1, 0, 0)
+
+    def stops():
+        L.mk_cancel(h, 1)
+        r = L.mk_slot_prefill(h, 0, 1 << 30)
+        L.mk_cancel(h, 0)
+        got = slot_seq(L, h, 0)
+        return check(r == -2, f"slot 0 with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L) & check(
+            got == toks[:cap], f"slot 0 keeps its first chunk ({len(got)} tokens, {cap} expected)")
+
+    def fed(s, what):
+        """the rest of slot s's prompt: whether it was read, the state behind it and the next 64 greedy ids"""
+        read = check(L.mk_slot_prefill(h, s, 1 << 30) == 0, f"slot {s}: {what}", L)
+        k = L.mk_slot_digest(h, s, None, 0)
+        assert k > 0, err(L)
+        d = (ctypes.c_ulonglong * k)()
+        L.mk_slot_digest(h, s, d, k)
+        return read, list(d), slot_ids(L, h, s, 64)
     for s in (0, 1):
-        ok &= check(L.mk_slot_begin2(h, s, arr, N, 0.0, 1.0, 20, 0.0, 1, 0, 0) == 0, f"slot {s}: begin the prompt", L)
-    ok &= check(L.mk_slot_prefill(h, 1, 1 << 30) == 0, "slot 1: fed whole", L)
-    L.mk_cancel(h, 1)
-    r = L.mk_slot_prefill(h, 0, 1 << 30)
-    L.mk_cancel(h, 0)
-    ok &= check(r == -2, f"slot 0 with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L)
-    got = slot_seq(L, h, 0)
-    ok &= check(got == toks[:cap], f"slot 0 keeps its first chunk ({len(got)} tokens, {cap} expected)")
-    r = L.mk_slot_begin2(h, 0, arr, N, 0.0, 1.0, 20, 0.0, 1, 0, 0)
-    ok &= check(r == cap, f"slot 0: the prompt again reuses it (reused {r})", L)
-    ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0, "slot 0: the rest fed on", L)
-    got = [slot_ids(L, h, s, 64) for s in (0, 1)]
-    ok &= check(got[0] is not None and got[0] == got[1], "slot 0 after the stop and slot 1 fed whole: the same 64 greedy ids", L)
+        ok &= check(begin_(s, toks) == 0, f"slot {s}: begin the prompt", L)
+    ok &= stops()
+    r = begin_(0, toks)
+    ok &= check(r == cap, f"slot 0: the prompt again reuses it, slot 1 has read nothing yet (reused {r})", L)
+    read, *own = fed(0, "the rest fed on")
+    read1, *whole = fed(1, "fed whole")
+    ok &= read & read1 & check(own[0] == whole[0], "slot 0 after the stop and slot 1 fed whole: the same state, bitwise")
+    ok &= check(own[1] is not None and own[1] == whole[1], "and the same 64 greedy ids", L)
+    ok &= check(begin_(0, toks[:2 * cap] + toks[:64]) == 0, f"slot 0: a prompt that leaves this one at {2 * cap}, from its first token", L)
+    ok &= stops()
+    r, end = begin_(0, toks), (N - 1) // 32 * 32
+    ok &= check(r == end, f"slot 0: the whole prompt starts at slot 1's checkpoint, not at its own {cap} tokens (reused {r}, {end} expected)", L)
+    read, *lent = fed(0, "the rest fed on")
+    ok &= read & check(lent == whole, "the state, bitwise, and the 64 greedy ids of the slot fed whole", L)
     L.mk_free(h)
     return ok
 
