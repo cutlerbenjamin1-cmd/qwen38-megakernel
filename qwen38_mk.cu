@@ -1541,6 +1541,11 @@ struct PairOut {
     }
 };
 
+// the unroll factors of the alpha / beta rows' K loops (Q8_0 rows; bf16 and fp32 rows), fixed because the compiler's own choice changes with
+// the way a sum is spelt (it counts __fmaf_rn as less code than a * b + c)
+template <int T> constexpr int AB_UQ = T == 1 ? 4 : T <= 4 ? 2 : 1;
+template <int T> constexpr int AB_UF = T <= 2 ? 4 : T <= 5 ? 2 : 1;
+
 // delta-net input projections: alpha/beta (fp32), qkv -> conv ring, z
 template <int T>
 __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, uint8_t * /*sm*/) {
@@ -1561,6 +1566,7 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
         if (W.abq) { // Q8_0 rows: the folded fp32 weights (q * d) * attn_norm, formed on the fly (same values)
             const int8_t * qr = W.abq + (size_t) row * D;
             const __half * dr = W.abd + (size_t) row * (D / 32);
+#pragma unroll(AB_UQ<T>)
             for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
                 const int qw = ldw1(qr + k);
                 const float d = __half2float(dr[k >> 5]);
@@ -1578,6 +1584,7 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
             }
         } else if (W.abh) { // bf16 rows: bf16 * attn_norm on the fly (the folded fp32 values)
             const uint16_t * hr = reinterpret_cast<const uint16_t *>(W.ab) + (size_t) row * D;
+#pragma unroll(AB_UF<T>)
             for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
                 const float4 w = ab_bf16_w(ldw2(hr + k), __ldg(reinterpret_cast<const float4 *>(W.attn_norm + k)));
 #pragma unroll
@@ -1588,6 +1595,7 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
             }
         } else {
             const float * wr = W.ab + (size_t) row * D;
+#pragma unroll(AB_UF<T>)
             for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
                 const float4 w = ldw4f(wr + k);
 #pragma unroll

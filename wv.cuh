@@ -1037,6 +1037,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
         if (W.abq) {
             const int8_t * qr = W.abq + (size_t) row * D;
             const __half * dr = W.abd + (size_t) row * (D / 32);
+#pragma unroll(AB_UQ<T>)
             for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
                 const int qw = ldw1(qr + k);
                 const float d = __half2float(dr[k >> 5]);
@@ -1054,6 +1055,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
             }
         } else if (W.abh) { // bf16 rows: bf16 * attn_norm on the fly (the folded fp32 values)
             const uint16_t * hr = reinterpret_cast<const uint16_t *>(W.ab) + (size_t) row * D;
+#pragma unroll(AB_UF<T>)
             for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
                 const float4 w = ab_bf16_w(ldw2(hr + k), __ldg(reinterpret_cast<const float4 *>(W.attn_norm + k)));
 #pragma unroll
@@ -1064,6 +1066,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
             }
         } else {
             const float * wr = W.ab + (size_t) row * D;
+#pragma unroll(AB_UF<T>)
             for (int k = ch * (D / AB_SPLIT) + lane * 4; k < (ch + 1) * (D / AB_SPLIT); k += 128) {
                 const float4 w = ldw4f(wr + k);
 #pragma unroll
