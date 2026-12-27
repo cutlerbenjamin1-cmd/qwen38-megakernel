@@ -36,7 +36,7 @@ CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit
          "slots_deep", "slots_sketch", "slots_stale", "slots_share_q8", "slots_share_D", "slots_share_F",
          "slots_edges_q8", "slots_edges_F", "slots_rows", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list", "block_rule",
-         "rows_q8", "rows_F", "last_window_q8", "last_window_F", "last_fault_q8", "last_fault_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
+         "rows_q8", "rows_F", "slots_bits_q8", "slots_bits_F", "last_window_q8", "last_window_F", "last_fault_q8", "last_fault_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -2849,6 +2849,45 @@ def row_digests(words):
     return maps, (0, live)
 
 
+def rows_differ(a, b, lo, hi):
+    """two row_digests at the positions lo .. hi - 1, the MTP layer's rows left out: {part: [rows that differ, rows compared, the first
+    that differs]}, the parts the cache and, with a window, its ring. Digest 0 in both is a row the part does not hold (the cache ends at
+    kv_main_rows with a ring on every side), so it is not compared"""
+    out = {}
+    for name, ma, mb, fa, fb in zip(("cache", "ring"), a[0], b[0], a[1], b[1]):
+        p0 = max(lo, fa, fb)
+        for k in ma:
+            if k[0] >= 16 or p0 >= hi:
+                continue
+            x, y = ma[k][p0 - fa:hi - fa], mb[k][p0 - fb:hi - fb]
+            assert len(x) == len(y) == hi - p0, f"rows up to {hi} expected"
+            o = out.setdefault(name, [0, 0, None])
+            o[1] += sum(p != 0 or q != 0 for p, q in zip(x, y))
+            if x != y:
+                o[0] += sum(p != q for p, q in zip(x, y))
+                o[2] = o[2] or (*k, p0 + next(i for i in range(len(x)) if x[i] != y[i]))
+    return out
+
+
+def same_rows(what, a, b, n, end, ring, other=None):
+    """checks that two row_digests are the same bits, part by part: a prompt's rows 0 .. n - 2 and its reply's n .. end - 1, which every part
+    must hold in full. other: the digest of the same tokens read as a prompt, the control, whose reply rows must differ in every part"""
+    ok, full = True, 16 * 2 * len({k[2] for k in a[0][0]}) * (end - n)
+    parts = {"cache", "ring"} if ring else {"cache"}
+    for whose, lo, hi in (("the prompt's", 0, n - 1), ("the reply's", n, end)):
+        got = rows_differ(a, b, lo, hi)
+        ok &= check(set(got) == parts, f"{what}: {whose} rows are in {' and '.join(sorted(got))}")
+        for part, (bad, rows, first) in got.items():
+            ok &= check(bad == 0 and (rows == full if lo == n else rows > 0),
+                        f"{what}: {whose} rows in the {part}, {bad:,} of {rows:,} differ"
+                        + (f", first (layer slot, K / V, head, position) {first}" if first else "")
+                        + (f", {full:,} rows expected" if lo == n and rows != full else ""))
+    for part, (bad, rows, _) in (rows_differ(a, other, n, end) if other else {}).items():
+        ok &= check(rows == full and bad > rows // 2,
+                    f"{what}: the control, the reply read as a prompt: {bad:,} of its {rows:,} rows in the {part} differ from the decoded ones")
+    return ok
+
+
 def decoded_rows(L, env):
     """The K / V rows that decode writes are the same bits at 0, 4 and 7 drafts: one greedy reply behind one prompt at each,
     then the digest of every row of the 16 attention layers, in the cache and in the window's ring (the MTP layer's rows
@@ -2859,7 +2898,7 @@ def decoded_rows(L, env):
             b"lighthouses were built.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
     new_tokens, got = 400, {}
     for d in (0, 4, 7):
-        h = L.mk_new2(MODEL.encode(), 8192, d, DV.encode(), 1, 0)
+        h = L.mk_new2(MODEL.encode(), 12288, d, DV.encode(), 1, 0)  # (the cache beside a window's ring: 9,600 positions, kv_main_rows)
         if not check(bool(h), f"engine at {d} drafts", L):
             return False
         o = own_sequence(L, h)
@@ -2877,28 +2916,9 @@ def decoded_rows(L, env):
     if env:
         ok &= check(got[0][1][1][1] < N, "the window's ring holds rows of the prompt and of the reply")
 
-    def differ(a, b, lo, hi):  # (rows of positions lo .. hi - 1 that differ, rows compared, the first that differs)
-        bad, rows, first = 0, 0, None
-        for part, (ma, mb) in enumerate(zip(a[0], b[0])):
-            fa, fb = a[1][part], b[1][part]
-            p0 = max(lo, fa, fb)
-            for k in ma:
-                if k[0] >= 16 or p0 >= hi:
-                    continue
-                x, y = ma[k][p0 - fa:hi - fa], mb[k][p0 - fb:hi - fb]
-                assert len(x) == len(y) == hi - p0, f"rows up to {hi} expected"
-                rows += len(x)
-                if x != y:
-                    bad += sum(p != q for p, q in zip(x, y))
-                    first = first or (("cache", "ring")[part], *k, p0 + next(i for i in range(len(x)) if x[i] != y[i]))
-        return bad, rows, first
     for d in (4, 7):
-        for what, lo, hi in (("the prompt's", 0, N - 1), ("the reply's", N, end)):
-            bad, rows, first = differ(got[0][1], got[d][1], lo, hi)
-            ok &= check(rows > 0 and bad == 0, f"{what} rows at {d} drafts and at none: {bad} of {rows:,} differ"
-                                               + (f", first (part, layer slot, K / V, head, position) {first}" if first else ""))
-    bad, rows, _ = differ(got[7][1], control, N, end)
-    return ok & check(bad > rows // 2, f"the control, the reply read as a prompt: {bad:,} of its {rows:,} rows differ from the decoded ones")
+        ok &= same_rows(f"{d} drafts against none", got[0][1], got[d][1], N, end, bool(env), control if d == 7 else None)
+    return ok
 
 
 def case_rows_q8(L):
@@ -3052,6 +3072,81 @@ def case_last_fault_q8(L):
 
 def case_last_fault_F(L):
     return last_fault(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def slot_bits(L, env):
+    """What decode writes for a slot does not depend on who shares its launches: one greedy reply of 400 tokens alone (the kernel of
+    one sequence), beside one other slot and beside three (the slots' kernel, another compiled module), whose replies start and stop
+    while it runs. Bit for bit: its ids, every K / V row of the 16 attention layers in the cache and in the window's ring and, at each
+    length that both runs come to in their last 60 tokens, the 48 DeltaNet states; behind about 1,000 tokens and behind about 14,000.
+    The control for the rows: the same tokens read as a prompt, which prefill multiplies in fp16"""
+    os.environ.update({"MK_EXACT": "1", **env})
+    L.mk_slot_digest.argtypes = [vp, ctypes.c_int, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    new_tokens, tail, last, ctx = 400, 60, 1 << 30, 20480 if env else 16384  # (beside a ring the cache of 20,480 holds 17,920: kv_main_rows)
+    chat = b"<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    texts = (b"Write a Python class for an LRU cache with unit tests.", b"Tell a long story about a lighthouse keeper.",
+             b"List the planets with ten facts about each.", reuse_text(30))
+
+    def start(slot, toks):
+        assert begin(L, h, slot, (ctypes.c_int * len(toks))(*toks), len(toks)), err(L)
+
+    def run(toks, slot, beside):
+        """slot's reply, with beside's (slot, prompt, from, to): that slot decodes from the reply's token `from` to its token `to`"""
+        start(slot, toks)
+        got, states, widths, waiting, on, words = [], {}, {}, list(beside), {}, None
+        while len(got) < new_tokens:
+            on = {s: to for s, to in on.items() if len(got) < to}
+            for b in [b for b in waiting if b[2] <= len(got)]:
+                waiting.remove(b)
+                start(b[0], o.tok(chat % texts[b[1]]))
+                on[b[0]] = b[3]
+            slots = [slot, *on] if len(got) // 50 % 2 else [*on, slot]  # (the first rows of a launch, then its last ones)
+            n, at = len(slots), slots.index(slot)
+            sa, out, cnt = (ctypes.c_int * n)(*slots), (ctypes.c_int * (16 * n))(), (ctypes.c_int * n)()
+            assert L.mk_slots_step(h, sa, n, out, 16, cnt) == 0 and all(cnt[i] > 0 for i in range(n)), err(L)
+            got += out[16 * at:16 * at + cnt[at]]
+            widths[n] = widths.get(n, 0) + 1
+            if len(got) >= new_tokens - tail:
+                words = (ctypes.c_ulonglong * L.mk_slot_digest(h, slot, None, 0))()
+                assert L.mk_slot_digest(h, slot, words, len(words)) == len(words), err(L)
+                at_state = len(words) - words[7] - 96  # (48 states, 48 conv rings, words[7] h rows end the digest)
+                states[words[1]] = words[at_state:at_state + 48]
+        return got[:new_tokens], row_digests(list(words)), states, widths
+    ok = True
+    for functions in (40, 475):  # (an engine for each: no slot has held anything)
+        h = new(L, 1024)
+        if not check(bool(h) and L.mk_slots_open2(h, 4, ctx, 0) > 0, f"engine, slots_open 4 x {ctx}", L):
+            return False
+        o = own_sequence(L, h)
+        toks = o.tok(chat % (reuse_text(functions) + b"\n\nSkip those functions. Write a Python class for a bounded queue, then an essay of at "
+                                                     b"least 1,000 words on how lighthouses were built."))
+        N, end = len(toks), len(toks) + new_tokens - 8  # (a cycle may end up to 7 tokens before the last one's)
+        ids_, alone, states, _ = run(toks, 0, [])
+        start(2, toks + ids_)
+        words = (ctypes.c_ulonglong * L.mk_slot_digest(h, 2, None, 0))()
+        assert L.mk_slot_digest(h, 2, words, len(words)) == len(words), err(L)
+        control = row_digests(list(words))
+        for what, slot, beside, most in (("beside one", 1, [(2, 0, 0, 150), (2, 1, 200, last)], 2),
+                                         ("beside three", 3, [(0, 1, 0, 330), (1, 0, 40, 180), (2, 2, 90, last), (1, 3, 240, last)], 4)):
+            what = f"{N:,} tokens, {what}"
+            ids_n, rows_n, states_n, widths = run(toks, slot, beside)
+            ok &= check(widths.get(most, 0) > 20, f"{what}: launches by slots {dict(sorted(widths.items()))}")
+            ok &= check(ids_n == ids_, f"{what}: the {new_tokens} greedy ids alone")
+            ok &= same_rows(what, alone, rows_n, N, end, bool(env), control)
+            both = sorted(states.keys() & states_n.keys())
+            bad = [(n, l) for n in both for l in range(48) if states[n][l] != states_n[n][l]]
+            ok &= check(bool(both) and not bad, f"{what}: the 48 DeltaNet states at {len(both)} common lengths, {len(bad)} of {48 * len(both)} differ"
+                                          + (f", first (length, layer) {bad[0]}" if bad else ""))
+        L.mk_free(h)
+    return ok
+
+
+def case_slots_bits_q8(L):
+    return slot_bits(L, {})
+
+
+def case_slots_bits_F(L):
+    return slot_bits(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
 def declare(L):

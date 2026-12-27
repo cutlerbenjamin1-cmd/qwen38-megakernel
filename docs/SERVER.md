@@ -529,8 +529,8 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   computes every chunk but the prompt's last with the batched prefill kernels and ends it on their 32-token scan grid,
   so its rows do not depend on where the prompt is cut; a last chunk of 32 tokens or fewer joins the one before, so
   the prompt keeps its checkpoint). How many drafts a cycle verified does not change the rows it writes
-  (`scripts/capi_checks.py` compares those of a 400-token reply at 0, 4 and 7 drafts, on q8_0 and on preset F, for one
-  conversation by itself, not for slots side by side).
+  (`scripts/capi_checks.py` compares those of a 400-token reply at 0, 4 and 7 drafts, and a slot's alone, beside one
+  and beside three others, on q8_0 and on preset F).
   Sampled replies (temperature above 0 with a `seed`) are reproducible alone, and beside other
   requests keep their distribution but not their tokens: speculative sampling's tokens depend on the draft schedule,
   and a slot's drafts depend on how many slots share the cycle (an engine limitation). Tested with Q4_K_M across
