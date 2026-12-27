@@ -65,6 +65,9 @@ template <int T> __device__ __forceinline__ void attn_combine(int, int, int, int
 #define MK_K6X 1
 #undef MK_FORMAL_SYNC
 #define MK_FORMAL_SYNC 1
+__device__ __forceinline__ float wsum(float v); // (the cut has them)
+__device__ __forceinline__ float wmax(float v);
+#include "kvrow.cuh"
 #include "kvattn_old.inc"
 template <int T, bool Q8> __device__ __noinline__ void kvb_core_t(const LayerW & W, int slot, int n, int b0) { attn_core_t<T, Q8>(W, slot, n, b0); }
 #undef MK_W48X
@@ -76,6 +79,9 @@ template <int T, bool Q8> __device__ __noinline__ void kvb_core_t(const LayerW &
 namespace knew {
 __device__ __forceinline__ void attn_idle_pf(const Mat &, int, int) {}
 template <int T> __device__ __forceinline__ void attn_combine(int, int, int, int = 0) {} // (idle blocks' dry pass: writes nothing)
+__device__ __forceinline__ float wsum(float v); // (the cut has them)
+__device__ __forceinline__ float wmax(float v);
+#include "kvrow.cuh"
 #include "kvattn_new.inc"
 template <int T, bool Q8> __device__ __noinline__ void kvb_core_t(const LayerW & W, int slot, int n, int b0) { attn_core_t<T, Q8>(W, slot, n, b0); }
 } // namespace knew
