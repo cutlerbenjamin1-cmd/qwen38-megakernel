@@ -379,6 +379,10 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.ggu
   byte for byte, and the constants it reads (tables, literals, switch targets); `ptxas.log` lists registers and spills of the entry functions only, so it cannot show a difference
   inside a callee. Release packages include `scripts/exactness.py`, so a downloaded package can be checked the same
   way, also against the previous release.
+- **Rounding, after a change of a kernel or of the CUDA toolkit:** `python3 scripts/ptx_rounding.py` in the tree of a default
+  build (CPU only, about 10 s; a `RELEASE=1` or `DEV` build holds no PTX to read) lists every float add that ptxas may
+  or may not fuse with the product it takes. A row's bits would then depend on the function that computes it, and with
+  that on the number of drafts and slots. It must list none; `fma2`, `fms2` and `__fmul_rn` / `__fadd_rn` spell a sum out.
 
 ## Files
 
