@@ -13,8 +13,10 @@ to Windows commit, so a request for 30 GB spills 20-28 GB and fails only when Wi
   slots_oom / ctor_oom      the out-of-memory comes from the device's current memory pool, capped (cuMemPoolCreate maxSize)
                             far below the free VRAM: the engine's own cudaMallocAsync fails part way, on any driver.
   slots_devoom / ctor_devoom  a device out-of-memory: the VRAM is filled to a known margin (a cuMemAlloc sized from
-                            cuMemGetInfo); the pool is capped at the margin + 1 GiB, so with the sysmem fallback on at most
-                            1 GiB goes past the VRAM, and then the case SKIPs ("sysmem fallback active").
+                            cuMemGetInfo); the pool is capped at the margin + 1 GiB, so at most 1 GiB goes past what the device
+                            called free, and then the case SKIPs. It came from system memory (the sysmem fallback) or from
+                            VRAM that cuMemGetInfo did not count as free: on native Windows several hundred MiB more can be
+                            allocated than it says, with the fallback off too. The case cannot tell the two apart.
 On WSL2 every device allocation is charged to Windows commit (also inside the VRAM): the devoom cases start only with
 CAPI_COMMIT_MIN_GB (default 45) of Windows commit free. CAPI_DEVOOM=0 skips them."""
 import ctypes
@@ -718,7 +720,7 @@ def case_slots_reserve_F(L):
 
 def ctor_rollback(L, D, v0, h1, what, devoom=False, fill=None):
     """engine 2 under the current limit fails part way; everything it allocated goes back; engine 1's free gives everything
-    back; engine 3 starts. None (devoom) when engine 2's allocations went past the free VRAM (the sysmem fallback)."""
+    back; engine 3 starts. ("fallback", pool) (devoom) when engine 2's allocations went past the free VRAM (FALLBACK)."""
     v1 = D.free()
     h2 = new(L)
     st = D.stats()
@@ -778,9 +780,11 @@ def case_ctor_oom(L):
     return ctor_rollback(L, D, v0, h1, f"the pool's {CAP_CTOR // MiB} MiB cap")
 
 
-FALLBACK = ("sysmem fallback active: an OOM cannot be forced ({}: the allocations went on past the VRAM into system memory, "
-            "the Windows driver's CUDA sysmem fallback). To run this case: NVIDIA Control Panel > Manage 3D settings > CUDA - "
-            "Sysmem Fallback Policy = Prefer No Sysmem Fallback (WSL2 follows the Windows driver), or a native Linux driver")
+FALLBACK = ("an OOM cannot be forced here: {}. What went past the free VRAM is system memory (the Windows driver's CUDA sysmem "
+            "fallback) or VRAM that cuMemGetInfo did not count as free (Windows can take it back from the desktop and other programs); "
+            "this case cannot tell which. To run it: close the other programs that use the GPU, and on native Windows set NVIDIA Control "
+            "Panel > Manage 3D settings > CUDA - Sysmem Fallback Policy = Prefer No Sysmem Fallback (on the one PC measured, programs in "
+            "WSL2 keep the fallback with that setting), or use a native Linux driver")
 
 
 def devoom_off():
@@ -791,8 +795,8 @@ def devoom_off():
 
 
 def case_slots_devoom(L):
-    # as slots_oom, with a device out-of-memory: the VRAM filled to MARGIN free; the pool capped at MARGIN + OVER, so with
-    # the sysmem fallback on at most OVER goes past the VRAM (the open then succeeds or stops at the cap: SKIP)
+    # as slots_oom, with a device out-of-memory: the VRAM filled to MARGIN free; the pool capped at MARGIN + OVER, so at
+    # most OVER goes past the free VRAM where the driver finds more (the open then succeeds or stops at the cap: SKIP)
     if devoom_off():
         return None
     D = Drv()
@@ -829,7 +833,7 @@ def case_slots_devoom(L):
 
 def case_ctor_devoom(L):
     # as ctor_oom, with a device out-of-memory: the VRAM filled to MARGIN free beside engine 1, engine 2's pool capped at
-    # MARGIN + OVER (with the sysmem fallback on, engine 2 stops at the cap after at most OVER past the VRAM: SKIP)
+    # MARGIN + OVER (where the driver finds more, engine 2 stops at the cap after at most OVER past the free VRAM: SKIP)
     if devoom_off():
         return None
     D = Drv()
