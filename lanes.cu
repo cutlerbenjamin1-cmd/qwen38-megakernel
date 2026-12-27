@@ -1088,6 +1088,11 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
             else if (at == 0 || !rewind_to(at)) reset();
         }
         reused = (int) I.seq.size();
+        // MK_EXACT: a prefill saves nothing where it starts, and a lent checkpoint goes with its owner's next prompt
+        if (I.exact && reused > 0 && reused == ((int) toks.size() - 1) / 32 * 32 && I.ck_find(reused) < 0) {
+            const int si = I.ck_assign({reused}, reused, reused)[0];
+            if (si >= 0) I.ck_save_end(si, true);
+        }
         L.prompt = toks;
         I.share_plan(slot, reused, share_len, sh.most);
         L.pend.assign(toks.begin() + reused, toks.end());

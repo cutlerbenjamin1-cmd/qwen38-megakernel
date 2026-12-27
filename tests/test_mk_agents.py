@@ -234,7 +234,7 @@ class _CkSlotEngine(_SlotEngine):
             self.done[slot] = self.plen[slot]
             p = self.plen[slot] - 1
             p = p // 32 * 32 if self.exact else p
-            if p > self.start[slot]:  # (none where the prompt goes on from)
+            if p > self.start[slot] or self.exact and p and p not in self.cks[slot]:
                 self.cks[slot] = (self.cks[slot] + [p])[-2:]
         return left
 
@@ -940,8 +940,8 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual(turn(_prompt(*x2)), (other, 0))
 
     def test_the_slot_choice_knows_which_prompts_save_a_checkpoint(self) -> None:
-        """a prompt abandoned at a grid point, then sent with up to 32 more tokens: the engine saves no checkpoint at the
-        position it goes on from, and the slot choice counts on none"""
+        """a prompt abandoned at a grid point, then sent with up to 32 more tokens: the engine saves the checkpoint at the
+        position it goes on from, and the slot choice counts on it"""
         with unittest.mock.patch.dict("os.environ", {"MK_PF_SOLO": "320"}):
             eng = _CkSlotEngine(delay=0.0, prefill_delay=0.02)
             srv = _slot_server(self.mk, eng, n=1)
@@ -955,7 +955,7 @@ class AgentsTests(unittest.TestCase):
         self.idle(srv)
         kept = sched.held[0]
         self.assertTrue(0 < kept < len(prompt) and kept % 320 == 0, kept)
-        for n, cks in ((kept + 20, []), (kept + 100, [(kept + 99) // 32 * 32])):
+        for n, cks in ((kept + 20, [kept]), (kept + 100, [kept, (kept + 99) // 32 * 32])):
             job = sched.submit(prompt[:n], sp, 4)
             job.prompt(lambda: False)
             while job.step():
@@ -1390,6 +1390,28 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual(run(both, 9995.0), (slot, 11968))
         self.assertEqual(run(both[:7500] + [9000] * 100, 10000.0), (1 - slot, 6592))
         self.assertEqual(run(both + [9001] * 100, 10001.0), (slot, 11968))
+
+    def test_a_prompt_sent_twice_can_come_back_to_either_slot(self) -> None:
+        """the second copy starts at the first one's checkpoint, its own last grid point, and keeps one there: with the first slot on
+        another prompt it is not read again, and the slot choice knows"""
+        eng, sp, prompt = _ShareSlotEngine(ctx=8192, delay=0.0), (0.0, 1.0, 32, 0.0, 1), list(range(1000, 2000))
+        srv = _slot_server(self.mk, eng, n=2, ctx=8192)
+        sched = srv.sched
+        jobs = []
+        for want in (0, 992):
+            jobs.append(sched.submit(prompt, sp, 4))
+            self.assertEqual(jobs[-1].prompt(lambda: False)[1], want)
+        self.assertNotEqual(jobs[0].slot, jobs[1].slot)
+        self.assertEqual((sched.cks, eng.cks), ([[992], [992]], {0: [992], 1: [992]}))
+        for job in jobs:
+            job.close()
+        self.idle(srv)
+        for toks, want in ((list(range(5000, 6000)), 0), (prompt, 992)):
+            job = sched.submit(toks, sp, 4)
+            self.assertEqual(job.prompt(lambda: False)[1], want)
+            job.close()
+            self.idle(srv)
+        self.assertEqual(sched.cks, [eng.cks[s] for s in range(2)])
 
     def test_no_prompt_waits_for_a_beginning_that_is_not_kept(self) -> None:
         """MK_SLOT_SHARE=0, an engine without mk_slot_match, reuse that is not exact: every prompt is read on its own"""

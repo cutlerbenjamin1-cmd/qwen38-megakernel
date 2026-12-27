@@ -1250,6 +1250,20 @@ def shared_beginning(L, env):
     ok &= check(start(0, system + turn[1], 0) == S, f"after the own sequence read it: slot 0 at {S}")
     cks = o.cks()
     ok &= check(cks == [S], f"the own sequence keeps its checkpoint ({cks})")
+    # a prompt that starts at its own last grid point saves none in its prefill: the slot has one there all the same
+    p = system + turn[1] + turn[2]
+    A, E = ((len(t) - 1) // 32 * 32 for t in (system + turn[1], p))
+    ok &= check(start(0, p) == A < E, f"slot 0, its prompt and {len(turn[2])} tokens more: at its own checkpoint, {A}")
+    ok &= check(start(1, p) == E, f"slot 1, the same prompt: at the checkpoint slot 0 saved near its end, {E}")
+    ok &= check(start(0, old + turn[0]) >= 0, "slot 0 takes another conversation")
+    ok &= check(start(1, p) == E, f"slot 1, the prompt again: at {E}, from its own checkpoint")
+    half = o.tok(b"<|im_start|>user\nA prompt left half read.\n" + reuse_text(60)[:4000])
+    a = arr(half)
+    assert L.mk_slot_begin2(h, 2, a, len(a), 0.0, 1.0, 20, 0.0, 1, 0, 0) >= 0 and L.mk_slot_prefill(h, 2, 512) > 0, err(L)
+    assert L.mk_slot_prefill(h, 2, 0) == 0, err(L)
+    at = len(slot_seq(L, h, 2))
+    ok &= check(at >= 512 and at % 32 == 0 and [start(2, half[:at + 20]) for _ in range(2)] == [at, at],
+                f"slot 2, a prompt that was given up at {at}, its first {at + 20} tokens twice: both times from there")
     ok &= verify()
     L.mk_free(h)
     return ok

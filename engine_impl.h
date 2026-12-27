@@ -275,8 +275,8 @@ struct MKEngine::Impl {
     // - the MK_KV_WIN ring / main split is taken per query tile (PBufs::wsrow), as decode takes it per row,
     // - checkpoints sit on the absolute 32-token scan grid (ck_exact is snapped like the others; callers restore only
     //   checkpoints of a prefill that started on the grid, which every restore and a prefill from 0 do) and are only
-    //   saved inside the batched prefill or where a cancelled one stopped (no end-of-prompt save: the prompt's last row
-    //   runs through the megakernel),
+    //   saved inside the batched prefill, where a cancelled one stopped or where a slot's prompt starts at its last grid
+    //   point (no end-of-prompt save: the prompt's last row runs through the megakernel),
     // - with MK_KV_WIN, a checkpoint also keeps the q8 window rings as of its position (a restore then needs no
     //   lossy refill from the low-bit main buffer); pinned host, ~NKV * kvrc * 272 B per ring side and slot.
     // The caller (mk_server --exact-reuse) never appends to decoded rows: it restores the last checkpoint at or

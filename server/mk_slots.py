@@ -473,7 +473,7 @@ class SlotScheduler:
         del self.filling[slot]
         p = len(job.toks) - 1
         p = p // 32 * 32 if self.exact else p  # (MK_EXACT: checkpoints are on the 32-token scan grid)
-        if p > job.reused:  # (else the engine saves none: it is one the prompt resumed at, or where an abandoned one ended)
+        if p > job.reused or self.exact and p and p not in self.cks[slot]:  # (else the prompt resumed at it)
             self.cks[slot] = (self.cks[slot] + [p])[-self.n_cks:]
         job.max_new = min(job.max_new, self.ctx - len(job.toks) - ContextOverflow.RESERVE)
         if job.max_new <= 0:

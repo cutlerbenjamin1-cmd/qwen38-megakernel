@@ -119,9 +119,27 @@ struct MKEngine {
         int live = -1; // (every slot's state is in its Lane here)
         size_t slot_chunk(int k, int budget) const;
         int slot_resume(int k, const std::vector<int> & toks) const;
-        struct SharePick { int pos = 0, most = 0; }; // (nothing to share here: tests/test_slot_share.py)
-        SharePick share_pick(int, const std::vector<int> &) const { return {}; }
-        void share_take(const SharePick &, const std::vector<int> &) {}
+        struct SharePick { int pos = 0, most = 0; } lent; // (which one: tests/test_slot_share.py)
+        SharePick share_pick(int, const std::vector<int> &) const { return lent; }
+        void share_take(const SharePick & p, const std::vector<int> & toks) { seq.assign(toks.begin(), toks.begin() + p.pos), hctl.dn_c = p.pos; }
+        int save_fail = 0; // (the start's own checkpoint: 1 no memory for its place, 2 its copies fail, 3 the slot has no place)
+        int ck_find(int pos) const {
+            for (size_t i = 0; i < ck.size(); i++)
+                if (ck[i].pos == pos) return (int) i;
+            return -1;
+        }
+        std::vector<int> ck_assign(const std::vector<int> & want, int keep, int E) {
+            if (save_fail == 1) throw std::bad_alloc();
+            if (want.size() != 1 || want[0] != keep || keep != E || hctl.dn_c != keep) abort();
+            if (save_fail == 3) return {-1};
+            ck.push_back({});
+            return {(int) ck.size() - 1};
+        }
+        void ck_save_end(int si, bool rings) {
+            if (!rings) abort();
+            if (save_fail == 2) throw MKCudaError("the save");
+            ck.at(si).pos = hctl.dn_c;
+        }
         void share_plan(int, int, int, int) {}
         struct ShareLend {
             std::vector<int> at;
@@ -262,6 +280,21 @@ EXPORT int mkt_last_err() { return last_err; }
 EXPORT int mkt_begin(int slot, int n, float temp, int top_k) {
     I.seq = slot < (int) I.lanes.size() ? I.lanes[slot].seq : std::vector<int>();
     return run([&] { E.slot_begin(slot, std::vector<int>(n, 5), temp, 1.f, top_k, 0.f, 0, 0, false); });
+}
+// slot 0, whose sequence is the first `have` tokens of its prompt so far (as a cancelled prefill leaves it), begins one of n tokens; a
+// checkpoint lent at `lent` (0: none), the slot's own at `own` (0: none): its end; *at: the slot's newest checkpoint, *left: tokens queued
+EXPORT int mkt_start(int have, int n, int lent, int own, int exact, int fail, int * at, int * left) {
+    mkt_open(1);
+    auto & l = I.lanes[0];
+    l.seq.assign(have, 5), l.prompt.assign(92, 5), l.hctl.n = l.hctl.dn_c = have;
+    I.seq = l.seq, I.hctl = l.hctl;
+    if (own) l.ck.push_back({own}), I.ck.push_back({own});
+    I.lent.pos = lent, I.exact = exact, I.save_fail = fail;
+    const int r = run([&] { E.slot_begin(0, std::vector<int>(n, 5), 0.f, 1.f, 0, 0.f, 0, 0, false); });
+    *at = -1;
+    for (const auto & c : I.ck) *at = std::max(*at, c.pos);
+    *left = (int) l.pend.size();
+    return r;
 }
 // slot_prefill with the cancel flag set before it: its end, or -1 when the flag is still set
 EXPORT int mkt_fill(int slot, int budget) {
@@ -434,6 +467,27 @@ class StepErrors(unittest.TestCase):
         self.L.mkt_open(2)
         self.assertEqual(self.L.mkt_begin(1, 92, 0.5, 4), 0)  # (the longest prompt that fits)
         self.assertEqual(self.lane(1), {"dead": 0, "first": -1, "pend": 92, "seq": 11, "n": 10, "temp": 50})
+
+    def start(self, have, n, lent=0, own=0, exact=1, fail=0):
+        at, left = ctypes.c_int(), ctypes.c_int()
+        r = self.L.mkt_start(have, n, lent, own, exact, fail, ctypes.byref(at), ctypes.byref(left))
+        return r, at.value, left.value
+
+    def test_a_prompt_that_starts_at_its_last_grid_point_has_a_checkpoint_there(self):
+        """its prefill saves none where it starts, and a lent one goes with its owner's next prompt"""
+        self.assertEqual(self.start(0, 70, lent=64), (0, 64, 6))
+        self.assertEqual(self.start(0, 65, lent=64), (0, 64, 1))
+        self.assertEqual(self.start(64, 70), (0, 64, 6))  # (where a cancelled prefill stopped)
+        self.assertEqual(self.start(64, 70, own=64), (0, 64, 6))
+        self.assertEqual(self.start(0, 70, lent=32), (0, -1, 38))  # (the prefill passes 64 and saves it)
+        self.assertEqual(self.start(64, 64), (0, -1, 64))  # (the last token is always fed, and the state is past the 32nd)
+        self.assertEqual(self.start(0, 20), (0, -1, 20))
+        self.assertEqual(self.start(64, 70, exact=0), (0, -1, 6))
+
+    def test_a_start_whose_checkpoint_fails(self):
+        self.assertEqual(self.start(0, 70, lent=64, fail=3), (0, -1, 6))  # (MK_SLOT_CK's memory ran out: none)
+        self.assertEqual((self.start(0, 70, lent=64, fail=2)[0], self.lane(0)["dead"]), (CUDA, 1))
+        self.assertEqual((self.start(0, 70, lent=64, fail=1)[0], self.lane(0)["dead"]), (BAD_ALLOC, 0))
 
     # ---- slot_prefill ----
     def test_a_cancel_ends_with_a_slot_prefill_that_feeds_nothing(self):
