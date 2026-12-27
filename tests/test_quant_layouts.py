@@ -122,8 +122,8 @@ FINGERPRINTS = {
     "WV<T_Q3K>": "1b0a9d57543428fa", "WV<T_IQ3S>": "6896a2d749a68a3c", "wv_dev_launch": "11201e418ba2d512",
     "wv_fm_dev": "5d0c30d3824e8531", "wv_tm_dev": "d74a54a1c752fb3c", "wv_q6f_dev": "13abfa3a69c7c51c",
     "q32_store": "96b64cc96331199f", "q32_store_n": "2c8358e1b00364bb", "dn_q32_store": "6ac32fe556cc1561",
-    "q16_store": "3801e1fc985564b7", "accR": "496915114e32bde8", "accR<SXH>": "589e722257d6b0a7", "accR0": "3af71c2a678eab43",
-    "fill_xs16": "ac0926c0dc30f0ce", "dequant_q4k": "204db46346d858ec", "dequant_q6k_e": "97098e2feb71258e",
+    "q16_store": "3801e1fc985564b7", "accR": "7b32197772f45d2c", "accR<SXH>": "848f18daee34c6ed", "accR0": "3af71c2a678eab43",
+    "fill_xs16": "ac0926c0dc30f0ce", "dequant_q4k": "57a52d8b3eed329b", "dequant_q6k_e": "97098e2feb71258e",
     "dequant_q80_e": "26a0541e4cbccaa2", "dn_sidx": "1b885f451734f146",
 }
 

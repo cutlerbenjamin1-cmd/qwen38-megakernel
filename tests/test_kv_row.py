@@ -64,6 +64,7 @@ static __half __float2half_rn(float f) {
     return {(uint16_t) (s | ((e + 14) << 10) | ((int) std::ldexp(r, 11 - e) & 1023))};
 }
 static float __fmaf_rn(float a, float b, float c) { return std::fmaf(a, b, c); }
+static float __fmul_rn(float a, float b) { return a * b; }
 static float fmaxf_(float a, float b) { return std::fmax(a, b); }
 static unsigned __byte_perm(unsigned a, unsigned b, unsigned s) {
     const uint64_t v = (uint64_t) b << 32 | a;

@@ -138,7 +138,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                 if (lane < 8) {
 #pragma unroll
                     for (int k = 0; k < 8; k++)
-                        v[k] = lane < 4 ? v[k] * rc[k].x - o[k] * rc[k].y : o[k] * rc[k].y + v[k] * rc[k].x;
+                        v[k] = lane < 4 ? fms2(v[k], rc[k].x, o[k], rc[k].y) : fma2(o[k], rc[k].y, v[k], rc[k].x);
                 }
                 fwht256(v);
                 float am = 0.f;

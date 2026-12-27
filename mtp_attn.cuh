@@ -151,7 +151,7 @@ __device__ __noinline__ void mtp_attn(const LayerW & W, int pos, int R, int np, 
             for (int k = 0; k < 8; k++) o[k] = __shfl_xor_sync(0xffffffffu, v[k], 4);
             if (lane < 8) {
 #pragma unroll
-                for (int k = 0; k < 8; k++) v[k] = lane < 4 ? v[k] * rc[k].x - o[k] * rc[k].y : o[k] * rc[k].y + v[k] * rc[k].x;
+                for (int k = 0; k < 8; k++) v[k] = lane < 4 ? fms2(v[k], rc[k].x, o[k], rc[k].y) : fma2(o[k], rc[k].y, v[k], rc[k].x);
             }
             if (cB.kvr[MA_SLOT]) fwht256(v); // K of this slot is stored rotated (MK_KV "r")
             __half2 hq2[4];

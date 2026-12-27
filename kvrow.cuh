@@ -115,7 +115,7 @@ __device__ __forceinline__ void kvr_store(int w, int8_t * q, __half * meta, int8
         x |= (n & 15u) << (k < 4 ? 8 * k : 8 * (k - 4) + 4);
         p |= (n >> 4) << (8 * (k & 3) + j0 + (k < 4 ? 0 : hb));
     }
-    vv = wsum(vv), vq = wsum(vq * r) * S * sg;
+    vv = wsum(vv), vq = wsum(__fmul_rn(vq, r)) * S * sg;
     if (vq > 0.f) S *= vv * kvr_inv(vq);
     S = fmaxf(S, KVR_SMIN) * sg;
     *reinterpret_cast<unsigned *>(q + lane * 4) = x;

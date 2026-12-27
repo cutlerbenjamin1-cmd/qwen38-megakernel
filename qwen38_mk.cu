@@ -146,6 +146,11 @@ __device__ __forceinline__ float4 ab_bf16_w(int2 h, float4 fn) {
     return w;
 }
 
+// a * b + c * d and a * b - c * d with their rounding spelt out: a compiler may fuse either product, and each instance (row
+// count, module) is compiled by itself, while a row's bits must not depend on which of them computes it
+__device__ __forceinline__ float fma2(float a, float b, float c, float d) { return __fmaf_rn(a, b, __fmul_rn(c, d)); }
+__device__ __forceinline__ float fms2(float a, float b, float c, float d) { return __fmaf_rn(a, b, -__fmul_rn(c, d)); }
+
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -629,7 +634,7 @@ __device__ __forceinline__ void accR(const SX & s, int u, const int (&A)[R][4], 
             sb = __dp4a(B[k][1], vb.y, sb);
             sb = __dp4a(B[k][2], vb.z, sb);
             sb = __dp4a(B[k][3], vb.w, sb);
-            acc[k][t] += fA[k] * (dx.x * (float) sa) + fB[k] * (dx.y * (float) sb) - gA[k] * sqA - gB[k] * sqB;
+            acc[k][t] += __fmaf_rn(-gB[k], sqB, __fmaf_rn(-gA[k], sqA, fma2(fA[k], dx.x * (float) sa, fB[k], dx.y * (float) sb)));
         }
     }
 }
@@ -659,7 +664,7 @@ __device__ __forceinline__ void accR(const SXH & s, int u, const int (&A)[R][4],
             sb = __dp4a(B[k][1], vb.y, sb);
             sb = __dp4a(B[k][2], vb.z, sb);
             sb = __dp4a(B[k][3], vb.w, sb);
-            acc[k][t] += fA[k] * (dx.x * (float) sa) + fB[k] * (dx.y * (float) sb) - gA[k] * sqA - gB[k] * sqB;
+            acc[k][t] += __fmaf_rn(-gB[k], sqB, __fmaf_rn(-gA[k], sqA, fma2(fA[k], dx.x * (float) sa, fB[k], dx.y * (float) sb)));
         }
     }
 }
@@ -1146,7 +1151,7 @@ __device__ __forceinline__ float dequant_q4k(const uint8_t * row, int e) {
     }
     const uint8_t qb = blk[16 + 32 * (sb >> 1) + l];
     const int qv = (sb & 1) ? (qb >> 4) : (qb & 0xF);
-    return d * (float) s * (float) qv - dmin * (float) m;
+    return fms2(d * (float) s, (float) qv, dmin, (float) m);
 }
 
 constexpr int EMBD_RB = D / 256 * 144; // bytes of one Q4_K token_embd row
@@ -2724,7 +2729,7 @@ __device__ __forceinline__ void rope8(float (&v)[8], int lane, int pos) {
 #pragma unroll
         for (int k = 0; k < 8; k++) {
             const float2 cs = __ldg(tab + k);
-            v[k] = first ? v[k] * cs.x - o[k] * cs.y : o[k] * cs.y + v[k] * cs.x;
+            v[k] = first ? fms2(v[k], cs.x, o[k], cs.y) : fma2(o[k], cs.y, v[k], cs.x);
         }
     }
 }
@@ -2965,7 +2970,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
                 if (lane < 8) {
 #pragma unroll
                     for (int k = 0; k < 8; k++)
-                        v[k] = lane < 4 ? v[k] * rc[k2][k].x - o[k] * rc[k2][k].y : o[k] * rc[k2][k].y + v[k] * rc[k2][k].x;
+                        v[k] = lane < 4 ? fms2(v[k], rc[k2][k].x, o[k], rc[k2][k].y) : fma2(o[k], rc[k2][k].y, v[k], rc[k2][k].x);
                 }
                 if (Q8 && cB.kvr[slot]) fwht256(v); // K of this slot is stored rotated (MK_KV "4r")
                 if constexpr (I8) {
@@ -3096,7 +3101,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
                     p1 = expf(s1 - mnew);
                     al = expf(mold - mnew);
                 }
-                const float ps = wsum(p0 + p1);
+                const float ps = wsum(__fadd_rn(p0, p1));
                 sP[r * LDP + lane] = __float2half_rn(p0);
                 if (TP > 32) sP[r * LDP + (lane + 32) % TP] = __float2half_rn(p1);
                 __syncwarp(); // the warp's sM[r] reads before lane 0 rewrites it (shfl.sync orders no memory)
@@ -3551,7 +3556,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 if (lane < 8) {
 #pragma unroll
                     for (int k = 0; k < 8; k++)
-                        v[k] = lane < 4 ? v[k] * rc[k2][k].x - o[k] * rc[k2][k].y : o[k] * rc[k2][k].y + v[k] * rc[k2][k].x;
+                        v[k] = lane < 4 ? fms2(v[k], rc[k2][k].x, o[k], rc[k2][k].y) : fma2(o[k], rc[k2][k].y, v[k], rc[k2][k].x);
                 }
                 if (cB.kvr[slot]) fwht256(v); // K of this slot is stored rotated (MK_KV "r")
                 if constexpr (I8) {
@@ -4067,7 +4072,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                 if (lane < 8) {
 #pragma unroll
                     for (int k = 0; k < 8; k++)
-                        v[k] = lane < 4 ? v[k] * rc[k].x - o[k] * rc[k].y : o[k] * rc[k].y + v[k] * rc[k].x;
+                        v[k] = lane < 4 ? fms2(v[k], rc[k].x, o[k], rc[k].y) : fma2(o[k], rc[k].y, v[k], rc[k].x);
                 }
                 if (cB.kvr[slot]) fwht256(v); // K of this slot is stored rotated (MK_KV "r")
                 if constexpr (I8) {
