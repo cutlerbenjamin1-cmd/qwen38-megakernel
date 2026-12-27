@@ -13,8 +13,9 @@
 //   t              S(t) = Q K(t)^T
 //   t + 1          softmax of tile t: P as u8
 //   t + 2          O = O alpha + P V(t), V's operand words made from its codes on the way
-// Warps 0 - 3 and 12 - 15 are two groups (one warp of each per scheduler) that take turns: one multiplies S(t) while the other issues
-// the copies, runs softmax(t - 1), whose scores it computed itself, and converts K(t + 1). Warps 4 - 11 run P V, 32 dims each.
+// Warps 0 - 3 and 12 - 15 are two groups (one warp of each per scheduler) that take turns: one issues V's codes and multiplies S(t) while
+// the other issues K's codes and both sides' 16 B per row, runs softmax(t - 1), whose scores it computed itself, and converts K(t + 1).
+// Warps 4 - 11 run P V, 32 dims each.
 constexpr int KVR_LDQ = HD + 16;   // int8 q row: 256 values, then {scale, -MAGIC scale, first accumulator value}
 // P row: 32 high bytes, {alpha, tile maximum / 255}, with FINE 32 low bytes: 8 rows of an ldmatrix hit distinct banks
 __host__ __device__ constexpr int kvr_ldp(bool fine) { return (fine ? 2 : 1) * ATP + 16; }
@@ -219,36 +220,43 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
             if (r0 >= cB.kvrc) r0 -= cB.kvrc;
             return (unsigned) g * cB.kvrc + r0;
         };
-        // the copies of interval jt, by the group whose turn it is (all TP rows of a tile: those past the context weigh nothing). Two
-        // commit groups: V(jt + NSV - 3) into the stage of V(jt - 3), then K(jt + NSK) into K(jt)'s with V's 16 B per row
-        auto issue = [&](int jt) {
-            const int tv = jt + NSV - 3, tk = jt + NSK;
+        // the copies of interval jt (all TP rows of a tile: those past the context weigh nothing): V(jt + NSV - 3) into the stage of V(jt - 3),
+        // K(jt + NSK) into K(jt)'s with V's 16 B per row. An interval is as long as its busiest warp's work, so V's codes go to the group that
+        // multiplies, and the 16 B per row to warps 2 and 3 of the group that converts: past 32 query rows its warps 0 and 1 have two softmax
+        // groups. Each call commits one group, an empty one too: land() counts them
+        auto issue_v = [&](int jt) {
+            const int tv = jt + NSV - 3;
             if (tv >= 0 && tv < ntl) {
                 const bool rg = tv >= jtr_v;
                 kvr_cp_codes(wi, lane, rg ? cB.kvrp[1][slot] : cB.kvp[1][slot], rg ? rrow(tv) : rowb + tpos(tv), rg ? HD : 32 * vbm, vring + (tv % NSV) * AQ_STG);
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
+        };
+        auto issue_k = [&](int jt) {
+            const int tk = jt + NSK;
             if (tk < ntl) {
                 const bool rg = tk >= jtr_k, rv = tk >= jtr_v;
                 const unsigned rk = rg ? rrow(tk) : rowb + tpos(tk);
                 kvr_cp_codes(wi, lane, rg ? cB.kvrp[0][slot] : cB.kvp[0][slot], rk, rg ? HD : 32 * kbm, kring + (tk % NSK) * AQ_STG);
-                if (wi == 0) kvr_cp_meta(lane, rg ? cB.kvrs[0][slot] : cB.kvs[0][slot], rk, kring + (tk % NSK) * AQ_STG + HD, KVQ_ROW);
-                if (wi == 1) kvr_cp_meta(lane, rv ? cB.kvrs[1][slot] : cB.kvs[1][slot], rv ? rrow(tk) : rowb + tpos(tk), vmr + (tk % KVR_NVM) * TP * 16, 16);
+                if (wi == 2) kvr_cp_meta(lane, rg ? cB.kvrs[0][slot] : cB.kvs[0][slot], rk, kring + (tk % NSK) * AQ_STG + HD, KVQ_ROW);
+                if (wi == 3) kvr_cp_meta(lane, rv ? cB.kvrs[1][slot] : cB.kvs[1][slot], rv ? rrow(tk) : rowb + tpos(tk), vmr + (tk % KVR_NVM) * TP * 16, 16);
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
         };
         const int sg = warp < 4 ? 0 : warp >= 12 ? 1 : -1; // group sg converts in the intervals with (jt & 1) != sg
-        // what lands by the end of interval jt: K(jt + 2) (issued in jt + 2 - NSK, by the group that converts) and V(jt - 1) (in jt - 4 +
-        // NSV + ... : with 4 V stages by the same group, with 3 by the other one, whose last group of copies is K's)
+        // by the end of interval jt K(jt + 2) and V(jt - 1) have landed. A group's commits alternate, K's when it converts and V's when it
+        // multiplies: K(jt + 2) is two commits back in the group that converts; V(jt - 1) is one back in the same group with 3 V stages, two
+        // back in the group that multiplies with 4
         auto land = [&](bool conv) {
-            if (conv) asm volatile("cp.async.wait_group 2;" ::: "memory");
-            else if (NSV == 3) asm volatile("cp.async.wait_group 1;" ::: "memory");
+            if (NSV == 4) asm volatile("cp.async.wait_group 2;" ::: "memory");
+            else if (conv) asm volatile("cp.async.wait_group 1;" ::: "memory");
         };
         static_assert(NSK == 4 && (NSV == 3 || NSV == 4), "land()");
         if (sg >= 0) {
 #pragma unroll
             for (int jt = -NSK; jt < -1; jt++)
-                if (sg != (jt & 1)) issue(jt);
+                if (sg != (jt & 1)) issue_k(jt);
+                else issue_v(jt);
             land(sg != 0); // (interval -2)
         }
         __syncthreads();
@@ -259,7 +267,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
         for (int jt = -1; jt < ntl + 2; jt++) {
             const bool conv = sg >= 0 && sg != (jt & 1);
             if (conv) {
-                issue(jt);
+                issue_k(jt);
                 // ---- softmax of tile jt - 1. Lane l4 of a row's quad holds positions 8 k + 2 l4 + {0, 1} (k 0 .. 3), columns 8 l4 ..
                 if (jt >= 1 && jt <= ntl) {
                     const int jp = jt - 1, b = jp & 1, tb = tpos(jp), l4 = tig;
@@ -340,6 +348,7 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                     if (g8 == 0) *reinterpret_cast<float2 *>(sI + (t % 3) * TP + 8 * tig + 2 * wi) = make_float2(iv[0], iv[1]);
                 }
             } else if (sg >= 0) {
+                issue_v(jt);
                 // ---- S(jt) = Q K(jt)^T from the words this group made in the interval before
                 if (jt >= 0 && jt < ntl) {
                     const unsigned qaddr = (unsigned) __cvta_generic_to_shared(sQ + (lane & 15) * KVR_LDQ + (lane >> 4) * 16);
