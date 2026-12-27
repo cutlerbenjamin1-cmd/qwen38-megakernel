@@ -2,6 +2,16 @@
 #pragma once
 // ---- mk_shared.cuh: enum T_F32 .. ----
 enum { T_F32 = 0, T_Q8_0 = 8, T_Q3K = 11, T_Q4K = 12, T_Q5K = 13, T_Q6K = 14, T_IQ4NL = 20, T_IQ3S = 21, T_IQ4X = 23 };
+// The weight types an MK_DEV build has kernels for, those of Qwen3.8-27B-UD-Q4_K_XL v3.1 as loaded: a matrix in the wv
+// layout (fd: ffn_down), one outside it (gu: ffn_gate / ffn_up), one of the MTP block, output.weight, token_embd.
+enum { DEV_WV, DEV_FD, DEV_DP_GU, DEV_DP, DEV_MTP, DEV_HEAD, DEV_EMBD };
+constexpr bool mk_dev_types(int role, int t) {
+    return role == DEV_WV      ? t == T_Q4K || t == T_Q5K || t == T_Q6K || t == T_Q8_0 || t == T_IQ4NL || t == T_IQ4X
+           : role == DEV_FD    ? t == T_Q4K || t == T_Q5K || t == T_Q6K || t == T_IQ4NL || t == T_IQ4X
+           : role == DEV_DP_GU ? t == T_Q3K
+           : role == DEV_HEAD  ? t == T_Q6K
+                               : role != DEV_DP && t == T_Q4K;
+}
 
 // ---- mk_shared.cuh: struct Mat ----
 struct Mat {
@@ -47,7 +57,7 @@ __device__ __forceinline__ int ldw1(const void * p) {
     return r;
 }
 __device__ __forceinline__ void pf_l2(const void * p) { asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(p)); }
-// normal-priority L2 prefetch of a streamed weight line (lm_head<16>; wv.cuh's pf_l2n is the same for the _ck phases)
+// normal-priority L2 prefetch of a streamed weight line (sk_pf; wv.cuh's pf_l2n is the same for the _ck phases)
 __device__ __forceinline__ void pf_l2s(const void * p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 // prefetch `bytes` starting at p (128-byte lines) with the threads of the calling block
 __device__ __forceinline__ void pf_block(const void * p, int bytes) {
@@ -57,10 +67,28 @@ __device__ __forceinline__ float4 ldw4f(const float * p) {
     int4 r = ldw4(p);
     return make_float4(__int_as_float(r.x), __int_as_float(r.y), __int_as_float(r.z), __int_as_float(r.w));
 }
+// alpha / beta weights of bf16 rows (LayerW::abh): four values h (ldw2 of 4 consecutive bf16) times attn_norm fn, one
+// rounded product each: the loader's folded fp32 rows bit for bit (a bf16 widens to fp32 exactly)
+__device__ __forceinline__ float4 ab_bf16_w(int2 h, float4 fn) {
+    float4 w;
+    w.x = __fmul_rn(__uint_as_float((unsigned) h.x << 16), fn.x);
+    w.y = __fmul_rn(__uint_as_float((unsigned) h.x & 0xffff0000u), fn.y);
+    w.z = __fmul_rn(__uint_as_float((unsigned) h.y << 16), fn.z);
+    w.w = __fmul_rn(__uint_as_float((unsigned) h.y & 0xffff0000u), fn.w);
+    return w;
+}
+
+// a * b + c * d and a * b - c * d with their rounding spelt out: a compiler may fuse either product, and each instance (row
+// count, module) is compiled by itself, while a row's bits must not depend on which of them computes it
+__device__ __forceinline__ float fma2(float a, float b, float c, float d) { return __fmaf_rn(a, b, __fmul_rn(c, d)); }
+__device__ __forceinline__ float fms2(float a, float b, float c, float d) { return __fmaf_rn(a, b, -__fmul_rn(c, d)); }
+__device__ __forceinline__ float dot4(const float4 & a, const float4 & b) {
+    return __fmaf_rn(a.w, b.w, __fmaf_rn(a.z, b.z, fma2(a.x, b.x, a.y, b.y)));
+}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o)); // (v may come in as a product)
     return v;
 }
 
@@ -116,7 +144,7 @@ __device__ __forceinline__ void accR(const SX & s, int u, const int (&A)[R][4], 
             sb = __dp4a(B[k][1], vb.y, sb);
             sb = __dp4a(B[k][2], vb.z, sb);
             sb = __dp4a(B[k][3], vb.w, sb);
-            acc[k][t] += fA[k] * (dx.x * (float) sa) + fB[k] * (dx.y * (float) sb) - gA[k] * sqA - gB[k] * sqB;
+            acc[k][t] += __fmaf_rn(-gB[k], sqB, __fmaf_rn(-gA[k], sqA, fma2(fA[k], dx.x * (float) sa, fB[k], dx.y * (float) sb)));
         }
     }
 }
@@ -214,7 +242,7 @@ template <int T, int IT, int R, int XP = 0, class S = SX>
 __device__ __forceinline__ void rows_q6k(const uint8_t * const (&rp)[R], const __half * const (&dp)[R], const S & s,
                                          float (&acc)[R][T]) {
     const int lane = threadIdx.x & 31;
-    // (T > 8, lm_head<16>: one unit per iteration, the registers of 16 rows' sums)
+    // (T > 8: one unit per iteration, the registers of 16 rows' sums)
 #pragma unroll(IT > 8 ? (T >= 5 ? 1 : 4) : (T > 8 ? 1 : IT))
     for (int i = 0; i < IT; i++) {
         const int u = lane + 32 * i, b = u >> 3, p = (u >> 1) & 3, hh = u & 1;
@@ -258,7 +286,7 @@ template <int T, int IT, int R, int XP = 0, class S = SX>
 __device__ __forceinline__ void rows_q80(const uint8_t * const (&rp)[R], const __half * const (&dp)[R], const S & s,
                                          float (&acc)[R][T]) {
     const int lane = threadIdx.x & 31;
-    // (T > 8, lm_head<16>: one unit per iteration, the registers of 16 rows' sums)
+    // (T > 8: one unit per iteration, the registers of 16 rows' sums)
 #pragma unroll(IT > 8 ? (T >= 5 ? 1 : 4) : (T > 8 ? 1 : IT))
     for (int i = 0; i < IT; i++) {
         const int u = lane + 32 * i;
@@ -309,7 +337,7 @@ __device__ __forceinline__ void accR0(const SX & s, int u, const int (&A)[R][4],
             sb = __dp4a(B[k][1], vb.y, sb);
             sb = __dp4a(B[k][2], vb.z, sb);
             sb = __dp4a(B[k][3], vb.w, sb);
-            acc[k][t] += fA[k] * (dx.x * (float) sa) + fB[k] * (dx.y * (float) sb);
+            acc[k][t] += fma2(fA[k], dx.x * (float) sa, fB[k], dx.y * (float) sb);
         }
     }
 }
