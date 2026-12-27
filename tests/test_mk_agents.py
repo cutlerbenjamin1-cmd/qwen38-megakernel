@@ -1453,12 +1453,12 @@ class AgentsTests(unittest.TestCase):
     def test_a_prompt_sent_twice_can_come_back_to_either_slot(self) -> None:
         """the second copy starts at the first one's checkpoint, its own last grid point, and keeps one there: with the first slot on
         another prompt it is not read again, and the slot choice knows"""
-        eng, sp, prompt = _ShareSlotEngine(ctx=8192, delay=0.0), (0.0, 1.0, 32, 0.0, 1), list(range(1000, 2000))
+        eng, sp, prompt = _ShareSlotEngine(ctx=8192, delay=0.02), (0.0, 1.0, 32, 0.0, 1), list(range(1000, 2000))
         srv = _slot_server(self.mk, eng, n=2, ctx=8192)
         sched = srv.sched
         jobs = []
-        for want in (0, 992):
-            jobs.append(sched.submit(prompt, sp, 4))
+        for want in (0, 992):  # (slow and long replies: the first one still holds its slot when the second copy comes)
+            jobs.append(sched.submit(prompt, sp, 4000))
             self.assertEqual(jobs[-1].prompt(lambda: False)[1], want)
         self.assertNotEqual(jobs[0].slot, jobs[1].slot)
         self.assertEqual((sched.cks, eng.cks), ([[992], [992]], {0: [992], 1: [992]}))
