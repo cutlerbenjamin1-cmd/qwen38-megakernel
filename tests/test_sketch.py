@@ -261,6 +261,7 @@ EXPORT int mkt_rounds(unsigned seed, int n, int shape, int kn, int top_k, float 
         int m = 0;
         for (int i = 0; i < n && m < TOPK_MAX; i++)
             if (known[i]) c[m].x = v[m] = all[i], c[m++].y = (float) i;
+        if (!m) return 100;
         const int m0 = m;
         for (; m < TOPK_MAX; m++) c[m].x = v[m] = -INFINITY, c[m].y = -1.f;
         if (greedy || (v[SKM_FEED - 1] >= th && skm_closed(v, e, th, K, top_p, min_p))) break;
@@ -323,6 +324,7 @@ class Sketch(unittest.TestCase):
             cuh = (ROOT / "sketch.cuh").read_text(encoding="utf-8")
             tu = tu.replace("@SL@", re.search(r"SKM_SL = ([0-9.e-]+)f;", cuh).group(1)).replace("@SCR@", re.search(r"SKM_SCR = ([0-9.e-]+)f;", cuh).group(1))
             for one, slots in (("vl[SKM_FEED - 1] - SKM_SCR) : v - ms[SKMS_D + t];", "vl[SKM_FEED - 1] - SKM_SCR);"),
+                               ("[SKMS_OK + t] = n > SKM_CAP || !(v > -INFINITY) ? 2 : !smp", "[SKBS_OK + t] = n > SKM_CAP || !(v > -INFINITY) ? 2 : K == 0"),
                                ("(vl[SKM_FEED - 1] >= th && skm_closed(vl, ", "(vl[SKM_FEED - 1] >= h && skm_closed(vl, "),
                                ("d = vl[SKM_FEED - 1] >= ms[SKMS_TH + t] ? SKM_SCR : ms[SKMS_D + t];", "d = skb_vl(t)[SKM_FEED - 1] >= t0 ? SKM_SCR : ms[SKBS_D + t];"),
                                ("P.min_p), ms[SKMS_TH + t] - d);", "ms[SKBS_Q + t]), t0 - d);"), ("    sv = fminf(sv, th);\n", "skm_below(bv, bk, t0, b.x, "),
