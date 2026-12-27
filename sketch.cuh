@@ -1229,7 +1229,8 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
         __syncwarp();
         if (lane == 0) {
             const float th = ms[SKMS_TH + t]; // (INFINITY: settled in an earlier round)
-            mi[SKMS_OK + t] = n > SKM_CAP ? 2 : !smp || th == INFINITY || (vl[SKM_FEED - 1] >= th && skm_closed(vl, vl + 32, th, skm_K(P), P.top_p, P.min_p));
+            // (no value at all: a full pass, as in skb_round, not a reply without a word)
+            mi[SKMS_OK + t] = n > SKM_CAP || !(v > -INFINITY) ? 2 : !smp || th == INFINITY || (vl[SKM_FEED - 1] >= th && skm_closed(vl, vl + 32, th, skm_K(P), P.top_p, P.min_p));
         }
     }
     __syncthreads();
