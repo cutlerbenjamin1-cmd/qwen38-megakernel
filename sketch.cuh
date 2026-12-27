@@ -3,8 +3,8 @@
 // instead of 4,200; the rows that can matter are then scored with lm_head's own arithmetic. Included by qwen38_mk.cu after
 // lm_head, inside its namespace.
 //
-// The estimate of <w, h>: <c, h> + sum_j coef_j <u_j, h> + sum_b g_b <signs_b, h_b R_b>, h = the int8 activations as lm_head
-// reads them (before the row's norm scale).
+// The estimate of <w, h>: <c, h> + sum_j coef_j <u_j, h> + sum_b g_b <signs_b, h_b R_b>, h = the activations as the exact kernels
+// read them (before the row's norm scale): both int8 digits for the main head, the first for the draft heads.
 //
 // Most of this code runs once per launch or draft step from a cold instruction cache: loops, not unrolled copies, outside the tile
 // loops.
@@ -64,14 +64,13 @@ __device__ __forceinline__ void sk_planes(int v, int b, int w, uint8_t * pl, flo
     if (lane == 8) *x = __int_as_float(s);
 }
 
-// Rows t0 .. t0 + T - 1 of q turned for the main head's sketch, into cB.skact rows 0 .. T - 1 (a grid barrier before the readers). One
-// item = 32 of a 256-block's 256 values; two items per block at a time, 8 warps each, 4 values (and at most one of the block's
-// products with c and the directions) per warp. The step of the 8-bit values is SK_CLIP standard deviations of a turned value / 127;
-// the sum of what lies beyond it is kept (SKA_CL). They are rounded at random, up with the probability of their fraction, by
-// numbers of the row's position pos(t) (the bound needs errors of mean zero). skip: the first `skip` blocks take no items.
-// D0: their first row in cB.skact.
+// Final rows t0 .. t0 + T - 1 turned for the main head's sketch, into cB.skact rows D0 .. (a grid barrier before the readers), and their second
+// digit into cB.p2 (as last_digits). One item = 32 of a 256-block's 256 values; two items per block at a time, 8 warps each, 4 values (and at most
+// one of the block's products with c and the directions) per warp. The step of the 8-bit values is SK_CLIP standard deviations of a turned value /
+// 127; the sum of what lies beyond it is kept (SKA_CL). They are rounded at random, up with the probability of their fraction, by numbers of the
+// row's position pos(t) (the bound needs errors of mean zero). skip: the first `skip` blocks take no items.
 template <int T, int D0 = 0, class Pos>
-__device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, Pos pos) {
+__device__ __noinline__ void sk_rotate(int t0, int skip, Pos pos) {
     static_assert(2 * T <= NW, "sk_rotate: a warp per item and row packs the planes");
     constexpr int NI = SK_NB * 8, NO = 5;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, half = warp >> 3, j = warp & 7;
@@ -79,10 +78,26 @@ __device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, Pos pos
     if (bi < 0) return;
     int * const si = reinterpret_cast<int *>(smem);                      // [2][T][32] the 8-bit values
     float * const sc = reinterpret_cast<float *>(smem + 2 * T * 32 * 4); // [2][T][32] what clipping cut off
+    float * const sh = reinterpret_cast<float *>(smem + 4 * T * 32 * 4); // [2][T][256] the items' 256-blocks, both digits, unit order
     for (int i0 = bi; i0 < NI; i0 += 2 * ng) {
         const int it = i0 + half * ng;
         if (it < NI) {
-            const int b = it >> 3, w = it & 7, e = 8 * w + j, u = 8 * b + ((lane & 15) >> 1), part = lane >> 4;
+            const int k = threadIdx.x & 255;
+            const Pos256 ps = pos256(it >> 3, k);
+            int qp[T];
+            float d[T];
+#pragma unroll
+            for (int t = 0; t < T; t++) qp[t] = digits_at(t0 + t, ps, &d[t]);
+            sk_wait(SKW_ROT, blockIdx.x % 16 == 5);
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                sh[(half * T + t) * 256 + k] = d[t] * (1.f / D2) * (float) (D2 * (int) (short) qp[t] + (qp[t] >> 16));
+                if ((it & 7) == 0) __stcg(reinterpret_cast<signed char *>(p2_at(t0 + t, ps)), (signed char) (qp[t] >> 16));
+            }
+        }
+        __syncthreads();
+        if (it < NI) {
+            const int b = it >> 3, w = it & 7, e = 8 * w + j;
             const __half * R = cW.sk_rot + (size_t) (b * SK_ROT + 32 * w + 4 * j) * 256 + 8 * lane;
             uint4 v[NO];
 #pragma unroll
@@ -90,15 +105,6 @@ __device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, Pos pos
                 v[o] = o < 4 ? *reinterpret_cast<const uint4 *>(R + o * 256)
                      : e <= SK_J ? *reinterpret_cast<const uint4 *>(cW.sk_rot + (size_t) (b * SK_ROT + 256 + e) * 256 + 8 * lane)
                                  : make_uint4(0u, 0u, 0u, 0u);
-            uint2 hv[T];
-            float hd[T];
-#pragma unroll
-            for (int t = 0; t < T; t++) { // (every row's load before the first is waited for)
-                const size_t gu = (size_t) (t0 + t) * q.U + u;
-                hv[t] = __ldcg(reinterpret_cast<const uint2 *>((part ? q.xb : q.xa) + gu * 16 + 8 * (lane & 1)));
-                const unsigned dx = __ldcg(&q.meta[gu].x);
-                hd[t] = __half2float(__ushort_as_half((unsigned short) (dx >> (16 * part))));
-            }
             float r[NO][8];
 #pragma unroll
             for (int o = 0; o < NO; o++) {
@@ -112,20 +118,12 @@ __device__ __noinline__ void sk_rotate(const QBuf & q, int t0, int skip, Pos pos
             }
 #pragma unroll 1
             for (int t = 0; t < T; t++) {
-                uint2 hx = make_uint2(0u, 0u);
-                float d = 0.f;
+                const float4 * const hs = reinterpret_cast<const float4 *>(sh + (half * T + t) * 256 + 8 * lane);
+                const float4 h0 = hs[0], h1 = hs[1];
+                const float h[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+                float ss = 0.f, y[NO];
 #pragma unroll
-                for (int k = 0; k < T; k++) // (a select: the arrays stay in registers)
-                    if (k == t) {
-                        hx = hv[k];
-                        d = hd[k];
-                    }
-                float h[8], ss = 0.f, y[NO];
-#pragma unroll
-                for (int k = 0; k < 8; k++) {
-                    h[k] = d * (float) (int8_t) ((k < 4 ? hx.x : hx.y) >> (8 * (k & 3)));
-                    ss += h[k] * h[k];
-                }
+                for (int k = 0; k < 8; k++) ss += h[k] * h[k];
 #pragma unroll
                 for (int o = 0; o < NO; o++) {
                     y[o] = 0.f;
@@ -316,6 +314,17 @@ __device__ __forceinline__ void skm_merge(float & v, int & k, float bv, int bk) 
     }
 #pragma unroll 1
     for (int d = 16; d >= 1; d >>= 1) skm_step(v, k, d, (lane & d) == 0);
+}
+
+// a further round's view of a hidden row: its known logits (v, k), complete down to th and sorted, then what the first round's screened values (sv, sk)
+// say about the words below. One warp, lane i: the i-th best
+__device__ __forceinline__ void skm_below(float & v, int & k, float th, float sv, int sk) {
+    sv = fminf(sv, th);
+#pragma unroll 1
+    for (int o = 0; o < 32; o++)
+        if (__shfl_sync(0xffffffffu, k, o) == sk) sv = -INFINITY; // (known)
+    skm_sort(sv, sk);
+    skm_merge(v, k, sv, sk);
 }
 
 // ---- the draft head ----
@@ -646,11 +655,13 @@ __device__ __forceinline__ void sk_tile(const uint8_t * p, const uint8_t * at, f
 
 // Over tl rows of cB.qn (their turned copies in cB.skact), in place of lm_head's pass over every row:
 //   sk_head_open: every block bounds its rows' logits from above (docs/SKETCH.md: estimate + margin, wrong for a needed row with a
-//     chance below 1e-12) and scores its best rows per hidden row (SkM::BB) exactly. The block that finishes last derives from those,
-//     per hidden row, a threshold: the logits at or above it settle the result.
-//   sk_head_round, behind a grid barrier: every block scores exactly each of its rows whose bound reaches a threshold (lm_head's own
-//     arithmetic, so the values have lm_head's bits) and hands over the values that do. The last block merges them. If the kept
-//     count of a sampled row is not settled by what is known, it publishes a lower threshold and all blocks run another round.
+//     chance below 1e-12) and screens its best rows per hidden row (SkM::BB): their logits on the first int8 digit. The block that
+//     finishes last derives from those, per hidden row, a threshold: the logits at or above it settle the result.
+//   sk_head_round, behind a grid barrier: every block screens each of its rows whose bound reaches a threshold. The second digit moves a
+//     logit by at most SKMS_D (Cauchy-Schwarz), so only a screened value within that of the threshold can be one that counts: its logit
+//     is taken in both digits (sk_exact: lm_head's own arithmetic, lm_head's bits) and handed over if it reaches the threshold. The last
+//     block merges them. If the kept count of a sampled row is not settled by what is known, it publishes a lower threshold and all
+//     blocks run another round. Every value in a list is one of sk_exact's; a screened one only sets a threshold.
 // Ties keep lm_head's order through a key: sampled, the place in which lm_head's merge meets a row; greedy, the token id.
 constexpr int SKM_ROUNDS = 4; // further rounds before the full pass
 constexpr int SKM_CAP = 512, SKM_PB = 3; // values handed over per hidden row; a block's best ones published ahead of the threshold
@@ -661,9 +672,11 @@ struct SkHdr {                       // cB.skm
 };
 // the known best (value, key); [RMAX][SKM_CAP] handed over; the full pass's candidates of a checked launch (sk_check)
 constexpr int SKM_LB = (sizeof(SkHdr) + 127) / 128 * 128, SKM_AP = SKM_LB + RMAX * TOPK_MAX * 8, SKM_CK = SKM_AP + RMAX * SKM_CAP * 8;
-static_assert(SKM_CK + RMAX * TOPK_MAX * 8 <= SKM_STAT, "cB.skm");
+constexpr int SKM_SB = SKM_CK + RMAX * TOPK_MAX * 8; // the best (screened value, key; slots: id) known when a row's first threshold was made
+static_assert(SKM_SB + RMAX * TOPK_MAX * 8 <= SKM_STAT, "cB.skm");
 __device__ __forceinline__ SkHdr * skm_hdr() { return reinterpret_cast<SkHdr *>(cB.skm); }
 __device__ __forceinline__ float2 * skm_lb(int t) { return reinterpret_cast<float2 *>(cB.skm + SKM_LB) + t * TOPK_MAX; }
+__device__ __forceinline__ float2 * skm_sb(int t) { return reinterpret_cast<float2 *>(cB.skm + SKM_SB) + t * TOPK_MAX; }
 __device__ __forceinline__ float2 * skm_ap(int t) { return reinterpret_cast<float2 *>(cB.skm + SKM_AP) + t * SKM_CAP; }
 
 // Shared memory: at 0 the turned rows, later the activations (T <= 5: behind them, loaded ahead); the bounds, a byte each, [tiles][16]
@@ -680,7 +693,7 @@ template <int T> struct SkM {
     static_assert(NR <= 2 * NW && LS + 2 * T * 32 * 8 + T * 64 * 4 <= SM_MISC, "the main head's lists, below misc() (s_tok)");
     static_assert(UB + T * SK_NB * SKA_N * 4 + SK_NB * SK_J * SK_J * 4 <= MS, "the scalars' room");
 };
-enum { SKMS_M = 0, SKMS_H = 8, SKMS_C = 16, SKMS_TH = 24, SKMS_PV = 32, SKMS_TQ = 40, SKMS_ROW = 48, SKMS_OK = 80, SKMS_CTR = 88, SKMS_W2 = 128 }; // (floats / ints)
+enum { SKMS_M = 0, SKMS_H = 8, SKMS_C = 16, SKMS_TH = 24, SKMS_PV = 32, SKMS_TQ = 40, SKMS_ROW = 48, SKMS_OK = 80, SKMS_CTR = 88, SKMS_D = 96, SKMS_W2 = 128 }; // (floats / ints)
 static_assert(SKMS_W2 + MAXT * NW <= 256 && MAXT <= 8, "the main head's scalars");
 template <int T>
 __device__ __forceinline__ SX skm_sx() {
@@ -709,7 +722,64 @@ __device__ __forceinline__ int skm_id(int key, bool smp) {
     const int nw = nwarps(), ns = (VOCAB / 2 + nw - 1) / nw, h = key >> 1, bw = h / ns, seq = h - bw * ns, b = bw / NW, w = bw - b * NW;
     return 2 * (seq * nw + w * (int) gridDim.x + b) + (key & 1);
 }
-// the exact true logits (less the penalty) of rows id[0], id[1] for the T rows
+// the first digit where the block has it in shared memory (S: SX or SXH), the second from cB.p2: rows2's source for one word and one final row
+__device__ __forceinline__ unsigned sx_step(const SX & s, int t, int u) { return s.xm[t * U_D + u].x; }
+__device__ __forceinline__ unsigned sx_step(const SXH & s, int t, int u) { return s.xd[t * (U_D / 2) + (u >> 1)]; }
+template <class S> struct SX1 {
+    S s;
+    __device__ __forceinline__ int4 qa(int t, int u) const { return s.xa[t * U_D + u]; }
+    __device__ __forceinline__ int4 qb(int t, int u) const { return s.xb[t * U_D + u]; }
+    __device__ __forceinline__ int4 p2a(int t, int u) const { return __ldcg(reinterpret_cast<const int4 *>(cB.p2) + (size_t) t * U_D + u); }
+    __device__ __forceinline__ int4 p2b(int t, int u) const { return __ldcg(reinterpret_cast<const int4 *>(cB.p2) + (size_t) (RMAX + t) * U_D + u); }
+    __device__ __forceinline__ unsigned d(int t, int u) const { return sx_step(s, t, u); }
+};
+// word id's logit for final row t in both digits, before the norm scale, on every lane
+template <class S>
+__device__ __noinline__ float sk_exact(int id, int t, S x) {
+#if MK_SK_DELAY // (a control without its barrier may come with any number; counted, since no other run may)
+    if ((unsigned) id >= (unsigned) VOCAB) {
+        id = 0;
+        if ((threadIdx.x & 31) == 0) atomicAdd(reinterpret_cast<unsigned *>(cB.skm + SKM_STAT) + SKMT_WILD, 1u);
+    }
+#endif
+    const Mat head = cW.head;
+    const uint8_t * rp[1] = {head.w + (size_t) id * head.rb};
+    const __half * dp[1] = {head.d + (size_t) id * head.nd};
+    const SX1<S> s{x};
+    float a[1][1];
+    zero_acc<1, 1>(a);
+    if (!MK_DEV && head.type == T_Q8_0) rows2<1, 1, T_Q8_0>(rp, dp, s, t, a);
+    else rows2<1, 1, T_Q6K>(rp, dp, s, t, a);
+    wsum_acc<1, 1>(a);
+    return a[0][0];
+}
+// how far the second digit can move a logit of final row t: the largest row norm of the layer times the norm of the digit's part of the row (m: the
+// row's norm scale), and 0.01 for the rounding of the two sums. One warp, on every lane
+__device__ __forceinline__ float sk_dist(int t, float m) {
+    const int lane = threadIdx.x & 31;
+    int4 p[2 * (U_D / 32)];
+    unsigned d[U_D / 32];
+#pragma unroll
+    for (int i = 0; i < U_D / 32; i++) {
+        const size_t u = (size_t) t * U_D + lane + 32 * i;
+        p[2 * i] = __ldcg(reinterpret_cast<const int4 *>(cB.p2) + u);
+        p[2 * i + 1] = __ldcg(reinterpret_cast<const int4 *>(cB.p2) + (size_t) RMAX * U_D + u);
+        d[i] = __ldcg(&cB.qn.meta[u].x);
+    }
+    float e = 0.f;
+#pragma unroll
+    for (int i = 0; i < U_D / 32; i++) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&d[i]));
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int4 & x = p[2 * i + k];
+            const float g = (k ? f.y : f.x) * (1.f / D2);
+            e += g * g * (float) __dp4a(x.x, x.x, __dp4a(x.y, x.y, __dp4a(x.z, x.z, __dp4a(x.w, x.w, 0))));
+        }
+    }
+    return cW.sk_wmax * sqrtf(wsum(e)) * m * 1.0001f + 0.01f;
+}
+// the logits on the first digit alone (less the penalty) of rows id[0], id[1] for the T rows
 template <int T>
 __device__ __forceinline__ void skm_score(const int (&id)[2], float (&a)[2][T], bool pen, float pres, float freq) {
     const Mat head = cW.head;
@@ -741,11 +811,23 @@ __device__ __forceinline__ void skm_score(const int (&id)[2], float (&a)[2][T], 
         }
     }
 }
+// the true logit of word id for final row t, in both digits, less the penalty: what lm_head's full pass has for it
+template <int T>
+__device__ __forceinline__ float skm_true(int id, int t, bool pen, float pres, float freq) {
+    const float a = sk_exact(id, t, skm_sx<T>()), m = reinterpret_cast<const float *>(smem + SkM<T>::MS)[SKMS_M + t];
+    if (!pen) return a * m;
+    int e = __ldcg(cB.pcnt + id);
+#pragma unroll 1
+    for (int i = 1; i <= t; i++) e += ((volatile Ctl *) cB.ctl)->tok[i] == id;
+    return pen_logit(a, m, e, pres, freq);
+}
 // cand_probs keeps the first K' of a row's K = top_k best logits: K' by top_p of the sum over those K, then min_p. Single thread, v
-// the known true logits, best first, e[32] scratch. SKM_SL covers the rounding of cand_probs's own sums.
-// skm_theta: a threshold th such that the logits at or above it and "the rest is below th" fix K' if v is complete.
-// skm_closed: they do, with v complete down to th.
+// the known logits, best first, e[32] scratch. SKM_SL covers the rounding of cand_probs's own sums.
+// skm_theta: a threshold th such that the logits at or above it and "the rest is below th" fix K' if v is complete. v may hold screened values:
+// a threshold that is one of them, not a distance from the best, lies SKM_SCR lower, some four standard deviations of what a second digit adds.
+// skm_closed: they do, with v true logits, complete down to th.
 constexpr float SKM_SL = 1e-4f;
+constexpr float SKM_SCR = 0.05f;
 #ifndef SKM_SLACK
 #define SKM_SLACK 0.3f // skm_theta's distance below the highest threshold that would do: a word still unknown shifts it
 #endif
@@ -763,7 +845,7 @@ __device__ __noinline__ float skm_theta(const float * v, float * e, int K, float
     int n = K;
     while (n > 1 && !(v[n - 1] > -INFINITY)) n--;
     const float v0 = v[0];
-    if (!(top_p < 1.f)) return min_p > 0.f ? fmaxf(v[n - 1], v0 + __logf(min_p) - 1e-3f) : v[n - 1];
+    if (!(top_p < 1.f)) return (min_p > 0.f ? fmaxf(v[n - 1], v0 + __logf(min_p)) : v[n - 1]) - SKM_SCR;
     float s = 0.f;
     for (int j = 0; j < n; j++) e[j] = (s += __expf(v[j] - v0)); // (the running sums)
     int k = 1;
@@ -774,9 +856,9 @@ __device__ __noinline__ float skm_theta(const float * v, float * e, int K, float
         const float room = e[k - 1] / (top_p * (1.f + SKM_SL)) - e[m - 1];
         if (!(room > 0.f)) continue;
         const float th = v0 + __logf(room / (float) (K - m)) - SKM_SLACK;
-        if (m == n || th > v[m]) return fminf(th, v[m - 1]);
+        if (m == n || th > v[m]) return fminf(th, v[m - 1] - SKM_SCR);
     }
-    return v[n - 1];
+    return v[n - 1] - SKM_SCR;
 }
 __device__ __noinline__ bool skm_closed(const float * v, float * e, float th, int K, float top_p, float min_p) {
     int m = 0;
@@ -841,9 +923,11 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
             float H = sqrtf(sqrtf(wsum(B * B)));
             H = fmaxf(H * fmaxf(1.f, 0.5f * sqrtf(ra)), s1 * (1.f / SK_S1)) * skm_zf(smp ? max(skm_K(P), SKM_FEED) : 1) * 1.00001f;
             cl = wsum(in ? cl : 0.f);
+            const float ds = sk_dist(warp, m);
             sk_wait(SKW_SUM, warp == T - 1 && blockIdx.x % 16 == 3);
             if (lane == 0) {
                 ms[SKMS_M + warp] = m;
+                ms[SKMS_D + warp] = ds;
                 ms[SKMS_H + warp] = H;
                 ms[SKMS_C + warp] = cW.sk_gmax * cl + 0.02f / m; // (0.02 logits: the float sums of the estimate and of the exact value)
             }
@@ -917,7 +1001,7 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
         if (lane < NW && rank < M::BB) rw[warp * M::BB + rank] = warp < tl ? (uint16_t) e : 0xffff;
     }
     __syncthreads();
-    float * const vt = reinterpret_cast<float *>(sm + M::SC); // [NR][8] their values, less than any where there is none
+    float * const vt = reinterpret_cast<float *>(sm + M::SC); // [NR][8] their screened values, less than any where there is none
     int * const kt = mi + SKMS_W2;                            // [NR] their tie keys
     if (warp < M::NR / 2) {
         int id[2], en[2];
@@ -938,12 +1022,12 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
             if (lane == 2 * t + 1) vt[(2 * warp + 1) * 8 + t] = id[1] < 0 ? -INFINITY : a[1][t];
         }
         if (lane < 2) kt[2 * warp + lane] = id[lane] < 0 ? 1 << 30 : skm_key(id[lane], smp);
-        if (lane < 2 && en[lane] != 0xffff) // scored: off the bounds
+        if (lane < 2 && en[lane] != 0xffff) // screened: off the bounds (sk_head_round goes on from vt)
 #pragma unroll 1
             for (int t = 0; t < T; t++) ub[en[lane] * T + t] = 0;
     }
     __syncthreads();
-    // per hidden row the values sorted, the SKM_PB best to the last block (the others wait for the threshold: sk_head_round)
+    // per hidden row the values sorted, the SKM_PB best to the last block
     float2 * const ls = reinterpret_cast<float2 *>(sm + M::LS);
     if (warp < tl) {
         float v = lane < M::NR ? vt[lane * 8 + warp] : -INFINITY;
@@ -966,7 +1050,7 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
     __syncthreads();
     sk_mark(2);
     if (!mi[SKMS_CTR]) return;
-    // the last block: per hidden row the best known 32 and the threshold
+    // the last block: per hidden row the threshold from the best 32 screened values
     float * const sl = reinterpret_cast<float *>(ls + T * 32); // [T][64] scratch
     if (warp < tl) {
         const int t = warp, n = SKM_PB * G;
@@ -987,13 +1071,14 @@ __device__ __noinline__ void sk_head_open(int tl, bool smp, const Launch & P, bo
             skm_sort(ev, ek);
             skm_merge(v, k, ev, ek);
         }
-        skm_lb(t)[lane] = make_float2(v, __int_as_float(k));
+        skm_sb(t)[lane] = make_float2(v, __int_as_float(k));
+        skm_lb(t)[lane] = make_float2(-INFINITY, __int_as_float(1 << 30));
         float * const vl = sl + t * 64;
         vl[lane] = v;
         __syncwarp();
         if (lane == 0) {
             SkHdr * const h = skm_hdr();
-            const float th = !(fabsf(v) < INFINITY) ? -INFINITY : smp ? fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), vl[SKM_FEED - 1]) : v;
+            const float th = !(fabsf(v) < INFINITY) ? -INFINITY : smp ? fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), vl[SKM_FEED - 1] - SKM_SCR) : v - ms[SKMS_D + t];
             sk_wait(SKW_TH, t == tl - 1);
             h->th[t] = th;
             h->prev[t] = INFINITY;
@@ -1048,24 +1133,40 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
         if (i < (unsigned) SKM_CAP) skm_ap(t)[i] = make_float2(v, __int_as_float(key));
     };
     const auto id_of = [&](int i) { return 16 * ((int) blockIdx.x + (i >> 4) * G) + (i & 15); };
-    // the values sk_head_open has: those it did not publish
-    if (warp < tl && lane >= SKM_PB) {
-        const float2 e = ls[warp * 32 + lane];
-        if (e.x >= ms[SKMS_TH + warp] && e.x < ms[SKMS_PV + warp]) put(warp, e.x, __float_as_int(e.y));
+    // a word whose screened value lies near the threshold: its logit in both digits, handed over if it counts
+    const auto exact = [&](int id, int t) {
+        const float v = skm_true<T>(id, t, pen, pres, freq);
+#ifdef SKM_STATS
+        if (lane == 0) atomicAdd(reinterpret_cast<unsigned *>(cB.skm + SKM_STAT) + SKMT_EXACT, 1u);
+#endif
+        if (v >= ms[SKMS_TH + t] && v < ms[SKMS_PV + t] && lane == 0) put(t, v, skm_key(id, smp));
+    };
+    { // those sk_head_open screened
+        const float * const vt = reinterpret_cast<const float *>(sm + M::SC);
+#pragma unroll 1
+        for (int q = warp; q < M::NR * T; q += NW) {
+            const int r = q / T, t = q - r * T;
+            const float v = vt[r * 8 + t], ds = ms[SKMS_D + t];
+            if (t < tl && v >= ms[SKMS_TH + t] - ds && v < ms[SKMS_PV + t] + ds) exact(skm_id(mi[SKMS_W2 + r], smp), t);
+        }
     }
     int pend = -1;
     const auto score = [&](int i, int j) { // (j < 0: one row)
-#ifdef SKM_STATS // (benches: the rows scored)
+#ifdef SKM_STATS // (benches: the rows screened)
         if (lane == 0) atomicAdd(reinterpret_cast<unsigned *>(cB.skm + SKM_STAT) + SKMT_SCORED, j < 0 ? 1u : 2u);
 #endif
         const int id[2] = {id_of(i), id_of(j < 0 ? i : j)};
         float a[2][T];
         skm_score<T>(id, a, pen, pres, freq);
+        unsigned hits = 0; // bit 2 t + k
 #pragma unroll
         for (int t = 0; t < T; t++) {
-            const float th = ms[SKMS_TH + t], pv = ms[SKMS_PV + t];
-            if (a[0][t] >= th && a[0][t] < pv && lane == 0) put(t, a[0][t], skm_key(id[0], smp));
-            if (j >= 0 && a[1][t] >= th && a[1][t] < pv && lane == 0) put(t, a[1][t], skm_key(id[1], smp));
+            const float ds = ms[SKMS_D + t], lo = ms[SKMS_TH + t] - ds, hi = ms[SKMS_PV + t] + ds;
+            hits |= (unsigned) (a[0][t] >= lo && a[0][t] < hi) << (2 * t) | (unsigned) (j >= 0 && a[1][t] >= lo && a[1][t] < hi) << (2 * t + 1);
+        }
+        for (; hits; hits &= hits - 1) {
+            const int b = __ffs(hits) - 1;
+            exact(id[b & 1], b >> 1);
         }
     };
     for (;;) {
@@ -1128,7 +1229,7 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
         __syncwarp();
         if (lane == 0) {
             const float th = ms[SKMS_TH + t]; // (INFINITY: settled in an earlier round)
-            mi[SKMS_OK + t] = n > SKM_CAP ? 2 : !smp || th == INFINITY || skm_closed(vl, vl + 32, th, skm_K(P), P.top_p, P.min_p);
+            mi[SKMS_OK + t] = n > SKM_CAP ? 2 : !smp || th == INFINITY || (vl[SKM_FEED - 1] >= th && skm_closed(vl, vl + 32, th, skm_K(P), P.top_p, P.min_p));
         }
     }
     __syncthreads();
@@ -1138,12 +1239,20 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
         SkHdr * const h = skm_hdr();
         if (warp < tl) {
             const int t = warp;
-            skm_lb(t)[lane] = sl[t * 32 + lane];
+            const float2 l = sl[t * 32 + lane], b = __ldcg(skm_sb(t) + lane);
+            skm_lb(t)[lane] = l;
             float * const vl = reinterpret_cast<float *>(sl + T * 32) + t * 64;
+            const float d = vl[SKM_FEED - 1] >= ms[SKMS_TH + t] ? SKM_SCR : ms[SKMS_D + t]; // (the least the threshold falls)
+            __syncwarp();
+            float v = l.x;
+            int k = __float_as_int(l.y);
+            skm_below(v, k, ms[SKMS_TH + t], b.x, __float_as_int(b.y));
+            vl[lane] = v;
+            __syncwarp();
             if (lane == 0) {
                 h->cnt[t] = 0;
                 h->prev[t] = ms[SKMS_TH + t];
-                const float th = mi[SKMS_OK + t] == 1 ? INFINITY : fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t] - 0.05f);
+                const float th = mi[SKMS_OK + t] == 1 ? INFINITY : fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t] - d);
                 h->th[t] = th;
                 if (th < SKM_LOW) mi[SKMS_OK + t] = 2; // (as sk_head_open: the bounds cannot tell such a row from one that is done with)
             }
@@ -1188,9 +1297,9 @@ __device__ __noinline__ int sk_head_round(int tl, int * s_tok, bool smp, const L
 // ---- the heads of a batched launch ----
 // The main head over T = MAXT or LM_RB rows of cB.qn (turned: cB.skact rows 0 .. T - 1), each row with its lane's own sampling. The steps of
 // sk_head_open and sk_head_round, with the shared memory dealt otherwise, since 16 turned rows alone take 92 KB of it:
-//   the bounds, a byte each, go to cB.lmscr, T per vocabulary row (lm_head<16, true> writes it only when it takes over);
-//   the activations come in when the table is done with, 16 rows in lm_head<16>'s layout;
-//   the values a block scores ahead only set the threshold: the first round hands over every value at or above it, those too.
+//   the bounds, a byte each, go to cB.skbd, T per vocabulary row;
+//   the activations come in when the table is done with, 16 rows in SXH's layout;
+//   the values a block screens ahead only set the threshold: the first round looks at those rows again.
 // The lists end in cB.cand, as lm_head's passes leave them there.
 struct SkbRow {
     int K; // the words the row's sampler looks at; 0: greedy; -1: a row of no lane
@@ -1208,8 +1317,7 @@ __device__ __forceinline__ SkbRow skb_row(const Launch & P, int t) {
     }
     return r;
 }
-constexpr int SKB_BB = 2;        // rows a block scores per hidden row ahead of the threshold (4: fewer second rounds, but every launch pays for them)
-constexpr float SKB_EPS = 1e-3f; // a greedy row's threshold lies this far below the best known value
+constexpr int SKB_BB = 2; // rows a block screens per hidden row ahead of the threshold (4: fewer second rounds, but every launch pays for them)
 template <int T> struct SkB {
     static_assert(T == MAXT || T == LM_RB, "SkB: 8 or 16 rows");
     // beside the turned rows: M, H, C [T] (SKMS_*'s), the warps' best bounds [T][NW], the directions' products
@@ -1217,10 +1325,10 @@ template <int T> struct SkB {
     static_assert(GR + SK_NB * SK_J * SK_J * 4 <= SM_TOTAL, "SkB: the pass over the table");
 };
 // with the activations in place, in misc() (floats / ints): the norm scales, thresholds, the last round's, the thresholds in bounds, settled, the
-// sampling; the last block's lists of values [T][32] behind lm_head<16>'s layout, the last four rows' in misc()
-enum { SKBS_M = 0, SKBS_TH = 16, SKBS_PV = 32, SKBS_TQ = 48, SKBS_OK = 64, SKBS_K = 80, SKBS_P = 96, SKBS_Q = 112, SKBS_CTR = 128, SKBS_V = 144 };
+// sampling; the last block's lists of values [T][32] behind SXH's layout, the last four rows' in misc()
+enum { SKBS_M = 0, SKBS_TH = 16, SKBS_PV = 32, SKBS_TQ = 48, SKBS_OK = 64, SKBS_K = 80, SKBS_P = 96, SKBS_Q = 112, SKBS_CTR = 128, SKBS_V = 144, SKBS_D = 416 };
 constexpr int LH_END = LH_XQ + 16 * U_D * 4, SKB_VT = (SM_TOTAL - LH_END) / 128;
-static_assert(SKB_VT >= 12 && SKBS_V + (LM_RB - 12) * 32 <= 400, "skb_vl");
+static_assert(SKB_VT >= 12 && SKBS_V + (LM_RB - 12) * 32 <= 400 && SKBS_D + LM_RB <= LM_XT, "skb_vl, the distances behind s_tok");
 __device__ __forceinline__ float * skb_vl(int t) {
     return t < 12 ? reinterpret_cast<float *>(smem + LH_END) + 32 * t : misc(smem) + SKBS_V + 32 * (t - 12);
 }
@@ -1229,7 +1337,7 @@ __device__ __forceinline__ void skb_fill() {
     if constexpr (T == LM_RB) fill_xs16(cB.qn, 0, make_sxh(), misc(smem) + SKBS_M);
     else fill_xs<T>(cB.qn, 0, true, make_sx(smem, U_D), misc(smem) + SKBS_M);
 }
-// the exact true logits of vocabulary rows id[0], id[1]: lane 2 t + k (< 2 T) gets row id[k]'s for hidden row t. lm_head<T>'s arithmetic
+// the logits on the first digit alone of vocabulary rows id[0], id[1]: lane 2 t + k (< 2 T) gets row id[k]'s for hidden row t
 template <int T>
 __device__ __forceinline__ float skb_score(const int (&id)[2]) {
     const Mat head = cW.head;
@@ -1245,7 +1353,7 @@ __device__ __forceinline__ float skb_score(const int (&id)[2]) {
             rows_t<T, 5, 2, T_Q8_0>(rp, dp, su, a);
         } else {
 #pragma unroll 1
-            for (int i = 0; i < 5; i++) { // (lm_head<16>'s: one unit per call)
+            for (int i = 0; i < 5; i++) { // (one unit per call: the registers of 16 rows' sums)
                 rows_t<T, 1, 2, T_Q6K, U_D - 32>(rp, dp, su, a);
                 rp[0] += 4 * Q6_BLK;
                 rp[1] += 4 * Q6_BLK;
@@ -1269,6 +1377,12 @@ __device__ __forceinline__ float skb_score(const int (&id)[2]) {
             if (k == t) v = lane & 1 ? a[1][k] : a[0][k];
     }
     return t < T ? v * (misc(smem) + SKBS_M)[t] : 0.f;
+}
+// skm_true for these launches (they have no penalties)
+template <int T>
+__device__ __forceinline__ float skb_true(int id, int t) {
+    if constexpr (T == LM_RB) return sk_exact(id, t, make_sxh()) * (misc(smem) + SKBS_M)[t];
+    else return sk_exact(id, t, make_sx(smem, U_D)) * (misc(smem) + SKBS_M)[t];
 }
 // one tile's estimates without the mean row's part: lane l gets rows l / 4 (q[0]) and l / 4 + 8 (q[1]) for its quarter of the hidden rows,
 // skb_t0(l) .. + T / 4 - 1 (sk_tile's sums in its order; each step passes on only the half that the other lane keeps)
@@ -1382,7 +1496,7 @@ __device__ __noinline__ void skb_open(const Launch & P) {
     sk_mark(0);
     constexpr int Q = T / 4;
     const int tb = skb_t0<T>();
-    uint8_t * const bd = reinterpret_cast<uint8_t *>(cB.lmscr);
+    uint8_t * const bd = cB.skbd;
     float rm[Q], rh[Q], rc[Q], bv[Q]; // the lane's hidden rows: norm scale, H, the constant part; the best bound so far and its entry
     int bi[Q];
 #pragma unroll
@@ -1463,6 +1577,8 @@ __device__ __noinline__ void skb_open(const Launch & P) {
     int * const mi = reinterpret_cast<int *>(misc(sm));
     if (warp < T) {
         float v[2] = {-INFINITY, -INFINITY};
+        const float ds = sk_dist(warp, misc(sm)[SKBS_M + warp]);
+        if (lane == 0) misc(sm)[SKBS_D + warp] = ds;
         if (rw.K >= 0) {
             const int sc[2] = {max(id[0], 0), max(id[1], 0)};
             const float x = skb_score<T>(sc);
@@ -1514,14 +1630,15 @@ __device__ __noinline__ void skb_open(const Launch & P) {
             skm_sort(ev, ek);
             skm_merge(v, k, ev, ek);
         }
+        skm_sb(t)[lane] = make_float2(v, __int_as_float(k));
         float * const vl = skb_vl(t);
         vl[lane] = v;
         __syncwarp();
         if (lane == 0) {
             SkHdr * const h = skm_hdr();
             float th = INFINITY, sc[32];
-            if (rw.K == 0) th = v - SKB_EPS;
-            if (rw.K > 0) th = fminf(skm_theta(vl, sc, rw.K, rw.top_p, rw.min_p), vl[SKM_FEED - 1]);
+            if (rw.K == 0) th = v - misc(sm)[SKBS_D + t];
+            if (rw.K > 0) th = fminf(skm_theta(vl, sc, rw.K, rw.top_p, rw.min_p), vl[SKM_FEED - 1] - SKM_SCR);
             if (rw.K >= 0 && !(fabsf(v) < INFINITY)) th = -INFINITY;
             sk_wait(SKW_TH, t == T - 1);
             h->th[t] = th;
@@ -1560,22 +1677,29 @@ __device__ __noinline__ int skb_round(bool smp, bool again) {
     __syncthreads();
     constexpr int Q = T / 4;
     const int tb = skb_t0<T>(), nkt = (SK_NT - (int) blockIdx.x + G - 1) / G;
-    const uint8_t * const bd = reinterpret_cast<const uint8_t *>(cB.lmscr);
+    const uint8_t * const bd = cB.skbd;
     int tq[Q];
 #pragma unroll
     for (int i = 0; i < Q; i++) tq[i] = mi[SKBS_TQ + tb + i];
-    const int ht = min(lane >> 1, T - 1); // the hidden row whose values the lane hands over (skb_score)
-    const float th = ms[SKBS_TH + ht], pv = ms[SKBS_PV + ht];
+    const int ht = min(lane >> 1, T - 1); // the hidden row whose values the lane has (skb_score)
+    const float lo = ms[SKBS_TH + ht] - ms[SKBS_D + ht], hi = ms[SKBS_PV + ht] + ms[SKBS_D + ht];
     const auto score = [&](int i, int j) { // vocabulary rows i, j (j < 0: one)
 #ifdef SKM_STATS
         if (lane == 0) atomicAdd(reinterpret_cast<unsigned *>(cB.skm + SKM_STAT) + SKMT_SCORED, j < 0 ? 1u : 2u);
 #endif
         const int id[2] = {i, j < 0 ? i : j};
-        const float v = skb_score<T>(id);
-        if (lane < 2 * T && v >= th && v < pv && (j >= 0 || !(lane & 1))) {
-            sk_wait(SKW_PUT, true);
-            const unsigned k = atomicAdd(&skm_hdr()->cnt[ht], 1u);
-            if (k < (unsigned) SKM_CAP) skm_ap(ht)[k] = make_float2(v, __int_as_float(skm_key(id[lane & 1], smp)));
+        const float a = skb_score<T>(id);
+        for (unsigned hits = __ballot_sync(0xffffffffu, lane < 2 * T && a >= lo && a < hi && (j >= 0 || !(lane & 1))); hits; hits &= hits - 1) {
+            const int l = __ffs(hits) - 1, t = l >> 1;
+            const float v = skb_true<T>(id[l & 1], t);
+#ifdef SKM_STATS
+            if (lane == 0) atomicAdd(reinterpret_cast<unsigned *>(cB.skm + SKM_STAT) + SKMT_EXACT, 1u);
+#endif
+            if (lane == 0 && v >= ms[SKBS_TH + t] && v < ms[SKBS_PV + t]) {
+                sk_wait(SKW_PUT, true);
+                const unsigned k = atomicAdd(&skm_hdr()->cnt[t], 1u);
+                if (k < (unsigned) SKM_CAP) skm_ap(t)[k] = make_float2(v, __int_as_float(skm_key(id[l & 1], smp)));
+            }
         }
     };
     int pend = -1;
@@ -1655,7 +1779,7 @@ __device__ __noinline__ int skb_round(bool smp, bool again) {
         if (lane == 0) {
             const float h = ms[SKBS_TH + t]; // (INFINITY: settled in an earlier round)
             float sc[32];
-            mi[SKBS_OK + t] = n > SKM_CAP || !(v > -INFINITY) ? 2 : K == 0 || h == INFINITY || skm_closed(vl, sc, h, K, ms[SKBS_P + t], ms[SKBS_Q + t]);
+            mi[SKBS_OK + t] = n > SKM_CAP || !(v > -INFINITY) ? 2 : K == 0 || h == INFINITY || (vl[SKM_FEED - 1] >= h && skm_closed(vl, sc, h, K, ms[SKBS_P + t], ms[SKBS_Q + t]));
         }
     } else if (warp < T && lane == 0) {
         mi[SKBS_OK + warp] = 1;
@@ -1668,10 +1792,17 @@ __device__ __noinline__ int skb_round(bool smp, bool again) {
         if (K >= 0) {
             const int t = warp;
             skm_lb(t)[lane] = make_float2(v, __int_as_float(k));
+            const float t0 = ms[SKBS_TH + t], d = skb_vl(t)[SKM_FEED - 1] >= t0 ? SKM_SCR : ms[SKBS_D + t];
+            const float2 b = __ldcg(skm_sb(t) + lane);
+            __syncwarp();
+            float bv = v;
+            int bk = k;
+            skm_below(bv, bk, t0, b.x, skm_key(__float_as_int(b.y), smp));
+            skb_vl(t)[lane] = bv;
+            __syncwarp();
             if (lane == 0) {
                 float sc[32];
-                const float t0 = ms[SKBS_TH + t];
-                const float t1 = mi[SKBS_OK + t] == 1 ? INFINITY : fminf(skm_theta(skb_vl(t), sc, K, ms[SKBS_P + t], ms[SKBS_Q + t]), t0 - 0.05f);
+                const float t1 = mi[SKBS_OK + t] == 1 ? INFINITY : fminf(skm_theta(skb_vl(t), sc, K, ms[SKBS_P + t], ms[SKBS_Q + t]), t0 - d);
                 h->cnt[t] = 0;
                 h->prev[t] = t0;
                 h->th[t] = t1;

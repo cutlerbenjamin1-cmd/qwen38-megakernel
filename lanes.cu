@@ -202,9 +202,9 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
     // part way, outside the VRAM), go back to the device: an open reusing that remainder at once can fail with out of
     // memory, which the context then keeps reporting.
     pool_trim();
-    if (MAXD <= MAXT && hb.lmscr) { // (slots_open's; nothing reads it without slots)
-        hb.lmscr = nullptr;
-        mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr));
+    if (hb.skbd) { // (slots_open's; nothing reads it without slots)
+        hb.skbd = nullptr;
+        mkl::set_cBs(&hb.skbd, sizeof(hb.skbd), offsetof(Bufs, skbd));
     }
     cudaGetLastError();
 }
@@ -516,18 +516,16 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     wait_all("the work before the slots open", wd_long());
     if (n > 1) CK(mkl::slots_load(stack_res)); // (before the free memory is counted; one slot runs on the other kernel)
     if (n > 1 && hb.mtp_win > 0) fprintf(stderr, "[mk] parallel slots draft over the whole MTP cache: MK_MTP_WIN is for the engine's own sequence\n");
-    // lm_head<16, true>'s logit lines: the passes of more than MAXT rows (two slots' too: the policy can change later)
-    const bool scr = par_wide && !hb.lmscr && n >= 2;
-    // without such passes, with the output layer's sketch: room for a batched pass's bounds (skb_open)
-    const bool skb = !scr && !hb.lmscr && n >= 2 && sk_mem;
-    // the slots' device bytes at c positions each: the lanes, those lines, + the RoPE rows and the draft head's record when the
+    // with the output layer's sketch: room for a batched pass's bounds (skb_open), two slots' too in passes of more than MAXT rows: the policy
+    // can change later
+    const size_t skb = n >= 2 ? (size_t) VOCAB * (par_wide ? LM_RB : MAXT) : 0;
+    // the slots' device bytes at c positions each: the lanes, those bounds, + the RoPE rows and the draft head's record when the
     // engine's own do not serve them
     auto slots_need = [&](int c) {
         const size_t rope = rope_win.on || kv_rows(c) > hb.ctx ? (size_t) kv_rows(c) * 32 * sizeof(float2) + 16 : 0;
         const size_t rec = n > 1 ? (size_t) n * (da_rec_n(kv_rows(c)) * sizeof(float) + MA_TILES * sizeof(short) + MA_PICK * sizeof(int) + 3 * 16)
                            : kv_rows(c) > hb.ctx ? da_rec_n(kv_rows(c)) * sizeof(float) + 16 : 0;
-        const size_t lm = scr ? lmscr_n() : skb ? LMSCR_SK : 0;
-        return (size_t) n * lane_bytes(c) + rope + rec + (lm ? lm * sizeof(float) + 16 : 0);
+        return (size_t) n * lane_bytes(c) + rope + rec + (skb && sk_mem ? skb + 16 : 0);
     };
     // the device's free memory (card_mem.h) + what the allocation pool holds unused
     bool nvml = false;
@@ -585,9 +583,9 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
             throw std::runtime_error(msg);
         }
     }
-    if (scr || (skb && sk_mem)) { // (before the lanes copy hb; sk_mem: the table may have made room for the slots)
-        hb.lmscr = dalloc<float>(scr ? lmscr_n() : LMSCR_SK);
-        CK(mkl::set_cBs(&hb.lmscr, sizeof(hb.lmscr), offsetof(Bufs, lmscr)));
+    if (skb && sk_mem) { // (before the lanes copy hb; the table may have made room for the slots)
+        hb.skbd = dalloc<uint8_t>(skb);
+        CK(mkl::set_cBs(&hb.skbd, sizeof(hb.skbd), offsetof(Bufs, skbd)));
     }
     // RoPE rows for the lanes (plain positions; the engine's own table when it is whole and long enough)
     float2 * rope = const_cast<float2 *>(hb.rope);

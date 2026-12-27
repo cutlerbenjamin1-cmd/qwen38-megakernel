@@ -397,7 +397,7 @@ struct ModelW {
     const uint8_t * sk;
     const __half * sk_rot;
     int sk_draft;
-    float sk_gmax;
+    float sk_gmax, sk_wmax; // (the largest norm of a row, a little rounded up: how far a second digit can move a logit)
     int sk_main;  // (2: beside the full pass, every row compared)
     int sk_delay; // -DMK_SK_DELAY=1 builds: the hand-over points that wait (sketch.cuh SKW_*)
     int embd_t; // token_embd's type: T_Q4K, T_Q6K or T_Q8_0 (ggml rows, embd_rb<type>() bytes)
@@ -483,9 +483,10 @@ struct Bufs {
     float *h_hist, *hm;
     const float2 * rope; // [ctx][32] (cos, sin) of pos * base^(-2i/64)
     uint8_t * skm;     // [SKM_BYTES] the main head's hand-over on the sketch (sk_head_open, sk_head_round)
+    int8_t * p2;       // [2][RMAX][U_D][16] the final rows' second int8 digit (digit2), the A, then the B chunks of qn's units
     uint8_t * skact;   // [RMAX][SK_ACT] the final rows turned for a sketch of output.weight (sk_rotate; sd_rotate: [][SD_ACT])
     float2 * blk_best; // per block: best (logit, id) per row, or the TOPK_MAX best when sampling
-    float * lmscr;     // lm_head<16, true>: the rows' true logits, one 128 B line per (row pair, warp) [VOCAB / 2 + nwarps][32]
+    uint8_t * skbd;    // a batched pass's bounds on the sketch, a byte each, [VOCAB][8 or 16 rows] (skb_open); slots only
     float2 * blk_lse;  // per block: (max, sum of exp) of the draft logits (draft confidence); [NSEQ][grid]: row t is lane
                        // slot t's in a batched launch's draft heads
     float2 * dlog;     // MK_SPEC_LOG: per draft [MAXD][TOPK_MAX + 1]: its top logits (logit, token id), then (lse, best)
@@ -580,7 +581,7 @@ struct Launch {
     float wide_min;
 };
 constexpr int TOPK_MAX = 32; // candidates kept per main lm_head row when sampling
-constexpr int LM_RB = 16;    // rows per block in Bufs::blk_best: lm_head<16> (the deep and the 16-row batched passes)
+constexpr int LM_RB = 16;    // rows per block in Bufs::blk_best: the 16-row batched passes' on the sketch
 static_assert(MAXD <= LM_RB && MAXT <= LM_RB, "blk_best rows");
 
 enum {
@@ -648,8 +649,8 @@ constexpr int SD_STEP = SD_NB * SD_ROT * SD_K, SD_TAB = SD_STEP + SD_NB * SD_ROT
 enum { SDA_X = 0, SDA_D = 8, SDA_C = 9, SDA_N = 16 };
 constexpr int SD_PLB = SD_NB * 256, SD_ACT = SD_PLB + SD_NB * SDA_N * 4;
 // counters at SKM_STAT of cB.skm: rows compared with the full pass (policy msk=2), those that differ, extra rounds, launches that took the
-// full pass; the rows scored (benches)
-enum { SKMT_ROWS, SKMT_BAD, SKMT_ROUNDS, SKMT_FULL, SKMT_SCORED, SKMT_N };
+// full pass; the rows screened and the (word, row) pairs taken in both digits (benches), word numbers that are none (MK_SK_DELAY)
+enum { SKMT_ROWS, SKMT_BAD, SKMT_ROUNDS, SKMT_FULL, SKMT_SCORED, SKMT_EXACT, SKMT_WILD, SKMT_N };
 // the main head's hand-over buffer, the least blocks it runs on, the tiles whose bounds a block can hold
 constexpr int SKM_BYTES = 80 << 10, SKM_STAT = SKM_BYTES - 64, SKM_GRID = 82, SKM_TILES = 190;
 static_assert(SKM_GRID * SKM_TILES >= SK_NT, "a block's bounds");

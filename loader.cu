@@ -278,8 +278,10 @@ void MKEngine::Impl::sk_make() {
     if (hw.sd)
         sd_build(&hw.head, h, std::vector<int>(dv_ids.begin(), dv_ids.begin() + sk_rows), const_cast<uint8_t *>(hw.sd_rot), const_cast<uint8_t *>(hw.sd));
     if (hw.sk) {
-        hw.sk_gmax = sk_build(&hw.head, h, const_cast<__half *>(hw.sk_rot), const_cast<uint8_t *>(hw.sk));
+        const SkMax mx = sk_build(&hw.head, h, const_cast<__half *>(hw.sk_rot), const_cast<uint8_t *>(hw.sk));
+        hw.sk_gmax = mx.g, hw.sk_wmax = mx.w;
         CK(mkl::set_cW(&hw.sk_gmax, sizeof(float), offsetof(ModelW, sk_gmax)));
+        CK(mkl::set_cW(&hw.sk_wmax, sizeof(float), offsetof(ModelW, sk_wmax)));
     }
     if (mk_verbose())
         fprintf(stderr, "[mk] output layer: 1-bit sketches of %d draft words (%.1f MiB) and %d of all words (%.1f MiB) in %.2f s, %.2f s of it waiting for the host's part\n",
@@ -1469,6 +1471,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
     hb.x = dalloc<float>(RMAX * D);
     hb.xm = dalloc<float>(RMAX * D);
     hb.qn = qbuf(U_D, DA_INIT0); // (a batched pass reads the rows that no slot owns too, qo's as well: 0 until a pass writes them)
+    hb.p2 = dalloc<int8_t>((size_t) 2 * RMAX * U_D * 16, DA_INIT0);
     hb.qo = qbuf(U_VD, DA_INIT0);
     hb.qa = qbuf(U_FF);
     hb.qe = qbuf(U_EH);
@@ -1558,8 +1561,7 @@ MKEngine::Impl::Impl(const std::string & path, int ctx_, int ndraft_, const std:
         mem_mark("RoPE table");
         hb.hm = dalloc<float>(D);
         hb.blk_best = dalloc<float2>((size_t) nsm * LM_RB * TOPK_MAX);
-        // lm_head<16, true>'s logit lines (lmscr_n), for the deep pass; slots_open allocates them for the batched passes
-        hb.lmscr = MAXD > MAXT ? dalloc<float>(lmscr_n()) : nullptr;
+        hb.skbd = nullptr; // (slots_open)
         hb.blk_lse = dalloc<float2>((size_t) NSEQ * nsm); // (a batched launch's draft heads: a row of nsm per lane slot)
         hb.dlog = dalloc<float2>((size_t) MAXD * (TOPK_MAX + 1));
         hb.dq = dalloc<float2>((size_t) MAXD * TOPK_MAX);

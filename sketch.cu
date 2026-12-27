@@ -222,7 +222,7 @@ __global__ void __launch_bounds__(BT) kd_build(const Mat m, const int * ids, int
 
 // The main head's sketch, one tile per block, 512 threads. rot: SK_ROT rows of 256 per 256-block (mk_shared.cuh); r64, r32: the
 // rotations unrounded and as fp32, [SK_NB][output][input], inputs in unit order; ur: the directions turned, [SK_NB][SK_J][256]; gmax:
-// the largest factor of the table.
+// the largest factor of the table and the largest norm of a row.
 // A row's signs are those of its exact turned values: a value too close to 0 for the fp32 sum is taken again in fp64 (the bound's
 // proof needs signs that depend on the rotation only through the turned row).
 constexpr int BSM = 16 * 256 * 4 * 2 + 16 * (2 * SK_J + SK_NB * 2 + 4) * 4;
@@ -233,6 +233,7 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __ha
     float * const cf = Y + 16 * 256, * const kp = cf + 16 * SK_J; // [16][SK_J] parts along the directions; the estimate's own parts
     float * const n2 = kp + 16 * SK_J, * const l1 = n2 + 16 * SK_NB; // [16][SK_NB]
     int * const zero = reinterpret_cast<int *>(l1 + 16 * SK_NB);     // [16] a turned value is 0 to fp64
+    float * const wq = l1 + 16 * SK_NB + 16;                         // [16] a whole row's square
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     uint8_t * const to = out + (size_t) (tile0 + blockIdx.x) * SK_TILE;
     const auto row_of = [&](int r) { return 16 * (tile0 + (int) blockIdx.x) + r; };
@@ -248,12 +249,12 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __ha
         }
     };
     for (int i = tid; i < 16 * SK_J; i += BT) cf[i] = kp[i] = 0.f;
-    if (tid < 16) zero[tid] = 0;
+    if (tid < 16) zero[tid] = 0, wq[tid] = 0.f;
     for (int b = 0; b < SK_NB; b++) {
         load(b);
         __syncthreads();
         for (int r = 0; r < 16; r++)
-            if (r % (BT / 32) == warp)
+            if (r % (BT / 32) == warp) {
                 for (int j = 0; j < SK_J; j++) {
                     float s = 0.f;
                     for (int k = 0; k < 8; k++)
@@ -261,6 +262,12 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __ha
                     s = warp_sum(s);
                     if (lane == 0) cf[r * SK_J + j] += s;
                 }
+                const Unit8 v = head8(m, row_of(r), b, lane);
+                float q = 0.f;
+                for (int k = 0; k < 8; k++) q += v.v[k] * v.v[k];
+                q = warp_sum(q);
+                if (lane == 0) wq[r] += q;
+            }
         __syncthreads();
     }
     for (int b = 0; b < SK_NB; b++) {
@@ -376,6 +383,7 @@ __global__ void __launch_bounds__(BT) k_build(const Mat m, int tile0, const __ha
         s[32 + r] = __float2half_ru(gm);
         s[48 + r] = __float2half_rn(0.f);
         atomicMax(reinterpret_cast<int *>(gmax), __float_as_int(gm * 1.001f)); // (positive floats compare as ints)
+        atomicMax(reinterpret_cast<int *>(gmax) + 1, __float_as_int(sqrtf(wq[r]) * 1.001f));
     }
 }
 } // namespace
@@ -518,7 +526,7 @@ SketchHost sk_host(const uint8_t * rows, int type, const std::vector<int> & ids,
     return h;
 }
 
-float sk_build(const void * head, const SketchHost & h, void * rot, uint8_t * out) {
+SkMax sk_build(const void * head, const SketchHost & h, void * rot, uint8_t * out) {
     const std::vector<double> & r = h.rot;
     CK(cudaMemcpy(rot, h.sk_tab.data(), h.sk_tab.size() * 2, cudaMemcpyHostToDevice));
     std::vector<double> t(r.size()); // (outputs first, inputs in unit order: as the fp16 tables)
@@ -529,7 +537,7 @@ float sk_build(const void * head, const SketchHost & h, void * rot, uint8_t * ou
     uint8_t * tmp = nullptr;
     const size_t n1 = t.size() * 8, n2 = f.size() * 4, n3 = h.sk_ur.size() * 4;
     CK(cudaMalloc(&tmp, n1 + n2 + n3 + 16));
-    float g = 0.f;
+    SkMax g{0.f, 0.f};
     const auto run = [&]() -> cudaError_t {
         cudaError_t e = cudaMemcpy(tmp, t.data(), n1, cudaMemcpyHostToDevice);
         if (e == cudaSuccess) e = cudaMemcpy(tmp + n1, f.data(), n2, cudaMemcpyHostToDevice);
@@ -542,7 +550,7 @@ float sk_build(const void * head, const SketchHost & h, void * rot, uint8_t * ou
                                                              reinterpret_cast<const double *>(tmp), reinterpret_cast<const float4 *>(tmp + n1),
                                                              reinterpret_cast<const float *>(tmp + n1 + n2), out, reinterpret_cast<float *>(tmp + n1 + n2 + n3));
         e = cudaGetLastError();
-        return e == cudaSuccess ? cudaMemcpy(&g, tmp + n1 + n2 + n3, 4, cudaMemcpyDeviceToHost) : e;
+        return e == cudaSuccess ? cudaMemcpy(&g, tmp + n1 + n2 + n3, sizeof(g), cudaMemcpyDeviceToHost) : e;
     };
     const cudaError_t e = run();
     cudaFree(tmp);

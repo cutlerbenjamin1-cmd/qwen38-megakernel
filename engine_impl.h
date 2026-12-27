@@ -1565,9 +1565,6 @@ struct MKEngine::Impl {
     size_t lane_bytes(int lctx) const;
     // Bufs::da_rec in floats for a context of `rows` rows: a recording pass writes NH of them for every tile up to its position's
     static size_t da_rec_n(int rows) { return (size_t) (rows / ATP + 1) * NH; }
-    // floats of lm_head<16, true>'s logit lines: 32 per (row pair, warp), line k * nwarps + warp for a warp's k-th pair (~16 MB)
-    size_t lmscr_n() const { return (size_t) (VOCAB / 2 + nsm * NW) * 32; }
-    static constexpr size_t LMSCR_SK = (size_t) VOCAB * MAXT / sizeof(float); // the same where only skb_open<MAXT>'s bounds go there
     // a lane's Ctl allocation: the Ctl, then from LANE_DV_OFF on its draft vocabulary (the row count, then up to dv_base +
     // DV_EXTRA ids); the Ctl alone without a draft vocabulary
     size_t lane_ctl_bytes() const {

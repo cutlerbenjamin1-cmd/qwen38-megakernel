@@ -23,6 +23,7 @@ TU = EXPORT + r'''
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 @RNG@;
 @ORTHO@
@@ -205,7 +206,8 @@ EXPORT int mkt_alloc(int must, int fail) {
 struct float2 { float x, y; };
 struct Launch { int top_k; float temp, top_p, min_p; };
 constexpr int TOPK_MAX = 32;
-constexpr float SKM_SL = @SL@f, SKM_SLACK = 0.3f;
+constexpr float SKM_SL = @SL@f, SKM_SLACK = 0.3f, SKM_SCR = @SCR@f;
+constexpr int SKM_FEED = 8;
 using std::min;
 #define __expf mkt_expf // (glibc has the names)
 #define __logf mkt_logf
@@ -215,45 +217,64 @@ static float __fadd_rn(float a, float b) { return a + b; }
 @THETA@
 @CLOSED@
 @PROBS@
-// n rows' logits; what a first pass knows: the best one and each other row with probability kn (percent). Runs the rounds as
-// sk_head_round does, with adversarial garbage in place of the rows never scored, against the sampler on all rows.
-// ret: rounds, or -1: another kept count, kept row or probability
-EXPORT int mkt_rounds(unsigned seed, int n, int shape, int kn, int top_k, float top_p, float min_p, float temp, int * scored) {
+// n rows' logits, and what the first digit alone gives for them: within ds of them, one in 8 at the very edge. What a first pass screens: the best one
+// and each other row with probability kn (percent). Runs the rounds as sk_head_round does, a row's logit handed over where its screened value lies
+// within fac ds of the threshold, against the sampler on all rows (top_k < 0: greedy).
+// ret: rounds, 100: the full pass, or below 0: another kept count, kept row or probability
+EXPORT int mkt_rounds(unsigned seed, int n, int shape, int kn, int top_k, float top_p, float min_p, float temp, float ds, float fac, int * scored) {
     Rng g{seed * 1000003ull + 17};
-    std::vector<float> all(n);
+    std::vector<float> all(n), scr(n);
     const float w = shape == 0 ? 1.5f : shape == 1 ? 6.f : 0.3f;
     for (float & x : all) x = (float) (20.0 + w * g.normal());
     if (shape == 1)
         for (int i = 0; i < n / 4; i++) all[g.next() % n] = all[g.next() % n]; // (ties)
     std::sort(all.begin(), all.end(), [](float a, float b) { return a > b; });
+    for (int i = 0; i < n; i++) {
+        const uint64_t r = g.next();
+        const float x = r % 8 ? 0.02f * (float) g.normal() : (r >> 8 & 1 ? 1.f : -1.f) * ds;
+        scr[i] = all[i] + 0.9999f * std::max(-ds, std::min(ds, x));
+    }
+    const bool greedy = top_k < 0;
     Launch P{top_k, temp, top_p, min_p};
-    const int K = top_k > 0 ? min(top_k, TOPK_MAX) : TOPK_MAX;
+    const int K = greedy ? 1 : top_k > 0 ? min(top_k, TOPK_MAX) : TOPK_MAX;
     std::vector<uint8_t> known(n, 0);
     known[0] = g.next() % 8 != 0; // (now and then the best row is missed too)
     for (int i = 1; i < n; i++) known[i] = (int) (g.next() % 100) < kn;
     known[g.next() % n] = 1;
     float2 c[TOPK_MAX], r[TOPK_MAX];
     float v[TOPK_MAX], e[TOPK_MAX], p[TOPK_MAX], q[TOPK_MAX];
-    const auto list = [&] {
+    std::vector<std::pair<float, int>> first; // (screened value, row)
+    for (int i = 0; i < n; i++)
+        if (known[i]) first.push_back({scr[i], i});
+    std::sort(first.begin(), first.end(), [](auto & a, auto & b) { return a.first > b.first; });
+    if (first.size() > TOPK_MAX) first.resize(TOPK_MAX);
+    for (int m = 0; m < TOPK_MAX; m++) v[m] = m < (int) first.size() ? first[m].first : -INFINITY;
+    float th = greedy ? v[0] - ds : min(skm_theta(v, e, K, top_p, min_p), v[SKM_FEED - 1] - SKM_SCR);
+    std::fill(known.begin(), known.end(), 0);
+    int rounds = 0;
+    *scored = 0;
+    for (;;) {
+        if (!(th > 0.5f)) return 100; // (SKM_LOW)
+        rounds++;
+        for (int i = 0; i < n; i++)
+            if (scr[i] >= th - fac * ds) *scored += 1, known[i] |= all[i] >= th;
         int m = 0;
         for (int i = 0; i < n && m < TOPK_MAX; i++)
             if (known[i]) c[m].x = v[m] = all[i], c[m++].y = (float) i;
+        const int m0 = m;
         for (; m < TOPK_MAX; m++) c[m].x = v[m] = -INFINITY, c[m].y = -1.f;
-    };
-    list();
-    float th = min(skm_theta(v, e, K, top_p, min_p), v[7]); // (SKM_FEED)
-    int rounds = 0;
-    for (;;) {
-        rounds++;
-        for (int i = 0; i < n; i++) known[i] |= all[i] >= th;
-        list();
-        if (skm_closed(v, e, th, K, top_p, min_p)) break;
-        if (rounds > 4) return 100; // (SKM_ROUNDS: the full pass)
-        th = min(skm_theta(v, e, K, top_p, min_p), th - 0.05f);
+        if (greedy || (v[SKM_FEED - 1] >= th && skm_closed(v, e, th, K, top_p, min_p))) break;
+        if (rounds > 4) return 100; // (SKM_ROUNDS)
+        const float d = v[SKM_FEED - 1] >= th ? SKM_SCR : ds;
+        std::vector<float> w(v, v + m0);
+        for (auto & f : first)
+            if (!known[f.second]) w.push_back(std::min(f.first, th));
+        std::sort(w.begin(), w.end(), [](float a, float b) { return a > b; });
+        w.resize(TOPK_MAX, -INFINITY);
+        th = min(skm_theta(w.data(), e, K, top_p, min_p), th - d);
     }
-    *scored = 0;
-    for (uint8_t x : known) *scored += x;
     for (int i = 0; i < TOPK_MAX; i++) r[i].x = all[i], r[i].y = (float) i;
+    if (greedy) return c[0].y == r[0].y ? rounds : -1;
     const int a = cand_probs(c, P, p), b = cand_probs(r, P, q);
     if (a != b) return -1;
     for (int j = 0; j < a; j++)
@@ -300,9 +321,14 @@ class Sketch(unittest.TestCase):
             impl = (ROOT / "engine_impl.h").read_text(encoding="utf-8")
             tu = tu.replace("@FITS@", "\n".join(re.search(p, impl).group(0) for p in (r"static constexpr size_t SK_MAIN_B = .*;", r"static bool sk_fits\(.*")))
             cuh = (ROOT / "sketch.cuh").read_text(encoding="utf-8")
-            tu = tu.replace("@SL@", re.search(r"SKM_SL = ([0-9.e-]+)f;", cuh).group(1))
-            if "fminf(skm_theta(vl, vl + 32, skm_K(P), P.top_p, P.min_p), ms[SKMS_TH + t] - 0.05f)" not in cuh:
-                raise LookupError("sketch.cuh: the next round's threshold changed: update mkt_rounds")
+            tu = tu.replace("@SL@", re.search(r"SKM_SL = ([0-9.e-]+)f;", cuh).group(1)).replace("@SCR@", re.search(r"SKM_SCR = ([0-9.e-]+)f;", cuh).group(1))
+            for one, slots in (("vl[SKM_FEED - 1] - SKM_SCR) : v - ms[SKMS_D + t];", "vl[SKM_FEED - 1] - SKM_SCR);"),
+                               ("(vl[SKM_FEED - 1] >= th && skm_closed(vl, ", "(vl[SKM_FEED - 1] >= h && skm_closed(vl, "),
+                               ("d = vl[SKM_FEED - 1] >= ms[SKMS_TH + t] ? SKM_SCR : ms[SKMS_D + t];", "d = skb_vl(t)[SKM_FEED - 1] >= t0 ? SKM_SCR : ms[SKBS_D + t];"),
+                               ("P.min_p), ms[SKMS_TH + t] - d);", "ms[SKBS_Q + t]), t0 - d);"), ("    sv = fminf(sv, th);\n", "skm_below(bv, bk, t0, b.x, "),
+                               ("lo = ms[SKMS_TH + t] - ds, hi = ms[SKMS_PV + t] + ds;", "lo = ms[SKBS_TH + ht] - ms[SKBS_D + ht], hi = ms[SKBS_PV + ht] + ms[SKBS_D + ht];")):
+                if one not in cuh or slots not in cuh:
+                    raise LookupError(f"sketch.cuh: a round's rule changed ({one!r}, {slots!r}): update mkt_rounds")
             src.write_text(tu, encoding="utf-8")
             lib = Path(cls.dir, "sketch.dll" if os.name == "nt" else "sketch.so")
             r = subprocess.run(cmd(src.name, lib.name), cwd=cls.dir, capture_output=True, text=True, errors="replace", timeout=300)
@@ -318,7 +344,7 @@ class Sketch(unittest.TestCase):
             cls.lib.mkt_fits.argtypes = [ctypes.c_longlong] * 2
             cls.lib.mkt_main_bytes.restype = ctypes.c_longlong
             cls.lib.mkt_errors.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-            cls.lib.mkt_rounds.argtypes = [ctypes.c_uint] + [ctypes.c_int] * 4 + [ctypes.c_float] * 3 + [ctypes.POINTER(ctypes.c_int)]
+            cls.lib.mkt_rounds.argtypes = [ctypes.c_uint] + [ctypes.c_int] * 4 + [ctypes.c_float] * 5 + [ctypes.POINTER(ctypes.c_int)]
         except BaseException:
             shutil.rmtree(cls.dir, ignore_errors=True)
             raise
@@ -372,22 +398,29 @@ class Sketch(unittest.TestCase):
         self.assertTrue(0.9 < o[1] < 1.08, o[1])
         self.assertLess(o[2], 6.0)
 
-    def test_the_thresholds_settle_what_the_sampler_keeps(self):
-        n, more, full = 0, 0, 0
-        self.assertIn("P.top_p, P.min_p), vl[SKM_FEED - 1]) : v;", (ROOT / "sketch.cuh").read_text(encoding="utf-8"))
-        self.assertIn("SKM_ROUNDS = 4;", (ROOT / "sketch.cuh").read_text(encoding="utf-8"))
+    def rounds(self, fac, seeds, sets):
+        n, more, full, bad = 0, 0, 0, 0
         scored = ctypes.c_int()
         for shape in range(3):
             for kn in (0, 5, 50, 95):
-                for top_k, top_p, min_p in ((20, 0.95, 0), (0, 0.95, 0), (5, 0.8, 0), (1, 0.95, 0), (20, 1, 0), (0, 1, 0), (0, 1, 0.05), (20, 0.95, 0.1),
-                                            (40, 0.5, 0), (20, 0.999, 0), (32, 0.9999, 0.001)):
-                    for seed in range(40):
-                        r = self.lib.mkt_rounds(seed, 300, shape, kn, top_k, top_p, min_p, 0.7, ctypes.byref(scored))
-                        self.assertGreater(r, 0, (r, seed, shape, kn, top_k, top_p, min_p))
-                        n, more, full = n + 1, more + (r > 1), full + (r == 100 and kn > 0)
+                for top_k, top_p, min_p in sets:
+                    for seed in range(seeds):
+                        r = self.lib.mkt_rounds(seed, 300, shape, kn, top_k, top_p, min_p, 0.7, 0.9, fac, ctypes.byref(scored))
+                        n, more, full, bad = n + 1, more + (1 < r < 100), full + (r == 100 and kn > 0), bad + (r < 0)
+        return n, more, full, bad
+
+    SETS = ((20, 0.95, 0), (0, 0.95, 0), (5, 0.8, 0), (1, 0.95, 0), (20, 1, 0), (0, 1, 0), (0, 1, 0.05), (20, 0.95, 0.1), (40, 0.5, 0), (20, 0.999, 0), (32, 0.9999, 0.001), (-1, 1, 0))
+
+    def test_the_thresholds_settle_what_the_sampler_keeps(self):
+        self.assertIn("SKM_ROUNDS = 4;", (ROOT / "sketch.cuh").read_text(encoding="utf-8"))
+        n, more, full, bad = self.rounds(1.0, 40, self.SETS)
+        self.assertEqual(bad, 0)
         self.assertGreater(more, 10)  # (the further rounds were tried)
         self.assertLess(more, n // 2)
-        self.assertLess(full, n // 500)
+        self.assertLess(full, n // 50)
+
+    def test_a_screen_that_is_too_narrow_loses_words(self):
+        self.assertGreater(self.rounds(0.0, 10, self.SETS)[3], 10)
 
     def test_the_main_heads_table_takes_only_what_the_cache_and_the_chunk_leave(self):
         need, margin = self.lib.mkt_main_bytes(), 384 << 20
@@ -419,7 +452,7 @@ class Sketch(unittest.TestCase):
         head = src[src.index("template <int TL, bool TOPK = false, bool FULL = false"):]
         head = head[:head.index("\n}\n")]
         self.assertEqual(re.findall(r"if \(a\[[01]\]\[\w+\] > bv", head), [])
-        self.assertEqual(len(re.findall(r"if \(v[01] > bv\[\w+\]\)", head)), 6)  # (16 rows, up to 8, the slots' draft heads: two words each)
+        self.assertEqual(len(re.findall(r"if \(v[01] > bv\[\w+\]\)", head)), 4)  # (the main head, the slots' draft heads: two words each)
         self.assertIn("m[LV ? LM_LVB + warp : LM_BEST] = b;", head)
 
     def test_a_batched_row_is_rounded_by_its_own_position(self):

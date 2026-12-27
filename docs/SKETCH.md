@@ -2,7 +2,7 @@
 
 The output layer has 248,320 rows of 5,120 weights, 1 GB. The main model needs about 20 of the products per token, the draft head 1 to 20.
 A sketch keeps a few hundred bytes of signs and factors per row instead of 4,200. A pass over it estimates every product; the rows that
-can matter are then scored exactly, with the full pass's own kernel code, so a served value has the same bits.
+can matter are then scored exactly, with the full pass's own arithmetic, so a served value has the same bits.
 
 Code: `sketch.cu` (builds the tables at load), `sketch.cuh` (the passes), `mk_shared.cuh` (layouts and constants, `SK_*` and `SD_*`).
 Switches: `MK_DRAFT_SK`, `MK_HEAD_SK`, policy keys `dsk`, `msk` ([CONFIGURATION.md](CONFIGURATION.md)).
@@ -10,7 +10,8 @@ Switches: `MK_DRAFT_SK`, `MK_HEAD_SK`, policy keys `dsk`, `msk` ([CONFIGURATION.
 - **Draft head** (`sk_draft_head`): a table of the draft vocabulary, 344 bytes a row (11 MiB). The best 8 estimates of each block are scored exactly.
   A draft may be any token, so nothing needs a proof.
 - **Main head** (`sk_head_open`, `sk_head_round`): a table of every row, one bit per weight, 696 bytes a row (165 MiB). Every row whose upper bound
-  reaches a threshold is scored exactly. The chance that a served row misses a word it needs is below 1e-12, by the proof below.
+  reaches a threshold is screened on int8 activations, and those that come near it are scored exactly, on [two int8 digits](#two-digits). The chance
+  that a served row misses a word it needs is below 1e-12, by the proof below.
 
 ## The draft head's table
 
@@ -29,7 +30,7 @@ drawn once from a fixed seed, uniformly (Haar: the QR factor of independent norm
 3. Kept: s (32 bytes a block), g (fp16), per direction the coefficient d_j = cf_j + <v, u_j> - sum_b g_b <s_b, u_jb R_b> (int8 times one step per row), the
    bound's number rho.
 
-For an activation row h (the int8 activations, as the exact kernels read them) the estimate is
+For an activation row h (both int8 digits, as the exact kernels read it) the estimate is
 
     E = <c, h> + sum_j d_j <u_j, h> + sum_b g_b <s_b, h_b R_b>
 
@@ -69,6 +70,24 @@ is exact for every draft head), so it is independent of R even if the drafts wer
 served.
 
 A year of decoding without a pause is about 5e9 rows: the chance of one wrong row in it is below 0.5%.
+
+## Two digits
+
+Decode rounds the inputs of its weight products to int8, one step per 32 values. In front of the output layer it keeps what the rounding leaves over as a
+second int8 number, in 1/128 of the step (`digit2`), and a word's logit is the sum over both (`rows2`). The error that is left is below 1e-7 nats in every
+row; the first digit alone costs 0.00002 to 0.00005 nats in the mean.
+
+Two digits for every row whose bound reaches the threshold would double the work of the longest step (up to 26,000 rows in a sampled launch of 8 tokens).
+So the first digit screens. With e the second digit's part of the activation row,
+
+    |<w, h> - <w, first digit>| = |<w, e>| <= |w| |e|   (Cauchy-Schwarz)
+
+and `sk_dist` is that distance with the layer's largest |w| (`sk_wmax`, from the table's build), times the norm scale, plus 0.01 for the rounding of the two sums:
+about 0.9 logits, while the second digit moves a logit by 0.013 (standard deviation) and by about 0.1 at most. Only a word whose screened logit lies within the distance of
+the threshold is scored on both digits (`sk_exact`), some 20 per activation row. No chance is involved, so nothing is added to the proof below. A screened
+value never enters a list; it only helps to set a threshold, which the exact values then confirm, or another round lowers it.
+
+The full pass reads both digits of every row (8 tokens at most fit shared memory; 16 rows take two passes). The draft heads read the first digit.
 
 ## The kernels' own rounding
 
