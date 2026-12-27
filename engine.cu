@@ -2192,7 +2192,8 @@ void MKEngine::last_cycle(int * info, float * conf, float * rows, float * props)
     std::copy(c.tok, c.tok + MAXD, info + 5);
     std::copy(c.tgt, c.tgt + MAXD, info + 21);
     if (conf) std::copy(c.dconf, c.dconf + MAXD, conf);
-    if (rows && T > 0) CK(cudaMemcpy(rows, p_->hb.cand, (size_t) T * TOPK_MAX * sizeof(float2), cudaMemcpyDeviceToHost));
+    const int lists = T > 0 ? T : c.n_out > 0 && p_->wd_mode == MODE_PREFILL ? 1 : 0; // (a prompt's last row alone has one)
+    if (rows && lists > 0) CK(cudaMemcpy(rows, p_->hb.cand, (size_t) lists * TOPK_MAX * sizeof(float2), cudaMemcpyDeviceToHost));
     if (props && nd > 0) CK(cudaMemcpy(props, p_->hb.dq, (size_t) nd * TOPK_MAX * sizeof(float2), cudaMemcpyDeviceToHost));
 }
 

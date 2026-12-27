@@ -151,7 +151,8 @@ class MKEngine {
     // info[37]: its rows T (0: no step since the prefill), accepted drafts, drafts made for the next step, the next step's
     // position, how those were drawn (Ctl::dsmp), then tok[16] (the last token and those drafts) and tgt[16] (the last
     // step's targets). Optional, for sampled replies: conf[16], the drafts' confidences; rows [T][32][2], the step's
-    // candidate lists (logit, token id's bits); props [drafts][32][2], the drafts' proposals (probability, id's bits)
+    // candidate lists (logit, token id's bits), after a prefill the prompt's last row's [1][32][2]; props [drafts][32][2],
+    // the drafts' proposals (probability, id's bits)
     void last_cycle(int * info, float * conf, float * rows, float * props);
     // MK_EXACT=1 at construction: prefill results independent of the chunking (see engine_impl.h `exact`).
     bool exact() const;

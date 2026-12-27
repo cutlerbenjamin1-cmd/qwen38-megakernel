@@ -36,7 +36,7 @@ CASES = ("penalty", "pen_alloc", "slots_dup", "slot_ck", "slots_oom", "slots_fit
          "slots_deep", "slots_sketch", "slots_stale", "slots_share_q8", "slots_share_D", "slots_share_F",
          "slots_edges_q8", "slots_edges_F", "slots_rows", "api_guards", "cancel", "cancel_F", "cancel_F640", "ck_exact", "api", "slots_own", "feed_q8", "feed_F", "step_ahead",
          "draft_list", "block_rule",
-         "rows_q8", "rows_F", "slots_bits_q8", "slots_bits_F", "last_window_q8", "last_window_F", "last_fault_q8", "last_fault_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
+         "rows_q8", "rows_F", "prompt_row_q8", "prompt_row_F", "slots_bits_q8", "slots_bits_F", "last_window_q8", "last_window_F", "last_fault_q8", "last_fault_F", "calls", "reuse_calls", "null_out", "prompt_pieces")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -2966,6 +2966,72 @@ def case_rows_q8(L):
 
 def case_rows_F(L):
     return decoded_rows(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
+
+
+def prompt_row(L, env):
+    """The logits of a prompt's last row are the same row's in a decode launch of 1, 5 or 8 rows: the best 32 words, their order
+    and their bits, whether the launch scores every word (a prompt's last row) or the ones its table leaves (decode). Both read the
+    same rows before it, a prompt that decode and mk_feed go on from. The control reads those tokens as one prompt: prefill's rows
+    have other bits than decode's, so the lists must differ."""
+    import spec_cycles as sc
+    os.environ.update({"MK_HEAD_SK": "1", **env})
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+    K, LIST, ok, whole = 24, sc.TOPK_MAX * 8, True, []
+    every = "stop=0,drop=0,droplast=0"  # (no gate: a launch holds every draft)
+    for depth, runs in ((0, (("", 1),)), (7, ((f"dctx=1,{every}", 5), (every, 8)))):
+        E = Own(L, depth, 8192)
+        tap, toks = sc.Tap(L, E.h), E.tok(PROMPT)
+        N = len(toks)
+
+        def last(call, *a):  # (the list of the row whose token `call` returns)
+            call(*a)
+            assert tap.read()["T"] == 0
+            return bytes(tap.rows)[:LIST]
+
+        def again():
+            L.mk_reset(E.h)
+            E.prefill(toks)
+
+        for policy, rows in runs:
+            assert L.mk_set_policy(E.h, policy.encode()) == 0 and L.mk_set_sampling(E.h, 1.0, 1.0, 32, 0.0, 5) == 0, err(L)
+            L.mk_reset(E.h)
+            reply, decode = [E.prefill(toks)], []
+            while len(decode) < K:  # (row k of a launch reads the reply up to its k-th accepted draft)
+                reply += E.step()
+                c = tap.read()
+                decode += [(c["T"], r) for r in c["rows"][:c["acc"] + 1]]
+            prompt, fed = [], []
+            for j in range(K):
+                again()
+                if j:
+                    fed.append(last(E.feed, N, reply[:j]))
+                assert L.mk_truncate(E.h, N + j) == 0, err(L)
+                prompt.append(last(E.prefill, reply[j:j + 1]))
+                L.mk_reset(E.h)
+                whole.append((decode[j][1], last(E.prefill, toks + reply[:j + 1])))
+            wide = sum(t == rows for t, _ in decode[:K])
+            full = all(len(sc.unpack(r)) == sc.TOPK_MAX for _, r in decode[:K])
+            ok &= check(wide >= K // 2 and full, f"{depth} drafts, policy {policy!r}: {wide} of {K} rows from launches of {rows}, 32 words each")
+            for what, got in (("a prompt's last row", prompt), ("the last of 1 to 5 fed rows", fed)):
+                bad = [j for j, r in enumerate(got) if r != decode[j][1]]
+                ok &= check(not bad, f"launches of {rows}: {what} has the decode launch's list at {len(got) - len(bad)} of {len(got)} positions"
+                                     + (f" (not at {bad})" if bad else ""))
+        L.mk_free(E.h)
+    far = 0.0
+    for a, b in whole:
+        a, b = dict(sc.unpack(a)), dict(sc.unpack(b))
+        far = max([far] + [abs(a[t] - b[t]) for t in a.keys() & b.keys()])
+    other = sum(a != b for a, b in whole)
+    ok &= check(other > 0, f"the control, the same tokens read as one prompt: {other} of {len(whole)} lists have other bits, at most {far:.3g} apart in a word")
+    return ok
+
+
+def case_prompt_row_q8(L):
+    return prompt_row(L, {})
+
+
+def case_prompt_row_F(L):
+    return prompt_row(L, {"MK_KV": "K*=5r,V*=5", "MK_KV_WIN": "2048"})
 
 
 def last_window(L, env):
