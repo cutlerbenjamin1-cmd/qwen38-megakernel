@@ -5585,7 +5585,8 @@ __device__ __forceinline__ int draft_reuse_row(int k, int a, int T, const volati
     w = best < 0 ? 0.f : (float) ((REUSE_W >> (4 * ((len - 1) * 4 + (conf >= .35f) + (conf >= .65f) + (conf >= .9f)))) & 15) * .1f;
     return best;
 }
-// the draft drawn from the mix, as draft_sample from q'; -1: one of the two has no finite best logit, nothing is written.
+// the draft drawn from the mix, as draft_sample from q'; -1, and dst as it was: one of the two has no finite best logit, or
+// the mix holds no word (w = 1 weighs the draft head's words 0, and a full list has no room for the old row's best).
 // c: the draft head's candidates in shared memory with room for 3 more rows (SM_CAND, whose rows 1 .. a draft head leaves
 // unused); j: the old row in cB.cand; lse, conf: the draft head's log-sum-exp and confidence. c[REUSE_CONF].x: the mix's
 // largest probability, the confidence for the gates
@@ -5622,6 +5623,7 @@ __device__ __noinline__ int draft_reuse_ol(int top_k, float temp, float top_p, f
     c[REUSE_CONF].x = fminf(fmaxf(top, (1.f - w) * conf), 1.f);
     float s = 0.f;
     for (int i = 0; i < n; i++) s += mix[i].x;
+    if (!(s > 0.f)) return -1;
     float x = urand(seed ^ 0xD1B54A32D192ED03ull, pos) * s;
     int pick = -1;
     for (int i = 0; i < n; i++) {

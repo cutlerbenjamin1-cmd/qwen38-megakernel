@@ -46,7 +46,7 @@ TU = EXPORT + r"""
 using std::min;
 using std::max;
 struct float2 { float x, y; };
-constexpr int TOPK_MAX = 32, MAXD = 8, V = 6, REUSE_CONF = 4 * TOPK_MAX - 1;
+constexpr int TOPK_MAX = @TOPK@, MAXD = 8, V = 6, REUSE_CONF = 4 * TOPK_MAX - 1;
 static float2 make_float2(float x, float y) { return {x, y}; }
 static int __float_as_int(float x) { int i; memcpy(&i, &x, 4); return i; }
 static float __int_as_float(int x) { float f; memcpy(&f, &x, 4); return f; }
@@ -74,6 +74,15 @@ EXPORT int mkt_rule(int blk, int top_k, float temp, float top_p, float min_p, un
     for (int i = 0; i < T; i++) C.tok[i] = tok[i], tg[i] = -7;
     sample_targets_ol(MODE_DECODE, top_k, temp, top_p, min_p, seed, T, T, tg, cand, dq);
     return cB.err[0];
+}
+// the draft from the draft head's list c mixed with the old row `old` at weight w; dq as draft_reuse_ol leaves it
+EXPORT int mkt_reuse(int top_k, float temp, float top_p, float min_p, unsigned long long seed, const float2 * c, const float2 * old, float w,
+                     float2 * dq) {
+    float2 sm[4 * TOPK_MAX];
+    memcpy(sm, c, TOPK_MAX * sizeof(float2));
+    memcpy(CAND, old, TOPK_MAX * sizeof(float2));
+    cB.cand = CAND;
+    return draft_reuse_ol(top_k, temp, top_p, min_p, seed, sm, 0, w, 0.f, 0.5f, dq, 1);
 }
 // `replies` replies of 3 tokens and more after the prompt (0, 1), K drafts a launch. pt / qt: target and drafter [a][b][x]
 // after the tokens a, b. rule: 0 per token, 1 block, 2 alternating launch by launch (a slot alone and beside others: a launch
@@ -170,8 +179,8 @@ def law(p):
     return [q for q, _, _ in out]
 
 
-def build(d, salt=SALT, name="rules", flags=()):
-    """the library in directory d; None: no compiler. salt: launch_salt's value (a control)"""
+def build(d, salt=SALT, name="rules", flags=(), topk=TOPK_MAX):
+    """the library in directory d; None: no compiler. salt: launch_salt's value (a control). topk: the words a list holds"""
     cmd = compiler(d)
     if cmd is None:
         return None
@@ -180,7 +189,7 @@ def build(d, salt=SALT, name="rules", flags=()):
         raise LookupError("launch_salt changed: update tests/test_spec_block.py")
     src, lib = Path(d, name + ".cpp"), Path(d, name + (".dll" if os.name == "nt" else ".so"))
     w = re.search(r"^constexpr unsigned long long REUSE_W = .*$", Path(ROOT, "qwen38_mk.cu").read_text(encoding="utf-8"), re.M)
-    src.write_text(TU.replace("@WEIGHTS@", w.group(0)).replace("@FUNCS@", funcs.replace(SALT, salt)), encoding="utf-8")
+    src.write_text(TU.replace("@TOPK@", str(topk)).replace("@WEIGHTS@", w.group(0)).replace("@FUNCS@", funcs.replace(SALT, salt)), encoding="utf-8")
     line = cmd(src.name, lib.name) + list(flags)
     r = subprocess.run(line, cwd=d, capture_output=True, text=True, timeout=300)
     if r.returncode:
@@ -192,13 +201,17 @@ def build(d, salt=SALT, name="rules", flags=()):
                           ctypes.POINTER(c_ll)]
     L.mkt_rule.argtypes = [c_int, c_int, c_float, c_float, c_float, c_ull, c_int, c_int, ctypes.POINTER(c_int), ctypes.c_char_p,
                            ctypes.c_char_p, ctypes.POINTER(c_int)]
+    L.mkt_reuse.argtypes = [c_int, c_float, c_float, c_float, c_ull, ctypes.c_char_p, ctypes.c_char_p, c_float, ctypes.c_char_p]
     return L
 
 
-def run(L, seed, replies, drafts, rule, gate=0.0, chain2=0, edge=0, reuse=0, start=0, **kw):
+def run(L, seed, replies, drafts, rule, gate=0.0, chain2=0, edge=0, reuse=0, start=0, keep=V, **kw):
     """(how many standard deviations the replies' chi-square lies above its mean, launches per reply, drafts per launch, drafts from a
-    mix with a rejected row per launch)"""
+    mix with a rejected row per launch). keep: the target's words per row, its best ones, as top_k leaves them"""
     p, q = tables(seed, **kw)
+    if keep < V:
+        p = [[x if x >= sorted(r)[-keep] else 0.0 for x in r] for r in p]
+        p = [[x / sum(r) for x in r] for r in p]
     flat = [(ctypes.c_double * V ** 3)(*sum(t, [])) for t in (p, q)]
     cnt, made = (ctypes.c_longlong * V ** OUT)(), (ctypes.c_longlong * 2)()
     n = L.mkt_run(*flat, replies, drafts, rule, gate, chain2, edge, reuse, 1000003 * seed + start, cnt, made)
@@ -243,6 +256,31 @@ class SpecBlock(unittest.TestCase):
                     self.assertLess(abs(z), 5)
                     self.assertEqual(2.2 < made < 6.8, shape[1] > 0 or shape[0] < 7)  # (the gate stops some chains, not all)
                     self.assertEqual(mixed > 0.02, shape[4] == 1)
+
+    def test_a_full_draft_list_follows_the_target(self):
+        """lists of 3 words: the draft head's own fill them, so an old row's words often have no room"""
+        L = build(self.dir, name="three", topk=3)
+        self.addCleanup(unload, L)
+        for seed in (4, 5, 6):
+            z, _, _, mixed = run(L, seed, REPLIES, 4, 1, reuse=1, keep=3, alpha=2.0, mix=1.0)
+            self.assertLess(abs(z), 5, seed)
+            self.assertGreater(mixed, 0.02)
+
+    def test_a_mix_is_a_distribution_or_none(self):
+        """32 words of the draft head's and an old row whose best word is none of them: no mix at weight 1, the rest of it below"""
+        head = [(x, -0.01 * x) for x in range(TOPK_MAX)]
+        for top_k, temp, min_p in ((0, 0.7, 0.05), (32, 1.0, 0.0), (64, 1.5, 0.0)):
+            for old, w, ok in (([(40, 5.0), (3, 4.0)], 1.0, False), ([(40, 5.0), (3, 4.0)], 0.9, True), ([(3, 5.0), (40, 4.0)], 1.0, True),
+                               ([(3, 5.0)], 1.0, True)):
+                dq = ctypes.create_string_buffer(b"\x55" * 8 * TOPK_MAX, 8 * TOPK_MAX)
+                d = self.L.mkt_reuse(top_k, temp, 1.0, min_p, 7, spec_cycles.pack(head), spec_cycles.pack(old), w, dq)
+                q = spec_cycles.unpack(dq.raw, end=True)
+                with self.subTest(top_k=top_k, old=old, w=w):
+                    if ok:
+                        self.assertAlmostEqual(sum(x for _, x in q), 1.0, places=5)
+                        self.assertGreater(dict(q)[d], 0)
+                    else:
+                        self.assertEqual((d, dq.raw), (-1, b"\x55" * 8 * TOPK_MAX))
 
     def test_a_policy_switched_inside_a_reply_follows_the_target(self):
         for drafts, gate in ((4, 0.0), (7, 0.35)):
