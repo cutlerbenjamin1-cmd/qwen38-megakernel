@@ -9,7 +9,8 @@ that fails anywhere in a park or a side request's start loses no chunk, and no l
 one that fails in the copies a side request makes is a full store, and one in an unpark leaves an empty sequence.
 Without the live state in the copies (MK_STORE_LIVE=0) the KV rows and the checkpoints come back the same. After every park
 state_files.cu's keep_rows / keep_ck read the same bytes from the entry as from the device, and keep_put_rows puts them back;
-rows, sizes and checkpoints that are not there are refused."""
+rows, sizes and checkpoints that are not there are refused. With exact reuse keep_ck refuses a checkpoint behind a reply's rows, and
+keep_put one that lies in the last partition of this context when its rows come from a longer one."""
 import ctypes
 import os
 import re
@@ -84,7 +85,8 @@ static cudaError_t cudaMemcpy(void * d, const void * s, size_t n, int) {
     memcpy(d, s, n);
     return cudaSuccess;
 }
-constexpr int MAXD = 8, NKV = 2, HD = 64, N_ATT_SLOTS = 3;
+constexpr int MAXD = 8, NKV = 2, HD = 64, N_ATT_SLOTS = 3, ATT_BUCKET = 32; // (small partitions: the contexts here are)
+static void check_ids(const std::vector<int> &, size_t) {}
 struct Ctl { int n = 0, dn_c = 0, mtp_valid = 0; };
 struct MKCudaError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct MKEngine {
@@ -104,6 +106,7 @@ struct MKEngine {
     int keep_rows(int id, int a, int b, char * buf, int cap);
     int keep_ck(int id, int pos, char * buf, int cap, int * mtp_valid);
     void keep_put_rows(int a, int b, int upto, const char * buf, int n);
+    void keep_put(const std::vector<int> & toks, const std::vector<int> & grids, int mtp_valid, const char * block, int n);
 };
 struct MKEngine::Impl {
 @AFTER@
@@ -134,10 +137,19 @@ struct MKEngine::Impl {
     };
     unsigned long long ck_wgen = 0;
     std::vector<CkSlot> ck;
-    struct Book { std::vector<int> seq; Ctl ctl{}; std::vector<int> spans; int kv_top = 0; };
+    struct Span { int pos, nx, ny; };
+    struct Book { std::vector<int> seq; Ctl ctl{}; std::vector<Span> spans; int kv_top = 0, lend_end = 0; };
     bool keep_live = true;
     std::vector<int> seq, lanes;
-    int kv_top = 0, live = -1;
+    std::vector<Span> spans;
+    int kv_top = 0, live = -1, resp0 = 0, lend_end = 0;
+    bool exact = false, kv_ringed = false; // (mkt_takes, keep_ok)
+    int last_window() const { return exact && hb.kvq8 ? 16384 : 0; }
+@OWNROWS@
+    void rope_sync() {}
+    void dv_rebuild(int, const std::vector<Span> &) {}
+    std::vector<int> ck_assign(const std::vector<int> &, int, int) { return {0}; }
+    void ck_restore(int si) { hctl = ck[si].ctl; }
     Ctl hctl{};
     bool memlog = false;
 @RINGVB@
@@ -163,10 +175,10 @@ struct MKEngine::Impl {
     size_t ring_bytes() const;
     Book book_get() const {
         Book k;
-        k.seq = seq, k.ctl = hctl, k.kv_top = kv_top;
+        k.seq = seq, k.ctl = hctl, k.kv_top = kv_top, k.lend_end = lend_end;
         return k;
     }
-    void book_set(const Book & k) { seq = k.seq, hctl = k.ctl, kv_top = k.kv_top; }
+    void book_set(const Book & k) { seq = k.seq, hctl = k.ctl, kv_top = k.kv_top, lend_end = k.lend_end; }
     void hs_quiesce() {}
     double wd_long() const { return 0.0; }
     void wait_all(const char *, double) {}
@@ -234,6 +246,7 @@ struct MKEngine::Impl {
 @PINBUF@
     char * keep_stage(size_t n);
     int keep_hi = 0;
+    bool keep_longer = false;
 };
 void MKEngine::reset() { // (engine.cu's: the recurrent state and the bookkeeping, no KV row)
     Impl & I = *p_;
@@ -354,7 +367,7 @@ static std::string kept(int a, int b) { // rows a .. b - 1 as keep_rows writes t
     return s;
 }
 static bool keep_ok(int id) {
-    const MKEngine::Impl::Parked & e = I.parked.at(id);
+    MKEngine::Impl::Parked & e = I.parked.at(id);
     const size_t d2h = D2H, h2d = H2D, ktb = I.kv_token_bytes(); // (the copies the other checks count: not these)
     const int a = (int) (RNG() % (unsigned) e.top), b = a + 1 + (int) (RNG() % (unsigned) (e.top - a));
     const std::string want = kept(a, b);
@@ -379,6 +392,16 @@ static bool keep_ok(int id) {
                 return ERR = "keep_ck: other bytes", false;
             if (!throws([&] { E.keep_ck(k, c.pos, &got[0], (int) ck.size() - 1, &mtp); }) || !throws([&] { E.keep_ck(k, -1, &got[0], INT_MAX, &mtp); }))
                 return ERR = "keep_ck: a position or a buffer that does not fit was taken", false;
+            // exact reuse: the rows before lend_end - 1 are a prompt's
+            int & end = k ? e.book.lend_end : I.lend_end;
+            const int end0 = end;
+            I.exact = true;
+            end = c.pos + 1;
+            const bool inside = !throws([&] { E.keep_ck(k, c.pos, &got[0], (int) ck.size(), &mtp); });
+            end = c.pos;
+            const bool behind = throws([&] { E.keep_ck(k, c.pos, &got[0], (int) ck.size(), &mtp); });
+            I.exact = false, end = end0;
+            if (!inside || !behind) return ERR = "keep_ck: a checkpoint behind a reply was taken, or one of the prompt refused", false;
         }
     }
     // back into an engine without a sequence, in two files of which the first counts to `cut` only
@@ -498,6 +521,27 @@ EXPORT void mkt_init(int q8, int ctx, int chunk, int budget, int kvrc, int exact
 }
 EXPORT void mkt_main_rows(int n) { I.hb.kvn = n; }
 EXPORT void mkt_keep_live(int on) { I.keep_live = on != 0; }
+// T rows as this context saved them, or a longer one (whose main buffers held the rows that are zeros here), then the conversation as
+// of position P: 0 taken, 1 refused for the longer context, 2 refused otherwise, 3 taken with other bookkeeping
+EXPORT int mkt_takes(int exact, int longer, int T, int P) {
+    I.seq.clear();
+    I.exact = exact != 0, I.kv_ringed = true;
+    std::string b;
+    for (const Arr & x : arrays()) {
+        std::string r((size_t) T * x.rb, 'r');
+        if (!longer && T > held_rows()) std::fill(r.begin() + (size_t) held_rows() * x.rb, r.end(), '\0');
+        b += r;
+    }
+    const std::string ck(I.ck_block_bytes() + I.ring_bytes_ck, 'c');
+    try {
+        E.keep_put_rows(0, T, T, b.data(), (int) b.size());
+        E.keep_put(std::vector<int>((size_t) P, 1), {}, P, ck.data(), (int) ck.size());
+    } catch (const std::runtime_error & e) {
+        ERR = e.what();
+        return strstr(e.what(), "larger context") ? 1 : 2;
+    }
+    return (int) I.seq.size() == P && I.lend_end == P + 1 ? 0 : 3;
+}
 EXPORT void mkt_seed(unsigned s) { RNG.seed(s), BYTE = s * 2654435761u + 1; }
 EXPORT void mkt_note(int on) { NOTE = on != 0; }
 EXPORT void mkt_ckgen(int on) { CKGEN = on != 0; }
@@ -804,7 +848,7 @@ STORE = ("char * MKEngine::Impl::hs_take() {", "char * MKEngine::Impl::hs_new() 
 
 
 KEEP = ("auto MKEngine::Impl::keep_entry(int id) -> Parked * {", "char * MKEngine::Impl::keep_stage(size_t n) {",
-        "int MKEngine::keep_rows(", "int MKEngine::keep_ck(", "void MKEngine::keep_put_rows(")
+        "int MKEngine::keep_rows(", "int MKEngine::keep_ck(", "void MKEngine::keep_put_rows(", "void MKEngine::keep_put(")
 
 
 def _tu():
@@ -831,6 +875,7 @@ def _tu():
         "@PIECE@": _one(impl, r"^ *struct HsPiece \{[^\n]*$", "struct HsPiece"),
         "@LIVEB@": _one(impl, r"^ *size_t live_bytes\(\) const \{[^\n]*\}$", "live_bytes"),
         "@CKITEM@": _one(impl, r"^ *size_t ck_item_bytes\(bool ring_ok\) const \{[^\n]*\}$", "ck_item_bytes"),
+        "@OWNROWS@": _one(impl, r"^(( *)int own_rows_from\(int kvn\) const \{\n.*?^\2\})", "own_rows_from"),
         "@SEQTOP@": _one(impl, r"^ *int seq_top\(\) const \{[^\n]*\}$", "seq_top"),
         "@CKBLOCK@": _one(impl, r"^ *size_t ck_block_bytes\(\) const \{[^\n]*\}$", "ck_block_bytes"),
         "@AFTER@": _one(impl, r"^(( *)template <class F> static void after_launch\([^\n]*\{\n.*?^\2\})", "after_launch"),
@@ -920,6 +965,16 @@ class ParkCopies(_Case):
         # with and without side_unpark / side_end_park, kept sequences dropped by a full store, checkpoint blocks kept by
         # a park over the shadow and left in their slots by an unpark)
         self.assertTrue(all(n > 20 for n in total), total)
+
+    def test_a_longer_contexts_conversation_ends_before_the_last_partition(self):
+        """main buffers of 160 rows and a window of one partition (32 here): from row 192 on a row depends on its context's length"""
+        for exact, longer, P, want in ((1, 1, 160, 0), (1, 1, 192, 0), (1, 1, 224, 1), (1, 1, 384, 1), (1, 0, 224, 0), (1, 0, 384, 0), (0, 1, 384, 0)):
+            self.init(main=160)
+            self.assertEqual(self.L.mkt_takes(exact, longer, 384, P), want, (exact, longer, P, self.err()))
+        self.init(main=160)  # (what the last conversation's rows were does not count for the next one)
+        self.assertEqual([self.L.mkt_takes(1, longer, 384, 384) for longer in (1, 0, 1)], [1, 0, 1], self.err())
+        self.init()  # (main buffers as long as the context: no row falls back)
+        self.assertEqual(self.L.mkt_takes(1, 1, 384, 384), 0, self.err())
 
     def test_a_park_after_an_unpark_copies_only_the_rows_written_since(self):
         self.init()
