@@ -2503,7 +2503,8 @@ def case_draft_list(L):
 def case_block_rule(L):
     """The two verify rules of sampled drafts: every cycle's drafts, accepted count and next token are what a second copy of
     the rules (spec_cycles.py) gets from the lists the device drew from. Block verification accepts more of the same chains; a
-    policy switched inside a reply and a greedy request change nothing of that."""
+    policy switched inside a reply and a greedy request change nothing of that. With top_k 32 and no other cut the draft head's
+    words fill a proposal's 32 places, which leaves an old row's words none (draft_reuse_ol)."""
     import spec_cycles as sc
     L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
     L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
@@ -2520,7 +2521,8 @@ def case_block_rule(L):
         assert L.mk_set_penalty(h, presence, 0.0) == 0 and L.mk_prefill(h, *prompt) >= 0, err(L)
 
     for policy, smp, presence in ((b"blk=0", (1.0, 0.95, 20, 0.0), 0.0), (b"blk=1", (1.0, 0.95, 20, 0.0), 0.0),
-                                  (b"blk=1", (0.7, 1.0, 32, 0.05), 0.6), (b"", (1.0, 0.95, 20, 0.0), 0.0)):
+                                  (b"blk=1", (0.7, 1.0, 32, 0.05), 0.6), (b"", (1.0, 0.95, 20, 0.0), 0.0),
+                                  *((b"", (t, 1.0, 32, 0.0), pen) for t in (0.7, 1.0, 1.5) for pen in (0.0, 0.6))):
         cycles, wrong, near = [], [], 0
         for seed in range(1, 5):
             begin(policy, seed, smp, presence)
@@ -2528,10 +2530,11 @@ def case_block_rule(L):
             cycles, wrong, near = cycles + c, wrong + w, near + k
         block = sum(u["drawn"] == 2 for u, _ in cycles)
         ok &= check(not wrong and near <= 5 and block == (0 if policy == b"blk=0" else len(cycles)),
-                    f"policy {policy.decode() or 'default'!r}, temperature {smp[0]}: {len(cycles)} cycles, {len(wrong)} differ, {near} too "
+                    f"policy {policy.decode() or 'default'!r}, temperature {smp[0]}, top_k {smp[2]}, penalty {presence}: {len(cycles)} cycles, {len(wrong)} differ, {near} too "
                     f"close to call, {sum(c['acc'] for _, c in cycles)} of {sum(u['nd'] for u, _ in cycles)} drafts accepted")
         for w in wrong[:3]:
             note(f"position {w[0]}: {w[1]}")
+    ok &= check(all(L.mk_set_sampling(h, 1.0, 1.0, k, 0.0, 1) < 0 for k in (0, 64)), "top_k 0 and 64: refused (the server asks for 32)")
     begin(b"blk=1", 9)
     info = (ctypes.c_int * 37)()
     ok &= check(L.mk_last_cycle(h, info, None, None, None) == 0 and info[0] == 0 and info[2] >= 4 and info[3] == prompt[1] and info[4] == 2,
