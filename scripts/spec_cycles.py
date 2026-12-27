@@ -8,7 +8,8 @@ usage: spec_cycles.py LIB MODEL DRAFT_VOCAB [--ctx N] [--drafts N] [--ids FILE] 
                       [--policy SPEC]... [--temp F] [--top-k N] [--top-p F] [--min-p F] [--presence F] [--save FILE]
 --ids: a prompt as token ids in a text file; without it, a short built-in one. Each --policy (default: blk=0 and blk=1)
 runs the same seeds from the same prompt. --save keeps the cycles (token ids and numbers) for a replay.
-Exit code 1: a cycle differs. Lists are compared in double precision: a number within 1e-6 of its threshold is counted apart."""
+Exit code 1: a cycle differs, or a proposal is no distribution. Lists are compared in double precision: a number within 1e-6 of
+its threshold is counted apart."""
 import argparse
 import ctypes
 import json
@@ -21,6 +22,7 @@ import sys
 TOPK_MAX, MAXD = 32, 16
 M64 = (1 << 64) - 1
 EPS = 1e-6
+SUM_EPS = 1e-5  # what fp32 may leave between 1 and the sum of a list's 32 quotients
 
 
 def urand(seed, ctr):
@@ -73,6 +75,14 @@ def mass(dist, t):
     return sum(x for i, x in dist if i == t)
 
 
+def flaw(q, conf):
+    """why a draft's proposal is none that a draft can be drawn from; None: it is one"""
+    s = sum(x for _, x in q)
+    if any(not x >= 0 for _, x in q) or not abs(s - 1) <= SUM_EPS:  # (not: NaN is a flaw)
+        return f"no distribution: {sum(x != x for _, x in q)} NaN, {sum(x < 0 for _, x in q)} negative of {len(q)}, sum {s:.6g}"
+    return None if conf > 0 else f"confidence {conf}"
+
+
 class Close(Exception):
     """a number too near its threshold for the two precisions to agree"""
 
@@ -102,7 +112,8 @@ def pick(weights, u):
 def token_ref(p, q, d, seed, n):
     """(accepted drafts, the token after them) of the per-token rule: rows p[0 .. T - 1], proposals q and drafts d of T - 1 drafts"""
     for i, t in enumerate(d):
-        if not below(urand(seed, 2 * (n + i)), min(1.0, mass(p[i], t) / mass(q[i], t))):
+        pd, qd = mass(p[i], t), mass(q[i], t)
+        if not below(urand(seed, 2 * (n + i)), min(1.0, pd / qd) if qd > 0 else float(qd == 0 and pd > 0)):
             return i, pick([(x, max(0.0, a - mass(q[i], x))) for x, a in p[i]], urand(seed, 2 * (n + i) + 1))
     return len(d), pick(p[len(d)], urand(seed, 2 * (n + len(d)) + 1))
 
@@ -112,7 +123,8 @@ def block_ref(p, q, d, seed, n):
     g = len(d)
     w = [1.0]
     for i, t in enumerate(d):
-        w.append(min(1.0, w[i] * mass(p[i], t) / mass(q[i], t)))
+        qd = mass(q[i], t)
+        w.append(min(1.0, w[i] * mass(p[i], t) / qd) if qd > 0 else 0.0)  # (0 for a NaN, as on the device)
     es, tau = seed ^ salt(n), 0
     for i in range(1, g + 1):
         if i < g:
@@ -160,6 +172,10 @@ def check(prev, cur, seed, smp):
     T, n = cur["T"], prev["n"]
     q = [unpack(r, end=True) for r in prev["props"]]
     d = prev["tok"][1:1 + prev["nd"]]
+    for k, r in enumerate(q):
+        why = flaw(r, prev["conf"][k])
+        if why:
+            return f"draft {k + 1}'s proposal: {why}"
     want = draft_ref(q, seed, n, prev["drawn"] == 2)
     if d != want:
         return f"drafts {d}, the copy {want}"

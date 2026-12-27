@@ -337,6 +337,10 @@ class SpecBlock(unittest.TestCase):
                     q = [(x, a / sum(w)) for x, a in zip(jd, w)]
                     props.append(q)
                     tok.append(rng.choices([x for x, _ in q], [a for _, a in q])[0])
+            if case % 10 == 0:  # (a proposal of NaN: its draft is rejected, and the row's word outside it is drawn)
+                k = rng.randrange(T - 1)
+                props[k] = [(x, math.nan) for x, _ in props[k] if x != rows[k][0][0]] or [(60, math.nan)]
+                tok[k + 1] = props[k][-1][0]
             cand, dq = b"".join(map(spec_cycles.pack, rows)), b"".join(spec_cycles.pack(q, end=True) for q in props)
             for blk in (0, 1):
                 tg = (ctypes.c_int * T)()
@@ -346,6 +350,22 @@ class SpecBlock(unittest.TestCase):
                 p = [spec_cycles.probs(r, **smp) for r in rows]
                 got = (spec_cycles.block_ref if blk else spec_cycles.token_ref)(p, props, tok[1:], seed, n)
                 self.assertEqual((a, tg[a]), got, (case, blk))
+
+    def test_a_proposal_that_is_no_distribution_fails_the_cycle(self):
+        words = [[(1, 0.6), (2, 0.4)], [(3, 0.5), (4, 0.3), (5, 0.2)]]
+        smp = spec_cycles.sampler(1.0, 0, 1.0, 0.0)
+
+        def cycle(props, conf=(0.6, 0.5)):
+            d = spec_cycles.draft_ref(words, 11, 100, True)
+            prev = dict(props=[spec_cycles.pack(q, end=True) for q in props], n=100, tok=[9] + d, nd=2, drawn=2, conf=conf)
+            rows = [[(x, math.log(a)) for x, a in q] for q in words + [[(6, 1.0)]]]
+            cur = dict(T=3, n=103, acc=2, tok=[6], rows=[spec_cycles.pack(r) for r in rows])
+            return spec_cycles.check(prev, cur, 11, smp)
+        self.assertIsNone(cycle(words))
+        for bad, say in (([(3, math.nan)] * 3, "3 NaN"), ([(3, 1.2), (4, -0.2)], "1 negative"), ([(3, 0.5), (4, 0.3)], "sum 0.8"), ([], "sum 0")):
+            with self.subTest(bad=bad):
+                self.assertRegex(cycle([words[0], bad]) or "", "draft 2's proposal: no distribution: .*" + say)
+        self.assertRegex(cycle(words, (0.6, 0.0)) or "", "draft 2's proposal: confidence 0")
 
 
 if __name__ == "__main__":
