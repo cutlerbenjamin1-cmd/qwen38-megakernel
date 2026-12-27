@@ -491,6 +491,8 @@ __device__ __forceinline__ WvXS wv_fill(const QBuf & q, int u0, bool norm, bool 
     float4 * md = reinterpret_cast<float4 *>(xm + T * LDU);
     float2 * mx = reinterpret_cast<float2 *>(md + US * C::NG * 4);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __builtin_assume(tid < NT); // (where T US >= NT, from 4 rows of K = D on, the unit loop then needs no entry
+    // test, whose flag ptxas would keep in a stack slot)
     // the norm warps' ssq loads first (in flight with the copies; the same sum below). (pp defined on every path: left
     // undefined on the other warps' path, ptxas parks it in stack slots, an STL behind each load that makes the copies wait)
     float pp[U_D / 32] = {};
