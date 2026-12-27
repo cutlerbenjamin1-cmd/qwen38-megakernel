@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,7 +72,12 @@ class KlExactTests(unittest.TestCase):
         cxx = cxx_probe.compiler(d)
         if cxx is None:
             raise unittest.SkipTest(cxx_probe.NO_CXX)
-        shutil.copy(ROOT / "logit_stats.h", d)
+        stats = (ROOT / "logit_stats.h").read_text(encoding="utf-8")
+        if os.name == "nt" and "/nologo" not in cxx("cli.cpp", "cli.exe"):
+            # (MinGW frees a thread's thread_local storage before it runs the destructors in it: the heap is corrupt)
+            stats, n = re.subn(r"\bstatic thread_local (std::vector<int> idx;)", r"\1", stats)
+            assert n == 1
+        Path(d, "logit_stats.h").write_text(stats, encoding="utf-8")
         Path(d, "cli.cpp").write_text(CLI, encoding="utf-8")
         cls.bin = os.path.join(d, "cli.exe" if os.name == "nt" else "cli")
         r = subprocess.run(cxx("cli.cpp", cls.bin, shared=False), cwd=d, capture_output=True, text=True, timeout=300)
