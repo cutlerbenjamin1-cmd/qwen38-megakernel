@@ -117,6 +117,14 @@ class OutputDigits(unittest.TestCase):
         self.lib.mkt_block((ctypes.c_float * 32)(*v), o, q, p, ctypes.byref(h))
         return list(o), list(q), list(p), h.value
 
+    def test_no_sum_or_product_of_the_digits_is_left_to_ptxas(self):
+        """last_digits and sk_rotate must write the same digits, and scripts/ptx_rounding.py leaves sk_rotate out"""
+        for head, known in (("__device__ __forceinline__ int digit2(", r"-\(float\) q|-127\.f"),
+                            ("__device__ __forceinline__ int digits_at(", r"\(size_t\) t \* U_D \+ ps\.u|\+ gu \* 16 \+ ps\.byte|(?:char|short) \*>|\+ gu\) \+ ps\.part|cB\.x \+ \(size_t\) t \* D \+ ps\.e")):
+            body = _cut(head).split("{", 1)[1]
+            self.assertIn("__fmul_rn(", body)
+            self.assertEqual(re.findall(r".{0,20}[*+-].{0,20}", re.sub(known, "", body).replace("*d", "d")), [], head)  # (known: signs, indices)
+
     def test_the_second_digit_fits_int8_and_leaves_a_256th_of_a_step(self):
         import random
         r = random.Random(3)

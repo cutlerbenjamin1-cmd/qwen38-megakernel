@@ -547,7 +547,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // for a size given by hand that has no room beside it and has some without
     if (head_auto && sk_mem && lctx > 0) {
         const size_t free_b = free_mem(), need = slots_need(lctx) + slot_reserve(nvml);
-        if (need > free_b && need <= free_b + SK_MAIN_B) {
+        if (need > free_b && need - (skb ? skb + 16 : 0) <= free_b + SK_MAIN_B) { // (the launches' bounds go with it)
             sk_main_drop();
             fprintf(stderr, "[mk] parallel slots: they take the memory of the output layer's sketch (MK_HEAD_SK=1 keeps it)\n");
         }

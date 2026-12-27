@@ -58,9 +58,9 @@ moments are below those of a normal variable of variance 1 / 255.
 rho holds z = `SK_Z` = 7.9 of them, a chance of 2.8e-14. A row whose result hangs on K values needs sqrt(2 ln(K 1e12)): 7.43 for greedy, 7.83 for top_k 20, 7.89 for 32
 (`skm_zf` scales H; the part of rho that is no multiple of z, at most `SK_DET` of it, stays whole).
 
-**A served row.** The result of a row is a function of its K best values, K = top_k (at most 32; greedy: 1). A round scores every row whose bound reaches the threshold
-th. If none of the K best rows with a value at or above th has a bound below th, all of them are known, and `skm_closed` accepts only if what is known fixes the kept
-count whatever the rest is below th (if they do not, another round runs with a lower threshold; the bounds hold for all rounds at once). The chance that one of the
+**A served row.** The result of a row is a function of its K best values, K = top_k (at most 32; greedy: 1). A round screens every row whose bound reaches the threshold
+th and scores those near it on [both digits](#two-digits). If none of the K best rows with a value at or above th has a bound below th, all of them
+are known, and `skm_closed` accepts only if what is known fixes the kept count whatever the rest is below th (if they do not, another round runs with a lower threshold; the bounds hold for all rounds at once). The chance that one of the
 K rows breaks its bound is at most K exp(-z^2 / 2) = 1e-12. The other 248,288 rows cannot change the result, so
 they do not enter.
 
@@ -77,15 +77,17 @@ Decode rounds the inputs of its weight products to int8, one step per 32 values.
 second int8 number, in 1/128 of the step (`digit2`), and a word's logit is the sum over both (`rows2`). The error that is left is below 1e-7 nats in every
 row; the first digit alone costs 0.00002 to 0.00005 nats in the mean.
 
-Two digits for every row whose bound reaches the threshold would double the work of the longest step (up to 26,000 rows in a sampled launch of 8 tokens).
+Two digits for every row whose bound reaches the threshold would double the work of the longest step (in a launch of 8 tokens up to 40,000
+rows at top_k 20 and top_p 0.95, up to 90,000 at top_k 32).
 So the first digit screens. With e the second digit's part of the activation row,
 
     |<w, h> - <w, first digit>| = |<w, e>| <= |w| |e|   (Cauchy-Schwarz)
 
 and `sk_dist` is that distance with the layer's largest |w| (`sk_wmax`, from the table's build), times the norm scale, plus 0.01 for the rounding of the two sums:
 about 0.9 logits, while the second digit moves a logit by 0.013 (standard deviation) and by about 0.1 at most. Only a word whose screened logit lies within the distance of
-the threshold is scored on both digits (`sk_exact`), some 20 per activation row. No chance is involved, so nothing is added to the proof below. A screened
-value never enters a list; it only helps to set a threshold, which the exact values then confirm, or another round lowers it.
+the threshold is scored on both digits (`sk_exact`): 4 to 9 per activation row when greedy, 25 to 50 at top_k 20 and top_p 0.95, 80 to 120 at top_k 32. No chance is
+involved, so nothing is added to the proof above. A screened value never enters a list; it only helps to set a threshold, which the exact values then
+confirm, or another round lowers it.
 
 The full pass reads both digits of every row (8 tokens at most fit shared memory; 16 rows take two passes). The draft heads read the first digit.
 
@@ -106,7 +108,7 @@ Each step adds to the bound or is taken away exactly. rho is per row of the laye
 | the directions are fp16, not quite orthonormal | none: every formula above holds for any u_j; <v, u_j> is part of d_j, \|h'_b\|^2 uses their products inside each block (`SK_GRAM`) | |
 | \|h'_b\|^2 is a difference of larger numbers | + 1e-5 \|h_b\|^2 | `sk_head_open` |
 | fp32 sums of E | its terms sum to at most about 1,200 in absolute value (popcounts weighted up to 128), some 30 roundings of 2^-24 each: below 0.003 | C holds 0.02 logits |
-| fp32 sums of the exact kernel | what counts is the value the exact kernel computes, not <w, h>: its terms sum to about 1,000 (codes 0 to 63 less 32 sum), some 30 roundings: below 0.002 | in the same 0.02 |
+| fp32 sums of the exact kernel | what counts is the value the exact kernel computes, not <w, h>: its terms sum to at most about 1,000 in absolute value, some 30 roundings: below 0.002 | in the same 0.02 |
 | rho is fp16, B a byte | rounded up: B to the next fifth of a logit (`SKM_Q`), 255 for 51 and more. A row passes if its byte is at least floor(5 th). A threshold below half a logit (`SKM_LOW`) takes the full pass | `k_build`, `sk_head_open` |
 | the kept count from known values | `cand_probs` compares running sums in fp32; `skm_theta` and `skm_closed` keep 1e-4 of distance from top_p | `SKM_SL` |
 
@@ -116,11 +118,11 @@ Each step adds to the bound or is taken away exactly. rho is per row of the laye
 
 - **Penalties** lower logits: the bound of the plain logit stays a bound. Negative ones raise them: the launch takes the full pass.
 - **No finite logit** (NaN activations), more than 512 values at or above a threshold, or a 5th further round: the full pass, which reports the error.
-- **top_p 1 without min_p** needs the K best values: the threshold is the K-th best known value. More rows are scored, nothing else changes.
+- **top_p 1 without min_p** needs the K best values: the threshold is the K-th best screened value less 0.05 (`SKM_SCR`). More rows are scored, nothing else changes.
 - **Scoring, prompts**: the full pass.
 - **Parallel slots** (`--agents`) run the same bounds and rounds over the rows of all slots, up to 16 in one pass, each row with its slot's sampling and its own
   threshold (`skb_open`, `skb_round`). A row of a greedy slot stands beside sampled ones; rows that belong to no slot ask for nothing.
-- **The draft vocabulary** is fed the best 8 words of each sampled row (policy `feed`): the threshold is at most the 8th best known value, so these are complete too and a
-  seed's reply is the same with and without the sketch.
+- **The draft vocabulary** is fed the best 8 words of each sampled row (policy `feed`): a round is settled only when 8 exact values reach the threshold, so these are complete
+  too and a seed's reply is the same with and without the sketch.
 - **Ties**: equal logits keep the order of the full pass, through a key that says where that pass would meet the row. Greedy, the best is the largest
   logit after the final norm scale and, among equal ones, the lowest token id, in the full pass, in every sketch and in the lists of a sampled launch.

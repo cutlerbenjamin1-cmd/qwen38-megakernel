@@ -100,9 +100,9 @@ generation runs).
 
 The prefill and decode kernels do not compute identical arithmetic. Their matrix products take different operands:
 decode quantizes the activations to int8 (one scale per 16 or 32 values, as llama.cpp's q8_1; in front of the output
-layer [two int8 digits](SKETCH.md#two-digits), as good as fp32) and sums integer products, scaled in fp32; prefill multiplies fp16 activations with fp16 weights (the quantized integers exactly, but
-each sub-block's scale and min, the block's `d` times an integer scale, rounded to fp16) and adds 128 products in fp16
-before fp32 ([Prefill](#prefill)). The prefill DeltaNet scan (`pk_dn_tri` and `pk_dn_scan4`) feeds the recurrent state
+layer [two int8 digits](SKETCH.md#two-digits), as good as fp32) and sums integer products, scaled in fp32; prefill
+multiplies fp16 activations with fp16 weights (the quantized integers exactly, but each sub-block's scale and min, the
+block's `d` times an integer scale, rounded to fp16) and adds 128 products in fp16 before fp32 ([Prefill](#prefill)). The prefill DeltaNet scan (`pk_dn_tri` and `pk_dn_scan4`) feeds the recurrent state
 to fp16 tensor-core MMAs and uses `__expf`, decode's `dn_core` keeps it in fp32 and uses `expf`, and the two attention
 paths fold their partial sums in different orders. A position's state and KV rows therefore differ depending on which
 path computed them, by operand precision and not only by summation order, though little at the output: against

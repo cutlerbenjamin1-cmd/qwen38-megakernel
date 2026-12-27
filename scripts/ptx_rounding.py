@@ -22,7 +22,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from cubin_cmp import cuobjdump  # noqa: E402
 
-# the sketches' functions: they choose which rows are multiplied and write no row, logit or token
+# the sketches' functions: they choose which rows are multiplied. What they write into served bits is spelt out: sk_rotate's second
+# digits (digits_at, digit2: tests/test_output_digits.py) and the norm scale
 NO_ROWS = ("sk_rotate", "sd_rotate", "sk_head_open", "skb_open")
 HEAD = re.compile(r"^(?:\.visible\s+|\.weak\s+)?\.(?:entry|func)\s+(?:\([^)]*\)\s*)?([\w$]+)")
 INS = re.compile(r"^(?:@!?%\w+\s+)?([a-z][\w.]*)\s+(.*);")
