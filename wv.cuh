@@ -1049,7 +1049,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
 #pragma unroll
                 for (int t = 0; t < T; t++) {
                     const float4 xv = __ldca(reinterpret_cast<const float4 *>(cB.x + t * D + k));
-                    acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                    acc[t] += dot4(w, xv);
                 }
             }
         } else if (W.abh) { // bf16 rows: bf16 * attn_norm on the fly (the folded fp32 values)
@@ -1059,7 +1059,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
 #pragma unroll
                 for (int t = 0; t < T; t++) {
                     const float4 xv = __ldca(reinterpret_cast<const float4 *>(cB.x + t * D + k));
-                    acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                    acc[t] += dot4(w, xv);
                 }
             }
         } else {
@@ -1069,7 +1069,7 @@ __device__ __noinline__ void dn_proj_wv(int li, int dl, int n, int dn_c, RowTab 
 #pragma unroll
                 for (int t = 0; t < T; t++) {
                     const float4 xv = __ldca(reinterpret_cast<const float4 *>(cB.x + t * D + k));
-                    acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                    acc[t] += dot4(w, xv);
                 }
             }
         }
@@ -2109,7 +2109,7 @@ __device__ __forceinline__ void dn_ab_items(const LayerW & W, int it0) {
             for (int t = 0; t < T; t++) {
                 const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
 #pragma unroll
-                for (int r = 0; r < NR; r++) acc[r][t] += wf[r].x * xv.x + wf[r].y * xv.y + wf[r].z * xv.z + wf[r].w * xv.w;
+                for (int r = 0; r < NR; r++) acc[r][t] += dot4(wf[r], xv);
             }
         }
     } else if (W.abh) { // (bf16 rows: dn_proj_wv's)
@@ -2122,7 +2122,7 @@ __device__ __forceinline__ void dn_ab_items(const LayerW & W, int it0) {
             for (int t = 0; t < T; t++) {
                 const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
 #pragma unroll
-                for (int r = 0; r < NR; r++) acc[r][t] += wf[r].x * xv.x + wf[r].y * xv.y + wf[r].z * xv.z + wf[r].w * xv.w;
+                for (int r = 0; r < NR; r++) acc[r][t] += dot4(wf[r], xv);
             }
         }
     } else {
@@ -2134,7 +2134,7 @@ __device__ __forceinline__ void dn_ab_items(const LayerW & W, int it0) {
             for (int t = 0; t < T; t++) {
                 const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
 #pragma unroll
-                for (int r = 0; r < NR; r++) acc[r][t] += wf[r].x * xv.x + wf[r].y * xv.y + wf[r].z * xv.z + wf[r].w * xv.w;
+                for (int r = 0; r < NR; r++) acc[r][t] += dot4(wf[r], xv);
             }
         }
     }

@@ -109,8 +109,8 @@ __device__ __forceinline__ void kvr_store(int w, int8_t * q, __half * meta, int8
 #pragma unroll
     for (int k = 0; k < 8; k++) {
         const float c = fminf(fmaxf(rintf(v[k] * id), -h), h - 1.f);
-        vv += v[k] * v[k];
-        vq += v[k] * c;
+        vv = __fmaf_rn(v[k], v[k], vv);
+        vq = __fmaf_rn(v[k], c, vq);
         const unsigned n = (unsigned) (int) (c + h);
         x |= (n & 15u) << (k < 4 ? 8 * k : 8 * (k - 4) + 4);
         p |= (n >> 4) << (8 * (k & 3) + j0 + (k < 4 ? 0 : hb));

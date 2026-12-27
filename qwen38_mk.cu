@@ -150,6 +150,9 @@ __device__ __forceinline__ float4 ab_bf16_w(int2 h, float4 fn) {
 // count, module) is compiled by itself, while a row's bits must not depend on which of them computes it
 __device__ __forceinline__ float fma2(float a, float b, float c, float d) { return __fmaf_rn(a, b, __fmul_rn(c, d)); }
 __device__ __forceinline__ float fms2(float a, float b, float c, float d) { return __fmaf_rn(a, b, -__fmul_rn(c, d)); }
+__device__ __forceinline__ float dot4(const float4 & a, const float4 & b) {
+    return __fmaf_rn(a.w, b.w, __fmaf_rn(a.z, b.z, fma2(a.x, b.x, a.y, b.y)));
+}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -856,7 +859,7 @@ __device__ __forceinline__ void accR0(const SX & s, int u, const int (&A)[R][4],
             sb = __dp4a(B[k][1], vb.y, sb);
             sb = __dp4a(B[k][2], vb.z, sb);
             sb = __dp4a(B[k][3], vb.w, sb);
-            acc[k][t] += fA[k] * (dx.x * (float) sa) + fB[k] * (dx.y * (float) sb);
+            acc[k][t] += fma2(fA[k], dx.x * (float) sa, fB[k], dx.y * (float) sb);
         }
     }
 }
@@ -1570,7 +1573,7 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
 #pragma unroll
                 for (int t = 0; t < T; t++) {
                     const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
-                    acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                    acc[t] += dot4(w, xv);
                 }
             }
         } else if (W.abh) { // bf16 rows: bf16 * attn_norm on the fly (the folded fp32 values)
@@ -1580,7 +1583,7 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
 #pragma unroll
                 for (int t = 0; t < T; t++) {
                     const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
-                    acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                    acc[t] += dot4(w, xv);
                 }
             }
         } else {
@@ -1590,7 +1593,7 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
 #pragma unroll
                 for (int t = 0; t < T; t++) {
                     const float4 xv = __ldcg(reinterpret_cast<const float4 *>(cB.x + t * D + k));
-                    acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+                    acc[t] += dot4(w, xv);
                 }
             }
         }
@@ -1767,7 +1770,7 @@ __device__ __forceinline__ void dn_inputs(const LayerW & W, int h, int kh, int n
         dn_z<T>(s_z, h);
 #pragma unroll
         for (int t = 0; t < T; t++)
-            s_raw[t * 384 + tid] = silu(w.x * raw[t] + w.y * raw[t + 1] + w.z * raw[t + 2] + w.w * raw[t + 3]);
+            s_raw[t * 384 + tid] = silu(dot4(w, make_float4(raw[t], raw[t + 1], raw[t + 2], raw[t + 3])));
     } else if (tid < 384 + T) {
         const int t = tid - 384;
         float pa[AB_SPLIT], pb[AB_SPLIT];
@@ -1938,7 +1941,7 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
     for (int w = warp; w < 2 * T; w += NW) {
         const int t = w >> 1, isk = w & 1;
         const float4 v = *reinterpret_cast<const float4 *>(s_raw + t * 384 + isk * 128 + lane * 4);
-        const float ss = wsum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+        const float ss = wsum(dot4(v, v));
         float sc = rsqrtf(fmaxf(ss, EPS * EPS));
         if (!isk) sc *= 0.08838834764831845f; // 1/sqrt(128)
         float * dst = (isk ? s_k : s_q) + (np + t) * QS + (lane >> 3) * 36 + (lane & 7) * 4;
@@ -2960,8 +2963,8 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
                 for (int k = 0; k < 8; k++) v[k] = qv[k2][k];
                 float ss = 0.f;
 #pragma unroll
-                for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-                const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+                for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+                const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
                 for (int k = 0; k < 8; k++) v[k] *= rs * qw[k];
                 float o[8];
@@ -3002,8 +3005,8 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
                 load8(cB.kbuf + t * KVD + g * 256 + lane * 8, v);
                 float ss = 0.f;
 #pragma unroll
-                for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-                const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+                for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+                const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
                 for (int k = 0; k < 8; k++) v[k] *= rs * W.kn[lane * 8 + k];
                 rope8(v, lane, pp);
@@ -3106,7 +3109,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
                 if (TP > 32) sP[r * LDP + (lane + 32) % TP] = __float2half_rn(p1);
                 __syncwarp(); // the warp's sM[r] reads before lane 0 rewrites it (shfl.sync orders no memory)
                 if (lane == 0) {
-                    sL[r] = sL[r] * al + ps;
+                    sL[r] = __fmaf_rn(sL[r], al, ps);
                     sM[r] = mnew;
                     sAl[r] = al;
                 }
@@ -3546,8 +3549,8 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 for (int k = 0; k < 8; k++) v[k] = qv[k2][k];
                 float ss = 0.f;
 #pragma unroll
-                for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-                const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+                for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+                const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
                 for (int k = 0; k < 8; k++) v[k] *= rs * qw[k];
                 float o[8];
@@ -3588,8 +3591,8 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 load8(cB.kbuf + t * KVD + g * 256 + lane * 8, v);
                 float ss = 0.f;
 #pragma unroll
-                for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-                const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+                for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+                const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
                 for (int k = 0; k < 8; k++) v[k] *= rs * W.kn[lane * 8 + k];
                 rope8(v, lane, pp);
@@ -4062,8 +4065,8 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                 }
                 float ss = 0.f;
 #pragma unroll
-                for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-                const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+                for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+                const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
                 for (int k = 0; k < 8; k++) v[k] *= rs * qw[k];
                 float o[8];
@@ -4106,8 +4109,8 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                 load8(cB.kbuf + t * KVD + g * 256 + lane * 8, v);
                 float ss = 0.f;
 #pragma unroll
-                for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-                const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+                for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+                const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
                 for (int k = 0; k < 8; k++) v[k] *= rs * W.kn[lane * 8 + k];
                 rope8(v, lane, pp);
@@ -4669,9 +4672,9 @@ __device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0) { // 
         float num0 = 0.f, num1 = 0.f, den = 0.f;
         for (int c = 0; c < nch; c++) {
             const float w = __shfl_sync(0xffffffffu, wl, c);
-            num0 += w * sp[c * 256 + d0];
-            num1 += w * sp[c * 256 + d1];
-            den += w * __shfl_sync(0xffffffffu, ml.y, c);
+            num0 = __fmaf_rn(w, sp[c * 256 + d0], num0);
+            num1 = __fmaf_rn(w, sp[c * 256 + d1], num1);
+            den = __fmaf_rn(w, __shfl_sync(0xffffffffu, ml.y, c), den);
         }
         float y0 = num0 / den, y1 = num1 / den;
         if (rotv) {
@@ -6754,8 +6757,8 @@ __device__ __noinline__ void mtp_kv_pass(int row0, unsigned & epoch) {
         load8(cB.kbuf + t * KVD + g * 256 + lane * 8, v);
         float ss = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-        const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+        for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+        const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
         for (int k = 0; k < 8; k++) v[k] *= rs * W.kn[lane * 8 + k];
         rope8(v, lane, pp);
@@ -7313,8 +7316,8 @@ __device__ __noinline__ void mtp_kv_pass_b(const MtpRows & mr, unsigned & epoch)
             load8(kb0 + i * KVD + g * 256 + lane * 8, v);
             float ss = 0.f;
 #pragma unroll
-            for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-            const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+            for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+            const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
             for (int k = 0; k < 8; k++) v[k] *= rs * W.kn[lane * 8 + k];
             rope8(v, lane, pp);

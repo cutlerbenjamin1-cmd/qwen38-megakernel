@@ -128,8 +128,8 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                 }
                 float ss = 0.f;
 #pragma unroll
-                for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-                const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+                for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+                const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
                 for (int k = 0; k < 8; k++) v[k] *= rs * qw[k];
                 float o[8];
@@ -184,8 +184,8 @@ __device__ __noinline__ void attn_core_row(const LayerW & W, int slot, int n, in
                 load8(cB.kbuf + t * KVD + g * 256 + lane * 8, v);
                 float ss = 0.f;
 #pragma unroll
-                for (int k = 0; k < 8; k++) ss += v[k] * v[k];
-                const float rs = rsqrtf(wsum(ss) / 256.0f + EPS);
+                for (int k = 0; k < 8; k++) ss = __fmaf_rn(v[k], v[k], ss);
+                const float rs = rsqrtf(__fmaf_rn(wsum(ss), 1.f / 256.f, EPS));
 #pragma unroll
                 for (int k = 0; k < 8; k++) v[k] *= rs * W.kn[lane * 8 + k];
                 rope8(v, lane, pp);
