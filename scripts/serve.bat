@@ -24,9 +24,8 @@ REM   MK_SIDE_MAX         side requests up to this many prompt tokens (default 8
 REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB; 0 = off; see scripts/serve.sh)
 REM   MK_KEEP_CONVERSATIONS=1   conversations go on after a restart: saved to disk while idle (default off; see scripts/serve.sh)
 REM   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off; see scripts/serve.sh)
-REM   MK_PF_CAP           prefill chunk tokens (default: the engine picks by the memory left beside the cache, see
-REM                       scripts/serve.sh; with MK_EXACT_REUSE=0 1024 above 96k context, 512 above 240k with your own
-REM                       MK_KV)
+REM   MK_PF_CAP           prefill chunk tokens (default: the engine picks, see scripts/serve.sh; with MK_EXACT_REUSE=0
+REM                       1024 above 96k context, 512 above 240k with your own MK_KV)
 REM   MK_KV, MK_KV_WIN    low-bit KV cache, preset D: set MK_KV=K*=6,V*=5 and MK_KV_WIN=2048 (docs/CONFIGURATION.md: the
 REM                       others); above 176k context, unless set: preset F (MK_KV=K*=5r,V*=5, MK_KV_WIN=2048)
 REM   MK_KEEP_WARM_S      seconds the engine keeps the GPU's clocks up after each request (default 120, 0 = off)
@@ -139,7 +138,7 @@ if %CTX% GTR 176000 if not defined MK_KV (
     set "KVS= (preset F)"
 )
 REM without exact reuse a prompt's rows depend on the prefill chunk: 1024 above 96k, 512 above 240k with your own MK_KV.
-REM With it the engine picks the chunk by the memory left beside the cache
+REM With it the engine picks the chunk
 if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 240000 if not defined KVF if not defined MK_PF_CAP set "MK_PF_CAP=512"
 if "%MK_EXACT_REUSE%"=="0" if %CTX% GTR 96000 if not defined MK_PF_CAP set "MK_PF_CAP=1024"
 set "XR=--exact-reuse"
