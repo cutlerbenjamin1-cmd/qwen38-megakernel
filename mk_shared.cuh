@@ -236,7 +236,7 @@ constexpr int MAXT = 8;
 #define MK_MAXD 8 // 16: the deep build (T 9 .. 16 run as one 16-row pass, main_forward_d)
 #endif
 // MK_KV_OLD 1: also build the attention that reads K / V with a scale per 32 values (MK_KV_ROW=0 or 1, and MK_KV widths other than 8 / 8,
-// 6 / 5 and 5 / 5), for comparisons. The served build has the row format's kernels only: both together take ptxas 35 GiB instead of 27
+// 6 / 5 and 5 / 5), for comparisons. The served build has the row format's kernels only: both together take ptxas about a third more RAM
 #ifndef MK_KV_OLD
 #define MK_KV_OLD 0
 #endif
@@ -563,7 +563,7 @@ struct Launch {
     // with its rows r0 .. r0 + T - 1 of the pass (Launch::T = the pass's rows, at least their sum), the drafts its MTP
     // passes produce for the next launch, and its sampling
     int nl;
-    int mtpb; // batched launch: the lanes' MTP passes shared (mtp_batch; 0 in an MK_KV_EMU build: one lane after the other, mtp_tail)
+    int mtpb; // batched launch, for lanes_step alone: the lanes' MTP passes shared (mtp_batch; 0 in an MK_KV_EMU build: one lane after the other, mtp_tail)
     struct Lane {
         int lane, T, r0, nd, top_k, spec_smp;
         float temp, top_p, min_p;

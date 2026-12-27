@@ -25,10 +25,10 @@ namespace mkl {
 
 // mk_abi_sig() as the device TUs compute it, 0 when they differ (MKEngine refuses objects built with other settings)
 unsigned long long abi_sig();
-// the decode kernel for launches of one sequence, and the one for launches of two and more slots (nullptr: not in this build)
-extern const void * const k_mk_cycle, * const k_mk_slots;
+// the decode kernel for launches of one sequence (two and more slots: mks::k_mk_cycle, not in an MK_DEV build)
+extern const void * const k_mk_cycle;
 // before the first batched launch, with no launch running: loads the slots' kernel, raises the stack limit (stack: the present
-// one) to its frame and copies the constants there. From then on every set_c* below writes both modules, until slots_unload
+// one) to its frame and copies the constants there. From then on set_cW, set_cBs, set_cL2 and their _async forms write both, until slots_unload
 cudaError_t slots_load(size_t & stack);
 void slots_unload() noexcept;
 // cBs bytes of a view that only batched launches read (view_main, view_mtp): to the slots' module alone

@@ -7832,14 +7832,12 @@ namespace mkl {
 
 #if MK_DEV
 unsigned long long abi_sig() { return mk_abi_sig(); }
-extern const void * const k_mk_slots = nullptr;
 static bool slots_on = false;
 static cudaError_t both(mks::Sym, cudaError_t e, const void *, size_t, size_t, bool = false, cudaMemcpyKind = cudaMemcpyHostToDevice, cudaStream_t = 0) { return e; }
 cudaError_t slots_load(size_t &) { return cudaErrorNotSupported; }
 cudaError_t set_slot_view_async(const void *, size_t, size_t, cudaStream_t) { return cudaErrorNotSupported; }
 #else
 unsigned long long abi_sig() { return mks::abi_sig() == mk_abi_sig() ? mk_abi_sig() : 0; }
-extern const void * const k_mk_slots = mks::k_mk_cycle;
 static bool slots_on = false; // (the slots' module is loaded and its copies are kept up to date)
 // a copy to one of this module's symbols that returned e, then the same to the slots' module
 static cudaError_t both(mks::Sym sym, cudaError_t e, const void * src, size_t count, size_t offset, bool async = false,
