@@ -1133,6 +1133,65 @@ class AgentsTests(unittest.TestCase):
             job.close()
         self.idle(srv)
 
+    def test_short_prompts_that_wait_are_read_before_the_replies_go_on(self) -> None:
+        """four agents send at once: each gets its first token right behind its own prompt, and the replies' cycles come after the
+        last one, with every slot in them; also when three arrive while the first is read"""
+        for late in (False, True):
+            eng = _SlotEngine(prefill_delay=0.03)
+            srv = _slot_server(self.mk, eng, n=4)
+            sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+            jobs = [sched.submit(list(range(100, 120)), sp, 9, 1)] if late else []
+            time.sleep(0.01 if late else 0)
+            with sched.cv:
+                jobs += [sched.submit(list(range(100 * k, 100 * k + 20)), sp, 9, k) for k in range(len(jobs) + 1, 5)]
+            for job in jobs:
+                self.assertIsNotNone(job.prompt(lambda: False))
+            self.idle(srv)
+            calls = [c for c in eng.calls if c[0] != "begin"]
+            for k in range(4):
+                self.assertEqual(calls[2 * k][0], "prefill")
+                self.assertEqual(calls[2 * k + 1], ("step", (calls[2 * k][1],)))
+            self.assertEqual(calls[8], ("step", (0, 1, 2, 3)))
+
+    def test_replies_go_on_beside_prompts_without_end(self) -> None:
+        """one-token requests that never stop hold a running reply up for n prompts at a time, a long prompt for one chunk"""
+        eng = _SlotEngine(ctx=40000, delay=0.0005, prefill_delay=0.001)
+        eng.is_eog = lambda tok: False
+        srv = _slot_server(self.mk, eng, n=3, ctx=40000)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+        a = sched.submit(list(range(100, 140)), sp, 30000, 1)
+        self.assertIsNotNone(a.prompt(lambda: False))
+        stop = threading.Event()
+
+        def ones(k):
+            i = 0
+            while not stop.is_set():
+                job = sched.submit([5000 + 1000 * k + 30 * (i % 20) + t for t in range(24)], sp, 1, 10 + k)
+                job.prompt(lambda: False)
+                job.close()
+                i += 1
+        clients = [threading.Thread(target=ones, args=(k,), daemon=True) for k in range(4)]
+        for t in clients:
+            t.start()
+        time.sleep(0.5)
+        stop.set()
+        for t in clients:
+            t.join(10)
+        n0 = len(eng.calls)
+        b = sched.submit(list(range(1000, 6000)), sp, 2, 9)
+        self.assertIsNotNone(b.prompt(lambda: False))
+        self.assertEqual(a.state, "decode")
+        a.close()
+        b.close()
+        self.idle(srv)
+        run = most = 0
+        for c in eng.calls[:n0]:
+            run = 0 if c[0] == "step" and a.slot in c[1] else run + (c[0] == "prefill")
+            most = max(most, run)
+        self.assertEqual(most, 3)
+        kinds = [c[0] for c in eng.calls[n0:] if c[0] == "prefill" or c[0] == "step" and a.slot in c[1]]
+        self.assertNotIn(("prefill", "prefill"), list(zip(kinds, kinds[1:], strict=False)))
+
     def test_a_short_request_gets_in_between_a_long_prompts_pieces(self) -> None:
         """no slot decodes and a long prompt is read: a short one that arrives gets its first token after the call in progress,
         and the long one is read to its end with every token fed once"""

@@ -250,7 +250,8 @@ class SlotScheduler:
     between the cycles, default 512, 0: the whole prompt), so they keep decoding while a long prompt is read; while none
     decodes, MK_PF_SOLO tokens per call (default 4,096, so that others get in between; one slot: 0, the whole prompt). Of
     several waiting prompts the one with the fewest tokens left is fed first, unless another was passed over for as many
-    tokens as it has left: that one goes on to its end, so none waits longer than its own feed takes. With MK_EXACT the
+    tokens as it has left: that one goes on to its end, so none waits longer than its own feed takes. Prompts that one
+    chunk completes are read one after the other before the replies go on (_reads_on). With MK_EXACT the
     chunks change no row (the engine feeds every chunk but a prompt's last as batched rows, each ending on the 32-token
     scan grid: up to 31 tokens off the budget; a last chunk of 32 tokens or fewer joins the one before, so the prompt
     keeps its checkpoint), so a prompt that arrives while others decode gets the reply it gets alone. A closed job is
@@ -287,6 +288,7 @@ class SlotScheduler:
         self.pending = collections.deque()  # jobs waiting for a slot (under cv)
         self.free = list(range(n))
         self.filling, self.active = {}, {}  # slot -> job: its prompt is fed (the oldest first) / it decodes
+        self.ahead = 0  # prompts read since the replies' last cycle (_reads_on)
         self.admit = {}  # job -> slot (None: not chosen yet): out of pending, not in filling yet
         self.seq = [[] for _ in range(n)]  # each slot's tokens as the engine holds them (prompt, reply): the slot choice
         self.held = [0] * n  # the length of each slot's last prompt (what another conversation's prompt would discard)
@@ -489,6 +491,16 @@ class SlotScheduler:
                     log(f"slot {slot}: draft counters: {e!r}")
             self.active[slot] = job
 
+    def _reads_on(self, fed):
+        """a prompt has just been read (fed: its slot) and another waits that one chunk completes, or that has no slot yet: it is
+        read before the replies go on, at most n - 1 behind the first. So the last of several agents that send at once does not wait for a
+        cycle of the others' replies per prompt before it, and those replies end no later: their cycles come with more slots in each"""
+        most = (self.mix or self.chunk) + 32  # (Impl::slot_chunk takes a last piece of up to 32 tokens along)
+        more = fed is not None and self.ahead < self.n - 1 and (
+            any(j.left <= most and not j.closed for j in self.filling.values()) or bool(self.pending and self.free))
+        self.ahead = self.ahead + 1 if more else 0
+        return more
+
     def _step(self, slots):
         """one engine call for decoding slots, their tokens to their requests; False: it failed, and they with it"""
         try:
@@ -644,5 +656,7 @@ class SlotScheduler:
                 self._fail(slot, job, e)
         if fed in self.active:  # (its first token, which the prompt's last chunk made: the engine hands it out, no launch)
             self._step([fed])
+        if self._reads_on(fed):
+            return
         if self.active and self._step(sorted(self.active)):
             self.cycles += 1
