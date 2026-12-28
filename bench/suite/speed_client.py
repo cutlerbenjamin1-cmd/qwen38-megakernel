@@ -48,8 +48,9 @@ LINES = {
     "prose": [
         "Write one more scene for this story, in the same voice: the town council has to decide who gets the lamp that "
         "Mr. Pim left behind.",
-        "Write the letter that the goose would send to the Complaints Department if it could write, and then the answer "
-        "that it gets.",
+        "Write the letter that the goose would send to the Complaints Department if it could write, about five "
+        "different things (the handrail, Amos Marrow, the town hall clock, the bus and the weather), and then "
+        "the answer, which takes them up one after the other.",
         "Write the eulogy that Mayor Thripp gives at the funeral of the steel filing cabinet that was labeled Hedge."]}
 LINE_FORM = {"code": " Reply with the code only, in one code block of at least 150 lines.",
              "prose": " At least 800 words, in full paragraphs, without headings or lists."}
