@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cxx_probe import EXPORT, NO_CXX, compiler, unload  # noqa: E402
@@ -395,6 +396,28 @@ class CkPool(unittest.TestCase):
                 self.assertEqual(len(held), n)
                 bound = E - E / (n - nr + 1)
                 self.assertGreaterEqual(sum(p > bound for p in held), nr, f"the recent part of {held} (after {bound:.0f})")
+
+    def test_a_long_first_message_loses_none_of_the_server_s_points(self):
+        # Server.ck_positions thins the multiples of --ck-every so that they fit the pool beside the points CK_TAILS before the
+        # message's end, the generation prompt's and the message starts: the engine evicts none, so another question behind
+        # the text, a short one or a long one, finds the point before it
+        import server_modules
+        mk = server_modules.load()
+        for slots, every in ((8, 4096), (10, 4096), (12, 2048)):
+            for text in (4700, 11_520, 38_053, 101_588, 230_001):
+                for before in (0, 9000):
+                    with self.subTest(slots=slots, every=every, text=text, before=before):
+                        srv = object.__new__(mk.Server)
+                        srv.im_start, srv.args = 1, mock.Mock(ck_every=every, ck_msgs=1)
+                        toks = [1] * bool(before) + [4] * max(0, before - 1) + [1] + [5] * (text + 60)
+                        gen, E = len(toks), len(toks) + 7
+                        with mock.patch.dict(os.environ, {"MK_CK_SLOTS": str(slots)}):
+                            cks = srv.ck_positions(toks + [1] + [9] * 6, 0, gen, True)
+                        self.pool(slots)
+                        want, _ = self.positions([*cks, gen], n0=0, hend=E - 1, cap=1280, stg_n=7)
+                        self.assertEqual(want, sorted({p // 32 * 32 for p in cks}))
+                        self.assign(want, E=E)
+                        self.assertEqual(self.held(), want)
 
     # ---- ck_positions ----
     def test_positions_snap_down_to_the_grid_from_the_chunks_start(self):

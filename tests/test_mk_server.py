@@ -211,6 +211,125 @@ class MegakernelPromptReuseTests(unittest.TestCase):
             self.assertEqual(srv.eng.calls[-1][1:3], (ck, len(second) - ck), im_start)
 
 
+class _GridEngine(_FakeEngine):
+    """an MK_EXACT engine: checkpoints on the 32-token grid only"""
+
+    exact = True
+
+    def prefill(self, toks, ck_at=-1, cks=()):
+        n0 = len(self.seq)
+        tok = super().prefill(toks, ck_at, cks)
+        self.cks = [c for c in self.cks if c <= n0] + sorted({c // 32 * 32 for c in self.cks if c // 32 * 32 > n0})
+        return tok
+
+
+class LongTextQuestionTests(unittest.TestCase):
+    """a long text and a question behind it in one message (Server.ck_positions: CK_TAILS, spread, left)"""
+
+    IM = 1
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = _load_mk_server()
+
+    def setUp(self) -> None:
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("MK_CK_SLOTS", None)
+
+    def _server(self, every=4096, slots=None):
+        if slots is not None:
+            os.environ["MK_CK_SLOTS"] = str(slots)
+        srv = object.__new__(self.mk.Server)
+        srv.eng, srv.im_start = _GridEngine(), self.IM
+        srv.args = mock.Mock(ck_every=every, ck_msgs=1, ck_pin=0)
+        return srv
+
+    def _prompt(self, text, question, before=()):
+        """(the prompt, its generation prompt's position): question's tokens behind text tokens of a text"""
+        toks = [*before, self.IM, 9, *[5] * (text - 2), *question]
+        return toks + [self.IM, 9, 9], len(toks)
+
+    def test_another_question_resumes_near_the_text_s_end_and_the_next_one_at_it(self) -> None:
+        for every, text in ((4096, 11_520), (4096, 101_588), (2048, 135_001)):
+            srv = self._server(every)
+            first, gen = self._prompt(text, [6] * 60)
+            self.assertEqual(srv.load_prompt(first, first_turn=True), (7, 0))
+            second, gen2 = self._prompt(text, [8] * 70)
+            self.assertEqual(srv.load_prompt(second, first_turn=True), (7, (gen - 256) // 32 * 32), (every, text))
+            for q in (10, 11):  # (where the second one left the first one's text)
+                self.assertEqual(srv.load_prompt(self._prompt(text, [q] * 65)[0], first_turn=True), (7, text // 32 * 32), (every, text))
+            self.assertEqual(srv.load_prompt(self._prompt(text, [11] * 65)[0], first_turn=True)[1], (text + 65) // 32 * 32)
+
+    def test_a_longer_question_resumes_at_the_far_point_or_where_the_multiples_alone_let_it(self) -> None:
+        for text in range(100_000, 104_200, 700):
+            for n in (300, 900, 1500, 4000):
+                srv = self._server()
+                srv.load_prompt(self._prompt(text, [6] * n)[0], first_turn=True)
+                want = (text + n - 1024) // 32 * 32 if n < 1000 else text // 4096 * 4096
+                self.assertEqual(srv.load_prompt(self._prompt(text, [8] * n)[0], first_turn=True)[1], want, (text, n))
+
+    def test_the_points_fit_the_pool(self) -> None:
+        sys_text = [self.IM, 3, *[4] * 9000]
+        for slots, every in ((None, 4096), (8, 4096), (10, 4096), (12, 2048), (12, 4096), (16, 1536)):
+            for text in (4600, 5000, 9000, 38_000, 101_600, 230_000):
+                for before in ((), sys_text):
+                    srv = self._server(every, slots)
+                    toks, gen = self._prompt(text, [6] * 60, before)
+                    cks = srv.ck_positions(toks, 0, gen, True)
+                    at = (slots, every, text, len(before))
+                    self.assertLessEqual(len(cks), slots or 8, at)  # (with the generation prompt's, a message start)
+                    self.assertIn(gen, cks, at)
+                    self.assertLessEqual({gen - 256, gen - 1024}, set(cks), at)
+                    last = (gen - 1025) // every
+                    self.assertLessEqual({k * every for k in (last, last - 1) if k > 0}, set(cks), at)
+
+    def test_spread(self) -> None:
+        spread = self.mk.spread
+        self.assertEqual(spread(24, 6), [24, 23, 20, 15, 10, 5])
+        self.assertEqual(spread(3, 6), [3, 2, 1])
+        self.assertEqual((spread(0, 6), spread(24, 2), spread(24, 0), spread(24, -1)), ([], None, None, None))
+        for last in range(1, 140):
+            for most in range(5, 20):
+                ks = spread(last, most)
+                self.assertEqual(len(ks), min(last, most), (last, most))
+                self.assertEqual(ks, sorted(set(ks), reverse=True))
+                self.assertTrue(ks[-1] >= 1 and ks[0] == last and (last == 1 or ks[1] == last - 1), (last, most, ks))
+
+    def test_other_prompts_get_the_multiples_and_the_message_starts(self) -> None:
+        toks, gen = self._prompt(20_000, [6] * 60)
+        multiples = [4096, 8192, 12288, 16384]
+        self.assertEqual(self._server().ck_positions(toks, 0, gen), [*multiples, gen])  # (a later turn)
+        self.assertEqual(self._server(slots=4).ck_positions(toks, 0, gen, True), [*multiples, gen])  # (too small a pool)
+        self.assertEqual(self._server(every=0).ck_positions(toks, 0, gen, True), [gen])
+        self.assertEqual(self._server(every=1024).ck_positions(toks, 0, gen, True), [*range(1024, len(toks) - 1, 1024), gen])
+        self.assertEqual(self._server().ck_positions(toks, 16_384, gen, True), [gen])  # (little of the message is read)
+        short, g = self._prompt(3000, [6] * 60, [self.IM, *[4] * 8999])
+        self.assertEqual(self._server().ck_positions(short, 0, g, True), [4096, 8192, 9000, g])
+
+    def test_a_text_without_messages_ends_at_its_last_token(self) -> None:
+        srv = self._server()
+        toks = [5] * 20_000
+        self.assertIn(20_000 - 1 - 256, srv.ck_positions(toks, 0, -1, True))
+        srv.im_start = None
+        self.assertIn(20_000 - 1 - 256, srv.ck_positions(toks, 0, -1, True))
+
+    def test_a_follow_up_turn_adds_no_point_where_it_leaves_the_reply(self) -> None:
+        srv = self._server(every=0)
+        first, gen = self._prompt(1000, [6] * 60)
+        srv.load_prompt(first, first_turn=True)
+        srv.eng.seq += [7] * 300  # (the reply)
+        follow = srv.eng.sequence()[:-20] + [self.IM, 9, 6, self.IM, 9, 9]
+        srv.load_prompt(follow)
+        starts = [k for k, t in enumerate(follow) if t == self.IM and k > gen]
+        self.assertEqual(srv.eng.calls[-1][1::3], (gen // 32 * 32, tuple(k for k in [gen, *starts] if k > gen // 32 * 32)))
+        # an edit inside the first message leaves it before the cached reply: a point there, if it saves enough
+        for cut, points in ((900, (900,)), (100, ())):
+            srv.load_prompt(follow[:cut] + [8] * 50 + [self.IM, 9, 9])
+            self.assertEqual([c for c in srv.eng.calls[-1][4] if c <= cut], list(points), cut)
+
+
 class _FakeSamplingEngine:
     """records what Server.sampling passes to the engine"""
 
@@ -2448,12 +2567,12 @@ class ChatTemplateOptionTests(_HttpCase):
             p.write_bytes(data)
             self.assertEqual(self.mk.gguf_text_limits(str(p)), (None, None), name)
 
-    def test_agents_keep_one_checkpoint_slot_for_the_engines_own_sequence(self) -> None:
+    def test_the_pool_has_ten_slots_and_with_agents_one_for_the_engines_own_sequence(self) -> None:
         # (its 1024 positions run the warm-up only; each slot has a pool of its own, MK_SLOT_CK)
         keys = ("MK_CK_SLOTS", "MK_PF_CAP", "MK_EXACT")
         clean = {k: v for k, v in os.environ.items() if k not in keys}
         for argv, preset, want in ((("--agents", "2"), None, "1"), (("--parallel", "2"), None, "1"),
-                                   (("--agents", "2"), "4", "4"), ((), None, None)):
+                                   (("--agents", "2"), "4", "4"), ((), None, "10"), ((), "12", "12")):
             with mock.patch.dict(os.environ, {**clean, **({"MK_CK_SLOTS": preset} if preset else {})}, clear=True):
                 code, err, _ = self._main(*argv)
                 self.assertEqual((code, os.environ.get("MK_CK_SLOTS")), (None, want), (argv, preset, err))
@@ -3030,6 +3149,32 @@ class HostCacheTests(_HttpCase):
         eng.seq, eng.dn_c, eng.cks = [6] * 800, 800, [100, 400, 700]  # (801,000 bytes and 100,000 a checkpoint: two fit)
         log = self.quiet(lambda: self.assertIsNotNone(srv.park_live(eng.seq, "test")))
         self.assertEqual((srv.parked[1].cks, eng.entries[1][2], srv.parked[1].nbytes), ([400, 700], [400, 700], 1001000), log)
+
+    def test_a_long_first_message_is_parked_with_a_point_before_its_question(self) -> None:
+        # the newest two alone are the generation prompt's and the one 256 before it, both behind the start of a longer question
+        for n, want in ((60, 100_000 + 60 - 256), (400, 100_000 + 400 - 1024), (3000, 98_304)):
+            for raw in (False, True):
+                eng = _StoreEngine(["a"])
+                srv, _ = self.serve_store(eng, side_max=0, park_mib=4000, park_min=1024)
+                srv.rid, srv.im_start, srv.args.ck_every, srv.args.ck_pin = 1, 1, 4096, 0
+
+                def prompt(text, q, n=n, raw=raw):
+                    return [text] * 100_000 + [q] * n + ([] if raw else [srv.im_start, 9, 9])
+                log = self.quiet(lambda: [srv.load_prompt(prompt(5, 6), first_turn=True), srv.load_prompt(prompt(4, 6), first_turn=True)])
+                self.assertEqual([o[0] for o in eng.ops], ["park"], log)
+                self.assertEqual(len(srv.parked[1].cks), 4, log)
+                log = self.quiet(lambda: self.assertEqual(srv.load_prompt(prompt(5, 8), first_turn=True)[1], want - raw * (n < 1000), (n, raw)))
+                self.assertIn("unpark", [o[0] for o in eng.ops], log)
+
+    def test_a_later_turn_is_parked_with_the_newest_checkpoints_alone(self) -> None:
+        eng = _StoreEngine(["a"])
+        srv, _ = self.serve_store(eng, side_max=0, park_mib=4000)
+        srv.live_gen = 9000
+        for cks, want in (([4096, 7976, 8744, 9000], 4), ([4096, 7976, 8744, 8800, 9000], 2), ([4096, 8192, 9000], 2), ([9000], 2), ([], 2)):
+            eng.cks = cks
+            self.assertEqual(srv.park_count(), want, cks)
+        srv.args.park_cks = 0
+        self.assertEqual(srv.park_count(), 0)
 
     def test_a_host_that_gives_the_store_less_memory_than_its_budget(self) -> None:
         """page-locked memory runs out below --park-mib: the engine then reports what its store holds as the budget, and the

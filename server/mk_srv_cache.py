@@ -3,6 +3,7 @@ import time
 
 from mk_log import log, mib, secs, vlog
 from mk_slots import common_prefix
+from mk_srv_prompt import CK_TAILS
 
 
 class Parked:
@@ -199,6 +200,17 @@ class CacheMixin:
         self.cache_pre += f"evicted {len(e.seq):,} tok; "
         vlog(f"#{self.rid} evicted the parked conversation of {len(e.seq):,} tok ({mib(e.nbytes)}, {why}")
 
+    def park_count(self):
+        """how many of its newest checkpoints the live conversation is parked with: --park-cks, not counting the two near a
+        long first message's end (CK_TAILS). A question that is longer than their distance starts before them, and with
+        them and the generation prompt's alone another one behind the same text would find no point to resume at"""
+        end, n = self.live_gen if self.live_gen >= 0 else self.live_end, 0
+        for k, p in enumerate(sorted(self.eng.checkpoints(), reverse=True), 1):
+            n += not any(0 <= end - t - p < 32 for t in CK_TAILS)  # (the engine puts them on its 32-token grid)
+            if n >= self.args.park_cks > 0:
+                return k
+        return self.args.park_cks
+
     def park_live(self, seq, why, keep=None, low="", provisional=False):
         """a snapshot of the live conversation into the host store (the engine keeps it too); keep: a parked one that must
         stay (it is restored next); low: why it is parked with low priority ("": it is not), provisional: that mark may
@@ -210,7 +222,7 @@ class CacheMixin:
         # (side_finish), it only takes room that side and other low-priority ones leave
         side_only = bool(low) and not provisional
         for _ in range(2):  # (again when the park finds that the host has less page-locked memory than the budget: store_limit)
-            k, budget = a.park_cks, self.store_limit(a.park_mib << 20)
+            k, budget = self.park_count(), self.store_limit(a.park_mib << 20)
             # (nothing is evicted when that is not enough; a conversation that fits with fewer checkpoints keeps those)
             while not self.make_room(eng.park_need(k), budget, keep, side_only=side_only):
                 k -= 1

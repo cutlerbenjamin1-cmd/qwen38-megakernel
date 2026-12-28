@@ -23,6 +23,11 @@ PIN_MIN = 1024  # a shared prefix shorter than this is not pinned (Server.ck_pin
 # a prompt whose shared prefix with the cached sequence is at least this long but reuses none of it: "CACHE MISS" on its
 # prompt line (shorter ones share a chat template's opening, not work: "nothing reused")
 MISS_MIN = 256
+# Server.ck_positions: a first turn's last message of more than CK_TAIL_MIN tokens is taken for a text with a question behind
+# it, and gets checkpoints CK_TAILS tokens before its end: the near one for a short question, the far one for a longer one
+CK_TAILS, CK_TAIL_MIN = (256, 1024), 4096
+CK_SLOTS = 8  # the engine's pool without MK_CK_SLOTS
+CK_LEFT_MIN = 128  # a checkpoint where a prompt left the cached one saves the next one at least this many tokens
 UTF8_SLICE = 1 << 20  # characters text_bytes encodes at a time
 TOKEN_MEMO_BYTES = 32 << 20  # TokenMemo's bound (a 232k-token conversation's pieces take ~2 MB)
 
@@ -33,6 +38,26 @@ def text_bytes(text):
     if text.isascii():
         return len(text)
     return sum(len(text[i:i + UTF8_SLICE].encode("utf-8", "surrogatepass")) for i in range(0, len(text), UTF8_SLICE))
+
+
+def spread(last, most):
+    """at most `most` of the multiples 1 .. last, descending: the last two, then wider and wider gaps up to a bound, the
+    smallest one that `most` allows; places that are left split the widest gaps. None: `most` is too small for that"""
+    if last < 1 <= most:
+        return []
+    for bound in range(1, last + 1):
+        for grow in (2, 3, 4):
+            ks, gap = [last], 1
+            while len(ks) <= most and ks[-1] > min(gap, bound):
+                ks.append(ks[-1] - min(gap, bound))
+                gap *= grow
+            if len(ks) <= most:
+                while len(ks) < min(most, last):
+                    ends = ks[1:] + [0]
+                    i = max(range(len(ks)), key=lambda i: ks[i] - ends[i])
+                    ks.insert(i + 1, (ks[i] + ends[i]) // 2)
+                return ks
+    return None
 
 
 def thinking_flag_error(kw):
@@ -332,13 +357,30 @@ class PromptMixin:
             hold(len(ids))
         return ids
 
-    def ck_positions(self, toks, start):
-        """checkpoints for a prefill of toks[start:] besides the generation prompt: each message start and every
-        --ck-every tokens (absolute positions; the engine keeps the most useful ones in its pool)"""
+    def ck_positions(self, toks, start, gen=-1, first_turn=False, left=0):
+        """checkpoints for a prefill of toks[start:] besides the generation prompt (gen, -1: none): each message start and
+        every --ck-every tokens (absolute positions; the engine keeps the most useful ones in its pool); left (0: none),
+        where the prompt leaves the cached one, since the next prompt with the same beginning often leaves it there too;
+        and in a first turn with a long last message (CK_TAIL_MIN), where no message starts between a text and the
+        question behind it, the points CK_TAILS tokens before the message's end, for another question behind that text.
+        They take places in the pool, and the engine would pay for them with points near the end, where longer questions
+        and changes of the text resume: the multiples are thinned here instead (spread), so that all of them fit"""
         cks = set()
         every = self.args.ck_every
         if every > 0:
             cks.update(range((start // every + 1) * every, len(toks) - 1, every))
+        if first_turn and every > CK_TAILS[-1]:
+            end = gen if gen >= 0 else len(toks) - 1
+            new = toks[start + 1:end]
+            starts = new.count(self.im_start)
+            msg = end - 1 - new[::-1].index(self.im_start) if starts else start
+            if end - msg > CK_TAIL_MIN:
+                taken = 1 + len(CK_TAILS) + (starts if self.args.ck_msgs else 0)  # (1: the generation prompt's)
+                ks = spread((end - CK_TAILS[-1] - 1) // every, self.env_number("MK_CK_SLOTS", CK_SLOTS) - taken)
+                if ks is not None:
+                    cks = {k * every for k in ks if k * every > start} | {end - t for t in CK_TAILS}
+        if left - start >= CK_LEFT_MIN:
+            cks.add(left)
         if self.args.ck_msgs and self.im_start is not None:
             cks.update(k for k in range(start + 1, len(toks) - 1) if toks[k] == self.im_start)
         return sorted(cks)
@@ -501,6 +543,7 @@ class PromptMixin:
         for p, _, _ in set(spans) ^ set(self.img_spans):
             if p < lcp:
                 lcp, img_cut = p, p
+        left = lcp if lcp < self.live_gen else 0  # (from there on the cached reply, which a follow-up turn leaves)
 
         def feed(start):  # prefill toks[start:] with the images it overlaps (encoded now, each once: Vision's cache)
             fed = [(p, im) for p, im in images if p + im.n > start]
@@ -524,7 +567,7 @@ class PromptMixin:
                         CON.event("encode", self.rid, note=f"encoding image {k} / {todo} on the CPU ({im.nx}x{im.ny} tok)")
                     imgs.append((p, im.nx, im.ny, im.rows()))
             # (a side request saves the generation prompt's checkpoint only: where its own conversation's follow-up resumes)
-            cks = self.ck_positions(toks, start) if self.side is None else []
+            cks = self.ck_positions(toks, start, gen, first_turn, left) if self.side is None else []
             pins = self.ck_pins(toks, lcp, spans) if self.side is None else []
             if pins:
                 eng.ck_pin(pins)
@@ -570,6 +613,8 @@ class PromptMixin:
                 r = resume(0)
         self.img_spans = spans
         self.live_gen, self.live_tools, self.live_low = gen, tools, self.next_low
+        if gen < 0 and self.side is None:
+            self.live_end = len(toks) - 1
         self.side_ready = self.side is not None
         self.cache_note = self.cache_pre + self.cache_note
         return r

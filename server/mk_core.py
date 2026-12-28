@@ -49,6 +49,7 @@ class Server(CacheMixin, KeepMixin, InfoMixin, PromptMixin, GenerateMixin):
     side_ready = False
     side_n = side_rows = 0  # the running side request's positions, and the kept sequence's rows it has store room for
     live_gen = -1
+    live_end = 0  # the last token of the last prompt without a generation prompt (park_count)
     # whether the live conversation's last request had tools (None: unknown), and why the live conversation is parked
     # with low priority when another one replaces it ("": it is not); cache_switch decides next_low for the request it
     # runs, which becomes live_low once its prompt is processed

@@ -12,8 +12,8 @@ Sampling: temperature, top_p, top_k (1..32; <= 0: 32, the engine's maximum), min
 (`stop`).  Successive requests of a conversation reuse the processed tokens: the new prompt is
 matched against the sequence so far and only the rest is prefilled. When the new prompt diverges inside
 what the engine already processed, it rewinds to the last DeltaNet checkpoint at or before the
-divergence (saved during earlier prefills: at each generation prompt, each message start and every
---ck-every tokens; a pool of MK_CK_SLOTS, default 8).
+divergence (saved during earlier prefills: at each generation prompt, each message start, every --ck-every tokens,
+near the end of a long first message and where a prompt left the cached one; a pool of MK_CK_SLOTS, default 10).
 POST /v1/messages (+ /v1/messages/count_tokens): the Anthropic Messages API over the same chat path.
 POST /v1/responses (+ /v1/responses/input_tokens): the OpenAI Responses API over the same chat path, stateless (the client
 sends the whole conversation each time, as Codex CLI does).
@@ -323,12 +323,14 @@ def main():
         os.environ.setdefault("MK_PF_CAP", "1024")
         os.environ.setdefault("MK_EXACT", "1")
         # one checkpoint slot for the engine's own sequence (1024 positions, the warm-up only; each slot has its own pool):
-        # the default 8 would pin 8 x 174 MiB of host memory for nothing
+        # the engine's default of 8 would pin 8 x 174 MiB of host memory for nothing
         os.environ.setdefault("MK_CK_SLOTS", "1")
         for k in ("MK_PF_MIX", "MK_PF_CHUNK", "MK_PF_SOLO"):  # (the slot scheduler's: checked before the model loads)
             env_int(k, 0, 0)
     elif args.ctx <= 0:  # (the engine refuses it too, after the model's load)
         ap.error("--ctx: expected positions > 0 (0, the most that fit, is for --agents' slots)")
+    else:  # (the engine's 8 and the two points near a long first message's end: mk_srv_prompt.CK_TAILS)
+        os.environ.setdefault("MK_CK_SLOTS", "10")
     if not 0 < args.video_fps <= 30:
         ap.error("--video-fps: expected a rate in (0, 30]")
     if args.video_max_tokens and args.video_max_tokens < max(8, args.image_min_tokens):
