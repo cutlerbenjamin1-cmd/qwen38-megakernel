@@ -845,6 +845,7 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
             CK(cudaMemcpy(hp.tok, toks.data() + c0, T * sizeof(int), cudaMemcpyHostToDevice));
             if (img) CK(cudaMemcpy(hp.erow, ix, T * sizeof(int), cudaMemcpyHostToDevice));
         }
+        rope_cover(n, n + T); // (ahead of the restore: a host copy on stream 0 behind it on the copy engine waits for all of it)
         ck_issue_restore(); // a due checkpoint restore streams in from here on (waited for per layer group below)
         ring_snap_guard();  // (MK_EXACT: a previous chunk's ring row copies, before this chunk's preps)
         const bool rsnap = sn > 0 && ring_bytes_ck > 0; // MK_EXACT + MK_KV_WIN: the checkpoints keep the rings
@@ -873,7 +874,6 @@ void MKEngine::Impl::pf_run(const std::vector<int> & toks, int n0, std::vector<i
         };
         for (int j = 0; j < sn; j++) ck[ss[j]].ring_ok = false;
         if (rsnap) ring_snap_begin(sn, ss);
-        rope_cover(n, n + T);
         gap_mark(ci, 0); // (after the token upload: MK_PF_SYNC's idle is before it)
         pf_time("embed", [&] { // (token_embd's type)
             if (hw.embd_t == T_Q6K) {

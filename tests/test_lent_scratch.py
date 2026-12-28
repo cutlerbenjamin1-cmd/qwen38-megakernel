@@ -71,7 +71,12 @@ static void op(cudaStream_t st, std::vector<Acc> rd, std::vector<Acc> wr) {
 }
 static int cudaEventRecord(cudaEvent_t e, cudaStream_t s = 0) { return LOG.insert(LOG.end(), {1, s, e}), 0; }
 static int cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, int) { return LOG.insert(LOG.end(), {2, s, e}), 0; }
-static int cudaMemcpyAsync(void * d, const void * s, size_t n, int, cudaStream_t st = 0) { return op(st, {{s, n, -1}}, {{d, n, -1}}), 0; }
+enum { RESTORE, RESTORED, UPLOAD };
+static std::vector<int> ORDER; // (a restore's copies issued, all of them waited for, a host copy on stream 0)
+static int cudaMemcpyAsync(void * d, const void * s, size_t n, int k, cudaStream_t st = 0) {
+    if (k == cudaMemcpyHostToDevice && st == 0) ORDER.push_back(UPLOAD);
+    return op(st, {{s, n, -1}}, {{d, n, -1}}), 0;
+}
 static int cudaMemcpy(void * d, const void * s, size_t n, int k) { return cudaMemcpyAsync(d, s, n, k), 0; }
 static int cudaMemsetAsync(void * p, int, size_t n, cudaStream_t st = 0) { return op(st, {}, {{p, n, H}}), 0; } // (h row 0)
 static int cudaGetLastError() { return 0; }
@@ -106,6 +111,7 @@ namespace mkl {
 static PBufs & P() { return *HP; }
 static int set_cBs_async(const void * v, size_t n, size_t at, int, cudaStream_t) {
     if (VFAIL > 0) throw MKCudaError(std::to_string(VFAIL--));
+    ORDER.push_back(UPLOAD);
     return memcpy(reinterpret_cast<char *>(&VIEW) + at, v, n), 0; }
 template <int> static void pk_embed(int T) { op(0, {}, {{P().x, (size_t) T * D * 4, X}}); }
 template <int> static void pk_embed_img(int T) { pk_embed<0>(T); }
@@ -266,12 +272,18 @@ struct MKEngine {
         void ck_scr_guard() {}
         void ck_guard_state() {}
         void emb_stage(const int *, int, int, int *) {}
-        void ck_issue_restore() {}
-        void ck_wait_restore(int = -1) {}
+        bool due = false; // (a restore whose copies are not issued yet)
+        void ck_issue_restore() {
+            if (due) ORDER.push_back(RESTORE);
+            due = false;
+        }
+        void ck_wait_restore(int dl = -1) {
+            if (dl < 0 || dl == 24) ORDER.push_back(RESTORED); // (the last group's first layer)
+        }
         void ring_snap_guard() {}
         void ring_snap_begin(int, const int *) {}
         void ring_snap_rows(int, int, int, const int *, const int *) {}
-        void rope_cover(int, int) {}
+        void rope_cover(int, int) { ORDER.push_back(UPLOAD); }
         int fault_kind = 1;
         void fault_inject() { throw std::runtime_error("fault"); }
         double wd_long() const { return 0; }
@@ -319,7 +331,10 @@ EXPORT void mkt_new(int cap, int rings, int fork, int pfx, int k8, int mtp, int 
     VIEW = I->hb;
     LOG.clear();
     LASTS.clear();
+    ORDER.clear();
 }
+EXPORT void mkt_restore() { I->due = true; } // (the next run starts at a checkpoint)
+EXPORT int mkt_order(const int ** p) { return *p = ORDER.data(), (int) ORDER.size(); }
 // MK_PF_LASTW, and the rows of the main buffers (0: enough)
 EXPORT void mkt_lastw(int w, int kvn) { I->pf_lastw = w, I->hb.kvn = kvn ? kvn : 1 << 30; }
 // the k-th attention launch of the last layer throws, and the next `uploads` view uploads behind it
@@ -519,6 +534,8 @@ X, XM, XH, XH2, H, STG, X_OR_XM, MTP_KV, LENT_ST = 1, 2, 3, 4, 12, 14, 17, 18, 5
 
 
 class LentScratch(unittest.TestCase):
+    RESTORE, RESTORED, UPLOAD = range(3)
+
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp(prefix="mk-lent-")
@@ -734,6 +751,22 @@ class LentScratch(unittest.TestCase):
                 self.assertGreaterEqual(p, kvn + 4 * 640)  # (Impl::own_rows_from)
             a = b
         self.assertGreater(full, 0)
+
+    def test_no_upload_waits_for_a_checkpoints_copies(self):
+        """the copy engine takes host copies in order: one on stream 0 behind a restore's 174 to 288 MiB holds up the first layer"""
+        for cap in (1280, 2048):
+            for N in (1, 10, 21, 127, cap, cap + 40, 3 * cap):
+                for n0 in (32, 11648, 40000):
+                    for cks in ((), (n0 + N,)):
+                        self.new(cap=cap)
+                        self.L.mkt_restore()
+                        self.run_pf(N, n0, cks)
+                        p = ctypes.POINTER(ctypes.c_int)()
+                        n = self.L.mkt_order(ctypes.byref(p))
+                        order = p[:n]
+                        a = order.index(self.RESTORE)
+                        self.assertNotIn(self.UPLOAD, order[a:order.index(self.RESTORED, a)], (cap, N, n0, cks))
+                        self.assertGreaterEqual(order[:a].count(self.UPLOAD), 2)  # (the tokens, the RoPE rows)
 
     def test_a_reply_right_after_a_long_read_waits_for_little(self):
         """the bytes that come back behind the prefill's last kernel: at most what the MTP part itself holds (20 KB a row and the 8 KB of its k and v)"""
