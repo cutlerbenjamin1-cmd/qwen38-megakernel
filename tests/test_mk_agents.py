@@ -1154,7 +1154,7 @@ class AgentsTests(unittest.TestCase):
             self.assertEqual(calls[8], ("step", (0, 1, 2, 3)))
 
     def test_replies_go_on_beside_prompts_without_end(self) -> None:
-        """one-token requests that never stop hold a running reply up for n prompts at a time, a long prompt for one chunk"""
+        """one-token requests that never stop hold a running reply up for one prompt at a time, a long prompt for one chunk"""
         eng = _SlotEngine(ctx=40000, delay=0.0005, prefill_delay=0.001)
         eng.is_eog = lambda tok: False
         srv = _slot_server(self.mk, eng, n=3, ctx=40000)
@@ -1188,7 +1188,7 @@ class AgentsTests(unittest.TestCase):
         for c in eng.calls[:n0]:
             run = 0 if c[0] == "step" and a.slot in c[1] else run + (c[0] == "prefill")
             most = max(most, run)
-        self.assertEqual(most, 3)
+        self.assertEqual(most, 1)
         kinds = [c[0] for c in eng.calls[n0:] if c[0] == "prefill" or c[0] == "step" and a.slot in c[1]]
         self.assertNotIn(("prefill", "prefill"), list(zip(kinds, kinds[1:], strict=False)))
 

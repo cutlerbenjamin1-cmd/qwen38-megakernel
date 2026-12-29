@@ -492,11 +492,12 @@ class SlotScheduler:
             self.active[slot] = job
 
     def _reads_on(self, fed):
-        """a prompt has just been read (fed: its slot) and another waits that one chunk completes, or that has no slot yet: it is
-        read before the replies go on, at most n - 1 behind the first. So the last of several agents that send at once does not wait for a
-        cycle of the others' replies per prompt before it, and those replies end no later: their cycles come with more slots in each"""
+        """a prompt has just been read (fed: its slot) whose reply goes on, and another waits that one chunk completes, or that
+        has no slot yet: it is read before the replies go on, at most n - 1 behind the first. So the last of several agents
+        that send at once does not wait for a cycle of the others' replies per prompt before it. The replies' cycles come
+        with more slots in each; one with fewer cycles left than prompts wait ends later by those prompts"""
         most = (self.mix or self.chunk) + 32  # (Impl::slot_chunk takes a last piece of up to 32 tokens along)
-        more = fed is not None and self.ahead < self.n - 1 and (
+        more = fed in self.active and self.ahead < self.n - 1 and (
             any(j.left <= most and not j.closed for j in self.filling.values()) or bool(self.pending and self.free))
         self.ahead = self.ahead + 1 if more else 0
         return more
