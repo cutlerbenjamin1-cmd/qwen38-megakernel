@@ -3,16 +3,21 @@
 Two opt-in source builds are in active development and on the list for the served build: the deep pass (up to 15 drafts
 per step) and int8 decode attention. A third, the L2 prefetch budgets, is a tool for tuning on other GPUs. None is in
 the regular release packages; each builds from source with one flag ([BUILDING.md](BUILDING.md) has the rest of the
-build), and the L2 budgets also have a [Windows pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune)
-(the code of 2026-11-04, on llama.cpp b10246).
-The default build stays the served one: 7 drafts, every KV preset, the full 262,144-token context. Lookup drafts, drafts
-copied from the conversation's own text, are an opt-in `MK_POLICY` setting of every build, made for the deep pass.
+build), but the deep pass not in this version ([why](#the-deep-pass)), and the L2 budgets also have a [Windows
+pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune) (the code of
+2026-11-04, on llama.cpp b10246). The default build stays the served one: 7 drafts, the KV presets D and F, the full
+262,144-token context. Lookup drafts, drafts copied from the conversation's own text, are an opt-in `MK_POLICY` setting
+of every build, made for the deep pass.
 
 Contents: [the deep pass](#the-deep-pass) - [lookup drafts](#lookup-drafts) - [int8 decode
 attention](#int8-decode-attention) - [both together](#both-together) - [speed](#speed) - [how it was
 measured](#how-it-was-measured) - [L2 prefetch budgets](#l2-prefetch-budgets).
 
 ## The deep pass
+
+**This version does not build with `MK_MAXD=16`.** The addresses and tables that the kernels keep in constant memory
+take 65,900 bytes in such a build, and a GPU module holds 65,536: ptxas stops with "File uses too much global constant
+data". The rest of this section describes the build of earlier versions.
 
 The default build verifies at most 8 tokens per cycle (`-d` up to 7; the launchers use 7). A build with `MK_MAXD=16`
 also takes `-d` 8 to 15 and verifies those 9 to 16 tokens in one 16-row pass (`main_forward_d`: the matrix products in
@@ -44,13 +49,14 @@ build, and its support for the low-bit KV presets is on the list.
   does. Parallel slots (`--agents`) that decode together in one batched pass verify at most 8 tokens each in either
   build; a slot that decodes alone (one busy agent, or `--agents 1`) steps as a single sequence and can take the deep
   pass.
-- **Output:** the default build's. Greedy output at 0, 7 and 15 drafts, and a seeded sampled run, matched the default
-  build's at 7 drafts on short prompts and on a 40.5k-token prompt (512 tokens), also with every cycle forced through
-  the 16-row pass (2026-11-03). `scripts/exactness.py -m <gguf> --depths 0,7,15 --presets q8` runs the
-  [exactness checks](BUILDING.md#checking-a-build) on such a build (q8_0 only: the presets' legs would run at 15 drafts
-  too, which a preset refuses); its policy check forces the 16-row pass in every cycle
-  (`stop=0,drop=0,droplast=0,tier=0`). On 2026-12-07 every check passed with that policy set for all of them; the script
-  drops the shell's `MK_POLICY`.
+- **Output:** the same greedy output at every draft depth, but not the default build's: this build keeps the 8-bit cache
+  with a scale per 32 values (`MK_KV_ROW=1`), which rounds otherwise than the row format. Against a default build with
+  that cache, greedy output at 0, 7 and 15 drafts and a seeded sampled run matched on short prompts and on a 40.5k-token
+  prompt (512 tokens), also with every cycle forced through the 16-row pass (2026-11-03).
+  `scripts/exactness.py -m <gguf> --depths 0,7,15 --presets q8` runs the [exactness
+  checks](BUILDING.md#checking-a-build) on such a build (q8_0 only: the presets' legs would run at 15 drafts too, which
+  a preset refuses); its policy check forces the 16-row pass in every cycle (`stop=0,drop=0,droplast=0,tier=0`). On
+  2026-12-07 every check passed with that policy set for all of them; the script drops the shell's `MK_POLICY`.
 - **Speed:** [below](#speed).
 - **With lookup drafts:** the build that [lookup drafts](#lookup-drafts) pay in: `--lookup` at `-d` 15 fills the
   16-row pass with copied tokens on replies that copy their prompt, and with `ctail=2` leaves agent turns as they were
@@ -162,6 +168,8 @@ bit-identical to the default fp16 Q.
 - **On the list:** a settled accuracy bar, then int8 attention in the served build; the deep pass with it is below.
 
 ## Both together
+
+This version does not build it, for [the deep pass's reason](#the-deep-pass).
 
 `make -j2 MKFLAGS="-DMK_MAXD=16 -DMK_ATT_I8=1"` builds the deep pass with int8 attention
 (`.\build.ps1 -MkFlags "-DMK_MAXD=16 -DMK_ATT_I8=1"` on Windows). ptxas peaked at 27.0 GiB in 17 minutes. With
@@ -283,10 +291,12 @@ question.
 
 ### Trying it on another GPU
 
-The [v2026.11.04-l2tune pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune) is this build for Windows, of
-the code of 2026-11-04 (llama.cpp b10246), so this takes no compiler: `scripts/l2_sweep.py` needs Python, the build's
-CLI and the GPU to itself. On an RTX 40 card an sm_86 build runs the same code as an sm_89 one: with CUDA 13.2.2 all
-157 code sections of this build are byte-identical for the two, and only the ELF header's architecture differs.
+The [v2026.11.04-l2tune
+pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune) is this build for
+Windows, of the code of 2026-11-04 (llama.cpp b10246), so this takes no compiler: `scripts/l2_sweep.py` needs Python,
+the build's CLI and the GPU to itself. On an RTX 40 card an sm_86 build runs the same code as an sm_89 one: with CUDA
+13.2.2 all 157 code sections of this build are byte-identical for the two, and only the ELF header's architecture
+differs.
 
 ```
 python scripts/l2_sweep.py -m <gguf>                  # 7 settings, about 25 minutes

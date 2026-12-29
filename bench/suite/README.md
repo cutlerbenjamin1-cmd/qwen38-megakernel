@@ -1,7 +1,7 @@
 # Benchmark suite
 
 The clients, items and scoring behind the server tables in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md) (the full run
-of 2026-12-15, with preset F's 262,144-token run) and the README: the same prompts, request parameters, item
+of 2026-12-27, with preset F's 262,144-token run) and the README: the same prompts, request parameters, item
 selection, warm-up requests, timing fields and scoring rules. Point them at this engine's server or at llama.cpp's
 `llama-server` (the comparison column) and the numbers are comparable with the published ones, within the
 session-to-session spread described there. `qa_client.py` gives MMLU-Pro answers up to 4,096 tokens; the runs before
@@ -74,8 +74,8 @@ If a download fails:
 ## 2. Start a server
 
 Each step needs its own server. With this engine, the launcher's defaults are the settings of the published runs (q8_0
-KV cache, 7 drafts, exact reuse, side requests and parked conversations on, a 1,024-token prefill chunk above 96k
-context). The VRAM rows are for the whole card, so nothing else should run on it.
+KV cache, 7 drafts, exact reuse, side requests and parked conversations on, the engine's pick of the prefill chunk). The
+VRAM rows are for the whole card, so nothing else should run on it.
 
 | Step | Linux / WSL2 | Windows (`cmd`) |
 |---|---|---|
@@ -89,7 +89,7 @@ context). The VRAM rows are for the whole card, so nothing else should run on it
 The from-scratch step needs side requests and parking off: with them on, the short request the client sends to clear
 the cache runs beside the cached conversation and keeps it, and the long prompt is then served from the cache.
 
-The llama.cpp columns were measured with llama.cpp b13360's `llama-server` (2026-12-15), tuned (q8_0 KV cache, 4 MTP
+The llama.cpp columns were measured with llama.cpp b13759's `llama-server` (2026-12-28), tuned (q8_0 KV cache, 4 MTP
 drafts; no `--spec-type` without drafts), on the same model file:
 
 ```sh
@@ -99,12 +99,14 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf --mmproj mmproj-BF16.gguf --no-mmpro
     --host 127.0.0.1 --port 8080
 ```
 
-llama-server honours `cache_prompt: false`, so the speed client's own from-scratch request is valid there and no
-separate step is needed.
+The published table has a second llama.cpp column with `--backend-sampling` added to this line.
+
+llama-server honours `cache_prompt: false`, so the speed client's own from-scratch request is valid there. The published
+row comes from the from-scratch step on both engines, each on a freshly started server.
 
 The parallel step serves several agents at once, on unsloth's plain `Qwen3.8-27B-Q4_K_M.gguf` (upstream open-jet's
-model). This engine: `python3 server/mk_server.py -m Qwen3.8-27B-Q4_K_M.gguf --agents 4 -d 7 --kv q8 --port 8080`. Upstream,
-from an open-jet checkout at f246ff0 with its megakernel built: `python3 megakernel/server/mk_server.py -m
+model). This engine: `python3 server/mk_server.py -m Qwen3.8-27B-Q4_K_M.gguf --agents 4 -d 7 --kv q8 --port 8080`.
+Upstream, from an open-jet checkout at f246ff0 with its megakernel built: `python3 megakernel/server/mk_server.py -m
 Qwen3.8-27B-Q4_K_M.gguf --agents 4 --port 8080`, and with `--lib <this engine's libqwen38mk.so> -d 7` added, open-jet's
 server driving this engine. llama-server: `--parallel 4 -c 100000`, the context four 23k-token conversations need.
 
@@ -116,7 +118,7 @@ record) and `--out` (a JSON-lines file; records are appended). Times are for an 
 | Step | Server | Command | Time |
 |---|---|---|---|
 | speed | 120k (q8_0 or preset D) | `python -I bench/suite/speed_client.py --label q8 --out speed.jsonl` | ~7 min (llama-server ~12) |
-| questions | the same server, after the speed step | `python -I bench/suite/qa_client.py --label q8 --out qa.jsonl` | ~28 min |
+| questions | 120k, started fresh | `python -I bench/suite/qa_client.py --label q8 --out qa.jsonl` | ~28 min |
 | from-scratch prefill | 120k, side requests and parking off | `python -I bench/suite/scratch_client.py --label q8 --out scratch.jsonl` | ~2 min |
 | full context | preset F at 262,144 | `python -I bench/suite/maxctx_client.py --label max_f --ctx 262144 --out max.jsonl` | ~37 min |
 | parallel agents | `--agents 4`, Q4_K_M | `python -I bench/suite/parallel_client.py --label agents --n 4 --out parallel.jsonl`, then the same with `--n 1 --tests short,ctx,prose` | ~3 min |
@@ -132,8 +134,8 @@ totals. `speed_client.py --mode edit` repeats only the warm-up and the prompt-ed
 warm-up and the code and prose lines, for re-running those rows.
 
 Each 120k server needs a 24 GB card (whole-card VRAM at idle on the reference machine on 2026-11-06: 21.2 GB with q8_0,
-20.1 GB with preset D, 19.8 GB with preset F, 0.6 GB of it the desktop's); preset F's 262,144-token server reached 23.3 GB.
-`maxctx_client.py --ctx` must be the server's context: it decides which items fit (the smallest needle item needs
+20.1 GB with preset D, 19.8 GB with preset F, 0.6 GB of it the desktop's); preset F's 262,144-token server reached 23.3
+GB. `maxctx_client.py --ctx` must be the server's context: it decides which items fit (the smallest needle item needs
 190,191 tokens).
 
 ### The code line and the prose line
@@ -146,27 +148,28 @@ context. So each depth has two lines, and the kind of text is the same in the co
 | code | the code of `pf38k.txt` / `pf101k.txt`: its first 30,000 characters (~11.6k tokens), 38k and 101.6k tokens | three coding tasks (a port to C, a port to Python with tests, a C++ header), one code block each |
 | prose | `prompts/a_tolerable_winter.txt`, cut to the same number of tokens within 1% | three writing tasks about the story (a scene, two letters, a eulogy), continuous prose |
 
-Each task gets 512 tokens: greedy at all three depths, and sampled (temperature 1.0, top_p 0.95, top_k 20, seed 11) at 38k
-and 101.6k. Thinking is off in both, because thinking text is prose about the task whatever the task is, so the code line
-would not write code; decode with thinking is timed on the short prompts. A row is the mean of its three requests' rates.
-The tasks ask for the same thing at every depth, and those of a line share their context, which is read once (this engine
-reads again from its last checkpoint, at most ~4,000 tokens, so that a cached request gives the bits of a fresh one).
+Each task gets 512 tokens: greedy at all three depths, and sampled (temperature 1.0, top_p 0.95, top_k 20, seed 11) at
+38k and 101.6k. Thinking is off in both, because thinking text is prose about the task whatever the task is, so the code
+line would not write code; decode with thinking is timed on the short prompts. A row is the mean of its three requests'
+rates. The tasks ask for the same thing at every depth, and those of a line share their context, which is read once
+(this engine reads again from a checkpoint near the text's end, about 300 tokens, so that a cached request gives the
+bits of a fresh one).
 
-**Which line is yours?** On this engine the greedy code line runs about @RATIO@ times as fast as the prose line at the same
-depth, because @ACC_CODE@ of the drafts hold in code and @ACC_PROSE@ in prose. An agent that edits files is near the code line, a
-chat, a summary or a story near the prose line, and the older "one reply about code" rows below lie between the two. Quote
-both lines together.
+**Which line is yours?** On this engine the greedy code line runs about 1.8 to 2.0 times as fast as the prose line at
+the same depth, because 62% of the drafts hold in code and 37% in prose. An agent that edits files is near the code
+line, a chat, a summary or a story near the prose line. Quote both lines together.
 
-Every record has the drafts made and accepted (`draft_n`, `draft_acc`, from the server's `timings`), the tokens per decode
-cycle that follow from them (`tok_per_cycle`: a reply of n tokens takes n - 1 - accepted cycles after its first), and what was
-written: `code_share`, the part of the reply inside code blocks, and `think_share`, the part that is thinking (both by
-characters). `summarize.py` prints them in a table of their own, so that a difference between the lines explains itself.
+Every record has the drafts made and accepted (`draft_n`, `draft_acc`, from the server's `timings`), the tokens per
+decode cycle that follow from them (`tok_per_cycle`: a reply of n tokens takes n - 1 - accepted cycles after its first),
+and what was written: `code_share`, the part of the reply inside code blocks, and `think_share`, the part that is
+thinking (both by characters). `summarize.py` prints them in a table of their own, so that a difference between the
+lines explains itself.
 
-The story is original: it was written for this benchmark, by an AI model, so the model under test cannot recite it, which a
-famous novel would invite and which would make the drafts look too good. It is as hard as ordinary prose: behind the
-first 11.6k tokens of the story and behind the same length of the Federal Reserve's Beige Books of September to November
-2026, which are newer than the model, three writing tasks each gave 2.50 and 2.48 tokens per cycle, with 38% and 36% of
-the drafts accepted (q8_0, 7 drafts, greedy, 2026-12-26).
+The story is original: it was written for this benchmark, by an AI model, so the model under test cannot recite it,
+which a famous novel would invite and which would make the drafts look too good. It is as hard as ordinary prose: behind
+the first 11.6k tokens of the story and behind the same length of the Federal Reserve's Beige Books of September to
+November 2026, which are newer than the model, three writing tasks each gave 2.46 and 2.48 tokens per cycle, with 37%
+of the drafts accepted in both (q8_0, 7 drafts, greedy, 2026-12-26).
 
 The rows "one reply about code" (`dec11k`, `dec38k`, `dec101k`; the "code context" rows of the published tables up to
 2026-12-15) are one greedy reply of 200 to 256 tokens that explains the code in
@@ -194,27 +197,27 @@ the question totals and the full-context table, and writes them as JSON with `--
   The 2026-11-12, 2026-11-29 and 2026-12-15 tables needed none; the 2026-10-20 one was made with
   `--sub D:edit_msg,edit_sys,qa.gsm8k,qa.mmlu_pro=D_rerun` and its from-scratch
   rows came from separate labels (`--sub q8:pf101k=q8_scratch`).
-- **Question time** includes, on this engine, the side requests and parks the questions cause beside the cached long
-  conversation of the speed step.
+- **Question time** is measured on a server started fresh for the questions, for both engines. The runs up to 2026-12-15
+  asked them on the server of the speed step, where this engine also parked and restored that step's long conversation.
 - **Preset D's long-context decode rows** are not like-for-like with q8_0's: the replies differ from 2,048 tokens on,
   and with them the share of accepted drafts (see BENCHMARKS.md).
 - **Parallel agents.** The `short` and `ctx` tests write code, as open-jet's do; `prose` is `ctx` with the story's first
-  100,000 characters as the context and writing tasks. Totals are the sums of the per-request decode rates (open-jet's metric); beside them, the
-  requests' tokens over the concurrent span (the first request's first content chunk to the last request's end), which
-  also counts the time a request waits for the others to start or finish. The short test runs twice and the table
-  shows the better pass. The ctx test's first tokens show whether the server kept each conversation (a server that keeps
-  four 23k-token conversations answers each in a fraction of a second). In the stagger test the other request's rate
-  counts its streamed chunks while the long prompt is processed, as open-jet's script does: one chunk per token on
-  servers that stream token by token. Each request's header carries the run's start time, so nothing is reused across
-  runs.
+  100,000 characters as the context and writing tasks. Totals are the sums of the per-request decode rates (open-jet's
+  metric); beside them, the requests' tokens over the concurrent span (the first request's first content chunk to the
+  last request's end), which also counts the time a request waits for the others to start or finish. The short test runs
+  twice and the table shows the better pass. The ctx test's first tokens show whether the server kept each conversation
+  (a server that keeps four 23k-token conversations answers each in a fraction of a second). In the stagger test the
+  other request's rate counts its streamed chunks while the long prompt is processed, as open-jet's script does: one
+  chunk per token on servers that stream token by token. Each request's header carries the run's start time, so nothing
+  is reused across runs.
 
 ## The copy suite
 
 `copy_client.py` measures decode on replies that copy their prompt, the workload of lookup drafts (`MK_POLICY` key
 `copy`, [EXPERIMENTAL.md](../../docs/EXPERIMENTAL.md#lookup-drafts)). It drives the engine through the C API
-(`libqwen38mk.so` or `qwen38mk.dll` built from this tree), not a server: it needs the cycles, the deep-pass cycles and the
-lookup counters, which a reply's timings do not carry, and the token ids. Every request is greedy with thinking off, on
-a fresh sequence, and every document is cut from `prompts/pf38k.txt`, so no download is needed.
+(`libqwen38mk.so` or `qwen38mk.dll` built from this tree), not a server: it needs the cycles, the deep-pass cycles and
+the lookup counters, which a reply's timings do not carry, and the token ids. Every request is greedy with thinking off,
+on a fresh sequence, and every document is cut from `prompts/pf38k.txt`, so no download is needed.
 
 | Test | Request | Out |
 |---|---|---|

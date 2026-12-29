@@ -60,24 +60,24 @@ python3 server/mk_server.py -m Qwen3.8-27B-UD-Q4_K_XL.gguf -c 120000 --kv q8 -d 
 | KV cache | q8_0 up to 176k context, preset F above unless `MK_KV` is set; a low-bit preset with `MK_KV` / `MK_KV_WIN` | `--kv auto`: fp16 when it fits, else q8_0 |
 | MTP drafts per cycle | 7 (`MK_DRAFT`) | 4 (`-d`) |
 | exact reuse | on (`MK_EXACT_REUSE=0` turns it off) | off (`--exact-reuse` turns it on) |
-| prefill chunk | the engine's pick by the memory left beside the cache (`MK_PF_CAP`): 2,048 tokens when a GiB stays free, else 1,024, 768 or 512; above 96k with a window preset 1,280 when it fits (1,920 on a GPU of 100 SMs or more). Without exact reuse 1,024 above 96k | the same pick |
+| prefill chunk | the engine's pick (`MK_PF_CAP`): 2,048 tokens, above 96k with a window preset 1,280 (1,920 on a GPU of 100 SMs or more). Without exact reuse 1,024 above 96k | the engine's pick; without exact reuse, smaller when the scratch does not fit beside the cache |
 | images | on when the mmproj file and the vision library are found | `--mmproj FILE` |
 | listen address | 127.0.0.1 (`MK_HOST`) | 127.0.0.1 (`--host`) |
 
 Side requests, parking, checkpoints and keep-warm use the server's defaults in both cases.
 
 The port opens before the model loads: until the load is done every request gets llama-server's 503 `Loading model`, in
-the error shape of its API (`/health` answers 200 `{"status": "ok"}` once ready), and a port that is already taken
-fails at once instead of after the load. With the model on a local disk the server is ready in about 12 s under WSL2
-(model on ext4) and about 7 s natively on Windows (NVMe). Under WSL2, keep the GGUF on the Linux filesystem: files on
-`/mnt/c` load several times slower. Before it answers requests, the server runs one prefill and one decode cycle, so a
-context too large for the card fails at startup rather than on the first request: the engine refuses a KV cache that
-does not fit, naming the `-c` that fits (with `MK_VRAM_OVERCOMMIT=1` it loads anyway, with a warning, and on a driver
-with the CUDA sysmem fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A startup line gives
-the page-locked (pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table, the
+the error shape of its API (`/health` answers 200 `{"status": "ok"}` once ready), and a port that is already taken fails
+at once instead of after the load. With the model on a local disk the server is ready in about 12 s under WSL2 (model on
+ext4) and about 7 s natively on Windows (NVMe). Under WSL2, keep the GGUF on the Linux filesystem: files on `/mnt/c`
+load several times slower. Before it answers requests, the server runs one prefill and one decode cycle, so a context
+too large for the card fails at startup rather than on the first request: the engine refuses a KV cache that does not
+fit, naming the `-c` that fits (with `MK_VRAM_OVERCOMMIT=1` it loads anyway, with a warning, and on a driver with the
+CUDA sysmem fallback, Windows and WSL2, runs slowly: [ENGINE.md](ENGINE.md#kv-cache)). A startup line gives the
+page-locked (pinned) host memory the engine holds once loaded (`pinned host memory: N MiB`: the token table, the
 `MK_CK_SLOTS` checkpoints of ~0.17 GB each and, with exact reuse, a copy of the output layer's rows that a prefill's
-scratch covers, 282 MiB at a chunk of 1,280) and, with the host cache on, how much more it can pin as it fills; `/props`
-has the current total. There is no overall cap: those settings bound it.
+scratch covers, 282 MiB at a chunk of 1,280 and 450 at 2,048) and, with the host cache on, how much more it can pin as
+it fills; `/props` has the current total. There is no overall cap: those settings bound it.
 
 Ctrl+C (SIGINT) ends the server with exit code 0 and SIGTERM with 143, during the load, a prefill or a decode alike:
 the port closes, the console is given back and the process ends without waiting for the engine call in flight (a call
@@ -99,11 +99,11 @@ what they do.
 | several agents at once | `--agents N` [0] (`MK_AGENTS`), `--parallel N` / `-np N`: [several agents at once](#several-agents-at-once---agents) |
 | model and engine | `-m` / `--model` (required), `-c` / `--ctx` [32768], `-d` / `--draft` [4], `--kv auto\|f16\|q8` [auto], `--draft-vocab` [draft_vocab_32k.bin], `--mtp FILE` (`MK_MTP`), `--no-mtp` (`MK_NO_MTP=1`), `--lookup` (`MK_LOOKUP=1`: [lookup drafts](EXPERIMENTAL.md#lookup-drafts)), `--lib` |
 | network | `--host` [127.0.0.1], `--port` [18080], `--allow-host NAME` (`MK_ALLOW_HOSTS`), `--cors-origin ORIGIN` (`MK_CORS_ORIGINS`), `--api-key KEY` (`MK_API_KEY`): [Security](#security) |
-| conversation cache | `--exact-reuse` (`MK_EXACT=1`), `--ck-every` [4096], `--ck-msgs` [1], `--ck-pin` [1], `--side-max` [8192] (`MK_SIDE_MAX`), `--park-mib` [8192] (`MK_PARK_MIB`), `--park-min` [1024], `--park-cks` [2], `--keep-conversations [DIR]` [off] (`MK_KEEP_CONVERSATIONS`), `--keep-idle` [60] (`MK_KEEP_IDLE_S`), `--keep-mib` [32768] (`MK_KEEP_MIB`): [the conversation cache](#the-conversation-cache) |
+| conversation cache | `--exact-reuse` (`MK_EXACT=1`), `--ck-every` [4096], `--ck-msgs` [1], `--ck-pin` [1], `--side-max` [8192] (`MK_SIDE_MAX`), `--park-mib` [9344] (`MK_PARK_MIB`), `--park-min` [1024], `--park-cks` [2], `--keep-conversations [DIR]` [off] (`MK_KEEP_CONVERSATIONS`), `--keep-idle` [60] (`MK_KEEP_IDLE_S`), `--keep-mib` [32768] (`MK_KEEP_MIB`): [the conversation cache](#the-conversation-cache) |
 | templates and output | `--chat-template-file PATH`, `--chat-template TEMPLATE`, `--chat-template-kwargs JSON` (`MK_CHAT_TEMPLATE_KWARGS`), `--reasoning-format` [auto] (`MK_REASONING_FORMAT`), `--think-cap` [auto] (`MK_THINK_CAP`: [the thinking cap](#the-thinking-cap)), `--content-specials` [text] (`MK_CONTENT_SPECIALS`) |
 | sampling defaults | `--temp` [1.0], `--top-p` [0.95], `--top-k` [20; <= 0: off], `--min-p` [0]: for requests that leave the field out; [sampling](#sampling) |
 | images and video | `--mmproj FILE`, `--vision-lib`, `--vision-backend` [auto], `--vision-threads` [0: every logical CPU but two], `--image-min-tokens` / `--image-max-tokens` [0: the mmproj's], `--image-cache` [8], `--image-cache-mb` [2048] (`MK_IMAGE_CACHE_MB`), `--video-fps` [2], `--video-max-tokens` [0: the image limit], `--video-cache` [2], `--video-cache-mb` [5120] (`MK_VIDEO_CACHE_MB`), `--video-codecs` [[the decoder list](#video-decoders)] (`MK_VIDEO_CODECS`), `--ffmpeg` (`MK_FFMPEG`) |
-| engine environment | `MK_CK_SLOTS` [8; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_WATCHDOG_SPIN` [0.25; 0 frees the CPU core the engine's GPU waits hold: [configuration](CONFIGURATION.md#keep-warm-and-watchdog)], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256 or 2 x `MK_MAX_BODY_MB`, the larger], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
+| engine environment | `MK_CK_SLOTS` [10; 1 with `--agents`], `MK_KEEP_WARM_S` [120], `MK_WATCHDOG_SPIN` [0.25; 0 frees the CPU core the engine's GPU waits hold: [configuration](CONFIGURATION.md#keep-warm-and-watchdog)], `MK_STORE_CHUNK_MIB` [32], `MK_TIMEOUT_S` [600], `MK_REQUEST_TIMEOUT_S` [300], `MK_MAX_BODY_MB` [128], `MK_MAX_INFLIGHT_MB` [256 or 2 x `MK_MAX_BODY_MB`, the larger], `MK_MAX_CONNECTIONS` [256], `MK_MAX_IMAGES` [32], `MK_IMAGE_MAX_PIXELS` [100000000], `MK_MAX_VIDEO_FRAMES` [256] |
 
 ## The conversation cache
 
@@ -196,16 +196,29 @@ The longer the previous reply, the more the follow-up re-prefills.
 ### Checkpoints
 
 The model's 48 recurrent layers (Gated DeltaNet) carry a state that cannot be rewound by dropping rows, so the engine
-saves checkpoints of it during the batched prefill (with exact reuse, of the low-bit window rings too) into a pool of
-8 slots in pinned host memory (`MK_CK_SLOTS`). It saves one at the generation prompt (the next turn re-renders the reply
+saves checkpoints of it during the batched prefill (with exact reuse, of the low-bit window rings too) into a pool of 10
+slots in pinned host memory (`MK_CK_SLOTS`). It saves one at the generation prompt (the next turn re-renders the reply
 from there), one at the start of each message (`--ck-msgs 1`) and one every `--ck-every` [4096] prompt tokens, on the
 absolute 32-token grid of the recurrent scan. When the pool is full it keeps up to four dense near the end of the
 conversation (a regenerated or edited last turn resumes close by) and spreads the others evenly over the rest, so a
-prompt that changes deep in a long conversation (a client that drops old images, or rewrites its history to compact
-it) resumes within about E / (slots - 3) tokens of the change, E the conversation's length: ~36k in a 180k-token
-conversation with 8 slots, ~20k with `MK_CK_SLOTS=12`. A new session resumes after the system prompt through pinning
-(below). A checkpoint holds 174 MiB with the q8_0 cache and 288 MiB with preset D (with `-v` the server prints the size at
-startup with `-v`).
+prompt that changes deep in a long conversation (a client that drops old images, or rewrites its history to compact it)
+resumes within about E / (slots - 3) tokens of the change, E the conversation's length: ~26k in a 180k-token
+conversation with 10 slots, ~20k with `MK_CK_SLOTS=12`; inside a long first message (below) up to about 40k. A new
+session resumes after the system prompt through pinning (below). A checkpoint holds 174 MiB with the q8_0 cache and 288
+MiB with preset D (`-v` prints the size at startup).
+
+A long text and a question in one message have no message start between them. In a conversation's first turn, a last
+message of more than 4,096 tokens therefore gets checkpoints 256 and 1,024 tokens before its end as well, so another
+question behind the same text reads about 300 or 1,050 tokens again (a question of up to about 250 or 1,000 tokens)
+instead of up to 4,096 and itself: behind 101.6k tokens a short question took 181 ms on average
+([BENCHMARKS.md](BENCHMARKS.md#against-llamacpp-2026-12-28)). The server then offers the pool fewer of the `--ck-every`
+points: the last two, and wider gaps before them, so that a longer question resumes where it did without the two. Where
+a prompt leaves the cached one, it gets a checkpoint too (if that saves 128 tokens or more), so the third question
+behind the text reads little more than itself. A pool too small for all that, or `--ck-every` of 1,024 or less, keeps
+the plain `--ck-every` points. A conversation in its first turn is parked with the two points as well: 348 MiB more with
+the q8_0 cache, 576 MiB with the presets D and F. The prompt that takes its place waits for that copy: 0.12 to 0.14 s
+longer than without the two points, and once 0.4 to 0.7 s, when the store takes new page-locked memory for them. With a
+`--park-mib` too small for them, a second long conversation is not kept.
 
 ### New sessions: pinned prefix checkpoints
 
@@ -257,7 +270,7 @@ or dropping a block, clearing old tool results, a chat message edited): it is se
 copy is parked that would never be continued (`not parked: the request continues the cached conversation with its
 history edited` on the console with `-v`).
 
-Parked conversations share a host-memory budget, `--park-mib` [8192 MiB]. Memory is allocated on first use and kept
+Parked conversations share a host-memory budget, `--park-mib` [9344 MiB]. Memory is allocated on first use and kept
 for reuse until the server exits. When the budget is full, the least recently parked conversation is evicted (it is
 prefilled again if it comes back), but two kinds go first, least recently parked first among them:
 - side conversations (below), at most 4 of which are kept;
@@ -353,14 +366,15 @@ priority, and gets normal priority back if that request answers in fewer than 25
 Parked conversations, side requests and the checkpoint pool live in page-locked host memory, which the OS cannot swap
 out. Three server options size it:
 
-- `--park-mib` [8192]: the budget. On the replayed client traffic ([below](#measured-on-real-client-traffic)), both
+- `--park-mib` [9344]: the budget. On the replayed client traffic ([below](#measured-on-real-client-traffic)), both
   mixed sequences filled 8 GiB. A conversation is parked with fewer checkpoints when only that fits, and evicts nothing
   when it cannot fit at all. If the machine runs out of page-locked memory below the budget (a warning on the console),
   the store works with what it has and tries for more again after 5 minutes.
-- `--park-cks` [2]: checkpoints kept per parked conversation besides its pins. With exact reuse any checkpoint gives
-  the same bits, so fewer only cost re-prefill after an edit. With 1, less is copied (47.9 instead of
-  62.0 GiB over the two mixed sequences), but a parked conversation cannot resume before its last turn: 7% more
-  tokens were prefilled (measured without pinned checkpoints).
+- `--park-cks` [2]: checkpoints kept per parked conversation besides its pins and the two near the end of a long first
+  message (while the conversation has no later turn). With exact reuse any checkpoint gives the same bits, so fewer only
+  cost re-prefill after an edit. With 1, less is copied (47.9 instead of 62.0 GiB over the two mixed sequences), but a
+  parked conversation cannot resume before its last turn: 7% more tokens were prefilled (measured without pinned
+  checkpoints).
 - `--park-min` [1024]: conversations shorter than this are not parked, and a parked conversation comes back only when
   the prompt reuses this many more tokens of it than of the cached one. It also bounds side requests from below (a side
   request must save at least this much).
@@ -383,50 +397,52 @@ cache misses and 15% more tokens prefilled).
 
 The cache lives in the server's memory, so a restart empties it and the next turn of a long conversation reads all of it
 again. With `--keep-conversations` (launchers: `MK_KEEP_CONVERSATIONS=1`; off by default) the server also saves its
-conversations to disk and goes on with them after a restart: the follow-up resumes at the checkpoint where the server that
-was stopped would have resumed it, reads only what comes after it, and with exact reuse answers bit for bit the same.
+conversations to disk and goes on with them after a restart: the follow-up resumes at the checkpoint where the server
+that was stopped would have resumed it, reads only what comes after it, and with exact reuse answers bit for bit the
+same.
 
 - **When it saves:** after `--keep-idle` [60] seconds without a request, the conversation in the engine and the parked
   ones that changed since their last save. Not when the server ends: a closed console window leaves a program only
   seconds. A server stopped earlier than that goes on from the save before, or reads the conversation again. A request
-  that comes during a save is served at once (the save holds the engine for one 64 MiB copy at a time, or one checkpoint,
-  never while it writes to the disk), and the next save goes on where this one stopped.
+  that comes during a save is served at once (the save holds the engine for one 64 MiB copy at a time, or one
+  checkpoint, never while it writes to the disk), and the next save goes on where this one stopped.
 - **What it writes:** what a follow-up reads, no more: the token ids, the KV rows up to the newest checkpoint, and that
   checkpoint. Rows before a checkpoint do not change while a conversation goes on, so the first save of a conversation
-  writes all of it and every later one adds the new rows and one checkpoint. Per token that is 36,992 bytes with the q8_0
-  cache, 26,112 with preset D and 23,936 with preset F; a checkpoint is 174 MiB with the q8_0 cache and 288 MiB with D or
-  F and exact reuse. A turn that added 2,000 tokens costs 245 MiB (q8_0) or 334 MiB (F), and nothing at all when the next
-  one follows within the idle time. A longer `--keep-idle` writes less. Each save logs the bytes it wrote and the sum since
-  the start; `/props` (`engine.saved_conversations`) and `/metrics` have them too.
-- **What it takes** (RTX 3090 under WSL2, preset F, exact reuse, one run): a conversation of 24,256 tokens was saved in 3.2 s
-  (842 MiB) and loaded in 1.2 s. Its follow-up had its first token 2.3 s after the request on the restarted server, and
-  12.4 s after it on a server that read the whole prompt.
+  writes all of it and every later one adds the new rows and one checkpoint. Per token that is 36,992 bytes with the
+  q8_0 cache, 26,112 with preset D and 23,936 with preset F; a checkpoint is 174 MiB with the q8_0 cache and 288 MiB
+  with D or F and exact reuse. A turn that added 2,000 tokens costs 245 MiB (q8_0) or 334 MiB (F), and nothing at all
+  when the next one follows within the idle time. A longer `--keep-idle` writes less. Each save logs the bytes it wrote
+  and the sum since the start; `/props` (`engine.saved_conversations`) and `/metrics` have them too.
+- **What it takes** (RTX 3090 under WSL2, preset F, exact reuse, one run): a conversation of 24,256 tokens was saved in
+  3.2 s (842 MiB) and loaded in 1.2 s. Its follow-up had its first token 2.3 s after the request on the restarted
+  server, and 12.4 s after it on a server that read the whole prompt.
 - **What it leaves out:** conversations under 4,096 tokens (read again in about 2 seconds), side requests' own ones, the
   ones parked with low priority, and a conversation with an image whose identity the server does not know. An image is
   saved as its place and the hash of its file; the encoder's output is in the KV rows, so it is not encoded again.
-- **Room:** at most `--keep-mib` [32768] MiB. The oldest conversations are deleted first, never a newer one for an older one,
-  and a save leaves 2 GiB of the disk free. A write that fails (a full disk, no rights) is one warning on the console, and
-  serving goes on.
-- **When it loads:** when a prompt continues a saved conversation better than what is in memory. So nothing is read at the
-  start but the list, and a conversation that left the host store comes back from disk as well. The one in the engine is
-  parked first.
+- **Room:** at most `--keep-mib` [32768] MiB. The oldest conversations are deleted first, never a newer one for an older
+  one, and a save leaves 2 GiB of the disk free. A write that fails (a full disk, no rights) is one warning on the
+  console, and serving goes on.
+- **When it loads:** when a prompt continues a saved conversation better than what is in memory. So nothing is read at
+  the start but the list, and a conversation that left the host store comes back from disk as well. The one in the
+  engine is parked first.
 - **Which files count:** those of the same model file (size, time and both ends of it), GPU kernels, GPU, cache format,
-  exact-reuse setting and MTP file; with images also the same projector, vision library, image limits and `MK_IMAGE_ALPHA`. The context size
-  and the prefill chunk may change, and so may the rest of the build: an update of the server that leaves the kernels alone
-  keeps the files. Others are ignored with one line at the start, and go when the folder is full.
-- **Safety of the files:** each is written once, flushed, and named by a manifest that is replaced as a whole, so a crash or
-  a power cut leaves the last complete save. A length and a digest are checked before a byte of a file is used, and every
-  number in a manifest before the engine sees it; a damaged conversation is deleted with one line and read again. One server
-  uses a folder at a time: a second one on the same folder says so and saves nothing.
-- **Privacy:** the files hold the token ids of your conversations, which anyone with the model file can turn back into text,
-  and state computed from them. They are not encrypted. On Linux the folder and its files are readable by you only; on
-  Windows a folder the server makes is yours and the administrators' (Python 3.12.4 or newer) or has its parent folder's
-  rights, and the default one is in `%LOCALAPPDATA%`, which other users cannot read and OneDrive does not sync. The server
-  warns about a folder inside OneDrive, Dropbox and the like. To delete them, stop the server and
-  delete the folder, or one conversation's `mk-...` folder in it.
-- **Without exact reuse** a follow-up after a restart resumes at the last checkpoint and reads the last reply again, where a
-  running server may append to it: the same conversation, with replies that can differ in the way they do between any two
-  ways of reuse.
+  exact-reuse setting and MTP file; with images also the same projector, vision library, image limits and
+  `MK_IMAGE_ALPHA`. The context size and the prefill chunk may change, and so may the rest of the build: an update of
+  the server that leaves the kernels alone keeps the files. Others are ignored with one line at the start, and go when
+  the folder is full.
+- **Safety of the files:** each is written once, flushed, and named by a manifest that is replaced as a whole, so a
+  crash or a power cut leaves the last complete save. A length and a digest are checked before a byte of a file is used,
+  and every number in a manifest before the engine sees it; a damaged conversation is deleted with one line and read
+  again. One server uses a folder at a time: a second one on the same folder says so and saves nothing.
+- **Privacy:** the files hold the token ids of your conversations, which anyone with the model file can turn back into
+  text, and state computed from them. They are not encrypted. On Linux the folder and its files are readable by you
+  only; on Windows a folder the server makes is yours and the administrators' (Python 3.12.4 or newer) or has its parent
+  folder's rights, and the default one is in `%LOCALAPPDATA%`, which other users cannot read and OneDrive does not sync.
+  The server warns about a folder inside OneDrive, Dropbox and the like. To delete them, stop the server and delete the
+  folder, or one conversation's `mk-...` folder in it.
+- **Without exact reuse** a follow-up after a restart resumes at the last checkpoint and reads the last reply again,
+  where a running server may append to it: the same conversation, with replies that can differ in the way they do
+  between any two ways of reuse.
 - **With `--agents`** the option is ignored: the slots' conversations are not saved.
 
 ```text
@@ -504,20 +520,20 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
 `-c 131072 -np 4` is `-c 32768 -np 4` here.
 
 - **Context:** with `--agents`, `-c` is each slot's context, and its default is 0: the most that fits next to
-  `MK_SLOT_RESERVE_MIB` (768) of memory that nothing on the card occupies, as `nvidia-smi` shows it. On an
-  RTX 3090 (24 GB) with 1,536 kept free:
+  `MK_SLOT_RESERVE_MIB` (768) of memory that nothing on the card occupies, as `nvidia-smi` shows it. On an RTX 3090 (24
+  GB) with 0.6 GiB of it the desktop's (WSL2):
 
-  | model | KV cache | `--agents 2` | `--agents 4` |
-  |---|---|---|---|
-  | Q4_K_M | q8_0 | 2 x 70,400 | 4 x 32,000 |
-  | Q4_K_M | preset D' | 2 x 91,520 | 4 x 39,680 |
-  | UD-Q4_K_XL | q8_0 | 2 x 65,280 | 4 x 29,440 |
-  | UD-Q4_K_XL | preset D' | 2 x 83,840 | 4 x 35,840 |
+  | model | KV cache | `--agents 2` | `--agents 3` | `--agents 4` |
+  |---|---|---|---|---|
+  | Q4_K_M | q8_0 | 2 x 86,400 | 3 x 55,680 | 4 x 40,320 |
+  | Q4_K_M | preset F | 2 x 129,280 | 3 x 82,560 | 4 x 58,880 |
+  | UD-Q4_K_XL | q8_0 | 2 x 79,360 | 3 x 51,200 | 4 x 36,480 |
+  | UD-Q4_K_XL | preset F | 2 x 118,400 | 3 x 74,880 | 4 x 53,760 |
 
-  A `-c` that would leave less than `MK_SLOT_RESERVE_MIB` free is refused at startup (the error names the numbers; `MK_SLOT_SPILL=1`
-  skips the check, and a Windows / WSL2 driver's sysmem fallback then puts the rest in system memory). A prompt that
-  does not fit its slot gets the usual 400. The KV cache is q8_0 (`--kv f16` is refused at startup); the presets
-  (`MK_KV`, `MK_KV_WIN`) apply to every slot.
+  A `-c` that would leave less than `MK_SLOT_RESERVE_MIB` free is refused at startup (the error names the numbers;
+  `MK_SLOT_SPILL=1` skips the check, and a Windows / WSL2 driver's sysmem fallback, where it is on, then puts the rest
+  in system memory: [ENGINE.md](ENGINE.md#kv-cache)). A prompt that does not fit its slot gets the usual 400. The KV
+  cache is q8_0 (`--kv f16` is refused at startup); the presets (`MK_KV`, `MK_KV_WIN`) apply to every slot.
 - **The same replies:** a greedy reply is the one the request gets when it runs alone on the server, bit for bit,
   whatever runs beside it, its follow-up turns included. Each slot decodes as it decodes
   alone, and `--agents` turns on `MK_EXACT` (unless it is set), so a prompt never reuses the rows a slot decoded, which
@@ -546,53 +562,56 @@ Here `-c` is each slot's context, where llama-server (without `--kv-unified`) sp
   checkpoints, which lie at the ends of its last prompts, so a conversation's next turn goes back to its own slot, and a
   new conversation takes an empty slot before it evicts another one. A new conversation that begins like another slot's
   (the same system prompt and tools, or a fork) does not read that part again: the engine copies the cache rows on the
-  GPU and takes the state from a checkpoint it saved there (`MK_SLOT_SHARE`). Agents that start at the same moment wait until
-  the first one has read the shared part. A conversation whose client changed its earlier history (a tool result cleared, a block moved) keeps its slot
-  too, though it may start over there: the prompt still holds the slot's last message and a reply to it.
-  When every free slot holds another conversation, the one that is cheapest to lose makes room: the tokens it would have
-  to read again, times 300 / (300 + the seconds since its last reply). After five minutes a conversation counts half,
-  after an hour a thirteenth: one five times as long as another that finished a minute ago outlasts it for up to 25
-  minutes of waiting. An agent's main conversation that waits for its subagents is safe only while another slot is free
-  and empty or cheaper to lose, so give `--agents` a slot for it, one for each subagent that runs at once, and one more
-  for clients' short requests (titles).
-  While slots decode, a waiting prompt is fed 256 rows per cycle, right before their step
-  (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole prompt), so they keep decoding, slower,
-  while a long prompt is read; with no slot decoding, a prompt is fed 4,096 tokens per call (`MK_PF_SOLO`; one slot: whole). When
-  several wait, the one with the fewest tokens left goes first (a short request does not wait for a long prompt's whole
-  feed), unless one was passed over for as many tokens as it has left: that one goes on to its end, so no prompt waits
-  longer than its own feed takes. The order changes no output (each slot's rows do not depend on what runs beside it).
-  A stop string, `max_tokens`, `t_max_predict_ms` or a client that disconnects takes a request out of the next cycle; a
-  client that leaves while its request waits is dropped from the queue, and one that leaves while its prompt is fed stops it at the next chunk: the next cycle's, or, for a prompt fed in a call of its own (no slot
-  decoding), the engine's next 1,024-token chunk inside the call (`mk_cancel`). The slot keeps what was fed, so the same
-  prompt sent again goes on from there. A request that arrives while a long prompt is read alone waits for the call in
-  progress, about 2 s, not for the prompt's end.
-- **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents`
-  (slot prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored.
-  The single-conversation cache features are off: side requests, parked and saved conversations, pinned checkpoints and the
-  `--ck-*` checkpoints (each slot keeps `MK_SLOT_CK` [2] checkpoints of its own, and all of them share
-  `MK_SLOT_SHARE` [2] at the ends of system prompts). The keep-warm window starts when every
-  slot is idle. Prefill chunks are 1,024 tokens (`MK_PF_CAP`, unless set): more context for the slots.
+  GPU and takes the state from a checkpoint it saved there (`MK_SLOT_SHARE`). Agents that start at the same moment wait
+  until the first one has read the shared part. A conversation whose client changed its earlier history (a tool result
+  cleared, a block moved) keeps its slot too, though it may start over there: the prompt still holds the slot's last
+  message and a reply to it. When every free slot holds another conversation, the one that is cheapest to lose makes
+  room: the tokens it would have to read again, times 300 / (300 + the seconds since its last reply). After five minutes
+  a conversation counts half, after an hour a thirteenth: one five times as long as another that finished a minute ago
+  outlasts it for up to 25 minutes of waiting. An agent's main conversation that waits for its subagents is safe only
+  while another slot is free and empty or cheaper to lose, so give `--agents` a slot for it, one for each subagent that
+  runs at once, and one more for clients' short requests (titles). While slots decode, a waiting prompt is fed 256 rows
+  per cycle, right before their step (`MK_PF_MIX`; 0: `MK_PF_CHUNK` [512] tokens between the cycles, 0 = the whole
+  prompt), so they keep decoding, slower, while a long prompt is read. Prompts that one such chunk completes are read
+  one after the other, at most one per slot, before the replies go on: the last of several agents that send at once
+  starts sooner, and a running reply pauses once for all of them; with no slot decoding, a prompt is fed 4,096 tokens
+  per call (`MK_PF_SOLO`; one slot: whole). When several wait, the one with the fewest tokens left goes first (a short
+  request does not wait for a long prompt's whole feed), unless one was passed over for as many tokens as it has left:
+  that one goes on to its end, so no prompt waits longer than its own feed takes. The order changes no output (each
+  slot's rows do not depend on what runs beside it). A stop string, `max_tokens`, `t_max_predict_ms` or a client that
+  disconnects takes a request out of the next cycle; a client that leaves while its request waits is dropped from the
+  queue, and one that leaves while its prompt is fed stops it at the next chunk: the next cycle's, or, for a prompt fed
+  in a call of its own (no slot decoding), the engine's next 1,024-token chunk inside the call (`mk_cancel`). The slot
+  keeps what was fed, so the same prompt sent again goes on from there. A request that arrives while a long prompt is
+  read alone waits for the call in progress, about 2 s, not for the prompt's end.
+- **Refused or off:** image and video input and the presence / frequency penalties get a 400 that names `--agents` (slot
+  prompts are token ids; slots sample with temperature, top_p, top_k, min_p and seed), and `--mmproj` is ignored. The
+  single-conversation cache features are off: side requests, parked and saved conversations, pinned checkpoints and the
+  `--ck-*` checkpoints (each slot keeps `MK_SLOT_CK` [2] checkpoints of its own, and all of them share `MK_SLOT_SHARE`
+  [2] at the ends of system prompts). The keep-warm window starts when every slot is idle. Prefill chunks are 1,024
+  tokens (`MK_PF_CAP`, unless set).
 - **Monitoring:** each request logs the three lines of a request without `--agents`; its prompt line names its slot and
   what that slot shared with the prompt (`the prompt matches 9,126 of the 12,053 cached tok in slot 2: resumed at the
-  checkpoint at 9,056, after 1.30 s in the queue`, or `the first 12,032 tok copied from another slot`), its reply line the draft acceptance of its own cycles (an engine
-  library before `mk_slot_stats`: tok/cycle only). There is no status line. `GET /slots` lists every slot with its state
-  (`idle`, `prefill`, `decode`), its request, prompt, cached and decoded tokens and the prompt tokens left
-  (`?fail_on_no_slot=1`: 503 when a new request would wait). `/props` has `total_slots` N and an `agents` block in
-  `engine`; in `/metrics`, `requests_processing` counts the requests in slots, `requests_deferred` those waiting for
-  one, `decode_cycles` the engine cycles of all slots together, and the draft counters each slot's drafts.
+  checkpoint at 9,056, after 1.30 s in the queue`, or `the first 12,032 tok copied from another slot`), its reply line
+  the draft acceptance of its own cycles (an engine library before `mk_slot_stats`: tok/cycle only). There is no status
+  line. `GET /slots` lists every slot with its state (`idle`, `prefill`, `decode`), its request, prompt, cached and
+  decoded tokens and the prompt tokens left (`?fail_on_no_slot=1`: 503 when a new request would wait). `/props` has
+  `total_slots` N and an `agents` block in `engine`; in `/metrics`, `requests_processing` counts the requests in slots,
+  `requests_deferred` those waiting for one, `decode_cycles` the engine cycles of all slots together, and the draft
+  counters each slot's drafts.
 
 ### Speed with several agents
 
-Four agents at once (Q4_K_M, `--agents 4 -d 7 --kv q8`, RTX 3090) decode 458 tok/s in total on short coding prompts and
-385 tok/s with a ~23k-token context each; one agent alone ran 192 and 213 tok/s on short prompts in two passes, which
-depends on how many sampled drafts it accepts. Exact mode (`MK_EXACT=1`, the `--agents` default) costs nothing measurable,
-and open-jet's own server running the same engine library measures the same within run-to-run noise. Numbers and method:
-[BENCHMARKS.md](BENCHMARKS.md#parallel-agents).
+Four agents at once (Q4_K_M, `--agents 4 -d 7 --kv q8`, RTX 3090) decode 517 tok/s in total on short coding prompts, 447
+tok/s with ~23k tokens of code as context for each and 298 with as much prose; one agent alone ran 245 tok/s on short
+prompts, which depends on how many sampled drafts it accepts. Exact mode (`MK_EXACT=1`, the `--agents` default) costs
+nothing measurable, and open-jet's own server running the same engine library measures the same within run-to-run noise.
+Numbers and method: [BENCHMARKS.md](BENCHMARKS.md#parallel-agents).
 
 A prompt that arrives while others decode is fed beside their cycles (`MK_PF_MIX`), so they keep going: a ~20k-token
-prompt got its first token after 13.2 s while the other request decoded at 14.5 tok/s. Feeding it whole instead
-(`MK_PF_MIX=0 MK_PF_CHUNK=0`) gets the first token about 30% sooner, but the other request all but stops meanwhile
-(0.6 tok/s).
+prompt got its first token after 12.9 s while the other request decoded at 15.7 tok/s. Feeding it whole instead
+(`MK_PF_MIX=0 MK_PF_CHUNK=0`) gets the first token about 30% sooner, but the other request all but stops meanwhile (0.6
+tok/s).
 
 ## APIs and endpoints
 
@@ -661,12 +680,12 @@ them; the request is translated to a chat request, as llama-server does.
 - **Thinking:** `thinking` `enabled` or `adaptive` turns it on; `disabled`, `between_tools` or absent turns it off
   (absent: as Claude 4.8 and earlier; later Claude models think by default); `chat_template_kwargs` win. So
   `--chat-template-kwargs '{"enable_thinking": ...}'` and Qwen's soft switches do not reach `/v1/messages`
-  ([Thinking](#thinking)). `budget_tokens`, a whole number above 0 (else a 400), lowers
-  [the thinking cap](#the-thinking-cap) for the request; with
-  `--think-cap off` it is not enforced (the console warns once). The thinking's text is always sent, also with `display` `omitted`
-  (Claude Code asks for that). Earlier turns' thinking blocks that a client sends back (Claude Code does) stay in the
-  prompt: Qwen3.8's template keeps them unless `preserve_thinking` is false (`--chat-template-kwargs
-  '{"preserve_thinking": false}'` drops those before the last user message).
+  ([Thinking](#thinking)). `budget_tokens`, a whole number above 0 (else a 400), lowers [the thinking
+  cap](#the-thinking-cap) for the request; with `--think-cap off` it is not enforced (the console warns once). The
+  thinking's text is always sent, also with `display` `omitted` (Claude Code asks for that). Earlier turns' thinking
+  blocks that a client sends back (Claude Code does) stay in the prompt: Qwen3.8's template keeps them unless
+  `preserve_thinking` is false (`--chat-template-kwargs '{"preserve_thinking": false}'` drops those before the last user
+  message).
 - **Effort:** `output_config.effort` (Claude Code's `/effort`) sets the template's reasoning effort while thinking is
   on: `low` and `medium` as named, `high` (what Claude Code sends by default), `xhigh` and `max` as `xhigh`, the
   template's default, so a default session's prompt is the one it gets without the field. It wins over a
@@ -780,20 +799,20 @@ Tool calls are parsed as the model writes them:
   answer that there is no such tool. Any other `<tool_call>` before that, one quoted in prose or a call to another
   function left open, is `content` like the text around it. A stream holds a call to another function back until its
   closing tags, a new `<tool_call>` or the reply's end decides which it is.
-- A `<tool_call>` may hold several `<function=NAME>`...`</function>`: each is a call of its own, to an offered function or
-  not. A call is complete at `</function>` and `</tool_call>`, or at `</function>` and the next call's `<function=NAME>`
-  (whitespace allowed between). A stream holds such a next call back until it is complete when its function was not
-  offered.
+- A `<tool_call>` may hold several `<function=NAME>`...`</function>`: each is a call of its own, to an offered function
+  or not. A call is complete at `</function>` and `</tool_call>`, or at `</function>` and the next call's
+  `<function=NAME>` (whitespace allowed between). A stream holds such a next call back until it is complete when its
+  function was not offered.
 - A parameter's value ends at a `</parameter>` that more of its call follows: the end of the call, or any
   `<parameter=NAME>`, whitespace allowed between. NAME need not be in the function's schema: a parameter the model makes
   up is an argument of its own, which the client can refuse, and the one before it stays as written. Any other
   `</parameter>` is the value's text, so a file that holds the tag arrives whole. The format has no escape: a value that
   holds `</parameter>` right before one of those still ends there. Of several `</parameter>` in a row there, the first
-  ends the value and the others are dropped: the console names the argument, as a value that really ends in the tag loses
-  it. A new call's head (`<tool_call>` and the `<function=NAME>` of an offered function) after a `</parameter>`, or after
-  one of the closing tags behind it, ends the value too, and leaves its call open. A parameter given twice keeps its
-  last value. The console also names each returned argument that still holds a closing tag right before a `<parameter=`
-  or `<function=`, without its text: a call the model wrote wrong, or a text that quotes one.
+  ends the value and the others are dropped: the console names the argument, as a value that really ends in the tag
+  loses it. A new call's head (`<tool_call>` and the `<function=NAME>` of an offered function) after a `</parameter>`,
+  or after one of the closing tags behind it, ends the value too, and leaves its call open. A parameter given twice
+  keeps its last value. The console also names each returned argument that still holds a closing tag right before a
+  `<parameter=` or `<function=`, without its text: a call the model wrote wrong, or a text that quotes one.
 - A call counts only when it is complete: one cut by `max_tokens` or a stop string, or left open at the end of the
   reply, is returned as text at the end of `content`. Complete calls before it are still returned; `finish_reason` is
   "length" after `max_tokens`, and also when the reply has complete calls and a call that was started (its function name
@@ -826,10 +845,10 @@ Tool calls are parsed as the model writes them:
   exception, on all three APIs: the model ends its reply without a `</think>`, right after complete calls to offered
   functions (one or several in a row, with only whitespace between and after them). All of those are returned after the
   reasoning (in a stream too, where their markup has already gone out as reasoning), with the `finish_reason` of any
-  tool call; the first of them only with `parallel_tool_calls: false`. A reply that `max_tokens`, `t_max_predict_ms` or a
-  stop string ends there has no such calls, and the row of returned calls starts behind one whose text holds the head of
-  another call to an offered function (a quoted call cannot be told from a draft left open). The console logs what was
-  returned, and how many complete calls right before were not.
+  tool call; the first of them only with `parallel_tool_calls: false`. A reply that `max_tokens`, `t_max_predict_ms` or
+  a stop string ends there has no such calls, and the row of returned calls starts behind one whose text holds the head
+  of another call to an offered function (a quoted call cannot be told from a draft left open). The console logs what
+  was returned, and how many complete calls right before were not.
 - `parallel_tool_calls: false`: no call is started after the first complete one. `tool_choice: "none"`: the tools stay
   in the prompt and calls come back as text, as in llama-server.
 
@@ -863,8 +882,8 @@ ends such a thought and lets the model act on what it has:
 | a number, such as `16384` | after that many tokens, or when an eighth of the reply's limit is left (a limit of at least 1,024), whichever comes first: a request with a smaller limit does not end inside its thinking either |
 | `off` (or `0`) | never |
 
-A request that carries a thinking budget of its own (`thinking.budget_tokens` on `/v1/messages`) is cut at the smaller of
-the two. The console's start lines name the cap in force, and so does `/props` (`engine.think_cap`).
+A request that carries a thinking budget of its own (`thinking.budget_tokens` on `/v1/messages`) is cut at the smaller
+of the two. The console's start lines name the cap in force, and so does `/props` (`engine.think_cap`).
 
 At the first line's end past the cap (after 128 tokens without one, wherever a character ends) the server feeds the line
 `OK, I should stop here and answer from what I've worked out.` and `</think>`, and the model goes on with its answer or
@@ -916,13 +935,13 @@ does: top_k, top_p, min_p and temperature in llama.cpp's default order (others i
 when one is set), e.g. the web UI's "edkypmxt". A body that is not a JSON object (or not in UTF-8: UTF-16 and UTF-32 are
 refused, as RFC 8259 asks), non-numeric sampling values and a missing `messages` array are 400s too, and so is a tool
 that is not an object whose function (wrapped or flat) is an object with a non-empty string `name` and `parameters`
-absent, null or an object (Anthropic: `input_schema`; the Responses API's tools too), checked before the prompt is rendered, and a `stream` that is
-not `true`, `false` or `null`. A lone UTF-16 surrogate in
-a request body (a `\ud800`-`\udfff` escape without its pair, or its raw UTF-8 bytes: JS clients send them when they cut
-a string inside a pair) is replaced with U+FFFD, as a JS client's UTF-8 encoder would, and the request runs (a one-time
-console warning). The same goes for one written as an escape inside JSON text in a string (a tool call's `arguments` in
-the history, as a client got them back) and for one the model writes as an escape in a tool-call parameter that is JSON
-(an array, an object): the history renders, the stream's events encode.
+absent, null or an object (Anthropic: `input_schema`; the Responses API's tools too), checked before the prompt is
+rendered, and a `stream` that is not `true`, `false` or `null`. A lone UTF-16 surrogate in a request body (a
+`\ud800`-`\udfff` escape without its pair, or its raw UTF-8 bytes: JS clients send them when they cut a string inside a
+pair) is replaced with U+FFFD, as a JS client's UTF-8 encoder would, and the request runs (a one-time console warning).
+The same goes for one written as an escape inside JSON text in a string (a tool call's `arguments` in the history, as a
+client got them back) and for one the model writes as an escape in a tool-call parameter that is JSON (an array, an
+object): the history renders, the stream's events encode.
 
 Handled by the server: llama-server's `return_progress` (a stream gets `prompt_progress` chunks while the prompt is
 processed: `{"total", "cache", "processed", "time_ms"}` with a `{"role": "assistant", "content": null}` delta, at the
@@ -942,14 +961,14 @@ The template stored in the GGUF renders every prompt; a GGUF without one gets Ch
 them) or `--chat-template TEMPLATE` (the Jinja source itself, or `chatml`) replaces it everywhere: chat and Anthropic
 requests, `/apply-template`, token counts and `/props` `chat_template`; the last of the two options given wins
 (`MK_CHAT_TEMPLATE_FILE` in the launchers). The server does not start (it exits before it opens the port) when the file
-cannot be read, the template does not compile, or it fails on a short conversation (system, user, assistant, user).
-The template in use (the GGUF's too) is also rendered on that conversation with `--chat-template-kwargs` at load:
-when it fails, the console warns that requests like it get a 400 (the server starts).
-Use: a fine-tune of the same model whose GGUF ships Qwen's original template, which answers a second system message or
-a turn without a user query with a 400; Unsloth's template (the one in its Qwen3.8-27B GGUFs) takes both. (The original
-refuses the reasoning effort "high" too: a request's `reasoning_effort` "high" is rendered as "xhigh", its highest, under
-a template that refuses "high" and takes "xhigh", found once at load; a `chat_template_kwargs` "high" reaches it as
-sent.) (A `developer` message is a system message under any template without `<|channel|>`.)
+cannot be read, the template does not compile, or it fails on a short conversation (system, user, assistant, user). The
+template in use (the GGUF's too) is also rendered on that conversation with `--chat-template-kwargs` at load: when it
+fails, the console warns that requests like it get a 400 (the server starts). Use: a fine-tune of the same model whose
+GGUF ships Qwen's original template, which answers a second system message or a turn without a user query with a 400;
+Unsloth's template (the one in its Qwen3.8-27B GGUFs) takes both. (The original refuses the reasoning effort "high" too:
+a request's `reasoning_effort` "high" is rendered as "xhigh", its highest, under a template that refuses "high" and
+takes "xhigh", found once at load; a `chat_template_kwargs` "high" reaches it as sent.) (A `developer` message is a
+system message under any template without `<|channel|>`.)
 
 ### Images
 
@@ -990,15 +1009,15 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   keep their pixels. `MK_IMAGE_ALPHA=drop` gives llama-server's.
 - **Image formats:** PNG, JPEG, GIF (its first frame) and BMP, and WebP where the server has an ffmpeg (the one for
   [video](#video); `MK_IMAGE_WEBP=0` turns it off). The file's bytes decide, not the type the client names. ffmpeg turns
-  a WebP into a PNG, with its WebP demuxer and decoder only and no file or network access; a picture over the limits, cut
-  off or animated is refused from its header, before ffmpeg starts, and without an ffmpeg every WebP is, with a 400 that
-  says to send PNG or JPEG. The other formats stb_image reads (TGA, PSD, HDR, PIC, PNM) are refused with a 400: their
-  loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149). So are HEIC and AVIF.
+  a WebP into a PNG, with its WebP demuxer and decoder only and no file or network access; a picture over the limits,
+  cut off or animated is refused from its header, before ffmpeg starts, and without an ffmpeg every WebP is, with a 400
+  that says to send PNG or JPEG. The other formats stb_image reads (TGA, PSD, HDR, PIC, PNM) are refused with a 400:
+  their loaders have unfixed memory bugs a crafted file reaches (GHSL-2023-147, -149). So are HEIC and AVIF.
 - **Decoding:** a file whose decode would cost more time or memory than its header's size allows is refused (400): a
   JPEG of more than 40 scans or whose scans code the same data twice, a GIF whose first frame's data expands past its
-  pixels, a decode that needs more memory than an image of its size ([Limits](#limits)). So is a progressive JPEG that is
-  cut off before its end marker (it has no pixels until then). A client that disconnects gets none of its remaining images decoded
-  (an image being decoded or encoded finishes first).
+  pixels, a decode that needs more memory than an image of its size ([Limits](#limits)). So is a progressive JPEG that
+  is cut off before its end marker (it has no pixels until then). A client that disconnects gets none of its remaining
+  images decoded (an image being decoded or encoded finishes first).
 - **Aspect ratio:** an image or video frame whose long side is more than 200 times its short side is refused (400)
   from its size, before it is decoded or resized, as Hugging Face's Qwen-VL processor refuses it (llama-server v1.0.0
   takes more): the bicubic resize's memory grows with the long side (~140 bytes per pixel of it), so a ~400 KB PNG of
@@ -1045,15 +1064,15 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 ```
 
 - **Frames:** ffmpeg decodes the clip (written to a temporary file, `mkvideo*` in the system's temporary folder, read
-  with the file protocol only, and removed after the decode; a server killed during one leaves it there) through its `fps`
-  filter at `--video-fps` [2, Qwen3-VL's: Hugging Face's video processor samples 2 fps, as llama.cpp does for this
+  with the file protocol only, and removed after the decode; a server killed during one leaves it there) through its
+  `fps` filter at `--video-fps` [2, Qwen3-VL's: Hugging Face's video processor samples 2 fps, as llama.cpp does for this
   projector] into RGB24 (`-vf fps=2.000000 -pix_fmt rgb24`), on 4 decoder threads, read as a PPM stream so that no
-  ffprobe is needed: frame k
-  is the one at k / fps seconds. Each frame is resized like an image (the pixels libmtmd gives a frame of that size);
-  `--video-max-tokens` caps a frame pair's tokens (default: the image limit). A decode that takes over 300 s, or a clip
-  ffmpeg cannot read, is a 400. (Hugging Face and llama.cpp v1.0.0 pick and size the frames otherwise: 2 fps evenly
-  over the clip from its first frame to its last, at least 4 and at most 768 frames, all of one size from a budget for
-  the whole clip, at most 12,288 tokens over its frame pairs, resized with torchvision's / ffmpeg's bicubic.)
+  ffprobe is needed: frame k is the one at k / fps seconds. Each frame is resized like an image (the pixels libmtmd
+  gives a frame of that size); `--video-max-tokens` caps a frame pair's tokens (default: the image limit). A decode that
+  takes over 300 s, or a clip ffmpeg cannot read, is a 400. (Hugging Face and llama.cpp v1.0.0 pick and size the frames
+  otherwise: 2 fps evenly over the clip from its first frame to its last, at least 4 and at most 768 frames, all of one
+  size from a budget for the whole clip, at most 12,288 tokens over its frame pairs, resized with torchvision's /
+  ffmpeg's bicubic.)
 - **Prompt, Qwen3-VL's** (Hugging Face's Qwen3VLProcessor; llama.cpp's for this projector since #31619): consecutive
   frames merge in pairs into one grid of tokens (Qwen-VL's temporal patch of 2), each after its time as a text, the mean
   of its two frames' times: `<0.2 seconds>`, `<|vision_start|>`, the pair's rows, `<|vision_end|>`, `<1.2 seconds>`,
@@ -1160,8 +1179,9 @@ warm until the prefill's first launch. `MK_KEEP_WARM_LOAD` changes the load (for
 
 Every server line on stderr is `[mk-server] HH:MM:SS ...`; the engine's own lines start with `[mk]`. At startup the
 console shows the port, the engine's load summary and KV cache, the host cache's limits, the thinking cap and a last
-`ready` line (model, context or slots, drafts, exact reuse, vision, the free VRAM; with `--agents`, text only and what is off); `-v` (`MK_VERBOSE=1`) adds
-the load's details. A generation request is numbered (`#12`) and logs three lines, the same with `--agents`:
+`ready` line (model, context or slots, drafts, exact reuse, vision, the free VRAM; with `--agents`, text only and what
+is off); `-v` (`MK_VERBOSE=1`) adds the load's details. A generation request is numbered (`#12`) and logs three lines,
+the same with `--agents`:
 
 - **request:** route, stream, the `model` field, prompt tokens, messages, tools, images / videos, thinking,
   `max_tokens`, the sampling used;
@@ -1190,13 +1210,13 @@ Two things make replies slow without any error: another program that keeps the G
 beside the model. On Windows and WSL2 the driver then moves part of the engine's memory to system RAM, and decoding
 drops to a fraction of its speed for as long as that lasts. The console warns of both, once until it is over:
 
-- **Little free VRAM** (Windows, WSL2): under 256 MiB, as `nvidia-smi` shows it, at the start or after a request. Close programs that use the card
-  (browsers, game launchers, games), or start with a smaller context.
+- **Little free VRAM** (Windows, WSL2): under 256 MiB, as `nvidia-smi` shows it, at the start or after a request. Close
+  programs that use the card (browsers, game launchers, games), or start with a smaller context.
 - **Slow replies:** two long replies in a row (100 engine cycles or more each) that took over 10% more time per engine
   cycle than the card needs for their context and drafts. `MK_SLOW_PCT` sets the limit, 0 turns it off. The expected
-  times are measured ones of an RTX 3090 with the `UD-Q4_K_XL` file or a smaller one, `--kv q8` (with or without a preset)
-  and one conversation at a time: with another card or file, or with `--agents`, nothing is judged. `-v` logs each long
-  reply's time beside the expected one.
+  times are measured ones of an RTX 3090 with the `UD-Q4_K_XL` file or a smaller one, `--kv q8` (with or without a
+  preset) and one conversation at a time: with another card or file, or with `--agents`, nothing is judged. `-v` logs
+  each long reply's time beside the expected one.
 
 #### The full-screen view
 
@@ -1250,23 +1270,21 @@ not the server. `scripts/console_demo.py` shows the view on made-up requests, wi
 ### `/props`, `/slots`, `/v1/models`
 
 `GET /props` has llama-server's fields: `default_generation_settings` (`n_ctx`, the sampling defaults), `total_slots` 1
-(`--agents`: N),
-`model_alias`, `model_path` (the file name only), `modalities` (vision, video, audio), `chat_template`, `build_info`
-(the commit and engine flags of the engine library, written by the Makefile and `build.ps1`; "unknown" for libraries
-built otherwise). Its `engine` block holds what the server knows for sure: context, the KV format asked for (`auto` is
-resolved inside the engine), MTP layer and draft depth, draft vocabulary, exact reuse, the checkpoint settings (pool,
-every, messages, pinned, slots), the keep-warm window, `pinned_host_mib` (the page-locked host memory the engine library
-holds now, in MiB: the token table, the checkpoint pool, the host cache's chunks as they are allocated and the slots'
-checkpoints; `null` for a library without `mk_stats2`), `host_cache` (budget, side-request and parking settings, the
-parked conversations and their token counts, how many are side conversations or low priority, whether side
-conversations are kept, host memory in use and allocated), `saved_conversations` (`null` without `--keep-conversations`:
-how many are on disk and their token counts, their size, the bytes written, saves and loads since the start, the idle time
-and the limit), the vision settings, the limits, the `MK_*` variables of the
-server, its engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key, and so `MK_ALLOW_HOSTS` and
-`MK_CORS_ORIGINS`, not your machines' names and web UIs' origins; `MK_HOST` as set; paths, here and in `mtp_file` /
-`mmproj`, as file names; other `MK_*` names, such as another program's, are not shown), busy and uptime. Some clients
-(Hermes Agent) read the context size from it. `GET /slots`: one slot with `is_processing`. `GET /v1/models`: the model
-with `meta`.
+(`--agents`: N), `model_alias`, `model_path` (the file name only), `modalities` (vision, video, audio), `chat_template`,
+`build_info` (the commit and engine flags of the engine library, written by the Makefile and `build.ps1`; "unknown" for
+libraries built otherwise). Its `engine` block holds what the server knows for sure: context, the KV format asked for
+(`auto` is resolved inside the engine), MTP layer and draft depth, draft vocabulary, exact reuse, the checkpoint
+settings (pool, every, messages, pinned, slots), the keep-warm window, `pinned_host_mib` (the page-locked host memory
+the engine library holds now, in MiB: the token table, the checkpoint pool, the host cache's chunks as they are
+allocated and the slots' checkpoints; `null` for a library without `mk_stats2`), `host_cache` (budget, side-request and
+parking settings, the parked conversations and their token counts, how many are side conversations or low priority,
+whether side conversations are kept, host memory in use and allocated), `saved_conversations` (`null` without
+`--keep-conversations`: how many are on disk and their token counts, their size, the bytes written, saves and loads
+since the start, the idle time and the limit), the vision settings, the limits, the `MK_*` variables of the server, its
+engine and launchers that are set (`MK_API_KEY` as `(set)`, not the key, and so `MK_ALLOW_HOSTS` and `MK_CORS_ORIGINS`,
+not your machines' names and web UIs' origins; `MK_HOST` as set; paths, here and in `mtp_file` / `mmproj`, as file
+names; other `MK_*` names, such as another program's, are not shown), busy and uptime. Some clients (Hermes Agent) read
+the context size from it. `GET /slots`: one slot with `is_processing`. `GET /v1/models`: the model with `meta`.
 
 ### `/metrics`
 
@@ -1314,24 +1332,23 @@ the rest:
   `context_length_exceeded` and the two fields. Streams get it as the status, before the stream starts.
 - **Disconnects:** before the prefill and before each decode cycle the server checks whether the client closed its
   connection, and stops. (On Windows, bytes the client sent behind its request, a pipelined request or a stray CRLF,
-  hide its close from that check until a write of the reply fails; Linux sees the close behind them.) A request
-  waiting for the engine checks every 0.5 s: one whose client left gives its place in the line up and frees its body
-  at once. A client that stops reading its reply (streamed or not), or reads it only a little now and
-  then, counts as a disconnect once the reply's writes have waited for it 60 s in all ([Limits](#limits)). A client on
-  another machine that vanishes without closing (powered off, off the network) counts as one after about 12 minutes:
-  each connection has TCP keepalive, a probe after 10 minutes without traffic, then every 30 s, four unanswered ones end
-  it. A machine that sleeps longer than that loses a reply that is not streamed. During the
-  prefill a watcher thread checks every 50 ms and asks the engine to stop at its next prefill chunk (a host flag read
-  between chunks of `MK_PF_CAP` tokens, no device sync); the chunk running and the one queued behind it finish, so the
-  engine is free 1-2 chunks later. With exact reuse the chunks that were done stay, with the checkpoints saved on the way
-  and one where the prefill stopped: the same prompt sent again, or one that continues it, resumes there, and answers as
-  on a server that never saw the stopped one. Without exact reuse nothing of a stopped prefill counts: the engine drops
-  the checkpoints it saved and those it evicted for them, and goes back to the newest checkpoint the call neither saved
-  nor evicted (or resets), with the draft vocabulary as it was at that position. A
-  client that leaves during decoding leaves what was generated in the cache, as after a reply cut by `max_tokens`, and
-  the next request reuses or rewinds it as usual. A disconnect during a side request brings the kept conversation back
-  like a finished one. (On Windows an aborted client connection raises a different error than on Linux; both are counted
-  as disconnects.)
+  hide its close from that check until a write of the reply fails; Linux sees the close behind them.) A request waiting
+  for the engine checks every 0.5 s: one whose client left gives its place in the line up and frees its body at once. A
+  client that stops reading its reply (streamed or not), or reads it only a little now and then, counts as a disconnect
+  once the reply's writes have waited for it 60 s in all ([Limits](#limits)). A client on another machine that vanishes
+  without closing (powered off, off the network) counts as one after about 12 minutes: each connection has TCP
+  keepalive, a probe after 10 minutes without traffic, then every 30 s, four unanswered ones end it. A machine that
+  sleeps longer than that loses a reply that is not streamed. During the prefill a watcher thread checks every 50 ms and
+  asks the engine to stop at its next prefill chunk (a host flag read between chunks of `MK_PF_CAP` tokens, no device
+  sync); the chunk running and the one queued behind it finish, so the engine is free 1-2 chunks later. With exact reuse
+  the chunks that were done stay, with the checkpoints saved on the way and one where the prefill stopped: the same
+  prompt sent again, or one that continues it, resumes there, and answers as on a server that never saw the stopped one.
+  Without exact reuse nothing of a stopped prefill counts: the engine drops the checkpoints it saved and those it
+  evicted for them, and goes back to the newest checkpoint the call neither saved nor evicted (or resets), with the
+  draft vocabulary as it was at that position. A client that leaves during decoding leaves what was generated in the
+  cache, as after a reply cut by `max_tokens`, and the next request reuses or rewinds it as usual. A disconnect during a
+  side request brings the kept conversation back like a finished one. (On Windows an aborted client connection raises a
+  different error than on Linux; both are counted as disconnects.)
 - **Closing:** when the server ends a connection while the client may still be sending (a 400 / 411 / 413 for a body it
   does not read), it shuts down its write side, then reads and drops what the client still sends (at most 1 GiB and
   30 s, 5 s without data, as nginx's lingering close) before closing. Closing with unread data makes the kernel send a
@@ -1410,8 +1427,8 @@ another client's, as with llama-server.
   llama-server's routes this server lacks, answered before a byte of the body is read or charged to
   `MK_MAX_INFLIGHT_MB`), is answered with `Connection: close` and the connection closes, so the body is never taken for
   the next request (behind a reverse proxy: a request the proxy never saw).
-- **Saved conversations** (`--keep-conversations`, off by default) are files with the token ids of your conversations, not
-  encrypted: who can read them, and how to delete them, is [above](#after-a-restart-saved-conversations).
+- **Saved conversations** (`--keep-conversations`, off by default) are files with the token ids of your conversations,
+  not encrypted: who can read them, and how to delete them, is [above](#after-a-restart-saved-conversations).
 - **Untrusted uploads:** the limits below refuse oversized bodies, images and video frames before they are decoded, and
   video is decoded with a short list of ffmpeg's decoders only ([Video decoders](#video-decoders)).
 
@@ -1437,18 +1454,18 @@ Read from the environment at startup ([CONFIGURATION.md](CONFIGURATION.md)):
 | arrays and objects nested in a request body, or in a tool call's arguments (fixed) | 512 levels, on every Python (its own json stops where the version and the thread's stack let it) | 400 "the request body must be a JSON object"; arguments nested deeper count as not JSON |
 | a generation request's prompt text (fixed) | the context times the vocabulary's longest token piece, in UTF-8 bytes (it cannot fit) | 400 "exceeds the available context size", before the text is tokenized ([Errors](#errors-cancels-and-disconnects)) |
 
-- **Bodies:** a request body needs a `Content-Length` (411 without one; 400 when malformed) or `Transfer-Encoding:
-  chunked` (Node's `fetch` with a stream body, Go clients, proxies that do not buffer; as llama-server). Chunks are
-  decoded into a buffer of at most `MK_MAX_BODY_MB` (413 as soon as a chunk would pass it, or at more chunks than one
-  for every 64 bytes of that limit: 2,097,152 by default); extensions and trailers are dropped; a malformed size line
-  (not hex, over 16 digits, no CRLF within 4,096 bytes, a control character but tab in an extension), chunk data without
-  its CRLF, a trailer line that is no `name: value` field or more than 64 of them is a 400 that closes the connection;
-  another transfer coding is a 501, and a `Content-Length` next to it a 400. A chunked HTTP/1.0 request is read, then the
-  connection closes (RFC 9112 6.1). Only spaces and tabs around a `Transfer-Encoding` or `Content-Length` value are
-  ignored (`\x0bchunked` is a 501, `\xa05` a 400). A header section with a line that is no `name: value` field, a folded
-  line, a bare CR or a NUL is a 400 that closes the connection: Python's parser drops such a line and the ones after it,
-  or splits it, where a reverse proxy in front may read it otherwise. A refused upload still gets its answer (the server
-  drains the rest, bounded).
+- **Bodies:** a request body needs a `Content-Length` (411 without one; 400 when malformed) or
+  `Transfer-Encoding: chunked` (Node's `fetch` with a stream body, Go clients, proxies that do not buffer; as
+  llama-server). Chunks are decoded into a buffer of at most `MK_MAX_BODY_MB` (413 as soon as a chunk would pass it, or
+  at more chunks than one for every 64 bytes of that limit: 2,097,152 by default); extensions and trailers are dropped;
+  a malformed size line (not hex, over 16 digits, no CRLF within 4,096 bytes, a control character but tab in an
+  extension), chunk data without its CRLF, a trailer line that is no `name: value` field or more than 64 of them is a
+  400 that closes the connection; another transfer coding is a 501, and a `Content-Length` next to it a 400. A chunked
+  HTTP/1.0 request is read, then the connection closes (RFC 9112 6.1). Only spaces and tabs around a `Transfer-Encoding`
+  or `Content-Length` value are ignored (`\x0bchunked` is a 501, `\xa05` a 400). A header section with a line that is no
+  `name: value` field, a folded line, a bare CR or a NUL is a 400 that closes the connection: Python's parser drops such
+  a line and the ones after it, or splits it, where a reverse proxy in front may read it otherwise. A refused upload
+  still gets its answer (the server drains the rest, bounded).
 - **Bodies in memory:** a body counts as it arrives, not by the size it declares, until its request ends, queued or
   running. Parsed JSON takes up to 44 times the bytes (arrays of one element nested 500 deep, measured; `[[],[],...]`
   22 times, text about once), so the default keeps all requests together under about 12 GB of Python objects; ten bodies
@@ -1510,12 +1527,12 @@ another C API version (`mk_api_version`) stops the server before the model loads
 ## Windows
 
 - `scripts\serve.bat` takes the same settings as `scripts/serve.sh` (`set MK_KV=K*=6,V*=5` and `set MK_KV_WIN=2048` for
-  preset D, `MK_HOST=0.0.0.0` with an `MK_API_KEY` for the LAN, `MK_MMPROJ=off` for no images); images are on when `mmproj-BF16.gguf` sits
-  next to the model or `MK_MMPROJ` names it. It runs on the `.venv` beside `scripts\`; `MK_PYTHON` names another Python
-  with the server's requirements.
+  preset D, `MK_HOST=0.0.0.0` with an `MK_API_KEY` for the LAN, `MK_MMPROJ=off` for no images); images are on when
+  `mmproj-BF16.gguf` sits next to the model or `MK_MMPROJ` names it. It runs on the `.venv` beside `scripts\`;
+  `MK_PYTHON` names another Python with the server's requirements.
 - The Windows build gives the same replies as the Linux build, bit for bit: text, thinking, images and follow-up turns.
-  v2026.12.14 passed every exactness check natively with results identical to the Linux build's; earlier releases were
-  checked in part ([BENCHMARKS.md](BENCHMARKS.md#windows-and-linux)).
+  v2026.12.29 and v2026.12.14 passed every exactness check natively, v2026.12.14 with every result compared with the Linux
+  build's; other releases were checked in part ([BENCHMARKS.md](BENCHMARKS.md#windows-and-linux)).
 - The port is bound exclusively, so a second server cannot share it silently: it fails at startup with a message.
 - A client inside WSL2 with NAT networking does not reach a server running natively on Windows at `127.0.0.1`; run the
   client on Windows, or the server inside WSL2.

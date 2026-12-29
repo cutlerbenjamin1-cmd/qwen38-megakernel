@@ -75,7 +75,8 @@ A year of decoding without a pause is about 5e9 rows: the chance of one wrong ro
 
 Decode rounds the inputs of its weight products to int8, one step per 32 values. In front of the output layer it keeps what the rounding leaves over as a
 second int8 number, in 1/128 of the step (`digit2`), and a word's logit is the sum over both (`rows2`). The error that is left is below 1e-7 nats in every
-row; the first digit alone costs 0.00002 to 0.00005 nats in the mean.
+row. With the first digit alone, a reply is 0.000013 nats further from the engine's [exact path](BENCHMARKS.md#against-the-engines-own-exact-path) on short prompts
+and 0.000020 behind 4k to 38k tokens (mean KL, q8_0, 2026-12-27; on preset F 0.000012 and 0.000010).
 
 Two digits for every row whose bound reaches the threshold would double the work of the longest step (in a launch of 8 tokens up to 40,000
 rows at top_k 20 and top_p 0.95, up to 90,000 at top_k 32).
