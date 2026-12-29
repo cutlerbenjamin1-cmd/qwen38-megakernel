@@ -689,8 +689,10 @@ def slots_reserve(L, env):
         n = L.mk_slots_open2(h, slots, 0, 0)
         left = smi("memory.free")
         ok &= check(n > 4096, f"slots_open {slots} x 0: {n:,} positions each", L)
-        # (a step of 640 positions of four slots is under 100 MiB, a buffer's rounding a few; the desktop's share moves meanwhile)
-        ok &= check(want - 2 * LEFT_MIB <= left <= want + 256, f"{left} MiB stay free, {want} asked for (CUDA says {Drv().free() // MiB})")
+        # (a step of 640 positions of four slots is under 100 MiB, a buffer's rounding a few; the desktop's share moves meanwhile. The engine
+        # sizes by the smaller of CUDA's and NVML's number: beside a desktop CUDA's can be hundreds of MiB lower, so the most is held to it)
+        cuda = Drv().free() // MiB
+        ok &= check(want - 2 * LEFT_MIB <= left and min(left, cuda) <= want + 256, f"{left} MiB stay free, {want} asked for (CUDA says {cuda})")
         toks, k = ids(L, h)
         long = (ctypes.c_int * 6000)(*(list(toks) * (6000 // k + 1))[:6000])
         every = list(range(slots))
