@@ -197,7 +197,7 @@ def main():
                          "evicting it: the KV rows it overwrites go to host memory and come back after its reply; "
                          "with parking on, its own conversation is parked too (evicted first), so a follow-up without "
                          "tools or with a capped reply continues it the same way (0: off; env MK_SIDE_MAX)")
-    ap.add_argument("--park-mib", type=int, default=env_int("MK_PARK_MIB", 8192, 0), metavar="MIB",
+    ap.add_argument("--park-mib", type=int, default=env_int("MK_PARK_MIB", 9344, 0), metavar="MIB",
                     help="host memory for parked conversations: a request for another conversation parks the cached one "
                          "(KV, recurrent state, checkpoints) and it comes back bit for bit when its next request arrives; "
                          "least recently parked ones go first (allocated on first use; 0: off; env MK_PARK_MIB)")
@@ -205,7 +205,8 @@ def main():
                     help="conversations of fewer tokens are not parked; a parked one comes back when its prompt reuses at "
                          "least N more tokens than the cached one's")
     ap.add_argument("--park-cks", type=int, default=2, metavar="N",
-                    help="checkpoints kept with a parked conversation (the newest, besides its pinned ones: --ck-pin; with "
+                    help="checkpoints kept with a parked conversation (the newest, besides its pinned ones, --ck-pin, and the "
+                         "two near the end of a long first message; with "
                          "exact reuse any checkpoint gives the same bits, fewer only mean more re-prefill after an edit)")
     ap.add_argument("--keep-conversations", nargs="?", const="1", default=os.environ.get("MK_KEEP_CONVERSATIONS") or None,
                     metavar="DIR",

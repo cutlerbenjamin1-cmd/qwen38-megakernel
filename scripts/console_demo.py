@@ -127,8 +127,8 @@ def main():
         os.write(2, b"[mk] KV cache: 232,000 positions, MK_KV K 5r V 5 + q8_0 window\n")  # (as the engine's library does)
         nap(1.5)
         os.write(2, b"[mk] loaded in 5.3 s: weights 16.8 GB on the GPU, 82 SMs\n")
-        log("host cache: side requests up to 8,192 tok, parked conversations up to 8,192 MiB")
-        store = {"parked": 0, "store_used": 0, "store_mib": 0 if args.agents else 8192}
+        log("host cache: side requests up to 8,192 tok, parked conversations up to 9,344 MiB")
+        store = {"parked": 0, "store_used": 0, "store_mib": 0 if args.agents else 9344}
         log(f"ready in 16.1 s: Qwen3.8-27B-UD-Q4_K_XL31.gguf, ctx {ctx:,}, 7 drafts, exact reuse")
         CON.event("ready", model="Qwen3.8-27B-UD-Q4_K_XL31.gguf", ctx=ctx, slots=args.agents, drafts=7, exact=True,
                   images=not args.agents, video=not args.agents, gauges=lambda: store)

@@ -21,7 +21,7 @@ REM   MK_DRAFT            MTP drafts per cycle (default 7)
 REM   MK_LOOKUP=1         lookup (copy) drafts, the server's --lookup (default off; see scripts/serve.sh)
 REM   MK_EXACT_REUSE=0    turn exact reuse off (see scripts/serve.sh)
 REM   MK_SIDE_MAX         side requests up to this many prompt tokens (default 8192; 0 = off; see scripts/serve.sh)
-REM   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB; 0 = off; see scripts/serve.sh)
+REM   MK_PARK_MIB         host memory for parked conversations (default 9344 MiB; 0 = off; see scripts/serve.sh)
 REM   MK_KEEP_CONVERSATIONS=1   conversations go on after a restart: saved to disk while idle (default off; see scripts/serve.sh)
 REM   MK_CK_EVERY         a DeltaNet checkpoint every N prompt tokens (default 4096; 0 = off; see scripts/serve.sh)
 REM   MK_PF_CAP           prefill chunk tokens (default: the engine picks, see scripts/serve.sh; with MK_EXACT_REUSE=0
@@ -157,7 +157,7 @@ if /i not "%MK_MMPROJ%"=="off" if exist "%MK_MMPROJ%" if exist "%HERE%\qwen38vis
 if defined VA if defined MK_IMAGE_MAX_TOKENS set VA=%VA% --image-max-tokens "%MK_IMAGE_MAX_TOKENS%"
 if defined VA if defined MK_VIDEO_FPS set VA=%VA% --video-fps "%MK_VIDEO_FPS%"
 if defined VA if defined MK_VIDEO_MAX_TOKENS set VA=%VA% --video-max-tokens "%MK_VIDEO_MAX_TOKENS%"
-if not defined MK_PF_CAP (set "PFC=by the free memory") else (set "PFC=%MK_PF_CAP%")
+if not defined MK_PF_CAP (set "PFC=picked by the engine") else (set "PFC=%MK_PF_CAP%")
 set "CT="
 set "CTS="
 if defined MK_CHAT_TEMPLATE_FILE set CT=--chat-template-file "%MK_CHAT_TEMPLATE_FILE%"

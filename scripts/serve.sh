@@ -32,7 +32,7 @@
 #                       a client's title or summary request, or with max_tokens <= 1024, and any later request without
 #                       tools beside an agent's conversation; its own conversation is parked too, so its next turn
 #                       continues beside the cached one)
-#   MK_PARK_MIB         host memory for parked conversations (default 8192 MiB, allocated on first use; 0 = off): a request
+#   MK_PARK_MIB         host memory for parked conversations (default 9344 MiB, allocated on first use; 0 = off): a request
 #                       for another conversation parks the cached one, and it comes back bit for bit with its next request
 #   MK_KEEP_CONVERSATIONS=1   save the conversations to disk while the server is idle and go on with them after a restart
 #                       (default off; a folder instead of 1: there). They hold your conversations' token ids, unencrypted
@@ -98,7 +98,7 @@ if [ "$CTX" -gt 176000 ] && [ -z "${MK_KV:-}" ]; then
 fi
 # without exact reuse a prompt's rows depend on the prefill chunk: 1024 above 96k. With it the engine picks the chunk
 if [ "$CTX" -gt 96000 ] && [ "${MK_EXACT_REUSE:-1}" = 0 ]; then export MK_PF_CAP="${MK_PF_CAP:-1024}"; fi
-PFC="${MK_PF_CAP:-by the free memory}"
+PFC="${MK_PF_CAP:-picked by the engine}"
 XR=(--exact-reuse) XS=on
 [ "${MK_EXACT_REUSE:-1}" = 0 ] && XR=() XS=off
 CT=()

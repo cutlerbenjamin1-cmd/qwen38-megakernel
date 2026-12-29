@@ -205,11 +205,12 @@ class CacheMixin:
         long first message's end (CK_TAILS). A question that is longer than their distance starts before them, and with
         them and the generation prompt's alone another one behind the same text would find no point to resume at"""
         end, n = self.live_gen if self.live_gen >= 0 else self.live_end, 0
-        for k, p in enumerate(sorted(self.eng.checkpoints(), reverse=True), 1):
+        cks = sorted(self.eng.checkpoints(), reverse=True)
+        for k, p in enumerate(cks, 1):
             n += not any(0 <= end - t - p < 32 for t in CK_TAILS)  # (the engine puts them on its 32-token grid)
             if n >= self.args.park_cks > 0:
                 return k
-        return self.args.park_cks
+        return max(self.args.park_cks, len(cks)) if self.args.park_cks > 0 else self.args.park_cks
 
     def park_live(self, seq, why, keep=None, low="", provisional=False):
         """a snapshot of the live conversation into the host store (the engine keeps it too); keep: a parked one that must

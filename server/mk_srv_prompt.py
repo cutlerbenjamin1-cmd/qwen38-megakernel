@@ -375,7 +375,8 @@ class PromptMixin:
             starts = new.count(self.im_start)
             msg = end - 1 - new[::-1].index(self.im_start) if starts else start
             if end - msg > CK_TAIL_MIN:
-                taken = 1 + len(CK_TAILS) + (starts if self.args.ck_msgs else 0)  # (1: the generation prompt's)
+                # (1: the generation prompt's; left's)
+                taken = 1 + len(CK_TAILS) + (starts if self.args.ck_msgs else 0) + (left - start >= CK_LEFT_MIN)
                 ks = spread((end - CK_TAILS[-1] - 1) // every, self.env_number("MK_CK_SLOTS", CK_SLOTS) - taken)
                 if ks is not None:
                     cks = {k * every for k in ks if k * every > start} | {end - t for t in CK_TAILS}
